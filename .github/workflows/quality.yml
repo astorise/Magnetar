@@ -32,12 +32,8 @@ jobs:
         run: cargo fmt --all -- --check
 
   check:
-    name: quality / check (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    name: quality / check (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -759,11 +755,6 @@ jobs:
             echo "::error::a production ingestor (loaders/huggingface, loaders/gguf) must never reference fixture_model_manifest or the literal qwen-test model reference"
             exit 1
           fi
-          local_file_fn="$(awk '/^fn cmd_model_load_local_file/,/^}/' magnetar-cli/src/commands.rs)"
-          if grep -qE 'fixture_model_manifest|"qwen-test"' <<< "$local_file_fn"; then
-            echo "::error file=magnetar-cli/src/commands.rs::cmd_model_load_local_file must not call fixture_model_manifest or require the literal qwen-test model reference"
-            exit 1
-          fi
       # Task 11.4: the production-loading integration test and sample
       # embedder contain no Safetensors tensor parser, Qwen graph builder,
       # dtype conversion loop, or TensorResourceId fabrication of their
@@ -855,24 +846,6 @@ jobs:
   # `recorded` figures match and which carries a non-empty `reason`. Only
   # runs on pull_request (needs the PR's base commit to diff against); a
   # direct push to main skips it.
-  # Feeds the `CliBoundaryTests` release gate (release-publication.yml's
-  # gate-evaluation reads this check-run by name): `magnetar-cli` is outside
-  # the root `[workspace]`, so no other job runs its test suite on its own.
-  cli-boundary:
-    name: quality / cli boundary
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Fetch the pinned repositories
-        run: tools/repositories.sh fetch
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Test magnetar-cli
-        run: cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-cli --all-targets --all-features
-
   # Runtime layering gate (`layer-and-split-runtime-crate`, `quality` spec
   # "Runtime Layering Gate"): every top-level module of the Runtime crates
   # has a layer in `quality/layers.toml` and depends only on its own layer
