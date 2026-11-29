@@ -916,15 +916,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
-name = "magnetar-cli"
-version = "0.1.0"
-dependencies = [
- "magnetar-loader-huggingface",
- "magnetar-roadmap-contracts",
- "magnetar-runtime",
-]
-
-[[package]]
 name = "magnetar-component-kev"
 version = "0.1.0"
 dependencies = [
@@ -1165,13 +1156,6 @@ dependencies = [
  "magnetar-graph",
  "magnetar-kernel",
  "magnetar-provider-api",
-]
-
-[[package]]
-name = "magnetar-roadmap-contracts"
-version = "0.1.0"
-dependencies = [
- "magnetar-runtime",
 ]
 
 [[package]]
