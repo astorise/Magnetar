@@ -642,13 +642,11 @@ jobs:
             echo "$name: pinned"
           done
 
-  # Full conformance (task 15.9): the original, unsplit job -- fetches every
-  # pinned repository (`tools/repositories.sh fetch`) and re-runs the same
-  # build/test loop across all six, as a single comprehensive gate
-  # alongside (not instead of) the three narrower tier jobs above. Some
-  # redundancy with those jobs is intentional: a tier job gives fast,
-  # scoped feedback when only one area changes, while this job proves the
-  # full set of pinned repositories still integrates together.
+  # Full conformance (task 15.9): tests the two Loader repositories (not
+  # covered by the Component/Format/Provider tier jobs above) plus the shared
+  # `submodule-workspace` (`inference-components` and `integration-tests/*`),
+  # source guards, and `cargo-deny`. Components, Formats, and Providers are
+  # already built and tested in their dedicated tier jobs above.
   submodule-integration:
     name: quality / submodule integration
     runs-on: ubuntu-latest
@@ -661,35 +659,11 @@ jobs:
         run: rustup show
       - name: Cache Cargo data
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test each submodule crate independently
+      - name: Build and test each Loader crate independently
         shell: bash
         run: |
           set -euo pipefail
           for manifest in \
-            components/qwen/Cargo.toml \
-            components/llama/Cargo.toml \
-            components/nemotron/Cargo.toml \
-            components/gemma/Cargo.toml \
-            components/kimi/Cargo.toml \
-            components/mistral/Cargo.toml \
-            components/deepseek/Cargo.toml \
-            components/glm/Cargo.toml \
-            components/olala/Cargo.toml \
-            components/kev/Cargo.toml \
-            components/laya/Cargo.toml \
-            components/modernbert/Cargo.toml \
-            components/smollm/Cargo.toml \
-            components/olmo/Cargo.toml \
-            formats/gguf/Cargo.toml \
-            formats/safetensors/Cargo.toml \
-            providers/cpu/Cargo.toml \
-            providers/cuda/Cargo.toml \
-            providers/rocm/Cargo.toml \
-            providers/metal/Cargo.toml \
-            providers/wgpu/Cargo.toml \
-            providers/openvino/Cargo.toml \
-            providers/tpu/Cargo.toml \
-            providers/qnn/Cargo.toml \
             loaders/huggingface/Cargo.toml \
             loaders/gguf/Cargo.toml
           do
