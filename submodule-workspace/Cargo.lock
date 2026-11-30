@@ -551,7 +551,7 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "signature",
  "subtle",
  "zeroize",
@@ -947,7 +947,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "wit-bindgen 0.63.0",
 ]
 
 [[package]]
@@ -963,7 +962,7 @@ name = "magnetar-core"
 version = "1.0.0"
 dependencies = [
  "ed25519-dalek",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -976,7 +975,7 @@ dependencies = [
  "magnetar-model",
  "serde",
  "serde_norway",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "wasmtime",
 ]
 
@@ -1027,7 +1026,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1045,7 +1044,7 @@ dependencies = [
  "magnetar-provider-cpu",
  "magnetar-provider-cuda",
  "magnetar-runtime",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1068,7 +1067,7 @@ dependencies = [
  "magnetar-provider-cuda",
  "magnetar-runtime",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tempfile",
 ]
 
@@ -1088,7 +1087,7 @@ dependencies = [
  "magnetar-graph",
  "magnetar-model",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tar",
 ]
 
@@ -1098,7 +1097,7 @@ version = "1.0.0"
 dependencies = [
  "magnetar-format-gguf",
  "magnetar-runtime",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tokenizers",
 ]
 
@@ -1112,7 +1111,7 @@ dependencies = [
  "minijinja",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tokenizers",
 ]
 
@@ -1126,7 +1125,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1174,7 +1173,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tar",
  "wasmtime",
 ]
@@ -1670,9 +1669,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.0"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
