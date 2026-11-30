@@ -87,6 +87,20 @@ Evidence (RTX 3060, GPU CI run 42186542821):
 
 ### Experimental Olala expert network and hybrid state
 
+The pinned Olala Mamba-3 reference returns its prefill angle state modulo
+`2*pi`, while its incremental step retains the unwrapped next angle. A graph
+must express that boundary explicitly: an additive `remainder-scalar@1`
+operator accepts one finite contiguous f32 tensor and a finite positive f32
+divisor, returning an equal-shaped tensor with the divisor-sign remainder.
+The Component places it on the angle-state output at a prefill boundary and
+omits it for cached decode. Missing or invalid divisors and non-finite inputs
+are rejected. Because this is a distinct Operator identity, Providers without
+an implementation cannot silently execute the graph. Reference CPU and the
+CPU Provider are the initial targets; no GPU support is implied. The existing
+unwrapped Mamba-3 operators and WIT signatures remain unchanged. Chunked
+prefill and state transitions require independent numerical comparisons;
+the operator alone does not qualify Olala inference.
+
 At revision `b40f8165ee2254c18601220e19842600c6d91794`, Olala uses
 selection-biased sigmoid routing and an **ungated** expert network
 `W_out(relu(W_in(x))²)`, with optional routed input/output projections and a
@@ -145,10 +159,14 @@ biases, three MIMO projections and the skip weight. It returns the flattened
 the upstream rotary fraction, positive epsilon and decay floor, and an
 explicit zero-centered normalization flag. More general grouping, optional
 projection forms, post-gate normalization or auxiliary linear branches are
-not assumed. As with `mamba3-mimo`, explicit state tensors do not establish
-Runtime-managed session state. The Operator catalog validates both forms'
-geometry, all input and output state shapes, bounded intermediate sizes and
-the projected mixer's numerical attributes before a graph is planned.
+not assumed. A Runtime graph test binds the four state tensors to separate
+recurrent slots, commits the wrapped prefill angle, and verifies cached steps,
+discard/retry and reset against the pinned upstream fixture. This exercises
+state ownership and isolation between two sessions for one mixer, not a
+complete Olala Component. The Operator
+catalog validates both forms' geometry, all input and output state shapes,
+bounded intermediate sizes and the projected mixer's numerical attributes
+before a graph is planned.
 The Olala library now plans this f32 invocation for all 29 Mamba-3 layers
 of the pinned mini configuration. Its eleven checkpoint names, shapes and
 storage dtypes match the verified Safetensors header; matrix transposition and
@@ -190,14 +208,58 @@ shapes; `past_length` explicitly states the number of valid rows. Positions
 must be contiguous from that length. A document reset is a new call with zero
 past and position zero, which suppresses any supplied prior raw state. Packed
 multi-document attention, RoPE, value embeddings, XSA and biased/CosNet
-projections are outside this profile and must not silently use it. These
-explicit tensors do not implement Runtime-managed recurrent or KV lifecycle.
+projections are outside this profile and must not silently use it. The graph
+executor can bind raw previous K/V to Runtime-managed recurrent slots. The
+original Olala test supplies attention history explicitly; a separate
+hand-built graph now tests Runtime-owned copy-based history as described below.
 The Olala profile can reorder decoded f32 weights into this operator's
 layout. An opt-in integration test decodes the pinned checkpoint's first
 differential-attention layer and compares its f32 projections and explicit
 states with the upstream PyTorch class on synthetic hidden states, retaining
 the class's bfloat16 attention-boundary rounding. This is not a qualification
 of native BF16 projections or end-to-end hybrid inference.
+
+The experimental attention-history increment is a Runtime-owned **tensor** input,
+distinct from a Kernel-managed cache handle. A graph declares one input and
+one complete-history output for each logical KV identity; the first call gets
+a single ignored zero row, while later calls bind the exact committed or
+pending history with a matching position, shape and compatibility key. The
+Runtime stages each complete output and commits or discards it with the raw
+recurrent state. This initial copy-based form must reject padded/in-place
+stores and caller-supplied history bindings. It does not advertise device-side
+KV access to a Kernel. The proposed additive graph-builder 1.16 Capability
+exposes these bindings without changing older imports. A compiled test Component
+builds paired prefill and decode histories through Wasmtime; the published
+contract and the Runtime copy must be reconciled before release.
+The hand-built projected-attention graph compares prefill, continuation,
+cached decode, retry and separate sessions with the pinned PyTorch fixture.
+The portable `position-range@1` operator generates a contiguous f32 vector
+from a two-dimensional token anchor. A graph declares its nonnegative
+`position_offset`; the Runtime supplies the actual step position on reuse.
+The complete range is checked before allocation and stops at 16,777,215 so
+every index and its successor remain exact in f32. The managed-history
+attention test now builds its position input this way, including continuation
+and decode, rather than receiving positions from its caller. Only Reference CPU
+is qualified for this new operator.
+The portable attention's element bound limits the supported window. Neither
+this test nor the internal graph form qualifies full Olala generation.
+
+The Component graph-construction API can request a decode graph at a different
+committed-history length while retaining the original prefill length. A real
+1.16 Component verifies that the history descriptors change with that length,
+and a previously prepared plan rejects the new graph's different fingerprint.
+For explicit copy-based histories, the generation loop validates the request
+owner, committed token sequence and cache length, then rebuilds the graph and
+advances the published plan before its guard and dispatch. The experimental
+plan-advance API validates both graphs, growing KV shapes and stable
+recurrent/KV schemas, the ready Model Instance revision, the original canonical
+plan and its Kernel bindings, Provider, guards and leases before publishing a
+new generation. It rejects custom plan policies instead of discarding them.
+Tests exercise multiple decode positions and retry with committed KV and
+recurrent state through a real synthetic Component and verify failures preserve
+the old plan. This path rebuilds graphs instead of keeping an unbounded cache;
+its performance is not qualified. The probe's logits are a separate projection
+and do not qualify complete Olala model generation.
 
 Hybrid recurrent state uses an additive graph Capability version, not KV
 aliases. `graph-builder@1.11.0` adds `recurrent-resource(layer, slot, shape)`,
@@ -208,8 +270,18 @@ validation requires one consumed input and one produced output per identity,
 with matching descriptor, layer, slot and compatibility key. State edges cannot
 alias or be KV/prefix edges. Fingerprints include state metadata and fusion
 cannot remove a state edge. A real Wasmtime Component tests both graph phases;
-older Components continue linking through their original versions. Planning and
-execution explicitly reject these graphs while lifecycle support is absent.
+older Components continue linking through their original versions. The current
+first-native executor can stage and commit declared recurrent resources; this
+does not by itself qualify an Olala or Nemotron model Component.
+
+A conservative Mamba-2 prefill profile may continue through full-sized chunks
+in production: every attention node reads causal KV history, both recurrent
+states bind directly to each mixer, and the remaining graph uses the qualified
+token-wise operators. The optimized graph may fuse a projection with its
+residual. The real Component graph's two chunks, generated logits and decode
+steps match the pinned synthetic PyTorch reference and a one-pass execution.
+Unknown operators, other recurrent bindings, noncausal attention and a final
+partial chunk retain the single-pass fallback; padding must not advance state.
 Before a decoder graph pair is returned, the Runtime also checks that prefill
 and decode declare the same state identities, layers, slots, compatibility
 keys and tensor descriptors; mismatched phases, schemas or out-of-range layers
@@ -238,8 +310,8 @@ second prefill cannot overwrite an existing committed generation. A rejected
 history leaves both the prior cache and any pending step intact. Token IDs are
 not printed by the state diagnostic representation.
 
-For the future execution path, initial state is zero; continuing calls read
-the last committed generation. State slots are keyed by session, model and
+For this execution path, initial state is zero; continuing calls read
+pending state within an attempt or the last committed generation. State slots are keyed by session, model and
 component compatibility, layer, slot and dtype/shape, and never contain
 Provider handles in WIT. Outputs remain pending until the token/segment and
 all matching KV changes commit together. Failed dispatch, sampling,
@@ -248,9 +320,8 @@ must leave the prior committed generation unchanged. State reset and document
 boundaries clear only the relevant sequence, while close/expiry releases all
 its leases after in-flight work completes. Multi-output graph production,
 old/new component linking, cross-segment isolation and completion-safe
-retirement need explicit tests before this experimental profile can run. The
-standalone Mamba-2 reference is evidence for numeric equations, not an
-implementation of this Runtime contract.
+retirement need explicit tests for each claimed profile. The standalone Mamba-2
+reference is evidence for numeric equations, not a complete model Component.
 
 Stateful scans naturally return their activation and several new state tensors
 from the same computation. The additive `graph-builder@1.11.0` also exposes
@@ -258,8 +329,8 @@ from the same computation. The additive `graph-builder@1.11.0` also exposes
 plus a list of 1-16 output shapes and a returned edge for each output.
 Each output remains independently validated and may subsequently be bound to
 a recurrent slot; this form does not attach KV metadata. The old single-output
-`add-node` stays unchanged. Multi-output description alone does not enable
-recurrent execution or relax the unsupported behavior above.
+`add-node` stays unchanged. Multi-output description alone does not establish
+the state lifecycle or model-specific numerical behavior.
 
 The initial experimental `mamba2-mixer@1` CPU operator is a pure function of
 one sequence and two explicit f32 state tensors. Inputs are `[T,H]` hidden
@@ -277,9 +348,11 @@ nonnegative. The three ordered outputs are `[T,H]` mixer output and
 same-shaped next convolution and SSM states. The CPU form follows the pinned
 Nemotron-H SiLU convolution, selective update and grouped gated RMS norm;
 Mamba-3 is a different operator. Invalid shapes, values, unsupported bias
-forms or missing Kernel support fail closed. Explicit state inputs/outputs are
-not Runtime-managed session state; graph-level recurrent execution stays
-disabled until the transactional lifecycle is implemented and tested.
+forms or missing Kernel support fail closed. A Runtime graph test binds the
+convolution and SSM inputs and outputs to separate recurrent slots and compares
+chunked prefill, cached steps, discarded attempts, failure, independent sessions
+and reset against the pinned upstream synthetic fixture. A complete mixed
+Nemotron Component, its attention history and checkpoint loading remain open.
 The Operator catalog validates state, weight and output shapes, bias-dependent
 arity and numerical attributes before a graph can be accepted for planning.
 
@@ -294,6 +367,33 @@ wiring without weights or CUDA. The standalone Mamba-2 numerical fixtures do
 not settle whether a complete cached hybrid graph should match this source or
 the intended attention-history contract; neither is qualified by them.
 
+The integrated Transformers 5.23.0 implementation is a possible separate
+reference for that wiring: at commit `52b080b6416a7897e2af90febeb4dfad22b84d19`,
+its `NemotronHBlock` forwards both the cache and masks to its attention and
+Mamba mixers. It is not numerically interchangeable with the pinned NVIDIA
+source merely for that reason. Its Mamba mixer sets the prefill scan's lower
+dt bound to `config.time_step_min` (0.001 for the Nano configuration), whereas
+the pinned NVIDIA profile uses zero; its PyTorch cached single-token scan does
+not apply that lower bound. The hash-checked
+`integration-tests/production-loading/fixtures/audit_nemotron_transformers_forwarding.py`
+reproduces the forwarding with stand-ins and, optionally, runs the actual
+Transformers PyTorch scan functions. With a deliberately small synthetic dt,
+the latter returns approximately 0.001 on prefill and 2.06e-9 for a cached
+step. This demonstrates a possible divergence, not that the real checkpoint
+reaches that range. Whole-model qualification must select and document an
+explicit reference and validate its prefill/decode behavior.
+
+Reproduce with the unmodified [Transformers source at that commit](https://github.com/huggingface/transformers/blob/52b080b6416a7897e2af90febeb4dfad22b84d19/src/transformers/models/nemotron_h/modeling_nemotron_h.py)
+(SHA-256 `d13b26d1adb49f54dd952b9ee11b3b008b79e55792c9e8d1cce9f46c213f6397`):
+
+```sh
+python integration-tests/production-loading/fixtures/audit_nemotron_transformers_forwarding.py \
+  /path/to/modeling_nemotron_h.py --numeric
+```
+
+The numerical option requires PyTorch and Transformers 5.23.0 and verifies the
+installed source hash before running the reference functions.
+
 The Nemotron component also derives an invocation plan for the pinned Nano
 mixer geometry. Checkpoint tensor names, shapes and dtypes for all 23 Mamba
 layers were checked against 12 real Safetensors shard headers, including BF16 matrices and
@@ -301,6 +401,28 @@ F32 A-log/D vectors. The source configuration's `time_step_min` and
 `time_step_max` initialize parameters; its default inference limit is zero to
 unbounded. This is a shape and conversion plan for the f32 operator, not
 checkpoint loading, BF16 numerical qualification or recurrent execution.
+
+A separate synthetic CPU graph compares the pinned NVIDIA `NemotronHMOE`,
+`NemotronHTopkRouter` and `NemotronHMLP` PyTorch classes with sigmoid routing,
+correction bias, top-1 and top-2 normalization, ReLU-squared routed experts,
+the shared expert and a logits projection. The fixture uses the pinned Nano
+profile's one selected group and scaling semantics. It does not establish a
+mixed Mamba/attention/MoE Component or cover other group-masking profiles.
+
+An experimental Component now constructs mixed prefill and decode graphs
+through `model-component-graph@1.15.0`; an actual Wasmtime test checks the
+Mamba-2, non-RoPE attention, dense MLP and MoE nodes and separate
+convolution/SSM slots, and rejects a missing weight or unsupported position
+mode. The checked-in
+Component fixture is built from `Magnetar-component-Nemotron` commit
+`5b7370a6881a5f04c65deb4765e6852d749a54d1` and takes normalized f32 graph
+weights. A synthetic mixed model built from pinned NVIDIA PyTorch primitives
+compares the real graph's full prefill and prefix plus four cached decode
+steps, including logits, convolution/SSM state and attention K/V. Releasing
+the session and opening another starts both types of state afresh. This is not
+checkpoint ingestion or full-checkpoint numerical qualification. Its explicit
+causal attention history is a deliberate profile choice and does not claim
+equivalence to the pinned NVIDIA block that fails to forward its cache.
 
 ### Experimental masked encoder attention
 
@@ -356,8 +478,11 @@ explicit architecture, encoder profile and caller-provided weight inventory;
 it checks input and output descriptors, requires both token IDs and the mask
 to be connected to the hidden-state output, and releases temporary Component
 state even on failure. This dataflow check cannot prove the numerical meaning
-of a mask; independent reference comparisons are still necessary. It does not
-yet load an encoder checkpoint or run inference.
+of a mask; independent reference comparisons are still necessary. A resident
+encoder now loads trusted graph-facing weights and executes isolated,
+single-sequence requests, releasing temporary resources on success and
+failure. Checkpoint-specific source authentication and tensor conversion are
+the responsibility of the caller that constructs those graph-facing weights.
 
 ### Typed decision results
 
@@ -370,16 +495,20 @@ abstention threshold. Confidence, when supplied, is a statistic in `[0,1]`,
 not a calibration claim. Every present distribution must be nonempty, finite,
 nonnegative, at most one per entry, and sum to one within `1e-6`; an option
 prediction must be in range. Multiple questions can carry separate results
-with different option counts. This is a result contract, not a claim that
-the inference API can already load or execute a decision checkpoint.
+with different option counts. This contract is independent of any particular
+decision checkpoint or calibration claim.
 
 The standalone Laya f32 head can construct its parameters from decoded,
 named tensors after validating geometry, shapes and finite values. Its 35
 expected head tensors match the pinned checkpoint's F16 header. A separate
 opt-in test compares the real head weights, converted to f32, with the pinned
-PyTorch head using synthetic padded and variable-option encoder outputs. This
-does not decode the checkpoint in Runtime or qualify the real encoder, a BF16
-execution path, calibration, or an end-to-end decision request.
+PyTorch head using synthetic padded and variable-option encoder outputs. A
+separate CPU comparison executes the complete checkpoint's encoder and head
+against PyTorch. The pinned Laya decision path also authenticates the source
+checkpoint and configurations, loads its graph-facing encoder weights into
+the Runtime, and compares tokenized decisions and text requests using the real
+tokenizer with independent references. This is f32 execution and does not
+qualify native BF16 or GPU execution, nor establish statistical calibration.
 
 ### Identity, eligibility and recovery
 
@@ -402,15 +531,29 @@ attributes, so no WIT version is changed by this addition.
 
 Synthetic fixtures compare the real CPU graph's prefill, chunked continuation,
 single-token steps, grouped heads, mask handling, output and both explicit
-states with independently executed pinned Transformers functions. The
-component's opt-in real-weight f32 test covers one verified base-checkpoint
-mixer separately. Neither test enables model graphs or Runtime-managed
-recurrent sessions; those remain explicitly rejected until lifecycle and
-atomic commit requirements are implemented.
+states with independently executed pinned Transformers functions. The Qwen
+Component also builds hybrid attention/recurrent graphs with Runtime-managed
+state. An opt-in CPU test compares the merged Kev-0.8B backbone, pointer head
+and selected logits with independent PyTorch outputs. This does not qualify
+native BF16 arithmetic or a GPU Provider.
 
 ### Compatibility and WIT evolution
 
 Preserve existing F32 and single-Device baseline fixtures and public request semantics. Reuse current WIT and Rust contracts first. Before implementation requires new graph operators, state envelopes or result types, record their exact versioned portable schema, negotiation, unsupported behavior and migration tests; native API types are prohibited. A new precision or model profile is opt-in until its validation evidence supports promotion. Vendor implementations stay in their repositories, followed by an explicit parent submodule pin update.
+
+The additive `model-component-graph@1.15.0` configuration describes an
+ordered sequence of Mamba-2 mixers, attention, dense MLP and routed MoE
+residual blocks. Mixer head/group/state dimensions, convolution width,
+normalization, bias flags and inference-time step limits are explicit and
+bounded; checkpoint initialization limits are not inference limits. Attention
+position handling, activation and expert positions and routing are declared
+separately, never inferred from a model name. Existing Components continue to
+link, but their graphs are refused if they have not read a declared hybrid
+configuration. Each session must keep convolution and SSM state separate from
+attention KV history. The mixer and MoE operators have independent CPU/PyTorch
+comparisons; this contract alone does not qualify a complete hybrid decoder.
+KV capacity estimates for this layout reserve rows only for attention blocks;
+Mamba-2, dense MLP and expert blocks do not allocate attention history.
 
 ### Authority and isolation
 

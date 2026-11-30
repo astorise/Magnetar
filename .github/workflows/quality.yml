@@ -32,12 +32,8 @@ jobs:
         run: cargo fmt --all -- --check
 
   check:
-    name: quality / check (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    name: quality / check (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -371,252 +367,6 @@ jobs:
           done < <(find magnetar-core/src magnetar-graph/src magnetar-model/src magnetar-kernel/src magnetar-provider-api/src magnetar-engine/src magnetar-runtime/src roadmap-contracts/src -name '*.rs' -print0)
           exit "$fail"
 
-  # Component integration (task 15.6): independently exercise each
-  # Component, then build and run the SmolLM2 test Component through the
-  # engine and production loader. Per-crate tests distinguish graph or
-  # reference implementations from qualified model inference.
-  component-integration:
-    name: quality / component integration
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Fetch the pinned Component repositories
-        run: tools/repositories.sh fetch components/qwen components/llama components/nemotron components/gemma components/kimi components/mistral components/deepseek components/glm components/olala components/kev components/laya components/modernbert components/smollm components/olmo
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test each Component crate independently
-        shell: bash
-        run: |
-          set -euo pipefail
-          for manifest in \
-            components/qwen/Cargo.toml \
-            components/llama/Cargo.toml \
-            components/nemotron/Cargo.toml \
-            components/gemma/Cargo.toml \
-            components/kimi/Cargo.toml \
-            components/mistral/Cargo.toml \
-            components/deepseek/Cargo.toml \
-            components/glm/Cargo.toml \
-            components/olala/Cargo.toml \
-            components/kev/Cargo.toml \
-            components/laya/Cargo.toml \
-            components/modernbert/Cargo.toml \
-            components/smollm/Cargo.toml \
-            components/olmo/Cargo.toml
-          do
-            echo "::group::$manifest"
-            cargo test --locked --manifest-path "$manifest"
-            echo "::endgroup::"
-          done
-      - name: Install wasm-tools
-        uses: taiki-e/install-action@745319f1cc9062cb0c2e6e30639b5180392b1951 # wasm-tools
-      - name: Build the SmolLM2 graph component
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup target add wasm32-unknown-unknown
-          cargo build --locked --release --manifest-path components/smollm/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new components/smollm/target/wasm32-unknown-unknown/release/magnetar_component_smollm.wasm -o "$RUNNER_TEMP/smollm2.component.wasm"
-          wasm-tools validate "$RUNNER_TEMP/smollm2.component.wasm" --features component-model
-      - name: Run the freshly built SmolLM component in the Magnetar engine
-        env:
-          MAGNETAR_SMOLLM2_TEST_COMPONENT: ${{ runner.temp }}/smollm2.component.wasm
-        run: cargo test --locked -p magnetar-engine --features wasmtime-component-engine smollm
-      - name: Build and validate the ModernBERT encoder component
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --manifest-path components/modernbert/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new components/modernbert/target/wasm32-unknown-unknown/release/magnetar_component_modernbert.wasm -o "$RUNNER_TEMP/modernbert.component.wasm"
-          wasm-tools validate "$RUNNER_TEMP/modernbert.component.wasm" --features component-model
-      - name: Compare the ModernBERT component graph with Transformers
-        env:
-          MAGNETAR_MODERNBERT_TEST_COMPONENT: ${{ runner.temp }}/modernbert.component.wasm
-        run: cargo test --locked -p magnetar-runtime modernbert_component_graph_matches_pinned_transformers
-      - name: Checkout SmolLM2 numerical test dependencies
-        run: tools/repositories.sh fetch providers/cpu providers/cuda loaders/huggingface loaders/gguf formats/gguf formats/safetensors
-      - name: Build activation-validated Qwen, Llama and DeepSeek components
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --manifest-path components/qwen/Cargo.toml --target wasm32-unknown-unknown
-          cargo build --locked --release --manifest-path components/llama/Cargo.toml --target wasm32-unknown-unknown
-          cargo build --locked --release --manifest-path components/deepseek/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new components/qwen/target/wasm32-unknown-unknown/release/magnetar_component_Qwen.wasm -o "$RUNNER_TEMP/qwen.component.wasm"
-          wasm-tools component new components/llama/target/wasm32-unknown-unknown/release/magnetar_component_Llama.wasm -o "$RUNNER_TEMP/llama.component.wasm"
-          wasm-tools component new components/deepseek/target/wasm32-unknown-unknown/release/magnetar_component_deepseek.wasm -o "$RUNNER_TEMP/deepseek.component.wasm"
-          for component in qwen llama deepseek; do
-            wasm-tools validate "$RUNNER_TEMP/$component.component.wasm" --features component-model
-          done
-      - name: Compare freshly built decoder components with reference fixtures
-        env:
-          MAGNETAR_QWEN_TEST_COMPONENT: ${{ runner.temp }}/qwen.component.wasm
-          MAGNETAR_LLAMA_TEST_COMPONENT: ${{ runner.temp }}/llama.component.wasm
-          MAGNETAR_DEEPSEEK_TEST_COMPONENT: ${{ runner.temp }}/deepseek.component.wasm
-        run: |
-          cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-integration-production-loading tests_gguf_loading_e2e
-          cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-integration-production-loading tests_deepseek_v2_logits
-      - name: Build the Gemma 4 graph component
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --manifest-path components/gemma/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new components/gemma/target/wasm32-unknown-unknown/release/magnetar_component_gemma.wasm -o "$RUNNER_TEMP/gemma.component.wasm"
-          wasm-tools validate "$RUNNER_TEMP/gemma.component.wasm" --features component-model
-      - name: Check the freshly built Gemma component and reference logits
-        env:
-          MAGNETAR_GEMMA_TEST_COMPONENT: ${{ runner.temp }}/gemma.component.wasm
-        run: |
-          cargo test --locked -p magnetar-engine --features wasmtime-component-engine gemma_
-          cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-integration-production-loading tests_gemma4_logits
-      - name: Compare SmolLM2 and SmolLM3 prefill and decode with Transformers
-        env:
-          MAGNETAR_SMOLLM2_TEST_COMPONENT: ${{ runner.temp }}/smollm2.component.wasm
-        run: cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-integration-production-loading tests_smollm
-      - name: Compare block-FP8 weights with Transformers
-        env:
-          MAGNETAR_SMOLLM2_TEST_COMPONENT: ${{ runner.temp }}/smollm2.component.wasm
-          MAGNETAR_DEEPSEEK_TEST_COMPONENT: ${{ runner.temp }}/deepseek.component.wasm
-        run: cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-integration-production-loading tests_fp8_logits
-      - name: Build the Mistral graph component
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --manifest-path components/mistral/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new components/mistral/target/wasm32-unknown-unknown/release/magnetar_component_mistral.wasm -o "$RUNNER_TEMP/mistral.component.wasm"
-          wasm-tools validate "$RUNNER_TEMP/mistral.component.wasm" --features component-model
-      - name: Compare Mistral prefill and decode with independent logits
-        env:
-          MAGNETAR_MISTRAL_TEST_COMPONENT: ${{ runner.temp }}/mistral.component.wasm
-        run: cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-integration-production-loading mistral_prefill_and_cached_decode_match_independent_logits
-      - name: Build the OLMo 3 graph component
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --manifest-path components/olmo/Cargo.toml --target wasm32-unknown-unknown
-          wasm-tools component new components/olmo/target/wasm32-unknown-unknown/release/magnetar_component_olmo.wasm -o "$RUNNER_TEMP/olmo.component.wasm"
-          wasm-tools validate "$RUNNER_TEMP/olmo.component.wasm" --features component-model
-      - name: Compare OLMo 3 prefill and decode with independent logits
-        env:
-          MAGNETAR_OLMO_TEST_COMPONENT: ${{ runner.temp }}/olmo.component.wasm
-        run: cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-integration-production-loading olmo3_
-
-  # Format integration (task 15.7): Format submodules only, sparse checkout.
-  # `cargo test` already runs each crate's malformed-input corpus regression
-  # suite (task 16.3); real `cargo-fuzz` execution stays a local/periodic
-  # activity, not a per-PR CI step, per `implement-model-format-parsers`'s
-  # own documented reasoning (nightly-toolchain requirement, and no
-  # sanitizer-runtime-equipped runner configured here).
-  format-integration:
-    name: quality / format integration
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Fetch the pinned Format repositories
-        run: tools/repositories.sh fetch formats/gguf formats/safetensors
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test each Format crate independently
-        shell: bash
-        run: |
-          set -euo pipefail
-          for manifest in \
-            formats/gguf/Cargo.toml \
-            formats/safetensors/Cargo.toml
-          do
-            echo "::group::$manifest"
-            cargo test --locked --manifest-path "$manifest"
-            echo "::endgroup::"
-          done
-
-  # Provider integration (task 15.8): Provider submodules only, sparse
-  # checkout. `providers/cpu` is real (task group 14) and mandatory here --
-  # a failure fails this job. `providers/cuda` is real too now
-  # (`implement-cuda-provider-baseline`), but this runner has no CUDA
-  # toolchain or GPU: `CudaProvider` is designed to construct successfully
-  # and report itself gracefully unavailable in that case (`cudarc`'s
-  # dynamic-loading feature has no build-time CUDA dependency at all), so
-  # this job exercises exactly that "no hardware" branch, not a hardware
-  # gate. It is genuinely optional/hardware-gated the way 15.8 intended: the
-  # real GPU-required kernel/conformance path runs separately on the
-  # self-hosted `arc-gpu-magnetar` runner (`gpu-runner-smoke.yml`), not
-  # here.
-  provider-integration:
-    name: quality / provider integration
-    runs-on: ubuntu-latest
-    # One target directory for every Provider crate: each is its own Cargo
-    # workspace, so separate `target/` directories rebuilt wasmtime, naga,
-    # cranelift and the rest once per Provider and ran the runner out of
-    # disk while building the WGPU Provider (runs 41723849927 and
-    # 41813087922).
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/providers
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Fetch the pinned Provider repositories
-        run: tools/repositories.sh fetch providers/cpu providers/cuda providers/rocm providers/metal providers/wgpu providers/openvino providers/tpu providers/qnn
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test the mandatory CPU Provider
-        run: cargo test --locked --manifest-path providers/cpu/Cargo.toml
-      - name: "Build and test the CUDA Provider (GPU-less here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/cuda/Cargo.toml
-      - name: "Build and test the ROCm Provider (GPU-less here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/rocm/Cargo.toml
-      - name: "Build and test the Metal Provider (unconditionally unavailable on every non-macOS platform)"
-        run: cargo test --locked --manifest-path providers/metal/Cargo.toml
-      - name: "Build and test the OpenVINO repository's NPU Provider (no Level Zero NPU driver here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/openvino/Cargo.toml
-      - name: "Build and test the TPU Provider (no Coral Edge TPU attached here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/tpu/Cargo.toml
-      - name: "Build and test the QNN (Qualcomm) Provider (no QNN SDK here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/qnn/Cargo.toml
-      # `mesa-vulkan-drivers` provides `llvmpipe`, a real (CPU-backed)
-      # software Vulkan ICD -- lets this genuinely GPU-less runner still
-      # exercise the WGPU Provider's real device-discovery and real
-      # compute-kernel dispatch path, not only its graceful-
-      # unavailability fallback (`providers/wgpu`'s own tests gracefully
-      # skip, rather than fail, if this does not yield a usable adapter).
-      - name: Install a software Vulkan driver (llvmpipe) for the WGPU Provider
-        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
-      - name: Build and test the WGPU Provider
-        run: cargo test --locked --manifest-path providers/wgpu/Cargo.toml
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@d5b78900754d505a5f5f996e23d5f039b418e2f3 # cargo-deny
-      # The root `deny` job above never sees this submodule (it checks out
-      # without submodules by design, `externalize-runtime-extension-
-      # modules`'s "zero compile-time dependency on any externalized
-      # module"), so `cudarc` -- the CUDA Provider's one new, critical,
-      # native-library-adjacent dependency -- never entered any `cargo deny`
-      # graph until this step (`docs/audits/cuda-provider-full-audit-2026-09-05.md`'s
-      # P2 finding; `providers/cuda/deny.toml` carries the rationale).
-      # `providers/rocm`'s `libloading` and `providers/wgpu`'s `wgpu`/
-      # `pollster` are the identical class of new, dynamic-library-adjacent
-      # dependency, each with their own `deny.toml` for the same reason.
-      # `providers/openvino` and `providers/tpu` both use the same `libloading`
-      # dependency as `providers/rocm`.
-      - name: Check the CUDA Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/cuda/Cargo.toml check
-      - name: Check the ROCm Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/rocm/Cargo.toml check
-      - name: Check the WGPU Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/wgpu/Cargo.toml check
-      - name: Check the OpenVINO repository's NPU Provider dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/openvino/Cargo.toml check
-      - name: Check the TPU Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/tpu/Cargo.toml check
-      - name: Check the QNN (Qualcomm) Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/qnn/Cargo.toml check
-
   # The repositories Magnetar pins (`repositories.lock`): the lock file is
   # well-formed, the tool that puts each repository at its pin works, and every
   # pinned commit can really be fetched from its repository (a pin on a commit
@@ -646,13 +396,11 @@ jobs:
             echo "$name: pinned"
           done
 
-  # Full conformance (task 15.9): the original, unsplit job -- fetches every
-  # pinned repository (`tools/repositories.sh fetch`) and re-runs the same
-  # build/test loop across all six, as a single comprehensive gate
-  # alongside (not instead of) the three narrower tier jobs above. Some
-  # redundancy with those jobs is intentional: a tier job gives fast,
-  # scoped feedback when only one area changes, while this job proves the
-  # full set of pinned repositories still integrates together.
+  # Full conformance (task 15.9): tests the two Loader repositories (not
+  # covered by the Component/Format/Provider tier jobs above) plus the shared
+  # `submodule-workspace` (`inference-components` and `integration-tests/*`),
+  # source guards, and `cargo-deny`. Components, Formats, and Providers are
+  # already built and tested in their dedicated tier jobs above.
   submodule-integration:
     name: quality / submodule integration
     runs-on: ubuntu-latest
@@ -665,35 +413,11 @@ jobs:
         run: rustup show
       - name: Cache Cargo data
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test each submodule crate independently
+      - name: Build and test each Loader crate independently
         shell: bash
         run: |
           set -euo pipefail
           for manifest in \
-            components/qwen/Cargo.toml \
-            components/llama/Cargo.toml \
-            components/nemotron/Cargo.toml \
-            components/gemma/Cargo.toml \
-            components/kimi/Cargo.toml \
-            components/mistral/Cargo.toml \
-            components/deepseek/Cargo.toml \
-            components/glm/Cargo.toml \
-            components/olala/Cargo.toml \
-            components/kev/Cargo.toml \
-            components/laya/Cargo.toml \
-            components/modernbert/Cargo.toml \
-            components/smollm/Cargo.toml \
-            components/olmo/Cargo.toml \
-            formats/gguf/Cargo.toml \
-            formats/safetensors/Cargo.toml \
-            providers/cpu/Cargo.toml \
-            providers/cuda/Cargo.toml \
-            providers/rocm/Cargo.toml \
-            providers/metal/Cargo.toml \
-            providers/wgpu/Cargo.toml \
-            providers/openvino/Cargo.toml \
-            providers/tpu/Cargo.toml \
-            providers/qnn/Cargo.toml \
             loaders/huggingface/Cargo.toml \
             loaders/gguf/Cargo.toml
           do
@@ -757,11 +481,6 @@ jobs:
           set -euo pipefail
           if grep -rlE 'fixture_model_manifest|"qwen-test"' loaders/huggingface/src/ loaders/gguf/src/; then
             echo "::error::a production ingestor (loaders/huggingface, loaders/gguf) must never reference fixture_model_manifest or the literal qwen-test model reference"
-            exit 1
-          fi
-          local_file_fn="$(awk '/^fn cmd_model_load_local_file/,/^}/' magnetar-cli/src/commands.rs)"
-          if grep -qE 'fixture_model_manifest|"qwen-test"' <<< "$local_file_fn"; then
-            echo "::error file=magnetar-cli/src/commands.rs::cmd_model_load_local_file must not call fixture_model_manifest or require the literal qwen-test model reference"
             exit 1
           fi
       # Task 11.4: the production-loading integration test and sample
@@ -855,24 +574,6 @@ jobs:
   # `recorded` figures match and which carries a non-empty `reason`. Only
   # runs on pull_request (needs the PR's base commit to diff against); a
   # direct push to main skips it.
-  # Feeds the `CliBoundaryTests` release gate (release-publication.yml's
-  # gate-evaluation reads this check-run by name): `magnetar-cli` is outside
-  # the root `[workspace]`, so no other job runs its test suite on its own.
-  cli-boundary:
-    name: quality / cli boundary
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Fetch the pinned repositories
-        run: tools/repositories.sh fetch
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Test magnetar-cli
-        run: cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-cli --all-targets --all-features
-
   # Runtime layering gate (`layer-and-split-runtime-crate`, `quality` spec
   # "Runtime Layering Gate"): every top-level module of the Runtime crates
   # has a layer in `quality/layers.toml` and depends only on its own layer

@@ -84,11 +84,11 @@ jobs:
       #   CoverageGate                  <- "quality / coverage"
       #   RedactionChecks               <- "quality / test (ubuntu-latest)"
       #   NoRawHandleExposureChecks     <- "quality / test (ubuntu-latest)"
-      #   CliBoundaryTests              <- "quality / cli boundary"
+      #   CliBoundaryTests              <- "quality / test (ubuntu-latest)"
       #
-      # `magnetar-cli` is deliberately excluded from the root `[workspace]`,
-      # so `quality / cli boundary` runs its test suite on its own and feeds
-      # this gate.
+      # `magnetar-cli` now lives in its own repository
+      # (`astorise/Magnetar-cli`); runtime-side CLI boundary contract tests
+      # (`magnetar_runtime::cli_boundary`) run in `quality / test (ubuntu-latest)`.
       - name: Fetch check-run conclusions for this commit
         id: check-runs
         env:
@@ -120,7 +120,7 @@ jobs:
               {gate: "CoverageGate", passed: passed("quality / coverage")},
               {gate: "RedactionChecks", passed: passed("quality / test (ubuntu-latest)")},
               {gate: "NoRawHandleExposureChecks", passed: passed("quality / test (ubuntu-latest)")},
-              {gate: "CliBoundaryTests", passed: passed("quality / cli boundary")}
+              {gate: "CliBoundaryTests", passed: passed("quality / test (ubuntu-latest)")}
             ]' > release-gate-results.json
           cat release-gate-results.json
       - name: Evaluate release_may_publish_stable
@@ -162,60 +162,10 @@ jobs:
             secret-scan-result.json
             security-gate-inputs.json
 
-  build-cli-binaries:
-    name: release-publication / build CLI (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    needs: [dry-run-publish, gate-evaluation]
-    if: startsWith(github.ref, 'refs/tags/')
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Fetch the pinned repositories
-        shell: bash
-        run: tools/repositories.sh fetch
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # magnetar-cli lives in submodule-workspace (#64), not the root
-      # [workspace] -- quality.yml's "cli boundary" job already proves it
-      # builds and tests from there on every PR; this just builds it in
-      # --release mode for real distribution instead of re-testing it.
-      - name: Build magnetar-cli (release)
-        run: cargo build --locked --release --manifest-path submodule-workspace/Cargo.toml -p magnetar-cli
-      # Named by its real host triple (via `rustc -vV`, not a hardcoded
-      # guess at what each runner label happens to mean today) so a
-      # consumer can tell exactly what each binary is without guessing,
-      # and so a future runner-image change (e.g. macos-latest's
-      # architecture) can't silently mislabel the artifact.
-      - name: Package binary under its real host target triple
-        id: package
-        shell: bash
-        run: |
-          set -euo pipefail
-          triple="$(rustc -vV | sed -n 's/^host: //p')"
-          ext=""
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            ext=".exe"
-          fi
-          src="submodule-workspace/target/release/magnetar-cli${ext}"
-          dest="magnetar-cli-${triple}${ext}"
-          cp "$src" "$dest"
-          echo "artifact_name=$dest" >> "$GITHUB_OUTPUT"
-      - name: Upload CLI binary as a workflow artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: cli-binary-${{ matrix.os }}
-          path: ${{ steps.package.outputs.artifact_name }}
-
   github-release:
     name: release-publication / GitHub Release
     runs-on: ubuntu-latest
-    needs: [dry-run-publish, gate-evaluation, build-cli-binaries]
+    needs: [dry-run-publish, gate-evaluation]
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
@@ -234,17 +184,6 @@ jobs:
           mkdir -p release-bundle
           git archive --format=tar.gz --prefix="magnetar-${{ github.ref_name }}/" \
             -o "release-bundle/magnetar-${{ github.ref_name }}-source.tar.gz" HEAD
-      # MAG-12: real multi-platform magnetar-cli binaries, built by
-      # build-cli-binaries above, downloaded directly into the bundle so
-      # checksum-bundle (next step) covers them too -- one checksum
-      # manifest for everything actually published, not just the source
-      # archive.
-      - name: Download CLI binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: cli-binary-*
-          path: release-bundle
-          merge-multiple: true
       # MAG-12: the real release-gate/security-gate evidence gate-
       # evaluation already generated against this exact tagged commit --
       # attached to the release itself, not only a workflow artifact that
