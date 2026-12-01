@@ -56,7 +56,9 @@ pub use mamba2_mixer::{Mamba2Mixer, mamba2_mixer, mamba2_mixer_from_attributes};
 pub use mamba3_core::Geometry as Mamba3Mimo;
 pub use mamba3_mimo::{mamba3_mimo, mamba3_mimo_from_attributes};
 pub use mamba3_mixer::{Mamba3Mixer, mamba3_mixer, mamba3_mixer_from_attributes};
-pub use ngram_ple::{NgramEmbedding, NgramPle, ngram_embedding, ngram_ple};
+pub use ngram_ple::{
+    NgramEmbedding, NgramPle, ngram_embedding, ngram_ple, ngram_ple_from_projections,
+};
 pub use position_range::{position_range, position_range_offset, position_range_validate};
 pub use projected_differential_attention::{
     ProjectedDifferentialAttention, projected_differential_attention,
