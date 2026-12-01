@@ -83,11 +83,11 @@ jobs:
             exit 1
           fi
       - name: Fetch the pinned repositories this job builds
-        # The same set as gpu-runner-smoke.yml: integration-tests/production-loading
-        # path-depends on every one of them.
+        # Every repository integration-tests/production-loading path-depends on
+        # (`cargo metadata` lists them; gpu-runner-smoke.yml lacks components/kev).
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/laya components/modernbert components/nemotron components/olala
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
