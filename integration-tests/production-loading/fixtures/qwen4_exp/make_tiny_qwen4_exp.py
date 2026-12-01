@@ -5,6 +5,9 @@ Variants:
           (`output_gate_type`), and other weights.
   ple     The `dense` bundle with an n-gram embedding in layer 0 (`ple_layer_ids`
           [1]: 16 hashed heads of 2 values, convolution kernel 4 and dilation 3).
+  gguf    `sigmoid` with the n-gram embedding of `ple`: every form the
+          ISTA-DASLab export has, to be written as a GGUF file in the
+          export's conventions (`make_qwen4_exp_gguf.py`).
   big     The `ple` bundle with a table of millions of rows of 32 values
           (`ple_embed_dim` 512; `ngram_vocab_size_base` is the optional third
           argument, 400000 by default: 6.4 million rows, 820 MB, past the
@@ -32,7 +35,7 @@ VOCAB = 64
 
 
 def config(variant, ngram_base=400000):
-    if variant not in ("dense", "sigmoid", "ple", "prune", "big"):
+    if variant not in ("dense", "sigmoid", "ple", "prune", "big", "gguf"):
         raise SystemExit(f"unknown variant {variant}")
     big = variant == "big"
     ple = {"ple_layer_ids": [1], "ple_embed_dim": 512 if big else 32,
@@ -40,10 +43,10 @@ def config(variant, ngram_base=400000):
            "ngram_size": 3, "heads_per_ngram": 8,
            "ngram_vocab_size_base": ngram_base if big else 40,
            "make_ngram_vocab_size_divisible_by": 8, "seed": 1234,
-           "split_ngram_parts": 4} if variant in ("ple", "big") else {}
+           "split_ngram_parts": 4} if variant in ("ple", "big", "gguf") else {}
     return Qwen4ExpTextConfig(
         **ple,
-        output_gate_type="sigmoid" if variant == "sigmoid" else None,
+        output_gate_type="sigmoid" if variant in ("sigmoid", "gguf") else None,
         vocab_size=VOCAB, hidden_size=32, num_hidden_layers=4,
         num_attention_heads=2, num_key_value_heads=1, head_dim=16,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8,
@@ -92,7 +95,7 @@ def main():
     ngram_base = int(sys.argv[3]) if len(sys.argv) > 3 else 400000
     torch.manual_seed(0)
     model = Qwen4ExpForCausalLM(config(variant, ngram_base)).float().eval()
-    scaled_init(model, {"dense": 1, "sigmoid": 2, "ple": 3, "prune": 4, "big": 5}[variant])
+    scaled_init(model, {"dense": 1, "sigmoid": 2, "ple": 3, "prune": 4, "big": 5, "gguf": 6}[variant])
     model.save_pretrained(out, safe_serialization=True)
     vocab = {f"t{i}": i for i in range(VOCAB)}
     tokenizer = {

@@ -12,7 +12,7 @@
 
 use crate::logit_comparison::{
     Format, TableAccess, Timings, compare_on, compare_with_reference, compare_with_tables,
-    cpu_providers,
+    compare_with_tables_in, cpu_providers,
 };
 
 #[test]
@@ -20,6 +20,65 @@ fn a_qwen4_exp_dense_bundle_matches_transformers() {
     let difference =
         compare_with_reference("qwen4_exp", "dense", Format::HuggingFace, "qwen4_exp_text");
     eprintln!("dense: max |logit difference| {difference:.3e}");
+}
+
+/// The same model as a GGUF file in the conventions of the ISTA-DASLab export
+/// of Qwen3.8-Flash-Next (`make_qwen4_exp_gguf.py`): llama.cpp's names and keys,
+/// the gated-delta layers' value heads in the tiled order (the output matrix's
+/// columns included), `ssm_a` as `-exp(A_log)`, every zero-centered norm stored
+/// as `1 + w`, the n-gram table outside the blocks. The loader puts the
+/// weights back as the Component reads them and tells the Runtime the heads
+/// are tiled; the logits are `transformers`'.
+#[test]
+fn a_qwen4exp_gguf_in_the_exports_conventions_matches_transformers() {
+    for (provider, label) in cpu_providers() {
+        let difference = compare_on(
+            provider,
+            label,
+            "qwen4_exp",
+            "gguf",
+            Format::Gguf,
+            "qwen4exp",
+        );
+        eprintln!("GGUF export conventions, {label}: max |logit difference| {difference:.3e}");
+    }
+}
+
+/// The GGUF file's n-gram table (a tensor outside the blocks, named for its
+/// layer by the loader) mapped from the file and read by row, never staged:
+/// the same logits.
+#[test]
+fn a_qwen4exp_gguf_ngram_table_read_by_row_matches_transformers() {
+    use std::sync::atomic::Ordering;
+    for (provider, label) in cpu_providers() {
+        let (difference, usage, _) = compare_with_tables_in(
+            Format::Gguf,
+            provider,
+            label,
+            "qwen4_exp",
+            "gguf",
+            "qwen4exp",
+            TableAccess::Mapped(".ple.table"),
+            false,
+        );
+        let usage = usage.expect("the tables were counted");
+        let mapped = usage.mapped.lock().unwrap().clone();
+        assert_eq!(mapped.len(), 1, "{label}: the one n-gram table: {mapped:?}");
+        assert!(
+            usage.read_whole.lock().unwrap().is_empty(),
+            "{label}: no table is read whole: {:?}",
+            usage.read_whole.lock().unwrap()
+        );
+        assert!(
+            usage.reads.load(Ordering::Relaxed) > 0,
+            "{label}: rows are read"
+        );
+        eprintln!(
+            "GGUF n-gram table by row, {label}: max |logit difference| {difference:.3e}, \
+             {} row reads",
+            usage.reads.load(Ordering::Relaxed)
+        );
+    }
 }
 
 /// The linear layers' output gate a sigmoid (`output_gate_type`).

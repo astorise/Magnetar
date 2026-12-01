@@ -22,6 +22,8 @@ compatibility:
     - qwen3_5_text
     - qwen4_exp
     - qwen4_exp_text
+    # llama.cpp's architecture name for Qwen4-Exp (the GGUF family).
+    - qwen4exp
   artifact_formats:
     - huggingface
     - gguf
