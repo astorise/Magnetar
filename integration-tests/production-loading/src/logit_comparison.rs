@@ -183,6 +183,30 @@ pub(crate) fn compare_with_tables(
     access: TableAccess,
     cold: bool,
 ) -> (f32, Option<Arc<crate::mapped_tables::TableUse>>, Timings) {
+    compare_with_tables_in(
+        Format::HuggingFace,
+        provider,
+        provider_label,
+        family_directory,
+        variant,
+        family,
+        access,
+        cold,
+    )
+}
+
+/// [`compare_with_tables`] for a checkpoint in `format`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compare_with_tables_in(
+    format: Format,
+    provider: Arc<dyn Provider>,
+    provider_label: &str,
+    family_directory: &str,
+    variant: &str,
+    family: &str,
+    access: TableAccess,
+    cold: bool,
+) -> (f32, Option<Arc<crate::mapped_tables::TableUse>>, Timings) {
     // The loader hashes every tensor while it reads the bundle, which brings
     // the table's pages into the cache: a cold run drops them again once the
     // model is loaded, just before it generates.
@@ -191,7 +215,7 @@ pub(crate) fn compare_with_tables(
         provider_label,
         family_directory,
         variant,
-        Format::HuggingFace,
+        format,
         family,
         (
             |_: &mut ProductionLoadedModel| {

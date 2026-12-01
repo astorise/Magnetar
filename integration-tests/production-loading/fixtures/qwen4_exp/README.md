@@ -66,3 +66,16 @@ optimized CPU Provider 4.5e-6, 1.9e-6, 2.6e-6, 1.8e-6 and 4.5e-6.
 ## A table too large to check in (`big`)
 
 `make_tiny_qwen4_exp.py <dir> big [ngram_vocab_size_base]` makes the `ple` bundle again with a table of millions of rows of 32 values (`ple_embed_dim` 512): 1.9 million rows and 245 MB with a base of 120000, which is under the Reference semantics' cap of 67 million elements, and 6.4 million rows and 820 MB with the default base of 400000, which is past it (only a table read by row can run it). They are not checked in. `qwen4_exp_reference_logits.py <dir> 12 <dir>/reference.json <the prompt above>` gives their reference, and the ignored test `an_ngram_table_read_by_row_is_measured_against_one_staged_whole` runs them (`MAGNETAR_QWEN4_EXP_MID_PLE`, `MAGNETAR_QWEN4_EXP_BIG_PLE`), matching `transformers` every time.
+
+## The same model as a GGUF file in the export's conventions (`gguf`)
+
+`gguf/` holds `model.gguf` and its `reference.json`: a `qwen4exp` GGUF file laid out like the ISTA-DASLab export of Qwen3.8-Flash-Next (`support-qwen38-flash-next`, design D9 and D10), and the logits `transformers` computes on the Hugging Face bundle it was made from. The bundle (`make_tiny_qwen4_exp.py ... gguf`: the `sigmoid` gate and the `ple` n-gram embedding together, other weights) is not checked in.
+
+`make_qwen4_exp_gguf.py` writes what llama.cpp's converter writes: its tensor names and keys, the tensors in `[out, in]` order with the experts stacked, and the three changes of value the loader undoes: the gated-delta layers' value heads in the **tiled** order in every per-head tensor and in the output matrix's columns, `ssm_a` as `-exp(A_log)`, and every zero-centered norm stored as `1 + w`. The n-gram table is one `F32` tensor outside the blocks (the real one is `IQ4_NL`, 28.8 GB, in the second file of a split set), and the file carries the three hash arrays the export carries plus the three keys it lacks (`ple.vocab_size_base`, `ple.vocab_size_divisor`, `ple.seed`), since the tiny table is not the real one's size.
+
+    python make_tiny_qwen4_exp.py bundle gguf
+    python qwen4_exp_reference_logits.py bundle 12 gguf/reference.json 5 17 33 8 41 3 60 12 9 27 44 19 7 52 30 11 38 21
+    python make_qwen4_exp_gguf.py bundle gguf
+
+It generates `26 59 57 9 57 57 8 31 6 37 20 59` (every step's top-two margin at least 0.0063, at step 3). On the Reference CPU Provider the largest logit difference is 1.8e-6, and 2.6e-6 on the optimized one, and the table read by row (464 row reads: 29 token runs of 16 heads) gives the same logits. Each convention matters: declaring the heads grouped, leaving the norms as stored or leaving the decay as `-exp(A_log)` each fails `a_qwen4exp_gguf_in_the_exports_conventions_matches_transformers`.
+
