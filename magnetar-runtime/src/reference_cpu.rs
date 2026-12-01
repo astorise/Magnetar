@@ -1600,11 +1600,15 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
             OperatorFamily::Attention,
         ),
         baseline_advertisement("mamba2-mixer", OperatorFamily::LinearAlgebra),
-        // Honours `output_gate_type` (Qwen4-Exp's sigmoid gate).
+        // Honours `output_gate_type` (Qwen4-Exp's sigmoid gate) and
+        // `value_head_order` (the llama.cpp export's tiled value heads).
         with_features(
             "gated-delta-mixer",
             OperatorFamily::LinearAlgebra,
-            &[crate::operator::GATED_DELTA_SIGMOID_GATE_FEATURE],
+            &[
+                crate::operator::GATED_DELTA_SIGMOID_GATE_FEATURE,
+                crate::operator::GATED_DELTA_TILED_VALUE_HEADS_FEATURE,
+            ],
         ),
         baseline_advertisement("gated-residual", OperatorFamily::LinearAlgebra),
         baseline_advertisement("gated-residual-final", OperatorFamily::LinearAlgebra),

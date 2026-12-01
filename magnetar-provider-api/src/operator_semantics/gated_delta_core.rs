@@ -9,8 +9,40 @@ use std::{error::Error, fmt};
 const NORMALIZATION_EPSILON: f32 = 1e-6;
 const MAX_ELEMENTS: usize = 67_108_864;
 
-/// Dimensions for a single sequence. Value heads are grouped over key heads,
-/// matching the repeat-interleave mapping in the upstream implementation.
+/// Which key head a value head reads, when there are more value heads than
+/// key heads (`value_heads = key_heads * group`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ValueHeadOrder {
+    /// Consecutive value heads share a key head: value head `v` reads key
+    /// head `v / group`. The Hugging Face checkpoints' order, matching the
+    /// repeat-interleave mapping in the upstream implementation.
+    #[default]
+    Grouped,
+    /// The value heads repeat the key heads in turn: value head `v` reads
+    /// key head `v % key_heads`. The order llama.cpp's converter writes (it
+    /// reorders the value heads of every per-head tensor this way) and
+    /// Strata reads.
+    Tiled,
+}
+
+impl ValueHeadOrder {
+    /// The value heads reading key head `key_head`, in increasing order.
+    pub fn value_heads(
+        self,
+        key_head: usize,
+        key_heads: usize,
+        value_heads: usize,
+    ) -> impl Iterator<Item = usize> {
+        let group = value_heads / key_heads;
+        (0..group).map(move |copy| match self {
+            Self::Grouped => key_head * group + copy,
+            Self::Tiled => copy * key_heads + key_head,
+        })
+    }
+}
+
+/// Dimensions for a single sequence. Value heads share the key heads in the
+/// given [`ValueHeadOrder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeltaDimensions {
     pub tokens: usize,
@@ -18,6 +50,7 @@ pub struct DeltaDimensions {
     pub value_heads: usize,
     pub key_dim: usize,
     pub value_dim: usize,
+    pub value_head_order: ValueHeadOrder,
 }
 
 /// All values use contiguous, row-major f32 storage.
@@ -98,7 +131,6 @@ pub fn gated_delta_f32(
         None => vec![0.0; state_len.expect("checked above")],
     };
     let mut output = vec![0.0; value_len.expect("checked above")];
-    let group = dims.value_heads / dims.key_heads;
     let q_scale = (dims.key_dim as f32).sqrt().recip();
     for token in 0..dims.tokens {
         for key_head in 0..dims.key_heads {
@@ -118,7 +150,10 @@ pub fn gated_delta_f32(
             {
                 return Err(DeltaError::NonFiniteValue);
             }
-            for value_head in (key_head * group)..((key_head + 1) * group) {
+            for value_head in
+                dims.value_head_order
+                    .value_heads(key_head, dims.key_heads, dims.value_heads)
+            {
                 let gate_index = token * dims.value_heads + value_head;
                 let decay = inputs.log_decay[gate_index].exp();
                 let beta = inputs.beta[gate_index];

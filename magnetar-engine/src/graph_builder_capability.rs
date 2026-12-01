@@ -70,6 +70,8 @@ pub struct SessionContext {
 
 struct Session {
     context: SessionContext,
+    /// See [`GraphBuilderCapability::set_node_attribute_defaults`].
+    node_attribute_defaults: BTreeMap<String, Vec<(String, OperatorAttributeValue)>>,
     graph: Option<ExecutionGraph>,
     finished: BTreeMap<String, ExecutionGraph>,
     next_handle: u64,
@@ -107,6 +109,23 @@ impl GraphBuilderCapability {
         Self::default()
     }
 
+    /// Attributes the Runtime puts on every node of an operator the
+    /// Component builds in `instance_key`'s session, where the Component did
+    /// not set them: properties of the checkpoint the Runtime knows and the
+    /// Component's graph does not carry (the order of the value heads a
+    /// llama.cpp export's linear-attention layers were written in, for
+    /// instance). Keyed by operator name; call after
+    /// [`Self::prepare_session`], which clears them.
+    pub fn set_node_attribute_defaults(
+        &self,
+        instance_key: &str,
+        defaults: BTreeMap<String, Vec<(String, OperatorAttributeValue)>>,
+    ) {
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(instance_key) {
+            session.node_attribute_defaults = defaults;
+        }
+    }
+
     /// Stages `context` for `instance_key` before the caller invokes the
     /// Component's `build-prefill-graph`/`build-decode-graph` export --
     /// the Component's own `begin-graph`/`declare-input`/... calls, which
@@ -121,6 +140,7 @@ impl GraphBuilderCapability {
             instance_key.to_string(),
             Session {
                 context,
+                node_attribute_defaults: BTreeMap::new(),
                 graph: None,
                 finished: BTreeMap::new(),
                 next_handle: 0,
@@ -989,6 +1009,11 @@ impl GraphBuilderCapability {
             .get(instance_key)
             .map(|session| session.context.compatibility_key.clone())
             .unwrap_or_default();
+        let defaults = sessions
+            .get(instance_key)
+            .and_then(|session| session.node_attribute_defaults.get(&operator))
+            .cloned()
+            .unwrap_or_default();
         let graph = active_graph(&mut sessions, instance_key)?;
         for input in &inputs {
             if !graph.edges.contains_key(&TensorEdgeId::new(input.as_str())) {
@@ -1036,8 +1061,14 @@ impl GraphBuilderCapability {
         for output in &output_edge_ids {
             node = node.with_output(output.clone());
         }
+        let given: BTreeSet<String> = attributes.iter().map(|(name, _)| name.clone()).collect();
         for (name, value) in attributes {
             node = node.with_attribute(name, value);
+        }
+        for (name, value) in defaults {
+            if !given.contains(&name) {
+                node = node.with_attribute(name, value);
+            }
         }
         let output_edges: Vec<_> = output_edge_ids
             .iter()

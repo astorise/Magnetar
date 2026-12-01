@@ -402,6 +402,28 @@ fn decoder_extensions_validate_against_the_architecture() {
     refused(|extensions| extensions.token_selection.as_mut().unwrap().key_heads = 2);
     refused(|extensions| extensions.token_selection.as_mut().unwrap().budget = 30);
     refused(|extensions| extensions.token_selection.as_mut().unwrap().compress_ratio = 0);
+    // Tiled value heads (a checkpoint's layout, not a declared form) need
+    // linear-attention layers to apply to.
+    refused(|extensions| extensions.tiled_value_heads = true);
+    let mut tiled = valid.clone();
+    tiled.linear_attention = Some(LinearAttentionConfig {
+        layers: vec![true, false, true, false],
+        key_heads: 2,
+        value_heads: 6,
+        key_head_dim: 16,
+        value_head_dim: 8,
+        conv_kernel: 4,
+    });
+    tiled.decoder_extensions.tiled_value_heads = true;
+    tiled.validate().unwrap();
+    assert!(
+        !DecoderExtensions {
+            tiled_value_heads: true,
+            ..Default::default()
+        }
+        .is_declared(),
+        "a Component is not asked to read it"
+    );
 }
 
 #[test]

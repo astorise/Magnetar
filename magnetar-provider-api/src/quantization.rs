@@ -76,6 +76,22 @@ pub const IQ3_XXS_BLOCK_BYTES: u64 = 98;
 #[doc(hidden)]
 pub const IQ3_S_BLOCK_BYTES: u64 = 110;
 
+/// `block_iq1_m`: `32 (qs) + 16 (qh) + 8 (scales) = 56` bytes for 256 values.
+#[doc(hidden)]
+pub const IQ1_M_BLOCK_BYTES: u64 = 56;
+
+/// `IQ1S_DELTA`: the offset a 1-bit-grid group's sign bit adds or subtracts.
+const IQ1S_DELTA: f32 = 0.125;
+
+/// Strata's `block_q2_0` (GGML type 42): 64 values in 18 bytes -- an `f16`
+/// `d`, then 16 bytes of 2-bit codes, value `j` in byte `j / 4` at bit
+/// `2 * (j % 4)`; `value = d * (code - 1)`.
+#[doc(hidden)]
+pub const Q2_0_BLOCK_ELEMENTS: u64 = 64;
+
+#[doc(hidden)]
+pub const Q2_0_BLOCK_BYTES: u64 = 18;
+
 /// `kvalues_iq4nl`: the non-linear values the `IQ4_NL`/`IQ4_XS` 4-bit
 /// indices select.
 pub const IQ4_NL_VALUES: [i8; 16] = [
@@ -466,6 +482,85 @@ pub fn dequantize_iq3_s(raw: &[u8]) -> Vec<f32> {
                 let grid = u64::from(low) | (u64::from(high) << 32);
                 push_signed_grid(db, grid, block[74 + 4 * ib + l], &mut out);
             }
+        }
+    }
+    out
+}
+
+/// Dequantizes `block_iq1_m` super-blocks (`raw.len()` a multiple of 56
+/// bytes), porting `ggml-quants.c`'s `dequantize_row_iq1_m`. The `f16`
+/// scale is split over the four top nibbles of the block's `u16` scale
+/// words; each 32-value sub-block has two 3-bit scales (`d * (2 s + 1)`,
+/// one per 16 values) and four 8-value groups, each an 11-bit index (`qs`
+/// byte plus three bits of `qh`) into [`iq_grids::IQ1S_GRID`] and a sign bit
+/// choosing `+-0.125` added to every grid value.
+#[doc(hidden)]
+pub fn dequantize_iq1_m(raw: &[u8]) -> Vec<f32> {
+    let mut out =
+        Vec::with_capacity(raw.len() / IQ1_M_BLOCK_BYTES as usize * QK_BLOCK_ELEMENTS as usize);
+    for block in raw.as_chunks::<{ IQ1_M_BLOCK_BYTES as usize }>().0 {
+        let (qs, rest) = block.split_at(32);
+        let (qh, scales) = rest.split_at(16);
+        let word = |i: usize| u16::from_le_bytes([scales[2 * i], scales[2 * i + 1]]);
+        let d_bits = (word(0) >> 12)
+            | ((word(1) >> 8) & 0x00f0)
+            | ((word(2) >> 4) & 0x0f00)
+            | (word(3) & 0xf000);
+        let d = f16_to_f32(d_bits);
+        for ib in 0..8 {
+            let scale_word = word(ib / 2) >> (6 * (ib % 2));
+            let dl = [
+                d * f32::from(2 * (scale_word & 7) + 1),
+                d * f32::from(2 * ((scale_word >> 3) & 7) + 1),
+            ];
+            let qs = &qs[4 * ib..4 * ib + 4];
+            let qh = &qh[2 * ib..2 * ib + 2];
+            let index = [
+                u16::from(qs[0]) | ((u16::from(qh[0]) << 8) & 0x700),
+                u16::from(qs[1]) | ((u16::from(qh[0]) << 4) & 0x700),
+                u16::from(qs[2]) | ((u16::from(qh[1]) << 8) & 0x700),
+                u16::from(qs[3]) | ((u16::from(qh[1]) << 4) & 0x700),
+            ];
+            let delta = [
+                iq1s_delta(qh[0] & 0x08),
+                iq1s_delta(qh[0] & 0x80),
+                iq1s_delta(qh[1] & 0x08),
+                iq1s_delta(qh[1] & 0x80),
+            ];
+            for l in 0..4 {
+                let grid = iq_grids::IQ1S_GRID[usize::from(index[l])];
+                for j in 0..8 {
+                    let value = f32::from((grid >> (8 * j)) as u8 as i8);
+                    out.push(dl[l / 2] * (value + delta[l]));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn iq1s_delta(sign_bit: u8) -> f32 {
+    if sign_bit == 0 {
+        IQ1S_DELTA
+    } else {
+        -IQ1S_DELTA
+    }
+}
+
+/// Dequantizes Strata `block_q2_0` blocks (`raw.len()` a multiple of 18
+/// bytes): `value = d * (code - 1)` for the 2-bit codes `0..=3`, value `j`
+/// of a block in byte `2 + j / 4` at bit `2 * (j % 4)`. It is `Q4_0` with
+/// the codes stored in two bits: a block is exactly two `Q4_0` blocks with
+/// nibble `code + 7`.
+#[doc(hidden)]
+pub fn dequantize_q2_0(raw: &[u8]) -> Vec<f32> {
+    let mut out =
+        Vec::with_capacity(raw.len() / Q2_0_BLOCK_BYTES as usize * Q2_0_BLOCK_ELEMENTS as usize);
+    for block in raw.as_chunks::<{ Q2_0_BLOCK_BYTES as usize }>().0 {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for j in 0..Q2_0_BLOCK_ELEMENTS as usize {
+            let code = (block[2 + j / 4] >> (2 * (j % 4))) & 3;
+            out.push(d * (f32::from(code) - 1.0));
         }
     }
     out

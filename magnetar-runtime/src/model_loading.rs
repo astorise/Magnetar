@@ -1079,12 +1079,14 @@ fn expected_storage_bytes(
         ModelDType::Iq2S => block_based(QK_BLOCK_ELEMENTS, IQ2_S_BLOCK_BYTES, "IQ2_S"),
         ModelDType::Iq3Xxs => block_based(QK_BLOCK_ELEMENTS, IQ3_XXS_BLOCK_BYTES, "IQ3_XXS"),
         ModelDType::Iq3S => block_based(QK_BLOCK_ELEMENTS, IQ3_S_BLOCK_BYTES, "IQ3_S"),
+        ModelDType::Iq1M => block_based(QK_BLOCK_ELEMENTS, IQ1_M_BLOCK_BYTES, "IQ1_M"),
+        ModelDType::Q2 => block_based(Q2_0_BLOCK_ELEMENTS, Q2_0_BLOCK_BYTES, "Q2_0"),
         other => Err(ModelLoadingError::new(
             ModelLoadingErrorCode::StorageDTypeUnsupported,
             Some(ModelLoadingPhase::MaterializeWeights),
             format!(
                 "tensor '{}' declares unsupported storage dtype {other:?} (only F32, F16, BF16, \
-                 Q8_0, the k-quants and the IQ2, IQ3 and IQ4 i-quants are supported)",
+                 Q8_0, Q2_0, the k-quants and the IQ1, IQ2, IQ3 and IQ4 i-quants are supported)",
                 tensor.name
             ),
         )),
@@ -1271,6 +1273,8 @@ pub fn tensor_from_raw_bytes(
         ModelDType::Iq2S => dequantize_iq2_s(raw),
         ModelDType::Iq3Xxs => dequantize_iq3_xxs(raw),
         ModelDType::Iq3S => dequantize_iq3_s(raw),
+        ModelDType::Iq1M => dequantize_iq1_m(raw),
+        ModelDType::Q2 => dequantize_q2_0(raw),
         other => {
             return Err(ModelLoadingError::new(
                 ModelLoadingErrorCode::StorageDTypeUnsupported,
@@ -1383,6 +1387,8 @@ pub fn packed_weight_format(
         ModelDType::Iq2S => crate::packed_weight::PackedWeightFormat::Iq2S,
         ModelDType::Iq3Xxs => crate::packed_weight::PackedWeightFormat::Iq3Xxs,
         ModelDType::Iq3S => crate::packed_weight::PackedWeightFormat::Iq3S,
+        ModelDType::Iq1M => crate::packed_weight::PackedWeightFormat::Iq1M,
+        ModelDType::Q2 => crate::packed_weight::PackedWeightFormat::Q2_0,
         _ => return Ok(None),
     };
     let [rows, cols] = tensor.shape.as_slice() else {
