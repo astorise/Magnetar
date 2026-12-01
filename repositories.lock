@@ -23,7 +23,7 @@ formats/gguf https://github.com/astorise/Magnetar-format-GGUF 8216733c0c0dca313c
 formats/safetensors https://github.com/astorise/Magnetar-format-safetensors c09ab532abb1c7dabe7ad558ca0ee46c15edd298
 loaders/gguf https://github.com/astorise/Magnetar-loader-GGUF eb2cb6f4792fe7fcfe1f4b79ae0efcc0386285c0
 loaders/huggingface https://github.com/astorise/Magnetar-loader-HuggingFace c99e439a407c2334f423d6d73ad24a19db2c5b52
-providers/cpu https://github.com/astorise/Magnetar-provider-CPU 1afdeba3300a15129bfe88ad791bf83b7ee0ba47
+providers/cpu https://github.com/astorise/Magnetar-provider-CPU dff7bfe62ec5c6065b4b3bce320ca20cc81e9ef4
 providers/cuda https://github.com/astorise/Magnetar-provider-CUDA c408b33c410a47e06f6d087030bb48d93f705f2a
 providers/metal https://github.com/astorise/Magnetar-provider-Metal bc405e565b91da2e9d1dc4710d4b4aa85f747897
 providers/openvino https://github.com/astorise/Magnetar-provider-OpenVINO 7f85b1cfe7ddd18fda70dabeaa2803e734df428d

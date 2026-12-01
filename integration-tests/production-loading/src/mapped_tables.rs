@@ -41,7 +41,7 @@ enum Mode {
     Refusing,
 }
 
-/// `inner`, with every tensor whose name ends in `suffix` treated as `mode`
+/// `inner`, with every tensor whose name contains `suffix` treated as `mode`
 /// says.
 pub(crate) struct MappedTables {
     inner: Arc<dyn ProductionArtifactPayloadSource>,
@@ -132,7 +132,7 @@ impl ProductionArtifactPayloadSource for MappedTables {
         &self,
         range: &ProductionPayloadRange,
     ) -> Result<Vec<u8>, ProductionIngestionError> {
-        if range.identity.ends_with(self.suffix) {
+        if range.identity.contains(self.suffix) {
             self.usage
                 .read_whole
                 .lock()
@@ -146,7 +146,7 @@ impl ProductionArtifactPayloadSource for MappedTables {
         &self,
         range: &ProductionPayloadRange,
     ) -> Result<Option<Arc<dyn MappedPayload>>, ProductionIngestionError> {
-        if !range.identity.ends_with(self.suffix) {
+        if !range.identity.contains(self.suffix) {
             return self.inner.map_payload(range);
         }
         match self.mode {
