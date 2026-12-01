@@ -131,6 +131,21 @@ impl ExpertTable {
         self.bytes.prefetch(&spans);
     }
 
+    /// The whole table as one packed matrix of `experts * rows_per_expert`
+    /// rows, read in full: what staging the stacked tensor would have held,
+    /// for a Kernel that does not read experts by expert.
+    pub fn whole(&self) -> Result<PackedWeight, String> {
+        let mut bytes = vec![0u8; self.bytes.len() as usize];
+        self.bytes.read_at(0, &mut bytes)?;
+        PackedWeight::new(
+            self.format,
+            self.experts * self.rows_per_expert,
+            self.stored_cols,
+            true,
+            bytes,
+        )
+    }
+
     /// Expert `expert`'s matrix, read from the table, in the transposed
     /// packed layout a projection weight has (its logical shape is
     /// `[stored_cols, rows_per_expert]`).

@@ -59,6 +59,17 @@ fn an_expert_is_its_own_contiguous_range() {
 }
 
 #[test]
+fn the_whole_table_is_the_experts_stacked_in_order() {
+    let (table, memory) = table();
+    let whole = table.whole().unwrap();
+    assert_eq!(whole.bytes(), memory.bytes.as_slice());
+    assert_eq!(whole.format(), PackedWeightFormat::Q4_0);
+    // The stored rows are every expert's output rows; logically `[in, out]`.
+    assert_eq!(whole.logical_shape(), [64, 4 * 3]);
+    assert!(whole.transposed());
+}
+
+#[test]
 fn a_mapping_that_is_not_whole_experts_is_refused() {
     let (_, memory) = table();
     assert!(ExpertTable::new(memory.clone(), PackedWeightFormat::Q4_0, 5, 3, 64).is_err());
