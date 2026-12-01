@@ -5,7 +5,10 @@
 //! no Runtime session, does not load or authenticate checkpoint weights,
 //! and does not implement a complete Qwen3.5 model or a portable graph.
 
-use super::gated_delta_core::{DeltaDimensions, DeltaInputs, ValueHeadOrder, gated_delta_f32};
+use super::gated_delta_core::{
+    DeltaDimensions, DeltaInputs, TaskRunner, ValueHeadOrder, gated_delta_f32_across,
+    run_in_sequence,
+};
 use std::{error::Error, fmt};
 
 const MAX_ELEMENTS: usize = 67_108_864;
@@ -237,6 +240,27 @@ pub fn mixer_recurrence_f32(
     weights: MixerGateWeights<'_>,
     initial: Option<MixerState<'_>>,
 ) -> Result<MixerRecurrence, MixerError> {
+    mixer_recurrence_f32_across(
+        config,
+        tokens,
+        projections,
+        weights,
+        initial,
+        &run_in_sequence,
+    )
+}
+
+/// [`mixer_recurrence_f32`] with the recurrence's value heads run by `run`
+/// (see [`TaskRunner`]): the same values bit for bit, on as many threads as
+/// the runner has.
+pub fn mixer_recurrence_f32_across(
+    config: MixerConfig,
+    tokens: usize,
+    projections: MixerProjections<'_>,
+    weights: MixerGateWeights<'_>,
+    initial: Option<MixerState<'_>>,
+    run: TaskRunner<'_>,
+) -> Result<MixerRecurrence, MixerError> {
     let invalid = || MixerError::InvalidDimensions;
     let key_width = config
         .key_heads
@@ -333,7 +357,7 @@ pub fn mixer_recurrence_f32(
             beta.push(sigmoid(b[head]));
         }
     }
-    let recurrent = gated_delta_f32(
+    let recurrent = gated_delta_f32_across(
         DeltaDimensions {
             tokens,
             key_heads: config.key_heads,
@@ -350,6 +374,7 @@ pub fn mixer_recurrence_f32(
             beta: &beta,
             initial_state: initial.as_ref().map(|state| state.recurrent),
         },
+        run,
     )
     .map_err(|_| MixerError::NonFiniteValue)?;
     let gates = projections.z;
