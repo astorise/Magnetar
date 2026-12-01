@@ -5,7 +5,8 @@
 //!   bytes the loader's source reads, so the Runtime holds no copy of a table
 //!   and reads only the rows a step names;
 //! - `observing`: the loader's own source answers (its real file mapping),
-//!   and this one only records what was mapped and what was read whole;
+//!   and this one only records what was mapped and what was read whole, and
+//!   counts the reads and bytes the mapping serves;
 //! - `refusing`: the tables cannot be mapped, so the Runtime reads and stages
 //!   them whole, as it does for every other weight: the dense baseline.
 
@@ -99,6 +100,36 @@ struct MemoryMapping {
     usage: Arc<TableUse>,
 }
 
+/// The loader's own mapping, counted.
+#[derive(Debug)]
+struct CountedMapping {
+    inner: Arc<dyn MappedPayload>,
+    usage: Arc<TableUse>,
+}
+
+impl MappedPayload for CountedMapping {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), ProductionIngestionError> {
+        self.inner.read_at(offset, out)?;
+        self.usage.reads.fetch_add(1, Ordering::Relaxed);
+        self.usage
+            .bytes_read
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn prefetch(&self, spans: &[(u64, u64)]) {
+        self.usage.prefetches.fetch_add(1, Ordering::Relaxed);
+        self.usage
+            .prefetched_spans
+            .fetch_add(spans.len() as u64, Ordering::Relaxed);
+        self.inner.prefetch(spans);
+    }
+}
+
 impl MappedPayload for MemoryMapping {
     fn len(&self) -> u64 {
         self.bytes.len() as u64
@@ -153,14 +184,17 @@ impl ProductionArtifactPayloadSource for MappedTables {
             Mode::Refusing => Ok(None),
             Mode::Observing => {
                 let mapping = self.inner.map_payload(range)?;
-                if mapping.is_some() {
+                Ok(mapping.map(|inner| {
                     self.usage
                         .mapped
                         .lock()
                         .unwrap()
                         .push(range.identity.clone());
-                }
-                Ok(mapping)
+                    Arc::new(CountedMapping {
+                        inner,
+                        usage: Arc::clone(&self.usage),
+                    }) as Arc<dyn MappedPayload>
+                }))
             }
             Mode::Mapping => {
                 self.usage
