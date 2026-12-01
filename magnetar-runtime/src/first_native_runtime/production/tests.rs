@@ -1424,6 +1424,42 @@ fn the_row_addressed_tables_are_the_ngram_tables_of_the_declared_layers() {
     );
 }
 
+/// `support-qwen38-flash-next`, design D11: the tensors offered as expert
+/// tables are the three projections of the routed experts of every layer that
+/// has them, each with the number of experts it stacks.
+#[test]
+fn the_expert_tables_are_the_routed_experts_projections_of_the_moe_layers() {
+    assert!(expert_tables(None).is_empty());
+    let mut config = crate::ModelArchitectureConfig {
+        num_hidden_layers: 3,
+        ..Default::default()
+    };
+    assert!(expert_tables(Some(&config)).is_empty(), "a dense model");
+    config.mixture_of_experts = Some(crate::MixtureOfExpertsConfig {
+        experts: 8,
+        experts_per_token: 2,
+        expert_intermediate_size: 4,
+        shared_expert_intermediate_size: None,
+        normalize_top_k: true,
+    });
+    let every_layer = expert_tables(Some(&config));
+    assert_eq!(every_layer.len(), 9);
+    assert!(every_layer.values().all(|experts| *experts == 8));
+    assert!(every_layer.contains_key("layers.2.moe.experts_down_proj"));
+    config.moe_layers = Some(vec![false, true, false]);
+    assert_eq!(
+        expert_tables(Some(&config))
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            "layers.1.moe.experts_down_proj",
+            "layers.1.moe.experts_gate_proj",
+            "layers.1.moe.experts_up_proj"
+        ]
+    );
+}
+
 #[test]
 fn qwen4_exp_residual_streams_and_indexer_derive_their_weight_shapes() {
     let config = ModelArchitectureConfig {

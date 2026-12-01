@@ -203,8 +203,56 @@ pub fn stream_materialize_model_instance_weights_with_row_tables(
     payload_source: &dyn ProductionArtifactPayloadSource,
     row_addressed: &BTreeSet<String>,
 ) -> Result<(), InferenceApiError> {
+    stream_materialize_model_instance_weights_with_tables(
+        runtime,
+        instance,
+        artifact_owner,
+        tensors,
+        payload_source,
+        row_addressed,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`stream_materialize_model_instance_weights_with_row_tables`], also
+/// offering the tensors named in `expert_tables` (name to the number of
+/// experts it stacks) to the Provider as expert tables instead of staging
+/// them (`support-qwen38-flash-next`, design D11): a Provider that reads
+/// experts from a table keeps the artifact's mapping; any other, or a source
+/// that cannot map, stages the tensor whole as usual.
+pub fn stream_materialize_model_instance_weights_with_tables(
+    runtime: &mut Runtime,
+    instance: &ModelInstanceId,
+    artifact_owner: &str,
+    tensors: &[ModelTensorMetadata],
+    payload_source: &dyn ProductionArtifactPayloadSource,
+    row_addressed: &BTreeSet<String>,
+    expert_tables: &BTreeMap<String, u64>,
+) -> Result<(), InferenceApiError> {
     let mut transaction = WeightMaterializationTransaction::begin(runtime, instance)?;
     for tensor in tensors {
+        if let Some(&experts) = expert_tables.get(&tensor.name) {
+            match stage_expert_table(
+                &mut transaction,
+                runtime,
+                instance,
+                artifact_owner,
+                tensor,
+                experts,
+                payload_source,
+            ) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    transaction.abort(runtime);
+                    if let Ok(model_instance) = runtime.model_instances_mut().instance_mut(instance)
+                    {
+                        let _ = model_instance.transition_to(ModelInstanceLifecycleState::Failed);
+                    }
+                    return Err(error);
+                }
+            }
+        }
         if row_addressed.contains(&tensor.name) {
             match stage_row_table(&mut transaction, tensor, payload_source) {
                 Ok(true) => continue,
@@ -277,6 +325,111 @@ pub(super) fn stream_stage_tensor(
         artifact_owner,
         &tensor.name,
         &host_tensor,
+    )
+}
+
+/// The bytes the Memory Manager accounts for an expert table: it holds no
+/// weight bytes (the Provider reads experts from the artifact's mapping), but
+/// an allocation cannot be empty, so one page stands for its descriptor.
+const EXPERT_TABLE_ACCOUNTED_BYTES: u64 = 4096;
+
+/// The mapping of an artifact's tensor, as an [`ExpertBytes`] a Provider reads
+/// experts from.
+#[derive(Debug)]
+struct MappedExpertBytes(Arc<dyn crate::MappedPayload>);
+
+impl magnetar_provider_api::ExpertBytes for MappedExpertBytes {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        self.0
+            .read_at(offset, out)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn prefetch(&self, spans: &[(u64, u64)]) {
+        self.0.prefetch(spans);
+    }
+}
+
+/// Registers `tensor`, one projection of a layer's `experts` routed experts,
+/// as an expert table on the Provider (design D11): `Ok(true)` when the
+/// Provider reads experts from tables and the source mapped the tensor,
+/// `Ok(false)` when either cannot (the caller stages the tensor whole, as
+/// before). The Provider is asked first, so a Provider that stages whole never
+/// makes the loader map and hash 36 GB.
+fn stage_expert_table(
+    transaction: &mut WeightMaterializationTransaction,
+    runtime: &mut Runtime,
+    instance: &ModelInstanceId,
+    artifact_owner: &str,
+    tensor: &ModelTensorMetadata,
+    experts: u64,
+    payload_source: &dyn ProductionArtifactPayloadSource,
+) -> Result<bool, InferenceApiError> {
+    let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
+    if !transaction.executor.reads_expert_tables() {
+        return Ok(false);
+    }
+    let (Some(format), Some(offset), Some(length)) = (
+        crate::model_loading::packed_weight_format(tensor)
+            .map_err(|error| failed(error.to_string()))?,
+        tensor.offset_bytes,
+        tensor.size_bytes,
+    ) else {
+        return Ok(false);
+    };
+    // A projection stored transposed: the logical `[in, experts * out]` is
+    // `experts * out` stored rows of `in` values, an expert's `out` rows
+    // contiguous.
+    let ([inner, stacked], true) = (
+        tensor.shape.as_slice(),
+        tensor.layout.as_deref() == Some(crate::packed_weight::TRANSPOSED_STORAGE_LAYOUT),
+    ) else {
+        return Ok(false);
+    };
+    if experts == 0 || !stacked.is_multiple_of(experts) {
+        return Err(failed(format!(
+            "expert tensor '{}' has {stacked} stored rows for {experts} experts",
+            tensor.name
+        )));
+    }
+    let range = ProductionPayloadRange {
+        identity: tensor.name.clone(),
+        offset,
+        length,
+        digest: tensor.digest.clone(),
+    };
+    let Some(mapped) = payload_source.map_payload(&range).map_err(|error| {
+        failed(format!(
+            "expert tensor '{}' could not be mapped: {error:?}",
+            tensor.name
+        ))
+    })?
+    else {
+        return Ok(false);
+    };
+    let table = magnetar_provider_api::ExpertTable::new(
+        Arc::new(MappedExpertBytes(mapped)),
+        format,
+        experts,
+        stacked / experts,
+        *inner,
+    )
+    .map_err(|reason| failed(format!("expert tensor '{}': {reason}", tensor.name)))?;
+    transaction.admit_and_write(
+        runtime,
+        instance,
+        artifact_owner,
+        &tensor.name,
+        EXPERT_TABLE_ACCOUNTED_BYTES,
+        |executor, resource_id| {
+            executor
+                .write_expert_table(resource_id, table)
+                .map(|written| written == magnetar_provider_api::ExpertTableWrite::Stored)
+        },
     )
 }
 

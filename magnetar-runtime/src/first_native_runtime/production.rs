@@ -862,13 +862,14 @@ pub fn load_production_model_instance_for_provider(
         architecture_implementation,
         ResourceAffinity::new(FallbackClass::Transparent).with_provider(provider_binding.clone()),
     )?;
-    stream_materialize_model_instance_weights_with_row_tables(
+    stream_materialize_model_instance_weights_with_tables(
         runtime,
         &instance,
         manifest.id.name.as_str(),
         &manifest.tensors,
         payload_source,
         &row_addressed_tables(manifest.architecture_config.as_ref()),
+        &expert_tables(manifest.architecture_config.as_ref()),
     )?;
     Ok(instance)
 }
@@ -891,6 +892,38 @@ pub fn row_addressed_tables(
         .enumerate()
         .filter(|(_, has_embedding)| **has_embedding)
         .map(|(layer, _)| format!("layers.{layer}.ple.table"))
+        .collect()
+}
+
+/// The tensors a model's artifact offers its Provider as expert tables
+/// instead of staging (`support-qwen38-flash-next`, design D11), with the
+/// number of experts each stacks: the gate, up and down projections of every
+/// layer's routed experts. A Provider that reads experts from tables, and a
+/// source that maps, keep them in the artifact; any other stages them whole.
+pub fn expert_tables(
+    config: Option<&crate::ModelArchitectureConfig>,
+) -> std::collections::BTreeMap<String, u64> {
+    let Some((config, moe)) = config.and_then(|config| {
+        config
+            .mixture_of_experts
+            .as_ref()
+            .map(|moe| (config, u64::from(moe.experts)))
+    }) else {
+        return std::collections::BTreeMap::new();
+    };
+    (0..config.num_hidden_layers as usize)
+        .filter(|layer| {
+            config
+                .moe_layers
+                .as_ref()
+                .is_none_or(|routed| routed.get(*layer).copied().unwrap_or(true))
+        })
+        .flat_map(|layer| {
+            ["gate", "up", "down"]
+                .into_iter()
+                .map(move |projection| format!("layers.{layer}.moe.experts_{projection}_proj"))
+        })
+        .map(|name| (name, moe))
         .collect()
 }
 
@@ -954,13 +987,14 @@ pub fn load_production_model_instance_segment_for_provider(
         architecture_implementation,
         ResourceAffinity::new(FallbackClass::Transparent).with_provider(provider_binding.clone()),
     )?;
-    stream_materialize_model_instance_weights_with_row_tables(
+    stream_materialize_model_instance_weights_with_tables(
         runtime,
         &instance,
         segment_manifest.id.name.as_str(),
         &segment_manifest.tensors,
         payload_source,
         &row_addressed_tables(segment_manifest.architecture_config.as_ref()),
+        &expert_tables(segment_manifest.architecture_config.as_ref()),
     )?;
     Ok(instance)
 }
