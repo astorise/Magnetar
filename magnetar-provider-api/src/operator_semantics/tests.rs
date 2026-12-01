@@ -350,10 +350,10 @@ fn column_by_column_gated_delta(
     (output, state)
 }
 
-fn gated_delta_case(
-    dims: gated_delta_core::DeltaDimensions,
-    seed: u64,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+/// Inputs of a gated-delta chunk: query, key, value, log decay, beta, state.
+type GatedDeltaCase = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
+fn gated_delta_case(dims: gated_delta_core::DeltaDimensions, seed: u64) -> GatedDeltaCase {
     let values = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
         tensor(1, len as u64, seed)
             .data
