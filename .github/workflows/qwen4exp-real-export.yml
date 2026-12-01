@@ -27,6 +27,14 @@ on:
         description: How many tokens to generate.
         required: false
         default: "8"
+      scaling:
+        description: >-
+          After the cold and the warm pass, reload the model with each of these
+          configurations and compare its logits: a thread count, `f` after it
+          for f32 activations instead of int8 (`3f,2f,1f`), an entry twice for a
+          second reload. The job's CPU quota is 3 threads. Empty runs none.
+        required: false
+        default: ""
 
 # Its own group: the daily GPU smoke run must not be queued behind or replaced
 # by this one.
@@ -155,11 +163,7 @@ jobs:
         env:
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
-          # After the cold and the warm pass, the warm prompt again on a model
-          # reloaded with each of these configurations (the job's CPU quota is
-          # 3 threads): a thread count, `f` for f32 activations instead of
-          # int8, a configuration twice for a second reload of it.
-          MAGNETAR_QWEN4EXP_SCALING_THREADS: "3f,2f,1f"
+          MAGNETAR_QWEN4EXP_SCALING_THREADS: ${{ inputs.scaling }}
         shell: bash
         run: |
           set -o pipefail
