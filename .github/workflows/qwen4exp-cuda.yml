@@ -5,16 +5,13 @@ name: Qwen3.8-Flash-Next on CUDA
 # logits first; the real export (qwen4exp-real-export.yml's, on this
 # Provider) joins them when the experts can be read by it.
 #
-# It is manual: it needs the GPU runner. GitHub dispatches only a workflow on
-# the default branch, so until this one is merged, a push that changes this
-# very file on the branch that introduces it runs it (remove that trigger
-# when that is done).
+# It needs the GPU runner. GitHub dispatches only a workflow on the default
+# branch, so until this one is merged, every push to the branch that
+# introduces it runs it (remove that trigger when that is done).
 on:
   push:
     branches:
       - claude/cuda-qwen4exp
-    paths:
-      - .github/workflows/qwen4exp-cuda.yml
   workflow_dispatch:
 
 # Its own group: the daily GPU smoke run must not be queued behind or replaced
