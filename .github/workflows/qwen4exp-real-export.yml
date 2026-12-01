@@ -12,6 +12,14 @@ name: Qwen3.8-Flash-Next real export (CPU)
 # of RAM and the NVMe the 68 GB need (Strata's reference run, design.md); this
 # job does not use the GPUs. It is manual: a download of 68 GB is not a PR check.
 on:
+  # GitHub dispatches only a workflow that is on the default branch. Until this
+  # one is merged, a push that changes this very file on the branch that
+  # introduces it runs it (remove this trigger when that is done).
+  push:
+    branches:
+      - claude/expert-residency-cpu
+    paths:
+      - .github/workflows/qwen4exp-real-export.yml
   workflow_dispatch:
     inputs:
       prompt:
@@ -133,8 +141,8 @@ jobs:
       - name: Qwen3.8-Flash-Next IQ2_XS on the optimized CPU Provider
         timeout-minutes: 180
         env:
-          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt }}
-          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens }}
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash
         run: |
           set -o pipefail
