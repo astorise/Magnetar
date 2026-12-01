@@ -41,6 +41,7 @@ fn the_mixer_from_its_projections_equals_the_whole_mixer() {
         conv_kernel: 4,
         epsilon: 1e-6,
         output_gate: MixerOutputGate::Silu,
+        value_head_order: ValueHeadOrder::Grouped,
     };
     let (tokens, hidden, channels, value_width) = (3u64, 12u64, 48u64, 16u64);
     let mask = HostTensor::new([tokens], vec![1.0, 0.0, 1.0]).unwrap();
@@ -116,6 +117,7 @@ fn the_output_gate_activation_follows_output_gate_type() {
         conv_kernel: 4,
         epsilon: 1e-6,
         output_gate: MixerOutputGate::Silu,
+        value_head_order: ValueHeadOrder::Grouped,
     };
     let sigmoid_config = GatedDeltaMixer {
         output_gate: MixerOutputGate::Sigmoid,
@@ -213,4 +215,159 @@ fn the_output_gate_activation_follows_output_gate_type() {
         MixerOutputGate::Sigmoid
     );
     assert!(gated_delta_mixer_from_attributes(&attributes(Some("gelu"))).is_err());
+}
+
+/// The grouped index of the value head at tiled position `position`: tiled
+/// position `copy * key_heads + key_head` holds grouped head `key_head *
+/// group + copy`.
+fn grouped_head(position: usize, key_heads: usize, group: usize) -> usize {
+    (position % key_heads) * group + position / key_heads
+}
+
+/// `data` as `rows` blocks of `len` values from `first`, the head at tiled
+/// position `t` taking grouped head `grouped_head(t)`'s block.
+fn tile_blocks(data: &[f32], first: usize, len: usize, heads: usize, key_heads: usize) -> Vec<f32> {
+    let group = heads / key_heads;
+    let mut out = data.to_vec();
+    for position in 0..heads {
+        let from = first + grouped_head(position, key_heads, group) * len;
+        let to = first + position * len;
+        out[to..to + len].copy_from_slice(&data[from..from + len]);
+    }
+    out
+}
+
+/// A checkpoint whose value heads are in llama.cpp's tiled order, read with
+/// `value_head_order = "tiled"`, is the grouped checkpoint with its heads
+/// permuted: the same model. Every per-head tensor (projection rows,
+/// convolution channels, gate weights, states) and the output matrix's
+/// columns are permuted; the outputs agree, the states are the permuted
+/// states, and read as grouped the permuted checkpoint is a different model.
+#[test]
+fn tiled_value_heads_are_a_permuted_grouped_checkpoint() {
+    let (kh, vh, kd, vd, kernel) = (2usize, 6usize, 8usize, 4usize, 4usize);
+    let grouped_config = GatedDeltaMixer {
+        key_heads: kh,
+        value_heads: vh,
+        key_dim: kd,
+        value_dim: vd,
+        conv_kernel: kernel,
+        epsilon: 1e-6,
+        output_gate: MixerOutputGate::Sigmoid,
+        value_head_order: ValueHeadOrder::Grouped,
+    };
+    let tiled_config = GatedDeltaMixer {
+        value_head_order: ValueHeadOrder::Tiled,
+        ..grouped_config
+    };
+    let (tokens, hidden) = (3usize, 12usize);
+    let (channels, value_width) = (2 * kh * kd + vh * vd, vh * vd);
+    let grouped: Vec<HostTensor> = vec![
+        tensor(&[tokens as u64, hidden as u64], 1, 1.0),
+        tensor(&[channels as u64, kernel as u64], 2, 0.5),
+        tensor(&[vh as u64, kd as u64, vd as u64], 3, 0.2),
+        tensor(&[channels as u64, hidden as u64], 4, 0.3),
+        tensor(&[value_width as u64, hidden as u64], 5, 0.3),
+        tensor(&[vh as u64, hidden as u64], 6, 0.3),
+        tensor(&[vh as u64, hidden as u64], 7, 0.3),
+        tensor(&[channels as u64, kernel as u64], 8, 0.5),
+        tensor(&[vh as u64], 9, 0.5),
+        tensor(&[vh as u64], 10, 0.5),
+        tensor(&[vd as u64], 11, 0.2),
+        tensor(&[hidden as u64, value_width as u64], 12, 0.3),
+    ];
+    let v_rows = 2 * kh * kd;
+    let permuted = |data: &[f32], tensor: &HostTensor, first: usize, len: usize, heads: usize| {
+        HostTensor::new(
+            tensor.shape.clone(),
+            tile_blocks(data, first, len, heads, kh),
+        )
+        .unwrap()
+    };
+    let mut tiled = grouped.clone();
+    // Rows of the V channels (QKV's last `vh * vd` rows, the convolution's
+    // state and weight), of z, a and b; the per-head vectors.
+    tiled[1] = permuted(
+        &grouped[1].data,
+        &grouped[1],
+        v_rows * kernel,
+        vd * kernel,
+        vh,
+    );
+    tiled[2] = permuted(&grouped[2].data, &grouped[2], 0, kd * vd, vh);
+    tiled[3] = permuted(
+        &grouped[3].data,
+        &grouped[3],
+        v_rows * hidden,
+        vd * hidden,
+        vh,
+    );
+    tiled[4] = permuted(&grouped[4].data, &grouped[4], 0, vd * hidden, vh);
+    tiled[5] = permuted(&grouped[5].data, &grouped[5], 0, hidden, vh);
+    tiled[6] = permuted(&grouped[6].data, &grouped[6], 0, hidden, vh);
+    tiled[7] = permuted(
+        &grouped[7].data,
+        &grouped[7],
+        v_rows * kernel,
+        vd * kernel,
+        vh,
+    );
+    tiled[8] = permuted(&grouped[8].data, &grouped[8], 0, 1, vh);
+    tiled[9] = permuted(&grouped[9].data, &grouped[9], 0, 1, vh);
+    // The output matrix's columns, head by head, in every row.
+    let mut out_matrix = Vec::new();
+    for row in grouped[11].data.chunks_exact(value_width) {
+        out_matrix.extend(tile_blocks(row, 0, vd, vh, kh));
+    }
+    tiled[11] = HostTensor::new(grouped[11].shape.clone(), out_matrix).unwrap();
+
+    let reference = gated_delta_mixer(&grouped, grouped_config).unwrap();
+    let actual = gated_delta_mixer(&tiled, tiled_config).unwrap();
+    for (a, e) in actual[0].data.iter().zip(&reference[0].data) {
+        assert!(
+            (a - e).abs() <= 1e-5 * e.abs().max(1e-3),
+            "output {a} vs {e}"
+        );
+    }
+    assert_eq!(
+        actual[1].data,
+        tile_blocks(&reference[1].data, v_rows * kernel, vd * kernel, vh, kh)
+    );
+    assert_eq!(
+        actual[2].data,
+        tile_blocks(&reference[2].data, 0, kd * vd, vh, kh)
+    );
+    // Read as grouped, the permuted checkpoint is another model.
+    let misread = gated_delta_mixer(&tiled, grouped_config).unwrap();
+    assert_ne!(misread[2].data, actual[2].data);
+}
+
+#[test]
+fn value_head_order_is_read_from_the_attributes() {
+    let attributes = |order: Option<&str>| {
+        let mut map: BTreeMap<String, OperatorAttributeValue> = [
+            ("key_heads", 2),
+            ("value_heads", 6),
+            ("key_dim", 8),
+            ("value_dim", 4),
+            ("conv_kernel", 4),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), OperatorAttributeValue::Integer(value)))
+        .collect();
+        map.insert("epsilon".into(), OperatorAttributeValue::Float(1e-6));
+        if let Some(order) = order {
+            map.insert(
+                "value_head_order".into(),
+                OperatorAttributeValue::String(order.into()),
+            );
+        }
+        map
+    };
+    let order =
+        |value| gated_delta_mixer_from_attributes(&attributes(value)).map(|c| c.value_head_order);
+    assert_eq!(order(None).unwrap(), ValueHeadOrder::Grouped);
+    assert_eq!(order(Some("grouped")).unwrap(), ValueHeadOrder::Grouped);
+    assert_eq!(order(Some("tiled")).unwrap(), ValueHeadOrder::Tiled);
+    assert!(order(Some("interleaved")).is_err());
 }

@@ -28,6 +28,20 @@ The `gated-delta-mixer` Operator SHALL accept twelve inputs, without the trailin
 - **WHEN** the mixer runs on tokens whose mask is all ones, once with the mask and once without it
 - **THEN** its output and both states are identical
 
+### Requirement: Gated-delta value head order
+
+The `gated-delta-mixer` Operator SHALL accept an optional string attribute `value_head_order`, `grouped` (the default) or `tiled`, and refuse any other value. With `grouped`, value head `v` SHALL read key head `v / (value_heads / key_heads)`; with `tiled`, key head `v % key_heads`. Every per-head input is indexed by the value head in the order the checkpoint wrote it, and the output's value heads are in that order. A Kernel SHALL declare the feature `gated-delta-tiled-value-heads` to receive a node whose order is `tiled`, and the Runtime SHALL NOT send it to a Provider that does not.
+
+#### Scenario: A tiled checkpoint is a permuted grouped one
+
+- **WHEN** a grouped checkpoint's value heads are permuted into the tiled order in every per-head input and the output matrix's columns, and the mixer reads them with `tiled`
+- **THEN** its activation equals the grouped result, and its states are the grouped states permuted the same way
+
+#### Scenario: A Provider without the feature
+
+- **WHEN** a Provider does not declare `gated-delta-tiled-value-heads`
+- **THEN** the Runtime does not dispatch a node with `value_head_order = "tiled"` to it
+
 ### Requirement: N-gram embedding gathered rows
 
 The `ngram-embedding` operator SHALL accept an optional boolean attribute `gathered_rows`. When it is `true`, the third input SHALL be the table rows the step reads, `[T * heads, head_dim]` in (token, head) order, and the operator SHALL return them as `[T, heads * head_dim]` with the next context, without a lookup. A Kernel SHALL declare the feature `ngram-embedding-gathered-rows` to receive such a node, and the Runtime SHALL NOT send it to a Provider that does not. The rows named by the dense form and by the gathered form SHALL be the same, and the two forms SHALL return the same values.
