@@ -8,6 +8,11 @@ Variants:
   gguf    `sigmoid` with the n-gram embedding of `ple`: every form the
           ISTA-DASLab export has, to be written as a GGUF file in the
           export's conventions (`make_qwen4_exp_gguf.py`).
+  gguf_experts
+          `gguf` with 16 routed experts (top 2) of width 64, so that every
+          expert matrix is a whole number of 32-value blocks along its input
+          and its bundle's experts can be written block-quantized
+          (`make_qwen4_exp_gguf.py --quantize-experts`).
   big     The `ple` bundle with a table of millions of rows of 32 values
           (`ple_embed_dim` 512; `ngram_vocab_size_base` is the optional third
           argument, 400000 by default: 6.4 million rows, 820 MB, past the
@@ -35,7 +40,7 @@ VOCAB = 64
 
 
 def config(variant, ngram_base=400000):
-    if variant not in ("dense", "sigmoid", "ple", "prune", "big", "gguf"):
+    if variant not in ("dense", "sigmoid", "ple", "prune", "big", "gguf", "gguf_experts"):
         raise SystemExit(f"unknown variant {variant}")
     big = variant == "big"
     ple = {"ple_layer_ids": [1], "ple_embed_dim": 512 if big else 32,
@@ -43,17 +48,18 @@ def config(variant, ngram_base=400000):
            "ngram_size": 3, "heads_per_ngram": 8,
            "ngram_vocab_size_base": ngram_base if big else 40,
            "make_ngram_vocab_size_divisible_by": 8, "seed": 1234,
-           "split_ngram_parts": 4} if variant in ("ple", "big", "gguf") else {}
+           "split_ngram_parts": 4} if variant in ("ple", "big", "gguf", "gguf_experts") else {}
+    many = variant == "gguf_experts"
     return Qwen4ExpTextConfig(
         **ple,
-        output_gate_type="sigmoid" if variant in ("sigmoid", "gguf") else None,
+        output_gate_type="sigmoid" if variant in ("sigmoid", "gguf", "gguf_experts") else None,
         vocab_size=VOCAB, hidden_size=32, num_hidden_layers=4,
         num_attention_heads=2, num_key_value_heads=1, head_dim=16,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8,
         linear_value_head_dim=8, linear_conv_kernel_dim=4,
         layer_types=["linear_attention", "indexed_attention", "linear_attention", "indexed_attention"],
-        moe_intermediate_size=12, shared_expert_intermediate_size=12,
-        num_experts=4, num_experts_per_tok=2,
+        moe_intermediate_size=64 if many else 12, shared_expert_intermediate_size=12,
+        num_experts=16 if many else 4, num_experts_per_tok=2,
         hc_count=4, hc_lowrank=6,
         indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=8,
         indexer_budget=8 if variant == "prune" else 32,
@@ -95,7 +101,7 @@ def main():
     ngram_base = int(sys.argv[3]) if len(sys.argv) > 3 else 400000
     torch.manual_seed(0)
     model = Qwen4ExpForCausalLM(config(variant, ngram_base)).float().eval()
-    scaled_init(model, {"dense": 1, "sigmoid": 2, "ple": 3, "prune": 4, "big": 5, "gguf": 6}[variant])
+    scaled_init(model, {"dense": 1, "sigmoid": 2, "ple": 3, "prune": 4, "big": 5, "gguf": 6, "gguf_experts": 7}[variant])
     model.save_pretrained(out, safe_serialization=True)
     vocab = {f"t{i}": i for i in range(VOCAB)}
     tokenizer = {

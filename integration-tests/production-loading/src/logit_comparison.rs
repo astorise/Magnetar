@@ -58,7 +58,7 @@ pub(crate) enum TableAccess {
     /// The loader's source as it is.
     AsIngested,
     /// The loader's source, recording what is mapped and what is read whole
-    /// from the tables whose names end in the suffix.
+    /// from the tables whose names contain the text.
     Observed(&'static str),
     /// A test source maps the tables from memory.
     Mapped(&'static str),
@@ -170,7 +170,7 @@ fn compare_configured(
     (difference, model)
 }
 
-/// [`compare_on`] with the tables whose names end in `suffix` served as
+/// [`compare_on`] with the tables whose names contain `suffix` served as
 /// `access` says (`support-qwen38-flash-next` task 4.4), with the page cache
 /// dropped before it generates when `cold`: the largest logit difference,
 /// what the Runtime asked of the tables, and the run's timings.

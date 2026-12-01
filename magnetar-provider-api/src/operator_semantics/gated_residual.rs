@@ -54,6 +54,101 @@ fn check(tensor: &HostTensor, shape: &[u64], what: &str) -> Result<(), Reference
     Ok(())
 }
 
+/// The residual `[T, hc * H]` normalized per stream (groups of `H`) and
+/// scaled by `offset + weight`: `n`, `[T, hc * H]`.
+pub fn gated_residual_normalize(
+    residual: &HostTensor,
+    norm_weight: &HostTensor,
+    config: GatedResidual,
+) -> Result<HostTensor, ReferenceCpuError> {
+    let hc = config.hc_count;
+    let [tokens, width] = residual.shape[..] else {
+        return Err(invalid("gated-residual input must be rank two"));
+    };
+    if hc < 2 || width == 0 || !width.is_multiple_of(hc as u64) {
+        return Err(invalid(
+            "gated-residual width must be a multiple of hc_count >= 2",
+        ));
+    }
+    check(residual, &[tokens, width], "input")?;
+    check(norm_weight, &[width], "norm weight")?;
+    let (width, hidden) = (width as usize, width as usize / hc);
+    let mut normed = Vec::with_capacity(residual.data.len());
+    for row in residual.data.chunks_exact(width) {
+        // Per-stream RMS norm with the zero-centered weight.
+        let start = normed.len();
+        normed.resize(start + width, 0.0f32);
+        for stream in 0..hc {
+            let range = stream * hidden..(stream + 1) * hidden;
+            let mean: f32 = row[range.clone()].iter().map(|x| x * x).sum::<f32>() / hidden as f32;
+            let scale = (mean + config.epsilon).sqrt().recip();
+            for index in range {
+                normed[start + index] =
+                    row[index] * scale * (config.weight_offset + norm_weight.data[index]);
+            }
+        }
+    }
+    HostTensor::new([tokens, width as u64], normed)
+}
+
+/// What the down projection's output becomes before the up projection:
+/// `silu(value / hc)`, in place.
+pub fn gated_residual_activate(low: &mut [f32], config: GatedResidual) {
+    for value in low {
+        *value = silu(*value / config.hc_count as f32);
+    }
+}
+
+/// The mixed block input `[T, H]` from `n` and the up projection's output
+/// (both `[T, hc * H]`): the mean over streams of `sigmoid(up) * n`.
+pub fn gated_residual_mix(
+    normed: &HostTensor,
+    up: &HostTensor,
+    config: GatedResidual,
+) -> Result<HostTensor, ReferenceCpuError> {
+    let hc = config.hc_count;
+    let [tokens, width] = normed.shape[..] else {
+        return Err(invalid("gated-residual input must be rank two"));
+    };
+    if hc < 2 || width == 0 || !width.is_multiple_of(hc as u64) || up.shape != normed.shape {
+        return Err(invalid(
+            "gated-residual mix needs `n` and the up projection's output to match",
+        ));
+    }
+    let (width, hidden) = (width as usize, width as usize / hc);
+    let mut mixed = Vec::with_capacity(tokens as usize * hidden);
+    for (n, up) in normed
+        .data
+        .chunks_exact(width)
+        .zip(up.data.chunks_exact(width))
+    {
+        for feature in 0..hidden {
+            let sum: f32 = (0..hc)
+                .map(|stream| {
+                    let index = stream * hidden + feature;
+                    sigmoid(up[index]) * n[index]
+                })
+                .sum();
+            mixed.push(sum / hc as f32);
+        }
+    }
+    HostTensor::new([tokens, hidden as u64], mixed)
+}
+
+/// The per-stream write weights `[T, hc]` from the injection projection's
+/// output `[T, hc]`: `2 * sigmoid(value / hc)`.
+pub fn gated_residual_write_weights(inject: &HostTensor, config: GatedResidual) -> HostTensor {
+    let data = inject
+        .data
+        .iter()
+        .map(|value| 2.0 * sigmoid(value / config.hc_count as f32))
+        .collect();
+    HostTensor {
+        shape: inject.shape.clone(),
+        data,
+    }
+}
+
 /// `inputs`: the residual `[T, hc * H]`, the norm weight `[hc * H]`, the
 /// down projection `[rank, hc * H]` and the up projection `[hc * H, rank]`
 /// (checkpoint `[out, in]` order), and optionally the injection projection
@@ -105,52 +200,39 @@ pub fn gated_residual(
         config.hc_count,
         rank as usize,
     );
-    let mut mixed = Vec::with_capacity(tokens * hidden);
-    let mut write = Vec::new();
-    for row in inputs[0].data.chunks_exact(width) {
-        // Per-stream RMS norm with the zero-centered weight.
-        let mut normed = vec![0.0f32; width];
-        for stream in 0..hc {
-            let range = stream * hidden..(stream + 1) * hidden;
-            let mean: f32 = row[range.clone()].iter().map(|x| x * x).sum::<f32>() / hidden as f32;
-            let scale = (mean + config.epsilon).sqrt().recip();
-            for index in range {
-                normed[index] = row[index] * scale * (config.weight_offset + inputs[1].data[index]);
-            }
+    let normed = gated_residual_normalize(&inputs[0], &inputs[1], config)?;
+    // A projection of every token's row by `weight` (`[out, in]`, one dot
+    // product per output).
+    let project = |weight: &HostTensor, input: &HostTensor, out: usize| -> Vec<f32> {
+        let width = input.shape[1] as usize;
+        let mut projected = Vec::with_capacity(tokens * out);
+        for row in input.data.chunks_exact(width) {
+            projected.extend((0..out).map(|o| {
+                let w = &weight.data[o * width..(o + 1) * width];
+                w.iter().zip(row).map(|(w, x)| w * x).sum::<f32>()
+            }));
         }
-        let project = |weight: &HostTensor, input: &[f32], out: usize| -> Vec<f32> {
-            (0..out)
-                .map(|o| {
-                    let w = &weight.data[o * input.len()..(o + 1) * input.len()];
-                    w.iter().zip(input).map(|(w, x)| w * x).sum()
-                })
-                .collect()
-        };
-        let low: Vec<f32> = project(&inputs[2], &normed, rank)
-            .into_iter()
-            .map(|value| silu(value / hc as f32))
-            .collect();
-        let weights: Vec<f32> = project(&inputs[3], &low, width)
-            .into_iter()
-            .map(sigmoid)
-            .collect();
-        for feature in 0..hidden {
-            let sum: f32 = (0..hc)
-                .map(|stream| {
-                    let index = stream * hidden + feature;
-                    weights[index] * normed[index]
-                })
-                .sum();
-            mixed.push(sum / hc as f32);
+        projected
+    };
+    let mut low = project(&inputs[2], &normed, rank);
+    gated_residual_activate(&mut low, config);
+    let up = HostTensor::new(
+        [tokens as u64, width as u64],
+        project(
+            &inputs[3],
+            &HostTensor::new([tokens as u64, rank as u64], low)?,
+            width,
+        ),
+    )?;
+    let mixed = gated_residual_mix(&normed, &up, config)?.data;
+    let write = match inputs.get(4) {
+        Some(inject) => {
+            let injected =
+                HostTensor::new([tokens as u64, hc as u64], project(inject, &normed, hc))?;
+            gated_residual_write_weights(&injected, config).data
         }
-        if let Some(inject) = inputs.get(4) {
-            write.extend(
-                project(inject, &normed, hc)
-                    .into_iter()
-                    .map(|value| 2.0 * sigmoid(value / hc as f32)),
-            );
-        }
-    }
+        None => Vec::new(),
+    };
     let mut outputs = vec![HostTensor::new([tokens as u64, hidden as u64], mixed)?];
     if inputs.len() == 5 {
         outputs.push(HostTensor::new([tokens as u64, hc as u64], write)?);

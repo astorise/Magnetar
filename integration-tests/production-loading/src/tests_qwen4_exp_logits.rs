@@ -81,6 +81,87 @@ fn a_qwen4exp_gguf_ngram_table_read_by_row_matches_transformers() {
     }
 }
 
+/// The routed experts as block-quantized GGUF tensors (`Q8_0` gate, `Q4_0`
+/// up and down: 16 experts of width 64, top 2), the logits `transformers`
+/// computes on what the blocks decode to (`make_qwen4_exp_gguf.py
+/// --quantize-experts`). A Provider that reads expert tables
+/// (`support-qwen38-flash-next` task 4.1, design D11) has each projection
+/// mapped, never staged, and reads a layer's chosen experts only; the
+/// Reference Provider has the Runtime stage them as it does any weight.
+#[test]
+fn a_qwen4exp_gguf_with_quantized_experts_matches_transformers() {
+    use std::sync::atomic::Ordering;
+    const LAYERS: u64 = 4;
+    const EXPERTS: u64 = 16;
+    const TOP_K: u64 = 2;
+    // One expert's blocks across its three projections: gate `Q8_0`
+    // (64 rows of one 34-byte block), up `Q4_0` (64 rows of one 18-byte block),
+    // down `Q4_0` (32 rows of two 18-byte blocks).
+    const EXPERT_BYTES: u64 = 64 * 34 + 64 * 18 + 32 * 2 * 18;
+    for (provider, label) in cpu_providers() {
+        let (difference, usage, _) = compare_with_tables_in(
+            Format::Gguf,
+            provider,
+            label,
+            "qwen4_exp",
+            "gguf_experts",
+            "qwen4exp",
+            TableAccess::Mapped(".moe.experts_"),
+            false,
+        );
+        let usage = usage.expect("the tables were counted");
+        let mapped = usage.mapped.lock().unwrap().clone();
+        let whole = usage.read_whole.lock().unwrap().clone();
+        if label == "magnetar-provider-cpu-reference" {
+            assert!(
+                mapped.is_empty(),
+                "{label}: it stages the experts: {mapped:?}"
+            );
+            assert_eq!(whole.len() as u64, 3 * LAYERS, "{label}: {whole:?}");
+            eprintln!("quantized experts, {label}: max |logit difference| {difference:.3e}");
+            continue;
+        }
+        assert_eq!(
+            mapped.len() as u64,
+            3 * LAYERS,
+            "{label}: gate, up and down of every layer are mapped: {mapped:?}"
+        );
+        assert!(
+            whole.is_empty(),
+            "{label}: no expert is read whole: {whole:?}"
+        );
+        let reference: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(format!(
+                "{}/fixtures/qwen4_exp/gguf_experts/reference.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let prompt = reference["prompt_token_ids"].as_array().unwrap().len() as u64;
+        let generated = reference["generated_token_ids"].as_array().unwrap().len() as u64;
+        // The prefill routes `prompt` tokens to at most `prompt * TOP_K`
+        // experts of a layer, each decode step one token to `TOP_K`.
+        let per_layer = (prompt * TOP_K).min(EXPERTS) + (generated - 1) * TOP_K;
+        let bound = LAYERS * per_layer * EXPERT_BYTES;
+        let dense = LAYERS * EXPERTS * generated * EXPERT_BYTES;
+        let read = usage.bytes_read.load(Ordering::Relaxed);
+        assert!(read > 0, "{label}: experts are read from the mapping");
+        assert!(
+            read <= bound,
+            "{label}: {read} bytes read, over the {bound} of the chosen experts alone"
+        );
+        assert!(
+            usage.prefetches.load(Ordering::Relaxed) > 0,
+            "{label}: hinted"
+        );
+        eprintln!(
+            "quantized experts, {label}: max |logit difference| {difference:.3e}, \
+             {read} bytes read (at most {bound}; every expert at every step: {dense})"
+        );
+    }
+}
+
 /// The linear layers' output gate a sigmoid (`output_gate_type`).
 #[test]
 fn a_qwen4_exp_sigmoid_gate_bundle_matches_transformers() {

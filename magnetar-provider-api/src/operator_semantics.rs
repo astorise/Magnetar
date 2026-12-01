@@ -42,7 +42,10 @@ pub use gated_delta_mixer::{
     GatedDeltaMixer, MixerOutputGate, ValueHeadOrder, gated_delta_mixer,
     gated_delta_mixer_from_attributes, gated_delta_mixer_from_projections,
 };
-pub use gated_residual::{GatedResidual, gated_residual, gated_residual_inject, repeat_features};
+pub use gated_residual::{
+    GatedResidual, gated_residual, gated_residual_activate, gated_residual_inject,
+    gated_residual_mix, gated_residual_normalize, gated_residual_write_weights, repeat_features,
+};
 pub use hyper_stream_operators::{
     HYPER_STREAM_OPERATORS, gated_residual_from_attributes, hyper_stream_operator,
     hyper_stream_output_shapes, ngram_embedding_from_attributes, ngram_ple_from_attributes,

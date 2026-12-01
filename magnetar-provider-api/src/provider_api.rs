@@ -338,6 +338,31 @@ pub trait ProviderExecutionApi: Send + Sync {
         Ok(crate::packed_weight::PackedWeightWrite::Declined)
     }
 
+    /// Whether this Provider computes `moe-experts` from
+    /// [`crate::ExpertTable`]s ([`Self::write_expert_table`]). Asked before a
+    /// table is mapped, so a Provider that does not never makes the loader map
+    /// (and hash) tensors it will stage whole.
+    fn reads_expert_tables(&self) -> bool {
+        false
+    }
+
+    /// Offers a layer's routed experts as an [`crate::ExpertTable`]
+    /// (`support-qwen38-flash-next`, design D11): one projection of every
+    /// expert, kept in the artifact and read by expert. A Provider that
+    /// computes `moe-experts` from such a table stores it under `id` and
+    /// answers [`crate::ExpertTableWrite::Stored`]; every Kernel reading `id`
+    /// must then accept it, and a Kernel that cannot never reads it. Any other
+    /// Provider answers `Declined` and stores nothing, and Model Loading
+    /// stages the whole tensor as usual.
+    fn write_expert_table(
+        &self,
+        id: TensorResourceId,
+        table: crate::expert_table::ExpertTable,
+    ) -> Result<crate::expert_table::ExpertTableWrite, ProviderExecutionError> {
+        let _ = (id, table);
+        Ok(crate::expert_table::ExpertTableWrite::Declined)
+    }
+
     /// Reads back a tensor previously written through [`Self::write_tensor`]
     /// or produced by a completed Kernel invocation. See that method's
     /// documentation for why this is host-tensor-shaped and provisional.

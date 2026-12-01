@@ -75,6 +75,7 @@ model_config_capability = "component-engine"
 # Component engine.
 compute_support = "provider-api"
 execution = "provider-api"
+expert_table = "provider-api"
 layer_placement = "provider-api"
 operator_semantics = "provider-api"
 packed_weight = "provider-api"

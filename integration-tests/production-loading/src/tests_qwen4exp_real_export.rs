@@ -1,0 +1,667 @@
+//! `support-qwen38-flash-next` task 4.1, the last item: the real ISTA-DASLab
+//! export of Qwen3.8-Flash-Next (`IQ2_XS`, a split set of 39.2 GB and 28.8 GB)
+//! on the optimized CPU Provider, its routed experts read by expert from the
+//! loader's read-only mapping (design D11) and its n-gram table read by row
+//! (D8).
+//!
+//! There is no `transformers` reference at this size (the model is 120 billion
+//! parameters), so this is not a numerical qualification: it checks that the
+//! model loads without staging an expert, that every step's logits are finite,
+//! and that the text it generates is text, and it reports what the run cost
+//! and where it went. That is the baseline the GPU expert cache (task 4.2) is
+//! measured against, and the profile of a decode step that says what to
+//! speed up first.
+//!
+//! The same prompt runs several times on one loaded model: **cold** (the
+//! page cache dropped when the system allows it, so the experts come off the
+//! disk), then **warm** (the experts the first pass touched are cached, so
+//! what is left is compute), with the Runtime's phase attribution on. Each
+//! pass reports every step's time, the bytes of experts it read and the
+//! time spent copying them out of the mapping, the optimized CPU Provider's
+//! per-Kernel profile, and how the table-reading `moe-experts` split its
+//! time between the router, reading the experts and the packed matmuls.
+//! `MAGNETAR_QWEN4EXP_SCALING_THREADS` (a comma-separated list, e.g.
+//! `4,2`) then reloads the model with that many threads and runs the warm
+//! prompt again: a run that does not slow down as threads leave is not
+//! bound by them.
+//!
+//! The ignored test is run by `.github/workflows/qwen4exp-real-export.yml`,
+//! which downloads the two files, pinned by revision, size and digest.
+//! To run it by hand: put both files in one directory and
+//!
+//!     MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR=<that directory> \
+//!     cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
+//!       qwen4exp_real_export -- --include-ignored --nocapture
+//!
+//! `MAGNETAR_QWEN4EXP_PROMPT` (default "The capital of France is"),
+//! `MAGNETAR_QWEN4EXP_MAX_TOKENS` (default 8) and `MAGNETAR_QWEN4EXP_REPORT`
+//! (a Markdown file the report is written to) tune it, and
+//! `MAGNETAR_QWEN4EXP_SCALING_THREADS` adds the thread-scaling runs.
+
+use crate::mapped_tables::{MappedTables, TableUse};
+use magnetar_loader_gguf::{GgufIngestor, GgufTokenizer};
+use magnetar_provider_cpu::native::{CpuProfile, NativeCpuExecutor, NativeCpuProvider};
+use magnetar_runtime::model::ModelTrustStore;
+use magnetar_runtime::phase_attribution::{PhaseAttributionReport, StepKind};
+use magnetar_runtime::production_model_ingestion::{
+    ProductionArtifactPayloadSource, ProductionModelArtifactIngestor, ProductionModelSource,
+};
+use magnetar_runtime::tokenizer::Tokenizer;
+use magnetar_runtime::{
+    GenerationParameters, ModelArtifactSource, ProductionGenerationRequest, ProductionLoadedModel,
+    PromptInput, StopConditions, production_model_fixture,
+};
+use std::fmt::Write as _;
+use std::io::Read;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+fn export_dir() -> PathBuf {
+    std::env::var_os("MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR")
+        .map(PathBuf::from)
+        .expect(
+            "MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR names the directory holding the export's two \
+             files (`...-00001-of-00002.gguf` and `...-00002-of-00002.gguf`)",
+        )
+}
+
+/// The first shard of the split set in `dir` (or its `model.gguf`, which is
+/// how this test is tried on a tiny file before it is run on the export).
+fn first_shard(dir: &Path) -> PathBuf {
+    if dir.join("model.gguf").exists() {
+        return dir.join("model.gguf");
+    }
+    let mut firsts: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("the export's directory is readable")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("-00001-of-00002.gguf"))
+        })
+        .collect();
+    firsts.sort();
+    assert_eq!(firsts.len(), 1, "one split set in {dir:?}: {firsts:?}");
+    firsts.remove(0)
+}
+
+/// The GGUF metadata of `path`, parsed from a prefix of the file (the
+/// vocabulary and merges are a few megabytes of a 39 GB file).
+fn read_metadata(
+    path: &Path,
+) -> std::collections::BTreeMap<String, magnetar_format_gguf::GgufMetadataValue> {
+    let mut file = std::fs::File::open(path).expect("the first shard opens");
+    let length = file.metadata().expect("the first shard has a length").len();
+    let mut prefix = Vec::new();
+    let mut want = (16u64 << 20).min(length);
+    loop {
+        let have = prefix.len() as u64;
+        (&mut file)
+            .take(want - have)
+            .read_to_end(&mut prefix)
+            .expect("the first shard reads");
+        match magnetar_format_gguf::parse_prefix(&prefix, length) {
+            Err(magnetar_format_gguf::GgufError::UnexpectedEof { .. }) if want < length => {
+                want = want.saturating_mul(2).min(length);
+            }
+            parsed => return parsed.expect("the first shard's header parses").metadata,
+        }
+    }
+}
+
+/// `/proc/meminfo`'s `Cached`, in bytes.
+fn page_cache_bytes() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|line| line.starts_with("Cached:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// A field of `/proc/self/status` (`VmRSS`, `VmHWM`), in bytes.
+fn process_bytes(field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with(field))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+fn gib(bytes: Option<u64>) -> String {
+    bytes.map_or("?".to_string(), |bytes| {
+        format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
+    })
+}
+
+/// One step of a pass: its time, and what it read.
+struct Step {
+    seconds: f64,
+    expert_bytes: u64,
+    /// Seconds spent copying experts out of the mapping (serial, in the
+    /// Kernel's own thread).
+    expert_read_seconds: f64,
+    ngram_bytes: u64,
+    /// The best logit less the second best: how far the step's choice is from
+    /// being a tie, which another summation order could flip.
+    margin: f32,
+}
+
+/// One generation of the prompt.
+struct Pass {
+    steps: Vec<Step>,
+    generated: Vec<u32>,
+    text: String,
+    non_finite: usize,
+    /// Every step's full logits (the vocabulary is 248,320 values, 1 MB a
+    /// step), to compare passes.
+    logits: Vec<Vec<f32>>,
+}
+
+/// Generates `prompt` on `model`, one record per step (the prefill, then a
+/// decode step for every token after the first).
+fn generate(
+    model: &mut ProductionLoadedModel,
+    prompt: &str,
+    max_tokens: usize,
+    experts: &TableUse,
+    ngram: &TableUse,
+) -> Pass {
+    let steps = std::cell::RefCell::new(Vec::new());
+    let clock = std::cell::Cell::new(Instant::now());
+    let non_finite = std::cell::Cell::new(0usize);
+    let all_logits = std::cell::RefCell::new(Vec::new());
+    let seen = std::cell::Cell::new((
+        experts.bytes_read.load(Ordering::Relaxed),
+        experts.read_nanos.load(Ordering::Relaxed),
+        ngram.bytes_read.load(Ordering::Relaxed),
+    ));
+    let request = ProductionGenerationRequest {
+        prompt: PromptInput::PlainText(prompt.to_string()),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(max_tokens),
+        max_generation_millis: None,
+    };
+    clock.set(Instant::now());
+    let outcome = model
+        .generate_streaming_with_logits(
+            request,
+            None,
+            &mut |_| ControlFlow::Continue(()),
+            &mut |logits| {
+                let seconds = clock.get().elapsed().as_secs_f64();
+                let now = (
+                    experts.bytes_read.load(Ordering::Relaxed),
+                    experts.read_nanos.load(Ordering::Relaxed),
+                    ngram.bytes_read.load(Ordering::Relaxed),
+                );
+                let before = seen.replace(now);
+                let (mut best, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for &logit in logits {
+                    if logit > best {
+                        (best, second) = (logit, best);
+                    } else if logit > second {
+                        second = logit;
+                    }
+                }
+                steps.borrow_mut().push(Step {
+                    seconds,
+                    expert_bytes: now.0 - before.0,
+                    expert_read_seconds: (now.1 - before.1) as f64 / 1e9,
+                    ngram_bytes: now.2 - before.2,
+                    margin: best - second,
+                });
+                non_finite.set(non_finite.get() + logits.iter().filter(|v| !v.is_finite()).count());
+                all_logits.borrow_mut().push(logits.to_vec());
+                clock.set(Instant::now());
+            },
+        )
+        .unwrap_or_else(|error| panic!("the export generates: {error}"));
+    Pass {
+        steps: steps.into_inner(),
+        generated: outcome.result.output.generated_token_ids.clone(),
+        text: outcome.text,
+        non_finite: non_finite.get(),
+        logits: all_logits.into_inner(),
+    }
+}
+
+/// How far one pass's logits are from another's at one step.
+struct LogitDifference {
+    step: usize,
+    /// The largest `|difference|`, where, and the reference logit there.
+    max_abs: f32,
+    at: usize,
+    reference_there: f32,
+    /// The root mean square of the differences.
+    rms: f64,
+    /// The largest `|logit|` of the reference's step: the scale the
+    /// difference is read against.
+    scale: f32,
+    same_top: bool,
+}
+
+/// `other`'s logits against `reference`'s, step by step, for the steps that
+/// compute from the same context: every step while the two passes generate
+/// the same tokens, and the first step they differ at (it chooses from the
+/// same context; the ones after it do not).
+fn compare_logits(reference: &Pass, other: &Pass) -> Vec<LogitDifference> {
+    let comparable = reference.logits.len().min(other.logits.len());
+    let agreeing = reference
+        .generated
+        .iter()
+        .zip(&other.generated)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let until = (agreeing + 1).min(comparable);
+    (0..until)
+        .map(|step| {
+            let (a, b) = (&reference.logits[step], &other.logits[step]);
+            let (mut max_abs, mut at, mut sum_squares) = (0.0_f32, 0, 0.0_f64);
+            for (index, (x, y)) in a.iter().zip(b).enumerate() {
+                let difference = (x - y).abs();
+                sum_squares += f64::from(difference) * f64::from(difference);
+                if difference > max_abs {
+                    (max_abs, at) = (difference, index);
+                }
+            }
+            let top = |logits: &[f32]| {
+                logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|x, y| x.1.total_cmp(y.1))
+                    .map(|(index, _)| index)
+            };
+            LogitDifference {
+                step,
+                max_abs,
+                at,
+                reference_there: a[at],
+                rms: (sum_squares / a.len() as f64).sqrt(),
+                scale: a
+                    .iter()
+                    .fold(0.0_f32, |scale, value| scale.max(value.abs())),
+                same_top: top(a) == top(b),
+            }
+        })
+        .collect()
+}
+
+fn write_logit_differences(report: &mut String, title: &str, differences: &[LogitDifference]) {
+    let _ = writeln!(report, "\n{title}\n");
+    let _ = writeln!(
+        report,
+        "| step | max abs difference | at token (reference logit) | rms difference | largest logit | same top token |"
+    );
+    let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: | --- |");
+    for difference in differences {
+        let _ = writeln!(
+            report,
+            "| {} | {:.3e} | {} ({:.2}) | {:.3e} | {:.2} | {} |",
+            step_label(difference.step),
+            difference.max_abs,
+            difference.at,
+            difference.reference_there,
+            difference.rms,
+            difference.scale,
+            difference.same_top
+        );
+    }
+}
+
+fn step_label(index: usize) -> String {
+    if index == 0 {
+        "prefill".to_string()
+    } else {
+        format!("decode {index}")
+    }
+}
+
+/// The median of the decode steps' seconds (the steps after the prefill).
+fn median_decode(pass: &Pass) -> f64 {
+    let mut decode: Vec<f64> = pass.steps.iter().skip(1).map(|step| step.seconds).collect();
+    decode.sort_by(f64::total_cmp);
+    decode.get(decode.len() / 2).copied().unwrap_or(f64::NAN)
+}
+
+/// A pass's steps, the Provider's profile of the whole pass, and where the
+/// table-reading `moe-experts` spent its time.
+fn write_pass(report: &mut String, title: &str, pass: &Pass, profile: &CpuProfile) {
+    let _ = writeln!(report, "\n### {title}\n");
+    let _ = writeln!(
+        report,
+        "| step | seconds | expert MB read | seconds copying experts | n-gram bytes | top-2 margin |"
+    );
+    let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: | ---: |");
+    for (index, step) in pass.steps.iter().enumerate() {
+        let _ = writeln!(
+            report,
+            "| {} | {:.2} | {:.0} | {:.2} | {} | {:.3} |",
+            step_label(index),
+            step.seconds,
+            step.expert_bytes as f64 / 1e6,
+            step.expert_read_seconds,
+            step.ngram_bytes,
+            step.margin
+        );
+    }
+    let _ = writeln!(
+        report,
+        "\ngenerated {} tokens {:?}: {:?}; median decode step {:.2} s",
+        pass.generated.len(),
+        pass.generated,
+        pass.text,
+        median_decode(pass)
+    );
+    let total: f64 = pass.steps.iter().map(|step| step.seconds).sum();
+    let experts = &profile.experts;
+    let _ = writeln!(
+        report,
+        "\n`moe-experts` over the pass ({} calls, {} experts run, {:.0} MB read): router and hints {:.2} s, \
+         reading the experts {:.2} s, the packed matmuls with the activation and the combine {:.2} s \
+         (of {total:.1} s)",
+        experts.calls,
+        experts.experts,
+        experts.bytes_read as f64 / 1e6,
+        experts.route_seconds,
+        experts.read_seconds,
+        experts.compute_seconds
+    );
+    if !profile.kernels.is_empty() {
+        let _ = writeln!(report, "\n| Kernel | calls | seconds | ms each |");
+        let _ = writeln!(report, "| --- | ---: | ---: | ---: |");
+        for (name, calls, seconds) in profile.kernels.iter().take(14) {
+            let _ = writeln!(
+                report,
+                "| {name} | {calls} | {seconds:.2} | {:.2} |",
+                seconds * 1e3 / (*calls).max(1) as f64
+            );
+        }
+        let _ = writeln!(
+            report,
+            "\npacked weights expanded to f32 for a Kernel without a packed path: {} ({:.2} s)",
+            profile.expanded.0, profile.expanded.1
+        );
+    }
+}
+
+/// The Runtime's phase attribution of the decode and prefill steps: the
+/// leaves that took the most host time.
+fn write_phases(report: &mut String, phases: &PhaseAttributionReport) {
+    for summary in &phases.summaries {
+        if !matches!(summary.kind, StepKind::Decode | StepKind::Prefill) {
+            continue;
+        }
+        let _ = writeln!(
+            report,
+            "\nPhase attribution, {:?}: {} steps, {:.2} s of wall time, {:.2} s unattributed\n",
+            summary.kind,
+            summary.steps,
+            summary.wall_micros as f64 / 1e6,
+            summary.unattributed_micros as f64 / 1e6
+        );
+        let _ = writeln!(report, "| phase | operator | count | seconds |");
+        let _ = writeln!(report, "| --- | --- | ---: | ---: |");
+        let mut leaves: Vec<_> = summary.phases.iter().collect();
+        leaves.sort_by_key(|(_, total)| std::cmp::Reverse(total.host_micros));
+        for (key, total) in leaves.into_iter().take(12) {
+            let _ = writeln!(
+                report,
+                "| {:?} | {} | {} | {:.2} |",
+                key.phase,
+                key.operator.as_deref().unwrap_or(""),
+                total.count,
+                total.host_micros as f64 / 1e6
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the 68 GB ISTA-DASLab export (MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR); run by qwen4exp-real-export.yml"]
+fn qwen4exp_real_export_generates_on_the_cpu() {
+    let dir = export_dir();
+    let prompt = std::env::var("MAGNETAR_QWEN4EXP_PROMPT")
+        .unwrap_or_else(|_| "The capital of France is".to_string());
+    let max_tokens: usize = std::env::var("MAGNETAR_QWEN4EXP_MAX_TOKENS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8);
+    let scaling: Vec<usize> = std::env::var("MAGNETAR_QWEN4EXP_SCALING_THREADS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|threads| threads.trim().parse().ok())
+        .collect();
+    let mut report = String::new();
+
+    // The loader reads the header of the first shard, lists the second's
+    // tensors and hashes every file once.
+    let ingest_clock = Instant::now();
+    let source = ProductionModelSource::authorized_local_bundle(
+        ModelArtifactSource::LocalPath(dir.clone()),
+        dir.clone(),
+    );
+    let ingested = GgufIngestor::new()
+        .ingest(&source)
+        .unwrap_or_else(|error| panic!("the export ingests: {error}"));
+    let ingest = ingest_clock.elapsed();
+    assert_eq!(ingested.manifest.architecture.family, "qwen4exp");
+    let config = ingested
+        .manifest
+        .architecture_config
+        .as_ref()
+        .expect("the architecture config was normalized");
+    let layers = config.num_hidden_layers as usize;
+    let vocab = config.vocab_size;
+    let tokenizer = GgufTokenizer::from_gguf_metadata(
+        &read_metadata(&first_shard(&dir)),
+        "qwen3.8-flash-next",
+        Some(vocab),
+    )
+    .expect("the export's own vocabulary builds a tokenizer");
+    let tokenizer: Arc<dyn Tokenizer + Send + Sync> = Arc::new(tokenizer);
+
+    // The experts' and the n-gram table's mappings, counted. Nothing else is
+    // wrapped: every other weight is staged as for any model.
+    let (ngram_source, ngram) =
+        MappedTables::observing(ingested.payload_source.clone(), ".ple.table");
+    let (expert_source, experts) = MappedTables::observing(Arc::new(ngram_source), ".moe.experts_");
+    let expert_source: Arc<dyn ProductionArtifactPayloadSource> = Arc::new(expert_source);
+
+    // A model on a Provider of `threads` threads (all the CPU's when `None`),
+    // profiling, with the handle to read its profile.
+    let load = |threads: Option<usize>| {
+        let started = Instant::now();
+        let executor = match threads {
+            Some(threads) => NativeCpuExecutor::with_threads(threads),
+            None => NativeCpuExecutor::new(),
+        }
+        .profiled();
+        let provider = Arc::new(NativeCpuProvider::with_executor(executor));
+        let handle = provider.executor();
+        let fixture = production_model_fixture(
+            ingested.manifest.clone(),
+            tokenizer.metadata().clone(),
+            tokenizer.clone(),
+        )
+        .expect("the production fixture builds");
+        let model = ProductionLoadedModel::load_with_component(
+            fixture,
+            expert_source.as_ref(),
+            ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone()),
+            provider,
+            Some(crate::test_support::real_component_for_architecture_family(
+                "qwen4exp",
+            )),
+        )
+        .unwrap_or_else(|error| panic!("the export loads: {error}"));
+        (model, handle, started.elapsed())
+    };
+    let (mut model, executor, loading) = load(None);
+    let after_load = (process_bytes("VmRSS"), page_cache_bytes());
+
+    let mapped = experts.mapped.lock().unwrap().clone();
+    let whole = experts.read_whole.lock().unwrap().clone();
+    let _ = writeln!(
+        report,
+        "## Qwen3.8-Flash-Next `IQ2_XS` on the optimized CPU Provider\n"
+    );
+    let _ = writeln!(
+        report,
+        "- ingestion {:.1} s, loading {:.1} s; {layers} layers, vocabulary {vocab}",
+        ingest.as_secs_f64(),
+        loading.as_secs_f64(),
+    );
+    let _ = writeln!(
+        report,
+        "- expert tensors mapped as tables: {} (read whole: {}); n-gram tables mapped: {}",
+        mapped.len(),
+        whole.len(),
+        ngram.mapped.lock().unwrap().len()
+    );
+    let _ = writeln!(
+        report,
+        "- after loading: process {}, page cache {}",
+        gib(after_load.0),
+        gib(after_load.1)
+    );
+    eprintln!("{report}");
+    assert_eq!(
+        mapped.len(),
+        3 * layers,
+        "gate, up and down of every layer are mapped as tables: {mapped:?}"
+    );
+    assert!(
+        whole.is_empty(),
+        "no expert tensor is read whole: {whole:?}"
+    );
+    let write_report = |report: &str| {
+        eprintln!("{report}");
+        if let Some(path) = std::env::var_os("MAGNETAR_QWEN4EXP_REPORT") {
+            std::fs::write(&path, report).expect("the report is written");
+        }
+    };
+
+    // Cold: the experts come off the disk when the page cache can be
+    // dropped (it needs the right to write `/proc/sys/vm/drop_caches`).
+    let dropped = crate::mapped_tables::drop_page_cache();
+    let _ = writeln!(
+        report,
+        "- page cache dropped before the cold pass: {dropped} (now {})",
+        gib(page_cache_bytes())
+    );
+    let _ = executor.take_profile();
+    let cold = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
+    write_pass(&mut report, "Cold pass", &cold, &executor.take_profile());
+    write_report(&report);
+
+    // Warm, with the phase attribution on: the same prompt chooses the same
+    // experts, now in the page cache.
+    model.enable_phase_attribution();
+    let warm = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
+    let phases = model.take_phase_attribution();
+    model.disable_phase_attribution();
+    write_pass(&mut report, "Warm pass", &warm, &executor.take_profile());
+    write_phases(&mut report, &phases);
+    // The same threads, run twice: identical bit for bit when nothing in the
+    // Provider depends on timing.
+    let all = std::thread::available_parallelism().map_or(1, |count| count.get());
+    write_logit_differences(
+        &mut report,
+        &format!("Logits, the cold pass against the warm one ({all} threads both)"),
+        &compare_logits(&warm, &cold),
+    );
+    let _ = writeln!(
+        report,
+        "\n- at the end: process {} (peak {}), page cache {}",
+        gib(process_bytes("VmRSS")),
+        gib(process_bytes("VmHWM")),
+        gib(page_cache_bytes())
+    );
+    write_report(&report);
+
+    // The warm prompt again with fewer threads: how the median decode step
+    // moves tells whether the threads bound it.
+    if !scaling.is_empty() {
+        let mut rows = vec![format!(
+            "| {all} (the warm pass above) | {:.2} | {:.2} |",
+            warm.steps[0].seconds,
+            median_decode(&warm)
+        )];
+        let mut notes = Vec::new();
+        let mut differences = Vec::new();
+        drop(model);
+        for threads in scaling {
+            let (mut model, executor, _) = load(Some(threads));
+            let pass = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
+            let profile = executor.take_profile();
+            rows.push(format!(
+                "| {threads} | {:.2} | {:.2} |",
+                pass.steps[0].seconds,
+                median_decode(&pass)
+            ));
+            notes.push(format!(
+                "- {threads} threads: `moe-experts` read {:.2} s and computed {:.2} s over {} experts",
+                profile.experts.read_seconds,
+                profile.experts.compute_seconds,
+                profile.experts.experts
+            ));
+            // Another thread count sums in another order: the same tokens
+            // unless a step was close to a tie. Say where it was not.
+            let agreement = match pass
+                .generated
+                .iter()
+                .zip(&warm.generated)
+                .position(|(fewer, all)| fewer != all)
+            {
+                None => "the same tokens".to_string(),
+                Some(step) => format!(
+                    "different from the token {} on ({:?} against {:?}); the {all}-thread \
+                     margin at that step was {:.3}",
+                    step + 1,
+                    pass.generated,
+                    warm.generated,
+                    warm.steps[step].margin
+                ),
+            };
+            notes.push(format!("- {threads} threads: {agreement}"));
+            differences.push((threads, compare_logits(&warm, &pass)));
+        }
+        let _ = writeln!(report, "\n### Threads\n");
+        let _ = writeln!(
+            report,
+            "| threads | prefill seconds | median decode step seconds |"
+        );
+        let _ = writeln!(report, "| ---: | ---: | ---: |");
+        for row in rows {
+            let _ = writeln!(report, "{row}");
+        }
+        let _ = writeln!(report);
+        for note in notes {
+            let _ = writeln!(report, "{note}");
+        }
+        for (threads, differences) in &differences {
+            write_logit_differences(
+                &mut report,
+                &format!("Logits, {threads} threads against {all}"),
+                differences,
+            );
+        }
+        write_report(&report);
+    }
+
+    assert!(!warm.generated.is_empty(), "the export generated a token");
+    assert_eq!(cold.generated, warm.generated, "the passes agree");
+    assert_eq!(
+        cold.non_finite + warm.non_finite,
+        0,
+        "every step's logits are finite"
+    );
+    assert!(
+        !warm.text.starts_with("[generated token ids:"),
+        "the generated tokens decode as text: {}",
+        warm.text
+    );
+}

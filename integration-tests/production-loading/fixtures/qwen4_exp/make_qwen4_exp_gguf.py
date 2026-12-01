@@ -19,17 +19,33 @@ real one is `IQ4_NL`). The file carries the hash arrays the export carries and
 the three keys the export lacks (`ple.vocab_size_base`, `ple.vocab_size_divisor`,
 `ple.seed`), because the tiny table is not the real one's size.
 
-Usage: make_qwen4_exp_gguf.py <bundle_dir> <out_dir>   (writes <out_dir>/model.gguf)
+With `--quantize-experts` the routed experts are written block-quantized, as the
+export writes them (it uses the `IQ` formats, which this writer cannot encode):
+`ffn_gate_exps` as `Q8_0`, `ffn_up_exps` and `ffn_down_exps` as `Q4_0` (the only
+formats this writer can encode that the loader reads), blocks of 32 along each
+matrix's input. The bundle's own expert weights are
+then replaced by what those blocks decode to, so that `transformers` computes
+on exactly the values the file holds: make the file *before* the reference.
+
+Usage: make_qwen4_exp_gguf.py <bundle_dir> <out_dir> [--quantize-experts]   (writes <out_dir>/model.gguf)
 """
 import json
 import os
 import sys
 
 import numpy as np
-from gguf import GGUFValueType, GGUFWriter
-from safetensors.numpy import load_file
+from gguf import GGMLQuantizationType, GGUFValueType, GGUFWriter
+from gguf.quants import dequantize, quantize
+from safetensors.numpy import load_file, save_file
 
 A = "qwen4exp"
+
+# What `--quantize-experts` writes each routed projection as.
+EXPERT_TYPES = {
+    "gate_proj": GGMLQuantizationType.Q8_0,
+    "up_proj": GGMLQuantizationType.Q4_0,
+    "down_proj": GGMLQuantizationType.Q4_0,
+}
 
 
 def tiled_heads(heads, key_heads):
@@ -51,7 +67,8 @@ def permute_blocks(x, axis, first, block, heads, key_heads):
 
 
 def main():
-    bundle, out = sys.argv[1], sys.argv[2]
+    quantize_experts = "--quantize-experts" in sys.argv
+    bundle, out = [a for a in sys.argv[1:] if not a.startswith("--")][:2]
     c = json.load(open(f"{bundle}/config.json"))
     t = load_file(f"{bundle}/model.safetensors")
     layers = c["num_hidden_layers"]
@@ -177,7 +194,16 @@ def main():
         put(b + "ffn_gate_inp.weight", t[mlp + "gate.weight"])
         experts = c["num_experts"]
         for hf, dst in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
-            put(f"{b}{dst}.weight", np.stack([t[f"{mlp}experts.{e}.{hf}.weight"] for e in range(experts)]))
+            stacked = np.stack([t[f"{mlp}experts.{e}.{hf}.weight"] for e in range(experts)])
+            if not quantize_experts:
+                put(f"{b}{dst}.weight", stacked)
+                continue
+            kind = EXPERT_TYPES[hf]
+            blocks = quantize(np.ascontiguousarray(stacked.astype(np.float32)), kind)
+            w.add_tensor(f"{b}{dst}.weight", blocks, raw_dtype=kind)
+            decoded = dequantize(blocks, kind)
+            for e in range(experts):
+                t[f"{mlp}experts.{e}.{hf}.weight"] = np.ascontiguousarray(decoded[e])
         for hf, dst in (("gate_proj", "ffn_gate_shexp"), ("up_proj", "ffn_up_shexp"), ("down_proj", "ffn_down_shexp")):
             put(f"{b}{dst}.weight", t[f"{mlp}shared_expert.{hf}.weight"])
         put(b + "ffn_gate_inp_shexp.weight", t[mlp + "shared_expert_gate.weight"][0])
@@ -194,6 +220,8 @@ def main():
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+    if quantize_experts:
+        save_file(t, f"{bundle}/model.safetensors", metadata={"format": "pt"})
     print(f"{out}/model.gguf")
 
 
