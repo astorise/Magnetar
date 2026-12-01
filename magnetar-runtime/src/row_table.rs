@@ -7,12 +7,19 @@
 //! ids alone), so [`RowTable::prefetch`] queues every read at once, sorted
 //! and merged by page; a batched prefetch measured six times faster than the
 //! best threaded `pread` on a cold cache (design D8). [`RowTable::read_rows`]
-//! then copies each row out and converts it to `f32`.
+//! then copies each row out and converts it to `f32`. A row of a block-quantized
+//! table (`IQ4_NL`, the n-gram table of the ISTA-DASLab export: 160 values in 5
+//! blocks of 18 bytes) is dequantized on its own, whole blocks at a time.
 
 use std::sync::Arc;
 
 use crate::production_model_ingestion::{MappedPayload, ProductionIngestionError};
-use crate::{ModelDType, quantization::bf16_to_f32, quantization::f16_to_f32};
+use crate::{
+    ModelDType,
+    quantization::{
+        IQ4_NL_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, bf16_to_f32, dequantize_iq4_nl, f16_to_f32,
+    },
+};
 
 /// The operating system's read granularity: prefetch spans are rounded to it
 /// so that rows sharing a page become one read.
@@ -24,26 +31,37 @@ pub enum RowTableDType {
     F32,
     F16,
     Bf16,
+    /// `IQ4_NL`: 32 values per block of 18 bytes, a row a whole number of
+    /// blocks.
+    Iq4Nl,
 }
 
 impl RowTableDType {
-    /// The row type for a tensor's storage type, `None` for a type with no
-    /// plain per-element form (a quantized table is read dequantized
+    /// The row type for a tensor's storage type, `None` for a type a row
+    /// cannot be read in (such a table is read whole and dequantized
     /// instead).
     pub fn from_model(dtype: ModelDType) -> Option<Self> {
         match dtype {
             ModelDType::F32 => Some(Self::F32),
             ModelDType::F16 => Some(Self::F16),
             ModelDType::Bf16 => Some(Self::Bf16),
+            ModelDType::Iq4Nl => Some(Self::Iq4Nl),
             _ => None,
         }
     }
 
-    /// Bytes per element.
-    pub const fn element_bytes(self) -> u64 {
+    /// Bytes of a row of `columns` values, `None` when a block-quantized
+    /// row would not be a whole number of blocks or the size overflows.
+    pub const fn row_bytes(self, columns: u64) -> Option<u64> {
         match self {
-            Self::F32 => 4,
-            Self::F16 | Self::Bf16 => 2,
+            Self::F32 => columns.checked_mul(4),
+            Self::F16 | Self::Bf16 => columns.checked_mul(2),
+            Self::Iq4Nl => {
+                if !columns.is_multiple_of(Q8_0_BLOCK_ELEMENTS) {
+                    return None;
+                }
+                (columns / Q8_0_BLOCK_ELEMENTS).checked_mul(IQ4_NL_BLOCK_BYTES)
+            }
         }
     }
 }
@@ -91,10 +109,15 @@ impl RowTable {
         columns: u64,
         dtype: RowTableDType,
     ) -> Result<Self, RowTableError> {
-        let expected = rows
-            .checked_mul(columns)
-            .and_then(|elements| elements.checked_mul(dtype.element_bytes()))
-            .ok_or_else(|| RowTableError::Shape("the table's byte size overflows".into()))?;
+        let expected = dtype
+            .row_bytes(columns)
+            .and_then(|row_bytes| row_bytes.checked_mul(rows))
+            .ok_or_else(|| {
+                RowTableError::Shape(format!(
+                    "a row of {columns} {dtype:?} values is not a whole size, or the table's \
+                     byte size overflows"
+                ))
+            })?;
         if rows == 0 || columns == 0 || payload.len() != expected {
             return Err(RowTableError::Shape(format!(
                 "{rows} x {columns} {dtype:?} needs {expected} bytes, the mapping has {}",
@@ -118,7 +141,9 @@ impl RowTable {
     }
 
     fn row_bytes(&self) -> u64 {
-        self.columns * self.dtype.element_bytes()
+        self.dtype
+            .row_bytes(self.columns)
+            .expect("checked when the table was made")
     }
 
     /// Hints that `rows` are about to be read: the pages they live in,
@@ -191,6 +216,7 @@ impl RowTable {
                         .iter()
                         .map(|chunk| bf16_to_f32(u16::from_le_bytes(*chunk))),
                 ),
+                RowTableDType::Iq4Nl => out.extend(dequantize_iq4_nl(&bytes)),
             }
         }
         Ok(out)

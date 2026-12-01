@@ -141,3 +141,50 @@ fn two_handles_to_one_table_are_equal_and_two_tables_are_not() {
     assert_eq!(RowTableHandle(a.clone()), RowTableHandle(a.clone()));
     assert_ne!(RowTableHandle(a), RowTableHandle(b));
 }
+
+/// An `IQ4_NL` table is read a row at a time, each row's blocks decoded on
+/// their own: the rows equal the whole table dequantized and cut by row.
+#[test]
+fn iq4_nl_rows_dequantize_like_the_whole_table() {
+    use crate::quantization::dequantize_iq4_nl;
+    let (rows, columns) = (7u64, 160u64);
+    let blocks = rows * columns / 32;
+    let mut bytes = Vec::new();
+    for block in 0..blocks {
+        // An `f16` scale of 2^-k, then sixteen bytes of indices.
+        bytes.extend(((0x3800 - 0x0400 * (block % 4)) as u16).to_le_bytes());
+        bytes.extend((0..16).map(|i| ((block * 31 + i * 17) % 256) as u8));
+    }
+    let whole = dequantize_iq4_nl(&bytes);
+    assert_eq!(whole.len() as u64, rows * columns);
+    let payload = MemoryPayload::new(bytes);
+    let table = RowTable::new(payload.clone(), rows, columns, RowTableDType::Iq4Nl).unwrap();
+    let want = [6u64, 0, 3, 3];
+    let read = table.read_rows(&want).unwrap();
+    for (position, row) in want.iter().enumerate() {
+        let row = *row as usize;
+        assert_eq!(
+            read[position * 160..(position + 1) * 160],
+            whole[row * 160..(row + 1) * 160],
+            "row {row}"
+        );
+    }
+    // A row is 90 bytes: prefetch spans are still whole pages.
+    table.prefetch(&[0, 6]);
+    assert_eq!(payload.hints.lock().unwrap()[0][0].0, 0);
+}
+
+#[test]
+fn a_quantized_row_that_is_not_whole_blocks_is_refused() {
+    let payload = MemoryPayload::new(vec![0; 18 * 3]);
+    // 40 columns are one block and a quarter.
+    assert!(RowTable::new(payload.clone(), 2, 40, RowTableDType::Iq4Nl).is_err());
+    assert!(RowTable::new(payload, 3, 32, RowTableDType::Iq4Nl).is_ok());
+    assert_eq!(RowTableDType::Iq4Nl.row_bytes(160), Some(90));
+    assert_eq!(RowTableDType::Iq4Nl.row_bytes(33), None);
+    assert_eq!(
+        RowTableDType::from_model(ModelDType::Iq4Nl),
+        Some(RowTableDType::Iq4Nl)
+    );
+    assert_eq!(RowTableDType::from_model(ModelDType::Q4K), None);
+}

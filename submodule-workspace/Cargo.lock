@@ -1098,6 +1098,7 @@ version = "1.0.0"
 dependencies = [
  "magnetar-format-gguf",
  "magnetar-runtime",
+ "memmap2",
  "sha2 0.11.3",
  "tokenizers",
 ]
