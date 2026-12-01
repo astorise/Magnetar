@@ -30,6 +30,10 @@ pub(crate) struct TableUse {
     pub(crate) reads: AtomicU64,
     /// Bytes those reads copied.
     pub(crate) bytes_read: AtomicU64,
+    /// Nanoseconds spent inside those reads (summed over every thread that
+    /// read: the copy out of the mapping, which waits for a page not yet in
+    /// the cache).
+    pub(crate) read_nanos: AtomicU64,
     /// Prefetch hints, and the spans they carried.
     pub(crate) prefetches: AtomicU64,
     pub(crate) prefetched_spans: AtomicU64,
@@ -113,7 +117,11 @@ impl MappedPayload for CountedMapping {
     }
 
     fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), ProductionIngestionError> {
+        let started = std::time::Instant::now();
         self.inner.read_at(offset, out)?;
+        self.usage
+            .read_nanos
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.usage.reads.fetch_add(1, Ordering::Relaxed);
         self.usage
             .bytes_read

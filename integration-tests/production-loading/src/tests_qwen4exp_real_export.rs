@@ -7,11 +7,23 @@
 //! There is no `transformers` reference at this size (the model is 120 billion
 //! parameters), so this is not a numerical qualification: it checks that the
 //! model loads without staging an expert, that every step's logits are finite,
-//! and that the text it generates is text, and it reports what the run cost:
-//! how long ingestion, loading and every step took, the bytes of experts and
-//! of n-gram rows each step read, and the memory the process and the page
-//! cache held. That is the baseline the GPU expert cache (task 4.2) is
-//! measured against.
+//! and that the text it generates is text, and it reports what the run cost
+//! and where it went. That is the baseline the GPU expert cache (task 4.2) is
+//! measured against, and the profile of a decode step that says what to
+//! speed up first.
+//!
+//! The same prompt runs several times on one loaded model: **cold** (the
+//! page cache dropped when the system allows it, so the experts come off the
+//! disk), then **warm** (the experts the first pass touched are cached, so
+//! what is left is compute), with the Runtime's phase attribution on. Each
+//! pass reports every step's time, the bytes of experts it read and the
+//! time spent copying them out of the mapping, the optimized CPU Provider's
+//! per-Kernel profile, and how the table-reading `moe-experts` split its
+//! time between the router, reading the experts and the packed matmuls.
+//! `MAGNETAR_QWEN4EXP_SCALING_THREADS` (a comma-separated list, e.g.
+//! `4,2`) then reloads the model with that many threads and runs the warm
+//! prompt again: a run that does not slow down as threads leave is not
+//! bound by them.
 //!
 //! The ignored test is run by `.github/workflows/qwen4exp-real-export.yml`,
 //! which downloads the two files, pinned by revision, size and digest.
@@ -23,12 +35,14 @@
 //!
 //! `MAGNETAR_QWEN4EXP_PROMPT` (default "The capital of France is"),
 //! `MAGNETAR_QWEN4EXP_MAX_TOKENS` (default 8) and `MAGNETAR_QWEN4EXP_REPORT`
-//! (a Markdown file the report is written to) tune it.
+//! (a Markdown file the report is written to) tune it, and
+//! `MAGNETAR_QWEN4EXP_SCALING_THREADS` adds the thread-scaling runs.
 
-use crate::mapped_tables::MappedTables;
+use crate::mapped_tables::{MappedTables, TableUse};
 use magnetar_loader_gguf::{GgufIngestor, GgufTokenizer};
-use magnetar_provider_cpu::native::{NativeCpuExecutor, NativeCpuProvider};
+use magnetar_provider_cpu::native::{CpuProfile, NativeCpuExecutor, NativeCpuProvider};
 use magnetar_runtime::model::ModelTrustStore;
+use magnetar_runtime::phase_attribution::{PhaseAttributionReport, StepKind};
 use magnetar_runtime::production_model_ingestion::{
     ProductionArtifactPayloadSource, ProductionModelArtifactIngestor, ProductionModelSource,
 };
@@ -43,7 +57,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn export_dir() -> PathBuf {
     std::env::var_os("MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR")
@@ -121,6 +135,188 @@ fn gib(bytes: Option<u64>) -> String {
     })
 }
 
+/// One step of a pass: its time, and what it read.
+struct Step {
+    seconds: f64,
+    expert_bytes: u64,
+    /// Seconds spent copying experts out of the mapping (serial, in the
+    /// Kernel's own thread).
+    expert_read_seconds: f64,
+    ngram_bytes: u64,
+}
+
+/// One generation of the prompt.
+struct Pass {
+    steps: Vec<Step>,
+    generated: Vec<u32>,
+    text: String,
+    non_finite: usize,
+}
+
+/// Generates `prompt` on `model`, one record per step (the prefill, then a
+/// decode step for every token after the first).
+fn generate(
+    model: &mut ProductionLoadedModel,
+    prompt: &str,
+    max_tokens: usize,
+    experts: &TableUse,
+    ngram: &TableUse,
+) -> Pass {
+    let steps = std::cell::RefCell::new(Vec::new());
+    let clock = std::cell::Cell::new(Instant::now());
+    let non_finite = std::cell::Cell::new(0usize);
+    let seen = std::cell::Cell::new((
+        experts.bytes_read.load(Ordering::Relaxed),
+        experts.read_nanos.load(Ordering::Relaxed),
+        ngram.bytes_read.load(Ordering::Relaxed),
+    ));
+    let request = ProductionGenerationRequest {
+        prompt: PromptInput::PlainText(prompt.to_string()),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(max_tokens),
+        max_generation_millis: None,
+    };
+    clock.set(Instant::now());
+    let outcome = model
+        .generate_streaming_with_logits(
+            request,
+            None,
+            &mut |_| ControlFlow::Continue(()),
+            &mut |logits| {
+                let seconds = clock.get().elapsed().as_secs_f64();
+                let now = (
+                    experts.bytes_read.load(Ordering::Relaxed),
+                    experts.read_nanos.load(Ordering::Relaxed),
+                    ngram.bytes_read.load(Ordering::Relaxed),
+                );
+                let before = seen.replace(now);
+                steps.borrow_mut().push(Step {
+                    seconds,
+                    expert_bytes: now.0 - before.0,
+                    expert_read_seconds: (now.1 - before.1) as f64 / 1e9,
+                    ngram_bytes: now.2 - before.2,
+                });
+                non_finite.set(non_finite.get() + logits.iter().filter(|v| !v.is_finite()).count());
+                clock.set(Instant::now());
+            },
+        )
+        .unwrap_or_else(|error| panic!("the export generates: {error}"));
+    Pass {
+        steps: steps.into_inner(),
+        generated: outcome.result.output.generated_token_ids.clone(),
+        text: outcome.text,
+        non_finite: non_finite.get(),
+    }
+}
+
+fn step_label(index: usize) -> String {
+    if index == 0 {
+        "prefill".to_string()
+    } else {
+        format!("decode {index}")
+    }
+}
+
+/// The median of the decode steps' seconds (the steps after the prefill).
+fn median_decode(pass: &Pass) -> f64 {
+    let mut decode: Vec<f64> = pass.steps.iter().skip(1).map(|step| step.seconds).collect();
+    decode.sort_by(f64::total_cmp);
+    decode.get(decode.len() / 2).copied().unwrap_or(f64::NAN)
+}
+
+/// A pass's steps, the Provider's profile of the whole pass, and where the
+/// table-reading `moe-experts` spent its time.
+fn write_pass(report: &mut String, title: &str, pass: &Pass, profile: &CpuProfile) {
+    let _ = writeln!(report, "\n### {title}\n");
+    let _ = writeln!(
+        report,
+        "| step | seconds | expert MB read | seconds copying experts | n-gram bytes |"
+    );
+    let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
+    for (index, step) in pass.steps.iter().enumerate() {
+        let _ = writeln!(
+            report,
+            "| {} | {:.2} | {:.0} | {:.2} | {} |",
+            step_label(index),
+            step.seconds,
+            step.expert_bytes as f64 / 1e6,
+            step.expert_read_seconds,
+            step.ngram_bytes
+        );
+    }
+    let _ = writeln!(
+        report,
+        "\ngenerated {} tokens {:?}: {:?}; median decode step {:.2} s",
+        pass.generated.len(),
+        pass.generated,
+        pass.text,
+        median_decode(pass)
+    );
+    let total: f64 = pass.steps.iter().map(|step| step.seconds).sum();
+    let experts = &profile.experts;
+    let _ = writeln!(
+        report,
+        "\n`moe-experts` over the pass ({} calls, {} experts run, {:.0} MB read): router and hints {:.2} s, \
+         reading the experts {:.2} s, the packed matmuls with the activation and the combine {:.2} s \
+         (of {total:.1} s)",
+        experts.calls,
+        experts.experts,
+        experts.bytes_read as f64 / 1e6,
+        experts.route_seconds,
+        experts.read_seconds,
+        experts.compute_seconds
+    );
+    if !profile.kernels.is_empty() {
+        let _ = writeln!(report, "\n| Kernel | calls | seconds | ms each |");
+        let _ = writeln!(report, "| --- | ---: | ---: | ---: |");
+        for (name, calls, seconds) in profile.kernels.iter().take(14) {
+            let _ = writeln!(
+                report,
+                "| {name} | {calls} | {seconds:.2} | {:.2} |",
+                seconds * 1e3 / (*calls).max(1) as f64
+            );
+        }
+        let _ = writeln!(
+            report,
+            "\npacked weights expanded to f32 for a Kernel without a packed path: {} ({:.2} s)",
+            profile.expanded.0, profile.expanded.1
+        );
+    }
+}
+
+/// The Runtime's phase attribution of the decode and prefill steps: the
+/// leaves that took the most host time.
+fn write_phases(report: &mut String, phases: &PhaseAttributionReport) {
+    for summary in &phases.summaries {
+        if !matches!(summary.kind, StepKind::Decode | StepKind::Prefill) {
+            continue;
+        }
+        let _ = writeln!(
+            report,
+            "\nPhase attribution, {:?}: {} steps, {:.2} s of wall time, {:.2} s unattributed\n",
+            summary.kind,
+            summary.steps,
+            summary.wall_micros as f64 / 1e6,
+            summary.unattributed_micros as f64 / 1e6
+        );
+        let _ = writeln!(report, "| phase | operator | count | seconds |");
+        let _ = writeln!(report, "| --- | --- | ---: | ---: |");
+        let mut leaves: Vec<_> = summary.phases.iter().collect();
+        leaves.sort_by_key(|(_, total)| std::cmp::Reverse(total.host_micros));
+        for (key, total) in leaves.into_iter().take(12) {
+            let _ = writeln!(
+                report,
+                "| {:?} | {} | {} | {:.2} |",
+                key.phase,
+                key.operator.as_deref().unwrap_or(""),
+                total.count,
+                total.host_micros as f64 / 1e6
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs the 68 GB ISTA-DASLab export (MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR); run by qwen4exp-real-export.yml"]
 fn qwen4exp_real_export_generates_on_the_cpu() {
@@ -131,6 +327,11 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(8);
+    let scaling: Vec<usize> = std::env::var("MAGNETAR_QWEN4EXP_SCALING_THREADS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|threads| threads.trim().parse().ok())
+        .collect();
     let mut report = String::new();
 
     // The loader reads the header of the first shard, lists the second's
@@ -159,13 +360,6 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
     )
     .expect("the export's own vocabulary builds a tokenizer");
     let tokenizer: Arc<dyn Tokenizer + Send + Sync> = Arc::new(tokenizer);
-    let component = crate::test_support::real_component_for_architecture_family("qwen4exp");
-    let fixture = production_model_fixture(
-        ingested.manifest.clone(),
-        tokenizer.metadata().clone(),
-        tokenizer,
-    )
-    .expect("the production fixture builds");
 
     // The experts' and the n-gram table's mappings, counted. Nothing else is
     // wrapped: every other weight is staged as for any model.
@@ -174,17 +368,36 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
     let (expert_source, experts) = MappedTables::observing(Arc::new(ngram_source), ".moe.experts_");
     let expert_source: Arc<dyn ProductionArtifactPayloadSource> = Arc::new(expert_source);
 
-    let load_clock = Instant::now();
-    let provider = Arc::new(NativeCpuProvider::with_executor(NativeCpuExecutor::new()));
-    let mut model = ProductionLoadedModel::load_with_component(
-        fixture,
-        expert_source.as_ref(),
-        ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone()),
-        provider,
-        Some(component),
-    )
-    .unwrap_or_else(|error| panic!("the export loads: {error}"));
-    let load = load_clock.elapsed();
+    // A model on a Provider of `threads` threads (all the CPU's when `None`),
+    // profiling, with the handle to read its profile.
+    let load = |threads: Option<usize>| {
+        let started = Instant::now();
+        let executor = match threads {
+            Some(threads) => NativeCpuExecutor::with_threads(threads),
+            None => NativeCpuExecutor::new(),
+        }
+        .profiled();
+        let provider = Arc::new(NativeCpuProvider::with_executor(executor));
+        let handle = provider.executor();
+        let fixture = production_model_fixture(
+            ingested.manifest.clone(),
+            tokenizer.metadata().clone(),
+            tokenizer.clone(),
+        )
+        .expect("the production fixture builds");
+        let model = ProductionLoadedModel::load_with_component(
+            fixture,
+            expert_source.as_ref(),
+            ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone()),
+            provider,
+            Some(crate::test_support::real_component_for_architecture_family(
+                "qwen4exp",
+            )),
+        )
+        .unwrap_or_else(|error| panic!("the export loads: {error}"));
+        (model, handle, started.elapsed())
+    };
+    let (mut model, executor, loading) = load(None);
     let after_load = (process_bytes("VmRSS"), page_cache_bytes());
 
     let mapped = experts.mapped.lock().unwrap().clone();
@@ -195,10 +408,9 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
     );
     let _ = writeln!(
         report,
-        "- ingestion {:.1} s, loading {:.1} s; {} layers, vocabulary {vocab}",
+        "- ingestion {:.1} s, loading {:.1} s; {layers} layers, vocabulary {vocab}",
         ingest.as_secs_f64(),
-        load.as_secs_f64(),
-        layers
+        loading.as_secs_f64(),
     );
     let _ = writeln!(
         report,
@@ -223,94 +435,97 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
         whole.is_empty(),
         "no expert tensor is read whole: {whole:?}"
     );
-
-    // One prefill, then a decode step per token: each step's time, and the
-    // bytes of experts and rows of the n-gram table it read.
-    let steps: std::sync::Mutex<Vec<(Duration, u64, u64)>> = std::sync::Mutex::new(Vec::new());
-    let clock = std::cell::Cell::new(Instant::now());
-    let (mut expert_seen, mut ngram_seen) = (0u64, 0u64);
-    let non_finite = std::cell::Cell::new(0usize);
-    let request = ProductionGenerationRequest {
-        prompt: PromptInput::PlainText(prompt.clone()),
-        parameters: GenerationParameters::greedy(),
-        stop_conditions: StopConditions::default(),
-        max_new_tokens: Some(max_tokens),
-        max_generation_millis: None,
+    let write_report = |report: &str| {
+        eprintln!("{report}");
+        if let Some(path) = std::env::var_os("MAGNETAR_QWEN4EXP_REPORT") {
+            std::fs::write(&path, report).expect("the report is written");
+        }
     };
-    clock.set(Instant::now());
-    let outcome = model
-        .generate_streaming_with_logits(
-            request,
-            None,
-            &mut |_| ControlFlow::Continue(()),
-            &mut |logits| {
-                let elapsed = clock.get().elapsed();
-                let (experts_now, ngram_now) = (
-                    experts.bytes_read.load(Ordering::Relaxed),
-                    ngram.bytes_read.load(Ordering::Relaxed),
-                );
-                steps.lock().unwrap().push((
-                    elapsed,
-                    experts_now - expert_seen,
-                    ngram_now - ngram_seen,
-                ));
-                expert_seen = experts_now;
-                ngram_seen = ngram_now;
-                non_finite.set(non_finite.get() + logits.iter().filter(|v| !v.is_finite()).count());
-                clock.set(Instant::now());
-            },
-        )
-        .unwrap_or_else(|error| panic!("the export generates: {error}"));
 
-    let generated = &outcome.result.output.generated_token_ids;
+    // Cold: the experts come off the disk when the page cache can be
+    // dropped (it needs the right to write `/proc/sys/vm/drop_caches`).
+    let dropped = crate::mapped_tables::drop_page_cache();
     let _ = writeln!(
         report,
-        "\n| step | seconds | expert bytes read | n-gram bytes read |"
+        "- page cache dropped before the cold pass: {dropped} (now {})",
+        gib(page_cache_bytes())
     );
-    let _ = writeln!(report, "| --- | ---: | ---: | ---: |");
-    for (index, (elapsed, expert_bytes, ngram_bytes)) in steps.lock().unwrap().iter().enumerate() {
-        let label = if index == 0 {
-            "prefill".to_string()
-        } else {
-            format!("decode {index}")
-        };
-        let _ = writeln!(
-            report,
-            "| {label} | {:.2} | {expert_bytes} | {ngram_bytes} |",
-            elapsed.as_secs_f64()
-        );
-    }
+    let _ = executor.take_profile();
+    let cold = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
+    write_pass(&mut report, "Cold pass", &cold, &executor.take_profile());
+    write_report(&report);
+
+    // Warm, with the phase attribution on: the same prompt chooses the same
+    // experts, now in the page cache.
+    model.enable_phase_attribution();
+    let warm = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
+    let phases = model.take_phase_attribution();
+    model.disable_phase_attribution();
+    write_pass(&mut report, "Warm pass", &warm, &executor.take_profile());
+    write_phases(&mut report, &phases);
     let _ = writeln!(
         report,
-        "\n- prompt {prompt:?}; generated {} tokens {generated:?}: {:?}",
-        generated.len(),
-        outcome.text
-    );
-    let _ = writeln!(
-        report,
-        "- expert reads {} ({} bytes), prefetch hints {}; n-gram row reads {}",
-        experts.reads.load(Ordering::Relaxed),
-        experts.bytes_read.load(Ordering::Relaxed),
-        experts.prefetches.load(Ordering::Relaxed),
-        ngram.reads.load(Ordering::Relaxed)
-    );
-    let _ = writeln!(
-        report,
-        "- at the end: process {} (peak {}), page cache {}",
+        "\n- at the end: process {} (peak {}), page cache {}",
         gib(process_bytes("VmRSS")),
         gib(process_bytes("VmHWM")),
         gib(page_cache_bytes())
     );
-    eprintln!("{report}");
-    if let Some(path) = std::env::var_os("MAGNETAR_QWEN4EXP_REPORT") {
-        std::fs::write(&path, &report).expect("the report is written");
+    write_report(&report);
+
+    // The warm prompt again with fewer threads: how the median decode step
+    // moves tells whether the threads bound it.
+    if !scaling.is_empty() {
+        let all = std::thread::available_parallelism().map_or(1, |count| count.get());
+        let mut rows = vec![format!(
+            "| {all} (the warm pass above) | {:.2} | {:.2} |",
+            warm.steps[0].seconds,
+            median_decode(&warm)
+        )];
+        let mut notes = Vec::new();
+        drop(model);
+        for threads in scaling {
+            let (mut model, executor, _) = load(Some(threads));
+            let pass = generate(&mut model, &prompt, max_tokens.min(4), &experts, &ngram);
+            let profile = executor.take_profile();
+            rows.push(format!(
+                "| {threads} | {:.2} | {:.2} |",
+                pass.steps[0].seconds,
+                median_decode(&pass)
+            ));
+            notes.push(format!(
+                "- {threads} threads: `moe-experts` read {:.2} s and computed {:.2} s over {} experts",
+                profile.experts.read_seconds,
+                profile.experts.compute_seconds,
+                profile.experts.experts
+            ));
+            assert_eq!(pass.generated, warm.generated[..pass.generated.len()]);
+        }
+        let _ = writeln!(report, "\n### Threads\n");
+        let _ = writeln!(
+            report,
+            "| threads | prefill seconds | median decode step seconds |"
+        );
+        let _ = writeln!(report, "| ---: | ---: | ---: |");
+        for row in rows {
+            let _ = writeln!(report, "{row}");
+        }
+        let _ = writeln!(report);
+        for note in notes {
+            let _ = writeln!(report, "{note}");
+        }
+        write_report(&report);
     }
 
-    assert!(!generated.is_empty(), "the export generated a token");
-    assert_eq!(non_finite.get(), 0, "every step's logits are finite");
+    assert!(!warm.generated.is_empty(), "the export generated a token");
+    assert_eq!(cold.generated, warm.generated, "the passes agree");
+    assert_eq!(
+        cold.non_finite + warm.non_finite,
+        0,
+        "every step's logits are finite"
+    );
     assert!(
-        !outcome.text.starts_with("[generated token ids:"),
+        !warm.text.starts_with("[generated token ids:"),
         "the generated tokens decode as text: {}",
-        outcome.text
+        warm.text
     );
 }

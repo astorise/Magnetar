@@ -11,10 +11,18 @@ name: Qwen3.8-Flash-Next real export (CPU)
 # The runner is the GPU one only because it is the one with the disk, the 31 GB
 # of RAM and the NVMe the 68 GB need (Strata's reference run, design.md); this
 # job does not use the GPUs. It is manual: a download of 68 GB is not a PR check.
-# GitHub dispatches only a workflow on the default branch, so it can be started
-# only once this file is merged (run 46627542343 was started by a push to the
-# branch that introduced it).
+# GitHub dispatches only a workflow on the default branch, so until this file is
+# merged it is started by a push that changes it, on the branch that introduced it
+# (runs 46627542343 and the profile that followed it).
 on:
+  # GitHub dispatches only a workflow that is on the default branch. Until this
+  # one is merged, a push that changes this very file on the branch that
+  # introduces it runs it (remove this trigger when that is done).
+  push:
+    branches:
+      - claude/expert-residency-cpu
+    paths:
+      - .github/workflows/qwen4exp-real-export.yml
   workflow_dispatch:
     inputs:
       prompt:
@@ -138,6 +146,9 @@ jobs:
         env:
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+          # After the cold and the warm pass, the warm prompt again on a model
+          # reloaded with this many threads (the machine has 8).
+          MAGNETAR_QWEN4EXP_SCALING_THREADS: "4,2"
         shell: bash
         run: |
           set -o pipefail
