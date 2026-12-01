@@ -429,10 +429,20 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(8);
-    let scaling: Vec<usize> = std::env::var("MAGNETAR_QWEN4EXP_SCALING_THREADS")
+    // Each entry reloads the model on a Provider of that many threads; a
+    // trailing `f` gives it f32 activations instead of int8 ones. An entry
+    // twice reloads the same configuration twice.
+    let scaling: Vec<(usize, bool)> = std::env::var("MAGNETAR_QWEN4EXP_SCALING_THREADS")
         .unwrap_or_default()
         .split(',')
-        .filter_map(|threads| threads.trim().parse().ok())
+        .filter_map(|entry| {
+            let entry = entry.trim();
+            let (threads, int8) = match entry.strip_suffix('f') {
+                Some(threads) => (threads, false),
+                None => (entry, true),
+            };
+            threads.parse().ok().map(|threads| (threads, int8))
+        })
         .collect();
     let mut report = String::new();
 
@@ -472,10 +482,12 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
 
     // A model on a Provider of `threads` threads (all the CPU's when `None`),
     // profiling, with the handle to read its profile.
-    let load = |threads: Option<usize>| {
+    let load = |configuration: Option<(usize, bool)>| {
         let started = Instant::now();
-        let executor = match threads {
-            Some(threads) => NativeCpuExecutor::with_threads(threads),
+        let executor = match configuration {
+            Some((threads, true)) => NativeCpuExecutor::with_threads(threads),
+            // The other controls are the defaults `new()` takes.
+            Some((threads, false)) => NativeCpuExecutor::with_pools(true, false, threads, None),
             None => NativeCpuExecutor::new(),
         }
         .profiled();
@@ -582,39 +594,50 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
     );
     write_report(&report);
 
-    // The warm prompt again with fewer threads: how the median decode step
-    // moves tells whether the threads bound it.
+    // The warm prompt again on a reloaded model with other settings: how the
+    // median decode step moves tells whether the threads bound it, and how
+    // the logits move says what depends on them (or on the reload, or on the
+    // int8 activations).
     if !scaling.is_empty() {
+        let label = |(threads, int8): (usize, bool)| {
+            if int8 {
+                format!("{threads} threads")
+            } else {
+                format!("{threads} threads, f32 activations")
+            }
+        };
         let mut rows = vec![format!(
-            "| {all} (the warm pass above) | {:.2} | {:.2} |",
+            "| {all} threads (the warm pass above) | {:.2} | {:.2} |",
             warm.steps[0].seconds,
             median_decode(&warm)
         )];
         let mut notes = Vec::new();
+        let mut done: Vec<((usize, bool), Pass)> = Vec::new();
         let mut differences = Vec::new();
         drop(model);
-        for threads in scaling {
-            let (mut model, executor, _) = load(Some(threads));
+        for configuration in scaling {
+            let (mut model, executor, _) = load(Some(configuration));
             let pass = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
             let profile = executor.take_profile();
+            let name = label(configuration);
             rows.push(format!(
-                "| {threads} | {:.2} | {:.2} |",
+                "| {name} | {:.2} | {:.2} |",
                 pass.steps[0].seconds,
                 median_decode(&pass)
             ));
             notes.push(format!(
-                "- {threads} threads: `moe-experts` read {:.2} s and computed {:.2} s over {} experts",
+                "- {name}: `moe-experts` read {:.2} s and computed {:.2} s over {} experts",
                 profile.experts.read_seconds,
                 profile.experts.compute_seconds,
                 profile.experts.experts
             ));
-            // Another thread count sums in another order: the same tokens
+            // Another configuration may sum in another order: the same tokens
             // unless a step was close to a tie. Say where it was not.
             let agreement = match pass
                 .generated
                 .iter()
                 .zip(&warm.generated)
-                .position(|(fewer, all)| fewer != all)
+                .position(|(other, first)| other != first)
             {
                 None => "the same tokens".to_string(),
                 Some(step) => format!(
@@ -626,15 +649,26 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
                     warm.steps[step].margin
                 ),
             };
-            notes.push(format!("- {threads} threads: {agreement}"));
-            differences.push((threads, compare_logits(&warm, &pass)));
+            notes.push(format!("- {name}: {agreement}"));
+            differences.push((
+                format!("{name} against {all} threads"),
+                compare_logits(&warm, &pass),
+            ));
+            // Against the earlier reload of the same configuration, if any.
+            if let Some((_, earlier)) = done.iter().find(|(seen, _)| *seen == configuration) {
+                differences.push((
+                    format!("{name}, reloaded, against the first load of the same"),
+                    compare_logits(earlier, &pass),
+                ));
+            }
+            done.push((configuration, pass));
         }
         let _ = writeln!(report, "\n### Threads\n");
         let _ = writeln!(
             report,
-            "| threads | prefill seconds | median decode step seconds |"
+            "| configuration | prefill seconds | median decode step seconds |"
         );
-        let _ = writeln!(report, "| ---: | ---: | ---: |");
+        let _ = writeln!(report, "| --- | ---: | ---: |");
         for row in rows {
             let _ = writeln!(report, "{row}");
         }
@@ -642,12 +676,8 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
         for note in notes {
             let _ = writeln!(report, "{note}");
         }
-        for (threads, differences) in &differences {
-            write_logit_differences(
-                &mut report,
-                &format!("Logits, {threads} threads against {all}"),
-                differences,
-            );
+        for (title, differences) in &differences {
+            write_logit_differences(&mut report, &format!("Logits, {title}"), differences);
         }
         write_report(&report);
     }
