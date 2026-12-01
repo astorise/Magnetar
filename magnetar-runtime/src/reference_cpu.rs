@@ -1624,6 +1624,8 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         baseline_advertisement("affine-layernorm", OperatorFamily::Normalization),
         baseline_advertisement("gelu-exact", OperatorFamily::Activation),
         baseline_advertisement("slice-last", OperatorFamily::Tensor),
+        baseline_advertisement("position-range", OperatorFamily::Tensor),
+        baseline_advertisement("remainder-scalar", OperatorFamily::Tensor),
         baseline_advertisement("softmax", OperatorFamily::Activation),
         baseline_advertisement("silu", OperatorFamily::Activation),
         baseline_advertisement("gelu", OperatorFamily::Activation),
@@ -2632,14 +2634,19 @@ impl ReferenceCpuExecutor {
 
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
         let name = invocation.kernel.name.as_str();
-        if matches!(name, "affine-layernorm" | "gelu-exact" | "slice-last")
-            && invocation.outputs.iter().any(|output| {
-                invocation
-                    .inputs
-                    .iter()
-                    .any(|input| input.resource.id == output.resource.id)
-            })
-        {
+        if matches!(
+            name,
+            "affine-layernorm"
+                | "gelu-exact"
+                | "slice-last"
+                | "remainder-scalar"
+                | "position-range"
+        ) && invocation.outputs.iter().any(|output| {
+            invocation
+                .inputs
+                .iter()
+                .any(|input| input.resource.id == output.resource.id)
+        }) {
             return Err(KernelError::KernelAliasingUnsupported);
         }
         let mut result = KernelResult::success(invocation.id.clone());
@@ -3246,6 +3253,16 @@ impl ReferenceCpuExecutor {
                 crate::operator_semantics::gelu_exact(&self.input_tensor(invocation, 0)?)
                     .map_err(KernelError::from)?
             }
+            "remainder-scalar" => {
+                let divisor =
+                    crate::operator_semantics::remainder_scalar_divisor(&invocation.attributes)
+                        .map_err(KernelError::from)?;
+                crate::operator_semantics::remainder_scalar(
+                    &self.input_tensor(invocation, 0)?,
+                    divisor,
+                )
+                .map_err(KernelError::from)?
+            }
             "slice-last" => {
                 let (start, width) =
                     crate::operator_semantics::slice_last_attributes(&invocation.attributes)
@@ -3254,6 +3271,21 @@ impl ReferenceCpuExecutor {
                     &self.input_tensor(invocation, 0)?,
                     start,
                     width,
+                )
+                .map_err(KernelError::from)?
+            }
+            "position-range" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "position-range expects one input and one output".into(),
+                    });
+                }
+                let offset =
+                    crate::operator_semantics::position_range_offset(&invocation.attributes)
+                        .map_err(KernelError::from)?;
+                crate::operator_semantics::position_range(
+                    &self.input_tensor(invocation, 0)?,
+                    offset,
                 )
                 .map_err(KernelError::from)?
             }
@@ -3641,7 +3673,12 @@ impl ReferenceCpuExecutor {
         };
         if matches!(
             name,
-            "affine-layernorm" | "gelu-exact" | "slice-last" | "differential-attention"
+            "affine-layernorm"
+                | "gelu-exact"
+                | "slice-last"
+                | "remainder-scalar"
+                | "position-range"
+                | "differential-attention"
         ) && invocation
             .outputs
             .first()

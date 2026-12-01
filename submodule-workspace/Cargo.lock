@@ -407,9 +407,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -551,7 +551,7 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "signature",
  "subtle",
  "zeroize",
@@ -916,12 +916,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
-name = "magnetar-cli"
+name = "magnetar-component-kev"
 version = "0.1.0"
 dependencies = [
- "magnetar-loader-huggingface",
- "magnetar-roadmap-contracts",
- "magnetar-runtime",
+ "serde_json",
 ]
 
 [[package]]
@@ -949,6 +947,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "wit-bindgen 0.63.0",
 ]
 
 [[package]]
@@ -964,7 +963,7 @@ name = "magnetar-core"
 version = "1.0.0"
 dependencies = [
  "ed25519-dalek",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -977,7 +976,7 @@ dependencies = [
  "magnetar-model",
  "serde",
  "serde_norway",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "wasmtime",
 ]
 
@@ -1009,6 +1008,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
+ "magnetar-component-kev",
+ "magnetar-component-laya",
+ "magnetar-component-modernbert",
+ "magnetar-format-safetensors",
  "magnetar-loader-gguf",
  "magnetar-loader-huggingface",
  "magnetar-provider-cpu",
@@ -1024,7 +1027,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1042,18 +1045,21 @@ dependencies = [
  "magnetar-provider-cpu",
  "magnetar-provider-cuda",
  "magnetar-runtime",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "magnetar-integration-production-loading"
 version = "0.1.0"
 dependencies = [
+ "magnetar-component-kev",
  "magnetar-component-laya",
  "magnetar-component-modernbert",
  "magnetar-component-nemotron",
  "magnetar-component-olala",
  "magnetar-format-gguf",
+ "magnetar-format-safetensors",
+ "magnetar-inference-component",
  "magnetar-inference-qualification",
  "magnetar-integration-resident-provider",
  "magnetar-loader-gguf",
@@ -1062,7 +1068,7 @@ dependencies = [
  "magnetar-provider-cuda",
  "magnetar-runtime",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tempfile",
 ]
 
@@ -1082,7 +1088,7 @@ dependencies = [
  "magnetar-graph",
  "magnetar-model",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tar",
 ]
 
@@ -1092,7 +1098,7 @@ version = "1.0.0"
 dependencies = [
  "magnetar-format-gguf",
  "magnetar-runtime",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tokenizers",
 ]
 
@@ -1106,7 +1112,7 @@ dependencies = [
  "minijinja",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tokenizers",
 ]
 
@@ -1120,7 +1126,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1154,13 +1160,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "magnetar-roadmap-contracts"
-version = "0.1.0"
-dependencies = [
- "magnetar-runtime",
-]
-
-[[package]]
 name = "magnetar-runtime"
 version = "1.0.0"
 dependencies = [
@@ -1175,7 +1174,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tar",
  "wasmtime",
 ]
@@ -1671,9 +1670,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.0"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",

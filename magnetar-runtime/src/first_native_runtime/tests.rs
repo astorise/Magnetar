@@ -1875,6 +1875,7 @@ pub(super) fn execute_qwen_prefill_hidden_states_through_dispatch(
     let mut node_events = Vec::new();
     let mut dispatch_ctx = FirstNativeDispatchContext {
         resource_namespace: None,
+        private_input_resources: None,
         runtime,
         provider: provider.clone(),
         prepared_plan: Some(prepared_plan),
@@ -2029,6 +2030,8 @@ pub(super) fn execute_qwen_prefill_hidden_states_through_dispatch(
             k: k_resource,
             v: v_resource,
             rows: None,
+            history_schema: None,
+            history_owner: None,
         });
         let (_dispatch, attention_out) = dispatch_qwen_attention(
             &mut dispatch_ctx,
@@ -2152,6 +2155,7 @@ pub(super) fn execute_qwen_decode_hidden_states_through_dispatch(
     let mut node_events = Vec::new();
     let mut dispatch_ctx = FirstNativeDispatchContext {
         resource_namespace: None,
+        private_input_resources: None,
         runtime,
         provider: provider.clone(),
         prepared_plan: Some(prepared_plan),
@@ -2325,6 +2329,8 @@ pub(super) fn execute_qwen_decode_hidden_states_through_dispatch(
             k: k_resource,
             v: v_resource,
             rows: None,
+            history_schema: None,
+            history_owner: None,
         });
         let (_dispatch, attention_out) = dispatch_qwen_attention(
             &mut dispatch_ctx,
@@ -5459,6 +5465,7 @@ pub(super) fn check_graph_dispatch_ignores_kernel_registry_preference_change_aft
     let mut node_events = Vec::new();
     let mut dispatch_ctx = FirstNativeDispatchContext {
         resource_namespace: None,
+        private_input_resources: None,
         runtime: &mut runtime,
         provider: provider.clone(),
         prepared_plan: Some(&mut plan),

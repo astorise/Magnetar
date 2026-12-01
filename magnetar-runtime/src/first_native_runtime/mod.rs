@@ -82,12 +82,18 @@ mod engine;
 mod executor;
 mod fixture;
 mod graph_execution;
+mod history_decode_planning;
+mod kv_history_inputs;
 mod kv_pool;
 mod kv_state;
 mod prefill_buckets;
 mod prefill_chunks;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod prefill_observation;
 mod prepared_plans;
 mod production;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod production_encoder;
 mod recurrent_state;
 mod row_gather;
 mod segments;
@@ -101,12 +107,15 @@ pub use engine::*;
 pub use executor::*;
 pub use fixture::*;
 pub use graph_execution::*;
+pub use history_decode_planning::*;
 use kv_pool::*;
 pub use kv_pool::{KvPrecisionResolution, KvPrecisions};
 use kv_state::*;
 use magnetar_provider_api::KvStorePrecision;
 pub use prepared_plans::*;
 pub use production::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use production_encoder::*;
 pub use segments::*;
 pub use weights::*;
 
