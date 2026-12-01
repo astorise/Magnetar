@@ -107,9 +107,15 @@ jobs:
         # add-multi-device-cpu-cuda-execution-proof: "failed to read
         # formats/gguf/Cargo.toml" on the very next step after this one,
         # unrelated to that change's own content), fixed here alongside.
+        # components/kev is the same kind of gap, found when every daily run
+        # since the 27th failed at the first build step ("failed to read
+        # components/kev/Cargo.toml"): integration-tests/production-loading
+        # and inference-components path-depend on it. `cargo metadata
+        # --manifest-path integration-tests/production-loading/Cargo.toml`
+        # lists every pinned repository the build needs.
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/laya components/modernbert components/nemotron components/olala
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala
       - name: Verify GPU is visible
         run: |
           set -eux
