@@ -7,6 +7,7 @@ use crate::{
     tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
 };
 
+pub use super::gated_delta_core::ValueHeadOrder;
 pub use super::gated_delta_mixer_core::MixerOutputGate;
 use super::gated_delta_mixer_core::{
     MixerConfig, MixerGateWeights, MixerProjections, MixerState, MixerWeights, mixer_f32,
@@ -26,6 +27,8 @@ pub struct GatedDeltaMixer {
     pub epsilon: f32,
     /// The gate's activation (`output_gate_type`).
     pub output_gate: MixerOutputGate,
+    /// Which key head each value head reads (`value_head_order`).
+    pub value_head_order: ValueHeadOrder,
 }
 
 fn invalid(reason: &str) -> ReferenceCpuError {
@@ -68,10 +71,22 @@ pub fn gated_delta_mixer_from_attributes(
                 ));
             }
         },
+        value_head_order: match attributes.get("value_head_order") {
+            None => ValueHeadOrder::Grouped,
+            Some(OperatorAttributeValue::String(kind)) if kind == "grouped" => {
+                ValueHeadOrder::Grouped
+            }
+            Some(OperatorAttributeValue::String(kind)) if kind == "tiled" => ValueHeadOrder::Tiled,
+            Some(_) => {
+                return Err(invalid(
+                    "gated-delta value_head_order must be \"grouped\" or \"tiled\"",
+                ));
+            }
+        },
     };
     if !config.value_heads.is_multiple_of(config.key_heads) {
         return Err(invalid(
-            "gated-delta value heads must be grouped over key heads",
+            "gated-delta value heads must be a multiple of the key heads",
         ));
     }
     Ok(config)
@@ -177,6 +192,7 @@ pub fn gated_delta_mixer(
             conv_kernel: config.conv_kernel,
             norm_epsilon: config.epsilon,
             output_gate: config.output_gate,
+            value_head_order: config.value_head_order,
         },
         usize::try_from(*tokens).map_err(|_| invalid("token count too large"))?,
         &inputs[0].data,
@@ -256,6 +272,7 @@ pub fn gated_delta_mixer_from_projections(
             conv_kernel: config.conv_kernel,
             norm_epsilon: config.epsilon,
             output_gate: config.output_gate,
+            value_head_order: config.value_head_order,
         },
         usize::try_from(tokens).map_err(|_| invalid("token count too large"))?,
         MixerProjections { qkv, z, a, b },

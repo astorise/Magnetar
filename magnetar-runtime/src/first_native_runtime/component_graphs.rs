@@ -914,6 +914,10 @@ fn build_first_native_graphs_with_runtime_at_decode_position(
         model_config_capability.bind_config(&engine_key, config.clone());
 
         capability.prepare_session(&engine_key, session_context(weight_shapes.clone()));
+        capability.set_node_attribute_defaults(
+            &engine_key,
+            checkpoint_node_attributes(&config.decoder_extensions),
+        );
         let prefill_result = manager
             .invoke(
                 ComponentInvocation::new(instance, export_interface.clone(), "build-prefill-graph")
@@ -937,6 +941,10 @@ fn build_first_native_graphs_with_runtime_at_decode_position(
 
         model_config_capability.bind_config(&engine_key, config.clone());
         capability.prepare_session(&engine_key, session_context(weight_shapes));
+        capability.set_node_attribute_defaults(
+            &engine_key,
+            checkpoint_node_attributes(&config.decoder_extensions),
+        );
         let decode_result = manager
             .invoke(
                 ComponentInvocation::new(instance, export_interface, "build-decode-graph")
@@ -1112,8 +1120,10 @@ pub(super) fn build_first_native_prefill_graph_segment_with_runtime(
         };
 
         let expected_scaling = architecture_config.clone();
+        let node_attributes = checkpoint_node_attributes(&architecture_config.decoder_extensions);
         model_config_capability.bind_config(&engine_key, architecture_config);
         capability.prepare_session(&engine_key, session_context);
+        capability.set_node_attribute_defaults(&engine_key, node_attributes);
         let segment_result = manager
             .invoke(
                 ComponentInvocation::new(instance, export_interface, "build-prefill-graph-segment")
@@ -1240,8 +1250,10 @@ pub(super) fn build_first_native_decode_graph_segment_with_runtime(
         };
 
         let expected_scaling = architecture_config.clone();
+        let node_attributes = checkpoint_node_attributes(&architecture_config.decoder_extensions);
         model_config_capability.bind_config(&engine_key, architecture_config);
         capability.prepare_session(&engine_key, session_context);
+        capability.set_node_attribute_defaults(&engine_key, node_attributes);
         let segment_result = manager
             .invoke(
                 ComponentInvocation::new(instance, export_interface, "build-decode-graph-segment")
@@ -1448,6 +1460,26 @@ fn require_declared_features_read(
             unread.join(", ")
         ),
     })
+}
+
+/// Attributes the Runtime puts on the nodes a Component builds, from what the
+/// checkpoint declares and the Component's graph does not carry: a llama.cpp
+/// export's value heads are tiled (`DecoderExtensions::tiled_value_heads`),
+/// which the `gated-delta-mixer` reads as `value_head_order`.
+fn checkpoint_node_attributes(
+    extensions: &DecoderExtensions,
+) -> BTreeMap<String, Vec<(String, OperatorAttributeValue)>> {
+    let mut attributes = BTreeMap::new();
+    if extensions.tiled_value_heads {
+        attributes.insert(
+            "gated-delta-mixer".to_string(),
+            vec![(
+                "value_head_order".to_string(),
+                OperatorAttributeValue::String("tiled".into()),
+            )],
+        );
+    }
+    attributes
 }
 
 #[cfg(test)]

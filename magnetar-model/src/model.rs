@@ -833,6 +833,14 @@ pub struct DecoderExtensions {
     /// Ordered Mamba-2, attention and MLP blocks with explicit mixer geometry
     /// (`mamba2-hybrid`, model-config 1.15.0).
     pub mamba2_hybrid: Option<Mamba2HybridConfig>,
+    /// The linear-attention layers' value heads are stored in llama.cpp's
+    /// tiled order (every per-head tensor, and the output matrix's columns):
+    /// value head `v` reads key head `v % key_heads`. A property of the
+    /// checkpoint, not of the model, so it is not in `model-config`: the
+    /// Runtime puts `value_head_order = "tiled"` on the Component's
+    /// `gated-delta-mixer` nodes itself, and it is not a declared form a
+    /// Component must read ([`Self::is_declared`] leaves it out).
+    pub tiled_value_heads: bool,
 }
 
 impl DecoderExtensions {
@@ -1096,6 +1104,11 @@ impl ModelArchitectureConfig {
     fn validate_decoder_extensions(&self) -> Result<(), ModelArtifactError> {
         let invalid = |message: String| ModelArtifactError::InvalidManifest { message };
         let extensions = &self.decoder_extensions;
+        if extensions.tiled_value_heads && self.linear_attention.is_none() {
+            return Err(invalid(
+                "tiled value heads need linear-attention layers to apply to".into(),
+            ));
+        }
         if let Some(connections) = extensions.hyper_connections
             && (connections.streams < 2 || connections.lowrank == 0)
         {

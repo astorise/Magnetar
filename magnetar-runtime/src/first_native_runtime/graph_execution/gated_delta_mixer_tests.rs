@@ -104,6 +104,15 @@ fn graph(
     tensors: &[HostTensor],
     output_gate_type: Option<&str>,
 ) -> (ExecutionGraph, BTreeMap<TensorEdgeId, HostTensor>) {
+    graph_with(case, tensors, output_gate_type, None)
+}
+
+fn graph_with(
+    case: &Case,
+    tensors: &[HostTensor],
+    output_gate_type: Option<&str>,
+    value_head_order: Option<&str>,
+) -> (ExecutionGraph, BTreeMap<TensorEdgeId, HostTensor>) {
     let mut graph = ExecutionGraph::new(
         ExecutionGraphId::new("gated-delta-mixer"),
         ExecutionGraphPhase::Prefill,
@@ -146,6 +155,12 @@ fn graph(
             OperatorAttributeValue::String(kind.into()),
         );
     }
+    if let Some(order) = value_head_order {
+        node = node.with_attribute(
+            "value_head_order",
+            OperatorAttributeValue::String(order.into()),
+        );
+    }
     (graph.with_node(node), bindings)
 }
 
@@ -158,7 +173,16 @@ fn run_with_gate(
     tensors: Vec<HostTensor>,
     output_gate_type: Option<&str>,
 ) -> [HostTensor; 3] {
-    let (graph, bindings) = graph(case, &tensors, output_gate_type);
+    run_with(case, tensors, output_gate_type, None)
+}
+
+fn run_with(
+    case: &Case,
+    tensors: Vec<HostTensor>,
+    output_gate_type: Option<&str>,
+    value_head_order: Option<&str>,
+) -> [HostTensor; 3] {
+    let (graph, bindings) = graph_with(case, &tensors, output_gate_type, value_head_order);
     graph.validate(&initial_operator_catalog()).unwrap();
     let fixture = e2e_fixture().unwrap();
     let mut runtime = build_runtime_trusting_fixture(&fixture);
@@ -758,6 +782,7 @@ fn gated_delta_graph_honours_the_output_gate_type() {
             conv_kernel: case.kernel,
             epsilon: case.epsilon as f32,
             output_gate: MixerOutputGate::Sigmoid,
+            value_head_order: Default::default(),
         },
     )
     .unwrap();
@@ -773,4 +798,96 @@ fn gated_delta_graph_honours_the_output_gate_type() {
     );
     assert_eq!(sigmoid[1].data, silu[1].data, "the convolution state");
     assert_eq!(sigmoid[2].data, silu[2].data, "the recurrent state");
+}
+
+/// `value_head_order` reaches the Reference CPU Provider through the graph:
+/// `grouped` is the default, `tiled` gives the shared semantics' values (a
+/// case with more value heads than key heads, where the two differ), and
+/// another order fails the node (`support-qwen38-flash-next`, the llama.cpp
+/// export's tiled value heads).
+#[test]
+fn gated_delta_graph_honours_the_value_head_order() {
+    use crate::operator_semantics::{
+        GatedDeltaMixer, MixerOutputGate, ValueHeadOrder, gated_delta_mixer,
+    };
+    // Two key heads, six value heads: the orders pair them differently
+    // (the PyTorch fixtures have one key head, where they cannot differ).
+    let case = Case {
+        hidden_size: 12,
+        tokens: 3,
+        key_heads: 2,
+        value_heads: 6,
+        key_dim: 8,
+        value_dim: 4,
+        kernel: 4,
+        epsilon: 1e-6,
+        hidden: Vec::new(),
+        mask: Vec::new(),
+        weights: BTreeMap::new(),
+        output: Vec::new(),
+        conv_state: Vec::new(),
+        state: Vec::new(),
+        prefix_output: Vec::new(),
+        prefix_conv_state: Vec::new(),
+        prefix_state: Vec::new(),
+    };
+    let values = |count: usize, seed: u32, scale: f32| -> Vec<f32> {
+        (0..count)
+            .map(|i| {
+                let mixed = (i as u32).wrapping_mul(2_246_822_519).wrapping_add(seed) % 2001;
+                (mixed as f32 - 1000.0) / 1000.0 * scale
+            })
+            .collect()
+    };
+    let tensor = |shape: &[u64], seed: u32, scale: f32| {
+        let count = shape.iter().product::<u64>() as usize;
+        HostTensor::new(shape.to_vec(), values(count, seed, scale)).unwrap()
+    };
+    let (channels, value_width) = (56u64, 24u64);
+    let tensors = vec![
+        tensor(&[3, 12], 1, 1.0),
+        tensor(&[channels, 4], 2, 0.5),
+        tensor(&[6, 8, 4], 3, 0.2),
+        tensor(&[channels, 12], 4, 0.3),
+        tensor(&[value_width, 12], 5, 0.3),
+        tensor(&[6, 12], 6, 0.3),
+        tensor(&[6, 12], 7, 0.3),
+        tensor(&[channels, 4], 8, 0.5),
+        tensor(&[6], 9, 0.5),
+        tensor(&[6], 10, 0.5),
+        tensor(&[4], 11, 0.2),
+        tensor(&[12, value_width], 12, 0.3),
+        HostTensor::new([3], vec![1.0, 1.0, 1.0]).unwrap(),
+    ];
+    let default = run(&case, tensors.clone());
+    let grouped = run_with(&case, tensors.clone(), None, Some("grouped"));
+    for (a, b) in default.iter().zip(&grouped) {
+        assert_eq!(a.data, b.data, "grouped is the default order");
+    }
+    let tiled = run_with(&case, tensors.clone(), None, Some("tiled"));
+    let expected = gated_delta_mixer(
+        &tensors,
+        GatedDeltaMixer {
+            key_heads: case.key_heads,
+            value_heads: case.value_heads,
+            key_dim: case.key_dim,
+            value_dim: case.value_dim,
+            conv_kernel: case.kernel,
+            epsilon: case.epsilon as f32,
+            output_gate: MixerOutputGate::Silu,
+            value_head_order: ValueHeadOrder::Tiled,
+        },
+    )
+    .unwrap();
+    for (name, (actual, expected)) in ["activation", "convolution", "recurrent"]
+        .into_iter()
+        .zip(tiled.iter().zip(&expected))
+    {
+        assert_eq!(actual.data, expected.data, "tiled order, {name}");
+    }
+    assert_ne!(
+        tiled[2].data, grouped[2].data,
+        "the two orders pair the value heads with different key heads"
+    );
+    assert_eq!(tiled[1].data, grouped[1].data, "the convolution state");
 }

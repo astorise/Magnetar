@@ -5,7 +5,7 @@
 //! no Runtime session, does not load or authenticate checkpoint weights,
 //! and does not implement a complete Qwen3.5 model or a portable graph.
 
-use super::gated_delta_core::{DeltaDimensions, DeltaInputs, gated_delta_f32};
+use super::gated_delta_core::{DeltaDimensions, DeltaInputs, ValueHeadOrder, gated_delta_f32};
 use std::{error::Error, fmt};
 
 const MAX_ELEMENTS: usize = 67_108_864;
@@ -39,6 +39,7 @@ pub struct MixerConfig {
     pub conv_kernel: usize,
     pub norm_epsilon: f32,
     pub output_gate: MixerOutputGate,
+    pub value_head_order: ValueHeadOrder,
 }
 
 /// All matrices are contiguous checkpoint-order [output, input].
@@ -339,6 +340,7 @@ pub fn mixer_recurrence_f32(
             value_heads: config.value_heads,
             key_dim: config.key_dim,
             value_dim: config.value_dim,
+            value_head_order: config.value_head_order,
         },
         DeltaInputs {
             query: &query,

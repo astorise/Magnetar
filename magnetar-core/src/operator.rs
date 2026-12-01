@@ -389,6 +389,14 @@ pub const NGRAM_EMBEDDING_GATHERED_ROWS_FEATURE: &str = "ngram-embedding-gathere
 /// every mixer output by the wrong gate.
 pub const GATED_DELTA_SIGMOID_GATE_FEATURE: &str = "gated-delta-sigmoid-output-gate";
 
+/// Kernel feature a `gated-delta-mixer` Kernel advertises when it honours
+/// `value_head_order = "tiled"`: value head `v` reads key head `v %
+/// key_heads` instead of `v / (value_heads / key_heads)`. llama.cpp's
+/// converter writes every per-head tensor of the Qwen3.5 family in that order
+/// (`support-qwen38-flash-next`, the ISTA-DASLab export). A Kernel that
+/// ignored it would pair every value head with the wrong key head.
+pub const GATED_DELTA_TILED_VALUE_HEADS_FEATURE: &str = "gated-delta-tiled-value-heads";
+
 /// Kernel feature a `concat` Kernel advertises when it honours `axis =
 /// "heads"`: the inputs joined head by head instead of row after row.
 pub const CONCAT_HEADS_FEATURE: &str = "concat-heads";
@@ -450,6 +458,12 @@ pub fn required_kernel_features(
                 Some(OperatorAttributeValue::String(kind)) if kind != "silu"
             ) {
                 features.push(GATED_DELTA_SIGMOID_GATE_FEATURE);
+            }
+            if matches!(
+                attributes.get("value_head_order"),
+                Some(OperatorAttributeValue::String(order)) if order != "grouped"
+            ) {
+                features.push(GATED_DELTA_TILED_VALUE_HEADS_FEATURE);
             }
         }
         "ngram-embedding" => {
@@ -2063,6 +2077,10 @@ fn default_attribute_schema(name: &str) -> OperatorAttributeSchema {
             )
             .with_rule(
                 "output_gate_type",
+                OperatorAttributeRule::optional(OperatorAttributeKind::String),
+            )
+            .with_rule(
+                "value_head_order",
                 OperatorAttributeRule::optional(OperatorAttributeKind::String),
             ),
         "mamba2-mixer" => OperatorAttributeSchema::default()

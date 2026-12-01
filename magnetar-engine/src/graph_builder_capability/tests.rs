@@ -1716,3 +1716,117 @@ fn multiple_output_node_must_match_operator_catalog_arity() {
             .is_err()
     );
 }
+
+/// The Runtime's attribute defaults for an operator reach the nodes the
+/// Component builds with that operator: they fill the attributes the
+/// Component did not set, never replace one it did, and leave other
+/// operators alone.
+#[test]
+fn node_attribute_defaults_fill_what_the_component_left_out() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("defaults", context());
+    capability.set_node_attribute_defaults(
+        "defaults",
+        BTreeMap::from([(
+            "activation".to_string(),
+            vec![
+                ("factor".to_string(), OperatorAttributeValue::Float(0.5)),
+                (
+                    "kind".to_string(),
+                    OperatorAttributeValue::String("softcap".into()),
+                ),
+            ],
+        )]),
+    );
+    capability
+        .call(
+            "defaults",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("prefill".into()),
+                ComponentValue::S64(4),
+                ComponentValue::S64(0),
+            ],
+        )
+        .unwrap();
+    let input = capability
+        .call(
+            "defaults",
+            "declare-input",
+            &[ComponentValue::String("values".into()), shape(vec![4, 8])],
+        )
+        .unwrap();
+    let ComponentValue::String(input) = &input[0] else {
+        panic!("missing input")
+    };
+    let attribute = |name: &str, value: &str| {
+        ComponentValue::Record(vec![
+            ("name".to_string(), ComponentValue::String(name.into())),
+            (
+                "value".to_string(),
+                attribute_variant("text", Some(ComponentValue::String(value.into()))),
+            ),
+        ])
+    };
+    let node = |id: &str, operator: &str, attributes: Vec<ComponentValue>, input: &str| {
+        let output = capability
+            .call(
+                "defaults",
+                "add-node",
+                &[
+                    ComponentValue::String(id.into()),
+                    ComponentValue::String(operator.into()),
+                    ComponentValue::String("Activation".into()),
+                    ComponentValue::List(attributes),
+                    ComponentValue::List(vec![ComponentValue::String(input.into())]),
+                    shape(vec![4, 8]),
+                    ComponentValue::Option(None),
+                ],
+            )
+            .unwrap();
+        let ComponentValue::String(output) = &output[0] else {
+            panic!("missing output")
+        };
+        output.clone()
+    };
+    let first = node(
+        "first",
+        "activation",
+        vec![attribute("kind", "scale")],
+        input,
+    );
+    let second = node("second", "gelu", vec![], &first);
+    let result = capability
+        .call(
+            "defaults",
+            "finish-graph",
+            &[ComponentValue::String(second)],
+        )
+        .unwrap();
+    let ComponentValue::String(handle) = &result[0] else {
+        panic!("missing graph handle")
+    };
+    let graph = capability.take_graph("defaults", handle).unwrap();
+    let attributes = |id: &str| {
+        graph
+            .nodes
+            .get(&ExecutionNodeId::new(id))
+            .unwrap()
+            .attributes
+            .clone()
+    };
+    let first = attributes("first");
+    assert_eq!(
+        first.get("factor"),
+        Some(&OperatorAttributeValue::Float(0.5))
+    );
+    assert_eq!(
+        first.get("kind"),
+        Some(&OperatorAttributeValue::String("scale".into())),
+        "an attribute the Component set is kept"
+    );
+    assert!(
+        attributes("second").is_empty(),
+        "another operator is left alone"
+    );
+}
