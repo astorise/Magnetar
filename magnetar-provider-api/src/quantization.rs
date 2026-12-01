@@ -566,6 +566,30 @@ pub fn dequantize_q2_0(raw: &[u8]) -> Vec<f32> {
     out
 }
 
+/// Strata `block_q2_0` blocks (`raw.len()` a multiple of 18 bytes) as
+/// `Q4_0` blocks with the same values, twice as many: a `Q2_0` block of 64
+/// values is two `Q4_0` blocks of 32 with the same `d`, nibble `code + 7`
+/// (`d * (nibble - 8)` is `d * (code - 1)`), the first block's low nibbles
+/// the values `0..16` and its high nibbles `16..32`, the second's `32..48`
+/// and `48..64`. A Kernel with no `Q2_0` decoder reads the weight as `Q4_0`
+/// at the cost of twice the bytes, with every value exact (Strata's
+/// `repack_q2_0_to_q4_0`).
+pub fn expand_q2_0_to_q4_0(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() * 2);
+    let code = |block: &[u8], j: usize| (block[2 + j / 4] >> (2 * (j % 4))) & 3;
+    for block in raw.as_chunks::<{ Q2_0_BLOCK_BYTES as usize }>().0 {
+        for half in 0..2 {
+            out.extend_from_slice(&block[..2]);
+            for i in 0..16 {
+                let low = code(block, 32 * half + i) + 7;
+                let high = code(block, 32 * half + i + 16) + 7;
+                out.push(low | (high << 4));
+            }
+        }
+    }
+    out
+}
+
 /// A `block_iq4_xs`'s eight sub-block scales with their -32 applied, from
 /// its `scales_h` (2 bytes) and `scales_l` (4 bytes).
 pub fn iq4_xs_scales(packed: &[u8]) -> [i8; 8] {
@@ -811,4 +835,42 @@ pub fn f32_to_bf16(value: f32) -> u16 {
     let rounding_bias = 0x0000_7FFFu32 + ((bits >> 16) & 1);
     let rounded = bits.wrapping_add(rounding_bias);
     (rounded >> 16) as u16
+}
+
+#[cfg(test)]
+mod q2_0_expansion_tests {
+    use super::*;
+
+    /// `Q2_0` blocks of every code in every position, with several scales.
+    fn blocks() -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (block, d) in [0.0_f32, 1.0, 0.0625, -3.5, 12.25].into_iter().enumerate() {
+            raw.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+            for byte in 0..16_usize {
+                // Four different codes in a byte, rotating with the block.
+                let codes = [
+                    (byte + block) % 4,
+                    (byte / 2 + 2 * block + 1) % 4,
+                    (3 * byte + block) % 4,
+                    (byte * byte + block) % 4,
+                ];
+                raw.push(
+                    codes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, code)| (*code as u8) << (2 * i))
+                        .sum(),
+                );
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn a_q2_0_block_expands_to_two_q4_0_blocks_with_the_same_values() {
+        let raw = blocks();
+        let expanded = expand_q2_0_to_q4_0(&raw);
+        assert_eq!(expanded.len(), raw.len() * 2);
+        assert_eq!(dequantize_q4_0(&expanded), dequantize_q2_0(&raw));
+    }
 }
