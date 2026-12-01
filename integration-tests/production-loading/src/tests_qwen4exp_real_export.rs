@@ -722,6 +722,20 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
     );
 }
 
+/// What the Device has free, and has in all.
+fn device_memory(provider: &magnetar_provider_cuda::CudaProvider) -> String {
+    provider
+        .context()
+        .and_then(|context| context.mem_get_info().ok())
+        .map_or("?".to_string(), |(free, total)| {
+            format!(
+                "{:.2} GiB free of {:.2} GiB",
+                free as f64 / (1u64 << 30) as f64,
+                total as f64 / (1u64 << 30) as f64
+            )
+        })
+}
+
 /// The cache of experts on the Device since `before` (taken after a
 /// `reset_expert_cache_stats`): one line of the report.
 fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> String {
@@ -835,6 +849,11 @@ fn qwen4exp_real_export_generates_on_cuda() {
     );
     let _ = writeln!(
         report,
+        "- Device memory after loading: {}",
+        device_memory(&provider)
+    );
+    let _ = writeln!(
+        report,
         "- ingestion {:.1} s, loading {:.1} s; {layers} layers, vocabulary {vocab}",
         ingest.as_secs_f64(),
         loading.as_secs_f64(),
@@ -866,7 +885,20 @@ fn qwen4exp_real_export_generates_on_cuda() {
     let mut passes = Vec::new();
     for title in ["Cold pass", "Warm pass", "Second warm pass"] {
         cuda.reset_expert_cache_stats();
-        let pass = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            generate(&mut model, &prompt, max_tokens, &experts, &ngram)
+        }));
+        let pass = match attempt {
+            Ok(pass) => pass,
+            Err(panic) => {
+                // What the cache and the Device held when the pass failed.
+                let _ = writeln!(report, "\n### {title}: failed\n");
+                let _ = writeln!(report, "{}", cache_line(cuda.expert_cache_stats()));
+                let _ = writeln!(report, "- Device memory: {}", device_memory(&provider));
+                write_report(&report);
+                std::panic::resume_unwind(panic);
+            }
+        };
         let stats = cuda.expert_cache_stats();
         let _ = writeln!(report, "\n### {title}\n");
         let _ = writeln!(report, "| step | seconds | expert MB read from the files |");
@@ -890,6 +922,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
             1.0 / median_decode(&pass)
         );
         let _ = writeln!(report, "\n{}", cache_line(stats));
+        let _ = writeln!(report, "- Device memory: {}", device_memory(&provider));
         write_report(&report);
         passes.push(pass);
     }
