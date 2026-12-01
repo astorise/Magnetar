@@ -721,3 +721,194 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
         warm.text
     );
 }
+
+/// The cache of experts on the Device since `before` (taken after a
+/// `reset_expert_cache_stats`): one line of the report.
+fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> String {
+    let lookups = stats.hits + stats.misses;
+    format!(
+        "{} lookups of expert matrices: {} hits ({:.1} %), {} misses, {} evictions; {:.0} MB read \
+         from the files; on the Device {} matrices, {:.2} GiB of a {:.2} GiB budget; {} experts run \
+         in {} calls",
+        lookups,
+        stats.hits,
+        100.0 * stats.hits as f64 / lookups.max(1) as f64,
+        stats.misses,
+        stats.evictions,
+        stats.bytes_read as f64 / 1e6,
+        stats.resident,
+        stats.resident_bytes as f64 / (1u64 << 30) as f64,
+        stats.budget_bytes as f64 / (1u64 << 30) as f64,
+        stats.experts_run,
+        stats.calls
+    )
+}
+
+/// The export on the CUDA Provider (`support-qwen38-flash-next` task 4.2):
+/// the experts read through the cache of the Device's free memory, the rest
+/// of the model on the Device (the four-stream residual and the n-gram
+/// embedding through the host forms for now). The same passes as on the CPU:
+/// cold (the cache fills), warm (the experts the cold pass chose are on the
+/// Device), and a second warm one for the hit rate of a repeated prompt. It
+/// is the baseline the next Kernels are measured against; the target is
+/// Strata's 23.3 tokens a second (43 ms a token) on this runner.
+///
+/// Run by `.github/workflows/qwen4exp-cuda.yml`; by hand, as the CPU test
+/// (`MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR`, `MAGNETAR_QWEN4EXP_PROMPT`,
+/// `MAGNETAR_QWEN4EXP_MAX_TOKENS`, `MAGNETAR_QWEN4EXP_REPORT`), with
+/// `MAGNETAR_CUDA_EXPERT_CACHE_BYTES` to size the cache.
+#[test]
+#[ignore = "needs the export (MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR) and a CUDA Device"]
+fn qwen4exp_real_export_generates_on_cuda() {
+    let provider = Arc::new(magnetar_provider_cuda::CudaProvider::new());
+    if !provider.is_available() {
+        assert!(
+            std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1"),
+            "MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available"
+        );
+        eprintln!("skipped: no CUDA-capable Device");
+        return;
+    }
+    let cuda = provider
+        .executor()
+        .expect("the CUDA Provider has its executor");
+    let dir = export_dir();
+    let prompt = std::env::var("MAGNETAR_QWEN4EXP_PROMPT")
+        .unwrap_or_else(|_| "The capital of France is".to_string());
+    let max_tokens: usize = std::env::var("MAGNETAR_QWEN4EXP_MAX_TOKENS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8);
+    let mut report = String::new();
+
+    let ingest_clock = Instant::now();
+    let source = ProductionModelSource::authorized_local_bundle(
+        ModelArtifactSource::LocalPath(dir.clone()),
+        dir.clone(),
+    );
+    let ingested = GgufIngestor::new()
+        .ingest(&source)
+        .unwrap_or_else(|error| panic!("the export ingests: {error}"));
+    let ingest = ingest_clock.elapsed();
+    let config = ingested
+        .manifest
+        .architecture_config
+        .as_ref()
+        .expect("the architecture config was normalized");
+    let layers = config.num_hidden_layers as usize;
+    let vocab = config.vocab_size;
+    let tokenizer = GgufTokenizer::from_gguf_metadata(
+        &read_metadata(&first_shard(&dir)),
+        "qwen3.8-flash-next",
+        Some(vocab),
+    )
+    .expect("the export's own vocabulary builds a tokenizer");
+    let tokenizer: Arc<dyn Tokenizer + Send + Sync> = Arc::new(tokenizer);
+    let (ngram_source, ngram) =
+        MappedTables::observing(ingested.payload_source.clone(), ".ple.table");
+    let (expert_source, experts) = MappedTables::observing(Arc::new(ngram_source), ".moe.experts_");
+    let expert_source: Arc<dyn ProductionArtifactPayloadSource> = Arc::new(expert_source);
+
+    let started = Instant::now();
+    let fixture = production_model_fixture(
+        ingested.manifest.clone(),
+        tokenizer.metadata().clone(),
+        tokenizer.clone(),
+    )
+    .expect("the production fixture builds");
+    let mut model = ProductionLoadedModel::load_with_component(
+        fixture,
+        expert_source.as_ref(),
+        ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone()),
+        provider.clone(),
+        Some(crate::test_support::real_component_for_architecture_family(
+            "qwen4exp",
+        )),
+    )
+    .unwrap_or_else(|error| panic!("the export loads: {error}"));
+    let loading = started.elapsed();
+    let mapped = experts.mapped.lock().unwrap().clone();
+    let whole = experts.read_whole.lock().unwrap().clone();
+    let _ = writeln!(
+        report,
+        "## Qwen3.8-Flash-Next `IQ2_XS` on the CUDA Provider\n"
+    );
+    let _ = writeln!(
+        report,
+        "- ingestion {:.1} s, loading {:.1} s; {layers} layers, vocabulary {vocab}",
+        ingest.as_secs_f64(),
+        loading.as_secs_f64(),
+    );
+    let _ = writeln!(
+        report,
+        "- expert tensors mapped as tables: {} (read whole: {}); n-gram tables mapped: {}",
+        mapped.len(),
+        whole.len(),
+        ngram.mapped.lock().unwrap().len()
+    );
+    eprintln!("{report}");
+    assert_eq!(
+        mapped.len(),
+        3 * layers,
+        "gate, up and down of every layer are mapped as tables: {mapped:?}"
+    );
+    assert!(
+        whole.is_empty(),
+        "no expert tensor is read whole: {whole:?}"
+    );
+    let write_report = |report: &str| {
+        eprintln!("{report}");
+        if let Some(path) = std::env::var_os("MAGNETAR_QWEN4EXP_REPORT") {
+            std::fs::write(&path, report).expect("the report is written");
+        }
+    };
+
+    let mut passes = Vec::new();
+    for title in ["Cold pass", "Warm pass", "Second warm pass"] {
+        cuda.reset_expert_cache_stats();
+        let pass = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
+        let stats = cuda.expert_cache_stats();
+        let _ = writeln!(report, "\n### {title}\n");
+        let _ = writeln!(report, "| step | seconds | expert MB read from the files |");
+        let _ = writeln!(report, "| --- | ---: | ---: |");
+        for (index, step) in pass.steps.iter().enumerate() {
+            let _ = writeln!(
+                report,
+                "| {} | {:.3} | {:.0} |",
+                step_label(index),
+                step.seconds,
+                step.expert_bytes as f64 / 1e6
+            );
+        }
+        let _ = writeln!(
+            report,
+            "\ngenerated {} tokens {:?}: {:?}; median decode step {:.3} s ({:.2} tokens/s)",
+            pass.generated.len(),
+            pass.generated,
+            pass.text,
+            median_decode(&pass),
+            1.0 / median_decode(&pass)
+        );
+        let _ = writeln!(report, "\n{}", cache_line(stats));
+        write_report(&report);
+        passes.push(pass);
+    }
+    for pass in &passes {
+        assert_eq!(pass.non_finite, 0, "every logit is finite");
+        assert!(
+            pass.text.trim_start().starts_with("Paris"),
+            "the greedy continuation of the prompt starts with Paris: {:?}",
+            pass.text
+        );
+    }
+    // The cache holds what the cold pass chose, so the warm pass reads no
+    // file at all unless the budget could not keep it.
+    let _ = writeln!(
+        report,
+        "\n- Strata (run 45446491115): 23.3 tokens/s, 1.15 s to the first token; this run: median \
+         decode {:.3} s warm, first token {:.2} s warm",
+        median_decode(&passes[1]),
+        passes[1].steps[0].seconds
+    );
+    write_report(&report);
+}
