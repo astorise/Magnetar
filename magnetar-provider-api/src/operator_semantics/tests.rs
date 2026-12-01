@@ -512,3 +512,54 @@ fn the_gated_delta_recurrence_timing_at_the_real_exports_dimensions() {
         );
     }
 }
+
+/// A non-finite value in the initial state of any one value head is refused,
+/// as the scan of the whole state refused it, whichever runner runs the heads.
+#[test]
+fn the_gated_delta_recurrence_refuses_a_non_finite_initial_state() {
+    use gated_delta_core::{
+        DeltaDimensions, DeltaError, DeltaInputs, gated_delta_f32_across, run_in_sequence,
+    };
+    let dims = DeltaDimensions {
+        tokens: 2,
+        key_heads: 2,
+        value_heads: 4,
+        key_dim: 8,
+        value_dim: 8,
+        value_head_order: ValueHeadOrder::Grouped,
+    };
+    let (query, key, value, log_decay, beta, state) = gated_delta_case(dims, 90);
+    let threaded = |tasks: usize, task: &(dyn Fn(usize) + Sync)| {
+        std::thread::scope(|scope| {
+            for index in 0..tasks {
+                scope.spawn(move || task(index));
+            }
+        });
+    };
+    for head in 0..dims.value_heads {
+        let mut poisoned = state.clone();
+        poisoned[head * dims.key_dim * dims.value_dim + 3] = f32::NAN;
+        for runner in [
+            &run_in_sequence as gated_delta_core::TaskRunner<'_>,
+            &threaded,
+        ] {
+            let result = gated_delta_f32_across(
+                dims,
+                DeltaInputs {
+                    query: &query,
+                    key: &key,
+                    value: &value,
+                    log_decay: &log_decay,
+                    beta: &beta,
+                    initial_state: Some(&poisoned),
+                },
+                runner,
+            );
+            assert_eq!(
+                result.err(),
+                Some(DeltaError::NonFiniteValue),
+                "head {head}"
+            );
+        }
+    }
+}

@@ -180,7 +180,6 @@ pub fn gated_delta_f32_across(
         .chain(inputs.value)
         .chain(inputs.log_decay)
         .chain(inputs.beta)
-        .chain(inputs.initial_state.into_iter().flatten())
         .any(|value| !value.is_finite())
     {
         return Err(DeltaError::NonFiniteValue);
@@ -193,10 +192,10 @@ pub fn gated_delta_f32_across(
     {
         return Err(DeltaError::InvalidGate);
     }
-    let mut state = match inputs.initial_state {
-        Some(initial) => initial.to_vec(),
-        None => vec![0.0; state_len.expect("checked above")],
-    };
+    // Zero: each head copies its own slice of the initial state, on its own
+    // thread, and checks it is finite there (a scan of the whole state on
+    // one thread was most of the recurrence's time at one token).
+    let mut state = vec![0.0; state_len.expect("checked above")];
     let mut output = vec![0.0; value_len.expect("checked above")];
     let q_scale = (dims.key_dim as f32).sqrt().recip();
     let (key_dim, value_dim) = (dims.key_dim, dims.value_dim);
@@ -217,6 +216,14 @@ pub fn gated_delta_f32_across(
             ValueHeadOrder::Tiled => value_head % dims.key_heads,
         };
         let mut head_state = head_states[value_head].lock().unwrap();
+        if let Some(initial) = inputs.initial_state {
+            let source = &initial[value_head * key_dim * value_dim..][..key_dim * value_dim];
+            if source.iter().any(|value| !value.is_finite()) {
+                degenerate.store(true, Ordering::Relaxed);
+                return;
+            }
+            head_state.copy_from_slice(source);
+        }
         let mut head_output = vec![0.0; dims.tokens * value_dim];
         let (mut memory, mut result) = (vec![0.0; value_dim], vec![0.0; value_dim]);
         for token in 0..dims.tokens {
@@ -253,6 +260,15 @@ pub fn gated_delta_f32_across(
                 &mut result,
             );
         }
+        // The head's results are finite, checked where they are in cache.
+        if head_output
+            .iter()
+            .chain(head_state.iter())
+            .any(|value| !value.is_finite())
+        {
+            degenerate.store(true, Ordering::Relaxed);
+            return;
+        }
         *head_outputs[value_head].lock().unwrap() = head_output;
     });
     if degenerate.load(Ordering::Relaxed) {
@@ -265,9 +281,6 @@ pub fn gated_delta_f32_across(
             let start = (token * dims.value_heads + value_head) * value_dim;
             output[start..start + value_dim].copy_from_slice(row);
         }
-    }
-    if output.iter().chain(&state).any(|value| !value.is_finite()) {
-        return Err(DeltaError::NonFiniteValue);
     }
     Ok(DeltaOutput {
         values: output,

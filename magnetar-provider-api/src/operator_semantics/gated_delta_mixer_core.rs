@@ -144,7 +144,7 @@ pub fn mixer_f32(
             .chain(weights.norm)
             .chain(weights.out)
             .chain(initial.as_ref().into_iter().flat_map(|s| s.convolution))
-            .chain(initial.as_ref().into_iter().flat_map(|s| s.recurrent))
+            // The recurrent state is checked by the recurrence, head by head.
             .any(|value| !value.is_finite())
     {
         return Err(MixerError::NonFiniteValue);
@@ -314,7 +314,7 @@ pub fn mixer_recurrence_f32_across(
             .chain(weights.dt_bias)
             .chain(weights.norm)
             .chain(initial.as_ref().into_iter().flat_map(|s| s.convolution))
-            .chain(initial.as_ref().into_iter().flat_map(|s| s.recurrent))
+            // The recurrent state is checked by the recurrence, head by head.
             .any(|value| !value.is_finite())
     {
         return Err(MixerError::NonFiniteValue);
