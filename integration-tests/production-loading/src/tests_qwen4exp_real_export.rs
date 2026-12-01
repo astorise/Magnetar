@@ -654,6 +654,32 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
                 format!("{name} against {all} threads"),
                 compare_logits(&warm, &pass),
             ));
+            // An f32-activation pass against the first one: with no int8
+            // rounding to amplify it, another thread count should differ by
+            // f32 reordering only.
+            if !configuration.1
+                && let Some((first, base)) = done.iter().find(|((_, int8), _)| !*int8)
+            {
+                let same_tokens = if base.generated == pass.generated {
+                    "the same tokens".to_string()
+                } else {
+                    format!(
+                        "other tokens ({:?} against {:?})",
+                        pass.generated, base.generated
+                    )
+                };
+                notes.push(format!(
+                    "- {name}, against the first f32-activation pass ({}): {same_tokens}",
+                    label(*first)
+                ));
+                differences.push((
+                    format!(
+                        "{name} against the first f32-activation pass ({})",
+                        label(*first)
+                    ),
+                    compare_logits(base, &pass),
+                ));
+            }
             // Against the earlier reload of the same configuration, if any.
             if let Some((_, earlier)) = done.iter().find(|(seen, _)| *seen == configuration) {
                 differences.push((
