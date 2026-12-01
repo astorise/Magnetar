@@ -154,6 +154,9 @@ struct Pass {
     generated: Vec<u32>,
     text: String,
     non_finite: usize,
+    /// Every step's full logits (the vocabulary is 248,320 values, 1 MB a
+    /// step), to compare passes.
+    logits: Vec<Vec<f32>>,
 }
 
 /// Generates `prompt` on `model`, one record per step (the prefill, then a
@@ -168,6 +171,7 @@ fn generate(
     let steps = std::cell::RefCell::new(Vec::new());
     let clock = std::cell::Cell::new(Instant::now());
     let non_finite = std::cell::Cell::new(0usize);
+    let all_logits = std::cell::RefCell::new(Vec::new());
     let seen = std::cell::Cell::new((
         experts.bytes_read.load(Ordering::Relaxed),
         experts.read_nanos.load(Ordering::Relaxed),
@@ -210,6 +214,7 @@ fn generate(
                     margin: best - second,
                 });
                 non_finite.set(non_finite.get() + logits.iter().filter(|v| !v.is_finite()).count());
+                all_logits.borrow_mut().push(logits.to_vec());
                 clock.set(Instant::now());
             },
         )
@@ -219,6 +224,90 @@ fn generate(
         generated: outcome.result.output.generated_token_ids.clone(),
         text: outcome.text,
         non_finite: non_finite.get(),
+        logits: all_logits.into_inner(),
+    }
+}
+
+/// How far one pass's logits are from another's at one step.
+struct LogitDifference {
+    step: usize,
+    /// The largest `|difference|`, where, and the reference logit there.
+    max_abs: f32,
+    at: usize,
+    reference_there: f32,
+    /// The root mean square of the differences.
+    rms: f64,
+    /// The largest `|logit|` of the reference's step: the scale the
+    /// difference is read against.
+    scale: f32,
+    same_top: bool,
+}
+
+/// `other`'s logits against `reference`'s, step by step, for the steps that
+/// compute from the same context: every step while the two passes generate
+/// the same tokens, and the first step they differ at (it chooses from the
+/// same context; the ones after it do not).
+fn compare_logits(reference: &Pass, other: &Pass) -> Vec<LogitDifference> {
+    let comparable = reference.logits.len().min(other.logits.len());
+    let agreeing = reference
+        .generated
+        .iter()
+        .zip(&other.generated)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let until = (agreeing + 1).min(comparable);
+    (0..until)
+        .map(|step| {
+            let (a, b) = (&reference.logits[step], &other.logits[step]);
+            let (mut max_abs, mut at, mut sum_squares) = (0.0_f32, 0, 0.0_f64);
+            for (index, (x, y)) in a.iter().zip(b).enumerate() {
+                let difference = (x - y).abs();
+                sum_squares += f64::from(difference) * f64::from(difference);
+                if difference > max_abs {
+                    (max_abs, at) = (difference, index);
+                }
+            }
+            let top = |logits: &[f32]| {
+                logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|x, y| x.1.total_cmp(y.1))
+                    .map(|(index, _)| index)
+            };
+            LogitDifference {
+                step,
+                max_abs,
+                at,
+                reference_there: a[at],
+                rms: (sum_squares / a.len() as f64).sqrt(),
+                scale: a
+                    .iter()
+                    .fold(0.0_f32, |scale, value| scale.max(value.abs())),
+                same_top: top(a) == top(b),
+            }
+        })
+        .collect()
+}
+
+fn write_logit_differences(report: &mut String, title: &str, differences: &[LogitDifference]) {
+    let _ = writeln!(report, "\n{title}\n");
+    let _ = writeln!(
+        report,
+        "| step | max abs difference | at token (reference logit) | rms difference | largest logit | same top token |"
+    );
+    let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: | --- |");
+    for difference in differences {
+        let _ = writeln!(
+            report,
+            "| {} | {:.3e} | {} ({:.2}) | {:.3e} | {:.2} | {} |",
+            step_label(difference.step),
+            difference.max_abs,
+            difference.at,
+            difference.reference_there,
+            difference.rms,
+            difference.scale,
+            difference.same_top
+        );
     }
 }
 
@@ -476,6 +565,14 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
     model.disable_phase_attribution();
     write_pass(&mut report, "Warm pass", &warm, &executor.take_profile());
     write_phases(&mut report, &phases);
+    // The same threads, run twice: identical bit for bit when nothing in the
+    // Provider depends on timing.
+    let all = std::thread::available_parallelism().map_or(1, |count| count.get());
+    write_logit_differences(
+        &mut report,
+        &format!("Logits, the cold pass against the warm one ({all} threads both)"),
+        &compare_logits(&warm, &cold),
+    );
     let _ = writeln!(
         report,
         "\n- at the end: process {} (peak {}), page cache {}",
@@ -488,17 +585,17 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
     // The warm prompt again with fewer threads: how the median decode step
     // moves tells whether the threads bound it.
     if !scaling.is_empty() {
-        let all = std::thread::available_parallelism().map_or(1, |count| count.get());
         let mut rows = vec![format!(
             "| {all} (the warm pass above) | {:.2} | {:.2} |",
             warm.steps[0].seconds,
             median_decode(&warm)
         )];
         let mut notes = Vec::new();
+        let mut differences = Vec::new();
         drop(model);
         for threads in scaling {
             let (mut model, executor, _) = load(Some(threads));
-            let pass = generate(&mut model, &prompt, max_tokens.min(4), &experts, &ngram);
+            let pass = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
             let profile = executor.take_profile();
             rows.push(format!(
                 "| {threads} | {:.2} | {:.2} |",
@@ -530,6 +627,7 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
                 ),
             };
             notes.push(format!("- {threads} threads: {agreement}"));
+            differences.push((threads, compare_logits(&warm, &pass)));
         }
         let _ = writeln!(report, "\n### Threads\n");
         let _ = writeln!(
@@ -543,6 +641,13 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
         let _ = writeln!(report);
         for note in notes {
             let _ = writeln!(report, "{note}");
+        }
+        for (threads, differences) in &differences {
+            write_logit_differences(
+                &mut report,
+                &format!("Logits, {threads} threads against {all}"),
+                differences,
+            );
         }
         write_report(&report);
     }
