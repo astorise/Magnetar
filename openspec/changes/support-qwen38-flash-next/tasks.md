@@ -118,7 +118,12 @@
 
 ## 4. Expert and table residency
 
-- [ ] 4.1 Disk-mapped and RAM expert tiers under the residency budget (task #41, `operate-budgeted-weight-residency`).
+- [ ] 4.1 Disk-mapped and RAM expert tiers under the residency budget (task #41, `operate-budgeted-weight-residency`). Design D11: expert tables mapped, never staged; a gathered `moe-experts` form. CPU Providers first.
+  - [ ] Expert tables: the stacked expert tensors of a layer are registered as mapped tables addressed by (layer, projection, expert) instead of staged, kept on the instance beside the row tables; a source that cannot map stages them whole as before.
+  - [ ] The gathered `moe-experts` form (attributes, feature `moe-experts-gathered`, Reference semantics equal to the dense form's, both CPU Providers).
+  - [ ] The executor reads the step's selected experts from their tables after the router node (the union over the step's tokens, `WILLNEED` hinted first) and dispatches the gathered node; a captured step runs per node.
+  - [ ] A tiny stacked-experts bundle and the export-convention GGUF match `transformers` with their experts read by expert, reading no more experts than the steps select.
+  - [ ] The real export on the CPU Providers of the runner: the first tokens, the bytes read a token and the time, as the baseline of 4.2.
 - [ ] 4.2 Adaptive GPU expert cache sized to free VRAM, with hit-rate observations.
 - [ ] 4.3 CPU computation of expert misses in place (`enforce-local-multigpu-and-expert-placement`).
 - [ ] 4.4 N-gram table rows read on demand, never admitted whole (design D8).
