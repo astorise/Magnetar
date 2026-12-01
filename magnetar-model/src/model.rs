@@ -370,6 +370,10 @@ pub enum ModelDType {
     Iq3Xxs,
     /// GGUF `block_iq3_s`: 256 values in 110 bytes: an `f16` scale, 9-bit 4-value grid indices, explicit sign bytes, 4-bit scales per 32 values.
     Iq3S,
+    /// GGUF `block_iq1_m`: 256 values in 56 bytes: 11-bit grid indices (a byte plus three bits of `qh`), a sign bit per 8 values and two 3-bit scales per 32 values, under an `f16` scale spread over the scale words.
+    Iq1M,
+    /// Strata `block_q2_0` (GGML type 42): 64 values in 18 bytes: an `f16` scale and 2-bit codes, `value = scale * (code - 1)`.
+    Q2,
     /// GGUF `block_q3_K`: 256 values in 110 bytes (2-bit quants plus a
     /// high-bit mask, sixteen 6-bit sub-block scales, one `f16` scale).
     Q3K,
@@ -410,6 +414,8 @@ impl ModelDType {
             "iq2_s" | "iq2s" => Some(Self::Iq2S),
             "iq3_xxs" | "iq3xxs" => Some(Self::Iq3Xxs),
             "iq3_s" | "iq3s" => Some(Self::Iq3S),
+            "iq1_m" | "iq1m" => Some(Self::Iq1M),
+            "q2" | "q2_0" => Some(Self::Q2),
             "q4_k" | "q4k" => Some(Self::Q4K),
             "q5_k" | "q5k" => Some(Self::Q5K),
             "q6_k" | "q6k" => Some(Self::Q6K),
@@ -446,7 +452,9 @@ impl ModelDType {
             | Self::Iq2Xs
             | Self::Iq2S
             | Self::Iq3Xxs
-            | Self::Iq3S => DTypeDescriptor::ProviderSpecific {
+            | Self::Iq3S
+            | Self::Iq1M
+            | Self::Q2 => DTypeDescriptor::ProviderSpecific {
                 id: String::new(),
                 size_bytes: 1,
             },
@@ -481,6 +489,10 @@ pub enum ModelQuantizationFormat {
     GgufIq2S,
     GgufIq3Xxs,
     GgufIq3S,
+    GgufIq1M,
+    /// Strata's `Q2_0` (`ggml_type` 42): 64 elements per 18-byte block,
+    /// paired with [`ModelDType::Q2`].
+    GgufQ2,
     GgufQ4K,
     GgufQ5K,
     GgufQ6K,
@@ -512,6 +524,8 @@ impl ModelQuantizationFormat {
             "gguf-iq2-s" | "iq2_s" => Some(Self::GgufIq2S),
             "gguf-iq3-xxs" | "iq3_xxs" => Some(Self::GgufIq3Xxs),
             "gguf-iq3-s" | "iq3_s" => Some(Self::GgufIq3S),
+            "gguf-iq1-m" | "iq1_m" => Some(Self::GgufIq1M),
+            "gguf-q2-0" | "q2_0" => Some(Self::GgufQ2),
             "gguf-q4-k" | "q4_k" => Some(Self::GgufQ4K),
             "gguf-q5-k" | "q5_k" => Some(Self::GgufQ5K),
             "gguf-q6-k" | "q6_k" => Some(Self::GgufQ6K),

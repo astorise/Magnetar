@@ -82,12 +82,20 @@ pub enum PackedWeightFormat {
     /// GGUF `block_iq3_s`: 256 values per super-block, 110 bytes of grid
     /// indices, signs and scales (`crate::quantization::dequantize_iq3_s`).
     Iq3S,
+    /// GGUF `block_iq1_m`: 256 values per super-block, 56 bytes of 11-bit
+    /// grid indices, sign bits and scales (`crate::quantization::dequantize_iq1_m`).
+    Iq1M,
+    /// Strata `block_q2_0` (GGML type 42): 64 values per block, 18 bytes --
+    /// an `f16` `d`, then 16 bytes of 2-bit codes; `value = d * (code - 1)`
+    /// (`crate::quantization::dequantize_q2_0`).
+    Q2_0,
 }
 
 impl PackedWeightFormat {
     pub const fn block_elements(self) -> u64 {
         match self {
             Self::Q8_0 | Self::Q4_0 | Self::Iq4Nl => 32,
+            Self::Q2_0 => 64,
             Self::Q2K
             | Self::Q3K
             | Self::Q4K
@@ -98,7 +106,8 @@ impl PackedWeightFormat {
             | Self::Iq2Xs
             | Self::Iq2S
             | Self::Iq3Xxs
-            | Self::Iq3S => 256,
+            | Self::Iq3S
+            | Self::Iq1M => 256,
         }
     }
 
@@ -110,13 +119,14 @@ impl PackedWeightFormat {
             Self::Q6K => 210,
             Self::Q2K => 84,
             Self::Q3K => 110,
-            Self::Q4_0 | Self::Iq4Nl => 18,
+            Self::Q4_0 | Self::Iq4Nl | Self::Q2_0 => 18,
             Self::Iq4Xs => 136,
             Self::Iq2Xxs => 66,
             Self::Iq2Xs => 74,
             Self::Iq2S => 82,
             Self::Iq3Xxs => 98,
             Self::Iq3S => 110,
+            Self::Iq1M => 56,
         }
     }
 
@@ -136,6 +146,8 @@ impl PackedWeightFormat {
             Self::Iq2S => "iq2_s",
             Self::Iq3Xxs => "iq3_xxs",
             Self::Iq3S => "iq3_s",
+            Self::Iq1M => "iq1_m",
+            Self::Q2_0 => "q2_0",
         }
     }
 }
@@ -239,6 +251,8 @@ impl PackedWeight {
             PackedWeightFormat::Iq2S => crate::quantization::dequantize_iq2_s(&self.bytes),
             PackedWeightFormat::Iq3Xxs => crate::quantization::dequantize_iq3_xxs(&self.bytes),
             PackedWeightFormat::Iq3S => crate::quantization::dequantize_iq3_s(&self.bytes),
+            PackedWeightFormat::Iq1M => crate::quantization::dequantize_iq1_m(&self.bytes),
+            PackedWeightFormat::Q2_0 => crate::quantization::dequantize_q2_0(&self.bytes),
             PackedWeightFormat::Q8_0 => self
                 .bytes
                 .as_chunks::<34>()

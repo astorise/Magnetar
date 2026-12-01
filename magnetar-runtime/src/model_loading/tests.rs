@@ -380,6 +380,16 @@ fn k_quant_dequantization_matches_the_gguf_reference_bit_for_bit() {
     for (index, (value, bits)) in nl.iter().zip(IQ4_NL_GOLDEN_BITS).enumerate() {
         assert_eq!(value.to_bits(), bits, "IQ4_NL value {index}: {value}");
     }
+    let values = dequantize_iq1_m(&IQ1_M_GOLDEN_BYTES);
+    assert_eq!(values.len(), IQ1_M_GOLDEN_BITS.len());
+    for (index, (value, bits)) in values.iter().zip(IQ1_M_GOLDEN_BITS).enumerate() {
+        assert_eq!(value.to_bits(), bits, "IQ1_M value {index}: {value}");
+    }
+    let values = dequantize_q2_0(&Q2_0_GOLDEN_BYTES);
+    assert_eq!(values.len(), Q2_0_GOLDEN_BITS.len());
+    for (index, (value, bits)) in values.iter().zip(Q2_0_GOLDEN_BITS).enumerate() {
+        assert_eq!(value.to_bits(), bits, "Q2_0 value {index}: {value}");
+    }
     let xs = dequantize_iq4_xs(&IQ4_XS_GOLDEN_BYTES);
     assert_eq!(xs.len(), IQ4_XS_GOLDEN_BITS.len());
     for (index, (value, bits)) in xs.iter().zip(IQ4_XS_GOLDEN_BITS).enumerate() {
