@@ -60,6 +60,7 @@ fn encoder_graph_fails_closed_without_a_component_engine() {
     );
     assert!(matches!(
         result,
-        Err(E2eConformanceError::ModelComponentFailed { .. })
+        Err(E2eConformanceError::ModelComponentFailed { reason })
+            if reason == "no Component engine is available on this build target"
     ));
 }
