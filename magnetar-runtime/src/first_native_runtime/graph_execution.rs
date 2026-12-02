@@ -811,7 +811,8 @@ pub(super) fn dispatch_first_native_graph_node(
                 output_shape,
             )
         }
-        "projected-differential-attention" => {
+        name @ ("projected-differential-attention"
+        | "windowed-projected-differential-attention") => {
             if inputs.len() != 17 || node.outputs.len() != 5 {
                 return Err(InferenceApiError::GraphPlanningFailed {
                     reason: format!("graph node '{node_id}' expects 17 inputs and 5 outputs"),
@@ -841,7 +842,23 @@ pub(super) fn dispatch_first_native_graph_node(
                 (config.query_heads - config.kv_heads) as u64,
                 config.head_dim as u64,
             ];
-            let history_shape = [total, config.kv_heads as u64, config.head_dim as u64];
+            let retained = if name == "windowed-projected-differential-attention" {
+                let window = config.attention.window_left.ok_or_else(|| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: format!("graph node '{node_id}' requires a finite window"),
+                    }
+                })?;
+                total
+                    .min(u64::try_from(window).map_err(|_| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{node_id}' has a window too large"),
+                        }
+                    })?)
+                    .max(1)
+            } else {
+                total
+            };
+            let history_shape = [retained, config.kv_heads as u64, config.head_dim as u64];
             if let Some(graph) = ctx.graph.as_ref() {
                 let shapes: [&[u64]; 5] = [
                     &output_shape,
@@ -876,11 +893,11 @@ pub(super) fn dispatch_first_native_graph_node(
             dispatch_projected_differential_attention(
                 ctx,
                 node_id,
+                name,
                 inputs,
                 targets,
                 node.attributes.clone(),
-                output_shape,
-                history_shape,
+                (output_shape, history_shape),
             )
         }
         "token-shift" => {
@@ -950,6 +967,43 @@ pub(super) fn dispatch_first_native_graph_node(
                 node_id,
                 dispatch_operator_id("affine-layernorm", OperatorFamily::Normalization),
                 resources,
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "flatten-heads" => {
+            if inputs.len() != 1 || node.outputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' expects one attention tensor and output"
+                    ),
+                });
+            }
+            let input = inputs.remove(0);
+            let shape =
+                crate::operator_semantics::flatten_heads_shape(input.shape()).map_err(|error| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: error.to_string(),
+                    }
+                })?;
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid flattened output shape"),
+                });
+            }
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                node.operator.clone(),
+                vec![node_input_resource(node_id, "input", input)],
                 f32_tensor_descriptor_from_shape(&shape),
                 Some(output_target),
                 node.attributes.clone(),
@@ -2118,9 +2172,11 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "token-shift"
                 | "differential-attention"
                 | "projected-differential-attention"
+                | "windowed-projected-differential-attention"
                 | "affine-layernorm"
                 | "slice-last"
                 | "position-range"
+                | "flatten-heads"
                 | "remainder-scalar"
                 | "row-scale"
                 | "activation"
@@ -2232,10 +2288,12 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "token-shift"
                 | "differential-attention"
                 | "projected-differential-attention"
+                | "windowed-projected-differential-attention"
                 | "affine-layernorm"
                 | "gelu-exact"
                 | "slice-last"
                 | "position-range"
+                | "flatten-heads"
                 | "remainder-scalar"
         ) {
             for edge_id in &node.outputs {

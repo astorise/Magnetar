@@ -1789,12 +1789,13 @@ pub(super) fn dispatch_mamba3_mixer(
 pub(super) fn dispatch_projected_differential_attention(
     ctx: &mut FirstNativeDispatchContext<'_>,
     operation_id: &str,
+    operator_name: &str,
     inputs: Vec<NodeValue>,
     targets: [OutputTarget; 5],
     attributes: BTreeMap<String, OperatorAttributeValue>,
-    output_shape: [u64; 3],
-    history_shape: [u64; 3],
+    shapes: ([u64; 3], [u64; 3]),
 ) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    let (output_shape, history_shape) = shapes;
     let descriptors = [
         f32_tensor_descriptor_from_shape(&output_shape),
         f32_tensor_descriptor_from_shape(inputs[1].shape()),
@@ -1805,10 +1806,7 @@ pub(super) fn dispatch_projected_differential_attention(
     dispatch_five_output(
         ctx,
         operation_id,
-        dispatch_operator_id(
-            "projected-differential-attention",
-            OperatorFamily::Attention,
-        ),
+        dispatch_operator_id(operator_name, OperatorFamily::Attention),
         inputs,
         targets,
         attributes,

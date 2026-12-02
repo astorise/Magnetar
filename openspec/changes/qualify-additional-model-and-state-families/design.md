@@ -241,6 +241,10 @@ every index and its successor remain exact in f32. The managed-history
 attention test now builds its position input this way, including continuation
 and decode, rather than receiving positions from its caller. Only Reference CPU
 is qualified for this new operator.
+The portable `flatten-heads@1` copies `[tokens, heads, width]` into
+`[tokens, heads * width]` without reordering, so projected attention may feed
+the following matrix projection. It accepts bounded contiguous f32 tensors
+only; the input and output cannot alias. Reference CPU is qualified here.
 The portable attention's element bound limits the supported window. Neither
 this test nor the internal graph form qualifies full Olala generation.
 
@@ -258,8 +262,8 @@ new generation. It rejects custom plan policies instead of discarding them.
 Tests exercise multiple decode positions and retry with committed KV and
 recurrent state through a real synthetic Component and verify failures preserve
 the old plan. This path rebuilds graphs instead of keeping an unbounded cache;
-its performance is not qualified. The probe's logits are a separate projection
-and do not qualify complete Olala model generation.
+its performance is not qualified. The probe projects attention outputs to logits,
+but does not qualify complete Olala model generation.
 
 Hybrid recurrent state uses an additive graph Capability version, not KV
 aliases. `graph-builder@1.11.0` adds `recurrent-resource(layer, slot, shape)`,
@@ -578,3 +582,24 @@ Land compatibility scaffolding and baseline tests before optimized execution. Ke
 ## Open questions
 
 Select exact hardware/checkpoint, numerical and downstream-quality thresholds, resource budgets and SLOs per qualification profile before promoting it. The roadmap's reference CPU/CUDA and Qwen checkpoint are the initial comparison, not evidence that other targets are available. Any Tachyon-facing interface additionally needs its independent repository audit and owner agreement. These decisions gate implementation promotion, not creation of this proposal.
+
+### Bounded projected differential attention
+
+The existing projected differential attention retains every key and value and
+uses the retained length as the absolute position. For a finite sliding window,
+define a separate portable operator
+`windowed-projected-differential-attention@1` with the same 17 inputs, five
+outputs and numerical attributes. It derives the absolute first position from
+the contiguous position input, requires a finite nonnegative `window_left`, and
+requires exactly `min(first_position, window_left)` preceding K/V rows. Queries
+use absolute positions for scaling and the document-start token shift; masking
+uses distances relative to the retained history.
+
+After computing the whole chunk, return only the final
+`min(previous_rows + chunk_rows, window_left)` K/V rows for the next chunk.
+When that count is zero the history tensors contain one ignored zero row, as
+with an empty input history; the raw previous K/V state remains separate.
+Malformed positions, missing history, excessive shapes and unsupported
+providers fail closed. Existing projected attention semantics are unchanged.
+This operator is a bounded Reference CPU primitive, not a complete Olala
+Component, KV-history eviction protocol, checkpoint loading path or GPU claim.

@@ -109,15 +109,22 @@ pub fn graph(phase: GraphPhase, tokens: u64, position: u64) -> String {
     gb::recurrent_output(&raw_v, &outputs[2]);
     gb::kv_history_output(&k, &outputs[3]);
     gb::kv_history_output(&v, &outputs[4]);
-    // Logits deliberately remain a simple projection; the attention branch
-    // exercises execution and history but is not a qualified model output.
+    let flattened = gb::add_node(
+        "flatten",
+        "flatten-heads",
+        "Tensor",
+        &[],
+        &[outputs[0].clone()],
+        &shape(&[tokens, 4]),
+        None,
+    );
     let lm_head = gb::weight_edge("lm_head");
     let logits = gb::add_node(
         "lm-head",
         "matmul",
         "LinearAlgebra",
         &[],
-        &[hidden, lm_head],
+        &[flattened, lm_head],
         &shape(&[tokens, 258]),
         None,
     );

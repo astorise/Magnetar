@@ -1492,6 +1492,13 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
             5,
             ShapeRule::Any,
         ),
+        (
+            "windowed-projected-differential-attention",
+            OperatorFamily::Attention,
+            17,
+            5,
+            ShapeRule::Any,
+        ),
         // `out[t, :] = x[t, :] * s[t]` for `s` of shape `[T, 1]`.
         ("row-scale", OperatorFamily::Tensor, 2, 1, ShapeRule::Any),
         ("embedding", OperatorFamily::Tensor, 2, 1, ShapeRule::Any),
@@ -1593,6 +1600,13 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
         ),
         ("concat", OperatorFamily::Tensor, 2, 1, ShapeRule::RowConcat),
         ("slice-last", OperatorFamily::Tensor, 1, 1, ShapeRule::Any),
+        (
+            "flatten-heads",
+            OperatorFamily::Tensor,
+            1,
+            1,
+            ShapeRule::Any,
+        ),
         // Generate exact f32 absolute positions for the input's token rows.
         (
             "position-range",
@@ -1770,10 +1784,16 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
                 .with_workspace()
                 .with_paged_kv_cache();
         }
-        if name == "encoder-attention" {
+        if matches!(
+            name,
+            "encoder-attention" | "windowed-projected-differential-attention"
+        ) {
             spec.memory = OperatorMemoryBehavior::pure().with_workspace();
         }
-        if matches!(name, "gated-delta-mixer" | "position-range") {
+        if matches!(
+            name,
+            "gated-delta-mixer" | "position-range" | "flatten-heads"
+        ) {
             spec.layout_contract = OperatorLayoutContract::new([TensorLayoutKind::Contiguous]);
         }
         if matches!(
@@ -1793,6 +1813,7 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
                 | "token-shift"
                 | "differential-attention"
                 | "projected-differential-attention"
+                | "windowed-projected-differential-attention"
         ) {
             spec.dtype_contracts = vec![
                 OperatorDTypeContract::new(TensorRole::Input, [ComputeDType::Float32]),
@@ -1817,6 +1838,7 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
                 | "slice-last"
                 | "remainder-scalar"
                 | "position-range"
+                | "flatten-heads"
         ) {
             spec.dtype_contracts = vec![
                 OperatorDTypeContract::new(TensorRole::Input, [ComputeDType::Float32]),
@@ -1894,6 +1916,9 @@ fn default_attribute_schema(name: &str) -> OperatorAttributeSchema {
                 "zero_centered_norm",
                 OperatorAttributeRule::required(OperatorAttributeKind::Boolean),
             ),
+        "windowed-projected-differential-attention" => {
+            default_attribute_schema("projected-differential-attention")
+        }
         "affine-layernorm" => OperatorAttributeSchema::default().with_rule(
             "epsilon",
             OperatorAttributeRule::required(OperatorAttributeKind::Float),
