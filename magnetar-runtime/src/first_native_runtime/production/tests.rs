@@ -5,13 +5,6 @@
 use super::super::tests::*;
 use super::*;
 
-/// `register_qwen_component_artifact` must be safe to call unconditionally,
-/// every time a caller might need first-native generation, without the
-/// caller tracking its own "have I registered yet" state (task 12.4's
-/// design: `magnetar-cli` calls this before every `one_shot`/`ChatSession::
-/// open`). Proves the second call is a genuine no-op, not a panic or an
-/// error, regardless of whether the bytes differ from the first call's.
-#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 /// A TurboQuant KV precision asked for a model whose heads are not a power
 /// of two of at least 8 falls back to f32 stores, records why, and
 /// generates exactly as with f32 stores (`turboquant-kv-history`).
@@ -89,6 +82,9 @@ fn plain_text_prompts_are_encoded_with_the_tokenizer_special_tokens() {
     assert_eq!(encode(PromptInput::TokenIds(vec![5, 6])), vec![5, 6]);
 }
 
+/// Registering the Qwen artifact repeatedly is a no-op, even when the bytes
+/// differ, so callers do not have to track whether they registered it already.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn register_qwen_component_artifact_is_idempotent() {
     register_qwen_component_artifact(
@@ -1177,6 +1173,7 @@ fn production_generation_steps_are_attributed_by_phase_without_leaking_the_promp
 /// `per-layer-kv-geometry`: the multi-Device layer placement keeps every
 /// layer reusing an earlier layer's K/V with that layer, so no segment
 /// starts between them.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn layer_placement_keeps_kv_sharing_layers_with_their_source() {
     let tensor = |name: &str| ModelTensorMetadata {
@@ -1220,6 +1217,7 @@ fn layer_placement_keeps_kv_sharing_layers_with_their_source() {
 /// stay in the artifact, so the placement of layers across Devices counts
 /// what is resident (the layer's attention, mixer and shared weights), not
 /// the tens of gigabytes of its routed experts.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn layer_placement_does_not_count_the_expert_tables_a_provider_maps() {
     let tensor = |name: &str, size: u64| ModelTensorMetadata {
@@ -1253,6 +1251,7 @@ fn layer_placement_does_not_count_the_expert_tables_a_provider_maps() {
 
 /// A loaded artifact's graph session exposes actual inventory shapes and
 /// does not fabricate weights from the baseline decoder configuration.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn artifact_weight_shapes_use_the_declared_inventory() {
     let config = ModelArchitectureConfig {
@@ -1295,6 +1294,7 @@ fn artifact_weight_shapes_use_the_declared_inventory() {
 /// `per-layer-kv-geometry`: the weight shapes a Component's graph session
 /// gets follow each layer's geometry, and omit the K/V projections a layer
 /// does not have.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn weight_shapes_follow_the_layer_layout() {
     let layer = |head_dim: u64,
@@ -1345,6 +1345,7 @@ fn weight_shapes_follow_the_layer_layout() {
 /// derives the split latent-attention projections instead of q/k/v, a dense
 /// first layer and routed later ones, no gate for an ungated shared expert,
 /// and the selection bias when routing declares one.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn latent_attention_and_mixed_expert_layers_derive_their_weight_shapes() {
     let mla = crate::LatentAttentionConfig {
@@ -1496,6 +1497,7 @@ fn the_expert_tables_are_the_routed_experts_projections_of_the_moe_layers() {
     );
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn qwen4_exp_residual_streams_and_indexer_derive_their_weight_shapes() {
     let config = ModelArchitectureConfig {
@@ -1574,6 +1576,7 @@ fn qwen4_exp_residual_streams_and_indexer_derive_their_weight_shapes() {
 /// table (the 16 heads' prime vocabularies above 40, padded to a multiple of
 /// 8: the 1,176 rows the tiny Qwen4-Exp bundle stores in four shards), the
 /// projections into the streams, the norms and the convolution.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn qwen4_exp_ngram_embedding_derives_its_weight_shapes() {
     let config = ModelArchitectureConfig {
