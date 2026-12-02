@@ -821,7 +821,11 @@ fn strata_protocol(
                 "-".to_string()
             },
         );
-        let _ = writeln!(report, "\n  {title}: {}", cache_lines(&(rig.stats)()).replace('\n', " "));
+        let _ = writeln!(
+            report,
+            "\n  {title}: {}",
+            cache_lines(&(rig.stats)()).replace('\n', " ")
+        );
         write_report(report);
     }
 }
@@ -864,10 +868,12 @@ fn cuda_rig() -> Option<CudaRig> {
                     .expect("MAGNETAR_CUDA_DEVICES lists GPU ordinals")
             })
             .collect();
-        let multi = Arc::new(magnetar_provider_cuda::multi::CudaMultiProvider::for_devices(
-            &ordinals,
-            "magnetar:provider/cuda",
-        ));
+        let multi = Arc::new(
+            magnetar_provider_cuda::multi::CudaMultiProvider::for_devices(
+                &ordinals,
+                "magnetar:provider/cuda",
+            ),
+        );
         let executor = multi.executor()?;
         let (stats, reset) = (executor.clone(), executor);
         let provider = multi.clone();
@@ -882,7 +888,10 @@ fn cuda_rig() -> Option<CudaRig> {
                     .enumerate()
                     .map(|(gpu, free)| {
                         free.map_or(format!("GPU {gpu}: ?"), |free| {
-                            format!("GPU {gpu}: {:.2} GiB free", free as f64 / (1u64 << 30) as f64)
+                            format!(
+                                "GPU {gpu}: {:.2} GiB free",
+                                free as f64 / (1u64 << 30) as f64
+                            )
                         })
                     })
                     .collect::<Vec<_>>()
@@ -1036,11 +1045,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
         report,
         "## Qwen3.8-Flash-Next `IQ2_XS` on the CUDA Provider\n"
     );
-    let _ = writeln!(
-        report,
-        "- Device memory after loading: {}",
-        (rig.memory)()
-    );
+    let _ = writeln!(report, "- Device memory after loading: {}", (rig.memory)());
     let _ = writeln!(
         report,
         "- ingestion {:.1} s, loading {:.1} s; {layers} layers, vocabulary {vocab}",
