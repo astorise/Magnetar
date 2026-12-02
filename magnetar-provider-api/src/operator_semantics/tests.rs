@@ -290,3 +290,276 @@ fn geodesic_residual_validates_shapes_values_and_layer_identity() {
     assert!(geodesic_residual(&x, &g, &nan, &bias, 0).is_err());
     assert!(geodesic_residual(&x, &g, &scale, &bias, u32::MAX).is_err());
 }
+
+/// The delta rule as it was first written, one column at a time: what the
+/// per-head step must still equal bit for bit.
+fn column_by_column_gated_delta(
+    dims: gated_delta_core::DeltaDimensions,
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    log_decay: &[f32],
+    beta: &[f32],
+    initial: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let mut state = initial.to_vec();
+    let mut output = vec![0.0; dims.tokens * dims.value_heads * dims.value_dim];
+    let q_scale = (dims.key_dim as f32).sqrt().recip();
+    for token in 0..dims.tokens {
+        for key_head in 0..dims.key_heads {
+            let qk_start = (token * dims.key_heads + key_head) * dims.key_dim;
+            let (query, key) = (
+                &query[qk_start..qk_start + dims.key_dim],
+                &key[qk_start..qk_start + dims.key_dim],
+            );
+            let norm = |row: &[f32]| {
+                let sum: f32 = row.iter().map(|value| value * value).sum();
+                (sum + 1e-6_f32).sqrt().recip()
+            };
+            let (query_norm, key_norm) = (norm(query) * q_scale, norm(key));
+            for value_head in
+                dims.value_head_order
+                    .value_heads(key_head, dims.key_heads, dims.value_heads)
+            {
+                let gate_index = token * dims.value_heads + value_head;
+                let decay = log_decay[gate_index].exp();
+                let value_start = gate_index * dims.value_dim;
+                let state_start = value_head * dims.key_dim * dims.value_dim;
+                let head_state =
+                    &mut state[state_start..state_start + dims.key_dim * dims.value_dim];
+                for cell in head_state.iter_mut() {
+                    *cell *= decay;
+                }
+                for column in 0..dims.value_dim {
+                    let mut memory = 0.0;
+                    for row in 0..dims.key_dim {
+                        memory += head_state[row * dims.value_dim + column] * (key[row] * key_norm);
+                    }
+                    let delta = (value[value_start + column] - memory) * beta[gate_index];
+                    let mut result = 0.0;
+                    for row in 0..dims.key_dim {
+                        let cell = &mut head_state[row * dims.value_dim + column];
+                        *cell += (key[row] * key_norm) * delta;
+                        result += *cell * (query[row] * query_norm);
+                    }
+                    output[value_start + column] = result;
+                }
+            }
+        }
+    }
+    (output, state)
+}
+
+/// Inputs of a gated-delta chunk: query, key, value, log decay, beta, state.
+type GatedDeltaCase = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
+fn gated_delta_case(dims: gated_delta_core::DeltaDimensions, seed: u64) -> GatedDeltaCase {
+    let values = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
+        tensor(1, len as u64, seed)
+            .data
+            .iter()
+            .map(|value| value * scale)
+            .collect()
+    };
+    let qk = dims.tokens * dims.key_heads * dims.key_dim;
+    let scalars = dims.tokens * dims.value_heads;
+    (
+        values(qk, seed, 1.0),
+        values(qk, seed + 1, 1.0),
+        values(
+            dims.tokens * dims.value_heads * dims.value_dim,
+            seed + 2,
+            1.0,
+        ),
+        // Decay in (0, 1] and beta in [0, 1] as the gates make them.
+        values(scalars, seed + 3, 1.0)
+            .iter()
+            .map(|value| -value.abs())
+            .collect(),
+        values(scalars, seed + 4, 1.0)
+            .iter()
+            .map(|value| value.abs().min(1.0))
+            .collect(),
+        values(
+            dims.value_heads * dims.key_dim * dims.value_dim,
+            seed + 5,
+            0.5,
+        ),
+    )
+}
+
+/// The gated-delta recurrence, now one step per value head over contiguous
+/// rows and runnable across threads, gives the column-by-column scan's values
+/// bit for bit, in both value head orders, for one token and several, from a
+/// zero state and a given one, whatever the number of threads running the
+/// heads.
+#[test]
+fn the_gated_delta_recurrence_is_bit_identical_across_a_scan_and_threads() {
+    use gated_delta_core::{DeltaDimensions, DeltaInputs, gated_delta_f32_across, run_in_sequence};
+    let threaded = |tasks: usize, task: &(dyn Fn(usize) + Sync)| {
+        std::thread::scope(|scope| {
+            for index in 0..tasks {
+                scope.spawn(move || task(index));
+            }
+        });
+    };
+    for order in [ValueHeadOrder::Grouped, ValueHeadOrder::Tiled] {
+        for tokens in [1_usize, 5] {
+            let dims = DeltaDimensions {
+                tokens,
+                key_heads: 2,
+                value_heads: 6,
+                key_dim: 16,
+                value_dim: 24,
+                value_head_order: order,
+            };
+            let (query, key, value, log_decay, beta, state) =
+                gated_delta_case(dims, 40 + tokens as u64);
+            for initial in [None, Some(state.as_slice())] {
+                let zero = vec![0.0; state.len()];
+                let (expected_values, expected_state) = column_by_column_gated_delta(
+                    dims,
+                    &query,
+                    &key,
+                    &value,
+                    &log_decay,
+                    &beta,
+                    initial.unwrap_or(&zero),
+                );
+                let inputs = || DeltaInputs {
+                    query: &query,
+                    key: &key,
+                    value: &value,
+                    log_decay: &log_decay,
+                    beta: &beta,
+                    initial_state: initial,
+                };
+                let bits =
+                    |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+                for (name, output) in [
+                    (
+                        "in sequence",
+                        gated_delta_f32_across(dims, inputs(), &run_in_sequence).unwrap(),
+                    ),
+                    (
+                        "across threads",
+                        gated_delta_f32_across(dims, inputs(), &threaded).unwrap(),
+                    ),
+                ] {
+                    assert_eq!(
+                        bits(&output.values),
+                        bits(&expected_values),
+                        "{order:?}, {tokens} token(s), {name}: values"
+                    );
+                    assert_eq!(
+                        bits(&output.state),
+                        bits(&expected_state),
+                        "{order:?}, {tokens} token(s), {name}: state"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// How much faster the contiguous per-head step is than the column-by-column
+/// scan at the real Qwen3.8-Flash-Next export's mixer (16 key heads, 48 value
+/// heads of 128 by 128): a timing diagnostic, `--release -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing diagnostic"]
+fn the_gated_delta_recurrence_timing_at_the_real_exports_dimensions() {
+    use gated_delta_core::{DeltaDimensions, DeltaInputs, gated_delta_f32_across, run_in_sequence};
+    for tokens in [1_usize, 6] {
+        let dims = DeltaDimensions {
+            tokens,
+            key_heads: 16,
+            value_heads: 48,
+            key_dim: 128,
+            value_dim: 128,
+            value_head_order: ValueHeadOrder::Tiled,
+        };
+        let (query, key, value, log_decay, beta, state) = gated_delta_case(dims, 70);
+        let repeats = 20;
+        let started = std::time::Instant::now();
+        for _ in 0..repeats {
+            std::hint::black_box(column_by_column_gated_delta(
+                dims, &query, &key, &value, &log_decay, &beta, &state,
+            ));
+        }
+        let scan = started.elapsed() / repeats;
+        let started = std::time::Instant::now();
+        for _ in 0..repeats {
+            std::hint::black_box(
+                gated_delta_f32_across(
+                    dims,
+                    DeltaInputs {
+                        query: &query,
+                        key: &key,
+                        value: &value,
+                        log_decay: &log_decay,
+                        beta: &beta,
+                        initial_state: Some(&state),
+                    },
+                    &run_in_sequence,
+                )
+                .unwrap(),
+            );
+        }
+        let step = started.elapsed() / repeats;
+        eprintln!(
+            "{tokens} token(s): column by column {scan:?}, per head step {step:?} ({:.1}x)",
+            scan.as_secs_f64() / step.as_secs_f64()
+        );
+    }
+}
+
+/// A non-finite value in the initial state of any one value head is refused,
+/// as the scan of the whole state refused it, whichever runner runs the heads.
+#[test]
+fn the_gated_delta_recurrence_refuses_a_non_finite_initial_state() {
+    use gated_delta_core::{
+        DeltaDimensions, DeltaError, DeltaInputs, gated_delta_f32_across, run_in_sequence,
+    };
+    let dims = DeltaDimensions {
+        tokens: 2,
+        key_heads: 2,
+        value_heads: 4,
+        key_dim: 8,
+        value_dim: 8,
+        value_head_order: ValueHeadOrder::Grouped,
+    };
+    let (query, key, value, log_decay, beta, state) = gated_delta_case(dims, 90);
+    let threaded = |tasks: usize, task: &(dyn Fn(usize) + Sync)| {
+        std::thread::scope(|scope| {
+            for index in 0..tasks {
+                scope.spawn(move || task(index));
+            }
+        });
+    };
+    for head in 0..dims.value_heads {
+        let mut poisoned = state.clone();
+        poisoned[head * dims.key_dim * dims.value_dim + 3] = f32::NAN;
+        for runner in [
+            &run_in_sequence as gated_delta_core::TaskRunner<'_>,
+            &threaded,
+        ] {
+            let result = gated_delta_f32_across(
+                dims,
+                DeltaInputs {
+                    query: &query,
+                    key: &key,
+                    value: &value,
+                    log_decay: &log_decay,
+                    beta: &beta,
+                    initial_state: Some(&poisoned),
+                },
+                runner,
+            );
+            assert_eq!(
+                result.err(),
+                Some(DeltaError::NonFiniteValue),
+                "head {head}"
+            );
+        }
+    }
+}
