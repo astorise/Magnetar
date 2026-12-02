@@ -822,8 +822,9 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
         "{} lookups of expert matrices: {} hits ({:.1} %), {} misses, {} evictions; {:.0} MB read \
          from the files; on the Device {} matrices, {:.2} GiB of a {:.2} GiB budget; {} experts run \
          in {} calls; the Device ran out of memory {} times and the cache gave back {:.0} MB; host \
-         time: routing {:.2} s, reading the files {:.2} s, expanding and uploading {:.2} s, \
-         launching the experts {:.2} s",
+         time: routing {:.2} s, reading the files {:.2} s (waiting for a staging buffer {:.2} s, \
+         reading the bytes {:.2} s), expanding and uploading {:.2} s, launching the experts \
+         {:.2} s",
         lookups,
         stats.hits,
         100.0 * stats.hits as f64 / lookups.max(1) as f64,
@@ -839,6 +840,8 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
         stats.pressure_released_bytes as f64 / 1e6,
         stats.route_seconds,
         stats.read_seconds,
+        stats.wait_seconds,
+        stats.file_seconds,
         stats.upload_seconds,
         stats.launch_seconds
     )
