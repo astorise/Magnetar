@@ -64,7 +64,7 @@ pub use ngram_ple::{
 pub use position_range::{position_range, position_range_offset, position_range_validate};
 pub use projected_differential_attention::{
     ProjectedDifferentialAttention, projected_differential_attention,
-    projected_differential_attention_from_attributes,
+    projected_differential_attention_from_attributes, windowed_projected_differential_attention,
 };
 pub use qsa_select::{QsaSelect, qsa_select};
 pub use remainder_scalar::{remainder_scalar, remainder_scalar_divisor};
