@@ -1789,6 +1789,7 @@ pub(super) fn dispatch_mamba3_mixer(
 pub(super) fn dispatch_projected_differential_attention(
     ctx: &mut FirstNativeDispatchContext<'_>,
     operation_id: &str,
+    operator_name: &str,
     inputs: Vec<NodeValue>,
     targets: [OutputTarget; 5],
     attributes: BTreeMap<String, OperatorAttributeValue>,
@@ -1805,10 +1806,7 @@ pub(super) fn dispatch_projected_differential_attention(
     dispatch_five_output(
         ctx,
         operation_id,
-        dispatch_operator_id(
-            "projected-differential-attention",
-            OperatorFamily::Attention,
-        ),
+        dispatch_operator_id(operator_name, OperatorFamily::Attention),
         inputs,
         targets,
         attributes,

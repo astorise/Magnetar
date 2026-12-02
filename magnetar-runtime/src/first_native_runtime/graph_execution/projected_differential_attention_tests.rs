@@ -269,8 +269,44 @@ fn make_graph(
 }
 
 fn run(c: &Reference, case: &Case, state: Option<&[HostTensor; 4]>) -> [HostTensor; 5] {
+    run_with_window(c, case, state, false)
+}
+
+fn run_with_window(
+    c: &Reference,
+    case: &Case,
+    state: Option<&[HostTensor; 4]>,
+    bounded: bool,
+) -> [HostTensor; 5] {
     let tensors = inputs(c, case.start, case.end, state);
-    let (graph, bindings) = make_graph(c, case, &tensors);
+    let (mut graph, bindings) = make_graph(c, case, &tensors);
+    if bounded {
+        let window = usize::try_from(c.window_left).unwrap();
+        let past = case.start.min(window);
+        let retained = (past + case.end - case.start).min(window).max(1) as u64;
+        let node = graph
+            .nodes
+            .get_mut(&ExecutionNodeId::new("projected-attention"))
+            .unwrap();
+        node.operator = OperatorId::magnetar(
+            "windowed-projected-differential-attention",
+            1,
+            OperatorFamily::Attention,
+        );
+        node.attributes.insert(
+            "past_length".into(),
+            OperatorAttributeValue::Integer(past as i64),
+        );
+        for name in ["output.keys", "output.values"] {
+            graph
+                .edges
+                .get_mut(&TensorEdgeId::new(name))
+                .unwrap()
+                .descriptor =
+                f32_tensor_descriptor_from_shape(&[retained, c.kv_heads as u64, c.head_dim as u64]);
+        }
+        graph.validate(&initial_operator_catalog()).unwrap();
+    }
     let fixture = e2e_fixture().unwrap();
     let mut runtime = build_runtime_trusting_fixture(&fixture);
     let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
@@ -864,5 +900,138 @@ fn projected_differential_attention_failure_rolls_back_outputs() {
                 .unwrap(),
             *tensor
         );
+    }
+}
+
+#[test]
+fn windowed_attention_matches_pytorch_chunks_after_history_eviction() {
+    let c = reference();
+    let mut state = None;
+    for case in &c.chunks {
+        let output = run_with_window(&c, case, state.as_ref(), true);
+        close(&output[0].data, &case.output, "windowed output");
+        close(&output[1].data, &case.raw_key, "windowed raw key");
+        close(&output[2].data, &case.raw_value, "windowed raw value");
+        let retained = case.end.min(c.window_left as usize);
+        let row = c.kv_heads * c.head_dim;
+        let offset = (case.end - retained) * row;
+        assert_eq!(
+            output[3].shape,
+            [retained as u64, c.kv_heads as u64, c.head_dim as u64]
+        );
+        close(&output[3].data, &case.keys[offset..], "retained keys");
+        close(&output[4].data, &case.values[offset..], "retained values");
+        state = Some([
+            output[1].clone(),
+            output[2].clone(),
+            output[3].clone(),
+            output[4].clone(),
+        ]);
+    }
+
+    // A new document must ignore the prior raw K/V at position zero.
+    let previous = state.unwrap();
+    let dummy = HostTensor::new(
+        [1, c.kv_heads as u64, c.head_dim as u64],
+        vec![0.0; c.kv_heads * c.head_dim],
+    )
+    .unwrap();
+    let reset_state = [
+        previous[0].clone(),
+        previous[1].clone(),
+        dummy.clone(),
+        dummy,
+    ];
+    let reset = run_with_window(&c, &c.full, Some(&reset_state), true);
+    close(&reset[0].data, &c.full.output, "windowed reset");
+}
+
+#[test]
+fn windowed_attention_rejects_missing_history_and_unbounded_profile() {
+    let c = reference();
+    let case = &c.chunks[3];
+    let row = c.kv_heads * c.head_dim;
+    let previous = &c.chunks[2];
+    let dummy =
+        |data: Vec<f32>| HostTensor::new([2, c.kv_heads as u64, c.head_dim as u64], data).unwrap();
+    let state = [
+        HostTensor::new(
+            [c.kv_heads as u64, c.head_dim as u64],
+            previous.raw_key.clone(),
+        )
+        .unwrap(),
+        HostTensor::new(
+            [c.kv_heads as u64, c.head_dim as u64],
+            previous.raw_value.clone(),
+        )
+        .unwrap(),
+        dummy(previous.keys[previous.keys.len() - 2 * row..].to_vec()),
+        dummy(previous.values[previous.values.len() - 2 * row..].to_vec()),
+    ];
+    let tensors = inputs(&c, case.start, case.end, Some(&state));
+    let config = crate::operator_semantics::projected_differential_attention_from_attributes(
+        &attributes(&c, 2),
+    )
+    .unwrap();
+    assert!(
+        crate::operator_semantics::windowed_projected_differential_attention(&tensors, config)
+            .is_err()
+    );
+    let mut no_window = config;
+    no_window.attention.window_left = None;
+    assert!(
+        crate::operator_semantics::windowed_projected_differential_attention(&tensors, no_window)
+            .is_err()
+    );
+
+    let mut invalid_positions = inputs(&c, 0, c.chunks[0].end, None);
+    invalid_positions[5].data[0] = -1.0;
+    let initial = crate::operator_semantics::projected_differential_attention_from_attributes(
+        &attributes(&c, 0),
+    )
+    .unwrap();
+    assert!(
+        crate::operator_semantics::windowed_projected_differential_attention(
+            &invalid_positions,
+            initial
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn zero_window_keeps_token_shift_state_across_absolute_positions() {
+    let c = reference();
+    let mut attrs = attributes(&c, 0);
+    attrs.insert("window_left".into(), OperatorAttributeValue::Integer(0));
+    let config =
+        crate::operator_semantics::projected_differential_attention_from_attributes(&attrs)
+            .unwrap();
+    let full = crate::operator_semantics::projected_differential_attention(
+        &inputs(&c, 0, c.full.end, None),
+        config,
+    )
+    .unwrap();
+    let mut state = None;
+    let row = c.signal_heads * c.head_dim;
+    for position in 0..c.full.end {
+        let output = crate::operator_semantics::windowed_projected_differential_attention(
+            &inputs(&c, position, position + 1, state.as_ref()),
+            config,
+        )
+        .unwrap();
+        close(
+            &output[0].data,
+            &full[0].data[position * row..(position + 1) * row],
+            "zero window",
+        );
+        assert_eq!(output[3].shape, [1, c.kv_heads as u64, c.head_dim as u64]);
+        assert!(output[3].data.iter().all(|&value| value == 0.0));
+        state = Some([
+            output[1].clone(),
+            output[2].clone(),
+            output[3].clone(),
+            output[4].clone(),
+        ]);
     }
 }

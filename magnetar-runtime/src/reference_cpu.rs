@@ -1599,6 +1599,10 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
             "projected-differential-attention",
             OperatorFamily::Attention,
         ),
+        baseline_advertisement(
+            "windowed-projected-differential-attention",
+            OperatorFamily::Attention,
+        ),
         baseline_advertisement("mamba2-mixer", OperatorFamily::LinearAlgebra),
         // Honours `output_gate_type` (Qwen4-Exp's sigmoid gate) and
         // `value_head_order` (the llama.cpp export's tiled value heads).
@@ -3128,7 +3132,10 @@ impl ReferenceCpuExecutor {
                 }
                 return Ok(result);
             }
-            name @ ("mamba3-mimo" | "mamba3-mixer" | "projected-differential-attention") => {
+            name @ ("mamba3-mimo"
+            | "mamba3-mixer"
+            | "projected-differential-attention"
+            | "windowed-projected-differential-attention") => {
                 if invocation.outputs.len() != 5 {
                     return Err(KernelError::KernelExecutionFailed {
                         reason: format!("{name} requires exactly five outputs"),
@@ -3170,7 +3177,11 @@ impl ReferenceCpuExecutor {
                     let config = crate::operator_semantics::projected_differential_attention_from_attributes(
                         &invocation.attributes,
                     ).map_err(KernelError::from)?;
-                    crate::operator_semantics::projected_differential_attention(&inputs, config)
+                    if name == "windowed-projected-differential-attention" {
+                        crate::operator_semantics::windowed_projected_differential_attention(&inputs, config)
+                    } else {
+                        crate::operator_semantics::projected_differential_attention(&inputs, config)
+                    }
                 }
                 .map_err(KernelError::from)?;
                 if outputs.iter().zip(&computed).any(|(resource, tensor)| {

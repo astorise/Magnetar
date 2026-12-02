@@ -501,6 +501,10 @@ const FIRST_OPERATOR_SCOPE: [OperatorScopeEntry; 57] = [
         "projected-differential-attention",
         OperatorFamily::Attention,
     ),
+    first_decoder_optional(
+        "windowed-projected-differential-attention",
+        OperatorFamily::Attention,
+    ),
     first_decoder_optional("affine-layernorm", OperatorFamily::Normalization),
     first_decoder_optional("gelu-exact", OperatorFamily::Activation),
     first_decoder_optional("slice-last", OperatorFamily::Tensor),

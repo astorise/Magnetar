@@ -811,7 +811,8 @@ pub(super) fn dispatch_first_native_graph_node(
                 output_shape,
             )
         }
-        "projected-differential-attention" => {
+        name @ ("projected-differential-attention"
+        | "windowed-projected-differential-attention") => {
             if inputs.len() != 17 || node.outputs.len() != 5 {
                 return Err(InferenceApiError::GraphPlanningFailed {
                     reason: format!("graph node '{node_id}' expects 17 inputs and 5 outputs"),
@@ -841,7 +842,23 @@ pub(super) fn dispatch_first_native_graph_node(
                 (config.query_heads - config.kv_heads) as u64,
                 config.head_dim as u64,
             ];
-            let history_shape = [total, config.kv_heads as u64, config.head_dim as u64];
+            let retained = if name == "windowed-projected-differential-attention" {
+                let window = config.attention.window_left.ok_or_else(|| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: format!("graph node '{node_id}' requires a finite window"),
+                    }
+                })?;
+                total
+                    .min(u64::try_from(window).map_err(|_| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{node_id}' has a window too large"),
+                        }
+                    })?)
+                    .max(1)
+            } else {
+                total
+            };
+            let history_shape = [retained, config.kv_heads as u64, config.head_dim as u64];
             if let Some(graph) = ctx.graph.as_ref() {
                 let shapes: [&[u64]; 5] = [
                     &output_shape,
@@ -876,6 +893,7 @@ pub(super) fn dispatch_first_native_graph_node(
             dispatch_projected_differential_attention(
                 ctx,
                 node_id,
+                name,
                 inputs,
                 targets,
                 node.attributes.clone(),
@@ -2118,6 +2136,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "token-shift"
                 | "differential-attention"
                 | "projected-differential-attention"
+                | "windowed-projected-differential-attention"
                 | "affine-layernorm"
                 | "slice-last"
                 | "position-range"
@@ -2232,6 +2251,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "token-shift"
                 | "differential-attention"
                 | "projected-differential-attention"
+                | "windowed-projected-differential-attention"
                 | "affine-layernorm"
                 | "gelu-exact"
                 | "slice-last"
