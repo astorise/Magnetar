@@ -1416,6 +1416,8 @@ impl ModelArchitectureConfig {
             && finite_f32(attention.softcap)
             && attention.softcap >= 0.0
             && (attention.softcap == 0.0 || (attention.softcap as f32) > 0.0)
+            // ComponentValue carries WIT u64 values through a signed i64.
+            && i64::try_from(attention.window_left).is_ok()
             && hybrid
                 .attention_gate
                 .is_none_or(|gate| finite_f32(gate.offset));

@@ -759,6 +759,14 @@ fn geodesic_hybrid_rejects_inconsistent_or_unrepresentable_profiles() {
             .unwrap()
             .max_positions = (1 << 24) + 1
     });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .attention
+            .window_left = u64::MAX
+    });
     invalid(|c| c.expert_routing.as_mut().unwrap().normalization = None);
     invalid(|c| c.hidden_activation = None);
     invalid(|c| c.moe_layers = Some(vec![true, false]));
