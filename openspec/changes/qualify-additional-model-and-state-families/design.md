@@ -219,6 +219,14 @@ states with the upstream PyTorch class on synthetic hidden states, retaining
 the class's bfloat16 attention-boundary rounding. This is not a qualification
 of native BF16 projections or end-to-end hybrid inference.
 
+The production configuration bridge represents a non-RoPE model only when
+every layer explicitly disables RoPE. In that case a zero rotary base is
+accepted for a WebAssembly Component, which must read the declared selection;
+the native Qwen baseline still requires RoPE on every layer. Position and
+per-layer settings are included in the Qwen prefix-cache compatibility tag.
+This removes a configuration admission obstacle; it does not by itself load
+or qualify an Olala checkpoint.
+
 The experimental attention-history increment is a Runtime-owned **tensor** input,
 distinct from a Kernel-managed cache handle. A graph declares one input and
 one complete-history output for each logical KV identity; the first call gets

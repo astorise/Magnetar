@@ -706,6 +706,11 @@ fn nonrotary_component_requires_an_explicit_disabled_selection() {
     config.rope_layers = Some(vec![false; config.architecture.layer_count as usize]);
     config.rope.base = 0.0;
     config.validate(&component).unwrap();
+    let descriptor = first_native_component_descriptor(component.clone(), &config).unwrap();
+    assert_eq!(
+        descriptor.architecture.position_encoding,
+        PositionEncodingKind::None
+    );
     assert!(config.validate(&small_identity()).is_err());
 
     let mut missing = config.clone();
@@ -961,10 +966,15 @@ fn adapter_target_validation_exposes_expected_modules() {
     let config = small_config();
     let compatibility = qwen_adapter_architecture_compatibility(&config, "qwen-baseline");
     assert!(compatibility.target_modules.contains("q_proj"));
+    assert_eq!(compatibility.position_encoding.as_deref(), Some("rotary"));
     assert_eq!(
         compatibility.hidden_size,
         Some(config.architecture.hidden_size)
     );
+    let mut nonrotary = config;
+    nonrotary.architecture.position_encoding = PositionEncodingKind::None;
+    let compatibility = qwen_adapter_architecture_compatibility(&nonrotary, "component");
+    assert_eq!(compatibility.position_encoding.as_deref(), Some("none"));
 }
 
 #[test]

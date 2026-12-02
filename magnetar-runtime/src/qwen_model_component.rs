@@ -1272,7 +1272,16 @@ pub fn qwen_adapter_architecture_compatibility(
         implementation: implementation.into(),
         hidden_size: Some(a.hidden_size),
         layer_count: Some(a.layer_count as u32),
-        position_encoding: Some("rotary".into()),
+        position_encoding: Some(
+            match a.position_encoding {
+                PositionEncodingKind::None => "none",
+                PositionEncodingKind::Learned => "learned",
+                PositionEncodingKind::Rotary => "rotary",
+                PositionEncodingKind::Alibi => "alibi",
+                PositionEncodingKind::Relative => "relative",
+            }
+            .into(),
+        ),
         target_modules: QWEN_TARGET_MODULE_ROLES
             .iter()
             .map(|role| role.canonical_name().to_string())
