@@ -2864,6 +2864,15 @@ fn text(value: &str) -> OperatorAttributeValue {
 }
 
 #[test]
+fn flatten_heads_kernel_checks_the_output_descriptor() {
+    let input = reference_cpu_host_tensor([2, 2, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let output =
+        invoke_extended("flatten-heads", std::slice::from_ref(&input), &[2, 4], &[]).unwrap();
+    assert_eq!(output.data, input.data);
+    assert!(invoke_extended("flatten-heads", &[input], &[2, 3], &[]).is_none());
+}
+
+#[test]
 fn position_range_kernel_checks_offset_and_output_shape() {
     let input = reference_cpu_host_tensor([2, 2], [9.0, -3.0, 2.0, 1.0]);
     let offset = [("position_offset", OperatorAttributeValue::Integer(12))];

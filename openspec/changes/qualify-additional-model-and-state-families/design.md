@@ -241,6 +241,10 @@ every index and its successor remain exact in f32. The managed-history
 attention test now builds its position input this way, including continuation
 and decode, rather than receiving positions from its caller. Only Reference CPU
 is qualified for this new operator.
+The portable `flatten-heads@1` copies `[tokens, heads, width]` into
+`[tokens, heads * width]` without reordering, so projected attention may feed
+the following matrix projection. It accepts bounded contiguous f32 tensors
+only; the input and output cannot alias. Reference CPU is qualified here.
 The portable attention's element bound limits the supported window. Neither
 this test nor the internal graph form qualifies full Olala generation.
 
@@ -258,8 +262,8 @@ new generation. It rejects custom plan policies instead of discarding them.
 Tests exercise multiple decode positions and retry with committed KV and
 recurrent state through a real synthetic Component and verify failures preserve
 the old plan. This path rebuilds graphs instead of keeping an unbounded cache;
-its performance is not qualified. The probe's logits are a separate projection
-and do not qualify complete Olala model generation.
+its performance is not qualified. The probe projects attention outputs to logits,
+but does not qualify complete Olala model generation.
 
 Hybrid recurrent state uses an additive graph Capability version, not KV
 aliases. `graph-builder@1.11.0` adds `recurrent-resource(layer, slot, shape)`,
