@@ -464,7 +464,7 @@ fn validate_first_scope_attributes(
     }
 }
 
-const FIRST_OPERATOR_SCOPE: [OperatorScopeEntry; 57] = [
+const FIRST_OPERATOR_SCOPE: [OperatorScopeEntry; 58] = [
     required_now("embedding", OperatorFamily::Tensor, true),
     required_now("matmul", OperatorFamily::LinearAlgebra, true),
     required_now("rmsnorm", OperatorFamily::Normalization, true),
@@ -496,6 +496,7 @@ const FIRST_OPERATOR_SCOPE: [OperatorScopeEntry; 57] = [
     first_decoder_optional("remainder-scalar", OperatorFamily::Tensor),
     first_decoder_optional("token-shift", OperatorFamily::Tensor),
     first_decoder_optional("position-range", OperatorFamily::Tensor),
+    first_decoder_optional("flatten-heads", OperatorFamily::Tensor),
     first_decoder_optional("differential-attention", OperatorFamily::Attention),
     first_decoder_optional(
         "projected-differential-attention",

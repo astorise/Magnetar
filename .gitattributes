@@ -3,3 +3,4 @@
 repositories.lock text eol=lf
 magnetar-runtime/fixtures/components/*.wat text eol=lf
 magnetar-runtime/fixtures/components/*.yaml text eol=lf
+magnetar-runtime/wit/model-component-graph.wit text eol=lf

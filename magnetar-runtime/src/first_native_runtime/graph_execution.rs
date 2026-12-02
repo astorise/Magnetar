@@ -956,6 +956,43 @@ pub(super) fn dispatch_first_native_graph_node(
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
         }
+        "flatten-heads" => {
+            if inputs.len() != 1 || node.outputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' expects one attention tensor and output"
+                    ),
+                });
+            }
+            let input = inputs.remove(0);
+            let shape =
+                crate::operator_semantics::flatten_heads_shape(input.shape()).map_err(|error| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: error.to_string(),
+                    }
+                })?;
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid flattened output shape"),
+                });
+            }
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                node.operator.clone(),
+                vec![node_input_resource(node_id, "input", input)],
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
         "position-range" => {
             if inputs.len() != 1 || node.outputs.len() != 1 {
                 return Err(InferenceApiError::GraphPlanningFailed {
@@ -2121,6 +2158,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "affine-layernorm"
                 | "slice-last"
                 | "position-range"
+                | "flatten-heads"
                 | "remainder-scalar"
                 | "row-scale"
                 | "activation"
@@ -2236,6 +2274,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "gelu-exact"
                 | "slice-last"
                 | "position-range"
+                | "flatten-heads"
                 | "remainder-scalar"
         ) {
             for edge_id in &node.outputs {

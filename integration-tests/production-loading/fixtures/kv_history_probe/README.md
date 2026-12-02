@@ -23,8 +23,7 @@ The generated Component imports `graph-builder@1.16.0` and
 and verifies their paired Runtime-issued KV identities and descriptors.
 With rustc 1.100.0 and wasm-tools 1.245.1, the Component's SHA-256 is
 `0d970cfdc4d3ea9806ae6f22c1c3ab7223d820f29caf62284b4b4ef49dd5e143`.
-The `generation` feature builds a separate synthetic decoder that executes
-projected attention and its Runtime-owned states. Its logits are a separate
-simple projection, so it does not qualify a model or a numerical attention
-output. Its SHA-256 is
-`e8c4f859a93000cbc131560210bb01c2541d8616e7bcbc734ddc4d4a9c1bee0f`.
+The `generation` feature builds a separate synthetic decoder that projects
+the attention output to logits and exercises Runtime-owned states. It is not
+a complete Olala model. Its SHA-256 is
+`2a9e2df5afd4e6febb4d1217c3af1f4979a87895aa150d22f390e6b12302a9f9`.
