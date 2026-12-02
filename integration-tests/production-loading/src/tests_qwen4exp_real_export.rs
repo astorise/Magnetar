@@ -791,13 +791,25 @@ fn strata_protocol(
         ("short question, run 2", short.clone(), 100, ""),
         ("short question, run 3", short, 100, ""),
     ];
+    // The prompt of about 4K tokens, `MAGNETAR_QWEN4EXP_LONG_RUNS` times (one by default):
+    // Strata's protocol takes the median of three after a warm-up, its caches kept as
+    // they evolve, where a first run reads the experts cold.
+    let long_runs = std::env::var("MAGNETAR_QWEN4EXP_LONG_RUNS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|runs| *runs > 0)
+        .unwrap_or(1);
+    let mut long_seconds: Vec<(usize, f64)> = Vec::new();
     if long {
-        jobs.push((
-            "prompt of about 4K tokens",
-            prompt_of(tokenizer, 4_019),
-            1,
-            "353 tok/s prefill",
-        ));
+        let prompt = prompt_of(tokenizer, 4_019);
+        for run in 1..=long_runs {
+            let title: &'static str = if long_runs == 1 {
+                "prompt of about 4K tokens"
+            } else {
+                Box::leak(format!("prompt of about 4K tokens, run {run}").into_boxed_str())
+            };
+            jobs.push((title, prompt.clone(), 1, "353 tok/s prefill"));
+        }
     }
     for (title, prompt, max_tokens, strata) in jobs {
         let prompt = &prompt;
@@ -820,6 +832,9 @@ fn strata_protocol(
             }
         };
         let first = pass.steps[0].seconds;
+        if title.starts_with("prompt of about 4K tokens") {
+            long_seconds.push((tokens, first));
+        }
         let decode = median_decode(&pass);
         let _ = writeln!(
             report,
@@ -842,6 +857,19 @@ fn strata_protocol(
             cache_lines(&(rig.stats)()).replace('\n', " ")
         );
         write_kernel_timings(report, &(rig.timings)(), pass.steps.len());
+        write_report(report);
+    }
+    if long_seconds.len() > 1 {
+        let mut times: Vec<f64> = long_seconds.iter().map(|(_, seconds)| *seconds).collect();
+        times.sort_by(f64::total_cmp);
+        let median = times[times.len() / 2];
+        let tokens = long_seconds[0].0;
+        let _ = writeln!(
+            report,
+            "\nThe prompt of about 4K tokens, median of {} runs: {median:.2} s ({:.0} tokens/s; Strata 353).",
+            times.len(),
+            tokens as f64 / median
+        );
         write_report(report);
     }
 }
