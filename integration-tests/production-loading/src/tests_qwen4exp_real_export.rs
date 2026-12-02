@@ -957,9 +957,13 @@ fn write_kernel_timings(report: &mut String, timings: &[KernelTimings], steps: u
         if all.is_empty() {
             continue;
         }
-        // The rows named `operator: phase` split an operator's own row: the
-        // total and the first table leave them out.
-        let (phases, rows): (Vec<_>, Vec<_>) = all.iter().partition(|row| row.0.contains(": "));
+        // The rows named `operator: phase` split an operator's own row (the
+        // total and the first table leave them out); those named `device: kernel` are
+        // the Device's time by node, from events, and are a table of their own.
+        let (device, rest): (Vec<_>, Vec<_>) =
+            all.iter().partition(|row| row.0.starts_with("device: "));
+        let (phases, rows): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|row| row.0.contains(": "));
         let total: f64 = rows.iter().map(|row| row.2).sum();
         // Synchronized, a node's time is its Device time; with
         // `MAGNETAR_CUDA_HOST_TIMINGS=1` it is the host's time to enqueue it (a
@@ -969,41 +973,44 @@ fn write_kernel_timings(report: &mut String, timings: &[KernelTimings], steps: u
         } else {
             "host time of each dispatch, nodes not synchronized"
         };
-        let _ = writeln!(
-            report,
-            "\nKernel time per name, GPU {gpu}, {steps} steps, {total:.2} s in all ({how}):\n"
-        );
-        let _ = writeln!(
-            report,
-            "| kernel | dispatches | seconds | ms each | ms a step |"
-        );
-        let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
-        for (name, count, seconds) in rows.iter().take(20) {
+        let table =
+            |report: &mut String, rows: &[&(String, u64, f64)], first: &str, limit: usize| {
+                let _ = writeln!(
+                    report,
+                    "| {first} | dispatches | seconds | ms each | ms a step |"
+                );
+                let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
+                for (name, count, seconds) in rows.iter().take(limit).map(|row| &**row) {
+                    let _ = writeln!(
+                        report,
+                        "| {name} | {count} | {seconds:.3} | {:.3} | {:.1} |",
+                        1e3 * seconds / (*count).max(1) as f64,
+                        1e3 * seconds / steps.max(1) as f64
+                    );
+                }
+            };
+        if !rows.is_empty() {
             let _ = writeln!(
                 report,
-                "| {name} | {count} | {seconds:.3} | {:.3} | {:.1} |",
-                1e3 * seconds / (*count).max(1) as f64,
-                1e3 * seconds / steps.max(1) as f64
+                "\nKernel time per name, GPU {gpu}, {steps} steps, {total:.2} s in all ({how}):\n"
             );
+            table(report, &rows, "kernel", 20);
         }
         if !phases.is_empty() {
             let _ = writeln!(
                 report,
                 "\nPhases inside those operators, GPU {gpu} (each waits for the Device):\n"
             );
+            table(report, &phases, "phase", usize::MAX);
+        }
+        if !device.is_empty() {
+            let total: f64 = device.iter().map(|row| row.2).sum();
             let _ = writeln!(
                 report,
-                "| phase | dispatches | seconds | ms each | ms a step |"
+                "\nDevice time per node, GPU {gpu}, {steps} steps, {total:.2} s in all, the gaps between nodes \
+                 included (two events around each node, nothing waited for):\n"
             );
-            let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
-            for (name, count, seconds) in &phases {
-                let _ = writeln!(
-                    report,
-                    "| {name} | {count} | {seconds:.3} | {:.3} | {:.1} |",
-                    1e3 * seconds / (*count).max(1) as f64,
-                    1e3 * seconds / steps.max(1) as f64
-                );
-            }
+            table(report, &device, "node", 24);
         }
     }
 }

@@ -192,7 +192,7 @@ jobs:
             free -g | sed 's/^/    /'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           # What the arena's reads are: 1.3 MB chunks at random places, five
-          # threads at a time, copied out of a mapping (what the loader does: a
+          # threads at a time (and more), copied out of a mapping (what the loader does: a
           # page fault every few pages) or read with `pread` (one request the
           # size of the chunk). Each on its own 4 GiB window of the file (cold),
           # then again (the page cache).
@@ -251,7 +251,7 @@ jobs:
             uint64_t slots = length / CHUNK;
             offsets = malloc(sizeof(uint64_t) * count);
             for (int i = 0; i < count; i++) offsets[i] = window + ((uint64_t)i * 7919 % slots) * CHUNK;
-            pthread_t pool[16];
+            pthread_t pool[64];
             struct timespec start, end;
             clock_gettime(CLOCK_MONOTONIC, &start);
             for (int t = 0; t < threads; t++) pthread_create(&pool[t], NULL, work, NULL);
@@ -266,10 +266,13 @@ jobs:
             sed -i 's/^          //' "$RUNNER_TEMP/iobench.c"
             if cc -O2 -pthread -o "$RUNNER_TEMP/iobench" "$RUNNER_TEMP/iobench.c"; then
               {
-                echo "### 1.3 MB chunks at random, five threads"
-                for run in "mmap, cold:mmap:6" "pread, cold:pread:12" "mmap, again:mmap:6" "pread, again:pread:12"; do
-                  label="${run%%:*}"; rest="${run#*:}"; how="${rest%%:*}"; at="${rest#*:}"
-                  echo "- $label: $("$RUNNER_TEMP/iobench" "$file" "$how" 5 1500 "$at" 4 2>&1 | tail -1)"
+                echo "### 1.3 MB chunks at random, by number of threads"
+                # label:how:threads:window (GiB into the file), each window cold but the last.
+                for run in "mmap, 5 threads, cold:mmap:5:4" "mmap, 16 threads, cold:mmap:16:8" \
+                           "mmap, 32 threads, cold:mmap:32:12" "pread, 16 threads, cold:pread:16:16" \
+                           "mmap, 16 threads, again:mmap:16:8"; do
+                  IFS=: read -r label how threads at <<< "$run"
+                  echo "- $label: $("$RUNNER_TEMP/iobench" "$file" "$how" "$threads" 1500 "$at" 4 2>&1 | tail -1)"
                 done
               } | tee -a "$GITHUB_STEP_SUMMARY"
             fi
@@ -364,6 +367,28 @@ jobs:
         run: |
           set -o pipefail
           report="$RUNNER_TEMP/qwen4exp-report/synced"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the Device's timeline
+        # The Device time of each node and of the gaps between them, from two
+        # events around each node and no synchronization: is a decode step
+        # bound by the Device (the nodes) or by the host (the gaps)?
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        timeout-minutes: 60
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "0"
+          MAGNETAR_CUDA_NODE_EVENTS: "1"
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report/timeline"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
