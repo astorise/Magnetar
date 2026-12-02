@@ -427,6 +427,14 @@ the session and opening another starts both types of state afresh. This is not
 checkpoint ingestion or full-checkpoint numerical qualification. Its explicit
 causal attention history is a deliberate profile choice and does not claim
 equivalence to the pinned NVIDIA block that fails to forward its cache.
+The same synthetic fixture also agrees with the separate Transformers
+Nemotron-H block at commit `e742ccf13e3fd2284675c55cea113e7f5b265af6`, which
+forwards both cache and mask. The hash-checked comparison executes the upstream
+layer definitions with a test cache and explicit causal mask; it covers full
+prefill, cached steps, chunked continuation and a fresh session. It uses
+unpadded f32 inputs and a zero-to-unbounded Mamba time-step limit, and does
+not establish whole-checkpoint or unmodified NVIDIA-block equivalence. See
+`magnetar-runtime/fixtures/nemotron-hybrid-reference.md` for reproduction.
 
 ### Experimental masked encoder attention
 
