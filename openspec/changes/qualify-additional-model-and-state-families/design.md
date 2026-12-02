@@ -620,3 +620,16 @@ A small 1.17 Wasmtime decoder exercises generation beyond a three-row window,
 compares cached steps to full-prefix execution, and verifies reset and retry.
 Operator-level tests separately compare synthetic results with PyTorch. These
 tests do not qualify a complete Olala checkpoint or a GPU provider.
+
+### Last-axis L2 normalization
+
+The additive `l2-normalize@1` operator normalizes each last-axis row of a
+bounded, contiguous F32 tensor by `max(sqrt(sum(x*x)), epsilon)`. Epsilon is
+explicit, finite and positive; input and output shapes match and cannot alias.
+Empty shapes, non-finite values and overflowing norms fail before an output is
+published. This is distinct from RMS normalization and its variance epsilon.
+
+Reference CPU tests use PyTorch 2.15 CPU to compare ordinary, zero and
+below-epsilon rows and the logits projected from their normalized values. The
+operator supplies an embedding-normalization primitive; it does not qualify
+complete Olala inference or any GPU provider.
