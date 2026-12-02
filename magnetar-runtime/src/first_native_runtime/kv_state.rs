@@ -11,8 +11,9 @@ pub(super) struct PromotedKvLayer {
     /// Valid rows of an in-place KV store (`append-kv-history-in-place`);
     /// `None` for a copy-based generation.
     pub(super) rows: Option<u64>,
-    pub(super) history_schema: Option<[(String, String); 2]>,
+    pub(super) history_schema: Option<super::kv_history_inputs::HistorySchema>,
     pub(super) history_owner: Option<KvCacheId>,
+    pub(super) history_position: Option<u64>,
 }
 
 /// The KV commit lifecycle, named and typed explicitly (Correctif 11 / task
@@ -97,6 +98,7 @@ impl KvUpdateTransaction {
                 rows: Some(rows),
                 history_schema: pending.history_schema.clone(),
                 history_owner: pending.history_owner.clone(),
+                history_position: pending.history_position,
             });
             return Ok(());
         }
@@ -115,6 +117,7 @@ impl KvUpdateTransaction {
             rows: None,
             history_schema: pending.history_schema.clone(),
             history_owner: pending.history_owner.clone(),
+            history_position: pending.history_position,
         });
         Ok(())
     }
@@ -184,6 +187,7 @@ impl KvUpdateTransaction {
                     rows: promoted_layer.rows,
                     history_schema: promoted_layer.history_schema,
                     history_owner: promoted_layer.history_owner,
+                    history_position: promoted_layer.history_position,
                 },
             );
         }

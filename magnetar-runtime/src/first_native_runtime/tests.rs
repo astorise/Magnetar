@@ -2032,6 +2032,7 @@ pub(super) fn execute_qwen_prefill_hidden_states_through_dispatch(
             rows: None,
             history_schema: None,
             history_owner: None,
+            history_position: None,
         });
         let (_dispatch, attention_out) = dispatch_qwen_attention(
             &mut dispatch_ctx,
@@ -2331,6 +2332,7 @@ pub(super) fn execute_qwen_decode_hidden_states_through_dispatch(
             rows: None,
             history_schema: None,
             history_owner: None,
+            history_position: None,
         });
         let (_dispatch, attention_out) = dispatch_qwen_attention(
             &mut dispatch_ctx,
