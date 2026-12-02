@@ -442,20 +442,103 @@ pub fn ngram_ple(
         "ngram-ple convolution",
     )?;
     check(state, &[width, state_len], "ngram-ple history")?;
+    let (tokens, width, stream) = (tokens as usize, width as usize, stream as usize);
+
+    // The projections of every token's embeddings: the part a Provider
+    // computes with its own matmuls (`ngram_ple_from_projections`).
+    let embed = embed as usize;
+    let mut key_projected = Vec::with_capacity(tokens * width);
+    let mut value_projected = Vec::with_capacity(tokens * stream);
+    for token in 0..tokens {
+        let e = &embeddings.data[token * embed..(token + 1) * embed];
+        key_projected.extend(project(key_proj, e));
+        value_projected.extend(project(value_proj, e));
+    }
+    ngram_ple_from_projections(
+        hidden,
+        [&key_projected, &value_projected],
+        [norm_key, norm_query, norm_conv],
+        conv,
+        state,
+        config,
+    )
+}
+
+/// [`ngram_ple`] from the key and value projections of the embeddings, which
+/// a Provider computes with its own matmuls: `projections` are the key
+/// projection `[T, hc * H]` and the value projection `[T, H]` of every
+/// token's embeddings, flattened, and `norms` the key, query and convolution
+/// norm weights. Returns the values [`ngram_ple`] computes from the same
+/// projections.
+pub fn ngram_ple_from_projections(
+    hidden: &HostTensor,
+    projections: [&[f32]; 2],
+    norms: [&HostTensor; 3],
+    conv: &HostTensor,
+    state: &HostTensor,
+    config: NgramPle,
+) -> Result<[HostTensor; 2], ReferenceCpuError> {
+    let [norm_key, norm_query, norm_conv] = norms;
+    let hc = config.hc_count;
+    if hc < 2
+        || config.conv_kernel == 0
+        || config.conv_dilation == 0
+        || !config.epsilon.is_finite()
+        || config.epsilon <= 0.0
+    {
+        return Err(invalid("invalid ngram-ple geometry"));
+    }
+    let [tokens, width] = hidden.shape[..] else {
+        return Err(invalid("ngram-ple residual must be rank two"));
+    };
+    if width == 0 || !width.is_multiple_of(hc as u64) {
+        return Err(invalid("ngram-ple width must be a multiple of hc_count"));
+    }
+    let stream = width / hc as u64;
+    let state_len = config.state_len() as u64;
+    check(hidden, &[tokens, width], "ngram-ple residual")?;
+    for (norm, what) in [
+        (norm_key, "key norm"),
+        (norm_query, "query norm"),
+        (norm_conv, "convolution norm"),
+    ] {
+        check(norm, &[width], what)?;
+    }
+    check(
+        conv,
+        &[width, config.conv_kernel as u64],
+        "ngram-ple convolution",
+    )?;
+    check(state, &[width, state_len], "ngram-ple history")?;
     let (tokens, width, stream, state_len) = (
         tokens as usize,
         width as usize,
         stream as usize,
         state_len as usize,
     );
+    let [key_projected, value_projected] = projections;
+    if key_projected.len() != tokens * width
+        || value_projected.len() != tokens * stream
+        || key_projected
+            .iter()
+            .chain(value_projected)
+            .any(|value| !value.is_finite())
+    {
+        return Err(invalid(
+            "ngram-ple projections must be [T, hc * H] and [T, H] and finite",
+        ));
+    }
 
     let mut gated_rows = Vec::with_capacity(tokens);
     let mut normed_rows = Vec::with_capacity(tokens);
     for token in 0..tokens {
-        let e = &embeddings.data[token * embeddings.shape[1] as usize..]
-            [..embeddings.shape[1] as usize];
-        let key = grouped_norm(&project(key_proj, e), &norm_key.data, stream, &config);
-        let value = project(value_proj, e);
+        let key = grouped_norm(
+            &key_projected[token * width..(token + 1) * width],
+            &norm_key.data,
+            stream,
+            &config,
+        );
+        let value = &value_projected[token * stream..(token + 1) * stream];
         let query = grouped_norm(
             &hidden.data[token * width..(token + 1) * width],
             &norm_query.data,
