@@ -49,4 +49,10 @@ confidence-threshold = 0.9
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Model Components depend on these first-party contracts at pinned commits.
+allow-git = [
+    "https://github.com/astorise/magnetar-component-api",
+    "https://github.com/astorise/magnetar-component-sdk",
+]
