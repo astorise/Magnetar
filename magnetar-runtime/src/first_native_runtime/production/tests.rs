@@ -1207,12 +1207,48 @@ fn layer_placement_keeps_kv_sharing_layers_with_their_source() {
     };
     // Layer 3 reuses layer 1's K/V.
     let layout = [layer(None), layer(None), layer(None), layer(Some(1))];
-    let bytes = layer_placement_bytes(4, &tensors, Some(&layout));
+    let none = std::collections::BTreeMap::new();
+    let bytes = layer_placement_bytes(4, &tensors, Some(&layout), &none);
     assert_eq!(bytes.layers, vec![16; 4]);
     assert_eq!((bytes.first, bytes.last), (16, 16));
     assert_eq!(bytes.joined, vec![false, false, true, true]);
-    let uniform = layer_placement_bytes(4, &tensors, None);
+    let uniform = layer_placement_bytes(4, &tensors, None, &none);
     assert!(uniform.joined.is_empty());
+}
+
+/// `support-qwen38-flash-next` D12: the experts a Provider reads from tables
+/// stay in the artifact, so the placement of layers across Devices counts
+/// what is resident (the layer's attention, mixer and shared weights), not
+/// the tens of gigabytes of its routed experts.
+#[test]
+fn layer_placement_does_not_count_the_expert_tables_a_provider_maps() {
+    let tensor = |name: &str, size: u64| ModelTensorMetadata {
+        name: name.into(),
+        shape: vec![size / 4],
+        storage_dtype: ModelDType::F32,
+        layout: None,
+        shard: None,
+        offset_bytes: Some(0),
+        size_bytes: Some(size),
+        quantization: None,
+        expected_compute_dtype: None,
+        digest: None,
+    };
+    let tensors = vec![
+        tensor("layers.0.input_norm", 16),
+        tensor("layers.0.moe.experts_gate_proj", 1 << 30),
+        tensor("layers.1.input_norm", 16),
+        tensor("layers.1.moe.experts_gate_proj", 1 << 30),
+    ];
+    let tables: std::collections::BTreeMap<String, u64> = [
+        ("layers.0.moe.experts_gate_proj".to_string(), 8),
+        ("layers.1.moe.experts_gate_proj".to_string(), 8),
+    ]
+    .into();
+    let staged = layer_placement_bytes(2, &tensors, None, &Default::default());
+    assert_eq!(staged.layers, vec![(1 << 30) + 16; 2]);
+    let mapped = layer_placement_bytes(2, &tensors, None, &tables);
+    assert_eq!(mapped.layers, vec![16; 2]);
 }
 
 /// A loaded artifact's graph session exposes actual inventory shapes and

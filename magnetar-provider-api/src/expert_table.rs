@@ -146,6 +146,21 @@ impl ExpertTable {
         )
     }
 
+    /// Reads expert `expert`'s matrix bytes (the stored blocks, `expert_bytes()`
+    /// of them) into `out`, which must be that long: a Provider that stages
+    /// them in memory of its own (page-locked, for a copy to a Device) reads
+    /// straight into it, with no allocation.
+    pub fn read_expert_into(&self, expert: u64, out: &mut [u8]) -> Result<(), String> {
+        let (offset, length) = self.span(expert)?;
+        if out.len() as u64 != length {
+            return Err(format!(
+                "an expert takes {length} bytes, the destination has {}",
+                out.len()
+            ));
+        }
+        self.bytes.read_at(offset, out)
+    }
+
     /// Expert `expert`'s matrix, read from the table, in the transposed
     /// packed layout a projection weight has (its logical shape is
     /// `[stored_cols, rows_per_expert]`).

@@ -426,3 +426,49 @@ fn a_qwen4_exp_dense_bundle_matches_transformers_on_the_cpu_providers() {
         eprintln!("{label}: max |logit difference| {difference:.3e}");
     }
 }
+
+/// The tiny Qwen4-Exp checkpoints on CUDA (`support-qwen38-flash-next`
+/// lot 4.2): the gated-delta mixer, the four-stream gated residual (on the
+/// host for now), the QSA selection and the attention that reads it, the
+/// n-gram embedding, and the mixture of experts with a gated shared expert,
+/// whose quantized experts a GGUF file stores packed, against the same
+/// `transformers` logits as the CPU Providers. Run with f32 activations
+/// (`MAGNETAR_CUDA_INT8_ACTIVATIONS=0`): the int8 ones round the
+/// activations by more than the comparison allows.
+#[test]
+#[ignore = "needs a CUDA Device and MAGNETAR_CUDA_INT8_ACTIVATIONS=0"]
+fn the_tiny_qwen4_exp_checkpoints_match_transformers_on_cuda() {
+    if !magnetar_provider_cuda::CudaProvider::new().is_available() {
+        assert!(
+            std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1"),
+            "MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available"
+        );
+        eprintln!("skipped: no CUDA-capable Device");
+        return;
+    }
+    assert_eq!(
+        std::env::var("MAGNETAR_CUDA_INT8_ACTIVATIONS").as_deref(),
+        Ok("0"),
+        "run with MAGNETAR_CUDA_INT8_ACTIVATIONS=0: int8 activations round beyond the comparison"
+    );
+    let variants = [
+        ("dense", Format::HuggingFace, "qwen4_exp_text"),
+        ("sigmoid", Format::HuggingFace, "qwen4_exp_text"),
+        ("ple", Format::HuggingFace, "qwen4_exp_text"),
+        ("prune", Format::HuggingFace, "qwen4_exp_text"),
+        ("stacked", Format::HuggingFace, "qwen4_exp_text"),
+        ("gguf", Format::Gguf, "qwen4exp"),
+        ("gguf_experts", Format::Gguf, "qwen4exp"),
+    ];
+    for (variant, format, family) in variants {
+        let difference = compare_on(
+            std::sync::Arc::new(magnetar_provider_cuda::CudaProvider::new()),
+            "magnetar-cuda",
+            "qwen4_exp",
+            variant,
+            format,
+            family,
+        );
+        eprintln!("cuda {variant}: max |logit difference| {difference:.3e}");
+    }
+}
