@@ -261,6 +261,21 @@ It is a property of the checkpoint, not of the model, so it is not in `model-con
 3. *The real export on CUDA*, cold, warm and warm again, with the cache's counts: the first measured step, and where its time goes.
 4. *Then, by what the measurement says*, in this order of expected return: a grouped experts Kernel (one launch for a layer's experts instead of six per expert); slots reused in place with the expansion done on the Device and the copies on their own stream; replacing the host forms of the residual and the n-gram embedding with Kernels (`ngram-ple`'s two projections on the Device first); an `IQ1_M` Kernel; the second GPU (layers split, the cache doubled); captured steps (the host routing breaks a capture, so the router would move to the Device with a fixed-size expert list); CPU computation of misses in place (task 4.3) where a miss costs more than computing the expert on the host.
 
+**First measurements on the runner (real export on the CUDA Provider, one RTX 3060 of two, `The capital of France is`, 8 tokens; runs 46772036668, 46778681649 and 46785451061 of `qwen4exp-cuda.yml`).** The whole model runs on CUDA with the 144 expert tables mapped and none staged, and every pass generates the CPU's exact sentence (` Paris. The capital of Germany is Berlin`, the same 8 tokens). It is slow, and the profile says why:
+
+| | decode step (warm, median) | `moe-experts` per step | other operators per step | expert-matrix hit rate warm |
+| --- | ---: | ---: | ---: | ---: |
+| host forms download and expand their weights at every call | 3.46 s | | | 0 % (cache cut to 0.64 GiB) |
+| host forms keep their weights expanded (3 GiB cache) | 2.5 to 3.1 s | 1.61 s | 1.39 s | 22 to 34 % (cache cut to 1.2 to 1.7 GiB) |
+| gated residual on the Device, cache recycles its memory (5 GiB) | 2.59 s | 2.15 s | 0.52 s | 1 % (cache cut to 1 GiB) |
+| CPU Provider, for reference | 0.92 s | 0.54 s | 0.24 s | |
+| Strata | 0.043 s | | | 87 to 98 % |
+
+- **The host forms cost more than the experts.** Downloading a gated residual's bfloat16 weights (3.3 million values each) and computing it with one thread, about a hundred times a token, was 1 s of the step; on the Device (a norm Kernel, the existing projection Kernel reading the weights where they are, and one small Kernel each for the rest) the other operators fell from 1.39 s to 0.52 s a step.
+- **A miss cost 4 ms an expert**, 20 s of a 30 s pass at 14,500 misses: the host expanded `Q2_0` to `Q4_0` (1 ms of it, measured), split every block and copied from pageable memory; a hit costs about 50 microseconds of launches (0.13 to 0.38 s of host time a pass).
+- **The Device ran out of memory in the gated-delta mixer** while the allocation pool reserved 11.44 GiB for 6 to 9 GiB used: a cache that allocates two arrays and frees two per matrix fragments the pool, and a Kernel that wants one large block (the mixer's) cannot find it. Giving memory back and retrying (a quarter of the cache each time) made the run finish and shrank the cache to a fifth of its budget, which is why its hit rate stayed near zero.
+- **Hence the arena**: the cache's matrices live in one allocation, cut into slots per geometry; a miss reads the file straight into page-locked memory, copies it asynchronously and one Kernel unpacks it on the Device (nothing converted on the host); the pool sees the arena once. The same change moves the n-gram PLE to the Device. Their numbers are the next table.
+
 **What is not decided here.** The hit rate this model gets with a cache of 12 % of its experts (Strata's is measured at 26 %); whether the prompts of the Strata protocol (`strata_bench.py`) route more evenly than a one-line prompt; whether the second GPU is worth a pipeline split or a second cache. Each is a measurement the steps above produce.
 
 ## Risks / Trade-offs
