@@ -9,6 +9,7 @@
 
 use crate::tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode};
 
+mod add_scalar;
 mod differential_attention;
 mod encoder_attention;
 mod encoder_ops;
@@ -30,6 +31,7 @@ mod remainder_scalar;
 mod sigmoid_routing;
 mod token_selected_attention;
 mod token_shift;
+pub use add_scalar::{add_scalar, add_scalar_value};
 pub use differential_attention::{
     DifferentialAttention, differential_attention, differential_attention_from_attributes,
 };

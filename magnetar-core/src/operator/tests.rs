@@ -229,6 +229,68 @@ fn mamba2_mixer_validates_state_shapes_biases_and_numerics_before_dispatch() {
 }
 
 #[test]
+fn add_scalar_catalog_requires_f32_same_shape_and_a_float_attribute() {
+    let catalog = initial_operator_catalog();
+    let spec = catalog
+        .get(&OperatorId::magnetar(
+            "add-scalar",
+            1,
+            OperatorFamily::Tensor,
+        ))
+        .unwrap();
+    let tensor = |shape: &[u64], dtype| {
+        TensorDescriptor::materialized(
+            ShapeDescriptor::new(shape.to_vec()),
+            DTypeDescriptor::portable(dtype),
+        )
+    };
+    let input = tensor(&[2, 3], ComputeDType::Float32);
+    let attrs = BTreeMap::from([("value".into(), OperatorAttributeValue::Float(1.15))]);
+    assert!(
+        spec.validate_invocation(
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&input),
+            &attrs
+        )
+        .is_ok()
+    );
+    assert!(
+        spec.validate_invocation(
+            std::slice::from_ref(&input),
+            &[tensor(&[3, 2], ComputeDType::Float32)],
+            &attrs
+        )
+        .is_err()
+    );
+    let other_dtype = tensor(&[2, 3], ComputeDType::Float16);
+    assert!(
+        spec.validate_invocation(
+            std::slice::from_ref(&other_dtype),
+            std::slice::from_ref(&other_dtype),
+            &attrs
+        )
+        .is_err()
+    );
+    assert!(
+        spec.validate_invocation(
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&input),
+            &BTreeMap::new()
+        )
+        .is_err()
+    );
+    let wrong = BTreeMap::from([("value".into(), OperatorAttributeValue::Integer(1))]);
+    assert!(
+        spec.validate_invocation(
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&input),
+            &wrong
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn geodesic_residual_requires_matching_tensors_scalar_parameters_and_layer_index() {
     let catalog = initial_operator_catalog();
     let spec = catalog

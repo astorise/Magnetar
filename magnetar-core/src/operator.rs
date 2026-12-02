@@ -1622,6 +1622,14 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
             1,
             ShapeRule::SameShape,
         ),
+        // Add an explicitly configured f32 scalar to each tensor element.
+        (
+            "add-scalar",
+            OperatorFamily::Tensor,
+            1,
+            1,
+            ShapeRule::SameShape,
+        ),
         // `append-kv-history-in-place`: writes `rows` into `store` at
         // `row_offset`, in place; the output resource is the store itself.
         ("kv-write", OperatorFamily::Tensor, 2, 1, ShapeRule::Any),
@@ -1837,6 +1845,7 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
                 | "gelu-exact"
                 | "slice-last"
                 | "remainder-scalar"
+                | "add-scalar"
                 | "position-range"
                 | "flatten-heads"
         ) {
@@ -1868,6 +1877,10 @@ fn default_attribute_schema(name: &str) -> OperatorAttributeSchema {
         ),
         "remainder-scalar" => OperatorAttributeSchema::default().with_rule(
             "divisor",
+            OperatorAttributeRule::required(OperatorAttributeKind::Float),
+        ),
+        "add-scalar" => OperatorAttributeSchema::default().with_rule(
+            "value",
             OperatorAttributeRule::required(OperatorAttributeKind::Float),
         ),
         "differential-attention" => OperatorAttributeSchema::default()

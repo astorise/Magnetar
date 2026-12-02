@@ -1635,6 +1635,7 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         baseline_advertisement("position-range", OperatorFamily::Tensor),
         baseline_advertisement("flatten-heads", OperatorFamily::Tensor),
         baseline_advertisement("remainder-scalar", OperatorFamily::Tensor),
+        baseline_advertisement("add-scalar", OperatorFamily::Tensor),
         baseline_advertisement("softmax", OperatorFamily::Activation),
         baseline_advertisement("silu", OperatorFamily::Activation),
         baseline_advertisement("gelu", OperatorFamily::Activation),
@@ -2649,6 +2650,7 @@ impl ReferenceCpuExecutor {
                 | "gelu-exact"
                 | "slice-last"
                 | "remainder-scalar"
+                | "add-scalar"
                 | "position-range"
                 | "flatten-heads"
         ) && invocation.outputs.iter().any(|output| {
@@ -3280,6 +3282,17 @@ impl ReferenceCpuExecutor {
                 )
                 .map_err(KernelError::from)?
             }
+            "add-scalar" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "add-scalar expects one input and one output".into(),
+                    });
+                }
+                let value = crate::operator_semantics::add_scalar_value(&invocation.attributes)
+                    .map_err(KernelError::from)?;
+                crate::operator_semantics::add_scalar(&self.input_tensor(invocation, 0)?, value)
+                    .map_err(KernelError::from)?
+            }
             "slice-last" => {
                 let (start, width) =
                     crate::operator_semantics::slice_last_attributes(&invocation.attributes)
@@ -3703,6 +3716,7 @@ impl ReferenceCpuExecutor {
                 | "gelu-exact"
                 | "slice-last"
                 | "remainder-scalar"
+                | "add-scalar"
                 | "position-range"
                 | "flatten-heads"
                 | "differential-attention"
