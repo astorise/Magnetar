@@ -660,6 +660,13 @@ pub(super) fn first_native_model_config_from_architecture_config(
         context_length,
     );
     architecture.family = family.into();
+    if config
+        .rope_layers
+        .as_ref()
+        .is_some_and(|layers| !layers.is_empty() && layers.iter().all(|enabled| !enabled))
+    {
+        architecture.position_encoding = crate::PositionEncodingKind::None;
+    }
     FirstNativeModelConfig {
         architecture,
         rope: FirstNativeRopeConfig {

@@ -343,7 +343,7 @@ impl FirstNativeRopeConfig {
     }
 
     pub fn validate(&self, head_dimension: u64) -> Result<(), QwenComponentError> {
-        if self.base <= 0.0 {
+        if !self.base.is_finite() || self.base <= 0.0 {
             return Err(QwenComponentError::RopeUnsupported {
                 reason: "RoPE base must be positive".into(),
             });
@@ -654,19 +654,62 @@ impl FirstNativeModelConfig {
                 reason: "Qwen baseline requires SiLU".into(),
             });
         }
-        if self.architecture.position_encoding != PositionEncodingKind::Rotary {
-            return Err(QwenComponentError::ConfigInvalid {
-                field: "position_encoding",
-                reason: "Qwen baseline requires RoPE".into(),
-            });
-        }
         if self.rmsnorm_epsilon <= 0.0 {
             return Err(QwenComponentError::ConfigInvalid {
                 field: "rmsnorm_epsilon",
                 reason: "must be positive".into(),
             });
         }
-        self.rope.validate(self.architecture.head_dimension)?;
+        match self.architecture.position_encoding {
+            PositionEncodingKind::Rotary => {
+                // The native Qwen test oracle always inserts RoPE. A real
+                // Component can instead inspect the per-layer selection.
+                if identity.implementation == ModelComponentImplementationKind::RuntimeNative
+                    && self
+                        .rope_layers
+                        .as_ref()
+                        .is_some_and(|layers| layers.iter().any(|enabled| !enabled))
+                {
+                    return Err(QwenComponentError::ConfigInvalid {
+                        field: "rope_layers",
+                        reason: "the native Qwen baseline requires RoPE on every layer".into(),
+                    });
+                }
+                self.rope.validate(self.architecture.head_dimension)?;
+            }
+            PositionEncodingKind::None => {
+                if identity.implementation != ModelComponentImplementationKind::WebAssemblyComponent
+                    || self
+                        .rope_layers
+                        .as_ref()
+                        .is_none_or(|layers| layers.iter().any(|enabled| *enabled))
+                {
+                    return Err(QwenComponentError::ConfigInvalid {
+                        field: "position_encoding",
+                        reason:
+                            "a Component and an explicit all-disabled RoPE selection are required"
+                                .into(),
+                    });
+                }
+                if !self.rope.base.is_finite()
+                    || self.rope.base < 0.0
+                    || self.rope.scale.is_some()
+                    || self.rope.frequency_scaling.is_some()
+                {
+                    return Err(QwenComponentError::RopeUnsupported {
+                        reason: "a non-RoPE model cannot use rotary scaling or an invalid base"
+                            .into(),
+                    });
+                }
+            }
+            _ => {
+                return Err(QwenComponentError::ConfigInvalid {
+                    field: "position_encoding",
+                    reason: "the native baseline supports RoPE or an explicitly non-RoPE Component"
+                        .into(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -1589,10 +1632,17 @@ pub fn qwen_prefix_cache_compatibility(
         qwen_config_fingerprint(config)
     ));
     compatibility.tokenizer_revision = tokenizer_revision;
-    compatibility.position_encoding = Some(format!(
-        "rope:base={}:dim={}",
-        config.rope.base, config.rope.dimension
-    ));
+    compatibility.position_encoding = Some(match config.architecture.position_encoding {
+        PositionEncodingKind::None => "none".into(),
+        kind => format!(
+            "{kind:?}:base={}:dim={}:scale={:?}:frequency={:?}:layers={:?}",
+            config.rope.base,
+            config.rope.dimension,
+            config.rope.scale,
+            config.rope.frequency_scaling,
+            config.rope_layers
+        ),
+    });
     compatibility.attention_implementation = Some(qwen_attention_implementation_tag(config));
     compatibility
 }
