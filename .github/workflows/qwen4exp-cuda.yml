@@ -243,6 +243,10 @@ jobs:
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_CUDA_SYNC_NODES: "1"
+          # Strata's protocol, the 4K-token prompt included (run 46816534152:
+          # 650 s on one GPU, 950 s on two, against 353 tokens/s): the
+          # Kernels' time by name says where it goes.
+          MAGNETAR_QWEN4EXP_STRATA: "all"
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
           MAGNETAR_CUDA_TRACE_MEMORY: "1"
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}

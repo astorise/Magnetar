@@ -759,9 +759,11 @@ fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
 
 /// Strata's protocol (`strata_bench.py`, benchmark/README.md): a short
 /// question of about 46 tokens answered with 100 (first token and decode),
-/// three times, and a prompt of about 4,019 tokens for the prefill. The
-/// numbers to meet are 23.3 tokens/s, 1.15 s and 353 tokens/s. Each
-/// generation is measured with the cache's counts since the one before.
+/// three times, and, with `long`, a prompt of about 4,019 tokens for the
+/// prefill. The numbers to meet are 23.3 tokens/s, 1.15 s and 353 tokens/s.
+/// Each generation is measured with the cache's counts since the one before,
+/// and, when nodes are synchronized, the Kernels' time by name.
+#[allow(clippy::too_many_arguments)]
 fn strata_protocol(
     report: &mut String,
     model: &mut ProductionLoadedModel,
@@ -769,6 +771,7 @@ fn strata_protocol(
     rig: &CudaRig,
     experts: &TableUse,
     ngram: &TableUse,
+    long: bool,
     write_report: &dyn Fn(&str),
 ) {
     let _ = writeln!(report, "\n### Strata protocol\n");
@@ -778,16 +781,29 @@ fn strata_protocol(
     );
     let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: | --- |");
     let short = prompt_of(tokenizer, 46);
-    let long = prompt_of(tokenizer, 4_019);
-    let jobs = [
-        ("short question, run 1", &short, 100, "23.3 tok/s, 1.15 s"),
-        ("short question, run 2", &short, 100, ""),
-        ("short question, run 3", &short, 100, ""),
-        ("prompt of about 4K tokens", &long, 1, "353 tok/s prefill"),
+    let mut jobs = vec![
+        (
+            "short question, run 1",
+            short.clone(),
+            100,
+            "23.3 tok/s, 1.15 s",
+        ),
+        ("short question, run 2", short.clone(), 100, ""),
+        ("short question, run 3", short, 100, ""),
     ];
+    if long {
+        jobs.push((
+            "prompt of about 4K tokens",
+            prompt_of(tokenizer, 4_019),
+            1,
+            "353 tok/s prefill",
+        ));
+    }
     for (title, prompt, max_tokens, strata) in jobs {
+        let prompt = &prompt;
         let tokens = token_count(tokenizer, prompt);
         (rig.reset)();
+        (rig.reset_timings)();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             generate(model, prompt, max_tokens, experts, ngram)
         }));
@@ -823,6 +839,7 @@ fn strata_protocol(
             "\n  {title}: {}",
             cache_lines(&(rig.stats)()).replace('\n', " ")
         );
+        write_kernel_timings(report, &(rig.timings)(), pass.steps.len());
         write_report(report);
     }
 }
@@ -1199,7 +1216,9 @@ fn qwen4exp_real_export_generates_on_cuda() {
         passes[1].steps[0].seconds
     );
     write_report(&report);
-    if std::env::var("MAGNETAR_QWEN4EXP_STRATA").as_deref() == Ok("1") {
+    // `1`: the short questions; `all`: and the prompt of about 4K tokens.
+    let strata = std::env::var("MAGNETAR_QWEN4EXP_STRATA").unwrap_or_default();
+    if matches!(strata.as_str(), "1" | "all") {
         strata_protocol(
             &mut report,
             &mut model,
@@ -1207,6 +1226,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
             &rig,
             &experts,
             &ngram,
+            strata == "all",
             &write_report,
         );
     }
