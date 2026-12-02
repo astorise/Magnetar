@@ -1501,23 +1501,29 @@ pub(super) const LAYER_PLACEMENT_WEIGHT_SHARE: (u64, u64) = (85, 100);
 
 /// What [`apply_production_layer_placement`] places: each weight's
 /// resident bytes by layer, every layer reusing an earlier layer's K/V
-/// (`per-layer-kv-geometry`) kept on that layer's Device.
+/// (`per-layer-kv-geometry`) kept on that layer's Device. The tensors in
+/// `mapped_tables` (a Provider that reads experts from tables keeps them in
+/// the artifact: [`expert_tables`]) take no Device memory and are not counted.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) fn layer_placement_bytes(
     layer_count: u32,
     tensors: &[ModelTensorMetadata],
     layout: Option<&[crate::LayerSpec]>,
+    mapped_tables: &std::collections::BTreeMap<String, u64>,
 ) -> crate::layer_placement::LayerWeightBytes {
     let mut bytes = crate::layer_placement::LayerWeightBytes::from_weights(
         layer_count,
-        tensors.iter().map(|tensor| {
-            // What each weight occupies on its Device, not its checkpoint
-            // bytes: an F16 or a dequantized quantized weight is larger.
-            (
-                tensor.name.as_str(),
-                crate::model_loading::resident_weight_bytes(tensor),
-            )
-        }),
+        tensors
+            .iter()
+            .filter(|tensor| !mapped_tables.contains_key(&tensor.name))
+            .map(|tensor| {
+                // What each weight occupies on its Device, not its checkpoint
+                // bytes: an F16 or a dequantized quantized weight is larger.
+                (
+                    tensor.name.as_str(),
+                    crate::model_loading::resident_weight_bytes(tensor),
+                )
+            }),
     );
     if let Some(layout) = layout {
         bytes.keep_kv_sources_together(
@@ -1561,6 +1567,17 @@ pub(super) fn apply_production_layer_placement(
     else {
         return Ok(());
     };
+    let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
+    let execution = provider.execution_api().ok_or_else(|| {
+        failed("a multi-Device Provider exposes no execution API to place layers on".into())
+    })?;
+    // The experts a Provider reads from tables stay in the artifact: only
+    // what it keeps resident is placed (`support-qwen38-flash-next`, D12).
+    let mapped_tables = if execution.reads_expert_tables() {
+        expert_tables(manifest.architecture_config.as_ref())
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let bytes = layer_placement_bytes(
         layer_count,
         &manifest.tensors,
@@ -1568,13 +1585,10 @@ pub(super) fn apply_production_layer_placement(
             .architecture_config
             .as_ref()
             .and_then(|config| config.layer_layout.as_deref()),
+        &mapped_tables,
     );
-    let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
     let placement = LayerPlacement::plan(&bytes, &devices, LayerPlacementPolicy::from_env())
         .map_err(|error| failed(format!("layer placement: {error}")))?;
-    let execution = provider.execution_api().ok_or_else(|| {
-        failed("a multi-Device Provider exposes no execution API to place layers on".into())
-    })?;
     execution
         .apply_layer_placement(&placement)
         .map_err(|error| failed(format!("layer placement: {error}")))

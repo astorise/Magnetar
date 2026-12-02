@@ -736,6 +736,84 @@ fn device_memory(provider: &magnetar_provider_cuda::CudaProvider) -> String {
         })
 }
 
+/// The Provider of the CUDA test and how to read what it holds: one GPU, or,
+/// with `MAGNETAR_CUDA_DEVICES=0,1`, one Provider spanning those GPUs with
+/// the Runtime placing the layers across them (`MAGNETAR_LAYER_PLACEMENT=
+/// balanced` splits them by bytes) and each GPU caching the experts of its own
+/// layers.
+struct CudaRig {
+    provider: Arc<dyn magnetar_runtime::Provider>,
+    stats: Box<dyn Fn() -> Vec<magnetar_provider_cuda::kernels::ExpertCacheStats>>,
+    reset: Box<dyn Fn()>,
+    memory: Box<dyn Fn() -> String>,
+}
+
+/// The rig, or `None` when the CUDA Device(s) are not available.
+fn cuda_rig() -> Option<CudaRig> {
+    if let Ok(list) = std::env::var("MAGNETAR_CUDA_DEVICES") {
+        let ordinals: Vec<usize> = list
+            .split(',')
+            .map(|ordinal| {
+                ordinal
+                    .trim()
+                    .parse()
+                    .expect("MAGNETAR_CUDA_DEVICES lists GPU ordinals")
+            })
+            .collect();
+        let multi = Arc::new(magnetar_provider_cuda::multi::CudaMultiProvider::for_devices(
+            &ordinals,
+            "magnetar:provider/cuda",
+        ));
+        let executor = multi.executor()?;
+        let (stats, reset) = (executor.clone(), executor);
+        let provider = multi.clone();
+        return Some(CudaRig {
+            provider,
+            stats: Box::new(move || stats.expert_cache_stats()),
+            reset: Box::new(move || reset.reset_expert_cache_stats()),
+            memory: Box::new(move || {
+                multi
+                    .free_memory()
+                    .iter()
+                    .enumerate()
+                    .map(|(gpu, free)| {
+                        free.map_or(format!("GPU {gpu}: ?"), |free| {
+                            format!("GPU {gpu}: {:.2} GiB free", free as f64 / (1u64 << 30) as f64)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }),
+        });
+    }
+    let provider = Arc::new(magnetar_provider_cuda::CudaProvider::new());
+    if !provider.is_available() {
+        return None;
+    }
+    let executor = provider.executor()?;
+    let (stats, reset) = (executor.clone(), executor);
+    let memory = provider.clone();
+    Some(CudaRig {
+        provider,
+        stats: Box::new(move || vec![stats.expert_cache_stats()]),
+        reset: Box::new(move || reset.reset_expert_cache_stats()),
+        memory: Box::new(move || device_memory(&memory)),
+    })
+}
+
+/// [`cache_line`] for every GPU's cache, one per line.
+fn cache_lines(stats: &[magnetar_provider_cuda::kernels::ExpertCacheStats]) -> String {
+    match stats {
+        [one] => cache_line(*one),
+        many => many
+            .iter()
+            .enumerate()
+            .map(|(gpu, stats)| format!("GPU {gpu}: {}", cache_line(*stats)))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
+}
+
 /// The cache of experts on the Device since `before` (taken after a
 /// `reset_expert_cache_stats`): one line of the report.
 fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> String {
@@ -782,18 +860,14 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
 #[test]
 #[ignore = "needs the export (MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR) and a CUDA Device"]
 fn qwen4exp_real_export_generates_on_cuda() {
-    let provider = Arc::new(magnetar_provider_cuda::CudaProvider::new());
-    if !provider.is_available() {
+    let Some(rig) = cuda_rig() else {
         assert!(
             std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1"),
             "MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available"
         );
         eprintln!("skipped: no CUDA-capable Device");
         return;
-    }
-    let cuda = provider
-        .executor()
-        .expect("the CUDA Provider has its executor");
+    };
     let dir = export_dir();
     let prompt = std::env::var("MAGNETAR_QWEN4EXP_PROMPT")
         .unwrap_or_else(|_| "The capital of France is".to_string());
@@ -842,7 +916,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
         fixture,
         expert_source.as_ref(),
         ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone()),
-        provider.clone(),
+        rig.provider.clone(),
         Some(crate::test_support::real_component_for_architecture_family(
             "qwen4exp",
         )),
@@ -858,7 +932,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
     let _ = writeln!(
         report,
         "- Device memory after loading: {}",
-        device_memory(&provider)
+        (rig.memory)()
     );
     let _ = writeln!(
         report,
@@ -892,7 +966,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
 
     let mut passes = Vec::new();
     for title in ["Cold pass", "Warm pass", "Second warm pass"] {
-        cuda.reset_expert_cache_stats();
+        (rig.reset)();
         // The last pass with the Runtime's phase attribution on (with
         // `MAGNETAR_CUDA_SYNC_NODES=1` a node's time is its Device time).
         let last = title == "Second warm pass";
@@ -907,13 +981,13 @@ fn qwen4exp_real_export_generates_on_cuda() {
             Err(panic) => {
                 // What the cache and the Device held when the pass failed.
                 let _ = writeln!(report, "\n### {title}: failed\n");
-                let _ = writeln!(report, "{}", cache_line(cuda.expert_cache_stats()));
-                let _ = writeln!(report, "- Device memory: {}", device_memory(&provider));
+                let _ = writeln!(report, "{}", cache_lines(&(rig.stats)()));
+                let _ = writeln!(report, "- Device memory: {}", (rig.memory)());
                 write_report(&report);
                 std::panic::resume_unwind(panic);
             }
         };
-        let stats = cuda.expert_cache_stats();
+        let stats = (rig.stats)();
         let phases = last.then(|| {
             let phases = model.take_phase_attribution();
             model.disable_phase_attribution();
@@ -940,8 +1014,8 @@ fn qwen4exp_real_export_generates_on_cuda() {
             median_decode(&pass),
             1.0 / median_decode(&pass)
         );
-        let _ = writeln!(report, "\n{}", cache_line(stats));
-        let _ = writeln!(report, "- Device memory: {}", device_memory(&provider));
+        let _ = writeln!(report, "\n{}", cache_lines(&stats));
+        let _ = writeln!(report, "- Device memory: {}", (rig.memory)());
         if let Some(phases) = &phases {
             write_phases(&mut report, phases);
         }

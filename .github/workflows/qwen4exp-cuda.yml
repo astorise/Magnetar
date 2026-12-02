@@ -173,6 +173,7 @@ jobs:
           [ "$(cat "$RUNNER_TEMP/first.sha256")" = "$FIRST_SHA256" ] || { echo "::error::$FIRST_FILE sha256 mismatch"; exit 1; }
           [ "$(cat "$RUNNER_TEMP/second.sha256")" = "$SECOND_SHA256" ] || { echo "::error::$SECOND_FILE sha256 mismatch"; exit 1; }
       - name: Qwen3.8-Flash-Next IQ2_XS on the CUDA Provider
+        id: one-gpu
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -197,6 +198,35 @@ jobs:
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
           free -g | tee "$report/memory-before.txt"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Qwen3.8-Flash-Next IQ2_XS on both GPUs
+        # The same passes with the layers split across the two GPUs
+        # (`MAGNETAR_LAYER_PLACEMENT=balanced`), each caching the experts of
+        # its own: what the second GPU's memory is worth. Run whether or not
+        # the single-GPU passes finished.
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        timeout-minutes: 180
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "1"
+          MAGNETAR_CUDA_DEVICES: "0,1"
+          MAGNETAR_LAYER_PLACEMENT: balanced
+          # An arena of 6 GiB on each GPU (about 9.7 GiB are free on each
+          # once its half of the model is loaded).
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "6442450944"
+          MAGNETAR_CUDA_TRACE_MEMORY: "1"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report/two-gpus"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
