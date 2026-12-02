@@ -15,7 +15,7 @@ components/llama https://github.com/astorise/Magnetar-component-Llama 6eedb0a163
 components/mistral https://github.com/astorise/Magnetar-component-Mistral f1c22dc8d0c7f37fc75d2b30aeab0ff20fd6ed35
 components/modernbert https://github.com/astorise/Magnetar-component-ModernBERT f68b6970b19e7261028bc52aec3f53a0091f6a02
 components/nemotron https://github.com/astorise/Magnetar-component-Nemotron ff13fe7f444e7bde1dde0784579e2901bf7cc9fd
-components/olala https://github.com/astorise/Magnetar-component-Olala eed6c0b5dede462d4ea9f2bba0a8343c6d88efd5
+components/olala https://github.com/astorise/Magnetar-component-Olala d3d67d7a1edfb0a9a2ce5dcd8c086893768b117f
 components/olmo https://github.com/astorise/Magnetar-component-OLMo 74f3ffdb02b63b76b9545a5f69f7f61901591c57
 components/qwen https://github.com/astorise/Magnetar-component-Qwen abce518c7a1a348ff64564d8420b9ea24628ac95
 components/smollm https://github.com/astorise/Magnetar-component-SmolLM b60566030fd5a13b2780256dc310e1d81c6630c3
