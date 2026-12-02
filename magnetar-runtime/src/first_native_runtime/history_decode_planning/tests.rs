@@ -392,3 +392,53 @@ fn advanced_plans_execute_with_committed_history_and_recurrent_state() {
     super::super::recurrent_state::release_recurrent_state(&mut runtime, &executor, &cache);
     runtime.release_kv_cache(&cache).unwrap();
 }
+
+fn window_graph(position: u64, window: u64) -> ExecutionGraph {
+    let mut result = graph(position);
+    for role in ["k", "v"] {
+        let input = result
+            .edges
+            .get_mut(&TensorEdgeId::new(format!("history.{role}")))
+            .unwrap();
+        input.kv_cache.as_mut().unwrap().behavior = GraphKvCacheBehavior::WindowHistoryInput {
+            max_history_rows: window,
+        };
+        input.descriptor.shape.dimensions[0] = position.min(window).max(1);
+        let output = result
+            .edges
+            .get_mut(&TensorEdgeId::new(format!("updated.{role}")))
+            .unwrap();
+        output.descriptor.shape.dimensions[0] = (position + 1).min(window).max(1);
+    }
+    result.validate(&initial_operator_catalog()).unwrap();
+    result
+}
+
+#[test]
+fn windowed_history_plans_require_stable_windows_and_absolute_lengths() {
+    let first = window_graph(5, 3);
+    let next = window_graph(6, 3);
+    assert!(super::super::kv_history_inputs::has_history_inputs(&first));
+    assert_eq!(
+        history_schema(&first, ExecutionGraphPhase::Decode, 5, 1).unwrap(),
+        history_schema(&next, ExecutionGraphPhase::Decode, 6, 1).unwrap()
+    );
+    assert!(history_schema(&next, ExecutionGraphPhase::Decode, 6, 1).is_ok());
+    let mut wrong_rows = next.clone();
+    wrong_rows
+        .edges
+        .get_mut(&TensorEdgeId::new("updated.k"))
+        .unwrap()
+        .descriptor
+        .shape
+        .dimensions[0] = 2;
+    assert!(history_schema(&wrong_rows, ExecutionGraphPhase::Decode, 6, 1).is_err());
+    let changed_window = window_graph(6, 2);
+    assert_ne!(
+        history_schema(&first, ExecutionGraphPhase::Decode, 5, 1).unwrap(),
+        history_schema(&changed_window, ExecutionGraphPhase::Decode, 6, 1).unwrap()
+    );
+    let zero = window_graph(9, 0);
+    assert!(history_schema(&zero, ExecutionGraphPhase::Decode, 9, 1).is_ok());
+    assert!(history_schema(&zero, ExecutionGraphPhase::Decode, u64::MAX, 1).is_err());
+}

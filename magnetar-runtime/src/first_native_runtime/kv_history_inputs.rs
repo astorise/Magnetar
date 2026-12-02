@@ -3,13 +3,23 @@
 use super::graph_execution::{KvRole, parse_kv_cache_id};
 use super::*;
 
-type HistorySchema = [(String, String); 2];
+type HistorySchemaEntry = (String, String, Option<u64>);
+pub(super) type HistorySchema = [HistorySchemaEntry; 2];
+
+pub(super) struct BoundHistory {
+    pub(super) schema: HistorySchema,
+    pub(super) next_position: Option<u64>,
+}
 
 pub(super) fn has_history_inputs(graph: &ExecutionGraph) -> bool {
     graph.edges.values().any(|edge| {
-        edge.kv_cache
-            .as_ref()
-            .is_some_and(|metadata| metadata.behavior == GraphKvCacheBehavior::HistoryInput)
+        edge.kv_cache.as_ref().is_some_and(|metadata| {
+            matches!(
+                metadata.behavior,
+                GraphKvCacheBehavior::HistoryInput
+                    | GraphKvCacheBehavior::WindowHistoryInput { .. }
+            )
+        })
     })
 }
 
@@ -27,13 +37,13 @@ pub(super) fn bind_history_inputs(
     position: Option<u64>,
     initial: &mut BTreeMap<TensorEdgeId, HostTensor>,
     resident: &mut BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
-) -> Result<BTreeMap<usize, HistorySchema>, InferenceApiError> {
+) -> Result<BTreeMap<usize, BoundHistory>, InferenceApiError> {
     if !has_history_inputs(graph) {
         return Ok(BTreeMap::new());
     }
     let malformed = |reason: String| InferenceApiError::GraphPlanningFailed { reason };
     let mut inputs = Vec::new();
-    let mut schemas: BTreeMap<usize, [Option<(String, String)>; 2]> = BTreeMap::new();
+    let mut schemas: BTreeMap<usize, [Option<HistorySchemaEntry>; 2]> = BTreeMap::new();
     let bindings = graph
         .kv_history_bindings()
         .map_err(|error| malformed(format!("invalid graph history bindings: {error}")))?;
@@ -71,7 +81,11 @@ pub(super) fn bind_history_inputs(
                 }
             }
         }
-        let schema = (binding.cache_id.clone(), binding.compatibility_key.clone());
+        let schema = (
+            binding.cache_id.clone(),
+            binding.compatibility_key.clone(),
+            binding.max_history_rows,
+        );
         if schemas.entry(layer).or_default()[index]
             .replace(schema)
             .is_some()
@@ -80,7 +94,7 @@ pub(super) fn bind_history_inputs(
                 "duplicate history input for layer {layer}"
             )));
         }
-        inputs.push((id, shape, layer, index));
+        inputs.push((id, shape, layer, index, binding.max_history_rows));
     }
     if inputs.is_empty() {
         return Ok(BTreeMap::new());
@@ -100,6 +114,62 @@ pub(super) fn bind_history_inputs(
         .collect::<Result<_, InferenceApiError>>()?;
     let position =
         position.ok_or_else(|| malformed("history input needs an explicit position".into()))?;
+    // A bounded history's shape stops growing. Track its absolute next position
+    // independently, using the canonical Component input rather than inferring
+    // progress from the retained row count.
+    let next_position = if bindings
+        .iter()
+        .any(|binding| binding.max_history_rows.is_some())
+    {
+        let mut tokens = None;
+        for (name, rank) in [
+            ("input.token_ids", 1usize),
+            ("input.hidden_states_in", 2usize),
+        ] {
+            let id = TensorEdgeId::new(name);
+            let Some(edge) = graph.edges.get(&id) else {
+                continue;
+            };
+            let shape = initial
+                .get(&id)
+                .map(|tensor| &tensor.shape)
+                .or_else(|| resident.get(&id).map(|(_, shape)| shape))
+                .ok_or_else(|| malformed(format!("missing sequence input '{name}'")))?;
+            if edge.producer.is_some()
+                || !graph.nodes.values().any(|node| node.inputs.contains(&id))
+                || shape.len() != rank
+                || *shape != edge.descriptor.shape.dimensions
+                || shape[0] == 0
+                || tokens.is_some_and(|count| count != shape[0])
+            {
+                return Err(malformed(format!("invalid sequence input '{name}'")));
+            }
+            tokens = Some(shape[0]);
+        }
+        let count = tokens.ok_or_else(|| {
+            malformed("windowed history needs token or hidden-state input".into())
+        })?;
+        let end = position
+            .checked_add(count)
+            .ok_or_else(|| malformed("history position overflow".into()))?;
+        for binding in &bindings {
+            if let Some(window) = binding.max_history_rows {
+                let output = &graph.edges[&binding.output_edge]
+                    .descriptor
+                    .shape
+                    .dimensions;
+                if output.first() != Some(&end.min(window).max(1)) {
+                    return Err(malformed(format!(
+                        "invalid windowed output length for '{}'",
+                        binding.cache_id
+                    )));
+                }
+            }
+        }
+        Some(end)
+    } else {
+        None
+    };
     let kv_cache =
         runtime
             .kv_cache(cache)
@@ -134,8 +204,9 @@ pub(super) fn bind_history_inputs(
             });
         }
     }
-    for (id, shape, layer, index) in inputs {
-        if initial.contains_key(id) || resident.contains_key(id) || shape[0] != position.max(1) {
+    for (id, shape, layer, index, window) in inputs {
+        let expected_rows = window.map_or(position, |limit| position.min(limit)).max(1);
+        if initial.contains_key(id) || resident.contains_key(id) || shape[0] != expected_rows {
             return Err(malformed(format!(
                 "invalid caller binding or history length for '{id}'"
             )));
@@ -167,6 +238,8 @@ pub(super) fn bind_history_inputs(
             if stored.rows.is_some()
                 || stored.history_schema.as_ref() != schemas.get(&layer)
                 || stored.history_owner.as_ref() != Some(cache)
+                || (schemas[&layer].iter().any(|entry| entry.2.is_some())
+                    && stored.history_position != Some(position))
             {
                 return Err(InferenceApiError::KvCacheUnavailable {
                     reason: format!("incompatible history for layer {layer}"),
@@ -184,5 +257,21 @@ pub(super) fn bind_history_inputs(
             resident.insert(id.clone(), (resource.clone(), shape.clone()));
         }
     }
-    Ok(schemas)
+    Ok(schemas
+        .into_iter()
+        .map(|(layer, schema)| {
+            let layer_position = if schema.iter().any(|entry| entry.2.is_some()) {
+                next_position
+            } else {
+                None
+            };
+            (
+                layer,
+                BoundHistory {
+                    schema,
+                    next_position: layer_position,
+                },
+            )
+        })
+        .collect())
 }

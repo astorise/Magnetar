@@ -2913,10 +2913,15 @@ pub(super) fn execute_first_native_graph_nodes(
                 k,
                 v,
                 rows: layer_rows[layer],
-                history_schema: history_schemas.get(&layer).cloned(),
+                history_schema: history_schemas
+                    .get(&layer)
+                    .map(|history| history.schema.clone()),
                 history_owner: history_schemas
                     .contains_key(&layer)
                     .then(|| kv_cache_id.clone()),
+                history_position: history_schemas
+                    .get(&layer)
+                    .and_then(|history| history.next_position),
             },
         );
     }
