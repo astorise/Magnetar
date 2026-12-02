@@ -394,23 +394,6 @@ jobs:
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
-      - name: Fetch Strata's expert profile (MIT, for the pinned-experts measurement)
-        # The ranking of the 24,576 (layer, expert) pairs that Strata's cache starts from
-        # (terminal/data/expert-profile.bin of astorise/strata at 03bb4f4, MIT): read at
-        # run time for a measurement, not committed here.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
-        shell: bash
-        run: |
-          profile="$RUNNER_TEMP/expert-profile.bin"
-          if curl -fsSL --retry 3 -o "$profile" \
-            https://raw.githubusercontent.com/astorise/strata/03bb4f48bad58361bd44a3a5b360fa20ab0de6a8/terminal/data/expert-profile.bin \
-            && [ "$(head -c 4 "$profile")" = "STRP" ] && [ "$(stat -c %s "$profile")" = "196632" ]; then
-            echo "MAGNETAR_EXPERT_PROFILE_FILE=$profile" >> "$GITHUB_ENV"
-            echo "expert profile fetched: $(stat -c %s "$profile") bytes"
-          else
-            echo "::warning::the expert profile could not be fetched; the pinned-experts step runs without it"
-            rm -f "$profile"
-          fi
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the 4K prompt three times
         # Strata's protocol takes the median of three prompts after a warm-up with its caches
         # kept as they evolve; the first of these reads the experts cold. No synchronization.
@@ -429,54 +412,6 @@ jobs:
           set -o pipefail
           report="$RUNNER_TEMP/qwen4exp-report/long3"
           mkdir -p "$report"
-          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
-            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
-          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
-      - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the 4K prompt three times, page cache hints
-        # The same with the loader's two hints: MADV_SEQUENTIAL on the mapped experts, and the
-        # pages of every verified tensor dropped from the page cache (the n-gram table's 28 GB
-        # are what the load leaves in it otherwise).
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
-        timeout-minutes: 90
-        env:
-          MAGNETAR_REQUIRE_CUDA: "1"
-          MAGNETAR_CUDA_SYNC_NODES: "0"
-          MAGNETAR_QWEN4EXP_STRATA: "all"
-          MAGNETAR_QWEN4EXP_LONG_RUNS: "3"
-          MAGNETAR_GGUF_MAP_ADVICE: sequential
-          MAGNETAR_GGUF_DROP_VERIFIED: "1"
-          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
-          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
-          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          report="$RUNNER_TEMP/qwen4exp-report/long3-hints"
-          mkdir -p "$report"
-          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
-            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
-          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
-      - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, half the arena pinned to the profile
-        # Strata's short questions (first token and decode, their hit rate) with half of the
-        # arena's slots seeded from the profile and never evicted, against the one-GPU step above.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && env.MAGNETAR_EXPERT_PROFILE_FILE != '' }}
-        timeout-minutes: 60
-        env:
-          MAGNETAR_REQUIRE_CUDA: "1"
-          MAGNETAR_CUDA_SYNC_NODES: "0"
-          MAGNETAR_QWEN4EXP_STRATA: "1"
-          MAGNETAR_CUDA_PINNED_FRACTION: "0.5"
-          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
-          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
-          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          report="$RUNNER_TEMP/qwen4exp-report/pinned"
-          mkdir -p "$report"
-          export MAGNETAR_CUDA_EXPERT_PROFILE="$MAGNETAR_EXPERT_PROFILE_FILE"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
