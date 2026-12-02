@@ -1100,7 +1100,6 @@ dependencies = [
  "magnetar-format-gguf",
  "magnetar-runtime",
  "memmap2",
- "rustix",
  "sha2 0.11.3",
  "tokenizers",
 ]
