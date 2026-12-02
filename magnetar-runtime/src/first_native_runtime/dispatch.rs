@@ -1793,9 +1793,9 @@ pub(super) fn dispatch_projected_differential_attention(
     inputs: Vec<NodeValue>,
     targets: [OutputTarget; 5],
     attributes: BTreeMap<String, OperatorAttributeValue>,
-    output_shape: [u64; 3],
-    history_shape: [u64; 3],
+    shapes: ([u64; 3], [u64; 3]),
 ) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    let (output_shape, history_shape) = shapes;
     let descriptors = [
         f32_tensor_descriptor_from_shape(&output_shape),
         f32_tensor_descriptor_from_shape(inputs[1].shape()),

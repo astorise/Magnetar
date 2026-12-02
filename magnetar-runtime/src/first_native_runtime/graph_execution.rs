@@ -897,8 +897,7 @@ pub(super) fn dispatch_first_native_graph_node(
                 inputs,
                 targets,
                 node.attributes.clone(),
-                output_shape,
-                history_shape,
+                (output_shape, history_shape),
             )
         }
         "token-shift" => {
