@@ -226,7 +226,7 @@ impl fmt::Display for FirstScopeError {
 impl Error for FirstScopeError {}
 
 pub fn first_operator_scope() -> &'static [OperatorScopeEntry] {
-    &FIRST_OPERATOR_SCOPE
+    FIRST_OPERATOR_SCOPE
 }
 
 pub fn future_optimized_operators() -> &'static [FutureOptimizedOperator] {
@@ -464,7 +464,7 @@ fn validate_first_scope_attributes(
     }
 }
 
-const FIRST_OPERATOR_SCOPE: [OperatorScopeEntry; 60] = [
+const FIRST_OPERATOR_SCOPE: &[OperatorScopeEntry] = &[
     required_now("embedding", OperatorFamily::Tensor, true),
     required_now("matmul", OperatorFamily::LinearAlgebra, true),
     required_now("rmsnorm", OperatorFamily::Normalization, true),
