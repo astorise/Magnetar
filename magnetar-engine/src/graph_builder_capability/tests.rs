@@ -1830,3 +1830,139 @@ fn node_attribute_defaults_fill_what_the_component_left_out() {
         "another operator is left alone"
     );
 }
+
+#[test]
+fn windowed_history_capability_validates_bounds_pairing_and_mode() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("window", context());
+    capability
+        .call(
+            "window",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("decode".into()),
+                ComponentValue::S64(1),
+                ComponentValue::S64(5),
+            ],
+        )
+        .unwrap();
+    let resource = capability
+        .call(
+            "window",
+            "kv-resource",
+            &[ComponentValue::S64(0), ComponentValue::Enum("k".into())],
+        )
+        .unwrap();
+    let ComponentValue::String(id) = &resource[0] else {
+        panic!("expected resource")
+    };
+    assert!(
+        capability
+            .call(
+                "window",
+                "windowed-kv-history-input",
+                &[
+                    ComponentValue::String(id.clone()),
+                    shape(vec![5, 2]),
+                    ComponentValue::S64(3)
+                ],
+            )
+            .is_err()
+    );
+    let history = capability
+        .call(
+            "window",
+            "windowed-kv-history-input",
+            &[
+                ComponentValue::String(id.clone()),
+                shape(vec![3, 2]),
+                ComponentValue::S64(3),
+            ],
+        )
+        .unwrap();
+    let ComponentValue::String(input) = &history[0] else {
+        panic!("expected history")
+    };
+    let output = capability
+        .call(
+            "window",
+            "add-node",
+            &[
+                ComponentValue::String("update".into()),
+                ComponentValue::String("silu".into()),
+                ComponentValue::String("Activation".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+                shape(vec![3, 2]),
+                ComponentValue::Option(None),
+            ],
+        )
+        .unwrap();
+    let ComponentValue::String(output) = &output[0] else {
+        panic!("expected output")
+    };
+    let pair = [
+        ComponentValue::String(id.clone()),
+        ComponentValue::String(output.clone()),
+    ];
+    assert!(
+        capability
+            .call("window", "kv-history-output", &pair)
+            .is_err()
+    );
+    capability
+        .call("window", "windowed-kv-history-output", &pair)
+        .unwrap();
+    assert!(
+        capability
+            .call("window", "windowed-kv-history-output", &pair)
+            .is_err()
+    );
+    let finished = capability
+        .call(
+            "window",
+            "finish-graph",
+            &[ComponentValue::String(output.clone())],
+        )
+        .unwrap();
+    let ComponentValue::String(handle) = &finished[0] else {
+        panic!("expected graph")
+    };
+    let graph = capability.take_graph("window", handle).unwrap();
+    let bindings = graph.kv_history_bindings().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].max_history_rows, Some(3));
+
+    capability.prepare_session("zero", context());
+    capability
+        .call(
+            "zero",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("decode".into()),
+                ComponentValue::S64(0),
+                ComponentValue::S64(5),
+            ],
+        )
+        .unwrap();
+    let resource = capability
+        .call(
+            "zero",
+            "kv-resource",
+            &[ComponentValue::S64(0), ComponentValue::Enum("v".into())],
+        )
+        .unwrap();
+    assert!(
+        capability
+            .call(
+                "zero",
+                "windowed-kv-history-input",
+                &[
+                    resource[0].clone(),
+                    shape(vec![1, 2]),
+                    ComponentValue::S64(0)
+                ],
+            )
+            .is_err()
+    );
+}
