@@ -179,11 +179,13 @@ jobs:
           # A node's time is then its Device time (one synchronization per
           # node), for the phase attribution of the last pass.
           MAGNETAR_CUDA_SYNC_NODES: "1"
-          # The experts' arena: 3 GiB of the 7.9 that are free once the model
-          # is loaded (run 46794319303, with 5 GiB, ran out of Device memory
-          # in the fifth layer's mixer: something else holds 1.2 GiB there,
-          # which the memory trace below is to name).
-          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
+          # The experts' arena: 5 GiB of the 7.9 that are free once the model
+          # is loaded. Runs 46794319303 (5 GiB) and 46801317183 (3 GiB) ran
+          # out of Device memory in a mixer because the allocation pool kept
+          # reserving memory it did not use (the trace below showed it: 9.4
+          # GiB reserved for 7.9 used); the pool now gives its idle memory
+          # back.
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
           MAGNETAR_CUDA_TRACE_MEMORY: "1"
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
