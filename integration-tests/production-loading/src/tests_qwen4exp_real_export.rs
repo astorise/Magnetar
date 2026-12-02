@@ -841,6 +841,9 @@ fn device_memory(provider: &magnetar_provider_cuda::CudaProvider) -> String {
         })
 }
 
+/// A GPU's Kernel timings: (name, dispatches, seconds).
+type KernelTimings = Vec<(String, u64, f64)>;
+
 /// The Provider of the CUDA test and how to read what it holds: one GPU, or,
 /// with `MAGNETAR_CUDA_DEVICES=0,1`, one Provider spanning those GPUs with
 /// the Runtime placing the layers across them (`MAGNETAR_LAYER_PLACEMENT=
@@ -851,6 +854,9 @@ struct CudaRig {
     stats: Box<dyn Fn() -> Vec<magnetar_provider_cuda::kernels::ExpertCacheStats>>,
     reset: Box<dyn Fn()>,
     memory: Box<dyn Fn() -> String>,
+    /// Each GPU's Kernel timings (empty unless nodes are synchronized).
+    timings: Box<dyn Fn() -> Vec<KernelTimings>>,
+    reset_timings: Box<dyn Fn()>,
 }
 
 /// The rig, or `None` when the CUDA Device(s) are not available.
@@ -872,12 +878,19 @@ fn cuda_rig() -> Option<CudaRig> {
             ),
         );
         let executor = multi.executor()?;
-        let (stats, reset) = (executor.clone(), executor);
+        let (stats, reset, timings, reset_timings) = (
+            executor.clone(),
+            executor.clone(),
+            executor.clone(),
+            executor,
+        );
         let provider = multi.clone();
         return Some(CudaRig {
             provider,
             stats: Box::new(move || stats.expert_cache_stats()),
             reset: Box::new(move || reset.reset_expert_cache_stats()),
+            timings: Box::new(move || timings.kernel_timings()),
+            reset_timings: Box::new(move || reset_timings.reset_kernel_timings()),
             memory: Box::new(move || {
                 multi
                     .free_memory()
@@ -901,14 +914,49 @@ fn cuda_rig() -> Option<CudaRig> {
         return None;
     }
     let executor = provider.executor()?;
-    let (stats, reset) = (executor.clone(), executor);
+    let (stats, reset, timings, reset_timings) = (
+        executor.clone(),
+        executor.clone(),
+        executor.clone(),
+        executor,
+    );
     let memory = provider.clone();
     Some(CudaRig {
         provider,
         stats: Box::new(move || vec![stats.expert_cache_stats()]),
         reset: Box::new(move || reset.reset_expert_cache_stats()),
+        timings: Box::new(move || vec![timings.kernel_timings()]),
+        reset_timings: Box::new(move || reset_timings.reset_kernel_timings()),
         memory: Box::new(move || device_memory(&memory)),
     })
+}
+
+/// The Kernels' synchronized time per name, the longest first (a table per
+/// GPU): what a step's time is made of when nodes are synchronized.
+fn write_kernel_timings(report: &mut String, timings: &[KernelTimings], steps: usize) {
+    for (gpu, rows) in timings.iter().enumerate() {
+        if rows.is_empty() {
+            continue;
+        }
+        let total: f64 = rows.iter().map(|row| row.2).sum();
+        let _ = writeln!(
+            report,
+            "\nKernel time per name, GPU {gpu}, {steps} steps, {total:.2} s in all (nodes synchronized):\n"
+        );
+        let _ = writeln!(
+            report,
+            "| kernel | dispatches | seconds | ms each | ms a step |"
+        );
+        let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
+        for (name, count, seconds) in rows.iter().take(20) {
+            let _ = writeln!(
+                report,
+                "| {name} | {count} | {seconds:.3} | {:.3} | {:.1} |",
+                1e3 * seconds / (*count).max(1) as f64,
+                1e3 * seconds / steps.max(1) as f64
+            );
+        }
+    }
 }
 
 /// [`cache_line`] for every GPU's cache, one per line.
@@ -1076,6 +1124,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
     let mut passes = Vec::new();
     for title in ["Cold pass", "Warm pass", "Second warm pass"] {
         (rig.reset)();
+        (rig.reset_timings)();
         // The last pass with the Runtime's phase attribution on (with
         // `MAGNETAR_CUDA_SYNC_NODES=1` a node's time is its Device time).
         let last = title == "Second warm pass";
@@ -1125,6 +1174,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
         );
         let _ = writeln!(report, "\n{}", cache_lines(&stats));
         let _ = writeln!(report, "- Device memory: {}", (rig.memory)());
+        write_kernel_timings(&mut report, &(rig.timings)(), pass.steps.len());
         if let Some(phases) = &phases {
             write_phases(&mut report, phases);
         }
