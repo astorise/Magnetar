@@ -958,9 +958,17 @@ fn write_kernel_timings(report: &mut String, timings: &[KernelTimings], steps: u
             continue;
         }
         let total: f64 = rows.iter().map(|row| row.2).sum();
+        // Synchronized, a node's time is its Device time; with
+        // `MAGNETAR_CUDA_HOST_TIMINGS=1` it is the host's time to enqueue it (a
+        // node that waits for the Device, `moe-experts` at its routing, counts the wait).
+        let how = if std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1") {
+            "nodes synchronized"
+        } else {
+            "host time of each dispatch, nodes not synchronized"
+        };
         let _ = writeln!(
             report,
-            "\nKernel time per name, GPU {gpu}, {steps} steps, {total:.2} s in all (nodes synchronized):\n"
+            "\nKernel time per name, GPU {gpu}, {steps} steps, {total:.2} s in all ({how}):\n"
         );
         let _ = writeln!(
             report,

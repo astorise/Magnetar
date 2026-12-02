@@ -199,6 +199,9 @@ jobs:
           # The step's own speed: no synchronization after each node (the
           # last step of this job has one, for the phase attribution).
           MAGNETAR_CUDA_SYNC_NODES: "0"
+          # The host's time to enqueue each node, by name, in the report: a
+          # step the host takes as long as the Device to enqueue is bound by it.
+          MAGNETAR_CUDA_HOST_TIMINGS: "1"
           # Then Strata's protocol (strata_bench.py): short questions for the
           # first token and decode, a prompt of about 4K tokens for prefill.
           MAGNETAR_QWEN4EXP_STRATA: "1"
