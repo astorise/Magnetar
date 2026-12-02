@@ -439,6 +439,150 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     );
     execution_runtime.release_kv_cache(&cache).unwrap();
 
+    // A proposed 1.19 Component can build each prefill pass for its actual
+    // committed position. Keep the 1.18 Component above as a compatibility
+    // check; this second artifact only exercises the experimental exports.
+    let bytes = include_bytes!("../../../fixtures/components/olala-hybrid-history.component.wasm");
+    let digest = ComponentDigest::sha256(bytes);
+    let manifest = include_str!(
+        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+    )
+    .replace(
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        &digest.value,
+    )
+    .replace("magnetar.qwen.real", "magnetar.olala.hybrid-history-test")
+    .replace("qwen-model-component", "olala-history-model-component")
+    .replace("1.14.0", "1.19.0");
+    register_inference_component_artifact(
+        bytes.to_vec(),
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    )
+    .unwrap();
+    let history_runtime = named_component_runtime(&digest).unwrap();
+    let build_history = |tokens: u64, position: u64, segment: Option<(u32, u32)>| {
+        let mut manager = history_runtime.manager.lock().unwrap();
+        let instance = manager
+            .instantiate_prepared_component(history_runtime.definition)
+            .unwrap();
+        let key = manager.engine_instance_key(instance).unwrap().to_string();
+        history_runtime
+            .model_config_capability
+            .bind_config(&key, config.clone());
+        history_runtime.capability.prepare_session(
+            &key,
+            SessionContext {
+                component_id: fixture.identity.id.as_str().to_string(),
+                compatibility_key: qwen_component_compatibility_key(&fixture.identity),
+                kv_namespace: "qwen".into(),
+                weight_shapes: weights.clone(),
+                output_edge_name: "logits".into(),
+            },
+        );
+        history_runtime.capability.set_node_attribute_defaults(
+            &key,
+            checkpoint_node_attributes(&config.decoder_extensions),
+        );
+        let (operation, mut arguments) = (
+            if segment.is_some() {
+                "build-prefill-graph-segment-with-history"
+            } else {
+                "build-prefill-graph-with-history"
+            },
+            vec![
+                ComponentValue::S64(tokens.try_into().unwrap()),
+                ComponentValue::S64(position.try_into().unwrap()),
+            ],
+        );
+        if let Some((start, end)) = segment {
+            arguments.extend([ComponentValue::U32(start), ComponentValue::U32(end)]);
+        }
+        let result = manager
+            .invoke(
+                ComponentInvocation::new(
+                    instance,
+                    WitInterface::new(
+                        "magnetar:model-component-graph/model-component-graph-producer",
+                        "1.0.0",
+                    ),
+                    operation,
+                )
+                .with_arguments(arguments),
+            )
+            .unwrap();
+        let handle = expect_single_string_invocation_result(&result, operation).unwrap();
+        let graph = history_runtime
+            .capability
+            .take_graph(&key, &handle)
+            .unwrap();
+        require_declared_features_read(&history_runtime.model_config_capability, &key, operation)
+            .unwrap();
+        history_runtime.capability.clear_session(&key);
+        history_runtime.model_config_capability.clear_config(&key);
+        manager.destroy_instance(instance).unwrap();
+        validate_first_scope_graph(&graph).unwrap();
+        graph.validate(&initial_operator_catalog()).unwrap();
+        if let Some((start, end)) = segment {
+            validate_segment_recurrent_scope(&graph, ExecutionGraphPhase::Prefill, start, end)
+                .unwrap();
+        }
+        graph
+    };
+    for (start, end) in [(0, 1), (1, 2)] {
+        build_history(2, 3, Some((start, end)));
+    }
+    let cache = new_cache(&mut execution_runtime, "olala-hybrid-chunks");
+    let mut history = None;
+    let mut start = 0;
+    for (pass, tokens) in [2_u64, 1, 2, 2].into_iter().enumerate() {
+        let graph = build_history(tokens, start, None);
+        let mut plan = prepare_first_native_plan_for_graph(
+            &execution_runtime,
+            &graph,
+            &instance,
+            revision,
+            tokens,
+            PreparedExecutionPlanGeneration::new(4 + pass as u64),
+            &provider,
+        )
+        .unwrap();
+        let end = start + tokens;
+        let (_, outputs, pending, _) = execute_first_native_graph_materializing(
+            &mut execution_runtime,
+            &execution_fixture,
+            &instance,
+            &cache,
+            &graph,
+            &mut plan,
+            bindings(&reference.ids[start as usize..end as usize]),
+            history.as_ref(),
+            Some(start),
+            &mut Vec::new(),
+            MaterializedEdges::All,
+            None,
+            Some(KvStoreSpec::owned(64)),
+        )
+        .unwrap();
+        close(
+            &outputs[&TensorEdgeId::new("logits")].data,
+            &reference.full.data[start as usize * 11..end as usize * 11],
+            "chunk logits",
+        );
+        let expected = match end {
+            3 => Some(&reference.prefix_state),
+            5 => Some(&reference.steps[1]),
+            7 => Some(&reference.steps[3]),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            compare_state(&graph, &outputs, &pending, expected);
+        }
+        history = Some(commit(&mut execution_runtime, &cache, &pending));
+        start = end;
+    }
+    execution_runtime.release_kv_cache(&cache).unwrap();
+
     weights.remove("layers.1.attention.gate_proj");
     assert!(build(weights, 3).is_err());
 }
