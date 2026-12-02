@@ -46,7 +46,7 @@ use magnetar_runtime::phase_attribution::{PhaseAttributionReport, StepKind};
 use magnetar_runtime::production_model_ingestion::{
     ProductionArtifactPayloadSource, ProductionModelArtifactIngestor, ProductionModelSource,
 };
-use magnetar_runtime::tokenizer::Tokenizer;
+use magnetar_runtime::tokenizer::{EncodeInput, Tokenizer};
 use magnetar_runtime::{
     GenerationParameters, ModelArtifactSource, ProductionGenerationRequest, ProductionLoadedModel,
     PromptInput, StopConditions, production_model_fixture,
@@ -722,6 +722,110 @@ fn qwen4exp_real_export_generates_on_the_cpu() {
     );
 }
 
+/// The tokens `text` encodes to.
+fn token_count(tokenizer: &dyn Tokenizer, text: &str) -> usize {
+    tokenizer
+        .encode(EncodeInput::new(text))
+        .expect("the prompt encodes")
+        .token_count
+}
+
+/// A text of at least `tokens` tokens: sentences on varied subjects, so the
+/// router does not see one phrase 300 times.
+fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
+    const SENTENCES: [&str; 12] = [
+        "The harbour town sits where a cold river meets the sea, and its fishing boats leave before dawn.",
+        "A compiler turns text into a tree, the tree into a simpler tree, and that tree into instructions.",
+        "In the eighteenth century, astronomers timed the transit of Venus from stations around the world.",
+        "Bread rises because yeast eats sugar and releases gas that the stretched dough cannot let go.",
+        "A good proof says why a statement is true, not only that every case has been checked.",
+        "The orchestra tuned to a single note from the oboe while the audience settled into silence.",
+        "Glaciers move slowly, carving valleys that look, from above, like long scars across the rock.",
+        "To route a packet, each router only needs to know the next hop, never the whole path.",
+        "The market opens at six, when the first trucks arrive with crates of apples and cabbages.",
+        "Enzymes lower the energy a reaction needs, which is why a warm cell can do what a furnace does.",
+        "She kept a notebook of every bird she saw, with the date, the weather and the sound it made.",
+        "A bridge stays up because every piece either pulls or pushes, and none of them is asked for more.",
+    ];
+    let mut text = String::new();
+    let mut index = 0;
+    while token_count(tokenizer, &text) < tokens {
+        // Several sentences at a time: the count is not worth taking after each.
+        for _ in 0..8 {
+            text.push_str(SENTENCES[index % SENTENCES.len()]);
+            text.push(' ');
+            index += 1;
+        }
+    }
+    text
+}
+
+/// Strata's protocol (`strata_bench.py`, benchmark/README.md): a short
+/// question of about 46 tokens answered with 100 (first token and decode),
+/// three times, and a prompt of about 4,019 tokens for the prefill. The
+/// numbers to meet are 23.3 tokens/s, 1.15 s and 353 tokens/s. Each
+/// generation is measured with the cache's counts since the one before.
+fn strata_protocol(
+    report: &mut String,
+    model: &mut ProductionLoadedModel,
+    tokenizer: &dyn Tokenizer,
+    rig: &CudaRig,
+    experts: &TableUse,
+    ngram: &TableUse,
+    write_report: &dyn Fn(&str),
+) {
+    let _ = writeln!(report, "\n### Strata protocol\n");
+    let _ = writeln!(
+        report,
+        "| measure | tokens in | time to the first token | decode median | decode tokens/s | Strata |"
+    );
+    let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: | --- |");
+    let short = prompt_of(tokenizer, 46);
+    let long = prompt_of(tokenizer, 4_019);
+    let jobs = [
+        ("short question, run 1", &short, 100, "23.3 tok/s, 1.15 s"),
+        ("short question, run 2", &short, 100, ""),
+        ("short question, run 3", &short, 100, ""),
+        ("prompt of about 4K tokens", &long, 1, "353 tok/s prefill"),
+    ];
+    for (title, prompt, max_tokens, strata) in jobs {
+        let tokens = token_count(tokenizer, prompt);
+        (rig.reset)();
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            generate(model, prompt, max_tokens, experts, ngram)
+        }));
+        let pass = match attempt {
+            Ok(pass) => pass,
+            Err(_) => {
+                let _ = writeln!(report, "| {title} | {tokens} | failed | | | {strata} |");
+                let _ = writeln!(report, "\n{}", cache_lines(&(rig.stats)()));
+                let _ = writeln!(report, "- Device memory: {}", (rig.memory)());
+                write_report(report);
+                return;
+            }
+        };
+        let first = pass.steps[0].seconds;
+        let decode = median_decode(&pass);
+        let _ = writeln!(
+            report,
+            "| {title} | {tokens} | {first:.2} s ({:.0} tokens/s) | {} | {} | {strata} |",
+            tokens as f64 / first,
+            if decode.is_finite() {
+                format!("{decode:.3} s")
+            } else {
+                "-".to_string()
+            },
+            if decode.is_finite() {
+                format!("{:.2}", 1.0 / decode)
+            } else {
+                "-".to_string()
+            },
+        );
+        let _ = writeln!(report, "\n  {title}: {}", cache_lines(&(rig.stats)()).replace('\n', " "));
+        write_report(report);
+    }
+}
+
 /// What the Device has free, and has in all.
 fn device_memory(provider: &magnetar_provider_cuda::CudaProvider) -> String {
     provider
@@ -1043,4 +1147,15 @@ fn qwen4exp_real_export_generates_on_cuda() {
         passes[1].steps[0].seconds
     );
     write_report(&report);
+    if std::env::var("MAGNETAR_QWEN4EXP_STRATA").as_deref() == Ok("1") {
+        strata_protocol(
+            &mut report,
+            &mut model,
+            tokenizer.as_ref(),
+            &rig,
+            &experts,
+            &ngram,
+            &write_report,
+        );
+    }
 }

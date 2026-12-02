@@ -214,6 +214,9 @@ jobs:
           MAGNETAR_CUDA_SYNC_NODES: "1"
           MAGNETAR_CUDA_DEVICES: "0,1"
           MAGNETAR_LAYER_PLACEMENT: balanced
+          # Then Strata's protocol (strata_bench.py): short questions for the
+          # first token and decode, a prompt of about 4K tokens for prefill.
+          MAGNETAR_QWEN4EXP_STRATA: "1"
           # An arena of 6 GiB on each GPU (about 9.7 GiB are free on each
           # once its half of the model is loaded).
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "6442450944"
