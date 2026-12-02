@@ -158,6 +158,7 @@ def main(source, destination):
 
         full_cache = Cache()
         full = run(ids, 0, full_cache)
+        full_state = states(full_cache)
         cache = Cache()
         prefix = run(ids[:, :3], 0, cache)
         prefix_state = states(cache)
@@ -211,7 +212,8 @@ def main(source, destination):
                 prefix_name + "moe.shared.out": model.shared_experts.fc_2.weight.T,
             })
         fixture = {"ids": ids.reshape(-1).tolist(), "weights": {name: tensor(value) for name, value in weights.items()},
-                   "full": tensor(full), "prefix": tensor(prefix), "prefix_state": prefix_state, "steps": steps}
+                   "full": tensor(full), "full_state": full_state, "prefix": tensor(prefix),
+                   "prefix_state": prefix_state, "steps": steps}
     Path(destination).write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")
     print(destination)
 
