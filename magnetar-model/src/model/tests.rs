@@ -546,3 +546,222 @@ fn mamba2_hybrid_requires_bounded_geometry_and_explicit_block_semantics() {
     invalid(|config| config.hidden_activation = None);
     invalid(|config| config.attention_output_gate = true);
 }
+
+#[test]
+fn geodesic_hybrid_rejects_inconsistent_or_unrepresentable_profiles() {
+    let valid = ModelArchitectureConfig {
+        hidden_size: 8,
+        intermediate_size: 12,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 1,
+        head_dim: 2,
+        vocab_size: 24,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        hidden_activation: Some("relu_squared".into()),
+        mixture_of_experts: Some(MixtureOfExpertsConfig {
+            experts: 4,
+            experts_per_token: 2,
+            expert_intermediate_size: 6,
+            shared_expert_intermediate_size: Some(8),
+            normalize_top_k: true,
+        }),
+        expert_routing: Some(ExpertRoutingConfig {
+            scoring: ExpertScoring::Sigmoid,
+            groups: None,
+            routed_scaling_factor: 1.0,
+            selection_bias: true,
+            normalization: Some(ExpertNormalization::MultipleExperts),
+            shared_expert_gated: false,
+        }),
+        decoder_extensions: DecoderExtensions {
+            geodesic_hybrid: Some(GeodesicHybridConfig {
+                layers: vec![
+                    GeodesicHybridMixer::Mamba3,
+                    GeodesicHybridMixer::DifferentialTpa,
+                ],
+                mamba3: Mamba3MixerConfig {
+                    heads: 4,
+                    head_dim: 4,
+                    groups: 1,
+                    rank: 2,
+                    state_dim: 8,
+                    angles: 2,
+                    epsilon: 1e-5,
+                    decay_floor: 1e-4,
+                    zero_centered_norm: false,
+                },
+                attention: DifferentialTpaConfig {
+                    query_heads: 4,
+                    signal_heads: 3,
+                    kv_heads: 1,
+                    head_dim: 2,
+                    rank: 2,
+                    epsilon: 1e-5,
+                    zero_centered_norm: false,
+                    score_scale: 0.5,
+                    softcap: 0.0,
+                    window_left: 0,
+                    round_bfloat16: false,
+                },
+                attention_gate: Some(DifferentialOutputGate {
+                    activation: DifferentialGateActivation::Silu,
+                    offset: 1.0,
+                }),
+                routed_input_size: 4,
+                embedding_l2_epsilon: 1e-5,
+                max_positions: 128,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    valid.validate().unwrap();
+    assert!(valid.decoder_extensions.is_declared());
+    // The pinned Olala mini geometry must fit the generic contract limits.
+    let mut realistic = valid.clone();
+    realistic.hidden_size = 1536;
+    realistic.intermediate_size = 768;
+    realistic.num_hidden_layers = 36;
+    realistic.num_attention_heads = 48;
+    realistic.num_key_value_heads = 12;
+    realistic.head_dim = 128;
+    realistic.vocab_size = 151_936;
+    realistic.mixture_of_experts = Some(MixtureOfExpertsConfig {
+        experts: 256,
+        experts_per_token: 6,
+        expert_intermediate_size: 768,
+        shared_expert_intermediate_size: Some(1536),
+        normalize_top_k: true,
+    });
+    let geometry = realistic
+        .decoder_extensions
+        .geodesic_hybrid
+        .as_mut()
+        .unwrap();
+    geometry.layers = vec![GeodesicHybridMixer::Mamba3; 36];
+    for index in [4, 9, 14, 19, 24, 29, 34] {
+        geometry.layers[index] = GeodesicHybridMixer::DifferentialTpa;
+    }
+    geometry.mamba3.heads = 48;
+    geometry.mamba3.head_dim = 64;
+    geometry.mamba3.rank = 4;
+    geometry.mamba3.state_dim = 128;
+    geometry.mamba3.angles = 32;
+    geometry.attention.query_heads = 48;
+    geometry.attention.signal_heads = 36;
+    geometry.attention.kv_heads = 12;
+    geometry.attention.head_dim = 128;
+    geometry.attention.rank = 4;
+    geometry.attention.window_left = 32_768;
+    geometry.routed_input_size = 384;
+    geometry.max_positions = 100_000;
+    realistic.validate().unwrap();
+    let invalid = |change: fn(&mut ModelArchitectureConfig)| {
+        let mut candidate = valid.clone();
+        change(&mut candidate);
+        assert!(candidate.validate().is_err(), "{candidate:?}");
+    };
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .layers
+            .pop();
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .mamba3
+            .groups = 2
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .mamba3
+            .angles = 1
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .mamba3
+            .head_dim = u64::MAX
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .mamba3
+            .decay_floor = f64::NAN
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .attention
+            .signal_heads = 2
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .attention
+            .rank = 0
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .attention
+            .epsilon = f64::MIN_POSITIVE
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .attention
+            .softcap = -1.0
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .attention_gate
+            .as_mut()
+            .unwrap()
+            .offset = f64::INFINITY
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .routed_input_size = u64::MAX
+    });
+    invalid(|c| {
+        c.decoder_extensions
+            .geodesic_hybrid
+            .as_mut()
+            .unwrap()
+            .max_positions = (1 << 24) + 1
+    });
+    invalid(|c| c.expert_routing.as_mut().unwrap().normalization = None);
+    invalid(|c| c.hidden_activation = None);
+    invalid(|c| c.moe_layers = Some(vec![true, false]));
+    invalid(|c| c.rope_layers = Some(vec![false, true]));
+    invalid(|c| c.attention_bias = true);
+}
