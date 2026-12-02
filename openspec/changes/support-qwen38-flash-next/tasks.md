@@ -130,7 +130,8 @@
   - [x] The real export on CUDA: cold, warm and warm again, with the cache's counts (`qwen4exp_real_export_generates_on_cuda`). Run 46811012474 (one RTX 3060, arena 5 GiB, nodes synchronized): the three passes finish and generate the CPU's sentence; cold decode median 0.50 s (50 % hits, 3.5 GB read at 0.5 GB/s), **warm decode 0.139 s (7.2 tokens/s), first token 0.27 s, every lookup a hit**; the CPU Provider is 0.92 s, Strata 0.043 s (D12, "Second round").
   - [x] The arena (one allocation cut into slots per geometry, misses read into page-locked memory and unpacked on the Device), the allocation pool giving its idle reserve back, a mixer that reads its packed projections in place, an `IQ1_M` Kernel and `Q2_0` kept as 2-bit codes (1.5 MB an expert in the arena): what it took to get the real export through (D12, "Second round"). Conformance on the GPU runner: `moe_experts_over_expert_tables_run_on_the_arena`, `moe_experts_over_iq1_m_tables_run_on_the_arena`, `packed_checkpoint_order_projections_match_reference_cpu`.
   - [ ] One token's experts together (`experts_gated_int8_kernel`, `experts_down_q2_0_int8_kernel`, `experts_combine_kernel`: four launches a layer instead of a dozen an expert), the misses of five experts read in parallel, and each Kernel's synchronized time by name: written, their conformance tests pass or await the GPU runner; their effect awaits the next real run.
-  - [ ] The second GPU: the multi-GPU executor relays expert tables to the member of their layer and the layer placement leaves the tables the artifact keeps out of the bytes it places (the first attempt, run 46811012474, failed there: it counted the 28.8 GB n-gram table). The two-GPU passes and Strata's protocol (a 46-token question, 100 tokens, a 4K-token prompt) are the next run's.
+  - [x] The second GPU: the multi-GPU executor relays expert tables to the member of their layer and the layer placement leaves the tables the artifact keeps out of the bytes it places (the first attempt, run 46811012474, failed there: it counted the 28.8 GB n-gram table). Run 46816534152: the export loads on two GPUs with an arena of 6 GiB each and the warm decode step is 0.097 s (as on one GPU: the layers run in sequence); on Strata's short questions the hit rate rises from 64 % to 87 % and the decode from 6.1 to 7.7 tokens/s (D12, "Third round").
+  - [x] The misses of five experts read in parallel: a cold pass reads 3.5 GB in 3.6 s (7.0 s before). Run 46816534152, one GPU, nodes not synchronized: warm decode 0.092 s (10.8 tokens/s), first token 0.24 s, cold decode median 0.35 s.
   - [ ] Copies on their own stream, `qsa-select` and `ngram-embedding` on the Device, fewer nodes a step (the Runtime's 26 ms of resolving and dispatching 824 nodes), captured steps. In the order the measurements give.
 - [ ] 4.3 CPU computation of expert misses in place (`enforce-local-multigpu-and-expert-placement`).
 - [ ] 4.4 N-gram table rows read on demand, never admitted whole (design D8).
@@ -165,7 +166,10 @@
 
 - [ ] 6.1 Review the qwen-community-1.0 license for CI downloads.
 - [ ] 6.2 Benchmark GPU suite running Magnetar on the Strata protocol (`strata_bench.py` prompts, context 8192, IQ2_XS).
+  - [x] A protocol test of the same shape on the GPU runner (`MAGNETAR_QWEN4EXP_STRATA`, in `qwen4exp-cuda.yml`): a question of 60 tokens answered with 100, three times, and a prompt of 4,032 tokens, with the cache's counts of each. It is not Strata's own `strata_bench.py` prompts, which `benchmark-gpu.yml` runs against Strata.
 - [ ] 6.3 Record decode, TTFT and 4K prefill against the reference (23.3 tokens/s, 1.15 s, 353 tokens/s), with placement, hit rate and memory.
+  - [x] First measurement (run 46816534152, D12 "Third round"): decode 6.1 tokens/s on one GPU and 7.7 on two (hit rate 64 % and 87 %), first token 3.6 and 2.6 s, 4K prefill 654 and 949 s (6 and 4 tokens/s). Placement: layers balanced by bytes across the two GPUs, an arena of 6 GiB each.
+  - [ ] The 4K prefill is 60 to 90 times slower than Strata's and its time is not in the experts' counters: the next run takes it apart by Kernel.
 
 ## 7. Drafting
 
