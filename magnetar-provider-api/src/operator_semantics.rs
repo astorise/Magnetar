@@ -18,6 +18,7 @@ mod gated_delta_mixer;
 mod gated_delta_mixer_core;
 mod gated_residual;
 mod hyper_stream_operators;
+mod l2_normalize;
 mod mamba2_mixer;
 mod mamba3_core;
 mod mamba3_mimo;
@@ -54,6 +55,7 @@ pub use hyper_stream_operators::{
     hyper_stream_output_shapes, ngram_embedding_from_attributes, ngram_ple_from_attributes,
     qsa_select_from_attributes,
 };
+pub use l2_normalize::{l2_normalize, l2_normalize_epsilon, l2_normalize_validate};
 pub use mamba2_mixer::{Mamba2Mixer, mamba2_mixer, mamba2_mixer_from_attributes};
 pub use mamba3_core::Geometry as Mamba3Mimo;
 pub use mamba3_mimo::{mamba3_mimo, mamba3_mimo_from_attributes};
