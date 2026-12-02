@@ -167,6 +167,23 @@ pub fn projected_differential_attention(
     inputs: &[HostTensor],
     config: ProjectedDifferentialAttention,
 ) -> Result<[HostTensor; 5], ReferenceCpuError> {
+    projected_attention(inputs, config, false)
+}
+
+/// The finite-window variant returns only the history needed by the next
+/// chunk. Positions remain absolute even when earlier history was discarded.
+pub fn windowed_projected_differential_attention(
+    inputs: &[HostTensor],
+    config: ProjectedDifferentialAttention,
+) -> Result<[HostTensor; 5], ReferenceCpuError> {
+    projected_attention(inputs, config, true)
+}
+
+fn projected_attention(
+    inputs: &[HostTensor],
+    config: ProjectedDifferentialAttention,
+    bounded: bool,
+) -> Result<[HostTensor; 5], ReferenceCpuError> {
     if inputs.len() != 17 {
         return Err(invalid("projected attention requires 17 inputs"));
     }
@@ -220,10 +237,36 @@ pub fn projected_differential_attention(
     for (input, shape) in inputs.iter().zip(&shape) {
         check(input, shape)?;
     }
-    for (index, &position) in inputs[5].data.iter().enumerate() {
-        if position != (past + index) as f32 {
+    let first_position = if bounded {
+        let window = attention
+            .window_left
+            .ok_or_else(|| invalid("windowed projected attention requires a finite window"))?;
+        let first = inputs[5].data[0];
+        if first < 0.0 || first.fract() != 0.0 || first > MAX_EXACT_POSITION as f32 {
+            return Err(invalid("invalid windowed projected attention position"));
+        }
+        let first = first as usize;
+        if past != first.min(window) {
             return Err(invalid(
-                "projected attention positions must be contiguous from past length",
+                "windowed projected attention history is incomplete",
+            ));
+        }
+        first
+    } else {
+        past
+    };
+    if first_position
+        .checked_add(t)
+        .is_none_or(|end| end - 1 > MAX_EXACT_POSITION)
+    {
+        return Err(invalid(
+            "projected attention position range exceeds the reference limit",
+        ));
+    }
+    for (index, &position) in inputs[5].data.iter().enumerate() {
+        if position != (first_position + index) as f32 {
+            return Err(invalid(
+                "projected attention positions must be contiguous from the first position",
             ));
         }
     }
@@ -255,7 +298,13 @@ pub fn projected_differential_attention(
         }
     }
     let starts: Vec<f32> = (0..t)
-        .map(|index| if past + index == 0 { 1.0 } else { 0.0 })
+        .map(|index| {
+            if first_position + index == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        })
         .collect();
     let shift = |raw: Vec<f32>, logits: Vec<f32>, previous: &HostTensor| {
         token_shift(&[
@@ -270,7 +319,7 @@ pub fn projected_differential_attention(
     normalize(&mut query, &inputs[14].data, epsilon, zero_centered_norm)?;
     normalize(&mut key.data, &inputs[15].data, epsilon, zero_centered_norm)?;
     for token in 0..t {
-        let position = (past + token) as f32 + 1.0;
+        let position = (first_position + token) as f32 + 1.0;
         let position = match attention.window_left {
             Some(window) if window > 0 => position.min(window as f32),
             _ => position,
@@ -303,5 +352,29 @@ pub fn projected_differential_attention(
         ],
         attention,
     )?;
-    Ok([result, raw_key, raw_value, key_history, value_history])
+    let retained = if bounded {
+        total.min(attention.window_left.expect("finite window was validated"))
+    } else {
+        total
+    };
+    let trim = |history: HostTensor| -> Result<HostTensor, ReferenceCpuError> {
+        if retained == total {
+            return Ok(history);
+        }
+        let row = product(&[hk, d])?;
+        if retained == 0 {
+            return tensor(&[1, hk, d], vec![0.0; row]);
+        }
+        tensor(
+            &[retained, hk, d],
+            history.data[(total - retained) * row..].to_vec(),
+        )
+    };
+    Ok([
+        result,
+        raw_key,
+        raw_value,
+        trim(key_history)?,
+        trim(value_history)?,
+    ])
 }
