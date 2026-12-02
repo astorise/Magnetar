@@ -172,6 +172,25 @@ jobs:
           wait
           [ "$(cat "$RUNNER_TEMP/first.sha256")" = "$FIRST_SHA256" ] || { echo "::error::$FIRST_FILE sha256 mismatch"; exit 1; }
           [ "$(cat "$RUNNER_TEMP/second.sha256")" = "$SECOND_SHA256" ] || { echo "::error::$SECOND_FILE sha256 mismatch"; exit 1; }
+      - name: Speed of the export's storage
+        # What the 29 GB of experts a 4K-token prompt reads are bound by:
+        # run 46850353188 read them at 1.3 GB/s through the mapping. The SSD
+        # itself (O_DIRECT), a buffered read of the same range cold, and again
+        # from the page cache; a range of the first file the digest pass (it
+        # ends in the cache) has most likely evicted.
+        shell: bash
+        run: |
+          set -u
+          file="$MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR/$FIRST_FILE"
+          {
+            echo "### Storage speed (2 GiB of $FIRST_FILE from 2 GiB in)"
+            for mode in "O_DIRECT, 4 MiB blocks:iflag=direct" "buffered, cold:" "buffered, again (page cache):"; do
+              label="${mode%%:*}"; flags="${mode#*:}"
+              result=$(dd if="$file" of=/dev/null bs=4M skip=512 count=512 $flags 2>&1 | tail -1)
+              echo "- $label: $result"
+            done
+            free -g | sed 's/^/    /'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Qwen3.8-Flash-Next IQ2_XS on the CUDA Provider
         id: one-gpu
         timeout-minutes: 180
