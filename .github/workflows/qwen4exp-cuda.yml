@@ -176,6 +176,13 @@ jobs:
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
+          # A node's time is then its Device time (one synchronization per
+          # node), for the phase attribution of the last pass.
+          MAGNETAR_CUDA_SYNC_NODES: "1"
+          # 3 GiB for the experts' cache, whatever is free: the budget
+          # that left the cache at 0.6 GiB after six out-of-memory events
+          # (run 46772036668) was the problem under study.
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash

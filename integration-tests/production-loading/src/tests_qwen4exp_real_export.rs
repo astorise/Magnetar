@@ -743,7 +743,9 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
     format!(
         "{} lookups of expert matrices: {} hits ({:.1} %), {} misses, {} evictions; {:.0} MB read \
          from the files; on the Device {} matrices, {:.2} GiB of a {:.2} GiB budget; {} experts run \
-         in {} calls",
+         in {} calls; the Device ran out of memory {} times and the cache gave back {:.0} MB; host \
+         time: routing {:.2} s, reading the files {:.2} s, expanding and uploading {:.2} s, \
+         launching the experts {:.2} s",
         lookups,
         stats.hits,
         100.0 * stats.hits as f64 / lookups.max(1) as f64,
@@ -754,7 +756,13 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
         stats.resident_bytes as f64 / (1u64 << 30) as f64,
         stats.budget_bytes as f64 / (1u64 << 30) as f64,
         stats.experts_run,
-        stats.calls
+        stats.calls,
+        stats.pressure_releases,
+        stats.pressure_released_bytes as f64 / 1e6,
+        stats.route_seconds,
+        stats.read_seconds,
+        stats.upload_seconds,
+        stats.launch_seconds
     )
 }
 
@@ -885,6 +893,12 @@ fn qwen4exp_real_export_generates_on_cuda() {
     let mut passes = Vec::new();
     for title in ["Cold pass", "Warm pass", "Second warm pass"] {
         cuda.reset_expert_cache_stats();
+        // The last pass with the Runtime's phase attribution on (with
+        // `MAGNETAR_CUDA_SYNC_NODES=1` a node's time is its Device time).
+        let last = title == "Second warm pass";
+        if last {
+            model.enable_phase_attribution();
+        }
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             generate(&mut model, &prompt, max_tokens, &experts, &ngram)
         }));
@@ -900,6 +914,11 @@ fn qwen4exp_real_export_generates_on_cuda() {
             }
         };
         let stats = cuda.expert_cache_stats();
+        let phases = last.then(|| {
+            let phases = model.take_phase_attribution();
+            model.disable_phase_attribution();
+            phases
+        });
         let _ = writeln!(report, "\n### {title}\n");
         let _ = writeln!(report, "| step | seconds | expert MB read from the files |");
         let _ = writeln!(report, "| --- | ---: | ---: |");
@@ -923,6 +942,9 @@ fn qwen4exp_real_export_generates_on_cuda() {
         );
         let _ = writeln!(report, "\n{}", cache_line(stats));
         let _ = writeln!(report, "- Device memory: {}", device_memory(&provider));
+        if let Some(phases) = &phases {
+            write_phases(&mut report, phases);
+        }
         write_report(&report);
         passes.push(pass);
     }
