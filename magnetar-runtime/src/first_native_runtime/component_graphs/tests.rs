@@ -1177,17 +1177,46 @@ fn production_generation_replans_component_owned_copy_histories() {
         .unwrap();
     assert_eq!(logits.len(), 4);
     assert_eq!(result.result.output.generated_token_ids.len(), 4);
+    let simple_projection: Vec<f32> = (0..258)
+        .map(|column| {
+            (0..4)
+                .map(|row| embedding[3 * 4 + row] * head[row * 258 + column])
+                .sum()
+        })
+        .collect();
+    assert!(
+        logits[0]
+            .iter()
+            .zip(simple_projection)
+            .any(|(a, b)| (a - b).abs() > 1e-7)
+    );
     for (step, actual) in logits.iter().enumerate() {
-        let token = if step == 0 {
-            3
-        } else {
-            result.result.output.generated_token_ids[step - 1]
-        } as usize;
-        for column in 0..258 {
-            let expected: f32 = (0..4)
-                .map(|row| embedding[token * 4 + row] * head[row * 258 + column])
-                .sum();
-            assert!((actual[column] - expected).abs() < 2e-6);
+        let mut prefix = vec![1, 2, 3];
+        prefix.extend_from_slice(&result.result.output.generated_token_ids[..step]);
+        let mut full_prefill = Vec::new();
+        model
+            .generate_streaming_with_logits(
+                ProductionGenerationRequest {
+                    prompt: PromptInput::TokenIds(prefix),
+                    parameters: GenerationParameters::greedy(),
+                    stop_conditions: StopConditions {
+                        eos: EosPolicy {
+                            mode: EosMode::Ignore,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    max_new_tokens: Some(1),
+                    max_generation_millis: None,
+                },
+                None,
+                &mut |_| std::ops::ControlFlow::Continue(()),
+                &mut |row| full_prefill.push(row.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(full_prefill.len(), 1);
+        for (cached, reference) in actual.iter().zip(&full_prefill[0]) {
+            assert!((cached - reference).abs() <= 4e-6 + reference.abs() * 1e-6);
         }
     }
     let generations: Vec<_> = result

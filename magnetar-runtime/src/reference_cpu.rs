@@ -1633,6 +1633,7 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         baseline_advertisement("gelu-exact", OperatorFamily::Activation),
         baseline_advertisement("slice-last", OperatorFamily::Tensor),
         baseline_advertisement("position-range", OperatorFamily::Tensor),
+        baseline_advertisement("flatten-heads", OperatorFamily::Tensor),
         baseline_advertisement("remainder-scalar", OperatorFamily::Tensor),
         baseline_advertisement("softmax", OperatorFamily::Activation),
         baseline_advertisement("silu", OperatorFamily::Activation),
@@ -2649,6 +2650,7 @@ impl ReferenceCpuExecutor {
                 | "slice-last"
                 | "remainder-scalar"
                 | "position-range"
+                | "flatten-heads"
         ) && invocation.outputs.iter().any(|output| {
             invocation
                 .inputs
@@ -3304,6 +3306,15 @@ impl ReferenceCpuExecutor {
                 )
                 .map_err(KernelError::from)?
             }
+            "flatten-heads" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "flatten-heads expects one input and one output".into(),
+                    });
+                }
+                crate::operator_semantics::flatten_heads(&self.input_tensor(invocation, 0)?)
+                    .map_err(KernelError::from)?
+            }
             "differential-attention" => {
                 if invocation.inputs.len() != 4
                     || invocation.outputs.len() != 1
@@ -3693,6 +3704,7 @@ impl ReferenceCpuExecutor {
                 | "slice-last"
                 | "remainder-scalar"
                 | "position-range"
+                | "flatten-heads"
                 | "differential-attention"
         ) && invocation
             .outputs

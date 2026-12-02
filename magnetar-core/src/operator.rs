@@ -1600,6 +1600,13 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
         ),
         ("concat", OperatorFamily::Tensor, 2, 1, ShapeRule::RowConcat),
         ("slice-last", OperatorFamily::Tensor, 1, 1, ShapeRule::Any),
+        (
+            "flatten-heads",
+            OperatorFamily::Tensor,
+            1,
+            1,
+            ShapeRule::Any,
+        ),
         // Generate exact f32 absolute positions for the input's token rows.
         (
             "position-range",
@@ -1783,7 +1790,10 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
         ) {
             spec.memory = OperatorMemoryBehavior::pure().with_workspace();
         }
-        if matches!(name, "gated-delta-mixer" | "position-range") {
+        if matches!(
+            name,
+            "gated-delta-mixer" | "position-range" | "flatten-heads"
+        ) {
             spec.layout_contract = OperatorLayoutContract::new([TensorLayoutKind::Contiguous]);
         }
         if matches!(
@@ -1828,6 +1838,7 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
                 | "slice-last"
                 | "remainder-scalar"
                 | "position-range"
+                | "flatten-heads"
         ) {
             spec.dtype_contracts = vec![
                 OperatorDTypeContract::new(TensorRole::Input, [ComputeDType::Float32]),
