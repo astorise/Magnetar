@@ -177,9 +177,12 @@ jobs:
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
-          # A node's time is then its Device time (one synchronization per
-          # node), for the phase attribution of the last pass.
-          MAGNETAR_CUDA_SYNC_NODES: "1"
+          # The step's own speed: no synchronization after each node (the
+          # last step of this job has one, for the phase attribution).
+          MAGNETAR_CUDA_SYNC_NODES: "0"
+          # Then Strata's protocol (strata_bench.py): short questions for the
+          # first token and decode, a prompt of about 4K tokens for prefill.
+          MAGNETAR_QWEN4EXP_STRATA: "1"
           # The experts' arena: 5 GiB of the 7.9 that are free once the model
           # is loaded. Runs 46794319303 (5 GiB) and 46801317183 (3 GiB) ran
           # out of Device memory in a mixer because the allocation pool kept
@@ -187,7 +190,6 @@ jobs:
           # GiB reserved for 7.9 used); the pool now gives its idle memory
           # back.
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
-          MAGNETAR_CUDA_TRACE_MEMORY: "1"
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash
@@ -211,7 +213,7 @@ jobs:
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
-          MAGNETAR_CUDA_SYNC_NODES: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "0"
           MAGNETAR_CUDA_DEVICES: "0,1"
           MAGNETAR_LAYER_PLACEMENT: balanced
           # Then Strata's protocol (strata_bench.py): short questions for the
@@ -220,7 +222,6 @@ jobs:
           # An arena of 6 GiB on each GPU (about 9.7 GiB are free on each
           # once its half of the model is loaded).
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "6442450944"
-          MAGNETAR_CUDA_TRACE_MEMORY: "1"
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash
@@ -233,6 +234,27 @@ jobs:
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
+        # The phase attribution of the last pass with a node's time being its
+        # Device time (one synchronization per node).
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        timeout-minutes: 180
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "1"
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
+          MAGNETAR_CUDA_TRACE_MEMORY: "1"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report/synced"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Upload the report
         if: always()

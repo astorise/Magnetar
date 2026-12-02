@@ -750,12 +750,9 @@ fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
     let mut text = String::new();
     let mut index = 0;
     while token_count(tokenizer, &text) < tokens {
-        // Several sentences at a time: the count is not worth taking after each.
-        for _ in 0..8 {
-            text.push_str(SENTENCES[index % SENTENCES.len()]);
-            text.push(' ');
-            index += 1;
-        }
+        text.push_str(SENTENCES[index % SENTENCES.len()]);
+        text.push(' ');
+        index += 1;
     }
     text
 }
