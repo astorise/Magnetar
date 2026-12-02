@@ -953,10 +953,13 @@ fn cuda_rig() -> Option<CudaRig> {
 /// The Kernels' synchronized time per name, the longest first (a table per
 /// GPU): what a step's time is made of when nodes are synchronized.
 fn write_kernel_timings(report: &mut String, timings: &[KernelTimings], steps: usize) {
-    for (gpu, rows) in timings.iter().enumerate() {
-        if rows.is_empty() {
+    for (gpu, all) in timings.iter().enumerate() {
+        if all.is_empty() {
             continue;
         }
+        // The rows named `operator: phase` split an operator's own row: the
+        // total and the first table leave them out.
+        let (phases, rows): (Vec<_>, Vec<_>) = all.iter().partition(|row| row.0.contains(": "));
         let total: f64 = rows.iter().map(|row| row.2).sum();
         // Synchronized, a node's time is its Device time; with
         // `MAGNETAR_CUDA_HOST_TIMINGS=1` it is the host's time to enqueue it (a
@@ -982,6 +985,25 @@ fn write_kernel_timings(report: &mut String, timings: &[KernelTimings], steps: u
                 1e3 * seconds / (*count).max(1) as f64,
                 1e3 * seconds / steps.max(1) as f64
             );
+        }
+        if !phases.is_empty() {
+            let _ = writeln!(
+                report,
+                "\nPhases inside those operators, GPU {gpu} (each waits for the Device):\n"
+            );
+            let _ = writeln!(
+                report,
+                "| phase | dispatches | seconds | ms each | ms a step |"
+            );
+            let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
+            for (name, count, seconds) in &phases {
+                let _ = writeln!(
+                    report,
+                    "| {name} | {count} | {seconds:.3} | {:.3} | {:.1} |",
+                    1e3 * seconds / (*count).max(1) as f64,
+                    1e3 * seconds / steps.max(1) as f64
+                );
+            }
         }
     }
 }
