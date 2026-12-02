@@ -34,7 +34,7 @@ on:
       suite:
         description: >-
           Comma-separated groups to run: dense, long-context, gguf,
-          multi-gpu, moe, gemma, kv, hybrid; or "standard" (all but long-context and kv) or "all".
+          multi-gpu, moe, gemma, kv, hybrid, qwen4exp; or "standard" (all but long-context and kv) or "all".
           "latent" (the f32 latent history's context ceiling, 16.7 GB to download) is never part of
           "standard" or "all". The daily schedule always runs "all".
         required: false
@@ -69,10 +69,10 @@ jobs:
           set -eu
           suite="$(echo "$SUITE" | tr -d ' ')"
           case ",$suite," in
-            *,all,*) suite="dense,long-context,gguf,multi-gpu,moe,gemma,kv,hybrid" ;;
-            *,standard,*) suite="$suite,dense,gguf,multi-gpu,moe,gemma,hybrid" ;;
+            *,all,*) suite="dense,long-context,gguf,multi-gpu,moe,gemma,kv,hybrid,qwen4exp" ;;
+            *,standard,*) suite="$suite,dense,gguf,multi-gpu,moe,gemma,hybrid,qwen4exp" ;;
           esac
-          for group in dense long-context gguf multi-gpu moe gemma kv hybrid latent; do
+          for group in dense long-context gguf multi-gpu moe gemma kv hybrid qwen4exp latent; do
             var="SUITE_$(echo "$group" | tr 'a-z-' 'A-Z_')"
             case ",$suite," in
               *",$group,"*) echo "$var=true" >> "$GITHUB_ENV"; echo "$group: on" ;;
@@ -81,7 +81,7 @@ jobs:
           done
           for group in $(echo "$suite" | tr ',' ' '); do
             case "$group" in
-              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|latent) ;;
+              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|qwen4exp|latent) ;;
               *) echo "::error::unknown suite group: $group"; exit 1 ;;
             esac
           done
@@ -107,9 +107,15 @@ jobs:
         # add-multi-device-cpu-cuda-execution-proof: "failed to read
         # formats/gguf/Cargo.toml" on the very next step after this one,
         # unrelated to that change's own content), fixed here alongside.
+        # components/kev is the same kind of gap, found when every daily run
+        # since the 27th failed at the first build step ("failed to read
+        # components/kev/Cargo.toml"): integration-tests/production-loading
+        # and inference-components path-depend on it. `cargo metadata
+        # --manifest-path integration-tests/production-loading/Cargo.toml`
+        # lists every pinned repository the build needs.
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/laya components/modernbert components/nemotron components/olala
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala
       - name: Verify GPU is visible
         run: |
           set -eux
@@ -1494,6 +1500,18 @@ jobs:
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml the_tiny_gemma4_checkpoints_match_transformers_on_cuda -- --include-ignored --test-threads=1 --nocapture
+      - name: Qwen4-Exp's tiny checkpoints on CUDA
+        # support-qwen38-flash-next: the gated-delta mixer, the four-stream
+        # gated residual, the QSA selection and the attention that reads it,
+        # the n-gram embedding and the mixture of experts through the CUDA
+        # Provider, with f32 activations, compared with their transformers
+        # logits.
+        if: ${{ !cancelled() && env.SUITE_QWEN4EXP == 'true' }}
+        timeout-minutes: 20
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
+        run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml the_tiny_qwen4_exp_checkpoints_match_transformers_on_cuda -- --include-ignored --test-threads=1 --nocapture
       - name: Download the pinned real Gemma 4 E2B instruct QAT Q4_0 GGUF checkpoint
         # run-real-gemma4-checkpoints: 3.3 GB, pinned by its sha256, which
         # the test verifies. The Mistral exports are removed first.

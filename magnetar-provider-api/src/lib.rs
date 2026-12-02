@@ -24,6 +24,7 @@ pub(crate) use magnetar_kernel::*;
 
 pub mod compute_support;
 pub mod execution;
+pub mod expert_table;
 pub mod layer_placement;
 pub mod operator_semantics;
 pub mod packed_weight;
@@ -36,6 +37,7 @@ pub mod turboquant;
 
 pub use compute_support::*;
 pub use execution::*;
+pub use expert_table::*;
 pub use layer_placement::*;
 pub use operator_semantics::*;
 pub use packed_weight::*;

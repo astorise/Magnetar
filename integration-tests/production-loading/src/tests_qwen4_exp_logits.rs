@@ -81,6 +81,87 @@ fn a_qwen4exp_gguf_ngram_table_read_by_row_matches_transformers() {
     }
 }
 
+/// The routed experts as block-quantized GGUF tensors (`Q8_0` gate, `Q4_0`
+/// up and down: 16 experts of width 64, top 2), the logits `transformers`
+/// computes on what the blocks decode to (`make_qwen4_exp_gguf.py
+/// --quantize-experts`). A Provider that reads expert tables
+/// (`support-qwen38-flash-next` task 4.1, design D11) has each projection
+/// mapped, never staged, and reads a layer's chosen experts only; the
+/// Reference Provider has the Runtime stage them as it does any weight.
+#[test]
+fn a_qwen4exp_gguf_with_quantized_experts_matches_transformers() {
+    use std::sync::atomic::Ordering;
+    const LAYERS: u64 = 4;
+    const EXPERTS: u64 = 16;
+    const TOP_K: u64 = 2;
+    // One expert's blocks across its three projections: gate `Q8_0`
+    // (64 rows of one 34-byte block), up `Q4_0` (64 rows of one 18-byte block),
+    // down `Q4_0` (32 rows of two 18-byte blocks).
+    const EXPERT_BYTES: u64 = 64 * 34 + 64 * 18 + 32 * 2 * 18;
+    for (provider, label) in cpu_providers() {
+        let (difference, usage, _) = compare_with_tables_in(
+            Format::Gguf,
+            provider,
+            label,
+            "qwen4_exp",
+            "gguf_experts",
+            "qwen4exp",
+            TableAccess::Mapped(".moe.experts_"),
+            false,
+        );
+        let usage = usage.expect("the tables were counted");
+        let mapped = usage.mapped.lock().unwrap().clone();
+        let whole = usage.read_whole.lock().unwrap().clone();
+        if label == "magnetar-provider-cpu-reference" {
+            assert!(
+                mapped.is_empty(),
+                "{label}: it stages the experts: {mapped:?}"
+            );
+            assert_eq!(whole.len() as u64, 3 * LAYERS, "{label}: {whole:?}");
+            eprintln!("quantized experts, {label}: max |logit difference| {difference:.3e}");
+            continue;
+        }
+        assert_eq!(
+            mapped.len() as u64,
+            3 * LAYERS,
+            "{label}: gate, up and down of every layer are mapped: {mapped:?}"
+        );
+        assert!(
+            whole.is_empty(),
+            "{label}: no expert is read whole: {whole:?}"
+        );
+        let reference: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(format!(
+                "{}/fixtures/qwen4_exp/gguf_experts/reference.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let prompt = reference["prompt_token_ids"].as_array().unwrap().len() as u64;
+        let generated = reference["generated_token_ids"].as_array().unwrap().len() as u64;
+        // The prefill routes `prompt` tokens to at most `prompt * TOP_K`
+        // experts of a layer, each decode step one token to `TOP_K`.
+        let per_layer = (prompt * TOP_K).min(EXPERTS) + (generated - 1) * TOP_K;
+        let bound = LAYERS * per_layer * EXPERT_BYTES;
+        let dense = LAYERS * EXPERTS * generated * EXPERT_BYTES;
+        let read = usage.bytes_read.load(Ordering::Relaxed);
+        assert!(read > 0, "{label}: experts are read from the mapping");
+        assert!(
+            read <= bound,
+            "{label}: {read} bytes read, over the {bound} of the chosen experts alone"
+        );
+        assert!(
+            usage.prefetches.load(Ordering::Relaxed) > 0,
+            "{label}: hinted"
+        );
+        eprintln!(
+            "quantized experts, {label}: max |logit difference| {difference:.3e}, \
+             {read} bytes read (at most {bound}; every expert at every step: {dense})"
+        );
+    }
+}
+
 /// The linear layers' output gate a sigmoid (`output_gate_type`).
 #[test]
 fn a_qwen4_exp_sigmoid_gate_bundle_matches_transformers() {
@@ -343,5 +424,51 @@ fn a_qwen4_exp_dense_bundle_matches_transformers_on_the_cpu_providers() {
             "qwen4_exp_text",
         );
         eprintln!("{label}: max |logit difference| {difference:.3e}");
+    }
+}
+
+/// The tiny Qwen4-Exp checkpoints on CUDA (`support-qwen38-flash-next`
+/// lot 4.2): the gated-delta mixer, the four-stream gated residual (on the
+/// host for now), the QSA selection and the attention that reads it, the
+/// n-gram embedding, and the mixture of experts with a gated shared expert,
+/// whose quantized experts a GGUF file stores packed, against the same
+/// `transformers` logits as the CPU Providers. Run with f32 activations
+/// (`MAGNETAR_CUDA_INT8_ACTIVATIONS=0`): the int8 ones round the
+/// activations by more than the comparison allows.
+#[test]
+#[ignore = "needs a CUDA Device and MAGNETAR_CUDA_INT8_ACTIVATIONS=0"]
+fn the_tiny_qwen4_exp_checkpoints_match_transformers_on_cuda() {
+    if !magnetar_provider_cuda::CudaProvider::new().is_available() {
+        assert!(
+            std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1"),
+            "MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available"
+        );
+        eprintln!("skipped: no CUDA-capable Device");
+        return;
+    }
+    assert_eq!(
+        std::env::var("MAGNETAR_CUDA_INT8_ACTIVATIONS").as_deref(),
+        Ok("0"),
+        "run with MAGNETAR_CUDA_INT8_ACTIVATIONS=0: int8 activations round beyond the comparison"
+    );
+    let variants = [
+        ("dense", Format::HuggingFace, "qwen4_exp_text"),
+        ("sigmoid", Format::HuggingFace, "qwen4_exp_text"),
+        ("ple", Format::HuggingFace, "qwen4_exp_text"),
+        ("prune", Format::HuggingFace, "qwen4_exp_text"),
+        ("stacked", Format::HuggingFace, "qwen4_exp_text"),
+        ("gguf", Format::Gguf, "qwen4exp"),
+        ("gguf_experts", Format::Gguf, "qwen4exp"),
+    ];
+    for (variant, format, family) in variants {
+        let difference = compare_on(
+            std::sync::Arc::new(magnetar_provider_cuda::CudaProvider::new()),
+            "magnetar-cuda",
+            "qwen4_exp",
+            variant,
+            format,
+            family,
+        );
+        eprintln!("cuda {variant}: max |logit difference| {difference:.3e}");
     }
 }

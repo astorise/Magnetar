@@ -7,11 +7,11 @@ use crate::{
     tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
 };
 
-pub use super::gated_delta_core::ValueHeadOrder;
+pub use super::gated_delta_core::{TaskRunner, ValueHeadOrder, run_in_sequence};
 pub use super::gated_delta_mixer_core::MixerOutputGate;
 use super::gated_delta_mixer_core::{
     MixerConfig, MixerGateWeights, MixerProjections, MixerState, MixerWeights, mixer_f32,
-    mixer_recurrence_f32,
+    mixer_recurrence_f32_across,
 };
 
 const MAX_ELEMENTS: u64 = 67_108_864;
@@ -237,6 +237,27 @@ pub fn gated_delta_mixer_from_projections(
     weights: [&HostTensor; 4],
     config: GatedDeltaMixer,
 ) -> Result<[HostTensor; 3], ReferenceCpuError> {
+    gated_delta_mixer_from_projections_across(
+        projections,
+        tokens,
+        states,
+        weights,
+        config,
+        &run_in_sequence,
+    )
+}
+
+/// [`gated_delta_mixer_from_projections`] with the recurrence's value heads
+/// run by `run`, which a Provider backs with its worker pool: the same
+/// values, bit for bit.
+pub fn gated_delta_mixer_from_projections_across(
+    projections: [&[f32]; 4],
+    tokens: u64,
+    states: [&HostTensor; 2],
+    weights: [&HostTensor; 4],
+    config: GatedDeltaMixer,
+    run: TaskRunner<'_>,
+) -> Result<[HostTensor; 3], ReferenceCpuError> {
     let kh = config.key_heads as u64;
     let vh = config.value_heads as u64;
     let kd = config.key_dim as u64;
@@ -262,7 +283,7 @@ pub fn gated_delta_mixer_from_projections(
         check(input, shape)?;
     }
     let [qkv, z, a, b] = projections;
-    let recurrence = mixer_recurrence_f32(
+    let recurrence = mixer_recurrence_f32_across(
         MixerConfig {
             hidden: 0,
             key_heads: config.key_heads,
@@ -286,6 +307,7 @@ pub fn gated_delta_mixer_from_projections(
             convolution: &states[0].data,
             recurrent: &states[1].data,
         }),
+        run,
     )
     .map_err(|error| invalid(&error.to_string()))?;
     Ok([

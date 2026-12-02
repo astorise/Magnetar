@@ -1,0 +1,269 @@
+name: Qwen3.8-Flash-Next on CUDA
+
+# `support-qwen38-flash-next` lot 4.2: Qwen4-Exp on the CUDA Provider of the
+# GPU runner (2 x RTX 3060). The tiny checkpoints against `transformers`'
+# logits first; the real export (qwen4exp-real-export.yml's, on this
+# Provider) joins them when the experts can be read by it.
+#
+# It needs the GPU runner. GitHub dispatches only a workflow on the default
+# branch, so until this one is merged, every push to the branch that
+# introduces it runs it (remove that trigger when that is done); a push whose
+# commit message holds `[real-export]` also runs the real export.
+on:
+  push:
+    branches:
+      - claude/cuda-qwen4exp
+  workflow_dispatch:
+    inputs:
+      real_export:
+        description: Run the real export (a download of 68 GB) after the tiny checkpoints.
+        required: false
+        type: boolean
+        default: false
+      prompt:
+        description: The prompt to complete.
+        required: false
+        default: The capital of France is
+      max_tokens:
+        description: How many tokens to generate.
+        required: false
+        default: "8"
+
+# Its own group: the daily GPU smoke run must not be queued behind or replaced
+# by this one.
+concurrency:
+  group: qwen4exp-cuda
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tiny:
+    name: cuda / Qwen4-Exp tiny checkpoints
+    runs-on: arc-gpu-magnetar
+    timeout-minutes: 60
+    container:
+      image: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+      options: --gpus all
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Install build dependencies
+        # IPv4 and retries: the runner's IPv6 routes to the mirrors are down
+        # at times.
+        run: |
+          opts="-o Acquire::ForceIPv4=true -o Acquire::Retries=5 -o Acquire::http::Timeout=30"
+          apt-get $opts update && apt-get $opts install -y --no-install-recommends git curl build-essential ca-certificates procps
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Fetch the pinned repositories this job builds
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala
+      - name: Verify GPU is visible
+        run: |
+          set -eux
+          nvidia-smi
+          free -g
+          nproc
+          command -v nvcc
+          nvcc --version
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Qwen4-Exp's tiny checkpoints on CUDA
+        # f32 activations: the int8 ones round the activations by more than
+        # the comparison with `transformers` allows.
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
+        run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml the_tiny_qwen4_exp_checkpoints_match_transformers_on_cuda -- --include-ignored --test-threads=1 --nocapture
+
+  real:
+    name: cuda / Qwen3.8-Flash-Next IQ2_XS
+    needs: tiny
+    if: ${{ inputs.real_export || contains(github.event.head_commit.message, '[real-export]') }}
+    runs-on: arc-gpu-magnetar
+    timeout-minutes: 300
+    container:
+      image: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+      options: --gpus all
+    env:
+      CARGO_TERM_COLOR: always
+      # The same export as qwen4exp-real-export.yml, pinned by revision, size
+      # and sha256.
+      REPOSITORY: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
+      REVISION: ed59f92082b1e93c0e96d60a8b11aab089b52f09
+      FIRST_FILE: Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
+      FIRST_SIZE: "39225954592"
+      FIRST_SHA256: 92cee27ae5bbadcd732416a0f7a7f0acc092399dbbe8f5a5efa707c2ec0a49d7
+      SECOND_FILE: Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf
+      SECOND_SIZE: "28800138432"
+      SECOND_SHA256: 316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113
+    steps:
+      - name: Install build dependencies
+        run: |
+          opts="-o Acquire::ForceIPv4=true -o Acquire::Retries=5 -o Acquire::http::Timeout=30"
+          apt-get $opts update && apt-get $opts install -y --no-install-recommends git curl build-essential ca-certificates procps
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: The machine
+        run: |
+          set -eux
+          nproc
+          free -g
+          nvidia-smi
+          df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          need=$(( (FIRST_SIZE + SECOND_SIZE) / 1000000000 + 25 ))
+          have=$(( $(df --output=avail -B1 "$RUNNER_TEMP" | tail -1) / 1000000000 ))
+          echo "need about $need GB, $RUNNER_TEMP has $have GB free"
+          if [ "$have" -lt "$need" ]; then
+            echo "::error::$RUNNER_TEMP has $have GB free, the export and the build need about $need GB"
+            exit 1
+          fi
+      - name: Fetch the pinned repositories this job builds
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Build the test
+        # Before the download: a compile error must not cost 68 GB of transfer.
+        run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml --no-run
+      - name: Download the export
+        shell: bash
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/qwen4exp-export"
+          mkdir -p "$dir"
+          fetch() {
+            curl --fail --location --silent --show-error \
+              --retry 10 --retry-delay 15 --retry-all-errors --continue-at - \
+              "https://huggingface.co/$REPOSITORY/resolve/$REVISION/IQ2_XS/$1" -o "$dir/$1"
+          }
+          start=$(date +%s)
+          fetch "$FIRST_FILE" &
+          first=$!
+          fetch "$SECOND_FILE" &
+          second=$!
+          status=0
+          wait "$first" || status=1
+          wait "$second" || status=1
+          [ "$status" = 0 ] || { echo "::error::a download failed"; exit 1; }
+          echo "downloaded in $(( $(date +%s) - start )) s"
+          [ "$(stat -c %s "$dir/$FIRST_FILE")" = "$FIRST_SIZE" ] || { echo "::error::$FIRST_FILE has the wrong size"; exit 1; }
+          [ "$(stat -c %s "$dir/$SECOND_FILE")" = "$SECOND_SIZE" ] || { echo "::error::$SECOND_FILE has the wrong size"; exit 1; }
+          echo "MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Verify the export's digests
+        shell: bash
+        run: |
+          set -eu
+          dir="$MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR"
+          ( sha256sum "$dir/$FIRST_FILE" | cut -d' ' -f1 > "$RUNNER_TEMP/first.sha256" ) &
+          ( sha256sum "$dir/$SECOND_FILE" | cut -d' ' -f1 > "$RUNNER_TEMP/second.sha256" ) &
+          wait
+          [ "$(cat "$RUNNER_TEMP/first.sha256")" = "$FIRST_SHA256" ] || { echo "::error::$FIRST_FILE sha256 mismatch"; exit 1; }
+          [ "$(cat "$RUNNER_TEMP/second.sha256")" = "$SECOND_SHA256" ] || { echo "::error::$SECOND_FILE sha256 mismatch"; exit 1; }
+      - name: Qwen3.8-Flash-Next IQ2_XS on the CUDA Provider
+        id: one-gpu
+        timeout-minutes: 180
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          # The step's own speed: no synchronization after each node (the
+          # last step of this job has one, for the phase attribution).
+          MAGNETAR_CUDA_SYNC_NODES: "0"
+          # Then Strata's protocol (strata_bench.py): short questions for the
+          # first token and decode, a prompt of about 4K tokens for prefill.
+          MAGNETAR_QWEN4EXP_STRATA: "1"
+          # The experts' arena: 5 GiB of the 7.9 that are free once the model
+          # is loaded. Runs 46794319303 (5 GiB) and 46801317183 (3 GiB) ran
+          # out of Device memory in a mixer because the allocation pool kept
+          # reserving memory it did not use (the trace below showed it: 9.4
+          # GiB reserved for 7.9 used); the pool now gives its idle memory
+          # back.
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
+          free -g | tee "$report/memory-before.txt"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Qwen3.8-Flash-Next IQ2_XS on both GPUs
+        # The same passes with the layers split across the two GPUs
+        # (`MAGNETAR_LAYER_PLACEMENT=balanced`), each caching the experts of
+        # its own: what the second GPU's memory is worth. Run whether or not
+        # the single-GPU passes finished.
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        timeout-minutes: 180
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "0"
+          MAGNETAR_CUDA_DEVICES: "0,1"
+          MAGNETAR_LAYER_PLACEMENT: balanced
+          # Then Strata's protocol (strata_bench.py): short questions for the
+          # first token and decode, a prompt of about 4K tokens for prefill.
+          MAGNETAR_QWEN4EXP_STRATA: "1"
+          # An arena of 6 GiB on each GPU (about 9.7 GiB are free on each
+          # once its half of the model is loaded).
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "6442450944"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report/two-gpus"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
+        # The phase attribution of the last pass with a node's time being its
+        # Device time (one synchronization per node).
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        timeout-minutes: 180
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "1"
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
+          MAGNETAR_CUDA_TRACE_MEMORY: "1"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report/synced"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: qwen4exp-cuda-${{ github.run_id }}
+          path: ${{ runner.temp }}/qwen4exp-report
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove the export
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/qwen4exp-export"

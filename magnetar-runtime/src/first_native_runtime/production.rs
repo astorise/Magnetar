@@ -862,13 +862,14 @@ pub fn load_production_model_instance_for_provider(
         architecture_implementation,
         ResourceAffinity::new(FallbackClass::Transparent).with_provider(provider_binding.clone()),
     )?;
-    stream_materialize_model_instance_weights_with_row_tables(
+    stream_materialize_model_instance_weights_with_tables(
         runtime,
         &instance,
         manifest.id.name.as_str(),
         &manifest.tensors,
         payload_source,
         &row_addressed_tables(manifest.architecture_config.as_ref()),
+        &expert_tables(manifest.architecture_config.as_ref()),
     )?;
     Ok(instance)
 }
@@ -891,6 +892,38 @@ pub fn row_addressed_tables(
         .enumerate()
         .filter(|(_, has_embedding)| **has_embedding)
         .map(|(layer, _)| format!("layers.{layer}.ple.table"))
+        .collect()
+}
+
+/// The tensors a model's artifact offers its Provider as expert tables
+/// instead of staging (`support-qwen38-flash-next`, design D11), with the
+/// number of experts each stacks: the gate, up and down projections of every
+/// layer's routed experts. A Provider that reads experts from tables, and a
+/// source that maps, keep them in the artifact; any other stages them whole.
+pub fn expert_tables(
+    config: Option<&crate::ModelArchitectureConfig>,
+) -> std::collections::BTreeMap<String, u64> {
+    let Some((config, moe)) = config.and_then(|config| {
+        config
+            .mixture_of_experts
+            .as_ref()
+            .map(|moe| (config, u64::from(moe.experts)))
+    }) else {
+        return std::collections::BTreeMap::new();
+    };
+    (0..config.num_hidden_layers as usize)
+        .filter(|layer| {
+            config
+                .moe_layers
+                .as_ref()
+                .is_none_or(|routed| routed.get(*layer).copied().unwrap_or(true))
+        })
+        .flat_map(|layer| {
+            ["gate", "up", "down"]
+                .into_iter()
+                .map(move |projection| format!("layers.{layer}.moe.experts_{projection}_proj"))
+        })
+        .map(|name| (name, moe))
         .collect()
 }
 
@@ -954,13 +987,14 @@ pub fn load_production_model_instance_segment_for_provider(
         architecture_implementation,
         ResourceAffinity::new(FallbackClass::Transparent).with_provider(provider_binding.clone()),
     )?;
-    stream_materialize_model_instance_weights_with_row_tables(
+    stream_materialize_model_instance_weights_with_tables(
         runtime,
         &instance,
         segment_manifest.id.name.as_str(),
         &segment_manifest.tensors,
         payload_source,
         &row_addressed_tables(segment_manifest.architecture_config.as_ref()),
+        &expert_tables(segment_manifest.architecture_config.as_ref()),
     )?;
     Ok(instance)
 }
@@ -1467,23 +1501,30 @@ pub(super) const LAYER_PLACEMENT_WEIGHT_SHARE: (u64, u64) = (85, 100);
 
 /// What [`apply_production_layer_placement`] places: each weight's
 /// resident bytes by layer, every layer reusing an earlier layer's K/V
-/// (`per-layer-kv-geometry`) kept on that layer's Device.
+/// (`per-layer-kv-geometry`) kept on that layer's Device. The tensors in
+/// `mapped_tables` (the experts a Provider reads from tables, [`expert_tables`],
+/// and the n-gram tables read by row, [`row_addressed_tables`]: both stay in
+/// the artifact) take no Device memory and are not counted.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) fn layer_placement_bytes(
     layer_count: u32,
     tensors: &[ModelTensorMetadata],
     layout: Option<&[crate::LayerSpec]>,
+    mapped_tables: &std::collections::BTreeMap<String, u64>,
 ) -> crate::layer_placement::LayerWeightBytes {
     let mut bytes = crate::layer_placement::LayerWeightBytes::from_weights(
         layer_count,
-        tensors.iter().map(|tensor| {
-            // What each weight occupies on its Device, not its checkpoint
-            // bytes: an F16 or a dequantized quantized weight is larger.
-            (
-                tensor.name.as_str(),
-                crate::model_loading::resident_weight_bytes(tensor),
-            )
-        }),
+        tensors
+            .iter()
+            .filter(|tensor| !mapped_tables.contains_key(&tensor.name))
+            .map(|tensor| {
+                // What each weight occupies on its Device, not its checkpoint
+                // bytes: an F16 or a dequantized quantized weight is larger.
+                (
+                    tensor.name.as_str(),
+                    crate::model_loading::resident_weight_bytes(tensor),
+                )
+            }),
     );
     if let Some(layout) = layout {
         bytes.keep_kv_sources_together(
@@ -1527,6 +1568,23 @@ pub(super) fn apply_production_layer_placement(
     else {
         return Ok(());
     };
+    let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
+    let execution = provider.execution_api().ok_or_else(|| {
+        failed("a multi-Device Provider exposes no execution API to place layers on".into())
+    })?;
+    // What stays in the artifact is not placed (`support-qwen38-flash-next`,
+    // D12): the experts a Provider reads from tables, and the n-gram tables
+    // read by row on the host (28.8 GB for the real export).
+    let mut mapped_tables = if execution.reads_expert_tables() {
+        expert_tables(manifest.architecture_config.as_ref())
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    mapped_tables.extend(
+        row_addressed_tables(manifest.architecture_config.as_ref())
+            .into_iter()
+            .map(|name| (name, 0)),
+    );
     let bytes = layer_placement_bytes(
         layer_count,
         &manifest.tensors,
@@ -1534,13 +1592,10 @@ pub(super) fn apply_production_layer_placement(
             .architecture_config
             .as_ref()
             .and_then(|config| config.layer_layout.as_deref()),
+        &mapped_tables,
     );
-    let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
     let placement = LayerPlacement::plan(&bytes, &devices, LayerPlacementPolicy::from_env())
         .map_err(|error| failed(format!("layer placement: {error}")))?;
-    let execution = provider.execution_api().ok_or_else(|| {
-        failed("a multi-Device Provider exposes no execution API to place layers on".into())
-    })?;
     execution
         .apply_layer_placement(&placement)
         .map_err(|error| failed(format!("layer placement: {error}")))

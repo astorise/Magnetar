@@ -1207,12 +1207,48 @@ fn layer_placement_keeps_kv_sharing_layers_with_their_source() {
     };
     // Layer 3 reuses layer 1's K/V.
     let layout = [layer(None), layer(None), layer(None), layer(Some(1))];
-    let bytes = layer_placement_bytes(4, &tensors, Some(&layout));
+    let none = std::collections::BTreeMap::new();
+    let bytes = layer_placement_bytes(4, &tensors, Some(&layout), &none);
     assert_eq!(bytes.layers, vec![16; 4]);
     assert_eq!((bytes.first, bytes.last), (16, 16));
     assert_eq!(bytes.joined, vec![false, false, true, true]);
-    let uniform = layer_placement_bytes(4, &tensors, None);
+    let uniform = layer_placement_bytes(4, &tensors, None, &none);
     assert!(uniform.joined.is_empty());
+}
+
+/// `support-qwen38-flash-next` D12: the experts a Provider reads from tables
+/// stay in the artifact, so the placement of layers across Devices counts
+/// what is resident (the layer's attention, mixer and shared weights), not
+/// the tens of gigabytes of its routed experts.
+#[test]
+fn layer_placement_does_not_count_the_expert_tables_a_provider_maps() {
+    let tensor = |name: &str, size: u64| ModelTensorMetadata {
+        name: name.into(),
+        shape: vec![size / 4],
+        storage_dtype: ModelDType::F32,
+        layout: None,
+        shard: None,
+        offset_bytes: Some(0),
+        size_bytes: Some(size),
+        quantization: None,
+        expected_compute_dtype: None,
+        digest: None,
+    };
+    let tensors = vec![
+        tensor("layers.0.input_norm", 16),
+        tensor("layers.0.moe.experts_gate_proj", 1 << 30),
+        tensor("layers.1.input_norm", 16),
+        tensor("layers.1.moe.experts_gate_proj", 1 << 30),
+    ];
+    let tables: std::collections::BTreeMap<String, u64> = [
+        ("layers.0.moe.experts_gate_proj".to_string(), 8),
+        ("layers.1.moe.experts_gate_proj".to_string(), 8),
+    ]
+    .into();
+    let staged = layer_placement_bytes(2, &tensors, None, &Default::default());
+    assert_eq!(staged.layers, vec![(1 << 30) + 16; 2]);
+    let mapped = layer_placement_bytes(2, &tensors, None, &tables);
+    assert_eq!(mapped.layers, vec![16; 2]);
 }
 
 /// A loaded artifact's graph session exposes actual inventory shapes and
@@ -1421,6 +1457,42 @@ fn the_row_addressed_tables_are_the_ngram_tables_of_the_declared_layers() {
             "layers.1.ple.table".to_string(),
             "layers.3.ple.table".to_string()
         ])
+    );
+}
+
+/// `support-qwen38-flash-next`, design D11: the tensors offered as expert
+/// tables are the three projections of the routed experts of every layer that
+/// has them, each with the number of experts it stacks.
+#[test]
+fn the_expert_tables_are_the_routed_experts_projections_of_the_moe_layers() {
+    assert!(expert_tables(None).is_empty());
+    let mut config = crate::ModelArchitectureConfig {
+        num_hidden_layers: 3,
+        ..Default::default()
+    };
+    assert!(expert_tables(Some(&config)).is_empty(), "a dense model");
+    config.mixture_of_experts = Some(crate::MixtureOfExpertsConfig {
+        experts: 8,
+        experts_per_token: 2,
+        expert_intermediate_size: 4,
+        shared_expert_intermediate_size: None,
+        normalize_top_k: true,
+    });
+    let every_layer = expert_tables(Some(&config));
+    assert_eq!(every_layer.len(), 9);
+    assert!(every_layer.values().all(|experts| *experts == 8));
+    assert!(every_layer.contains_key("layers.2.moe.experts_down_proj"));
+    config.moe_layers = Some(vec![false, true, false]);
+    assert_eq!(
+        expert_tables(Some(&config))
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            "layers.1.moe.experts_down_proj",
+            "layers.1.moe.experts_gate_proj",
+            "layers.1.moe.experts_up_proj"
+        ]
     );
 }
 

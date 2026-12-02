@@ -39,10 +39,14 @@ pub use encoder_ops::{
     affine_layernorm, affine_layernorm_epsilon, gelu_exact, slice_last, slice_last_attributes,
 };
 pub use gated_delta_mixer::{
-    GatedDeltaMixer, MixerOutputGate, ValueHeadOrder, gated_delta_mixer,
+    GatedDeltaMixer, MixerOutputGate, TaskRunner, ValueHeadOrder, gated_delta_mixer,
     gated_delta_mixer_from_attributes, gated_delta_mixer_from_projections,
+    gated_delta_mixer_from_projections_across, run_in_sequence,
 };
-pub use gated_residual::{GatedResidual, gated_residual, gated_residual_inject, repeat_features};
+pub use gated_residual::{
+    GatedResidual, gated_residual, gated_residual_activate, gated_residual_inject,
+    gated_residual_mix, gated_residual_normalize, gated_residual_write_weights, repeat_features,
+};
 pub use hyper_stream_operators::{
     HYPER_STREAM_OPERATORS, gated_residual_from_attributes, hyper_stream_operator,
     hyper_stream_output_shapes, ngram_embedding_from_attributes, ngram_ple_from_attributes,
@@ -52,7 +56,9 @@ pub use mamba2_mixer::{Mamba2Mixer, mamba2_mixer, mamba2_mixer_from_attributes};
 pub use mamba3_core::Geometry as Mamba3Mimo;
 pub use mamba3_mimo::{mamba3_mimo, mamba3_mimo_from_attributes};
 pub use mamba3_mixer::{Mamba3Mixer, mamba3_mixer, mamba3_mixer_from_attributes};
-pub use ngram_ple::{NgramEmbedding, NgramPle, ngram_embedding, ngram_ple};
+pub use ngram_ple::{
+    NgramEmbedding, NgramPle, ngram_embedding, ngram_ple, ngram_ple_from_projections,
+};
 pub use position_range::{position_range, position_range_offset, position_range_validate};
 pub use projected_differential_attention::{
     ProjectedDifferentialAttention, projected_differential_attention,

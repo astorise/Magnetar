@@ -79,3 +79,12 @@ optimized CPU Provider 4.5e-6, 1.9e-6, 2.6e-6, 1.8e-6 and 4.5e-6.
 
 It generates `26 59 57 9 57 57 8 31 6 37 20 59` (every step's top-two margin at least 0.0063, at step 3). On the Reference CPU Provider the largest logit difference is 1.8e-6, and 2.6e-6 on the optimized one, and the table read by row (464 row reads: 29 token runs of 16 heads) gives the same logits. Each convention matters: declaring the heads grouped, leaving the norms as stored or leaving the decay as `-exp(A_log)` each fails `a_qwen4exp_gguf_in_the_exports_conventions_matches_transformers`.
 
+## The same, with the experts block-quantized (`gguf_experts`)
+
+`gguf_experts/` holds `model.gguf` and its `reference.json` for the expert tables of design D11 (`support-qwen38-flash-next` task 4.1): the `gguf` bundle's forms with **16** routed experts (top 2) of width 64 instead of 4 of width 12, so that every expert matrix is a whole number of 32-value blocks along its input. `make_qwen4_exp_gguf.py --quantize-experts` writes `ffn_gate_exps` as `Q8_0` and `ffn_up_exps` and `ffn_down_exps` as `Q4_0` (the export uses `IQ2_S` and its kin, which `gguf-py` cannot encode) and then **rewrites the bundle's expert weights** as what those blocks decode to, so the reference must be made after the file:
+
+    python make_tiny_qwen4_exp.py bundle gguf_experts
+    python make_qwen4_exp_gguf.py bundle gguf_experts --quantize-experts
+    python qwen4_exp_reference_logits.py bundle 12 gguf_experts/reference.json 5 17 33 8 41 3 60 12 9 27 44 19 7 52 30 11 38 21
+
+It generates `62 29 45 15 39 8 3 6 6 42 24 39` (every step's top-two margin at least 0.0137, at step 6). The largest logit difference is 4.6e-6 on the Reference CPU Provider, which stages the experts, and 4.3e-6 on the optimized one, which reads them as tables: `a_qwen4exp_gguf_with_quantized_experts_matches_transformers` checks that its 12 expert tensors are mapped and none read whole, and that the experts read in the 12 steps total 649,600 bytes, no more than the chosen experts' 680,960 (every expert at every step: 3,440,640).
