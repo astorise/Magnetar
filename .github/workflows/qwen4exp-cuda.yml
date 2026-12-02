@@ -247,7 +247,11 @@ jobs:
           # 650 s on one GPU, 950 s on two, against 353 tokens/s): the
           # Kernels' time by name says where it goes.
           MAGNETAR_QWEN4EXP_STRATA: "all"
-          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
+          # 3 GiB of arena: the 4K-token prompt's activations (a few hundred
+          # MB each, in every layer) ran the Device out of memory at layer 36
+          # beside 5 GiB of it (run 46828870300); it chooses every expert
+          # anyway, so the hit rate is nothing to protect.
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
           MAGNETAR_CUDA_TRACE_MEMORY: "1"
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}

@@ -812,6 +812,8 @@ fn strata_protocol(
             Err(_) => {
                 let _ = writeln!(report, "| {title} | {tokens} | failed | | | {strata} |");
                 let _ = writeln!(report, "\n{}", cache_lines(&(rig.stats)()));
+                // What ran before it failed, node by node.
+                write_kernel_timings(report, &(rig.timings)(), 1);
                 let _ = writeln!(report, "- Device memory: {}", (rig.memory)());
                 write_report(report);
                 return;
