@@ -1,4 +1,4 @@
-package magnetar:model-component-graph@1.15.0;
+package magnetar:model-component-graph@1.16.0;
 
 /// Runtime-owned graph-builder Capability (`model-component-graph-contract`):
 /// a Model Component calls these operations to incrementally describe an
@@ -116,6 +116,22 @@ interface graph-builder {
   /// State is committed only with the accepted token/segment, atomically with
   /// related KV updates; a failure must preserve the previous generation.
   recurrent-output: func(resource-id: string, edge-id: string);
+
+  /// Declares a copy-based KV history as an ordinary Runtime-bound tensor,
+  /// not a Provider cache handle. `resource-id` must have been issued by
+  /// `kv-resource` in this graph; up to 8192 identities may be used. The
+  /// nonempty contiguous f32 shape has at least two dimensions and at most
+  /// 67,108,864 elements. At position zero its first dimension is one (an
+  /// ignored zero row); later it equals the exact number of previous tokens.
+  /// An input must be consumed and paired with one complete-history output.
+  /// Added in 1.16.0.
+  kv-history-input: func(resource-id: string, shape: tensor-shape) -> string;
+
+  /// Associates a produced, unaliased node output with the complete updated
+  /// history for an issued identity. Its dimensions after the first match the
+  /// input. The Runtime commits or discards it with the request's other KV and
+  /// recurrent state. This form does not provide paged or in-place KV access.
+  kv-history-output: func(resource-id: string, edge-id: string);
 
   /// Adds one graph node: `operator`/`family` name a portable Operator
   /// identity (never a Provider-specific Kernel name -- Requirement
