@@ -12,6 +12,7 @@ use crate::tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode};
 mod differential_attention;
 mod encoder_attention;
 mod encoder_ops;
+mod flatten_heads;
 mod gated_delta_core;
 mod gated_delta_mixer;
 mod gated_delta_mixer_core;
@@ -38,6 +39,7 @@ pub use encoder_attention::{
 pub use encoder_ops::{
     affine_layernorm, affine_layernorm_epsilon, gelu_exact, slice_last, slice_last_attributes,
 };
+pub use flatten_heads::{flatten_heads, flatten_heads_shape};
 pub use gated_delta_mixer::{
     GatedDeltaMixer, MixerOutputGate, TaskRunner, ValueHeadOrder, gated_delta_mixer,
     gated_delta_mixer_from_attributes, gated_delta_mixer_from_projections,
