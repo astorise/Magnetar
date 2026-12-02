@@ -1068,8 +1068,22 @@ fn component_decode_graph_can_be_built_at_a_later_history_position() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn production_generation_replans_component_owned_copy_histories() {
-    let bytes =
-        include_bytes!("../../../fixtures/components/kv-history-generation-probe.component.wasm");
+    exercise_component_owned_copy_histories(false);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn production_generation_replans_windowed_component_owned_histories() {
+    exercise_component_owned_copy_histories(true);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn exercise_component_owned_copy_histories(windowed: bool) {
+    let bytes: &[u8] = if windowed {
+        include_bytes!("../../../fixtures/components/windowed-kv-history-probe.component.wasm")
+    } else {
+        include_bytes!("../../../fixtures/components/kv-history-generation-probe.component.wasm")
+    };
     let digest = ComponentDigest::sha256(bytes);
     let manifest = include_str!(
         "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
@@ -1079,7 +1093,7 @@ fn production_generation_replans_component_owned_copy_histories() {
         &digest.value,
     )
     .replace("magnetar.qwen.real", "magnetar.history.generation-probe")
-    .replace("1.14.0", "1.16.0");
+    .replace("1.14.0", if windowed { "1.17.0" } else { "1.16.0" });
     register_inference_component_artifact(
         bytes.to_vec(),
         manifest.into_bytes(),
@@ -1236,7 +1250,7 @@ fn production_generation_replans_component_owned_copy_histories() {
         .collect();
     assert_eq!(generations, ["1", "1", "2", "3"]);
 
-    // A new session resets both fixed recurrent slots and growing history.
+    // A new session resets both fixed recurrent slots and copy-based history.
     // Chunking or right padding cannot be used for this copy-based graph.
     model.set_prefill_buckets(vec![4]);
     model.set_prefill_chunk(2);

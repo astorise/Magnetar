@@ -602,4 +602,21 @@ with an empty input history; the raw previous K/V state remains separate.
 Malformed positions, missing history, excessive shapes and unsupported
 providers fail closed. Existing projected attention semantics are unchanged.
 This operator is a bounded Reference CPU primitive, not a complete Olala
-Component, KV-history eviction protocol, checkpoint loading path or GPU claim.
+Component, checkpoint loading path or GPU claim.
+
+### Bounded copy-based KV history
+
+The additive `model-component-graph@1.17.0` graph-builder contract lets a
+Component request a finite number of preceding history rows per KV resource.
+The host validates the Component-declared capacity, session ownership and
+input/output shapes against the graph's absolute position and token count.
+Zero rows use one ignored row, including a zero-sized window. History remains
+a distinct resource from fixed recurrent state; their updates are committed
+or discarded together. Absolute position is tracked independently of retained
+rows, so a saturated window cannot make an old state appear current. Existing
+1.16 full-history Components keep their original contract.
+
+A small 1.17 Wasmtime decoder exercises generation beyond a three-row window,
+compares cached steps to full-prefix execution, and verifies reset and retry.
+Operator-level tests separately compare synthetic results with PyTorch. These
+tests do not qualify a complete Olala checkpoint or a GPU provider.

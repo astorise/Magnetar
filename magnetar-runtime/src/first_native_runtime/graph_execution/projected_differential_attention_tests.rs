@@ -596,8 +596,31 @@ fn projected_attention_keeps_raw_state_separate_from_kv_history() {
 /// Both the fixed raw-token state and the growing K/V history belong to the
 /// Runtime. The hand-built graph is experimental and generates positions
 /// from the invocation's actual offset instead of a caller-supplied tensor.
+fn compare_managed(output: &[HostTensor; 5], case: &Case, c: &Reference, bounded: bool) {
+    if !bounded {
+        compare(output, case, c);
+        return;
+    }
+    close(&output[0].data, &case.output, "windowed output");
+    close(&output[1].data, &case.raw_key, "windowed raw key");
+    close(&output[2].data, &case.raw_value, "windowed raw value");
+    let retained = case.end.min(c.window_left as usize);
+    let offset = (case.end - retained) * c.kv_heads * c.head_dim;
+    close(&output[3].data, &case.keys[offset..], "retained keys");
+    close(&output[4].data, &case.values[offset..], "retained values");
+}
+
 #[test]
 fn projected_attention_uses_runtime_managed_history_tensors() {
+    exercise_runtime_managed_attention(false);
+}
+
+#[test]
+fn windowed_attention_uses_runtime_managed_history_tensors() {
+    exercise_runtime_managed_attention(true);
+}
+
+fn exercise_runtime_managed_attention(bounded: bool) {
     let c = reference();
     let fixture = e2e_fixture().unwrap();
     let mut runtime = build_runtime_trusting_fixture(&fixture);
@@ -629,25 +652,73 @@ fn projected_attention_uses_runtime_managed_history_tensors() {
                 history: Option<&LayerKvMap>,
                 supply_history: bool| {
         let mut tensors = inputs(&c, case.start, case.end, None);
+        let past = if bounded {
+            case.start.min(c.window_left as usize)
+        } else {
+            case.start
+        };
         for tensor in &mut tensors[3..5] {
             *tensor = HostTensor::new(
-                [
-                    case.start.max(1) as u64,
-                    c.kv_heads as u64,
-                    c.head_dim as u64,
-                ],
-                vec![0.0; case.start.max(1) * c.kv_heads * c.head_dim],
+                [past.max(1) as u64, c.kv_heads as u64, c.head_dim as u64],
+                vec![0.0; past.max(1) * c.kv_heads * c.head_dim],
             )
             .unwrap();
         }
         let (mut graph, mut bindings) = make_graph(&c, case, &tensors);
+        let anchor = if bounded {
+            let old = TensorEdgeId::new("input.0");
+            let id = TensorEdgeId::new("input.hidden_states_in");
+            let mut edge = graph.edges.remove(&old).unwrap();
+            edge.id = id.clone();
+            edge.logical_tensor_id = id.as_str().into();
+            graph.edges.insert(id.clone(), edge);
+            for node in graph.nodes.values_mut() {
+                for input in &mut node.inputs {
+                    if *input == old {
+                        *input = id.clone();
+                    }
+                }
+            }
+            let value = bindings.remove(&old).unwrap();
+            bindings.insert(id.clone(), value);
+            let retained = (past + case.end - case.start)
+                .min(c.window_left as usize)
+                .max(1) as u64;
+            let node = graph
+                .nodes
+                .get_mut(&ExecutionNodeId::new("projected-attention"))
+                .unwrap();
+            node.operator = OperatorId::magnetar(
+                "windowed-projected-differential-attention",
+                1,
+                OperatorFamily::Attention,
+            );
+            node.attributes.insert(
+                "past_length".into(),
+                OperatorAttributeValue::Integer(past as i64),
+            );
+            for name in ["output.keys", "output.values"] {
+                graph
+                    .edges
+                    .get_mut(&TensorEdgeId::new(name))
+                    .unwrap()
+                    .descriptor = f32_tensor_descriptor_from_shape(&[
+                    retained,
+                    c.kv_heads as u64,
+                    c.head_dim as u64,
+                ]);
+            }
+            id
+        } else {
+            TensorEdgeId::new("input.0")
+        };
         bindings.remove(&TensorEdgeId::new("input.5"));
         graph = graph.with_node(
             ExecutionNode::new(
                 ExecutionNodeId::new("positions"),
                 OperatorId::magnetar("position-range", 1, OperatorFamily::Tensor),
             )
-            .with_input(TensorEdgeId::new("input.0"))
+            .with_input(anchor)
             .with_output(TensorEdgeId::new("input.5"))
             // The Runtime supplies the actual offset on every invocation.
             .with_attribute("position_offset", OperatorAttributeValue::Integer(0)),
@@ -678,8 +749,15 @@ fn projected_attention_uses_runtime_managed_history_tensors() {
             ("k", "input.3", "output.keys"),
             ("v", "input.4", "output.values"),
         ] {
+            let input_behavior = if bounded {
+                GraphKvCacheBehavior::WindowHistoryInput {
+                    max_history_rows: c.window_left as u64,
+                }
+            } else {
+                GraphKvCacheBehavior::HistoryInput
+            };
             for (edge, behavior) in [
-                (input, GraphKvCacheBehavior::HistoryInput),
+                (input, input_behavior),
                 (output, GraphKvCacheBehavior::Output),
             ] {
                 graph
@@ -771,7 +849,7 @@ fn projected_attention_uses_runtime_managed_history_tensors() {
     };
 
     let (first, pending) = step(&mut runtime, &cache, &c.chunks[0], None, false).unwrap();
-    compare(&first, &c.chunks[0], &c);
+    compare_managed(&first, &c.chunks[0], &c, bounded);
     assert!(step(&mut runtime, &cache, &c.chunks[0], None, false).is_err());
     assert!(step(&mut runtime, &other, &c.chunks[1], Some(&pending), false).is_err());
     assert!(step(&mut runtime, &cache, &c.chunks[1], None, false).is_err());
@@ -796,21 +874,35 @@ fn projected_attention_uses_runtime_managed_history_tensors() {
     );
     let (second, pending) =
         step(&mut runtime, &cache, &c.chunks[1], Some(&pending), false).unwrap();
-    compare(&second, &c.chunks[1], &c);
+    compare_managed(&second, &c.chunks[1], &c, bounded);
     let mut committed = commit(&mut runtime, &cache, &pending);
     let (isolated, _) = step(&mut runtime, &other, &c.chunks[0], None, false).unwrap();
-    compare(&isolated, &c.chunks[0], &c);
+    compare_managed(&isolated, &c.chunks[0], &c, bounded);
     runtime.release_kv_cache(&other).unwrap();
     assert!(step(&mut runtime, &other, &c.chunks[0], None, false).is_err());
     let (decoded, _) = step(&mut runtime, &cache, &c.chunks[2], Some(&committed), false).unwrap();
-    compare(&decoded, &c.chunks[2], &c);
+    compare_managed(&decoded, &c.chunks[2], &c, bounded);
     super::super::recurrent_state::discard_recurrent_state(&mut runtime, &executor, &cache);
     let (retry, pending) =
         step(&mut runtime, &cache, &c.chunks[2], Some(&committed), false).unwrap();
-    compare(&retry, &c.chunks[2], &c);
+    compare_managed(&retry, &c.chunks[2], &c, bounded);
     committed = commit(&mut runtime, &cache, &pending);
+    if bounded {
+        let mut stale = committed.clone();
+        stale.get_mut(&0).unwrap().history_position = Some((c.chunks[3].start - 1) as u64);
+        assert!(step(&mut runtime, &cache, &c.chunks[3], Some(&stale), false).is_err());
+        let mut wrong_mode = committed.clone();
+        wrong_mode
+            .get_mut(&0)
+            .unwrap()
+            .history_schema
+            .as_mut()
+            .unwrap()[0]
+            .2 = None;
+        assert!(step(&mut runtime, &cache, &c.chunks[3], Some(&wrong_mode), false).is_err());
+    }
     let (last, _) = step(&mut runtime, &cache, &c.chunks[3], Some(&committed), false).unwrap();
-    compare(&last, &c.chunks[3], &c);
+    compare_managed(&last, &c.chunks[3], &c, bounded);
     super::super::recurrent_state::release_recurrent_state(&mut runtime, &executor, &cache);
     super::super::recurrent_state::release_recurrent_state(&mut runtime, &executor, &other);
 }

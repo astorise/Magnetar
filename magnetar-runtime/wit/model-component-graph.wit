@@ -1,4 +1,4 @@
-package magnetar:model-component-graph@1.16.0;
+package magnetar:model-component-graph@1.17.0;
 
 /// Runtime-owned graph-builder Capability (`model-component-graph-contract`):
 /// a Model Component calls these operations to incrementally describe an
@@ -132,6 +132,39 @@ interface graph-builder {
   /// input. The Runtime commits or discards it with the request's other KV and
   /// recurrent state. This form does not provide paged or in-place KV access.
   kv-history-output: func(resource-id: string, edge-id: string);
+
+  /// Declares a copy-based, finite-window KV history input for a resource
+  /// issued by kv-resource. max-history-rows is the maximum distance to
+  /// a prior key. At the graph's absolute starting position, the first shape
+  /// dimension is max(1, min(position, max-history-rows)); when the valid
+  /// count is zero the single row is ignored. The shape has at least two
+  /// dimensions; trailing dimensions are fixed and nonzero. The contiguous
+  /// f32 tensor contains at most 67,108,864 elements. The Runtime binds the
+  /// last valid rows of the matching session, never a caller-provided history.
+  /// The identity count and pairing limits of kv-history-input also apply.
+  ///
+  /// The same logical identity has one stable max-history-rows and trailing
+  /// shape for its lifetime. Each input must be consumed and paired with one
+  /// windowed-kv-history-output. A resource cannot switch between windowed
+  /// and complete-history bindings within a session. Added in 1.17.0.
+  windowed-kv-history-input: func(
+    resource-id: string,
+    shape: tensor-shape,
+    max-history-rows: u64,
+  ) -> string;
+
+  /// Associates an unaliased node output with the next windowed history.
+  /// Its first dimension is
+  /// max(1, min(position + sequence-length, max-history-rows)), with the
+  /// same trailing dimensions as the input; position addition must not
+  /// overflow. It contains the last valid rows in chronological order, or an
+  /// ignored zero row when the valid count is zero. The output is staged and
+  /// committed or discarded
+  /// atomically with related recurrent and KV state. Reset starts an empty
+  /// session, and histories from another session or incompatible profile are
+  /// rejected. This copy-based form does not provide in-place or paged KV
+  /// access. Added in 1.17.0.
+  windowed-kv-history-output: func(resource-id: string, edge-id: string);
 
   /// Adds one graph node: `operator`/`family` name a portable Operator
   /// identity (never a Provider-specific Kernel name -- Requirement
