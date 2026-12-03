@@ -15,7 +15,7 @@ reference CPU Provider. The Component fixture SHA-256 is
 The test checks logits and state values with absolute tolerance `3e-5` and
 relative tolerance `2e-5`, as well as tensor shapes and a fresh session.
 It also builds history-aware prefill graphs from experimental Component commit
-`36c4797`, fixture SHA-256
+`b58cef181d446c3bd46c27157ca2d4dce592ebe5`, fixture SHA-256
 `b315cfe394438420a710068abb38c7be0dc67e19a72d89512be076d75907125b`, and
 executes the seven tokens in passes of two, one, two and two. It checks logits
 against the full upstream reference and states at the available boundaries,
@@ -23,8 +23,9 @@ before and after the three-row attention window saturates. The two layer
 segments are built and validated, not executed as a pipeline in this test.
 
 This is not a real checkpoint, a BF16 projection or a GPU qualification. The
-history-aware exports are a proposed contract, called directly by the test;
-the production prefill path does not yet use them.
+history-aware exports use the released 1.19 contract and are requested via the
+Runtime's explicit graph-building entry point; the production prefill path does
+not yet use them.
 
 Regenerate with PyTorch 2.15, einops 0.8.1 and the unmodified upstream file at
 revision `b40f8165ee2254c18601220e19842600c6d91794`, SHA-256

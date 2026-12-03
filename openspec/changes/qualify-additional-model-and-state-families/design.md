@@ -637,7 +637,7 @@ compares cached steps to full-prefix execution, and verifies reset and retry.
 Operator-level tests separately compare synthetic results with PyTorch. These
 tests do not qualify a complete Olala checkpoint or a GPU provider.
 
-### Proposed history-aware prefill graph production
+### History-aware prefill graph production
 
 The existing prefill exports accept a sequence length but no committed token
 count. A Component cannot use them to size finite-window history inputs or
@@ -646,7 +646,7 @@ chunk's graph would silently substitute an empty history; the Runtime therefore
 continues to use a full prefill for this profile until a continuation path is
 qualified.
 
-Design an additive, versioned Component export for a prefill graph with both
+The additive `model-component-graph@1.19.0` contract exports a prefill graph with both
 `sequence-length` and `cached-token-count`, plus its layer-segment counterpart.
 Existing export signatures and Components remain unchanged. A zero cached count
 must describe the same semantics as ordinary prefill. A nonzero count denotes
@@ -671,8 +671,11 @@ Before enabling this path, test old and new Component linking, full prefill
 against several differently sized chunks (including a partial last chunk),
 cached decode, reset, failed retry, segments and session isolation against an
 independent upstream reference. Include an unsaturated and saturated window,
-and reject an absent or mismatched history. This is a proposed contract design,
-not an implementation or a claim that the Olala checkpoint is qualified.
+and reject an absent or mismatched history. The explicit Runtime graph-building
+entry point now checks the requested phase, length, absolute position, context
+limit and history shapes; it does not bind or commit session state. The production
+prefill path does not yet use this entry point, and the Olala checkpoint is not
+qualified.
 
 ### Last-axis L2 normalization
 
