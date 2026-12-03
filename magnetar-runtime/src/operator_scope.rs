@@ -494,6 +494,7 @@ const FIRST_OPERATOR_SCOPE: &[OperatorScopeEntry] = &[
     first_decoder_optional("mamba3-mimo", OperatorFamily::LinearAlgebra),
     first_decoder_optional("mamba3-mixer", OperatorFamily::LinearAlgebra),
     first_decoder_optional("remainder-scalar", OperatorFamily::Tensor),
+    first_decoder_optional("add-scalar", OperatorFamily::Tensor),
     first_decoder_optional("token-shift", OperatorFamily::Tensor),
     first_decoder_optional("position-range", OperatorFamily::Tensor),
     first_decoder_optional("flatten-heads", OperatorFamily::Tensor),
