@@ -439,7 +439,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     );
     execution_runtime.release_kv_cache(&cache).unwrap();
 
-    // A proposed 1.19 Component can build each prefill pass for its actual
+    // A 1.19 Component can build each prefill pass for its actual
     // committed position. Keep the 1.18 Component above as a compatibility
     // check; this second artifact only exercises the experimental exports.
     let legacy_digest = digest.clone();
@@ -498,19 +498,38 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     }
     let cache = new_cache(&mut execution_runtime, "olala-hybrid-chunks");
     let mut history = None;
+    let mut previous_graph = None;
+    let mut chunk_plan = None;
     let mut start = 0;
-    for (pass, tokens) in [2_u64, 1, 2, 2].into_iter().enumerate() {
+    for tokens in [2_u64, 1, 2, 2] {
         let graph = build_history(tokens, start, None).unwrap();
-        let mut plan = prepare_first_native_plan_for_graph(
-            &execution_runtime,
-            &graph,
-            &instance,
-            revision,
-            tokens,
-            PreparedExecutionPlanGeneration::new(4 + pass as u64),
-            &provider,
-        )
-        .unwrap();
+        if let Some((previous, position, count)) = &previous_graph {
+            super::super::history_decode_planning::advance_first_native_history_prefill_plan(
+                &execution_runtime,
+                &instance,
+                previous,
+                *position,
+                *count,
+                &graph,
+                start,
+                tokens,
+                chunk_plan.as_mut().unwrap(),
+            )
+            .unwrap();
+        } else {
+            chunk_plan = Some(
+                prepare_first_native_plan_for_graph(
+                    &execution_runtime,
+                    &graph,
+                    &instance,
+                    revision,
+                    tokens,
+                    PreparedExecutionPlanGeneration::new(4),
+                    &provider,
+                )
+                .unwrap(),
+            );
+        }
         let end = start + tokens;
         let (_, outputs, pending, _) = execute_first_native_graph_materializing(
             &mut execution_runtime,
@@ -518,7 +537,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
             &instance,
             &cache,
             &graph,
-            &mut plan,
+            chunk_plan.as_mut().unwrap(),
             bindings(&reference.ids[start as usize..end as usize]),
             history.as_ref(),
             Some(start),
@@ -542,10 +561,283 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         if let Some(expected) = expected {
             compare_state(&graph, &outputs, &pending, expected);
         }
-        history = Some(commit(&mut execution_runtime, &cache, &pending));
+        // Each pass consumes the previous staged history, but no partial
+        // chunk is published to the session before the whole prefill succeeds.
+        if let Some(previous) = history.replace(pending) {
+            for (layer, old) in previous {
+                let next = &history.as_ref().unwrap()[&layer];
+                for (prior, current) in [(&old.k, &next.k), (&old.v, &next.v)] {
+                    if prior != current {
+                        release_pending_kv_resource(&mut execution_runtime, &executor, prior);
+                    }
+                }
+            }
+        }
+        let staged_cache = execution_runtime.kv_cache(&cache).unwrap();
+        assert!(staged_cache.layer_resources.is_empty());
+        assert!(staged_cache.recurrent_resources.is_empty());
+        previous_graph = Some((graph, start, tokens));
         start = end;
     }
+    let pending = history.unwrap();
+    let _committed = commit(&mut execution_runtime, &cache, &pending);
+    for state in pending.values() {
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.k);
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.v);
+    }
     execution_runtime.release_kv_cache(&cache).unwrap();
+
+    // A rejected continuation must leave the entire prefill attempt
+    // unpublished. Discard its staged state, then retry from position zero.
+    let cache = new_cache(&mut execution_runtime, "olala-hybrid-failed-chunks");
+    let first_graph = build_history(2, 0, None).unwrap();
+    let mut first_plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &first_graph,
+        &instance,
+        revision,
+        2,
+        PreparedExecutionPlanGeneration::new(20),
+        &provider,
+    )
+    .unwrap();
+    let (_, _, first_pending, _) = execute_first_native_graph_materializing(
+        &mut execution_runtime,
+        &execution_fixture,
+        &instance,
+        &cache,
+        &first_graph,
+        &mut first_plan,
+        bindings(&reference.ids[..2]),
+        None,
+        Some(0),
+        &mut Vec::new(),
+        MaterializedEdges::All,
+        None,
+        Some(KvStoreSpec::owned(64)),
+    )
+    .unwrap();
+    let staged_before = execution_runtime
+        .kv_cache(&cache)
+        .unwrap()
+        .pending_recurrent_resources
+        .clone();
+    assert!(!staged_before.is_empty());
+    let next_graph = build_history(1, 2, None).unwrap();
+    let mut next_plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &next_graph,
+        &instance,
+        revision,
+        1,
+        PreparedExecutionPlanGeneration::new(21),
+        &provider,
+    )
+    .unwrap();
+    assert!(
+        execute_first_native_graph_materializing(
+            &mut execution_runtime,
+            &execution_fixture,
+            &instance,
+            &cache,
+            &next_graph,
+            &mut next_plan,
+            bindings(&reference.ids[2..3]),
+            Some(&first_pending),
+            Some(3),
+            &mut Vec::new(),
+            MaterializedEdges::All,
+            None,
+            Some(KvStoreSpec::owned(64)),
+        )
+        .is_err()
+    );
+    let failed = execution_runtime.kv_cache(&cache).unwrap();
+    assert!(failed.layer_resources.is_empty());
+    assert!(failed.recurrent_resources.is_empty());
+    assert_eq!(failed.pending_recurrent_resources, staged_before);
+
+    // Force a failure in a real operator after earlier nodes have run. The
+    // staged boundary from the first chunk must remain available for discard.
+    let prior_key = executor.read_tensor(&first_pending[&1].k).unwrap();
+    let prior_value = executor.read_tensor(&first_pending[&1].v).unwrap();
+    let prior_recurrent: BTreeMap<_, _> = staged_before
+        .iter()
+        .map(|(name, binding)| {
+            (
+                name.clone(),
+                executor.read_tensor(&binding.resource).unwrap(),
+            )
+        })
+        .collect();
+    let mut invalid_inputs = bindings(&reference.ids[2..3]);
+    invalid_inputs
+        .get_mut(&TensorEdgeId::new("weight.layers.0.geodesic_mixer.scale"))
+        .unwrap()
+        .data[0] = f32::NAN;
+    let mut events = Vec::new();
+    assert!(
+        execute_first_native_graph_namespaced(
+            &mut execution_runtime,
+            &execution_fixture,
+            &instance,
+            &cache,
+            &next_graph,
+            &mut next_plan,
+            invalid_inputs,
+            Some(&first_pending),
+            Some(2),
+            &mut events,
+            MaterializedEdges::All,
+            None,
+            Some(KvStoreSpec::owned(64)),
+            None,
+            true,
+        )
+        .is_err()
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == InferenceApiObservationKind::TensorResourceProduced)
+    );
+    let failed = execution_runtime.kv_cache(&cache).unwrap();
+    assert!(failed.layer_resources.is_empty());
+    assert!(failed.recurrent_resources.is_empty());
+    assert_eq!(failed.pending_recurrent_resources, staged_before);
+    assert_eq!(
+        executor.read_tensor(&first_pending[&1].k).unwrap(),
+        prior_key
+    );
+    assert_eq!(
+        executor.read_tensor(&first_pending[&1].v).unwrap(),
+        prior_value
+    );
+    for (name, binding) in &failed.pending_recurrent_resources {
+        assert_eq!(
+            executor.read_tensor(&binding.resource).unwrap(),
+            prior_recurrent[name]
+        );
+    }
+    for state in first_pending.values() {
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.k);
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.v);
+    }
+    super::super::recurrent_state::discard_recurrent_state(
+        &mut execution_runtime,
+        &executor,
+        &cache,
+    );
+    assert!(
+        execution_runtime
+            .kv_cache(&cache)
+            .unwrap()
+            .pending_recurrent_resources
+            .is_empty()
+    );
+    let (_, retried, pending, _) = execute_first_native_graph_materializing(
+        &mut execution_runtime,
+        &execution_fixture,
+        &instance,
+        &cache,
+        &first_graph,
+        &mut first_plan,
+        bindings(&reference.ids[..2]),
+        None,
+        Some(0),
+        &mut Vec::new(),
+        MaterializedEdges::All,
+        None,
+        Some(KvStoreSpec::owned(64)),
+    )
+    .unwrap();
+    close(
+        &retried[&TensorEdgeId::new("logits")].data,
+        &reference.full.data[..22],
+        "retry logits",
+    );
+    for state in pending.values() {
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.k);
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.v);
+    }
+    super::super::recurrent_state::discard_recurrent_state(
+        &mut execution_runtime,
+        &executor,
+        &cache,
+    );
+    execution_runtime.release_kv_cache(&cache).unwrap();
+
+    // Load the same synthetic f32 tensors through the production-shaped
+    // Model Artifact path, then compare the first generated logits to the
+    // independent full-prefill reference. This does not load a checkpoint.
+    let (mut production, _) = super::super::tests::production_shaped_canonical_fixture();
+    production.config = first_native_model_config_from_architecture_config(
+        &config,
+        64,
+        production.manifest.architecture.family.clone(),
+    );
+    production.manifest.architecture_config = Some(config.clone());
+    let template = production.manifest.tensors[0].clone();
+    let mut offset = 0;
+    let mut bytes_by_name = BTreeMap::new();
+    production.manifest.tensors = reference
+        .weights
+        .iter()
+        .map(|(name, value)| {
+            let bytes: Vec<u8> = value.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut tensor = template.clone();
+            tensor.name = name.clone();
+            tensor.shape = value.shape.clone();
+            tensor.offset_bytes = Some(offset);
+            tensor.size_bytes = Some(bytes.len() as u64);
+            tensor.digest = Some(ModelDigest::sha256(&bytes));
+            offset += bytes.len() as u64;
+            bytes_by_name.insert(name.clone(), bytes);
+            tensor
+        })
+        .collect();
+    let mut tokenizer = production.tokenizer.metadata().clone();
+    tokenizer.vocabulary_size = 11;
+    tokenizer.token_id_range = TokenIdRange::new(0, 10);
+    tokenizer
+        .special_tokens
+        .retain(|token| token.kind == SpecialTokenKind::Eos);
+    tokenizer.added_token_count = 1;
+    production.tokenizer = FixtureTokenizer::new(tokenizer);
+    let payload = super::super::tests::ProductionIntegrationPayloadSource { bytes_by_name };
+    let trust =
+        ModelTrustStore::default().trust_digest(production.manifest.id.digest.value.clone());
+    let mut model = ProductionLoadedModel::load_with_component(
+        production,
+        &payload,
+        trust,
+        Arc::new(ReferenceCpuProvider::new()),
+        Some(legacy_digest),
+    )
+    .unwrap();
+    model.set_prefill_buckets(Vec::new());
+    model.set_prefill_chunk(0);
+    let mut logits = Vec::new();
+    model
+        .generate_streaming_with_logits(
+            ProductionGenerationRequest {
+                prompt: PromptInput::TokenIds(reference.ids.clone()),
+                parameters: GenerationParameters::greedy(),
+                stop_conditions: StopConditions::default(),
+                max_new_tokens: Some(1),
+                max_generation_millis: None,
+            },
+            None,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+            &mut |step| logits.push(step.to_vec()),
+        )
+        .unwrap();
+    assert_eq!(logits.len(), 1);
+    close(
+        &logits[0],
+        &reference.full.data[6 * 11..7 * 11],
+        "production prefill logits",
+    );
 
     weights.remove("layers.1.attention.gate_proj");
     assert!(build(weights, 3).is_err());
