@@ -636,6 +636,69 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     assert!(failed.layer_resources.is_empty());
     assert!(failed.recurrent_resources.is_empty());
     assert_eq!(failed.pending_recurrent_resources, staged_before);
+
+    // Force a failure in a real operator after earlier nodes have run. The
+    // staged boundary from the first chunk must remain available for discard.
+    let prior_key = executor.read_tensor(&first_pending[&1].k).unwrap();
+    let prior_value = executor.read_tensor(&first_pending[&1].v).unwrap();
+    let prior_recurrent: BTreeMap<_, _> = staged_before
+        .iter()
+        .map(|(name, binding)| {
+            (
+                name.clone(),
+                executor.read_tensor(&binding.resource).unwrap(),
+            )
+        })
+        .collect();
+    let mut invalid_inputs = bindings(&reference.ids[2..3]);
+    invalid_inputs
+        .get_mut(&TensorEdgeId::new("weight.layers.0.geodesic_mixer.scale"))
+        .unwrap()
+        .data[0] = f32::NAN;
+    let mut events = Vec::new();
+    assert!(
+        execute_first_native_graph_namespaced(
+            &mut execution_runtime,
+            &execution_fixture,
+            &instance,
+            &cache,
+            &next_graph,
+            &mut next_plan,
+            invalid_inputs,
+            Some(&first_pending),
+            Some(2),
+            &mut events,
+            MaterializedEdges::All,
+            None,
+            Some(KvStoreSpec::owned(64)),
+            None,
+            true,
+        )
+        .is_err()
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == InferenceApiObservationKind::TensorResourceProduced)
+    );
+    let failed = execution_runtime.kv_cache(&cache).unwrap();
+    assert!(failed.layer_resources.is_empty());
+    assert!(failed.recurrent_resources.is_empty());
+    assert_eq!(failed.pending_recurrent_resources, staged_before);
+    assert_eq!(
+        executor.read_tensor(&first_pending[&1].k).unwrap(),
+        prior_key
+    );
+    assert_eq!(
+        executor.read_tensor(&first_pending[&1].v).unwrap(),
+        prior_value
+    );
+    for (name, binding) in &failed.pending_recurrent_resources {
+        assert_eq!(
+            executor.read_tensor(&binding.resource).unwrap(),
+            prior_recurrent[name]
+        );
+    }
     for state in first_pending.values() {
         release_pending_kv_resource(&mut execution_runtime, &executor, &state.k);
         release_pending_kv_resource(&mut execution_runtime, &executor, &state.v);
