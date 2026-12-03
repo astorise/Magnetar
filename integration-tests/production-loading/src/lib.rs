@@ -55,6 +55,8 @@ mod tests_nemotron_profile;
 #[cfg(test)]
 mod tests_olala_attention_checkpoint;
 #[cfg(test)]
+mod tests_olala_loader_graph;
+#[cfg(test)]
 mod tests_olala_loader_profile;
 #[cfg(test)]
 mod tests_olala_mamba3_profile;
