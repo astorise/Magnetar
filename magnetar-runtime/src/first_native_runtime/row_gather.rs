@@ -245,7 +245,7 @@ impl RowGather {
             .ok_or_else(|| InferenceApiError::GraphPlanningFailed {
                 reason: format!("graph node '{node}' reads no row table this step"),
             })?;
-        let ids = (0..rows.rows.len()).map(|index| index as f32).collect();
+        let ids: Vec<f32> = (0..rows.rows.len()).map(|index| index as f32).collect();
         HostTensor::new([rows.rows.len() as u64], ids).map_err(runtime_generation_failed)
     }
 }
