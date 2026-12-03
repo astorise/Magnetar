@@ -1,0 +1,444 @@
+//! Experimental Olala graph production through the real Component engine.
+
+use super::*;
+use std::collections::BTreeMap;
+
+#[derive(serde::Deserialize)]
+struct ReferenceTensor {
+    shape: Vec<u64>,
+    data: Vec<f32>,
+}
+
+#[derive(serde::Deserialize)]
+struct Reference {
+    ids: Vec<u32>,
+    weights: BTreeMap<String, ReferenceTensor>,
+    prefix: ReferenceTensor,
+    prefix_state: BTreeMap<String, ReferenceTensor>,
+    full: ReferenceTensor,
+    full_state: BTreeMap<String, ReferenceTensor>,
+    steps: Vec<BTreeMap<String, ReferenceTensor>>,
+}
+
+fn close(actual: &[f32], expected: &[f32], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}");
+    for (index, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (a - b).abs() <= 3e-5 + 2e-5 * b.abs(),
+            "{label}[{index}]: {a} != {b}"
+        );
+    }
+}
+
+#[test]
+fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
+    let bytes = include_bytes!("../../../fixtures/components/olala-hybrid.component.wasm");
+    let digest = ComponentDigest::sha256(bytes);
+    let manifest = include_str!(
+        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+    )
+    .replace(
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        &digest.value,
+    )
+    .replace("magnetar.qwen.real", "magnetar.olala.hybrid-test")
+    .replace("qwen-model-component", "olala-model-component")
+    .replace("1.14.0", "1.18.0");
+    register_inference_component_artifact(
+        bytes.to_vec(),
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    )
+    .unwrap();
+
+    let fixture = e2e_fixture().unwrap();
+    let mut config = architecture_config_from_first_native_model_config(&fixture.config);
+    config.hidden_size = 4;
+    config.intermediate_size = 4;
+    config.num_hidden_layers = 2;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 1;
+    config.head_dim = 2;
+    config.vocab_size = 11;
+    config.rope_theta = 0.0;
+    config.rope_layers = Some(vec![false; 2]);
+    config.hidden_activation = Some("relu_squared".into());
+    config.tie_word_embeddings = false;
+    config.attention_bias = false;
+    config.mixture_of_experts = Some(crate::MixtureOfExpertsConfig {
+        experts: 4,
+        experts_per_token: 2,
+        expert_intermediate_size: 4,
+        shared_expert_intermediate_size: Some(6),
+        normalize_top_k: true,
+    });
+    config.expert_routing = Some(crate::ExpertRoutingConfig {
+        scoring: crate::ExpertScoring::Sigmoid,
+        groups: None,
+        routed_scaling_factor: 2.45,
+        selection_bias: true,
+        normalization: Some(crate::ExpertNormalization::MultipleExperts),
+        shared_expert_gated: false,
+    });
+    config.decoder_extensions.geodesic_hybrid = Some(crate::GeodesicHybridConfig {
+        layers: vec![
+            crate::GeodesicHybridMixer::Mamba3,
+            crate::GeodesicHybridMixer::DifferentialTpa,
+        ],
+        mamba3: crate::Mamba3MixerConfig {
+            heads: 4,
+            head_dim: 2,
+            groups: 1,
+            rank: 2,
+            state_dim: 4,
+            angles: 1,
+            epsilon: 1e-6,
+            decay_floor: 1e-4,
+            zero_centered_norm: true,
+        },
+        attention: crate::DifferentialTpaConfig {
+            query_heads: 4,
+            signal_heads: 3,
+            kv_heads: 1,
+            head_dim: 2,
+            rank: 2,
+            epsilon: 1e-6,
+            zero_centered_norm: true,
+            score_scale: 0.5,
+            softcap: 1.4,
+            window_left: 3,
+            round_bfloat16: true,
+        },
+        attention_gate: Some(crate::DifferentialOutputGate {
+            activation: crate::DifferentialGateActivation::Silu,
+            offset: 1.15,
+        }),
+        routed_input_size: 3,
+        embedding_l2_epsilon: 1e-12,
+        max_positions: 64,
+    });
+    config.validate().unwrap();
+
+    let mut weights = BTreeMap::from([
+        ("token_embedding".to_string(), vec![11, 4]),
+        ("lm_head".to_string(), vec![4, 11]),
+    ]);
+    let mut add = |layer: u64, name: &str, dimensions: &[u64]| {
+        weights.insert(format!("layers.{layer}.{name}"), dimensions.to_vec());
+    };
+    for (name, dimensions) in [
+        ("mamba3.in_proj", vec![4, 28]),
+        ("mamba3.in_proj_dyn", vec![4, 17]),
+        ("mamba3.dt_bias", vec![4]),
+        ("mamba3.b_norm", vec![4]),
+        ("mamba3.c_norm", vec![4]),
+        ("mamba3.q_bias", vec![2, 4, 4]),
+        ("mamba3.k_bias", vec![2, 4, 4]),
+        ("mamba3.x_proj", vec![2, 4, 2]),
+        ("mamba3.z_proj", vec![2, 4, 2]),
+        ("mamba3.out_proj", vec![2, 4, 2]),
+        ("mamba3.skip", vec![4]),
+        ("mixer_proj", vec![8, 4]),
+    ] {
+        add(0, name, &dimensions);
+    }
+    for (name, dimensions) in [
+        ("attention.query", vec![4, 8]),
+        ("attention.a_key", vec![4, 2]),
+        ("attention.b_key", vec![4, 4]),
+        ("attention.a_value", vec![4, 2]),
+        ("attention.b_value", vec![4, 4]),
+        ("attention.shift_key", vec![4, 1]),
+        ("attention.shift_value", vec![4, 1]),
+        ("attention.lambda", vec![4, 1]),
+        ("attention.q_norm", vec![2]),
+        ("attention.k_norm", vec![2]),
+        ("attention.softmax_scaler", vec![4]),
+        ("attention.gate_proj", vec![4, 6]),
+        ("mixer_proj", vec![6, 4]),
+    ] {
+        add(1, name, &dimensions);
+    }
+    for layer in 0..2 {
+        for (name, dimensions) in [
+            ("geodesic_mixer.scale", vec![1]),
+            ("geodesic_mixer.bias", vec![1]),
+            ("geodesic_mlp.scale", vec![1]),
+            ("geodesic_mlp.bias", vec![1]),
+            ("moe.router", vec![4, 4]),
+            ("moe.routed_down", vec![4, 3]),
+            ("moe.experts_in", vec![3, 16]),
+            ("moe.experts_out", vec![4, 12]),
+            ("moe.selection_bias", vec![4]),
+            ("moe.routed_up", vec![3, 4]),
+            ("moe.shared.in", vec![4, 6]),
+            ("moe.shared.out", vec![6, 4]),
+        ] {
+            add(layer, name, &dimensions);
+        }
+    }
+    let runtime = named_component_runtime(&digest).unwrap();
+    let build = |inventory: BTreeMap<String, Vec<u64>>, tokens| {
+        build_first_native_graphs_with_runtime(
+            &runtime.manager,
+            &runtime.capability,
+            &runtime.model_config_capability,
+            runtime.definition,
+            &config,
+            inventory,
+            &fixture.identity,
+            tokens,
+        )
+    };
+    let (graphs, _, _) = build(weights.clone(), 3).unwrap();
+    for graph in [&graphs.prefill, &graphs.decode] {
+        graph.validate(&initial_operator_catalog()).unwrap();
+        for operator in [
+            "l2-normalize",
+            "mamba3-mixer",
+            "windowed-projected-differential-attention",
+            "add-scalar",
+            "geodesic-residual",
+            "moe-experts",
+        ] {
+            assert!(
+                graph
+                    .nodes
+                    .values()
+                    .any(|node| node.operator.name() == operator),
+                "{operator}"
+            );
+        }
+    }
+    let reference: Reference = serde_json::from_str(include_str!(
+        "../../../fixtures/olala-hybrid-reference.json"
+    ))
+    .unwrap();
+    assert_eq!(weights.len(), reference.weights.len());
+    for (name, tensor) in &reference.weights {
+        assert_eq!(weights.get(name), Some(&tensor.shape), "{name}");
+    }
+    let mut execution_fixture = fixture.clone();
+    execution_fixture.config.architecture =
+        first_native_architecture_metadata(4, 2, 4, 1, 2, 4, 11, 64);
+    let mut execution_runtime = build_runtime_trusting_fixture(&fixture);
+    let (instance, _) = load_fixture_instance(&fixture, &mut execution_runtime).unwrap();
+    let revision = require_ready_first_native_instance(&execution_runtime, &instance)
+        .unwrap()
+        .status()
+        .mutation_version;
+    let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    let executor = resolve_kernel_execution_provider(&execution_runtime, &provider).unwrap();
+    let new_cache = |runtime: &mut Runtime, name: &str| {
+        runtime
+            .create_kv_cache(KvCache::new(
+                KvCacheId::new(name).unwrap(),
+                KvCacheScope::Session,
+                KvCacheCompatibility::new(
+                    GenerationModelReference::ModelInstance(instance.clone()),
+                    TokenizerId::new("tokenizer").unwrap(),
+                ),
+                KvCacheLayoutMetadata::contiguous(2, 1, 2, 64, ComputeDType::Float32),
+            ))
+            .unwrap()
+    };
+    let bindings = |ids: &[u32]| {
+        let mut result: BTreeMap<_, _> = reference
+            .weights
+            .iter()
+            .map(|(name, tensor)| {
+                (
+                    TensorEdgeId::new(format!("weight.{name}")),
+                    HostTensor::new(tensor.shape.clone(), tensor.data.clone()).unwrap(),
+                )
+            })
+            .collect();
+        result.insert(
+            TensorEdgeId::new("input.token_ids"),
+            HostTensor::new(
+                [ids.len() as u64],
+                ids.iter().map(|&id| id as f32).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        result
+    };
+    let compare_state = |graph: &ExecutionGraph,
+                         outputs: &BTreeMap<TensorEdgeId, HostTensor>,
+                         pending: &LayerKvMap,
+                         expected: &BTreeMap<String, ReferenceTensor>| {
+        for (layer, slot, name) in [
+            (0, "angle", "mamba.angle"),
+            (0, "ssm", "mamba.ssm"),
+            (0, "key", "mamba.key"),
+            (0, "input", "mamba.input"),
+            (1, "raw-key", "attention.raw-key"),
+            (1, "raw-value", "attention.raw-value"),
+        ] {
+            let (edge, _) = graph
+                .edges
+                .iter()
+                .find(|(_, edge)| {
+                    edge.recurrent_state.as_ref().is_some_and(|state| {
+                        state.layer == layer
+                            && state.slot == slot
+                            && state.behavior == GraphRecurrentStateBehavior::Output
+                    })
+                })
+                .unwrap();
+            assert_eq!(outputs[edge].shape, expected[name].shape, "{name}");
+            close(&outputs[edge].data, &expected[name].data, name);
+        }
+        for (name, resource) in [
+            ("attention.keys", &pending[&1].k),
+            ("attention.values", &pending[&1].v),
+        ] {
+            let actual = executor.read_tensor(resource).unwrap();
+            assert_eq!(actual.shape, expected[name].shape, "{name}");
+            close(&actual.data, &expected[name].data, name);
+        }
+    };
+    let commit = |runtime: &mut Runtime, cache: &KvCacheId, pending: &LayerKvMap| {
+        let mut transaction = KvUpdateTransaction {
+            provider_binding: provider.clone(),
+            executor: executor.clone(),
+            promoted: Vec::new(),
+        };
+        for (&layer, state) in pending {
+            transaction
+                .promote_layer(runtime, cache, layer, state)
+                .unwrap();
+        }
+        transaction.commit(runtime, cache).unwrap()
+    };
+
+    let cache = new_cache(&mut execution_runtime, "olala-hybrid-prefix");
+    let mut plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &graphs.prefill,
+        &instance,
+        revision,
+        3,
+        PreparedExecutionPlanGeneration::new(1),
+        &provider,
+    )
+    .unwrap();
+    let (_, outputs, pending, _) = execute_first_native_graph_materializing(
+        &mut execution_runtime,
+        &execution_fixture,
+        &instance,
+        &cache,
+        &graphs.prefill,
+        &mut plan,
+        bindings(&reference.ids[..3]),
+        None,
+        Some(0),
+        &mut Vec::new(),
+        MaterializedEdges::All,
+        None,
+        Some(KvStoreSpec::owned(64)),
+    )
+    .unwrap();
+    assert_eq!(
+        outputs[&TensorEdgeId::new("logits")].shape,
+        reference.prefix.shape
+    );
+    close(
+        &outputs[&TensorEdgeId::new("logits")].data,
+        &reference.prefix.data,
+        "prefix logits",
+    );
+    compare_state(&graphs.prefill, &outputs, &pending, &reference.prefix_state);
+    let mut history = commit(&mut execution_runtime, &cache, &pending);
+    let mut decode_plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &graphs.decode,
+        &instance,
+        revision,
+        1,
+        PreparedExecutionPlanGeneration::new(2),
+        &provider,
+    )
+    .unwrap();
+    // At position three the history window is full, so its graph can be
+    // reused while the Runtime supplies the actual absolute position.
+    for (index, expected) in reference.steps.iter().enumerate() {
+        let position = index + 3;
+        let (_, outputs, pending, _) = execute_first_native_graph_materializing(
+            &mut execution_runtime,
+            &execution_fixture,
+            &instance,
+            &cache,
+            &graphs.decode,
+            &mut decode_plan,
+            bindings(&reference.ids[position..position + 1]),
+            Some(&history),
+            Some(position as u64),
+            &mut Vec::new(),
+            MaterializedEdges::All,
+            None,
+            Some(KvStoreSpec::owned(64)),
+        )
+        .unwrap();
+        assert_eq!(
+            outputs[&TensorEdgeId::new("logits")].shape,
+            expected["logits"].shape
+        );
+        close(
+            &outputs[&TensorEdgeId::new("logits")].data,
+            &expected["logits"].data,
+            "decode logits",
+        );
+        compare_state(&graphs.decode, &outputs, &pending, expected);
+        history = commit(&mut execution_runtime, &cache, &pending);
+    }
+    execution_runtime.release_kv_cache(&cache).unwrap();
+
+    let cache = new_cache(&mut execution_runtime, "olala-hybrid-full");
+    let (full_graphs, _, _) = build(weights.clone(), 7).unwrap();
+    let mut full_plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &full_graphs.prefill,
+        &instance,
+        revision,
+        7,
+        PreparedExecutionPlanGeneration::new(3),
+        &provider,
+    )
+    .unwrap();
+    let (_, outputs, pending, _) = execute_first_native_graph_materializing(
+        &mut execution_runtime,
+        &execution_fixture,
+        &instance,
+        &cache,
+        &full_graphs.prefill,
+        &mut full_plan,
+        bindings(&reference.ids),
+        None,
+        Some(0),
+        &mut Vec::new(),
+        MaterializedEdges::All,
+        None,
+        Some(KvStoreSpec::owned(64)),
+    )
+    .unwrap();
+    assert_eq!(
+        outputs[&TensorEdgeId::new("logits")].shape,
+        reference.full.shape
+    );
+    close(
+        &outputs[&TensorEdgeId::new("logits")].data,
+        &reference.full.data,
+        "full prefill logits",
+    );
+    compare_state(
+        &full_graphs.prefill,
+        &outputs,
+        &pending,
+        &reference.full_state,
+    );
+    execution_runtime.release_kv_cache(&cache).unwrap();
+
+    weights.remove("layers.1.attention.gate_proj");
+    assert!(build(weights, 3).is_err());
+}
