@@ -801,6 +801,113 @@ fn register_inference_component_artifact_enforces_trust_is_idempotent_and_matche
     .to_string();
     assert!(error.contains("mamba2-hybrid"), "{error}");
 
+    // The same old Component must also refuse a declared 1.18 geodesic form
+    // and its explicit expert counts, even when it can build a trivial graph.
+    let mut geodesic = architecture_config_from_first_native_model_config(&fixture.config);
+    geodesic.num_key_value_heads = 1;
+    geodesic.attention_bias = false;
+    geodesic.mixture_of_experts = Some(crate::MixtureOfExpertsConfig {
+        experts: 2,
+        experts_per_token: 1,
+        expert_intermediate_size: 4,
+        shared_expert_intermediate_size: None,
+        normalize_top_k: false,
+    });
+    geodesic.expert_routing = Some(crate::ExpertRoutingConfig {
+        scoring: crate::ExpertScoring::Sigmoid,
+        groups: None,
+        routed_scaling_factor: 1.0,
+        selection_bias: false,
+        normalization: Some(crate::ExpertNormalization::Never),
+        shared_expert_gated: false,
+    });
+    geodesic.decoder_extensions.geodesic_hybrid = Some(crate::GeodesicHybridConfig {
+        layers: vec![crate::GeodesicHybridMixer::Mamba3],
+        mamba3: crate::Mamba3MixerConfig {
+            heads: 2,
+            head_dim: 4,
+            groups: 1,
+            rank: 1,
+            state_dim: 4,
+            angles: 1,
+            epsilon: 1e-5,
+            decay_floor: 1e-4,
+            zero_centered_norm: false,
+        },
+        attention: crate::DifferentialTpaConfig {
+            query_heads: 2,
+            signal_heads: 1,
+            kv_heads: 1,
+            head_dim: 2,
+            rank: 1,
+            epsilon: 1e-5,
+            zero_centered_norm: false,
+            score_scale: 0.5,
+            softcap: 0.0,
+            window_left: 2,
+            round_bfloat16: false,
+        },
+        attention_gate: None,
+        routed_input_size: 2,
+        embedding_l2_epsilon: 1e-5,
+        max_positions: 32,
+    });
+    geodesic.validate().unwrap();
+    let error = build_first_native_graphs_from_named_component(
+        &synthetic_digest,
+        &geodesic,
+        &fixture.identity,
+        prompt_token_count,
+    )
+    .map(|_| ())
+    .expect_err("an older Component must not ignore a geodesic hybrid")
+    .to_string();
+    assert!(error.contains("geodesic-hybrid"), "{error}");
+    assert!(error.contains("mixture-of-experts"), "{error}");
+
+    // A real 1.18 Component can read and validate the same configuration.
+    // It is synthetic and deliberately constructs no hybrid decoder layers.
+    let geodesic_bytes =
+        include_bytes!("../../../fixtures/components/geodesic-hybrid-graph-probe.component.wasm");
+    let geodesic_digest = ComponentDigest::sha256(geodesic_bytes);
+    let geodesic_manifest = include_str!(
+        "../../../fixtures/components/synthetic-minimal.component.wasm.magnetar-component.yaml"
+    )
+    .replace(
+        "sha256:d2f51fb85cf7a33edadc3adcdd8bc7c37f2083e6c18bd461da269092b0ebe114",
+        &geodesic_digest.value,
+    )
+    .replace(
+        "magnetar.test.synthetic-minimal",
+        "magnetar.test.geodesic-config",
+    )
+    .replace("1.8.0", "1.18.0");
+    register_inference_component_artifact(
+        geodesic_bytes.to_vec(),
+        geodesic_manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&geodesic_digest.value),
+    )
+    .unwrap();
+    let build_geodesic = |length| {
+        build_first_native_graphs_from_named_component(
+            &geodesic_digest,
+            &geodesic,
+            &fixture.identity,
+            length,
+        )
+    };
+    build_geodesic(2).expect("the 1.18 Component reads the complete configuration");
+    let error = build_geodesic(3)
+        .map(|_| ())
+        .expect_err("omitting expert counts must be refused")
+        .to_string();
+    assert!(error.contains("mixture-of-experts"), "{error}");
+    let error = build_geodesic(4)
+        .map(|_| ())
+        .expect_err("omitting geodesic configuration must be refused")
+        .to_string();
+    assert!(error.contains("geodesic-hybrid"), "{error}");
+
     // The pre-1.8 version of this same fixture cannot distinguish known and
     // unknown activation values. It must be rejected for both, even though
     // it could otherwise construct a graph successfully.

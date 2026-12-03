@@ -833,6 +833,9 @@ pub struct DecoderExtensions {
     /// Ordered Mamba-2, attention and MLP blocks with explicit mixer geometry
     /// (`mamba2-hybrid`, model-config 1.15.0).
     pub mamba2_hybrid: Option<Mamba2HybridConfig>,
+    /// Ordered Mamba-3/differential-attention layers with geodesic residuals
+    /// (`geodesic-hybrid`, model-config 1.18.0).
+    pub geodesic_hybrid: Option<GeodesicHybridConfig>,
     /// The linear-attention layers' value heads are stored in llama.cpp's
     /// tiled order (every per-head tensor, and the output matrix's columns):
     /// value head `v` reads key head `v % key_heads`. A property of the
@@ -851,6 +854,7 @@ impl DecoderExtensions {
             || self.token_selection.is_some()
             || self.sigmoid_linear_gate
             || self.mamba2_hybrid.is_some()
+            || self.geodesic_hybrid.is_some()
     }
 }
 
@@ -882,6 +886,69 @@ pub struct Mamba2HybridConfig {
     pub dt_max: Option<f64>,
     pub conv_bias: bool,
     pub linear_bias: bool,
+}
+
+/// A layer's mixer in the geodesic hybrid decoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GeodesicHybridMixer {
+    Mamba3,
+    DifferentialTpa,
+}
+
+/// Geometry and numerics of the supported Mamba-3 mixer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mamba3MixerConfig {
+    pub heads: u32,
+    pub head_dim: u64,
+    pub groups: u32,
+    pub rank: u32,
+    pub state_dim: u64,
+    pub angles: u64,
+    pub epsilon: f64,
+    pub decay_floor: f64,
+    pub zero_centered_norm: bool,
+}
+
+/// Geometry and numerics of finite-window differential TPA attention.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DifferentialTpaConfig {
+    pub query_heads: u32,
+    pub signal_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u64,
+    pub rank: u32,
+    pub epsilon: f64,
+    pub zero_centered_norm: bool,
+    pub score_scale: f64,
+    pub softcap: f64,
+    pub window_left: u64,
+    pub round_bfloat16: bool,
+}
+
+/// Activation of a differential-attention output gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DifferentialGateActivation {
+    Silu,
+    Sigmoid,
+}
+
+/// Optional elementwise gate before the attention mixer projection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DifferentialOutputGate {
+    pub activation: DifferentialGateActivation,
+    pub offset: f64,
+}
+
+/// Explicit model-config 1.18 geodesic hybrid decoder form.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeodesicHybridConfig {
+    pub layers: Vec<GeodesicHybridMixer>,
+    pub mamba3: Mamba3MixerConfig,
+    pub attention: DifferentialTpaConfig,
+    pub attention_gate: Option<DifferentialOutputGate>,
+    pub routed_input_size: u64,
+    pub embedding_l2_epsilon: f64,
+    pub max_positions: u64,
 }
 
 /// `model-config`'s `hyper-connection-config` (`1.14.0`): the embedding is
@@ -1249,6 +1316,163 @@ impl ModelArchitectureConfig {
                     "unsupported combination with an ordered Mamba-2 hybrid decoder".into(),
                 ));
             }
+        }
+        if let Some(hybrid) = &extensions.geodesic_hybrid {
+            self.validate_geodesic_hybrid(hybrid)?;
+        }
+        Ok(())
+    }
+
+    /// Validate the geometry and explicit semantics of model-config 1.18.
+    fn validate_geodesic_hybrid(
+        &self,
+        hybrid: &GeodesicHybridConfig,
+    ) -> Result<(), ModelArtifactError> {
+        const MAX_ELEMENTS: u64 = 67_108_864;
+        const MAX_POSITIONS: u64 = 1 << 24;
+        let invalid = |message: &str| ModelArtifactError::InvalidManifest {
+            message: message.into(),
+        };
+        let positive_f32 =
+            |value: f64| value.is_finite() && (value as f32).is_finite() && (value as f32) > 0.0;
+        let finite_f32 = |value: f64| value.is_finite() && (value as f32).is_finite();
+        let product = |dimensions: &[u64]| {
+            dimensions.iter().try_fold(1u64, |value, &dimension| {
+                value
+                    .checked_mul(dimension)
+                    .filter(|&value| dimension > 0 && value <= MAX_ELEMENTS)
+            })
+        };
+        let mamba = hybrid.mamba3;
+        let attention = hybrid.attention;
+        let inner = u64::from(mamba.heads).checked_mul(mamba.head_dim);
+        let projection = mamba
+            .head_dim
+            .checked_mul(2)
+            .and_then(|width| width.checked_add(3))
+            .and_then(|width| width.checked_mul(u64::from(mamba.heads)));
+        let dynamic = u64::from(mamba.groups)
+            .checked_mul(u64::from(mamba.rank))
+            .and_then(|width| width.checked_mul(mamba.state_dim))
+            .and_then(|width| width.checked_mul(2))
+            .and_then(|width| width.checked_add(mamba.angles));
+        let valid_mamba = mamba.heads > 0
+            && mamba.groups == 1
+            && mamba.rank > 0
+            && mamba.head_dim > 0
+            && mamba.state_dim > 0
+            && mamba.state_dim.is_multiple_of(2)
+            && mamba.angles > 0
+            && mamba.angles == mamba.state_dim / 4
+            && self.hidden_size.checked_mul(2) == inner
+            && projection
+                .and_then(|width| product(&[self.hidden_size, width]))
+                .is_some()
+            && dynamic
+                .and_then(|width| product(&[self.hidden_size, width]))
+                .is_some()
+            && product(&[u64::from(mamba.heads), mamba.head_dim, mamba.state_dim]).is_some()
+            && product(&[
+                u64::from(mamba.rank),
+                u64::from(mamba.heads),
+                mamba.state_dim,
+            ])
+            .is_some()
+            && product(&[
+                u64::from(mamba.rank),
+                u64::from(mamba.heads),
+                mamba.head_dim,
+            ])
+            .is_some()
+            && inner
+                .and_then(|width| product(&[self.hidden_size, width]))
+                .is_some()
+            && positive_f32(mamba.epsilon)
+            && positive_f32(mamba.decay_floor);
+        let query = u64::from(attention.query_heads).checked_mul(attention.head_dim);
+        let signal = u64::from(attention.signal_heads).checked_mul(attention.head_dim);
+        let a = u64::from(attention.kv_heads).checked_mul(u64::from(attention.rank));
+        let b = u64::from(attention.rank).checked_mul(attention.head_dim);
+        let valid_attention = attention.kv_heads > 0
+            && attention.signal_heads > 0
+            && attention.signal_heads.is_multiple_of(attention.kv_heads)
+            && attention.signal_heads.checked_add(attention.kv_heads)
+                == Some(attention.query_heads)
+            && attention.query_heads == self.num_attention_heads
+            && attention.kv_heads == self.num_key_value_heads
+            && attention.head_dim == self.head_dim
+            && attention.head_dim > 0
+            && attention.rank > 0
+            && [query, signal, a, b, Some(u64::from(attention.kv_heads))]
+                .into_iter()
+                .all(|width| {
+                    width
+                        .and_then(|width| product(&[self.hidden_size, width]))
+                        .is_some()
+                })
+            && product(&[u64::from(attention.kv_heads), attention.head_dim]).is_some()
+            && positive_f32(attention.epsilon)
+            && positive_f32(attention.score_scale)
+            && finite_f32(attention.softcap)
+            && attention.softcap >= 0.0
+            && (attention.softcap == 0.0 || (attention.softcap as f32) > 0.0)
+            // ComponentValue carries WIT u64 values through a signed i64.
+            && i64::try_from(attention.window_left).is_ok()
+            && hybrid
+                .attention_gate
+                .is_none_or(|gate| finite_f32(gate.offset));
+        if hybrid.layers.len() != self.num_hidden_layers as usize
+            || hybrid.routed_input_size == 0
+            || product(&[self.hidden_size, hybrid.routed_input_size]).is_none()
+            || self.mixture_of_experts.is_none_or(|moe| {
+                product(&[hybrid.routed_input_size, moe.expert_intermediate_size]).is_none()
+            })
+            || !positive_f32(hybrid.embedding_l2_epsilon)
+            || hybrid.max_positions == 0
+            || hybrid.max_positions > MAX_POSITIONS
+            || !valid_mamba
+            || !valid_attention
+        {
+            return Err(invalid(
+                "invalid geodesic hybrid geometry or numerical limits",
+            ));
+        }
+        if self
+            .expert_routing
+            .is_none_or(|routing| routing.normalization.is_none())
+            || self.hidden_activation.is_none()
+            || self.moe_layers.as_ref().is_some_and(|layers| {
+                layers.len() != hybrid.layers.len() || layers.iter().any(|enabled| !enabled)
+            })
+        {
+            return Err(invalid(
+                "geodesic hybrid layers require explicit expert routing, normalization and activation",
+            ));
+        }
+        let extensions = &self.decoder_extensions;
+        if self.attention_bias
+            || self.attention_output_gate
+            || self.linear_attention.is_some()
+            || self.latent_attention.is_some()
+            || self.layer_layout.is_some()
+            || self
+                .rope_layers
+                .as_ref()
+                .is_some_and(|layers| layers.iter().any(|&v| v))
+            || self.rope_frequency_scaling.is_some()
+            || self.rope_scaling_factor.is_some()
+            || self.final_logit_softcapping.is_some()
+            || self.per_layer_input_size.is_some()
+            || self.norm_weight_offset.is_some_and(|offset| offset != 0.0)
+            || extensions.mamba2_hybrid.is_some()
+            || extensions.hyper_connections.is_some()
+            || extensions.ngram_embeddings.is_some()
+            || extensions.token_selection.is_some()
+            || extensions.sigmoid_linear_gate
+        {
+            return Err(invalid(
+                "unsupported combination with a geodesic hybrid decoder",
+            ));
         }
         Ok(())
     }
