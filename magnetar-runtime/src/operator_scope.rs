@@ -226,7 +226,7 @@ impl fmt::Display for FirstScopeError {
 impl Error for FirstScopeError {}
 
 pub fn first_operator_scope() -> &'static [OperatorScopeEntry] {
-    &FIRST_OPERATOR_SCOPE
+    FIRST_OPERATOR_SCOPE
 }
 
 pub fn future_optimized_operators() -> &'static [FutureOptimizedOperator] {
@@ -464,7 +464,7 @@ fn validate_first_scope_attributes(
     }
 }
 
-const FIRST_OPERATOR_SCOPE: [OperatorScopeEntry; 59] = [
+const FIRST_OPERATOR_SCOPE: &[OperatorScopeEntry] = &[
     required_now("embedding", OperatorFamily::Tensor, true),
     required_now("matmul", OperatorFamily::LinearAlgebra, true),
     required_now("rmsnorm", OperatorFamily::Normalization, true),
@@ -494,9 +494,11 @@ const FIRST_OPERATOR_SCOPE: [OperatorScopeEntry; 59] = [
     first_decoder_optional("mamba3-mimo", OperatorFamily::LinearAlgebra),
     first_decoder_optional("mamba3-mixer", OperatorFamily::LinearAlgebra),
     first_decoder_optional("remainder-scalar", OperatorFamily::Tensor),
+    first_decoder_optional("add-scalar", OperatorFamily::Tensor),
     first_decoder_optional("token-shift", OperatorFamily::Tensor),
     first_decoder_optional("position-range", OperatorFamily::Tensor),
     first_decoder_optional("flatten-heads", OperatorFamily::Tensor),
+    first_decoder_optional("l2-normalize", OperatorFamily::Normalization),
     first_decoder_optional("differential-attention", OperatorFamily::Attention),
     first_decoder_optional(
         "projected-differential-attention",

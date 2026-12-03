@@ -219,6 +219,14 @@ states with the upstream PyTorch class on synthetic hidden states, retaining
 the class's bfloat16 attention-boundary rounding. This is not a qualification
 of native BF16 projections or end-to-end hybrid inference.
 
+The production configuration bridge represents a non-RoPE model only when
+every layer explicitly disables RoPE. In that case a zero rotary base is
+accepted for a WebAssembly Component, which must read the declared selection;
+the native Qwen baseline still requires RoPE on every layer. Position and
+per-layer settings are included in the Qwen prefix-cache compatibility tag.
+This removes a configuration admission obstacle; it does not by itself load
+or qualify an Olala checkpoint.
+
 The experimental attention-history increment is a Runtime-owned **tensor** input,
 distinct from a Kernel-managed cache handle. A graph declares one input and
 one complete-history output for each logical KV identity; the first call gets
@@ -427,6 +435,14 @@ the session and opening another starts both types of state afresh. This is not
 checkpoint ingestion or full-checkpoint numerical qualification. Its explicit
 causal attention history is a deliberate profile choice and does not claim
 equivalence to the pinned NVIDIA block that fails to forward its cache.
+The same synthetic fixture also agrees with the separate Transformers
+Nemotron-H block at commit `e742ccf13e3fd2284675c55cea113e7f5b265af6`, which
+forwards both cache and mask. The hash-checked comparison executes the upstream
+layer definitions with a test cache and explicit causal mask; it covers full
+prefill, cached steps, chunked continuation and a fresh session. It uses
+unpadded f32 inputs and a zero-to-unbounded Mamba time-step limit, and does
+not establish whole-checkpoint or unmodified NVIDIA-block equivalence. See
+`magnetar-runtime/fixtures/nemotron-hybrid-reference.md` for reproduction.
 
 ### Experimental masked encoder attention
 
@@ -620,3 +636,16 @@ A small 1.17 Wasmtime decoder exercises generation beyond a three-row window,
 compares cached steps to full-prefix execution, and verifies reset and retry.
 Operator-level tests separately compare synthetic results with PyTorch. These
 tests do not qualify a complete Olala checkpoint or a GPU provider.
+
+### Last-axis L2 normalization
+
+The additive `l2-normalize@1` operator normalizes each last-axis row of a
+bounded, contiguous F32 tensor by `max(sqrt(sum(x*x)), epsilon)`. Epsilon is
+explicit, finite and positive; input and output shapes match and cannot alias.
+Empty shapes, non-finite values and overflowing norms fail before an output is
+published. This is distinct from RMS normalization and its variance epsilon.
+
+Reference CPU tests use PyTorch 2.15 CPU to compare ordinary, zero and
+below-epsilon rows and the logits projected from their normalized values. The
+operator supplies an embedding-normalization primitive; it does not qualify
+complete Olala inference or any GPU provider.

@@ -198,6 +198,8 @@ pub enum ShapeRule {
     Any,
     SameRank,
     SameShape,
+    /// One bounded nonempty tensor, normalized across its last dimension.
+    L2Normalize,
     /// Every tensor has the first input's shape, except that the second
     /// input may instead have shape `[1]`: one value broadcast to every
     /// element (`extend-portable-operator-attributes`).
@@ -1607,6 +1609,13 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
             1,
             ShapeRule::Any,
         ),
+        (
+            "l2-normalize",
+            OperatorFamily::Normalization,
+            1,
+            1,
+            ShapeRule::L2Normalize,
+        ),
         // Generate exact f32 absolute positions for the input's token rows.
         (
             "position-range",
@@ -1617,6 +1626,14 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
         ),
         (
             "remainder-scalar",
+            OperatorFamily::Tensor,
+            1,
+            1,
+            ShapeRule::SameShape,
+        ),
+        // Add an explicitly configured f32 scalar to each tensor element.
+        (
+            "add-scalar",
             OperatorFamily::Tensor,
             1,
             1,
@@ -1792,7 +1809,7 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
         }
         if matches!(
             name,
-            "gated-delta-mixer" | "position-range" | "flatten-heads"
+            "gated-delta-mixer" | "position-range" | "flatten-heads" | "l2-normalize"
         ) {
             spec.layout_contract = OperatorLayoutContract::new([TensorLayoutKind::Contiguous]);
         }
@@ -1837,8 +1854,10 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
                 | "gelu-exact"
                 | "slice-last"
                 | "remainder-scalar"
+                | "add-scalar"
                 | "position-range"
                 | "flatten-heads"
+                | "l2-normalize"
         ) {
             spec.dtype_contracts = vec![
                 OperatorDTypeContract::new(TensorRole::Input, [ComputeDType::Float32]),
@@ -1862,12 +1881,20 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
 
 fn default_attribute_schema(name: &str) -> OperatorAttributeSchema {
     match name {
+        "l2-normalize" => OperatorAttributeSchema::default().with_rule(
+            "epsilon",
+            OperatorAttributeRule::required(OperatorAttributeKind::Float),
+        ),
         "position-range" => OperatorAttributeSchema::default().with_rule(
             "position_offset",
             OperatorAttributeRule::required(OperatorAttributeKind::Integer),
         ),
         "remainder-scalar" => OperatorAttributeSchema::default().with_rule(
             "divisor",
+            OperatorAttributeRule::required(OperatorAttributeKind::Float),
+        ),
+        "add-scalar" => OperatorAttributeSchema::default().with_rule(
+            "value",
             OperatorAttributeRule::required(OperatorAttributeKind::Float),
         ),
         "differential-attention" => OperatorAttributeSchema::default()
@@ -2989,6 +3016,38 @@ fn validate_shape_rule(
                 .ok_or_else(|| OperatorError::ShapeMismatch {
                     reason: "tensor shapes differ".into(),
                 })
+        }
+        ShapeRule::L2Normalize => {
+            let input = &inputs[0];
+            let dimensions = &input.shape.dimensions;
+            let count = dimensions.iter().try_fold(1u64, |count, &dimension| {
+                count
+                    .checked_mul(dimension)
+                    .filter(|&count| dimension > 0 && count <= 67_108_864)
+            });
+            if dimensions.is_empty()
+                || input.shape.symbolic.is_some()
+                || outputs[0].shape.symbolic.is_some()
+                || outputs[0].shape.dimensions != *dimensions
+                || count.is_none()
+            {
+                return Err(OperatorError::ShapeMismatch {
+                    reason: "l2-normalize expects equal bounded nonempty shapes".into(),
+                });
+            }
+            match attributes.get("epsilon") {
+                Some(OperatorAttributeValue::Float(value))
+                    if value.is_finite()
+                        && (*value as f32).is_finite()
+                        && (*value as f32) > 0.0 =>
+                {
+                    Ok(())
+                }
+                _ => Err(OperatorError::OperatorAttributeInvalid {
+                    attribute: "epsilon".into(),
+                    reason: "must be a positive finite F32 value".into(),
+                }),
+            }
         }
         ShapeRule::SameShapeOrScalar => {
             let Some(first) = inputs.first().or_else(|| outputs.first()) else {

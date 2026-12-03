@@ -563,3 +563,51 @@ fn the_gated_delta_recurrence_refuses_a_non_finite_initial_state() {
         }
     }
 }
+
+/// `moe_route` picks the `top_k` experts without sorting them all; the choice and
+/// its order are the full sort's, ties (equal logits) to the lower expert index.
+#[test]
+fn moe_route_selects_what_a_full_sort_would() {
+    fn by_full_sort(logits: &[f32], top_k: usize, normalize: bool) -> Vec<(usize, f32)> {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = logits.iter().map(|&x| (x - max).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| exps[b].total_cmp(&exps[a]).then(a.cmp(&b)));
+        let mut chosen: Vec<(usize, f32)> = order
+            .into_iter()
+            .take(top_k)
+            .map(|expert| (expert, exps[expert] / sum))
+            .collect();
+        if normalize {
+            let total: f32 = chosen.iter().map(|(_, weight)| weight).sum();
+            for (_, weight) in &mut chosen {
+                *weight /= total;
+            }
+        }
+        chosen
+    }
+    let mut state = 0x9e37_79b9_u32;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state >> 8
+    };
+    for experts in [1_usize, 2, 7, 64, 512] {
+        for trial in 0..40 {
+            // A few distinct values so that ties are everywhere, then all distinct.
+            let distinct = if trial % 2 == 0 { 5 } else { 1 << 20 };
+            let logits: Vec<f32> = (0..experts)
+                .map(|_| (next() % distinct) as f32 / 7.0 - 3.0)
+                .collect();
+            for top_k in [0_usize, 1, 6, 8, experts, experts + 3] {
+                for normalize in [false, true] {
+                    assert_eq!(
+                        moe_route(&logits, top_k, normalize),
+                        by_full_sort(&logits, top_k, normalize),
+                        "{experts} experts, top {top_k}, trial {trial}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -1634,7 +1634,9 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         baseline_advertisement("slice-last", OperatorFamily::Tensor),
         baseline_advertisement("position-range", OperatorFamily::Tensor),
         baseline_advertisement("flatten-heads", OperatorFamily::Tensor),
+        baseline_advertisement("l2-normalize", OperatorFamily::Normalization),
         baseline_advertisement("remainder-scalar", OperatorFamily::Tensor),
+        baseline_advertisement("add-scalar", OperatorFamily::Tensor),
         baseline_advertisement("softmax", OperatorFamily::Activation),
         baseline_advertisement("silu", OperatorFamily::Activation),
         baseline_advertisement("gelu", OperatorFamily::Activation),
@@ -2649,8 +2651,10 @@ impl ReferenceCpuExecutor {
                 | "gelu-exact"
                 | "slice-last"
                 | "remainder-scalar"
+                | "add-scalar"
                 | "position-range"
                 | "flatten-heads"
+                | "l2-normalize"
         ) && invocation.outputs.iter().any(|output| {
             invocation
                 .inputs
@@ -3280,6 +3284,17 @@ impl ReferenceCpuExecutor {
                 )
                 .map_err(KernelError::from)?
             }
+            "add-scalar" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "add-scalar expects one input and one output".into(),
+                    });
+                }
+                let value = crate::operator_semantics::add_scalar_value(&invocation.attributes)
+                    .map_err(KernelError::from)?;
+                crate::operator_semantics::add_scalar(&self.input_tensor(invocation, 0)?, value)
+                    .map_err(KernelError::from)?
+            }
             "slice-last" => {
                 let (start, width) =
                     crate::operator_semantics::slice_last_attributes(&invocation.attributes)
@@ -3313,6 +3328,18 @@ impl ReferenceCpuExecutor {
                     });
                 }
                 crate::operator_semantics::flatten_heads(&self.input_tensor(invocation, 0)?)
+                    .map_err(KernelError::from)?
+            }
+            "l2-normalize" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "l2-normalize expects one input and one output".into(),
+                    });
+                }
+                let epsilon =
+                    crate::operator_semantics::l2_normalize_epsilon(&invocation.attributes)
+                        .map_err(KernelError::from)?;
+                crate::operator_semantics::l2_normalize(&self.input_tensor(invocation, 0)?, epsilon)
                     .map_err(KernelError::from)?
             }
             "differential-attention" => {
@@ -3703,8 +3730,10 @@ impl ReferenceCpuExecutor {
                 | "gelu-exact"
                 | "slice-last"
                 | "remainder-scalar"
+                | "add-scalar"
                 | "position-range"
                 | "flatten-heads"
+                | "l2-normalize"
                 | "differential-attention"
         ) && invocation
             .outputs

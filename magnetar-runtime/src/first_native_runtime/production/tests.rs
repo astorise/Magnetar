@@ -5,6 +5,57 @@
 use super::super::tests::*;
 use super::*;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn production_config_round_trips_explicit_nonrotary_layers() {
+    let mut architecture =
+        architecture_config_from_first_native_model_config(&e2e_fixture_config());
+    architecture.rope_layers = Some(vec![false; architecture.num_hidden_layers as usize]);
+    architecture.rope_theta = 0.0;
+    let native = first_native_model_config_from_architecture_config(&architecture, 64, "olala");
+    assert_eq!(
+        native.architecture.position_encoding,
+        crate::PositionEncodingKind::None
+    );
+    native
+        .validate(&production_model_component_identity())
+        .unwrap();
+    let round_trip = architecture_config_from_first_native_model_config(&native);
+    assert_eq!(round_trip.rope_layers, architecture.rope_layers);
+    assert_eq!(round_trip.rope_theta, 0.0);
+
+    architecture.rope_layers.as_mut().unwrap()[0] = true;
+    let mixed = first_native_model_config_from_architecture_config(&architecture, 64, "olala");
+    assert_eq!(
+        mixed.architecture.position_encoding,
+        crate::PositionEncodingKind::Rotary
+    );
+    assert!(
+        mixed
+            .validate(&production_model_component_identity())
+            .is_err()
+    );
+    architecture.rope_layers = None;
+    let unspecified =
+        first_native_model_config_from_architecture_config(&architecture, 64, "olala");
+    assert_eq!(
+        unspecified.architecture.position_encoding,
+        crate::PositionEncodingKind::Rotary
+    );
+    assert!(
+        unspecified
+            .validate(&production_model_component_identity())
+            .is_err()
+    );
+}
+
+/// `register_qwen_component_artifact` must be safe to call unconditionally,
+/// every time a caller might need first-native generation, without the
+/// caller tracking its own "have I registered yet" state (task 12.4's
+/// design: `magnetar-cli` calls this before every `one_shot`/`ChatSession::
+/// open`). Proves the second call is a genuine no-op, not a panic or an
+/// error, regardless of whether the bytes differ from the first call's.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 /// A TurboQuant KV precision asked for a model whose heads are not a power
 /// of two of at least 8 falls back to f32 stores, records why, and
 /// generates exactly as with f32 stores (`turboquant-kv-history`).
