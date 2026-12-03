@@ -1,12 +1,106 @@
 //! Optional real-weight Olala differential-attention comparison.
 
 use magnetar_component_olala::attention_profile::AttentionProfile;
+use magnetar_loader_huggingface::olala_attention_weights::{
+    OlalaAttentionWeightPlan, plan_pinned_mini_attention_weights,
+};
+use magnetar_runtime::production_model_ingestion::{
+    ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
+};
 use magnetar_runtime::{
     HostTensor, ModelDType, ModelTensorMetadata, OperatorAttributeValue, operator_semantics,
-    tensor_from_raw_bytes,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
+
+const CONFIG: &[u8] =
+    include_bytes!("../../../components/olala/tests/fixtures/olala-mini.config.json");
+
+fn checked_plans(
+    profile: &AttentionProfile,
+    tensors: &[ModelTensorMetadata],
+    layer: usize,
+) -> Vec<OlalaAttentionWeightPlan> {
+    let specs = profile.weight_specs(layer).unwrap();
+    let plans = plan_pinned_mini_attention_weights(CONFIG, tensors, layer).unwrap();
+    assert_eq!(plans.len(), specs.len());
+    for (plan, spec) in plans.iter().zip(&specs) {
+        assert_eq!(plan.checkpoint_name(), spec.checkpoint_name);
+        assert_eq!(
+            plan.checkpoint_shape(),
+            spec.checkpoint_shape
+                .iter()
+                .map(|&n| n as u64)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            plan.operator_shape(),
+            spec.operator_shape
+                .iter()
+                .map(|&n| n as u64)
+                .collect::<Vec<_>>()
+        );
+        let dtype = if spec.checkpoint_name.ends_with("softmax_scaler") {
+            ModelDType::F32
+        } else {
+            ModelDType::Bf16
+        };
+        assert_eq!(plan.storage_dtype(), dtype);
+    }
+    plans
+}
+
+#[test]
+fn pinned_olala_loader_and_component_agree_on_attention_weight_plans() {
+    let profile = AttentionProfile::from_huggingface_config(CONFIG).unwrap();
+    let header = include_bytes!("../../../loaders/huggingface/testdata/olala-mini/model.header");
+    assert_eq!(
+        Sha256::digest(header)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        "81df2fdc92cc4faa6c66b9786d2103045c6b466a575b31f97151d64f653882f5"
+    );
+    let tensors = magnetar_format_safetensors::parse_header(header, 13_579_677_592)
+        .unwrap()
+        .tensors;
+    assert_eq!(profile.attention_layers.len(), 7);
+    for &layer in &profile.attention_layers {
+        assert_eq!(checked_plans(&profile, &tensors, layer).len(), 11);
+    }
+}
+
+struct CheckpointRegions<'a> {
+    f32: &'a [u8],
+    bf16: &'a [u8],
+}
+
+impl ProductionArtifactPayloadSource for CheckpointRegions<'_> {
+    fn read_payload(
+        &self,
+        range: &ProductionPayloadRange,
+    ) -> Result<Vec<u8>, ProductionIngestionError> {
+        let (base, bytes) = if range.identity.ends_with("softmax_scaler") {
+            (55_829_544, self.f32)
+        } else {
+            (11_481_542_688, self.bf16)
+        };
+        let invalid = || ProductionIngestionError::MalformedMetadata {
+            reason: "attention tensor is outside the verified checkpoint ranges".into(),
+        };
+        let start = range
+            .offset
+            .checked_sub(base)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(invalid)?;
+        let length = usize::try_from(range.length).map_err(|_| invalid())?;
+        let end = start.checked_add(length).ok_or_else(invalid)?;
+        bytes
+            .get(start..end)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(invalid)
+    }
+}
 
 fn checked(path: &Path, expected: &str) -> Vec<u8> {
     let bytes = std::fs::read(path).unwrap();
@@ -61,52 +155,19 @@ fn real_olala_attention_weights_match_pytorch_in_f32() {
         &root.join("olala-attention-layer4-bf16.bin"),
         "90c8e3ac8d85c7e17d0bb8370d9d41cd66fa656996ab0322a42b467a8e94d03f",
     );
-    let header: serde_json::Value = serde_json::from_slice(&header[8..]).unwrap();
-    let profile = AttentionProfile::from_huggingface_config(include_bytes!(
-        "../../../components/olala/tests/fixtures/olala-mini.config.json"
-    ))
-    .unwrap();
-    let plan = profile.plan_sequence(4, 2, 0).unwrap();
-    let mut weights = Vec::new();
-    for spec in &plan.weights {
-        let entry = &header[&spec.checkpoint_name];
-        let shape: Vec<usize> = serde_json::from_value(entry["shape"].clone()).unwrap();
-        assert_eq!(shape, spec.checkpoint_shape, "{}", spec.checkpoint_name);
-        let (base, region, dtype, expected_dtype) =
-            if spec.checkpoint_name.ends_with("softmax_scaler") {
-                (55_829_544, &f32_range, ModelDType::F32, "F32")
-            } else {
-                (11_481_542_688, &bf16_range, ModelDType::Bf16, "BF16")
-            };
-        assert_eq!(entry["dtype"], expected_dtype, "{}", spec.checkpoint_name);
-        let start = entry["data_offsets"][0].as_u64().unwrap() as usize;
-        let end = entry["data_offsets"][1].as_u64().unwrap() as usize;
-        let raw = &region[start - base..end - base];
-        let metadata = ModelTensorMetadata {
-            name: spec.checkpoint_name.clone(),
-            shape: shape.iter().map(|&value| value as u64).collect(),
-            storage_dtype: dtype,
-            layout: None,
-            shard: None,
-            offset_bytes: None,
-            size_bytes: Some(raw.len() as u64),
-            quantization: None,
-            expected_compute_dtype: None,
-            digest: None,
-        };
-        let decoded = tensor_from_raw_bytes(&metadata, raw).unwrap();
-        let reordered = spec.reorder_f32(&decoded.data).unwrap();
-        weights.push(
-            HostTensor::new(
-                spec.operator_shape
-                    .iter()
-                    .map(|&n| n as u64)
-                    .collect::<Vec<_>>(),
-                reordered,
-            )
-            .unwrap(),
-        );
-    }
+    let tensors = magnetar_format_safetensors::parse_header(&header, 13_579_677_592)
+        .unwrap()
+        .tensors;
+    let profile = AttentionProfile::from_huggingface_config(CONFIG).unwrap();
+    let plans = checked_plans(&profile, &tensors, 4);
+    let source = CheckpointRegions {
+        f32: &f32_range,
+        bf16: &bf16_range,
+    };
+    let weights: Vec<HostTensor> = plans
+        .iter()
+        .map(|plan| plan.read_f32(&source).unwrap())
+        .collect();
     let reference = root.join("olala-attention-reference");
     let hidden = values(&reference.join("input.f32"));
     assert_eq!(hidden.len(), 4 * profile.hidden_size);
