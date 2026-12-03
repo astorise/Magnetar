@@ -28,6 +28,14 @@ on:
         description: How many tokens to generate.
         required: false
         default: "8"
+      long_prompt:
+        description: Run the 4K prompt three times ("false" for a measurement of the decode step alone).
+        required: false
+        default: "true"
+      only_long_timeline:
+        description: Skip the two-GPU, synchronized and Device-timeline steps ("true" runs the first step and the 4K prompt's timeline alone).
+        required: false
+        default: "false"
 
 # Its own group: the daily GPU smoke run must not be queued behind or replaced
 # by this one.
@@ -317,7 +325,7 @@ jobs:
         # (`MAGNETAR_LAYER_PLACEMENT=balanced`), each caching the experts of
         # its own: what the second GPU's memory is worth. Run whether or not
         # the single-GPU passes finished.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.only_long_timeline != 'true' }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -346,7 +354,7 @@ jobs:
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
         # The phase attribution of the last pass with a node's time being its
         # Device time (one synchronization per node).
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.only_long_timeline != 'true' }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -376,7 +384,7 @@ jobs:
         # The Device time of each node and of the gaps between them, from two
         # events around each node and no synchronization: is a decode step
         # bound by the Device (the nodes) or by the host (the gaps)?
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.only_long_timeline != 'true' }}
         timeout-minutes: 60
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -394,10 +402,39 @@ jobs:
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the 4K prompt's timeline
+        # The Device time of each node of a 4K prompt, with the experts' reads hidden (a ring of
+        # 128 raw buffers, page cache hints: the host waited 0.06 s for a staging buffer): the
+        # experts' own compute, the other nodes and the gaps. The prompt took 32.9 s that way,
+        # with 13 s of non-expert Kernels and 21 s of `moe-experts` in the synchronized run.
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        timeout-minutes: 60
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "0"
+          MAGNETAR_CUDA_NODE_EVENTS: "1"
+          MAGNETAR_CUDA_EXPERT_PHASES: "1"
+          MAGNETAR_QWEN4EXP_STRATA: "all"
+          MAGNETAR_QWEN4EXP_LONG_RUNS: "1"
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
+          MAGNETAR_CUDA_EXPERT_RING: "128"
+          MAGNETAR_GGUF_MAP_ADVICE: sequential
+          MAGNETAR_GGUF_DROP_VERIFIED: "1"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report/long-timeline"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the 4K prompt three times
         # Strata's protocol takes the median of three prompts after a warm-up with its caches
         # kept as they evolve; the first of these reads the experts cold. No synchronization.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.long_prompt != 'false' }}
         timeout-minutes: 90
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
