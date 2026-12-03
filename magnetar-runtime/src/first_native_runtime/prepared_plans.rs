@@ -329,10 +329,17 @@ pub(super) fn note_graph_kv_requirement(
     let behavior = match kv.behavior {
         GraphKvCacheBehavior::Input => "input",
         GraphKvCacheBehavior::HistoryInput => "history-input",
+        GraphKvCacheBehavior::WindowHistoryInput { .. } => "window-history-input",
         GraphKvCacheBehavior::Output => "output",
         GraphKvCacheBehavior::Append => "append",
     };
     let cache_kind = if kv.paged { "paged" } else { "contiguous" };
+    if let GraphKvCacheBehavior::WindowHistoryInput { max_history_rows } = kv.behavior {
+        request.policy.insert(
+            format!("graph-kv-window:{}", kv.cache_id),
+            max_history_rows.to_string(),
+        );
+    }
     request.policy.insert(
         format!("graph-kv-cache:{}", kv.cache_id),
         format!("{behavior}:{cache_kind}"),

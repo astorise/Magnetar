@@ -172,6 +172,111 @@ jobs:
           wait
           [ "$(cat "$RUNNER_TEMP/first.sha256")" = "$FIRST_SHA256" ] || { echo "::error::$FIRST_FILE sha256 mismatch"; exit 1; }
           [ "$(cat "$RUNNER_TEMP/second.sha256")" = "$SECOND_SHA256" ] || { echo "::error::$SECOND_FILE sha256 mismatch"; exit 1; }
+      - name: Speed of the export's storage
+        # What the 29 GB of experts a 4K-token prompt reads are bound by:
+        # run 46850353188 read them at 1.3 GB/s through the mapping. The SSD
+        # itself (O_DIRECT), a buffered read of the same range cold, and again
+        # from the page cache; a range of the first file the digest pass (it
+        # ends in the cache) has most likely evicted.
+        shell: bash
+        run: |
+          set -u
+          file="$MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR/$FIRST_FILE"
+          {
+            echo "### Storage speed (2 GiB of $FIRST_FILE from 2 GiB in)"
+            for mode in "O_DIRECT, 4 MiB blocks:iflag=direct" "buffered, cold:" "buffered, again (page cache):"; do
+              label="${mode%%:*}"; flags="${mode#*:}"
+              result=$(dd if="$file" of=/dev/null bs=4M skip=512 count=512 $flags 2>&1 | tail -1)
+              echo "- $label: $result"
+            done
+            free -g | sed 's/^/    /'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          # What the arena's reads are: 1.3 MB chunks at random places, five
+          # threads at a time (and more), copied out of a mapping (what the loader does: a
+          # page fault every few pages) or read with `pread` (one request the
+          # size of the chunk). Each on its own 4 GiB window of the file (cold),
+          # then again (the page cache).
+          if command -v cc >/dev/null 2>&1; then
+            cat > "$RUNNER_TEMP/iobench.c" <<'EOF'
+          #define _GNU_SOURCE
+          #include <fcntl.h>
+          #include <pthread.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          #include <sys/stat.h>
+          #include <time.h>
+          #include <unistd.h>
+          static const size_t CHUNK = 1310720;
+          static int fd, use_mmap, count, next_chunk;
+          static unsigned char *map;
+          static uint64_t *offsets;
+          static volatile unsigned long checksum;
+          static void *work(void *unused) {
+            unsigned char *buffer = malloc(CHUNK);
+            unsigned long local = 0;
+            for (;;) {
+              int i = __atomic_fetch_add(&next_chunk, 1, __ATOMIC_RELAXED);
+              if (i >= count) break;
+              if (use_mmap) {
+                memcpy(buffer, map + offsets[i], CHUNK);
+              } else {
+                size_t done = 0;
+                while (done < CHUNK) {
+                  ssize_t got = pread(fd, buffer + done, CHUNK - done, offsets[i] + done);
+                  if (got <= 0) { perror("pread"); exit(1); }
+                  done += (size_t)got;
+                }
+              }
+              local += buffer[0] + buffer[CHUNK - 1];
+            }
+            checksum += local;
+            free(buffer);
+            return NULL;
+          }
+          int main(int argc, char **argv) {
+            if (argc != 7) return 2;
+            use_mmap = strcmp(argv[2], "mmap") == 0;
+            int threads = atoi(argv[3]);
+            count = atoi(argv[4]);
+            uint64_t window = (uint64_t)atoll(argv[5]) << 30;
+            uint64_t length = (uint64_t)atoll(argv[6]) << 30;
+            fd = open(argv[1], O_RDONLY);
+            struct stat st;
+            fstat(fd, &st);
+            if (window + length > (uint64_t)st.st_size) return 3;
+            map = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+            uint64_t slots = length / CHUNK;
+            offsets = malloc(sizeof(uint64_t) * count);
+            for (int i = 0; i < count; i++) offsets[i] = window + ((uint64_t)i * 7919 % slots) * CHUNK;
+            pthread_t pool[64];
+            struct timespec start, end;
+            clock_gettime(CLOCK_MONOTONIC, &start);
+            for (int t = 0; t < threads; t++) pthread_create(&pool[t], NULL, work, NULL);
+            for (int t = 0; t < threads; t++) pthread_join(pool[t], NULL);
+            clock_gettime(CLOCK_MONOTONIC, &end);
+            double seconds = (end.tv_sec - start.tv_sec) + 1e-9 * (end.tv_nsec - start.tv_nsec);
+            printf("%.2f GB/s (%d chunks of %zu bytes in %.2f s)\n",
+                   (double)count * CHUNK / seconds / 1e9, count, CHUNK, seconds);
+            return 0;
+          }
+          EOF
+            sed -i 's/^          //' "$RUNNER_TEMP/iobench.c"
+            if cc -O2 -pthread -o "$RUNNER_TEMP/iobench" "$RUNNER_TEMP/iobench.c"; then
+              {
+                echo "### 1.3 MB chunks at random, by number of threads"
+                # label:how:threads:window (GiB into the file), each window cold but the last.
+                for run in "mmap, 5 threads, cold:mmap:5:4" "mmap, 16 threads, cold:mmap:16:8" \
+                           "mmap, 32 threads, cold:mmap:32:12" "pread, 16 threads, cold:pread:16:16" \
+                           "mmap, 16 threads, again:mmap:16:8"; do
+                  IFS=: read -r label how threads at <<< "$run"
+                  echo "- $label: $("$RUNNER_TEMP/iobench" "$file" "$how" "$threads" 1500 "$at" 4 2>&1 | tail -1)"
+                done
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
       - name: Qwen3.8-Flash-Next IQ2_XS on the CUDA Provider
         id: one-gpu
         timeout-minutes: 180
@@ -180,6 +285,9 @@ jobs:
           # The step's own speed: no synchronization after each node (the
           # last step of this job has one, for the phase attribution).
           MAGNETAR_CUDA_SYNC_NODES: "0"
+          # The host's time to enqueue each node, by name, in the report: a
+          # step the host takes as long as the Device to enqueue is bound by it.
+          MAGNETAR_CUDA_HOST_TIMINGS: "1"
           # Then Strata's protocol (strata_bench.py): short questions for the
           # first token and decode, a prompt of about 4K tokens for prefill.
           MAGNETAR_QWEN4EXP_STRATA: "1"
@@ -243,7 +351,15 @@ jobs:
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_CUDA_SYNC_NODES: "1"
-          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
+          # Strata's protocol, the 4K-token prompt included (run 46816534152:
+          # 650 s on one GPU, 950 s on two, against 353 tokens/s): the
+          # Kernels' time by name says where it goes.
+          MAGNETAR_QWEN4EXP_STRATA: "all"
+          # 3 GiB of arena: the 4K-token prompt's activations (a few hundred
+          # MB each, in every layer) ran the Device out of memory at layer 36
+          # beside 5 GiB of it (run 46828870300); it chooses every expert
+          # anyway, so the hit rate is nothing to protect.
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
           MAGNETAR_CUDA_TRACE_MEMORY: "1"
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
@@ -251,6 +367,50 @@ jobs:
         run: |
           set -o pipefail
           report="$RUNNER_TEMP/qwen4exp-report/synced"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the Device's timeline
+        # The Device time of each node and of the gaps between them, from two
+        # events around each node and no synchronization: is a decode step
+        # bound by the Device (the nodes) or by the host (the gaps)?
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        timeout-minutes: 60
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "0"
+          MAGNETAR_CUDA_NODE_EVENTS: "1"
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report/timeline"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the 4K prompt three times
+        # Strata's protocol takes the median of three prompts after a warm-up with its caches
+        # kept as they evolve; the first of these reads the experts cold. No synchronization.
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        timeout-minutes: 90
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "0"
+          MAGNETAR_QWEN4EXP_STRATA: "all"
+          MAGNETAR_QWEN4EXP_LONG_RUNS: "3"
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report/long3"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \

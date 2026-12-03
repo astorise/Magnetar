@@ -202,6 +202,9 @@ pub enum ModelComponentModelType {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PositionEncodingKind {
+    /// No positional embedding is applied to attention queries or keys.
+    /// Individual operators may still depend on position in other ways.
+    None,
     Learned,
     Rotary,
     Alibi,

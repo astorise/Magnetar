@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 
 # A commit of magnetar-component-api that holds the version the Runtime serves.
-API_REV = "c09e55b596e28304173150d10f299704ca22745f"
+API_REV = "89c93874bf03ba4c429f927c82ee2a425a50067b"
 RUNTIME_FILE = pathlib.Path("magnetar-runtime/wit/model-component-graph.wit")
 RAW = "https://raw.githubusercontent.com/astorise/magnetar-component-api/{rev}/wit/{version}/model-component-graph.wit"
 

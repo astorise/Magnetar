@@ -6,7 +6,7 @@ use crate::kernel_execution_plan::{
     PreparedExecutionPlanState,
 };
 
-type HistorySchema = BTreeMap<String, (String, Vec<u64>)>;
+type HistorySchema = BTreeMap<String, (String, Vec<u64>, Option<u64>)>;
 
 fn history_schema(
     graph: &ExecutionGraph,
@@ -39,13 +39,25 @@ fn history_schema(
             .descriptor
             .shape
             .dimensions;
-        if input.first() != Some(&position.max(1))
-            || output.first() != Some(&output_rows)
+        let expected_input = binding
+            .max_history_rows
+            .map_or(position, |limit| position.min(limit))
+            .max(1);
+        let expected_output = binding
+            .max_history_rows
+            .map_or(output_rows, |limit| output_rows.min(limit))
+            .max(1);
+        if input.first() != Some(&expected_input)
+            || output.first() != Some(&expected_output)
             || input.get(1..) != output.get(1..)
             || schema
                 .insert(
                     binding.cache_id,
-                    (binding.compatibility_key, input[1..].to_vec()),
+                    (
+                        binding.compatibility_key,
+                        input[1..].to_vec(),
+                        binding.max_history_rows,
+                    ),
                 )
                 .is_some()
         {

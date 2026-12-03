@@ -546,9 +546,13 @@ pub(super) struct RecordedDecodeStep {
 /// (`append-kv-history-in-place`).
 pub(super) fn kv_edges_feed_only_attention(graph: &ExecutionGraph) -> bool {
     if graph.edges.values().any(|edge| {
-        edge.kv_cache
-            .as_ref()
-            .is_some_and(|metadata| metadata.behavior == GraphKvCacheBehavior::HistoryInput)
+        edge.kv_cache.as_ref().is_some_and(|metadata| {
+            matches!(
+                metadata.behavior,
+                GraphKvCacheBehavior::HistoryInput
+                    | GraphKvCacheBehavior::WindowHistoryInput { .. }
+            )
+        })
     }) {
         return false;
     }
@@ -1099,10 +1103,12 @@ pub struct FirstNativeLayerKvState {
     /// copy-based history, whose tensors are exactly the history.
     pub(super) rows: Option<u64>,
     /// Schemas for explicitly bound history tensors, when used. The two
-    /// entries are the K and V identities and compatibility keys.
-    pub(super) history_schema: Option<[(String, String); 2]>,
+    /// entries are the K/V identities, compatibility keys and window limits.
+    pub(super) history_schema: Option<super::kv_history_inputs::HistorySchema>,
     /// Cache owning this explicitly bound history, including pending values.
     pub(super) history_owner: Option<KvCacheId>,
+    /// Absolute next token position for a bounded copy-based history.
+    pub(super) history_position: Option<u64>,
 }
 
 impl E2eRuntimeModelExecutionEngine {

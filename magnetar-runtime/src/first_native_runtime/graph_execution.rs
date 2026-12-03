@@ -1010,6 +1010,46 @@ pub(super) fn dispatch_first_native_graph_node(
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
         }
+        "l2-normalize" => {
+            if inputs.len() != 1 || node.outputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects one input and output"),
+                });
+            }
+            crate::operator_semantics::l2_normalize_epsilon(&node.attributes).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            let input = inputs.remove(0);
+            crate::operator_semantics::l2_normalize_validate(input.shape()).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            let shape = input.shape().to_vec();
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid normalized output"),
+                });
+            }
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                node.operator.clone(),
+                vec![node_input_resource(node_id, "input", input)],
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
         "position-range" => {
             if inputs.len() != 1 || node.outputs.len() != 1 {
                 return Err(InferenceApiError::GraphPlanningFailed {
@@ -1409,6 +1449,28 @@ pub(super) fn dispatch_first_native_graph_node(
                 ctx,
                 node_id,
                 "remainder-scalar",
+                OperatorFamily::Tensor,
+                inputs.remove(0),
+                node.attributes.clone(),
+                Some(output_target),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "add-scalar" => {
+            if inputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects one add-scalar input"),
+                });
+            }
+            crate::operator_semantics::add_scalar_value(&node.attributes).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            dispatch_qwen_unary(
+                ctx,
+                node_id,
+                "add-scalar",
                 OperatorFamily::Tensor,
                 inputs.remove(0),
                 node.attributes.clone(),
@@ -2177,7 +2239,9 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "slice-last"
                 | "position-range"
                 | "flatten-heads"
+                | "l2-normalize"
                 | "remainder-scalar"
+                | "add-scalar"
                 | "row-scale"
                 | "activation"
                 | "attention"
@@ -2294,7 +2358,9 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "slice-last"
                 | "position-range"
                 | "flatten-heads"
+                | "l2-normalize"
                 | "remainder-scalar"
+                | "add-scalar"
         ) {
             for edge_id in &node.outputs {
                 let output_id = dispatch_ctx.edge_resource(edge_id.as_str());
@@ -2913,10 +2979,15 @@ pub(super) fn execute_first_native_graph_nodes(
                 k,
                 v,
                 rows: layer_rows[layer],
-                history_schema: history_schemas.get(&layer).cloned(),
+                history_schema: history_schemas
+                    .get(&layer)
+                    .map(|history| history.schema.clone()),
                 history_owner: history_schemas
                     .contains_key(&layer)
                     .then(|| kv_cache_id.clone()),
+                history_position: history_schemas
+                    .get(&layer)
+                    .and_then(|history| history.next_position),
             },
         );
     }
@@ -3109,11 +3180,15 @@ pub(super) fn materialize_first_native_graph_bindings(
 }
 
 #[cfg(test)]
+mod add_scalar_tests;
+#[cfg(test)]
 mod differential_attention_tests;
 #[cfg(test)]
 mod encoder_ops_tests;
 #[cfg(test)]
 mod gated_delta_mixer_tests;
+#[cfg(test)]
+mod l2_normalize_tests;
 #[cfg(test)]
 mod mamba2_tests;
 #[cfg(test)]

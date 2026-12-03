@@ -73,6 +73,7 @@ struct Session {
     /// See [`GraphBuilderCapability::set_node_attribute_defaults`].
     node_attribute_defaults: BTreeMap<String, Vec<(String, OperatorAttributeValue)>>,
     graph: Option<ExecutionGraph>,
+    graph_bounds: Option<(u64, u64)>,
     finished: BTreeMap<String, ExecutionGraph>,
     next_handle: u64,
     recurrent_resources: BTreeMap<String, RecurrentResource>,
@@ -142,6 +143,7 @@ impl GraphBuilderCapability {
                 context,
                 node_attribute_defaults: BTreeMap::new(),
                 graph: None,
+                graph_bounds: None,
                 finished: BTreeMap::new(),
                 next_handle: 0,
                 recurrent_resources: BTreeMap::new(),
@@ -429,6 +431,7 @@ impl GraphBuilderCapability {
         graph.model = GraphModelCompatibility::default();
         graph.fingerprint = Some(session.context.compatibility_key.clone());
         session.graph = Some(graph);
+        session.graph_bounds = Some((position_offset, sequence_length));
         session.recurrent_resources.clear();
         session.kv_resources.clear();
         Ok(Vec::new())
@@ -679,6 +682,17 @@ impl GraphBuilderCapability {
                     "kv-history-output: input missing",
                 )
             })?;
+        if !input
+            .kv_cache
+            .as_ref()
+            .is_some_and(|metadata| metadata.behavior == GraphKvCacheBehavior::HistoryInput)
+        {
+            return Err(rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "kv-history-output: input mode mismatch",
+            ));
+        }
         let input_shape = input.descriptor.shape.dimensions.clone();
         if graph.edges.values().any(|edge| {
             edge.kv_cache.as_ref().is_some_and(|metadata| {
@@ -714,6 +728,191 @@ impl GraphBuilderCapability {
                 CAPABILITY_NAME,
                 instance_key,
                 "kv-history-output: incompatible node output",
+            ));
+        }
+        edge.kv_cache = Some(GraphKvCacheMetadata {
+            cache_id: id.to_string(),
+            behavior: GraphKvCacheBehavior::Output,
+            paged: false,
+            compatibility_key: session.context.compatibility_key.clone(),
+        });
+        Ok(Vec::new())
+    }
+
+    /// Declare the retained rows for a finite-window copy-based KV history.
+    fn windowed_kv_history_input(
+        &self,
+        instance_key: &str,
+        arguments: &[ComponentValue],
+    ) -> Result<Vec<ComponentValue>, ComponentError> {
+        expect_arity("windowed-kv-history-input", 3, arguments)
+            .map_err(|message| rejected(CAPABILITY_NAME, instance_key, message))?;
+        let id = expect_string(&arguments[0])
+            .map_err(|message| rejected(CAPABILITY_NAME, instance_key, message))?;
+        let shape = decode_tensor_shape(&arguments[1])
+            .map_err(|message| rejected(CAPABILITY_NAME, instance_key, message))?;
+        let window = expect_u64(&arguments[2])
+            .map_err(|message| rejected(CAPABILITY_NAME, instance_key, message))?;
+        if shape.dimensions.len() < 2
+            || shape.dimensions.contains(&0)
+            || !shape.element_count().is_ok_and(|count| count <= 67_108_864)
+        {
+            return Err(rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "windowed history: invalid shape",
+            ));
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions.get_mut(instance_key).ok_or_else(|| {
+            rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "no prepared session for this instance",
+            )
+        })?;
+        if !session.kv_resources.contains(id) {
+            return Err(rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "windowed history: unknown resource",
+            ));
+        }
+        let (position, tokens) = session.graph_bounds.ok_or_else(|| {
+            rejected(CAPABILITY_NAME, instance_key, "no graph under construction")
+        })?;
+        if tokens == 0
+            || position.checked_add(tokens).is_none()
+            || shape.dimensions[0] != position.min(window).max(1)
+        {
+            return Err(rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "windowed history: invalid graph bounds",
+            ));
+        }
+        let graph = session.graph.as_mut().ok_or_else(|| {
+            rejected(CAPABILITY_NAME, instance_key, "no graph under construction")
+        })?;
+        let edge_id = TensorEdgeId::new(format!("history.{id}.input"));
+        if graph.edges.contains_key(&edge_id) {
+            return Err(rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "windowed history: duplicate input",
+            ));
+        }
+        let mut edge = TensorEdge::new(edge_id.clone(), descriptor_from_shape(shape));
+        edge.kv_cache = Some(GraphKvCacheMetadata {
+            cache_id: id.to_string(),
+            behavior: GraphKvCacheBehavior::WindowHistoryInput {
+                max_history_rows: window,
+            },
+            paged: false,
+            compatibility_key: session.context.compatibility_key.clone(),
+        });
+        graph.edges.insert(edge_id.clone(), edge);
+        Ok(vec![ComponentValue::String(edge_id.as_str().to_string())])
+    }
+
+    /// Bind the successor window to the same issued history identity.
+    fn windowed_kv_history_output(
+        &self,
+        instance_key: &str,
+        arguments: &[ComponentValue],
+    ) -> Result<Vec<ComponentValue>, ComponentError> {
+        expect_arity("windowed-kv-history-output", 2, arguments)
+            .map_err(|message| rejected(CAPABILITY_NAME, instance_key, message))?;
+        let id = expect_string(&arguments[0])
+            .map_err(|message| rejected(CAPABILITY_NAME, instance_key, message))?;
+        let edge_id = expect_string(&arguments[1])
+            .map_err(|message| rejected(CAPABILITY_NAME, instance_key, message))?;
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions.get_mut(instance_key).ok_or_else(|| {
+            rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "no prepared session for this instance",
+            )
+        })?;
+        if !session.kv_resources.contains(id) {
+            return Err(rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "windowed history: unknown resource",
+            ));
+        }
+        let (position, tokens) = session.graph_bounds.ok_or_else(|| {
+            rejected(CAPABILITY_NAME, instance_key, "no graph under construction")
+        })?;
+        let end = position.checked_add(tokens).ok_or_else(|| {
+            rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "windowed history: position overflow",
+            )
+        })?;
+        let graph = session.graph.as_mut().ok_or_else(|| {
+            rejected(CAPABILITY_NAME, instance_key, "no graph under construction")
+        })?;
+        let input = graph
+            .edges
+            .get(&TensorEdgeId::new(format!("history.{id}.input")))
+            .ok_or_else(|| {
+                rejected(
+                    CAPABILITY_NAME,
+                    instance_key,
+                    "windowed history: input missing",
+                )
+            })?;
+        let window = match input.kv_cache.as_ref().map(|metadata| &metadata.behavior) {
+            Some(GraphKvCacheBehavior::WindowHistoryInput { max_history_rows }) => {
+                *max_history_rows
+            }
+            _ => {
+                return Err(rejected(
+                    CAPABILITY_NAME,
+                    instance_key,
+                    "windowed history: input mode mismatch",
+                ));
+            }
+        };
+        let input_shape = input.descriptor.shape.dimensions.clone();
+        if graph.edges.values().any(|edge| {
+            edge.kv_cache.as_ref().is_some_and(|metadata| {
+                metadata.cache_id == id && metadata.behavior == GraphKvCacheBehavior::Output
+            })
+        }) {
+            return Err(rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "windowed history: duplicate output",
+            ));
+        }
+        let edge = graph
+            .edges
+            .get_mut(&TensorEdgeId::new(edge_id))
+            .ok_or_else(|| {
+                rejected(
+                    CAPABILITY_NAME,
+                    instance_key,
+                    "windowed history: unknown output",
+                )
+            })?;
+        let output_shape = &edge.descriptor.shape.dimensions;
+        if edge.producer.is_none()
+            || edge.kv_cache.is_some()
+            || edge.prefix_cache.is_some()
+            || edge.recurrent_state.is_some()
+            || edge.aliasing != TensorAliasing::None
+            || output_shape.len() != input_shape.len()
+            || output_shape[1..] != input_shape[1..]
+            || output_shape.first() != Some(&end.min(window).max(1))
+        {
+            return Err(rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "windowed history: incompatible node output",
             ));
         }
         edge.kv_cache = Some(GraphKvCacheMetadata {
@@ -1128,6 +1327,7 @@ impl GraphBuilderCapability {
                 "finish-graph called before begin-graph",
             )
         })?;
+        session.graph_bounds = None;
         let output_edge_id = TensorEdgeId::new(output_edge_id);
         let output_name = TensorEdgeId::new(session.context.output_edge_name.clone());
         // Rename (not duplicate) the Component-named output edge to the
@@ -1226,6 +1426,10 @@ impl HostCapability for GraphBuilderCapability {
             "kv-resource" => self.kv_resource(instance_key, arguments),
             "kv-history-input" => self.kv_history_input(instance_key, arguments),
             "kv-history-output" => self.kv_history_output(instance_key, arguments),
+            "windowed-kv-history-input" => self.windowed_kv_history_input(instance_key, arguments),
+            "windowed-kv-history-output" => {
+                self.windowed_kv_history_output(instance_key, arguments)
+            }
             "recurrent-resource" => self.recurrent_resource(instance_key, arguments),
             "recurrent-input" => self.recurrent_input(instance_key, arguments),
             "recurrent-output" => self.recurrent_output(instance_key, arguments),

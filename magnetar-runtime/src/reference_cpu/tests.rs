@@ -2864,6 +2864,50 @@ fn text(value: &str) -> OperatorAttributeValue {
 }
 
 #[test]
+fn l2_normalize_kernel_checks_values_and_output_descriptor() {
+    let input = reference_cpu_host_tensor([2, 3], [3.0, 4.0, 0.0, 0.0, 0.0, 0.0]);
+    let attrs = [("epsilon", OperatorAttributeValue::Float(1e-12))];
+    let output = invoke_extended(
+        "l2-normalize",
+        std::slice::from_ref(&input),
+        &[2, 3],
+        &attrs,
+    )
+    .unwrap();
+    assert_all_close(&output.data, &[0.6, 0.8, 0.0, 0.0, 0.0, 0.0]);
+    assert!(invoke_extended("l2-normalize", &[input], &[3, 2], &attrs).is_none());
+}
+
+#[test]
+fn l2_normalize_rejects_an_aliased_output_without_changing_the_input() {
+    let provider = ReferenceCpuProvider::new();
+    let executor = provider.executor();
+    let advertisements = provider.kernel_advertisements();
+    let advertisement = reference_cpu_kernel_by_name(&advertisements, "l2-normalize");
+    let catalog = initial_operator_catalog();
+    let spec = catalog.get(&advertisement.implemented_operator).unwrap();
+    let input = reference_cpu_host_tensor([1, 2], [3.0, 4.0]);
+    let (id, resource) = reference_cpu_resource("l2-alias", vec![1, 2]);
+    executor.write_tensor(id.clone(), input.clone());
+    let invocation = KernelInvocation::new(
+        KernelInvocationId::new("l2-alias"),
+        advertisement.implemented_operator.clone(),
+        advertisement.id.clone(),
+        ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+        ResourceAffinity::new(FallbackClass::Transparent),
+    )
+    .with_input(resource.clone())
+    .with_output(resource)
+    .with_attributes(BTreeMap::from([(
+        "epsilon".into(),
+        OperatorAttributeValue::Float(1e-12),
+    )]));
+    let result = executor.execute_invocation(advertisement, spec, &invocation);
+    assert_eq!(result.status, KernelResultStatus::Failed);
+    assert_eq!(executor.read_tensor(&id), Some(input));
+}
+
+#[test]
 fn flatten_heads_kernel_checks_the_output_descriptor() {
     let input = reference_cpu_host_tensor([2, 2, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     let output =
@@ -3531,6 +3575,31 @@ fn concat_across_heads_interleaves_heads_and_broadcasts_a_single_one() {
     let rows = invoke_extended("concat", &[a.clone(), a.clone()], &[4, 6], &[])
         .expect("row concat still runs");
     assert_eq!(rows.shape, vec![4, 6]);
+}
+
+#[test]
+fn add_scalar_cpu_rejects_bad_attributes_and_output_shape() {
+    let input = reference_cpu_host_tensor([2, 2], [-2.0, -1.0, 0.0, 3.0]);
+    let attributes = [("value", float(1.15))];
+    let result = invoke_extended(
+        "add-scalar",
+        std::slice::from_ref(&input),
+        &[2, 2],
+        &attributes,
+    )
+    .expect("a finite scalar runs");
+    assert_all_close(&result.data, &[-0.85, 0.15, 1.15, 4.15]);
+    assert!(invoke_extended("add-scalar", std::slice::from_ref(&input), &[2, 2], &[]).is_none());
+    assert!(
+        invoke_extended(
+            "add-scalar",
+            std::slice::from_ref(&input),
+            &[2, 2],
+            &[("value", float(f64::INFINITY))]
+        )
+        .is_none()
+    );
+    assert!(invoke_extended("add-scalar", &[input], &[4], &attributes).is_none());
 }
 
 /// transformers 5.23's `_compute_yarn_parameters` inverse frequencies, as

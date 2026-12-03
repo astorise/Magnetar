@@ -257,6 +257,10 @@ pub enum GraphKvCacheBehavior {
     /// Runtime-bound, copy-based history supplied as an ordinary tensor.
     /// Unlike `Input`, this does not ask a Kernel to manage a KV cache.
     HistoryInput,
+    /// Runtime-bound history retaining at most this many preceding rows.
+    WindowHistoryInput {
+        max_history_rows: u64,
+    },
     Output,
     Append,
 }
@@ -274,6 +278,8 @@ pub struct GraphKvCacheMetadata {
 pub struct GraphKvHistoryBinding {
     pub cache_id: String,
     pub compatibility_key: String,
+    /// None denotes a complete history; Some(n) retains at most n rows.
+    pub max_history_rows: Option<u64>,
     pub input_edge: TensorEdgeId,
     pub output_edge: TensorEdgeId,
 }
@@ -831,11 +837,20 @@ fn validate_history_edges(
     let mut seen = BTreeSet::new();
     let mut bindings = Vec::new();
     for input in graph.edges.values().filter(|edge| {
-        edge.kv_cache
-            .as_ref()
-            .is_some_and(|metadata| metadata.behavior == GraphKvCacheBehavior::HistoryInput)
+        edge.kv_cache.as_ref().is_some_and(|metadata| {
+            matches!(
+                metadata.behavior,
+                GraphKvCacheBehavior::HistoryInput
+                    | GraphKvCacheBehavior::WindowHistoryInput { .. }
+            )
+        })
     }) {
         let metadata = input.kv_cache.as_ref().unwrap();
+        let max_history_rows = match metadata.behavior {
+            GraphKvCacheBehavior::HistoryInput => None,
+            GraphKvCacheBehavior::WindowHistoryInput { max_history_rows } => Some(max_history_rows),
+            _ => unreachable!("filter admits only history inputs"),
+        };
         let invalid =
             || GraphError::LifecycleInvalid(format!("invalid KV history '{}'", metadata.cache_id));
         if metadata.cache_id.is_empty()
@@ -903,6 +918,7 @@ fn validate_history_edges(
         bindings.push(GraphKvHistoryBinding {
             cache_id: metadata.cache_id.clone(),
             compatibility_key: metadata.compatibility_key.clone(),
+            max_history_rows,
             input_edge: input.id.clone(),
             output_edge: output.id.clone(),
         });

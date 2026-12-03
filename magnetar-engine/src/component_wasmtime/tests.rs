@@ -60,6 +60,9 @@ const EXPERT_NORMALIZATION_PROBE_COMPONENT: &str = include_str!(
 );
 const MAMBA2_HYBRID_PROBE_COMPONENT: &str =
     include_str!("../../../magnetar-runtime/fixtures/components/mamba2-hybrid-probe.component.wat");
+const GEODESIC_HYBRID_PROBE_COMPONENT: &str = include_str!(
+    "../../../magnetar-runtime/fixtures/components/geodesic-hybrid-probe.component.wat"
+);
 /// Imports `model-config@1.4.0`'s `rope-scaling`, whose variant has only the
 /// `banded` case, and returns the scaling's case (`run`).
 const BANDED_ONLY_PROBE_COMPONENT: &str = r#"
@@ -1960,6 +1963,74 @@ fn wasmtime_engine_lowers_mamba2_hybrid_configuration_into_a_real_component() {
         ),
         vec![Ok(0)]
     );
+}
+
+#[test]
+fn wasmtime_engine_lowers_geodesic_hybrid_configuration_into_a_real_component() {
+    let config = crate::ModelArchitectureConfig {
+        decoder_extensions: crate::DecoderExtensions {
+            geodesic_hybrid: Some(crate::GeodesicHybridConfig {
+                layers: vec![
+                    crate::GeodesicHybridMixer::Mamba3,
+                    crate::GeodesicHybridMixer::DifferentialTpa,
+                ],
+                mamba3: crate::Mamba3MixerConfig {
+                    heads: 4,
+                    head_dim: 4,
+                    groups: 1,
+                    rank: 2,
+                    state_dim: 8,
+                    angles: 2,
+                    epsilon: 0.125,
+                    decay_floor: 0.25,
+                    zero_centered_norm: true,
+                },
+                attention: crate::DifferentialTpaConfig {
+                    query_heads: 4,
+                    signal_heads: 3,
+                    kv_heads: 1,
+                    head_dim: 2,
+                    rank: 2,
+                    epsilon: 0.125,
+                    zero_centered_norm: false,
+                    score_scale: 0.5,
+                    softcap: 0.0,
+                    window_left: 0,
+                    round_bfloat16: true,
+                },
+                attention_gate: Some(crate::DifferentialOutputGate {
+                    activation: crate::DifferentialGateActivation::Sigmoid,
+                    offset: -0.5,
+                }),
+                routed_input_size: 4,
+                embedding_l2_epsilon: 0.125,
+                max_positions: 128,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let run = |name, config| {
+        run_model_config_probe(
+            name,
+            GEODESIC_HYBRID_PROBE_COMPONENT,
+            "1.18.0",
+            config,
+            &["run"],
+        )
+    };
+    assert_eq!(run("geodesic-hybrid-probe", config.clone()), vec![Ok(1)]);
+    let mut no_gate = config.clone();
+    no_gate
+        .decoder_extensions
+        .geodesic_hybrid
+        .as_mut()
+        .unwrap()
+        .attention_gate = None;
+    assert_eq!(run("geodesic-hybrid-no-gate", no_gate), vec![Ok(0)]);
+    let mut plain = config;
+    plain.decoder_extensions.geodesic_hybrid = None;
+    assert_eq!(run("geodesic-hybrid-none", plain), vec![Ok(0)]);
 }
 
 #[test]
