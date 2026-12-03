@@ -18,7 +18,8 @@ use std::sync::Mutex;
 
 use crate::component::{ComponentError, ComponentValue, HostCapability};
 use crate::{
-    ExpertGroupScore, ExpertNormalization, ExpertRoutingConfig, ExpertScoring, HybridDecoderBlock,
+    DifferentialGateActivation, ExpertGroupScore, ExpertNormalization, ExpertRoutingConfig,
+    ExpertScoring, GeodesicHybridConfig, GeodesicHybridMixer, HybridDecoderBlock,
     HyperConnectionConfig, LatentAttentionConfig, LayerSpec, LinearAttentionConfig,
     Mamba2HybridConfig, MixtureOfExpertsConfig, ModelArchitectureConfig, NgramEmbeddingConfig,
     RopeFrequencyScaling, TokenSelectionConfig,
@@ -68,8 +69,10 @@ pub struct ModelConfigCapability {
 /// when the bound configuration declares one, a Component must have read
 /// it before its graph is accepted. Activation must always be read, so a
 /// Component can distinguish an unknown activation from a supported one.
-const FEATURE_FUNCTIONS: [&str; 17] = [
+const FEATURE_FUNCTIONS: [&str; 19] = [
     "mamba2-hybrid",
+    "geodesic-hybrid",
+    "mixture-of-experts",
     "linear-attention",
     "decoder-variants",
     "hyper-connections",
@@ -208,6 +211,10 @@ impl ModelConfigCapability {
                     "rope-layers" => config.rope_layers.is_some(),
                     "encoder-config" => entry.encoder.is_some(),
                     "mamba2-hybrid" => config.decoder_extensions.mamba2_hybrid.is_some(),
+                    "geodesic-hybrid" => config.decoder_extensions.geodesic_hybrid.is_some(),
+                    // This form requires reading expert counts explicitly;
+                    // older decoder contracts keep their previous behavior.
+                    "mixture-of-experts" => config.decoder_extensions.geodesic_hybrid.is_some(),
                     "linear-attention" => config.linear_attention.is_some(),
                     "decoder-variants" => decoder_variants_declared(config),
                     "hyper-connections" => config.decoder_extensions.hyper_connections.is_some(),
@@ -433,6 +440,113 @@ fn encode_mamba2_hybrid(hybrid: Option<&Mamba2HybridConfig>) -> ComponentValue {
             ),
             field("conv-bias", ComponentValue::Bool(hybrid.conv_bias)),
             field("linear-bias", ComponentValue::Bool(hybrid.linear_bias)),
+        ]))
+    }))
+}
+
+/// `option<geodesic-hybrid-config>` (`1.18.0`).
+fn encode_geodesic_hybrid(hybrid: Option<&GeodesicHybridConfig>) -> ComponentValue {
+    let field = |name: &str, value: ComponentValue| (name.to_string(), value);
+    ComponentValue::Option(hybrid.map(|hybrid| {
+        let mamba = hybrid.mamba3;
+        let attention = hybrid.attention;
+        Box::new(ComponentValue::Record(vec![
+            field(
+                "layers",
+                ComponentValue::List(
+                    hybrid
+                        .layers
+                        .iter()
+                        .map(|layer| {
+                            ComponentValue::Enum(
+                                match layer {
+                                    GeodesicHybridMixer::Mamba3 => "mamba3",
+                                    GeodesicHybridMixer::DifferentialTpa => "differential-tpa",
+                                }
+                                .into(),
+                            )
+                        })
+                        .collect(),
+                ),
+            ),
+            field(
+                "mamba3",
+                ComponentValue::Record(vec![
+                    field("heads", ComponentValue::U32(mamba.heads)),
+                    field("head-dimension", ComponentValue::S64(mamba.head_dim as i64)),
+                    field("groups", ComponentValue::U32(mamba.groups)),
+                    field("rank", ComponentValue::U32(mamba.rank)),
+                    field(
+                        "state-dimension",
+                        ComponentValue::S64(mamba.state_dim as i64),
+                    ),
+                    field("angles", ComponentValue::S64(mamba.angles as i64)),
+                    field("epsilon", ComponentValue::F64(mamba.epsilon)),
+                    field("decay-floor", ComponentValue::F64(mamba.decay_floor)),
+                    field(
+                        "zero-centered-norm",
+                        ComponentValue::Bool(mamba.zero_centered_norm),
+                    ),
+                ]),
+            ),
+            field(
+                "attention",
+                ComponentValue::Record(vec![
+                    field("query-heads", ComponentValue::U32(attention.query_heads)),
+                    field("signal-heads", ComponentValue::U32(attention.signal_heads)),
+                    field("kv-heads", ComponentValue::U32(attention.kv_heads)),
+                    field(
+                        "head-dimension",
+                        ComponentValue::S64(attention.head_dim as i64),
+                    ),
+                    field("rank", ComponentValue::U32(attention.rank)),
+                    field("epsilon", ComponentValue::F64(attention.epsilon)),
+                    field(
+                        "zero-centered-norm",
+                        ComponentValue::Bool(attention.zero_centered_norm),
+                    ),
+                    field("score-scale", ComponentValue::F64(attention.score_scale)),
+                    field("softcap", ComponentValue::F64(attention.softcap)),
+                    field(
+                        "window-left",
+                        ComponentValue::S64(attention.window_left as i64),
+                    ),
+                    field(
+                        "round-bfloat16",
+                        ComponentValue::Bool(attention.round_bfloat16),
+                    ),
+                ]),
+            ),
+            field(
+                "attention-gate",
+                ComponentValue::Option(hybrid.attention_gate.map(|gate| {
+                    Box::new(ComponentValue::Record(vec![
+                        field(
+                            "activation",
+                            ComponentValue::Enum(
+                                match gate.activation {
+                                    DifferentialGateActivation::Silu => "silu",
+                                    DifferentialGateActivation::Sigmoid => "sigmoid",
+                                }
+                                .into(),
+                            ),
+                        ),
+                        field("offset", ComponentValue::F64(gate.offset)),
+                    ]))
+                })),
+            ),
+            field(
+                "routed-input-size",
+                ComponentValue::S64(hybrid.routed_input_size as i64),
+            ),
+            field(
+                "embedding-l2-epsilon",
+                ComponentValue::F64(hybrid.embedding_l2_epsilon),
+            ),
+            field(
+                "max-positions",
+                ComponentValue::S64(hybrid.max_positions as i64),
+            ),
         ]))
     }))
 }
@@ -767,6 +881,7 @@ impl HostCapability for ModelConfigCapability {
             | "latent-norm-epsilon"
             | "encoder-config"
             | "mamba2-hybrid"
+            | "geodesic-hybrid"
             | "linear-attention"
             | "decoder-variants"
             | "hyper-connections"
@@ -802,6 +917,9 @@ impl HostCapability for ModelConfigCapability {
                     "encoder-config" => encode_encoder_config(entry.encoder.as_ref()),
                     "mamba2-hybrid" => {
                         encode_mamba2_hybrid(config.decoder_extensions.mamba2_hybrid.as_ref())
+                    }
+                    "geodesic-hybrid" => {
+                        encode_geodesic_hybrid(config.decoder_extensions.geodesic_hybrid.as_ref())
                     }
                     "linear-attention" => encode_linear_attention(config.linear_attention.as_ref()),
                     "decoder-variants" => encode_decoder_variants(config),

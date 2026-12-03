@@ -649,3 +649,20 @@ Reference CPU tests use PyTorch 2.15 CPU to compare ordinary, zero and
 below-epsilon rows and the logits projected from their normalized values. The
 operator supplies an embedding-normalization primitive; it does not qualify
 complete Olala inference or any GPU provider.
+
+### Geodesic hybrid model configuration
+
+The additive `model-component-graph@1.18.0` model-config contract describes
+the ordered Mamba-3 and differential-TPA mixers, their geometry and numerics,
+the optional output gate, routed input width, embedding L2 epsilon and context
+limit. The Runtime validates these fields, rejects unsupported combinations,
+and requires a Component to read the hybrid form and the separately declared
+expert counts, routing, normalization and activation. Older Components keep
+linking but cannot silently ignore this form. Synthetic Wasmtime probes check
+the nested ABI, the required reads and compatibility with earlier Components.
+
+This contract does not implement a full model. The production configuration
+accepts explicitly non-RoPE Component layers with a zero base, while native
+Qwen execution still requires RoPE. The complete loader, graph, cache
+compatibility and state execution paths still need to be integrated and
+qualified before claiming checkpoint support.

@@ -1,4 +1,4 @@
-package magnetar:model-component-graph@1.17.0;
+package magnetar:model-component-graph@1.18.0;
 
 /// Runtime-owned graph-builder Capability (`model-component-graph-contract`):
 /// a Model Component calls these operations to incrementally describe an
@@ -636,6 +636,101 @@ interface model-config {
   /// Added in 1.15.0: a declared hybrid must be read before its graph is
   /// accepted. Older Components continue linking but cannot ignore it.
   mamba2-hybrid: func() -> option<mamba2-hybrid-config>;
+
+  /// One mixer in a decoder where each layer runs a mixer followed by an
+  /// expert MLP, with a separate geodesic residual update after each.
+  enum geodesic-hybrid-mixer {
+    mamba3,
+    differential-tpa,
+  }
+
+  /// Geometry and numerical attributes of the portable `mamba3-mixer@1`
+  /// form. It has four separate recurrent tensors: angle, SSM, previous
+  /// key and previous input. These are not attention KV histories. At a
+  /// prefill boundary the angle state is reduced modulo `2*pi`; an
+  /// incremental decode step leaves its next angle unwrapped. The graph
+  /// expresses that distinction explicitly. This mixer form requires one
+  /// group, `heads * head-dimension = 2 * hidden-size`, an even state
+  /// dimension, and `angles = floor(state-dimension / 4)`.
+  record mamba3-mixer-config {
+    heads: u32,
+    head-dimension: u64,
+    groups: u32,
+    rank: u32,
+    state-dimension: u64,
+    angles: u64,
+    epsilon: f64,
+    decay-floor: f64,
+    zero-centered-norm: bool,
+  }
+
+  /// Geometry and numerical attributes of
+  /// `windowed-projected-differential-attention@1`: biasless low-rank K/V
+  /// projections, token-specific raw K/V shifts, Q/K normalization,
+  /// position-dependent query scaling, causal windowed attention and learned
+  /// noise-head subtraction. This form has no Q/K RoPE or value embedding.
+  /// Raw previous K/V are separate recurrent tensors; normalized K and
+  /// shifted V use bounded chronological KV histories. Query heads comprise
+  /// signal and noise/KV heads; `query-heads = signal-heads + kv-heads` and
+  /// signal heads divide evenly into KV groups. `softcap = 0` disables score
+  /// softcapping.
+  record differential-tpa-config {
+    query-heads: u32,
+    signal-heads: u32,
+    kv-heads: u32,
+    head-dimension: u64,
+    rank: u32,
+    epsilon: f64,
+    zero-centered-norm: bool,
+    score-scale: f64,
+    softcap: f64,
+    window-left: u64,
+    round-bfloat16: bool,
+  }
+
+  /// Elementwise gate applied to differential-attention output before the
+  /// mixer projection. Its projection is biasless; `offset` is added to the
+  /// projected values from the current residual before applying `activation`.
+  record differential-output-gate {
+    activation: gate-activation,
+    offset: f64,
+  }
+
+  /// One ordered, single-sequence decoder form: embeddings divided by
+  /// `max(L2 norm, embedding-l2-epsilon)` along their last axis;
+  /// one Mamba-3 or differential TPA mixer and one routed/shared expert MLP
+  /// per layer; learned geodesic residual updates after both; and an LM head
+  /// without a final normalization. Mixer and MLP projections are biasless.
+  /// The expert MLP's activation, counts and routing are declared separately
+  /// by `hidden-activation`, `mixture-of-experts`, `expert-routing` and
+  /// `expert-normalization`; the Component must read and validate them and
+  /// reject an MLP layer that is not the declared mixture of experts.
+  /// `routed-input-size` is the width after the routed down-projection and
+  /// before each expert, with an up-projection back to hidden size. This form
+  /// does not describe packed documents, value embeddings or other mixer and
+  /// residual variants. `layers` has one entry per architecture layer, and
+  /// each geodesic update uses that layer's zero-based index; remapped or
+  /// pruned layer indices are not represented. A Component must reject any
+  /// unimplemented form or a sequence for which `position + length` exceeds
+  /// `max-positions`. Counts and dimensions must be positive; `window-left`
+  /// may be zero. Epsilon, decay floor and score scale must be finite,
+  /// positive and representable in F32; softcap must be finite,
+  /// nonnegative and representable in F32; gate offset must be finite and
+  /// representable in F32. Oversized or inconsistent geometry is rejected.
+  record geodesic-hybrid-config {
+    layers: list<geodesic-hybrid-mixer>,
+    mamba3: mamba3-mixer-config,
+    attention: differential-tpa-config,
+    attention-gate: option<differential-output-gate>,
+    routed-input-size: u64,
+    embedding-l2-epsilon: f64,
+    max-positions: u64,
+  }
+
+  /// Added in 1.18.0: `none` when this explicit decoder form is absent. A
+  /// declared value must be read and validated before accepting its graph;
+  /// older Components continue linking but cannot silently ignore it.
+  geodesic-hybrid: func() -> option<geodesic-hybrid-config>;
 }
 
 /// A separate graph-producing world for one bidirectional encoder pass.

@@ -4,7 +4,7 @@
 //! source rather than Runtime implementation source.
 
 use super::*;
-use crate::DecoderExtensions;
+use crate::{DecoderExtensions, DifferentialOutputGate, DifferentialTpaConfig, Mamba3MixerConfig};
 
 fn sample_config() -> ModelArchitectureConfig {
     ModelArchitectureConfig {
@@ -121,6 +121,166 @@ fn mamba2_hybrid_is_exposed_and_must_be_read_by_each_instance() {
     assert_eq!(
         capability.call("plain", "mamba2-hybrid", &[]).unwrap(),
         vec![ComponentValue::Option(None)]
+    );
+}
+
+#[test]
+fn geodesic_hybrid_and_expert_configuration_must_be_read_per_instance() {
+    let capability = ModelConfigCapability::new();
+    let mut config = sample_config();
+    config.hidden_size = 8;
+    config.intermediate_size = 12;
+    config.num_hidden_layers = 2;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 1;
+    config.head_dim = 2;
+    config.attention_bias = false;
+    config.hidden_activation = Some("relu_squared".into());
+    config.mixture_of_experts = Some(MixtureOfExpertsConfig {
+        experts: 4,
+        experts_per_token: 2,
+        expert_intermediate_size: 6,
+        shared_expert_intermediate_size: Some(8),
+        normalize_top_k: true,
+    });
+    config.expert_routing = Some(ExpertRoutingConfig {
+        scoring: ExpertScoring::Sigmoid,
+        groups: None,
+        routed_scaling_factor: 1.0,
+        selection_bias: true,
+        normalization: Some(ExpertNormalization::MultipleExperts),
+        shared_expert_gated: false,
+    });
+    config.decoder_extensions.geodesic_hybrid = Some(GeodesicHybridConfig {
+        layers: vec![
+            GeodesicHybridMixer::Mamba3,
+            GeodesicHybridMixer::DifferentialTpa,
+        ],
+        mamba3: Mamba3MixerConfig {
+            heads: 4,
+            head_dim: 4,
+            groups: 1,
+            rank: 2,
+            state_dim: 8,
+            angles: 2,
+            epsilon: 0.125,
+            decay_floor: 0.25,
+            zero_centered_norm: true,
+        },
+        attention: DifferentialTpaConfig {
+            query_heads: 4,
+            signal_heads: 3,
+            kv_heads: 1,
+            head_dim: 2,
+            rank: 2,
+            epsilon: 0.125,
+            zero_centered_norm: false,
+            score_scale: 0.5,
+            softcap: 0.0,
+            window_left: 0,
+            round_bfloat16: true,
+        },
+        attention_gate: Some(DifferentialOutputGate {
+            activation: DifferentialGateActivation::Sigmoid,
+            offset: -0.5,
+        }),
+        routed_input_size: 4,
+        embedding_l2_epsilon: 0.125,
+        max_positions: 128,
+    });
+    config.validate().unwrap();
+    capability.bind_config("hybrid", config.clone());
+    capability.bind_config("other", config);
+    assert_eq!(
+        capability.unread_declared_features("hybrid"),
+        vec![
+            "geodesic-hybrid",
+            "mixture-of-experts",
+            "expert-routing",
+            "hidden-activation",
+            "expert-normalization"
+        ]
+    );
+    let values = capability.call("hybrid", "geodesic-hybrid", &[]).unwrap();
+    let [ComponentValue::Option(Some(value))] = values.as_slice() else {
+        panic!("missing geodesic hybrid configuration")
+    };
+    let ComponentValue::Record(fields) = value.as_ref() else {
+        panic!("invalid geodesic hybrid configuration")
+    };
+    assert_eq!(
+        fields[0].1,
+        ComponentValue::List(vec![
+            ComponentValue::Enum("mamba3".into()),
+            ComponentValue::Enum("differential-tpa".into()),
+        ])
+    );
+    let ComponentValue::Record(mamba) = &fields[1].1 else {
+        panic!("missing mixer")
+    };
+    assert_eq!(mamba[5], ("angles".into(), ComponentValue::S64(2)));
+    let ComponentValue::Record(attention) = &fields[2].1 else {
+        panic!("missing attention")
+    };
+    assert_eq!(attention[9], ("window-left".into(), ComponentValue::S64(0)));
+    assert_eq!(
+        attention[10],
+        ("round-bfloat16".into(), ComponentValue::Bool(true))
+    );
+    let ComponentValue::Option(Some(gate)) = &fields[3].1 else {
+        panic!("missing gate")
+    };
+    assert_eq!(
+        gate.as_ref(),
+        &ComponentValue::Record(vec![
+            ("activation".into(), ComponentValue::Enum("sigmoid".into())),
+            ("offset".into(), ComponentValue::F64(-0.5)),
+        ])
+    );
+    assert_eq!(
+        fields[4],
+        ("routed-input-size".into(), ComponentValue::S64(4))
+    );
+    assert_eq!(
+        fields[6],
+        ("max-positions".into(), ComponentValue::S64(128))
+    );
+    for operation in [
+        "mixture-of-experts",
+        "expert-routing",
+        "hidden-activation",
+        "expert-normalization",
+    ] {
+        capability.call("hybrid", operation, &[]).unwrap();
+    }
+    assert!(capability.unread_declared_features("hybrid").is_empty());
+    assert!(
+        capability
+            .unread_declared_features("other")
+            .contains(&"geodesic-hybrid")
+    );
+    assert!(
+        capability
+            .call("hybrid", "geodesic-hybrid", &[ComponentValue::U32(1)])
+            .is_err()
+    );
+    let mut plain = sample_config();
+    plain.mixture_of_experts = Some(MixtureOfExpertsConfig {
+        experts: 4,
+        experts_per_token: 2,
+        expert_intermediate_size: 6,
+        shared_expert_intermediate_size: None,
+        normalize_top_k: true,
+    });
+    capability.bind_config("plain", plain);
+    assert_eq!(
+        capability.call("plain", "geodesic-hybrid", &[]).unwrap(),
+        vec![ComponentValue::Option(None)]
+    );
+    assert!(
+        !capability
+            .unread_declared_features("plain")
+            .contains(&"mixture-of-experts")
     );
 }
 
