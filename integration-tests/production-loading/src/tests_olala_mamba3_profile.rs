@@ -1,20 +1,108 @@
 //! Check Olala's pinned checkpoint plan against the portable operator contract.
 
 use magnetar_component_olala::mamba3_profile::Mamba3Profile;
+use magnetar_loader_huggingface::olala_mamba_weights::{
+    OlalaMambaWeightPlan, plan_pinned_mini_mamba_weights,
+};
+use magnetar_runtime::production_model_ingestion::{
+    ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
+};
 use magnetar_runtime::{
     ComputeDType, DTypeDescriptor, HostTensor, ModelDType, ModelTensorMetadata,
     OperatorAttributeValue, OperatorFamily, OperatorId, ShapeDescriptor, TensorDescriptor,
-    initial_operator_catalog, operator_semantics, tensor_from_raw_bytes,
+    initial_operator_catalog, operator_semantics,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+const CONFIG: &[u8] =
+    include_bytes!("../../../components/olala/tests/fixtures/olala-mini.config.json");
+
+fn checked_weight_plans(
+    profile: &Mamba3Profile,
+    tensors: &[ModelTensorMetadata],
+    layer: usize,
+) -> Vec<OlalaMambaWeightPlan> {
+    let specs = profile.plan_sequence(layer, 1).unwrap().weights;
+    let plans = plan_pinned_mini_mamba_weights(CONFIG, tensors, layer).unwrap();
+    assert_eq!(plans.len(), specs.len());
+    for (plan, spec) in plans.iter().zip(&specs) {
+        assert_eq!(plan.checkpoint_name(), spec.checkpoint_name);
+        assert_eq!(
+            plan.checkpoint_shape(),
+            spec.checkpoint_shape
+                .iter()
+                .map(|&n| n as u64)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            plan.operator_shape(),
+            spec.operator_shape
+                .iter()
+                .map(|&n| n as u64)
+                .collect::<Vec<_>>()
+        );
+        let dtype = match spec.checkpoint_dtype {
+            "F32" => ModelDType::F32,
+            "BF16" => ModelDType::Bf16,
+            dtype => panic!("unsupported checkpoint dtype {dtype}"),
+        };
+        assert_eq!(plan.storage_dtype(), dtype);
+    }
+    plans
+}
+
+#[test]
+fn pinned_olala_loader_and_component_agree_on_mamba_weight_plans() {
+    let profile = Mamba3Profile::from_huggingface_config(CONFIG).unwrap();
+    let header = include_bytes!("../../../loaders/huggingface/testdata/olala-mini/model.header");
+    assert_eq!(
+        Sha256::digest(header)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        "81df2fdc92cc4faa6c66b9786d2103045c6b466a575b31f97151d64f653882f5"
+    );
+    let tensors = magnetar_format_safetensors::parse_header(header, 13_579_677_592)
+        .unwrap()
+        .tensors;
+    assert_eq!(profile.layers().len(), 29);
+    for &layer in profile.layers() {
+        assert_eq!(checked_weight_plans(&profile, &tensors, layer).len(), 11);
+    }
+}
+
+struct CheckpointRegions<'a> {
+    f32: &'a [u8],
+    bf16: &'a [u8],
+}
+
+impl ProductionArtifactPayloadSource for CheckpointRegions<'_> {
+    fn read_payload(
+        &self,
+        range: &ProductionPayloadRange,
+    ) -> Result<Vec<u8>, ProductionIngestionError> {
+        let length = usize::try_from(range.length).map_err(|_| invalid_checkpoint_range())?;
+        [(24, self.f32), (1_000_145_952, self.bf16)]
+            .into_iter()
+            .find_map(|(base, bytes)| {
+                let start = usize::try_from(range.offset.checked_sub(base)?).ok()?;
+                let end = start.checked_add(length)?;
+                bytes.get(start..end).map(<[u8]>::to_vec)
+            })
+            .ok_or_else(invalid_checkpoint_range)
+    }
+}
+
+fn invalid_checkpoint_range() -> ProductionIngestionError {
+    ProductionIngestionError::MalformedMetadata {
+        reason: "Mamba tensor is outside the verified checkpoint ranges".into(),
+    }
+}
+
 #[test]
 fn pinned_olala_mamba3_plan_matches_the_runtime_operator_interface() {
-    let profile = Mamba3Profile::from_huggingface_config(include_bytes!(
-        "../../../components/olala/tests/fixtures/olala-mini.config.json"
-    ))
-    .unwrap();
+    let profile = Mamba3Profile::from_huggingface_config(CONFIG).unwrap();
     let catalog = initial_operator_catalog();
     let operator = catalog
         .get(&OperatorId::magnetar(
@@ -123,55 +211,20 @@ fn real_olala_mamba3_weights_match_pytorch_in_f32() {
         &root.join("olala-mamba3-layer0-bf16.bin"),
         "37becb7237e9f3d731b106eeda23aab33a83e3ee315cb8c616da94b0bf642f0f",
     );
-    let header: serde_json::Value = serde_json::from_slice(&header[8..]).unwrap();
-    let profile = Mamba3Profile::from_huggingface_config(include_bytes!(
-        "../../../components/olala/tests/fixtures/olala-mini.config.json"
-    ))
-    .unwrap();
+    let tensors = magnetar_format_safetensors::parse_header(&header, 13_579_677_592)
+        .unwrap()
+        .tensors;
+    let profile = Mamba3Profile::from_huggingface_config(CONFIG).unwrap();
     let plan = profile.plan_sequence(0, 2).unwrap();
-    let mut weights = Vec::new();
-    for spec in &plan.weights {
-        let entry = &header[&spec.checkpoint_name];
-        let shape: Vec<usize> = serde_json::from_value(entry["shape"].clone()).unwrap();
-        assert_eq!(shape, spec.checkpoint_shape, "{}", spec.checkpoint_name);
-        assert_eq!(
-            entry["dtype"], spec.checkpoint_dtype,
-            "{}",
-            spec.checkpoint_name
-        );
-        let start = entry["data_offsets"][0].as_u64().unwrap() as usize;
-        let end = entry["data_offsets"][1].as_u64().unwrap() as usize;
-        let (base, region, dtype) = match spec.checkpoint_dtype {
-            "F32" => (24, &f32_range, ModelDType::F32),
-            "BF16" => (1_000_145_952, &bf16_range, ModelDType::Bf16),
-            _ => panic!("unexpected checkpoint dtype"),
-        };
-        let raw = &region[start - base..end - base];
-        let metadata = ModelTensorMetadata {
-            name: spec.checkpoint_name.clone(),
-            shape: shape.iter().map(|&value| value as u64).collect(),
-            storage_dtype: dtype,
-            layout: None,
-            shard: None,
-            offset_bytes: None,
-            size_bytes: Some(raw.len() as u64),
-            quantization: None,
-            expected_compute_dtype: None,
-            digest: None,
-        };
-        let decoded = tensor_from_raw_bytes(&metadata, raw).unwrap();
-        let reordered = spec.reorder_f32(&decoded.data).unwrap();
-        weights.push(
-            HostTensor::new(
-                spec.operator_shape
-                    .iter()
-                    .map(|&n| n as u64)
-                    .collect::<Vec<_>>(),
-                reordered,
-            )
-            .unwrap(),
-        );
-    }
+    let plans = checked_weight_plans(&profile, &tensors, 0);
+    let source = CheckpointRegions {
+        f32: &f32_range,
+        bf16: &bf16_range,
+    };
+    let weights: Vec<HostTensor> = plans
+        .iter()
+        .map(|plan| plan.read_f32(&source).unwrap())
+        .collect();
     let mut attributes = BTreeMap::new();
     for (name, value) in [
         ("heads", plan.heads),
