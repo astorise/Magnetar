@@ -2864,6 +2864,50 @@ fn text(value: &str) -> OperatorAttributeValue {
 }
 
 #[test]
+fn l2_normalize_kernel_checks_values_and_output_descriptor() {
+    let input = reference_cpu_host_tensor([2, 3], [3.0, 4.0, 0.0, 0.0, 0.0, 0.0]);
+    let attrs = [("epsilon", OperatorAttributeValue::Float(1e-12))];
+    let output = invoke_extended(
+        "l2-normalize",
+        std::slice::from_ref(&input),
+        &[2, 3],
+        &attrs,
+    )
+    .unwrap();
+    assert_all_close(&output.data, &[0.6, 0.8, 0.0, 0.0, 0.0, 0.0]);
+    assert!(invoke_extended("l2-normalize", &[input], &[3, 2], &attrs).is_none());
+}
+
+#[test]
+fn l2_normalize_rejects_an_aliased_output_without_changing_the_input() {
+    let provider = ReferenceCpuProvider::new();
+    let executor = provider.executor();
+    let advertisements = provider.kernel_advertisements();
+    let advertisement = reference_cpu_kernel_by_name(&advertisements, "l2-normalize");
+    let catalog = initial_operator_catalog();
+    let spec = catalog.get(&advertisement.implemented_operator).unwrap();
+    let input = reference_cpu_host_tensor([1, 2], [3.0, 4.0]);
+    let (id, resource) = reference_cpu_resource("l2-alias", vec![1, 2]);
+    executor.write_tensor(id.clone(), input.clone());
+    let invocation = KernelInvocation::new(
+        KernelInvocationId::new("l2-alias"),
+        advertisement.implemented_operator.clone(),
+        advertisement.id.clone(),
+        ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+        ResourceAffinity::new(FallbackClass::Transparent),
+    )
+    .with_input(resource.clone())
+    .with_output(resource)
+    .with_attributes(BTreeMap::from([(
+        "epsilon".into(),
+        OperatorAttributeValue::Float(1e-12),
+    )]));
+    let result = executor.execute_invocation(advertisement, spec, &invocation);
+    assert_eq!(result.status, KernelResultStatus::Failed);
+    assert_eq!(executor.read_tensor(&id), Some(input));
+}
+
+#[test]
 fn flatten_heads_kernel_checks_the_output_descriptor() {
     let input = reference_cpu_host_tensor([2, 2, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     let output =

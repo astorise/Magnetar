@@ -1010,6 +1010,46 @@ pub(super) fn dispatch_first_native_graph_node(
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
         }
+        "l2-normalize" => {
+            if inputs.len() != 1 || node.outputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects one input and output"),
+                });
+            }
+            crate::operator_semantics::l2_normalize_epsilon(&node.attributes).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            let input = inputs.remove(0);
+            crate::operator_semantics::l2_normalize_validate(input.shape()).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            let shape = input.shape().to_vec();
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid normalized output"),
+                });
+            }
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                node.operator.clone(),
+                vec![node_input_resource(node_id, "input", input)],
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
         "position-range" => {
             if inputs.len() != 1 || node.outputs.len() != 1 {
                 return Err(InferenceApiError::GraphPlanningFailed {
@@ -2199,6 +2239,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "slice-last"
                 | "position-range"
                 | "flatten-heads"
+                | "l2-normalize"
                 | "remainder-scalar"
                 | "add-scalar"
                 | "row-scale"
@@ -2317,6 +2358,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "slice-last"
                 | "position-range"
                 | "flatten-heads"
+                | "l2-normalize"
                 | "remainder-scalar"
                 | "add-scalar"
         ) {
@@ -3145,6 +3187,8 @@ mod differential_attention_tests;
 mod encoder_ops_tests;
 #[cfg(test)]
 mod gated_delta_mixer_tests;
+#[cfg(test)]
+mod l2_normalize_tests;
 #[cfg(test)]
 mod mamba2_tests;
 #[cfg(test)]

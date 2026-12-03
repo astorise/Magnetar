@@ -1634,6 +1634,7 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         baseline_advertisement("slice-last", OperatorFamily::Tensor),
         baseline_advertisement("position-range", OperatorFamily::Tensor),
         baseline_advertisement("flatten-heads", OperatorFamily::Tensor),
+        baseline_advertisement("l2-normalize", OperatorFamily::Normalization),
         baseline_advertisement("remainder-scalar", OperatorFamily::Tensor),
         baseline_advertisement("add-scalar", OperatorFamily::Tensor),
         baseline_advertisement("softmax", OperatorFamily::Activation),
@@ -2653,6 +2654,7 @@ impl ReferenceCpuExecutor {
                 | "add-scalar"
                 | "position-range"
                 | "flatten-heads"
+                | "l2-normalize"
         ) && invocation.outputs.iter().any(|output| {
             invocation
                 .inputs
@@ -3328,6 +3330,18 @@ impl ReferenceCpuExecutor {
                 crate::operator_semantics::flatten_heads(&self.input_tensor(invocation, 0)?)
                     .map_err(KernelError::from)?
             }
+            "l2-normalize" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "l2-normalize expects one input and one output".into(),
+                    });
+                }
+                let epsilon =
+                    crate::operator_semantics::l2_normalize_epsilon(&invocation.attributes)
+                        .map_err(KernelError::from)?;
+                crate::operator_semantics::l2_normalize(&self.input_tensor(invocation, 0)?, epsilon)
+                    .map_err(KernelError::from)?
+            }
             "differential-attention" => {
                 if invocation.inputs.len() != 4
                     || invocation.outputs.len() != 1
@@ -3719,6 +3733,7 @@ impl ReferenceCpuExecutor {
                 | "add-scalar"
                 | "position-range"
                 | "flatten-heads"
+                | "l2-normalize"
                 | "differential-attention"
         ) && invocation
             .outputs

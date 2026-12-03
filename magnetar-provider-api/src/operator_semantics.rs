@@ -19,6 +19,7 @@ mod gated_delta_mixer;
 mod gated_delta_mixer_core;
 mod gated_residual;
 mod hyper_stream_operators;
+mod l2_normalize;
 mod mamba2_mixer;
 mod mamba3_core;
 mod mamba3_mimo;
@@ -56,6 +57,7 @@ pub use hyper_stream_operators::{
     hyper_stream_output_shapes, ngram_embedding_from_attributes, ngram_ple_from_attributes,
     qsa_select_from_attributes,
 };
+pub use l2_normalize::{l2_normalize, l2_normalize_epsilon, l2_normalize_validate};
 pub use mamba2_mixer::{Mamba2Mixer, mamba2_mixer, mamba2_mixer_from_attributes};
 pub use mamba3_core::Geometry as Mamba3Mimo;
 pub use mamba3_mimo::{mamba3_mimo, mamba3_mimo_from_attributes};
@@ -140,7 +142,16 @@ pub fn moe_route(logits: &[f32], top_k: usize, normalize: bool) -> Vec<(usize, f
     let exps: Vec<f32> = logits.iter().map(|&x| (x - max).exp()).collect();
     let sum: f32 = exps.iter().sum();
     let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.sort_by(|&a, &b| exps[b].total_cmp(&exps[a]).then(a.cmp(&b)));
+    let largest_first = |&a: &usize, &b: &usize| exps[b].total_cmp(&exps[a]).then(a.cmp(&b));
+    // The order is total (ties go to the lower index), so the `top_k` first are
+    // the same set a full sort puts first: pick them out, then sort only those
+    // (a prompt of 4,032 tokens routes 4,032 rows of 512 experts a layer).
+    let kept = top_k.min(order.len());
+    if kept > 0 && kept < order.len() {
+        order.select_nth_unstable_by(kept - 1, largest_first);
+        order.truncate(kept);
+    }
+    order.sort_by(largest_first);
     let mut chosen: Vec<(usize, f32)> = order
         .into_iter()
         .take(top_k)

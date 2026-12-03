@@ -498,6 +498,7 @@ const FIRST_OPERATOR_SCOPE: &[OperatorScopeEntry] = &[
     first_decoder_optional("token-shift", OperatorFamily::Tensor),
     first_decoder_optional("position-range", OperatorFamily::Tensor),
     first_decoder_optional("flatten-heads", OperatorFamily::Tensor),
+    first_decoder_optional("l2-normalize", OperatorFamily::Normalization),
     first_decoder_optional("differential-attention", OperatorFamily::Attention),
     first_decoder_optional(
         "projected-differential-attention",
