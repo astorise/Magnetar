@@ -2052,6 +2052,23 @@ pub(super) fn execute_first_native_graph_nodes(
         super::row_gather::step_tokens(node, hash, &initial_bindings, &resident_bindings, executor)
     })?;
     if let Some(gather) = &row_gather {
+        for node in graph
+            .nodes
+            .values()
+            .filter(|node| node.operator.name() == "embedding" && gather.reads(&node.id))
+        {
+            let table_edge = &node.inputs[1];
+            if initial_bindings.contains_key(table_edge)
+                || resident_bindings.contains_key(table_edge)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{}' has both a row table and an explicit table input",
+                        node.id
+                    ),
+                });
+            }
+        }
         gather.prefetch();
     }
     // This step's token count, for `PlanGuardContext::sequence_length`
@@ -2273,13 +2290,21 @@ pub(super) fn execute_first_native_graph_nodes(
             _ => (node, false),
         };
         for (input_index, edge_id) in node.inputs.iter().enumerate() {
-            if gathers_rows
-                && input_index == 2
-                && let Some(gather) = &row_gather
-            {
-                // The read is part of resolving the node's inputs.
-                inputs.push(NodeValue::Host(gather.gather(node_id)?));
-                continue;
+            if gathers_rows && let Some(gather) = &row_gather {
+                match (node.operator.name(), input_index) {
+                    // The ordinary embedding kernel reads a small table using
+                    // positional ids; scale and the kernel contract stay intact.
+                    ("embedding", 0) => {
+                        inputs.push(NodeValue::Host(gather.gathered_ids(node_id)?));
+                        continue;
+                    }
+                    ("embedding", 1) | ("ngram-embedding", 2) => {
+                        // The read is part of resolving the node's inputs.
+                        inputs.push(NodeValue::Host(gather.gather(node_id)?));
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let value = match bindings.get(edge_id) {
                 Some((resource_id, shape)) => {

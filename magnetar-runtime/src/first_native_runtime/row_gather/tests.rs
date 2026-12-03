@@ -208,9 +208,10 @@ fn a_step_without_a_row_table_plans_nothing() {
     let fixture = fixture();
     let case = &fixture.ngram_ple;
     let (tables, _) = row_table(case);
-    let ask = |_: &ExecutionNode, _: &NgramEmbedding| -> Result<StepTokens, InferenceApiError> {
-        panic!("a dense step describes no tokens")
-    };
+    let ask =
+        |_: &ExecutionNode, _: Option<&NgramEmbedding>| -> Result<StepTokens, InferenceApiError> {
+            panic!("a dense step describes no tokens")
+        };
 
     let graph = graph_reading(case, &format!("weight.{TABLE_NAME}"));
     assert!(
@@ -294,7 +295,7 @@ fn a_steps_tokens_and_context_come_from_its_host_inputs() {
         (TensorEdgeId::new("input.token_ids"), ids.clone()),
         (TensorEdgeId::new("state.context"), context),
     ]);
-    let step = step_tokens(node, &hash, &initial, &BTreeMap::new(), &provider).unwrap();
+    let step = step_tokens(node, Some(&hash), &initial, &BTreeMap::new(), &provider).unwrap();
     assert_eq!(step.tokens, [5, 9]);
     assert_eq!(step.context, [case.eos_token_id + 3, case.eos_token_id + 7]);
 
@@ -304,7 +305,7 @@ fn a_steps_tokens_and_context_come_from_its_host_inputs() {
         TensorEdgeId::new("state.context"),
         HostTensor::new([2], vec![0.0, 0.0]).unwrap(),
     )]);
-    let error = step_tokens(node, &hash, &only_state, &BTreeMap::new(), &provider)
+    let error = step_tokens(node, Some(&hash), &only_state, &BTreeMap::new(), &provider)
         .expect_err("the ids are not on the host");
     assert!(
         matches!(error, InferenceApiError::GraphPlanningFailed { ref reason } if reason.contains("token ids on the host")),
@@ -319,5 +320,93 @@ fn a_steps_tokens_and_context_come_from_its_host_inputs() {
             HostTensor::new([2], vec![0.5, 0.0]).unwrap(),
         ),
     ]);
-    assert!(step_tokens(node, &hash, &bad, &BTreeMap::new(), &provider).is_err());
+    assert!(step_tokens(node, Some(&hash), &bad, &BTreeMap::new(), &provider).is_err());
+}
+
+#[test]
+fn token_embedding_rejects_bad_ids_shapes_and_non_input_tokens() {
+    let payload = Arc::new(MemoryPayload {
+        bytes: vec![0; 4 * 2 * 2],
+        hints: Mutex::new(Vec::new()),
+    });
+    let table = RowTable::new(payload, 4, 2, RowTableDType::Bf16).unwrap();
+    let tables = BTreeMap::from([(
+        "token_embedding".to_string(),
+        RowTableHandle(Arc::new(table)),
+    )]);
+    let graph = |input: &str, shape: &[u64]| {
+        let edge = |name: &str, shape: &[u64]| {
+            TensorEdge::new(
+                TensorEdgeId::new(name),
+                f32_tensor_descriptor_from_shape(shape),
+            )
+        };
+        ExecutionGraph::new(
+            ExecutionGraphId::new("tokens"),
+            ExecutionGraphPhase::Prefill,
+        )
+        .with_edge(edge(input, &[2]))
+        .with_edge(edge("weight.token_embedding", shape))
+        .with_node(
+            ExecutionNode::new(
+                ExecutionNodeId::new("embedding"),
+                OperatorId::magnetar("embedding", 1, OperatorFamily::Tensor),
+            )
+            .with_input(TensorEdgeId::new(input))
+            .with_input(TensorEdgeId::new("weight.token_embedding")),
+        )
+    };
+    let step = |tokens: Vec<i64>| {
+        move |_: &ExecutionNode, hash: Option<&NgramEmbedding>| {
+            assert!(hash.is_none());
+            Ok(StepTokens {
+                tokens: tokens.clone(),
+                context: Vec::new(),
+            })
+        }
+    };
+    let valid = graph("input.token_ids", &[4, 2]);
+    assert!(RowGather::plan(&valid, &tables, step(vec![0, 4])).is_err());
+    assert!(RowGather::plan(&valid, &tables, step(vec![-1, 0])).is_err());
+    assert!(RowGather::plan(&valid, &tables, step(vec![0])).is_err());
+    assert!(
+        RowGather::plan(
+            &graph("input.token_ids", &[3, 2]),
+            &tables,
+            step(vec![0, 1])
+        )
+        .is_err()
+    );
+    assert!(RowGather::plan(&graph("input.other", &[4, 2]), &tables, step(vec![0, 1])).is_err());
+    let produced = valid.clone().with_node(
+        ExecutionNode::new(
+            ExecutionNodeId::new("produced-ids"),
+            OperatorId::magnetar("add", 1, OperatorFamily::Tensor),
+        )
+        .with_output(TensorEdgeId::new("input.token_ids")),
+    );
+    assert!(RowGather::plan(&produced, &tables, step(vec![0, 1])).is_err());
+    let produced_table = valid.clone().with_node(
+        ExecutionNode::new(
+            ExecutionNodeId::new("produced-table"),
+            OperatorId::magnetar("add", 1, OperatorFamily::Tensor),
+        )
+        .with_output(TensorEdgeId::new("weight.token_embedding")),
+    );
+    assert!(RowGather::plan(&produced_table, &tables, step(vec![0, 1])).is_err());
+
+    let node = &valid.nodes[&ExecutionNodeId::new("embedding")];
+    let provider: Arc<dyn ProviderExecutionApi> =
+        Arc::new(crate::reference_cpu::ReferenceCpuExecutor::new());
+    for (shape, values) in [(vec![2], vec![0.5, 1.0]), (vec![1, 2], vec![0.0, 1.0])] {
+        let inputs = BTreeMap::from([(
+            TensorEdgeId::new("input.token_ids"),
+            HostTensor::new(shape, values).unwrap(),
+        )]);
+        assert!(step_tokens(node, None, &inputs, &BTreeMap::new(), &provider).is_err());
+    }
+    let id = TensorEdgeId::new("input.token_ids");
+    let inputs = BTreeMap::from([(id.clone(), HostTensor::new([2], vec![0.0, 1.0]).unwrap())]);
+    let resident = BTreeMap::from([(id, (TensorResourceId::new("resident-ids"), vec![2]))]);
+    assert!(step_tokens(node, None, &inputs, &resident, &provider).is_err());
 }
