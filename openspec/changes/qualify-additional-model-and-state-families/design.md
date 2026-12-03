@@ -219,6 +219,18 @@ states with the upstream PyTorch class on synthetic hidden states, retaining
 the class's bfloat16 attention-boundary rounding. This is not a qualification
 of native BF16 projections or end-to-end hybrid inference.
 
+On 2026-12-03, both opt-in real-weight tests passed on Windows x86-64
+(Intel i9-12900H, Rust 1.100.1, PyTorch 2.8.0 CPU, NumPy 2.3.5 and
+einops 0.8.1). An isolated test crate included the existing integration-test
+source files with the Runtime's default features disabled; their pinned header
+and tensor ranges were verified by SHA-256. The tests compared full prefill,
+a two-token prefill and two cached steps, including all reported states. The
+Olala profile source used for the tests is unchanged between the pinned
+`d3d67d7` revision and the merged `5197fa9` revision. These are isolated
+operators with synthetic hidden inputs and checkpoint weights converted to
+f32, not a loaded checkpoint, a Runtime Component execution or native BF16
+and GPU qualification.
+
 The production configuration bridge represents a non-RoPE model only when
 every layer explicitly disables RoPE. In that case a zero rotary base is
 accepted for a WebAssembly Component, which must read the declared selection;
