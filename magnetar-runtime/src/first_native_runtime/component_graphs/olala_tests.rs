@@ -860,6 +860,148 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         "production prefill logits",
     );
 
+    // Exercise the same staged operation through the reusable attempt runner.
+    let cache = new_cache(&mut execution_runtime, "olala-history-attempt");
+    let mut attempt_plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &baseline.prefill,
+        &instance,
+        revision,
+        reference.ids.len() as u64,
+        PreparedExecutionPlanGeneration::new(30),
+        &provider,
+    )
+    .unwrap();
+    let attempt = super::super::prefill_chunks::HistoryPrefillAttempt {
+        fixture: &execution_fixture,
+        instance: &instance,
+        cache: &cache,
+        baseline: &baseline.prefill,
+        tokens: reference.ids.len() as u64,
+        chunk: 2,
+    };
+    let output = super::super::prefill_chunks::execute_history_prefill_attempt(
+        &mut execution_runtime,
+        &attempt,
+        &mut attempt_plan,
+        &mut Vec::new(),
+        |rows, position| {
+            build_history(rows, position, None).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })
+        },
+        |start, rows| {
+            Ok(bindings(
+                &reference.ids[start as usize..(start + rows) as usize],
+            ))
+        },
+    )
+    .unwrap();
+    close(
+        &output.1[&TensorEdgeId::new("logits")].data,
+        &reference.full.data[6 * 11..7 * 11],
+        "attempt logits",
+    );
+    assert_eq!(attempt_plan.generation.value(), 34);
+    let staged = execution_runtime.kv_cache(&cache).unwrap();
+    assert!(staged.layer_resources.is_empty());
+    assert!(staged.recurrent_resources.is_empty());
+    assert!(!staged.pending_recurrent_resources.is_empty());
+    let _committed = commit(&mut execution_runtime, &cache, &output.2);
+    for state in output.2.values() {
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.k);
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.v);
+    }
+    execution_runtime.release_kv_cache(&cache).unwrap();
+
+    // A graph-build failure after the first chunk discards staged state and
+    // leaves the caller's full-prompt plan available for a clean retry.
+    let cache = new_cache(&mut execution_runtime, "olala-history-attempt-failure");
+    let mut attempt_plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &baseline.prefill,
+        &instance,
+        revision,
+        reference.ids.len() as u64,
+        PreparedExecutionPlanGeneration::new(40),
+        &provider,
+    )
+    .unwrap();
+    let original_plan = attempt_plan.clone();
+    let attempt = super::super::prefill_chunks::HistoryPrefillAttempt {
+        fixture: &execution_fixture,
+        instance: &instance,
+        cache: &cache,
+        baseline: &baseline.prefill,
+        tokens: reference.ids.len() as u64,
+        chunk: 2,
+    };
+    assert!(
+        super::super::prefill_chunks::execute_history_prefill_attempt(
+            &mut execution_runtime,
+            &attempt,
+            &mut attempt_plan,
+            &mut Vec::new(),
+            |rows, position| if position > 0 {
+                Err(InferenceApiError::GraphPlanningFailed {
+                    reason: "injected graph failure".into(),
+                })
+            } else {
+                build_history(rows, position, None).map_err(|error| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: error.to_string(),
+                    }
+                })
+            },
+            |start, rows| Ok(bindings(
+                &reference.ids[start as usize..(start + rows) as usize]
+            )),
+        )
+        .is_err()
+    );
+    assert_eq!(attempt_plan, original_plan);
+    let failed = execution_runtime.kv_cache(&cache).unwrap();
+    assert!(failed.layer_resources.is_empty());
+    assert!(failed.recurrent_resources.is_empty());
+    assert!(failed.pending_recurrent_resources.is_empty());
+    let output = super::super::prefill_chunks::execute_history_prefill_attempt(
+        &mut execution_runtime,
+        &attempt,
+        &mut attempt_plan,
+        &mut Vec::new(),
+        |rows, position| {
+            build_history(rows, position, None).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })
+        },
+        |start, rows| {
+            Ok(bindings(
+                &reference.ids[start as usize..(start + rows) as usize],
+            ))
+        },
+    )
+    .unwrap();
+    close(
+        &output.1[&TensorEdgeId::new("logits")].data,
+        &reference.full.data[6 * 11..7 * 11],
+        "attempt retry logits",
+    );
+    assert_eq!(attempt_plan.generation.value(), 44);
+    for state in output.2.values() {
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.k);
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.v);
+    }
+    super::super::recurrent_state::discard_recurrent_state(
+        &mut execution_runtime,
+        &executor,
+        &cache,
+    );
+    execution_runtime.release_kv_cache(&cache).unwrap();
+
     weights.remove("layers.1.attention.gate_proj");
     assert!(build(weights, 3).is_err());
 }
