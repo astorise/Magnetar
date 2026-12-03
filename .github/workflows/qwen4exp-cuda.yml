@@ -32,6 +32,10 @@ on:
         description: Run the 4K prompt three times ("false" for a measurement of the decode step alone).
         required: false
         default: "true"
+      long3_only:
+        description: Run the 4K prompt three times alone (with the experts' pages kept, MAGNETAR_GGUF_RETAIN_EXPERT_BYTES), skipping every other measurement.
+        required: false
+        default: "false"
       only_long_timeline:
         description: Skip the two-GPU, synchronized and Device-timeline steps ("true" runs the first step and the 4K prompt's timeline alone).
         required: false
@@ -287,6 +291,7 @@ jobs:
           fi
       - name: Qwen3.8-Flash-Next IQ2_XS on the CUDA Provider
         id: one-gpu
+        if: ${{ inputs.long3_only != 'true' }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -433,8 +438,10 @@ jobs:
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the 4K prompt three times
         # Strata's protocol takes the median of three prompts after a warm-up with its caches
-        # kept as they evolve; the first of these reads the experts cold. No synchronization.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.long_prompt != 'false' }}
+        # kept as they evolve. The experts' pages are kept in the page cache up to 20 GB (the
+        # drive gives 1.3 GB/s and a prompt reads 29 GB of the 37 GB of experts): the first
+        # prompt finds those cached by the load's digest check, the next ones too.
+        if: ${{ !cancelled() && (inputs.long3_only == 'true' || (steps.one-gpu.conclusion != 'skipped' && inputs.long_prompt != 'false')) }}
         timeout-minutes: 90
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -442,6 +449,10 @@ jobs:
           MAGNETAR_QWEN4EXP_STRATA: "all"
           MAGNETAR_QWEN4EXP_LONG_RUNS: "3"
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
+          MAGNETAR_CUDA_EXPERT_RING: "128"
+          MAGNETAR_GGUF_MAP_ADVICE: sequential
+          MAGNETAR_GGUF_DROP_VERIFIED: "1"
+          MAGNETAR_GGUF_RETAIN_EXPERT_BYTES: "20000000000"
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash
@@ -450,9 +461,15 @@ jobs:
           report="$RUNNER_TEMP/qwen4exp-report/long3"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
-            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          free -g | tee "$report/memory-before.txt"
+          vmstat -t 1 > "$report/vmstat.log" 2>&1 &
+          sampler=$!
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          status=${PIPESTATUS[0]}
+          kill "$sampler" 2>/dev/null || true
+          free -g | tee "$report/memory-after.txt"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$status"
       - name: Upload the report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
