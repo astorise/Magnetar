@@ -1,6 +1,6 @@
 // An emulation of the 4K prompt's reads of the experts, without the GPU.
 //
-//   pipebench FILE MODE LAYERS BASE_MIB DEPTH PREFETCH_THREADS NON_EXPERT_MS EXPERT_COMPUTE_MS [SLICE_KIB]
+//   pipebench FILE MODE LAYERS BASE_MIB DEPTH PREFETCH_THREADS NON_EXPERT_MS EXPERT_COMPUTE_MS [SLICE_KIB [CHUNK_MIB]]
 //
 // A layer is three tables of 512 expert slices (SLICE bytes each, 0.5 MiB by
 // default: the export's experts are 1.43 MB each); about 82 % of a layer's
@@ -34,7 +34,8 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { TABLES = 3, EXPERTS = 512, WAVE = 16, CHUNK = 4 << 20, RUN_MAX = 16 };
+enum { TABLES = 3, EXPERTS = 512, WAVE = 16, RUN_MAX = 16 };
+static uint64_t CHUNK = 4 << 20;
 
 static size_t SLICE = 524288;
 static uint64_t TABLE_BYTES, LAYER_BYTES, BASE;
@@ -157,7 +158,7 @@ static pthread_t pf[64];
 static int buffered_ring;
 
 static void build_chunks(int whole) {
-  size_t cap = (size_t)LAYERS * (LAYER_BYTES / CHUNK + 4 * EXPERTS);
+  size_t cap = (size_t)LAYERS * (LAYER_BYTES / CHUNK + 4 * EXPERTS + 4);
   chunks = malloc(cap * sizeof(Chunk));
   layer_first = calloc(LAYERS + 1, sizeof(size_t));
   layer_chunks = calloc(LAYERS, sizeof(int));
@@ -224,6 +225,7 @@ int main(int argc, char **argv) {
   NON_EXPERT_S = atof(argv[7]) / 1000.0;
   EXPERT_COMPUTE_S = atof(argv[8]) / 1000.0;
   if (argc > 9) SLICE = (size_t)atoi(argv[9]) << 10;
+  if (argc > 10) CHUNK = (uint64_t)atoi(argv[10]) << 20;
   TABLE_BYTES = (uint64_t)EXPERTS * SLICE;
   LAYER_BYTES = TABLE_BYTES * TABLES;
 
@@ -234,7 +236,7 @@ int main(int argc, char **argv) {
   if (BASE + (uint64_t)LAYERS * LAYER_BYTES > (uint64_t)st.st_size) { fprintf(stderr, "file too small\n"); return 3; }
   map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd_buffered, 0);
   if (map == MAP_FAILED) { perror("mmap"); return 2; }
-  madvise(map, (size_t)st.st_size, MADV_RANDOM);
+  if (getenv("PIPEBENCH_RANDOM")) madvise(map, (size_t)st.st_size, MADV_RANDOM);
 
   int is_ring = strncmp(mode, "ring-", 5) == 0;
   ring_mode = is_ring;
@@ -325,8 +327,8 @@ int main(int argc, char **argv) {
   if (is_ring) for (int i = 0; i < PREFETCH_THREADS; i++) pthread_join(pf[i], NULL);
   if (own_started && !is_ring && strcmp(mode, "mmap-expert-thread") == 0) pthread_join(hint_thread, NULL);
   double disk = (double)(disk_read_bytes() - disk_before) / 1e9;
-  printf("%-22s depth %d, %d prefetch threads: %6.2f s for %d layers; waiting for bytes %5.2f s, hints on the host %5.2f s; "
+  printf("%-22s depth %d, %d prefetch threads, chunk %lu MiB: %6.2f s for %d layers; waiting for bytes %5.2f s, hints on the host %5.2f s; "
          "the disk read %5.1f GB (%4.2f GB/s); page cache %4.1f -> %4.1f GB\n",
-         mode, DEPTH, PREFETCH_THREADS, total, LAYERS, waiting, hinting, disk, disk / total, cached_before, cached_gb());
+         mode, DEPTH, PREFETCH_THREADS, (unsigned long)(CHUNK >> 20), total, LAYERS, waiting, hinting, disk, disk / total, cached_before, cached_gb());
   return (int)(atomic_load(&checksum) == 1);
 }

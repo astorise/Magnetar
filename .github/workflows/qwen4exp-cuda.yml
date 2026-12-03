@@ -161,6 +161,8 @@ jobs:
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml --no-run
       - name: Download the export
         shell: bash
+        env:
+          IO_ONLY: ${{ inputs.io_only }}
         run: |
           set -eu
           dir="$RUNNER_TEMP/qwen4exp-export"
@@ -173,7 +175,11 @@ jobs:
           start=$(date +%s)
           fetch "$FIRST_FILE" &
           first=$!
-          fetch "$SECOND_FILE" &
+          if [ "${IO_ONLY:-}" = "true" ]; then
+            sleep 0 &
+          else
+            fetch "$SECOND_FILE" &
+          fi
           second=$!
           status=0
           wait "$first" || status=1
@@ -181,7 +187,7 @@ jobs:
           [ "$status" = 0 ] || { echo "::error::a download failed"; exit 1; }
           echo "downloaded in $(( $(date +%s) - start )) s"
           [ "$(stat -c %s "$dir/$FIRST_FILE")" = "$FIRST_SIZE" ] || { echo "::error::$FIRST_FILE has the wrong size"; exit 1; }
-          [ "$(stat -c %s "$dir/$SECOND_FILE")" = "$SECOND_SIZE" ] || { echo "::error::$SECOND_FILE has the wrong size"; exit 1; }
+          [ "${IO_ONLY:-}" = "true" ] || [ "$(stat -c %s "$dir/$SECOND_FILE")" = "$SECOND_SIZE" ] || { echo "::error::$SECOND_FILE has the wrong size"; exit 1; }
           echo "MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Verify the export's digests
         if: ${{ inputs.io_only != 'true' }}
@@ -324,20 +330,21 @@ jobs:
             echo '```'
           } >> "$report/report.md"
           free -g | tee -a "$report/report.md"
-          # mode layers base_mib depth prefetch_threads non_expert_ms expert_compute_ms
+          # mode layers base_mib depth prefetch_threads non_expert_ms expert_compute_ms [slice_kib [chunk_mib]]
           run_one mmap-expert 44 1024 2 0 260 100
           run_one none 44 1024 0 0 260 100
           run_one mmap-expert-thread 44 1024 2 0 260 100
           run_one mmap-table 44 1024 2 0 260 100
           run_one mmap-table 44 1024 4 0 260 100
           run_one mmap-table 44 1024 8 0 260 100
+          run_one ring-whole 44 1024 2 1 260 100
           run_one ring-whole 44 1024 3 2 260 100
-          run_one ring-whole 44 1024 3 4 260 100
-          run_one ring-whole 44 1024 6 4 260 100
+          run_one ring-whole 44 1024 3 2 260 100 512 1
+          run_one ring-whole 44 1024 3 2 260 100 512 16
           run_one ring-whole-buffered 44 1024 3 4 260 100
           run_one ring-needed 44 1024 3 4 260 100
-          run_one ring-needed 44 1024 6 8 260 100
           run_one mmap-expert 44 1024 2 0 260 100
+          run_one ring-whole 44 1024 3 2 260 100
           echo '```' >> "$report/report.md"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Qwen3.8-Flash-Next IQ2_XS on the CUDA Provider
