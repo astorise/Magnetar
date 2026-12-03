@@ -5,6 +5,150 @@
 use super::super::tests::*;
 use super::*;
 
+/// A mapped BF16 table that records the row reads made by graph execution.
+#[derive(Debug)]
+struct TokenEmbeddingMapping {
+    bytes: Vec<u8>,
+    reads: std::sync::Mutex<Vec<(u64, usize)>>,
+}
+
+impl crate::MappedPayload for TokenEmbeddingMapping {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), crate::ProductionIngestionError> {
+        let start = usize::try_from(offset).map_err(|_| {
+            crate::ProductionIngestionError::PayloadOutOfBounds {
+                identity: "embedding".into(),
+            }
+        })?;
+        let source = self
+            .bytes
+            .get(start..start.saturating_add(out.len()))
+            .ok_or_else(|| crate::ProductionIngestionError::PayloadOutOfBounds {
+                identity: "embedding".into(),
+            })?;
+        out.copy_from_slice(source);
+        self.reads.lock().unwrap().push((offset, out.len()));
+        Ok(())
+    }
+
+    fn prefetch(&self, _spans: &[(u64, u64)]) {}
+}
+
+#[test]
+fn mapped_token_embedding_matches_dense_graph_without_reading_the_table_whole() {
+    let tokens = [3.0, 0.0, 3.0, 1.0];
+    let data = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+    let bytes = data
+        .iter()
+        .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+        .collect();
+    let mapping = Arc::new(TokenEmbeddingMapping {
+        bytes,
+        reads: std::sync::Mutex::new(Vec::new()),
+    });
+    let table =
+        Arc::new(crate::RowTable::new(mapping.clone(), 5, 2, crate::RowTableDType::Bf16).unwrap());
+    let graph = ExecutionGraph::new(
+        ExecutionGraphId::new("mapped-embedding"),
+        ExecutionGraphPhase::Prefill,
+    )
+    .with_edge(TensorEdge::new(
+        TensorEdgeId::new("input.token_ids"),
+        f32_tensor_descriptor_from_shape(&[4]),
+    ))
+    .with_edge(TensorEdge::new(
+        TensorEdgeId::new("weight.table"),
+        f32_tensor_descriptor_from_shape(&[5, 2]),
+    ))
+    .with_edge(TensorEdge::new(
+        TensorEdgeId::new("output.embedding"),
+        f32_tensor_descriptor_from_shape(&[4, 2]),
+    ))
+    .with_node(
+        ExecutionNode::new(
+            ExecutionNodeId::new("embedding"),
+            OperatorId::magnetar("embedding", 1, OperatorFamily::Tensor),
+        )
+        .with_attribute("scale", OperatorAttributeValue::Float(1.5))
+        .with_input(TensorEdgeId::new("input.token_ids"))
+        .with_input(TensorEdgeId::new("weight.table"))
+        .with_output(TensorEdgeId::new("output.embedding")),
+    );
+    graph.validate(&initial_operator_catalog()).unwrap();
+
+    let execute = |mapped: bool, shadow: bool| {
+        let fixture = e2e_fixture().unwrap();
+        let mut runtime = build_runtime_trusting_fixture(&fixture);
+        let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+        if mapped {
+            runtime
+                .model_instances_mut()
+                .instance_mut(&instance)
+                .unwrap()
+                .definition
+                .resource_bindings
+                .row_tables
+                .insert("table".into(), crate::RowTableHandle(table.clone()));
+        }
+        let revision = require_ready_first_native_instance(&runtime, &instance)
+            .unwrap()
+            .status()
+            .mutation_version;
+        let mut plan = prepare_first_native_plan_for_graph(
+            &runtime,
+            &graph,
+            &instance,
+            revision,
+            4,
+            PreparedExecutionPlanGeneration::new(1),
+            &ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME),
+        )
+        .unwrap();
+        let mut bindings = BTreeMap::from([(
+            TensorEdgeId::new("input.token_ids"),
+            HostTensor::new([4], tokens.to_vec()).unwrap(),
+        )]);
+        if !mapped || shadow {
+            bindings.insert(
+                TensorEdgeId::new("weight.table"),
+                HostTensor::new([5, 2], data.to_vec()).unwrap(),
+            );
+        }
+        let (_, outputs, _, _) = execute_first_native_graph_materializing(
+            &mut runtime,
+            &fixture,
+            &instance,
+            &KvCacheId::new("mapped-embedding").unwrap(),
+            &graph,
+            &mut plan,
+            bindings,
+            None,
+            Some(0),
+            &mut Vec::new(),
+            MaterializedEdges::All,
+            None,
+            None,
+        )?;
+        Ok::<_, InferenceApiError>(outputs[&TensorEdgeId::new("output.embedding")].clone())
+    };
+    let dense = execute(false, false).unwrap();
+    let mapped = execute(true, false).unwrap();
+    assert_eq!(mapped, dense);
+    assert_eq!(mapped.data, [10.5, 12.0, 1.5, 3.0, 10.5, 12.0, 4.5, 6.0]);
+    assert_eq!(
+        *mapping.reads.lock().unwrap(),
+        [(12, 4), (0, 4), (12, 4), (4, 4)]
+    );
+    assert!(matches!(
+        execute(true, true),
+        Err(InferenceApiError::GraphPlanningFailed { .. })
+    ));
+    assert_eq!(mapping.reads.lock().unwrap().len(), 4);
+}
+
 #[test]
 fn e2e_graph_nodes_transport_stays_tensor_value_typed() {
     check_execute_qwen_graph_nodes_transport_has_no_host_tensor_typed_calls().expect(
