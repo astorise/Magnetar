@@ -3577,6 +3577,31 @@ fn concat_across_heads_interleaves_heads_and_broadcasts_a_single_one() {
     assert_eq!(rows.shape, vec![4, 6]);
 }
 
+#[test]
+fn add_scalar_cpu_rejects_bad_attributes_and_output_shape() {
+    let input = reference_cpu_host_tensor([2, 2], [-2.0, -1.0, 0.0, 3.0]);
+    let attributes = [("value", float(1.15))];
+    let result = invoke_extended(
+        "add-scalar",
+        std::slice::from_ref(&input),
+        &[2, 2],
+        &attributes,
+    )
+    .expect("a finite scalar runs");
+    assert_all_close(&result.data, &[-0.85, 0.15, 1.15, 4.15]);
+    assert!(invoke_extended("add-scalar", std::slice::from_ref(&input), &[2, 2], &[]).is_none());
+    assert!(
+        invoke_extended(
+            "add-scalar",
+            std::slice::from_ref(&input),
+            &[2, 2],
+            &[("value", float(f64::INFINITY))]
+        )
+        .is_none()
+    );
+    assert!(invoke_extended("add-scalar", &[input], &[4], &attributes).is_none());
+}
+
 /// transformers 5.23's `_compute_yarn_parameters` inverse frequencies, as
 /// f32 bits: DeepSeek-V2-Lite's YaRN (64 rotated dimensions, base 1e4,
 /// factor 40, 4096 original positions, beta 32/1, truncated range), then a
