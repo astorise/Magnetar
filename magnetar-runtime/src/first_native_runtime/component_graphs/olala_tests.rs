@@ -461,6 +461,8 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         &ComponentTrustStore::default().trust_digest(&digest.value),
     )
     .unwrap();
+    assert!(!registered_component_targets_history_prefill_contract(&legacy_digest).unwrap());
+    assert!(registered_component_targets_history_prefill_contract(&digest).unwrap());
     let request = |tokens, position, segment| FirstNativeHistoryPrefillGraphRequest {
         architecture: &config,
         weight_shapes: &weights,
