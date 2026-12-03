@@ -416,6 +416,30 @@ jobs:
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the 4K prompt three times, a ring of 64 raw buffers
+        # The same with the arena's ring of raw buffers (host staging and Device) at 64 instead of
+        # 16: the host reads four waves of misses ahead of the Device instead of one, where the
+        # 4K prompt waited 7.9 s for staging buffers (run 46935764507).
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        timeout-minutes: 90
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_CUDA_SYNC_NODES: "0"
+          MAGNETAR_QWEN4EXP_STRATA: "all"
+          MAGNETAR_QWEN4EXP_LONG_RUNS: "3"
+          MAGNETAR_CUDA_EXPERT_RING: "64"
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
+          MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
+          MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          report="$RUNNER_TEMP/qwen4exp-report/long3-ring"
+          mkdir -p "$report"
+          export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Upload the report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
