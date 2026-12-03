@@ -698,6 +698,82 @@ fn valid_minimal_config_builds_descriptor() {
 }
 
 #[test]
+fn nonrotary_component_requires_an_explicit_disabled_selection() {
+    let mut component = small_identity();
+    component.implementation = ModelComponentImplementationKind::WebAssemblyComponent;
+    let mut config = small_config();
+    config.architecture.position_encoding = PositionEncodingKind::None;
+    config.rope_layers = Some(vec![false; config.architecture.layer_count as usize]);
+    config.rope.base = 0.0;
+    config.validate(&component).unwrap();
+    let descriptor = first_native_component_descriptor(component.clone(), &config).unwrap();
+    assert_eq!(
+        descriptor.architecture.position_encoding,
+        PositionEncodingKind::None
+    );
+    assert!(config.validate(&small_identity()).is_err());
+
+    let mut missing = config.clone();
+    missing.rope_layers = None;
+    assert!(missing.validate(&component).is_err());
+    let mut mixed = config.clone();
+    mixed.rope_layers.as_mut().unwrap()[0] = true;
+    assert!(mixed.validate(&component).is_err());
+    let mut scaling = config.clone();
+    scaling.rope.scale = Some(2.0);
+    assert!(scaling.validate(&component).is_err());
+    for base in [f64::NAN, f64::INFINITY, -1.0] {
+        let mut invalid = config.clone();
+        invalid.rope.base = base;
+        assert!(invalid.validate(&component).is_err());
+    }
+
+    let mut rotary = small_config();
+    rotary.rope.base = f64::NAN;
+    assert!(rotary.validate(&component).is_err());
+    rotary.rope.base = 10_000.0;
+    rotary.rope_layers = Some(vec![true, false]);
+    assert!(rotary.validate(&small_identity()).is_err());
+    assert!(rotary.validate(&component).is_ok());
+}
+
+#[test]
+fn prefix_cache_distinguishes_nonrotary_and_per_layer_rope() {
+    let identity = small_identity();
+    let model = GenerationModelReference::LoadedModelContext("ctx".into());
+    let tokenizer = TokenizerId::new("tokenizer").unwrap();
+    let compatibility = |config: &FirstNativeModelConfig| {
+        qwen_prefix_cache_compatibility(
+            &identity,
+            config,
+            model.clone(),
+            tokenizer.clone(),
+            None,
+            None,
+        )
+    };
+    let rotary = small_config();
+    let mut without_rope = rotary.clone();
+    without_rope.architecture.position_encoding = PositionEncodingKind::None;
+    without_rope.rope_layers = Some(vec![false, false]);
+    without_rope.rope.base = 0.0;
+    assert!(
+        compatibility(&rotary)
+            .validate_reuse(&compatibility(&without_rope))
+            .is_err()
+    );
+    let mut mixed = rotary.clone();
+    mixed.rope_layers = Some(vec![true, false]);
+    let mut other_mixed = rotary;
+    other_mixed.rope_layers = Some(vec![false, true]);
+    assert!(
+        compatibility(&mixed)
+            .validate_reuse(&compatibility(&other_mixed))
+            .is_err()
+    );
+}
+
+#[test]
 fn invalid_architecture_family_is_rejected() {
     let mut architecture = small_architecture();
     architecture.family = "llama".into();
@@ -890,10 +966,15 @@ fn adapter_target_validation_exposes_expected_modules() {
     let config = small_config();
     let compatibility = qwen_adapter_architecture_compatibility(&config, "qwen-baseline");
     assert!(compatibility.target_modules.contains("q_proj"));
+    assert_eq!(compatibility.position_encoding.as_deref(), Some("rotary"));
     assert_eq!(
         compatibility.hidden_size,
         Some(config.architecture.hidden_size)
     );
+    let mut nonrotary = config;
+    nonrotary.architecture.position_encoding = PositionEncodingKind::None;
+    let compatibility = qwen_adapter_architecture_compatibility(&nonrotary, "component");
+    assert_eq!(compatibility.position_encoding.as_deref(), Some("none"));
 }
 
 #[test]
