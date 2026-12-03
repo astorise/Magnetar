@@ -7,6 +7,8 @@
 //! (`replay-bucketed-prefill`), so every pass shares one graph and one plan.
 //! Graphs with recurrent state only use this path when every chunk is full:
 //! padding would otherwise advance that state beyond the prompt.
+//! A 1.19 Component on the Reference CPU can instead build unpadded graphs
+//! for each copy-history boundary and stage their state until final commit.
 
 use super::*;
 
@@ -162,6 +164,164 @@ pub(crate) fn recurrent_prefill_continues_history(graph: &ExecutionGraph) -> boo
         }
     }
     mixers > 0 && bindings.len() == mixers * 2
+}
+
+/// Inputs shared by every graph in one copy-history prefill attempt.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) struct HistoryPrefillAttempt<'a> {
+    pub(super) fixture: &'a E2eFixture,
+    pub(super) instance: &'a ModelInstanceId,
+    pub(super) cache: &'a KvCacheId,
+    pub(super) baseline: &'a ExecutionGraph,
+    pub(super) tokens: u64,
+    pub(super) chunk: u64,
+}
+
+/// Execute unpadded copy-history chunks as one uncommitted attempt. Every
+/// transition is validated and the caller's plan is replaced only on success.
+/// On failure all staged state owned by this attempt is discarded. The final
+/// KV and recurrent state remain pending for the normal generation commit.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn execute_history_prefill_attempt<Build, Inputs>(
+    runtime: &mut Runtime,
+    attempt: &HistoryPrefillAttempt<'_>,
+    plan: &mut PreparedExecutionPlan,
+    events: &mut Vec<PerNodeCausalEvent>,
+    mut build_graph: Build,
+    mut inputs_for: Inputs,
+) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError>
+where
+    Build: FnMut(u64, u64) -> Result<ExecutionGraph, InferenceApiError>,
+    Inputs: FnMut(u64, u64) -> Result<BTreeMap<TensorEdgeId, HostTensor>, InferenceApiError>,
+{
+    let fail = |reason: &str| InferenceApiError::GraphPlanningFailed {
+        reason: reason.into(),
+    };
+    if attempt.tokens == 0 || attempt.chunk == 0 {
+        return Err(fail("history prefill requires nonempty chunks"));
+    }
+    let provider = plan
+        .scope
+        .provider
+        .clone()
+        .ok_or_else(|| fail("prefill plan has no Provider"))?;
+    if provider.as_str() != REFERENCE_CPU_PROVIDER_NAME {
+        return Err(fail(
+            "history-aware chunking is qualified only for the Reference CPU Provider",
+        ));
+    }
+    let executor = resolve_kernel_execution_provider(runtime, &provider)?;
+    let cache = runtime.kv_cache(attempt.cache)?;
+    if !cache.layer_resources.is_empty()
+        || !cache.recurrent_resources.is_empty()
+        || !cache.pending_recurrent_resources.is_empty()
+    {
+        return Err(InferenceApiError::KvCacheUnavailable {
+            reason: "history prefill requires a fresh session cache".into(),
+        });
+    }
+    let mut candidate = plan.clone();
+    let mut history: Option<LayerKvMap> = None;
+    let mut previous: Option<(ExecutionGraph, u64, u64)> = None;
+    let result = (|| {
+        let mut last = None;
+        for (start, rows) in chunk_spans(attempt.tokens, attempt.chunk) {
+            let graph = build_graph(rows, start)?;
+            if let Some((old, position, count)) = &previous {
+                super::history_decode_planning::advance_first_native_history_prefill_plan(
+                    runtime,
+                    attempt.instance,
+                    old,
+                    *position,
+                    *count,
+                    &graph,
+                    start,
+                    rows,
+                    &mut candidate,
+                )?;
+            } else {
+                super::history_decode_planning::start_first_native_history_prefill_plan(
+                    runtime,
+                    attempt.instance,
+                    attempt.baseline,
+                    attempt.tokens,
+                    &graph,
+                    rows,
+                    &mut candidate,
+                )?;
+            }
+            let pass = execute_first_native_graph_namespaced(
+                runtime,
+                attempt.fixture,
+                attempt.instance,
+                attempt.cache,
+                &graph,
+                &mut candidate,
+                inputs_for(start, rows)?,
+                history.as_ref(),
+                Some(start),
+                events,
+                MaterializedEdges::Row(&["logits"], rows - 1),
+                None,
+                None,
+                None,
+                true,
+            )?;
+            if pass.3 != provider {
+                if let Ok(actual) = resolve_kernel_execution_provider(runtime, &pass.3) {
+                    release_staged_history(runtime, &actual, &pass.2, None);
+                }
+                return Err(fail("history prefill changed Provider"));
+            }
+            if pass.2.is_empty() || pass.2.values().any(|state| state.rows.is_some()) {
+                release_staged_history(runtime, &executor, &pass.2, history.as_ref());
+                return Err(fail(
+                    "history prefill produced incompatible pending resources",
+                ));
+            }
+            if let Some(old) = history.replace(pass.2.clone()) {
+                release_staged_history(runtime, &executor, &old, history.as_ref());
+            }
+            previous = Some((graph, start, rows));
+            last = Some(pass);
+        }
+        last.ok_or_else(|| fail("history prefill produced no chunks"))
+    })();
+    match result {
+        Ok(output) => {
+            *plan = candidate;
+            Ok(output)
+        }
+        Err(error) => {
+            if let Some(history) = &history {
+                release_staged_history(runtime, &executor, history, None);
+            }
+            super::recurrent_state::discard_recurrent_state(runtime, &executor, attempt.cache);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn release_staged_history(
+    runtime: &mut Runtime,
+    executor: &Arc<dyn ProviderExecutionApi>,
+    history: &LayerKvMap,
+    keep: Option<&LayerKvMap>,
+) {
+    let retained: BTreeSet<_> = keep
+        .into_iter()
+        .flat_map(|layers| layers.values())
+        .flat_map(|state| [state.k.clone(), state.v.clone()])
+        .collect();
+    let released: BTreeSet<_> = history
+        .values()
+        .flat_map(|state| [state.k.clone(), state.v.clone()])
+        .filter(|id| !retained.contains(id))
+        .collect();
+    for id in released {
+        release_pending_kv_resource(runtime, executor, &id);
+    }
 }
 
 impl E2eRuntimeModelExecutionEngine {
