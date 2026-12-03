@@ -759,9 +759,11 @@ fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
 
 /// Strata's protocol (`strata_bench.py`, benchmark/README.md): a short
 /// question of about 46 tokens answered with 100 (first token and decode),
-/// three times, and a prompt of about 4,019 tokens for the prefill. The
-/// numbers to meet are 23.3 tokens/s, 1.15 s and 353 tokens/s. Each
-/// generation is measured with the cache's counts since the one before.
+/// three times, and, with `long`, a prompt of about 4,019 tokens for the
+/// prefill. The numbers to meet are 23.3 tokens/s, 1.15 s and 353 tokens/s.
+/// Each generation is measured with the cache's counts since the one before,
+/// and, when nodes are synchronized, the Kernels' time by name.
+#[allow(clippy::too_many_arguments)]
 fn strata_protocol(
     report: &mut String,
     model: &mut ProductionLoadedModel,
@@ -769,6 +771,7 @@ fn strata_protocol(
     rig: &CudaRig,
     experts: &TableUse,
     ngram: &TableUse,
+    long: bool,
     write_report: &dyn Fn(&str),
 ) {
     let _ = writeln!(report, "\n### Strata protocol\n");
@@ -778,16 +781,41 @@ fn strata_protocol(
     );
     let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: | --- |");
     let short = prompt_of(tokenizer, 46);
-    let long = prompt_of(tokenizer, 4_019);
-    let jobs = [
-        ("short question, run 1", &short, 100, "23.3 tok/s, 1.15 s"),
-        ("short question, run 2", &short, 100, ""),
-        ("short question, run 3", &short, 100, ""),
-        ("prompt of about 4K tokens", &long, 1, "353 tok/s prefill"),
+    let mut jobs = vec![
+        (
+            "short question, run 1",
+            short.clone(),
+            100,
+            "23.3 tok/s, 1.15 s",
+        ),
+        ("short question, run 2", short.clone(), 100, ""),
+        ("short question, run 3", short, 100, ""),
     ];
+    // The prompt of about 4K tokens, `MAGNETAR_QWEN4EXP_LONG_RUNS` times (one by default):
+    // Strata's protocol takes the median of three after a warm-up, its caches kept as
+    // they evolve, where a first run reads the experts cold.
+    let long_runs = std::env::var("MAGNETAR_QWEN4EXP_LONG_RUNS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|runs| *runs > 0)
+        .unwrap_or(1);
+    let mut long_seconds: Vec<(usize, f64)> = Vec::new();
+    if long {
+        let prompt = prompt_of(tokenizer, 4_019);
+        for run in 1..=long_runs {
+            let title: &'static str = if long_runs == 1 {
+                "prompt of about 4K tokens"
+            } else {
+                Box::leak(format!("prompt of about 4K tokens, run {run}").into_boxed_str())
+            };
+            jobs.push((title, prompt.clone(), 1, "353 tok/s prefill"));
+        }
+    }
     for (title, prompt, max_tokens, strata) in jobs {
+        let prompt = &prompt;
         let tokens = token_count(tokenizer, prompt);
         (rig.reset)();
+        (rig.reset_timings)();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             generate(model, prompt, max_tokens, experts, ngram)
         }));
@@ -796,12 +824,17 @@ fn strata_protocol(
             Err(_) => {
                 let _ = writeln!(report, "| {title} | {tokens} | failed | | | {strata} |");
                 let _ = writeln!(report, "\n{}", cache_lines(&(rig.stats)()));
+                // What ran before it failed, node by node.
+                write_kernel_timings(report, &(rig.timings)(), 1);
                 let _ = writeln!(report, "- Device memory: {}", (rig.memory)());
                 write_report(report);
                 return;
             }
         };
         let first = pass.steps[0].seconds;
+        if title.starts_with("prompt of about 4K tokens") {
+            long_seconds.push((tokens, first));
+        }
         let decode = median_decode(&pass);
         let _ = writeln!(
             report,
@@ -822,6 +855,20 @@ fn strata_protocol(
             report,
             "\n  {title}: {}",
             cache_lines(&(rig.stats)()).replace('\n', " ")
+        );
+        write_kernel_timings(report, &(rig.timings)(), pass.steps.len());
+        write_report(report);
+    }
+    if long_seconds.len() > 1 {
+        let mut times: Vec<f64> = long_seconds.iter().map(|(_, seconds)| *seconds).collect();
+        times.sort_by(f64::total_cmp);
+        let median = times[times.len() / 2];
+        let tokens = long_seconds[0].0;
+        let _ = writeln!(
+            report,
+            "\nThe prompt of about 4K tokens, median of {} runs: {median:.2} s ({:.0} tokens/s; Strata 353).",
+            times.len(),
+            tokens as f64 / median
         );
         write_report(report);
     }
@@ -934,27 +981,64 @@ fn cuda_rig() -> Option<CudaRig> {
 /// The Kernels' synchronized time per name, the longest first (a table per
 /// GPU): what a step's time is made of when nodes are synchronized.
 fn write_kernel_timings(report: &mut String, timings: &[KernelTimings], steps: usize) {
-    for (gpu, rows) in timings.iter().enumerate() {
-        if rows.is_empty() {
+    for (gpu, all) in timings.iter().enumerate() {
+        if all.is_empty() {
             continue;
         }
+        // The rows named `operator: phase` split an operator's own row (the
+        // total and the first table leave them out); those named `device: kernel` are
+        // the Device's time by node, from events, and are a table of their own.
+        let (device, rest): (Vec<_>, Vec<_>) =
+            all.iter().partition(|row| row.0.starts_with("device: "));
+        let (phases, rows): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|row| row.0.contains(": "));
         let total: f64 = rows.iter().map(|row| row.2).sum();
-        let _ = writeln!(
-            report,
-            "\nKernel time per name, GPU {gpu}, {steps} steps, {total:.2} s in all (nodes synchronized):\n"
-        );
-        let _ = writeln!(
-            report,
-            "| kernel | dispatches | seconds | ms each | ms a step |"
-        );
-        let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
-        for (name, count, seconds) in rows.iter().take(20) {
+        // Synchronized, a node's time is its Device time; with
+        // `MAGNETAR_CUDA_HOST_TIMINGS=1` it is the host's time to enqueue it (a
+        // node that waits for the Device, `moe-experts` at its routing, counts the wait).
+        let how = if std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1") {
+            "nodes synchronized"
+        } else {
+            "host time of each dispatch, nodes not synchronized"
+        };
+        let table =
+            |report: &mut String, rows: &[&(String, u64, f64)], first: &str, limit: usize| {
+                let _ = writeln!(
+                    report,
+                    "| {first} | dispatches | seconds | ms each | ms a step |"
+                );
+                let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
+                for (name, count, seconds) in rows.iter().take(limit).map(|row| &**row) {
+                    let _ = writeln!(
+                        report,
+                        "| {name} | {count} | {seconds:.3} | {:.3} | {:.1} |",
+                        1e3 * seconds / (*count).max(1) as f64,
+                        1e3 * seconds / steps.max(1) as f64
+                    );
+                }
+            };
+        if !rows.is_empty() {
             let _ = writeln!(
                 report,
-                "| {name} | {count} | {seconds:.3} | {:.3} | {:.1} |",
-                1e3 * seconds / (*count).max(1) as f64,
-                1e3 * seconds / steps.max(1) as f64
+                "\nKernel time per name, GPU {gpu}, {steps} steps, {total:.2} s in all ({how}):\n"
             );
+            table(report, &rows, "kernel", 20);
+        }
+        if !phases.is_empty() {
+            let _ = writeln!(
+                report,
+                "\nPhases inside those operators, GPU {gpu} (each waits for the Device):\n"
+            );
+            table(report, &phases, "phase", usize::MAX);
+        }
+        if !device.is_empty() {
+            let total: f64 = device.iter().map(|row| row.2).sum();
+            let _ = writeln!(
+                report,
+                "\nDevice time per node, GPU {gpu}, {steps} steps, {total:.2} s in all, the gaps between nodes \
+                 included (two events around each node, nothing waited for):\n"
+            );
+            table(report, &device, "node", 24);
         }
     }
 }
@@ -1199,7 +1283,9 @@ fn qwen4exp_real_export_generates_on_cuda() {
         passes[1].steps[0].seconds
     );
     write_report(&report);
-    if std::env::var("MAGNETAR_QWEN4EXP_STRATA").as_deref() == Ok("1") {
+    // `1`: the short questions; `all`: and the prompt of about 4K tokens.
+    let strata = std::env::var("MAGNETAR_QWEN4EXP_STRATA").unwrap_or_default();
+    if matches!(strata.as_str(), "1" | "all") {
         strata_protocol(
             &mut report,
             &mut model,
@@ -1207,6 +1293,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
             &rig,
             &experts,
             &ngram,
+            strata == "all",
             &write_report,
         );
     }
