@@ -637,6 +637,46 @@ compares cached steps to full-prefix execution, and verifies reset and retry.
 Operator-level tests separately compare synthetic results with PyTorch. These
 tests do not qualify a complete Olala checkpoint or a GPU provider.
 
+### History-aware prefill graph production
+
+The existing prefill exports accept a sequence length but no committed token
+count. A Component cannot use them to size finite-window history inputs or
+declare the absolute positions of a later multi-token chunk. Reusing the first
+chunk's graph would silently substitute an empty history; the Runtime therefore
+continues to use a full prefill for this profile until a continuation path is
+qualified.
+
+The additive `model-component-graph@1.19.0` contract exports a prefill graph with both
+`sequence-length` and `cached-token-count`, plus its layer-segment counterpart.
+Existing export signatures and Components remain unchanged. A zero cached count
+must describe the same semantics as ordinary prefill. A nonzero count denotes
+the absolute committed token boundary, not the number of retained K/V rows; the
+Component may use it to derive `min(cached-token-count, window)` history rows
+and position-dependent node attributes. Every segment for one pass uses the
+same position and sequence length. Empty chunks, overflow, counts beyond the
+model limit and invalid layer ranges fail closed.
+
+The Runtime must detect the new export from the validated Component contract,
+bind it to the same trusted model configuration and weight inventory, and
+validate the produced graph and state bindings as for existing graphs. It must
+not treat a trap or malformed graph as evidence that the export is absent.
+When a Component does not export the continuation capability, use the
+existing unchunked path. A recurrent pass contains only real tokens, so the
+last chunk is not padded. Recurrent slots and bounded K/V history keep distinct
+identities and their updates advance together; failure must not publish a
+partial boundary. Cache keys and any graph reuse distinguish history-dependent
+shapes, and absolute positions remain independent from retained history.
+
+Before enabling this path, test old and new Component linking, full prefill
+against several differently sized chunks (including a partial last chunk),
+cached decode, reset, failed retry, segments and session isolation against an
+independent upstream reference. Include an unsaturated and saturated window,
+and reject an absent or mismatched history. The explicit Runtime graph-building
+entry point now checks the requested phase, length, absolute position, context
+limit and history shapes; it does not bind or commit session state. The production
+prefill path does not yet use this entry point, and the Olala checkpoint is not
+qualified.
+
 ### Last-axis L2 normalization
 
 The additive `l2-normalize@1` operator normalizes each last-axis row of a

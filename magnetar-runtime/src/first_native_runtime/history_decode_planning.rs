@@ -67,6 +67,19 @@ fn history_schema(
     Ok(schema)
 }
 
+/// Validate a copy-based prefill's history lengths against its absolute
+/// boundary. Graphs without copy-based histories have no such schema.
+pub(super) fn validate_history_prefill_graph(
+    graph: &ExecutionGraph,
+    position: u64,
+    tokens: u64,
+) -> Result<(), InferenceApiError> {
+    if !super::kv_history_inputs::has_history_inputs(graph) {
+        return Ok(());
+    }
+    history_schema(graph, ExecutionGraphPhase::Prefill, position, tokens).map(|_| ())
+}
+
 /// A production prefill and its first decode must carry the same complete
 /// copy-based histories, with no padding or implicit missing history.
 pub(super) fn validate_history_graph_pair(

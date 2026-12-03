@@ -307,9 +307,10 @@ pub fn register_inference_component_artifact(
     // `1.16.0` adds Runtime-bound copy-based KV history tensors.
     // `1.17.0` adds finite-window copy-based histories.
     // `1.18.0` adds explicit geodesic hybrid configuration.
+    // `1.19.0` adds history-aware prefill exports.
     for version in [
         "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.11.0",
-        "1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0",
+        "1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0", "1.19.0",
     ] {
         manager.provide_capability(
             WitInterface::new("magnetar:model-component-graph/graph-builder", version),
@@ -469,6 +470,183 @@ pub fn build_first_native_graphs_from_named_component_for_artifact_at_decode_pos
         prompt_token_count,
         cached_token_count,
     )
+}
+
+/// Inputs for building a prefill graph at a committed token boundary. Weight
+/// shapes must come from the caller's validated graph-facing tensor inventory.
+/// This request builds a graph only; it does not bind or commit session state.
+#[derive(Clone, Debug)]
+pub struct FirstNativeHistoryPrefillGraphRequest<'a> {
+    pub architecture: &'a ModelArchitectureConfig,
+    pub weight_shapes: &'a BTreeMap<String, Vec<u64>>,
+    pub identity: &'a ModelComponentIdentity,
+    pub sequence_length: u64,
+    pub cached_token_count: u64,
+    /// Validated context limit of the active Model Instance.
+    pub max_positions: u64,
+    pub segment: Option<(u32, u32)>,
+}
+
+/// Build and validate an explicit history-aware prefill graph from a trusted,
+/// registered 1.19 Component. Earlier Components or trapped/malformed exports
+/// return an error; callers must not treat a failed invocation as a fallback.
+/// The execution path must separately bind compatible committed history and
+/// recurrent state, and commit their updates together.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn build_first_native_history_prefill_graph_from_named_component(
+    digest: &ComponentDigest,
+    request: &FirstNativeHistoryPrefillGraphRequest<'_>,
+) -> Result<ExecutionGraph, E2eConformanceError> {
+    let invalid = |reason: &str| E2eConformanceError::ModelComponentFailed {
+        reason: reason.into(),
+    };
+    request
+        .architecture
+        .validate()
+        .map_err(|error| E2eConformanceError::ModelComponentFailed {
+            reason: format!("invalid model architecture configuration: {error}"),
+        })?;
+    let end_position = request
+        .cached_token_count
+        .checked_add(request.sequence_length)
+        .filter(|_| request.sequence_length > 0)
+        .ok_or_else(|| invalid("history prefill length is zero or its position overflows"))?;
+    if request.max_positions == 0
+        || end_position > request.max_positions
+        || request
+            .architecture
+            .decoder_extensions
+            .geodesic_hybrid
+            .as_ref()
+            .is_some_and(|hybrid| end_position > hybrid.max_positions)
+    {
+        return Err(invalid(
+            "history prefill exceeds the model's position limit",
+        ));
+    }
+    let length = i64::try_from(request.sequence_length)
+        .map_err(|_| invalid("history prefill length exceeds the Component argument limit"))?;
+    let position = i64::try_from(request.cached_token_count)
+        .map_err(|_| invalid("history prefill position exceeds the Component argument limit"))?;
+    let layers = request.architecture.num_hidden_layers;
+    let (start, end) = request.segment.unwrap_or((0, layers));
+    if start > end || end > layers {
+        return Err(invalid(
+            "history prefill segment is outside the model's layer range",
+        ));
+    }
+
+    let runtime = named_component_runtime(digest)?;
+    let mut manager = runtime.manager.lock().unwrap();
+    let instance = manager
+        .instantiate_prepared_component(runtime.definition)
+        .map_err(|error| invalid(&error.to_string()))?;
+    let Some(key) = manager.engine_instance_key(instance).map(str::to_string) else {
+        let _ = manager.destroy_instance(instance);
+        return Err(invalid("component instance has no engine key"));
+    };
+    let result = (|| {
+        runtime
+            .model_config_capability
+            .bind_config(&key, request.architecture.clone());
+        runtime.capability.prepare_session(
+            &key,
+            SessionContext {
+                component_id: request.identity.id.as_str().to_string(),
+                compatibility_key: qwen_component_compatibility_key(request.identity),
+                kv_namespace: "qwen".into(),
+                weight_shapes: request.weight_shapes.clone(),
+                output_edge_name: "logits".into(),
+            },
+        );
+        if !runtime.capability.expect_graph_bounds(
+            &key,
+            ExecutionGraphPhase::Prefill,
+            request.sequence_length,
+            request.cached_token_count,
+        ) {
+            return Err(invalid(
+                "could not bind the requested history prefill bounds",
+            ));
+        }
+        runtime.capability.set_node_attribute_defaults(
+            &key,
+            checkpoint_node_attributes(&request.architecture.decoder_extensions),
+        );
+        let operation = if request.segment.is_some() {
+            "build-prefill-graph-segment-with-history"
+        } else {
+            "build-prefill-graph-with-history"
+        };
+        let mut arguments = vec![ComponentValue::S64(length), ComponentValue::S64(position)];
+        if request.segment.is_some() {
+            arguments.extend([ComponentValue::U32(start), ComponentValue::U32(end)]);
+        }
+        let result = manager
+            .invoke(
+                ComponentInvocation::new(
+                    instance,
+                    WitInterface::new(
+                        "magnetar:model-component-graph/model-component-graph-producer",
+                        "1.0.0",
+                    ),
+                    operation,
+                )
+                .with_arguments(arguments),
+            )
+            .map_err(|error| invalid(&error.to_string()))?;
+        let handle = expect_single_string_invocation_result(&result, operation)?;
+        let graph = runtime
+            .capability
+            .take_graph(&key, &handle)
+            .ok_or_else(|| invalid("history prefill handle did not resolve to a finished graph"))?;
+        require_declared_features_read(&runtime.model_config_capability, &key, operation)?;
+        validate_first_scope_graph(&graph)?;
+        validate_segment_recurrent_scope(&graph, ExecutionGraphPhase::Prefill, start, end)?;
+        validate_rope_frequency_scaling(&graph, request.architecture)?;
+        graph
+            .validate(&initial_operator_catalog())
+            .map_err(|error| invalid(&error.to_string()))?;
+        super::history_decode_planning::validate_history_prefill_graph(
+            &graph,
+            request.cached_token_count,
+            request.sequence_length,
+        )
+        .map_err(|error| invalid(&error.to_string()))?;
+        let (input, expected_input) = if start == 0 {
+            ("input.token_ids", vec![request.sequence_length])
+        } else {
+            (
+                "input.hidden_states_in",
+                vec![request.sequence_length, request.architecture.hidden_size],
+            )
+        };
+        let output_width = if end == layers {
+            request.architecture.vocab_size
+        } else {
+            request.architecture.hidden_size
+        };
+        if graph
+            .edges
+            .get(&TensorEdgeId::new(input))
+            .is_none_or(|edge| edge.descriptor.shape.dimensions != expected_input)
+            || graph
+                .edges
+                .get(&TensorEdgeId::new("logits"))
+                .is_none_or(|edge| {
+                    edge.descriptor.shape.dimensions != [request.sequence_length, output_width]
+                })
+        {
+            return Err(invalid(
+                "history prefill graph has incompatible boundary tensor shapes",
+            ));
+        }
+        Ok(graph)
+    })();
+    runtime.capability.clear_session(&key);
+    runtime.model_config_capability.clear_config(&key);
+    let _ = manager.destroy_instance(instance);
+    result
 }
 
 /// Inputs needed to request a single-sequence encoder graph from a registered

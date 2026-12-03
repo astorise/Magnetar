@@ -439,6 +439,114 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     );
     execution_runtime.release_kv_cache(&cache).unwrap();
 
+    // A proposed 1.19 Component can build each prefill pass for its actual
+    // committed position. Keep the 1.18 Component above as a compatibility
+    // check; this second artifact only exercises the experimental exports.
+    let legacy_digest = digest.clone();
+    let bytes = include_bytes!("../../../fixtures/components/olala-hybrid-history.component.wasm");
+    let digest = ComponentDigest::sha256(bytes);
+    let manifest = include_str!(
+        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+    )
+    .replace(
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        &digest.value,
+    )
+    .replace("magnetar.qwen.real", "magnetar.olala.hybrid-history-test")
+    .replace("qwen-model-component", "olala-history-model-component")
+    .replace("1.14.0", "1.19.0");
+    register_inference_component_artifact(
+        bytes.to_vec(),
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    )
+    .unwrap();
+    let request = |tokens, position, segment| FirstNativeHistoryPrefillGraphRequest {
+        architecture: &config,
+        weight_shapes: &weights,
+        identity: &fixture.identity,
+        sequence_length: tokens,
+        cached_token_count: position,
+        max_positions: 64,
+        segment,
+    };
+    let build_history = |tokens, position, segment| {
+        build_first_native_history_prefill_graph_from_named_component(
+            &digest,
+            &request(tokens, position, segment),
+        )
+    };
+    assert!(build_history(0, 0, None).is_err());
+    assert!(build_history(1, u64::MAX, None).is_err());
+    assert!(build_history(2, 63, None).is_err());
+    let mut limited = request(2, 3, None);
+    limited.max_positions = 4;
+    assert!(
+        build_first_native_history_prefill_graph_from_named_component(&digest, &limited).is_err()
+    );
+    assert!(build_history(2, 3, Some((1, 0))).is_err());
+    assert!(build_history(2, 3, Some((0, 3))).is_err());
+    assert!(
+        build_first_native_history_prefill_graph_from_named_component(
+            &legacy_digest,
+            &request(2, 3, None),
+        )
+        .is_err()
+    );
+    for (start, end) in [(0, 1), (1, 2)] {
+        build_history(2, 3, Some((start, end))).unwrap();
+    }
+    let cache = new_cache(&mut execution_runtime, "olala-hybrid-chunks");
+    let mut history = None;
+    let mut start = 0;
+    for (pass, tokens) in [2_u64, 1, 2, 2].into_iter().enumerate() {
+        let graph = build_history(tokens, start, None).unwrap();
+        let mut plan = prepare_first_native_plan_for_graph(
+            &execution_runtime,
+            &graph,
+            &instance,
+            revision,
+            tokens,
+            PreparedExecutionPlanGeneration::new(4 + pass as u64),
+            &provider,
+        )
+        .unwrap();
+        let end = start + tokens;
+        let (_, outputs, pending, _) = execute_first_native_graph_materializing(
+            &mut execution_runtime,
+            &execution_fixture,
+            &instance,
+            &cache,
+            &graph,
+            &mut plan,
+            bindings(&reference.ids[start as usize..end as usize]),
+            history.as_ref(),
+            Some(start),
+            &mut Vec::new(),
+            MaterializedEdges::All,
+            None,
+            Some(KvStoreSpec::owned(64)),
+        )
+        .unwrap();
+        close(
+            &outputs[&TensorEdgeId::new("logits")].data,
+            &reference.full.data[start as usize * 11..end as usize * 11],
+            "chunk logits",
+        );
+        let expected = match end {
+            3 => Some(&reference.prefix_state),
+            5 => Some(&reference.steps[1]),
+            7 => Some(&reference.steps[3]),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            compare_state(&graph, &outputs, &pending, expected);
+        }
+        history = Some(commit(&mut execution_runtime, &cache, &pending));
+        start = end;
+    }
+    execution_runtime.release_kv_cache(&cache).unwrap();
+
     weights.remove("layers.1.attention.gate_proj");
     assert!(build(weights, 3).is_err());
 }
