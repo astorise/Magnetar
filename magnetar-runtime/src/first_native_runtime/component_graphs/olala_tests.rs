@@ -496,10 +496,31 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     for (start, end) in [(0, 1), (1, 2)] {
         build_history(2, 3, Some((start, end))).unwrap();
     }
+    let history_runtime = named_component_runtime(&digest).unwrap();
+    let (baseline, _, _) = build_first_native_graphs_with_runtime(
+        &history_runtime.manager,
+        &history_runtime.capability,
+        &history_runtime.model_config_capability,
+        history_runtime.definition,
+        &config,
+        weights.clone(),
+        &fixture.identity,
+        reference.ids.len() as u64,
+    )
+    .unwrap();
+    let mut chunk_plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &baseline.prefill,
+        &instance,
+        revision,
+        reference.ids.len() as u64,
+        PreparedExecutionPlanGeneration::new(3),
+        &provider,
+    )
+    .unwrap();
     let cache = new_cache(&mut execution_runtime, "olala-hybrid-chunks");
     let mut history = None;
     let mut previous_graph = None;
-    let mut chunk_plan = None;
     let mut start = 0;
     for tokens in [2_u64, 1, 2, 2] {
         let graph = build_history(tokens, start, None).unwrap();
@@ -513,22 +534,20 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
                 &graph,
                 start,
                 tokens,
-                chunk_plan.as_mut().unwrap(),
+                &mut chunk_plan,
             )
             .unwrap();
         } else {
-            chunk_plan = Some(
-                prepare_first_native_plan_for_graph(
-                    &execution_runtime,
-                    &graph,
-                    &instance,
-                    revision,
-                    tokens,
-                    PreparedExecutionPlanGeneration::new(4),
-                    &provider,
-                )
-                .unwrap(),
-            );
+            super::super::history_decode_planning::start_first_native_history_prefill_plan(
+                &execution_runtime,
+                &instance,
+                &baseline.prefill,
+                reference.ids.len() as u64,
+                &graph,
+                tokens,
+                &mut chunk_plan,
+            )
+            .unwrap();
         }
         let end = start + tokens;
         let (_, outputs, pending, _) = execute_first_native_graph_materializing(
@@ -537,7 +556,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
             &instance,
             &cache,
             &graph,
-            chunk_plan.as_mut().unwrap(),
+            &mut chunk_plan,
             bindings(&reference.ids[start as usize..end as usize]),
             history.as_ref(),
             Some(start),

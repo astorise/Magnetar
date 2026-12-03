@@ -2,6 +2,10 @@ use super::*;
 
 /// A small executable-shaped graph whose two history tables grow by one row.
 fn graph(position: u64) -> ExecutionGraph {
+    graph_for_tokens(position, 1)
+}
+
+fn graph_for_tokens(position: u64, tokens: u64) -> ExecutionGraph {
     let mut graph = ExecutionGraph::new(
         ExecutionGraphId::new(format!("history-decode-{position}")),
         ExecutionGraphPhase::Decode,
@@ -9,7 +13,7 @@ fn graph(position: u64) -> ExecutionGraph {
     let ids = TensorEdgeId::new("indices");
     graph = graph.with_edge(TensorEdge::new(
         ids.clone(),
-        f32_tensor_descriptor_from_shape(&[position + 1]),
+        f32_tensor_descriptor_from_shape(&[position + tokens]),
     ));
     for role in ["k", "v"] {
         let input = TensorEdgeId::new(format!("history.{role}"));
@@ -20,7 +24,7 @@ fn graph(position: u64) -> ExecutionGraph {
         );
         let mut output_edge = TensorEdge::new(
             output.clone(),
-            f32_tensor_descriptor_from_shape(&[position + 1, 2]),
+            f32_tensor_descriptor_from_shape(&[position + tokens, 2]),
         );
         for (edge, behavior) in [
             (&mut input_edge, GraphKvCacheBehavior::HistoryInput),
@@ -160,6 +164,53 @@ fn history_prefill_successor_requires_consecutive_matching_schemas() {
         validate_first_native_history_prefill_successor(&previous, 0, 1, &changed_state, 1, 1)
             .is_err()
     );
+}
+
+#[test]
+fn starting_prefill_chunks_preserves_the_original_plan_on_invalid_inputs() {
+    let fixture = e2e_fixture().unwrap();
+    let mut runtime = build_runtime_trusting_fixture(&fixture);
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let revision = require_ready_first_native_instance(&runtime, &instance)
+        .unwrap()
+        .status()
+        .mutation_version;
+    let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    let mut full = graph_for_tokens(0, 2);
+    full.phase = ExecutionGraphPhase::Prefill;
+    let mut first = graph(0);
+    first.phase = ExecutionGraphPhase::Prefill;
+    let mut plan = prepare_first_native_plan_for_graph(
+        &runtime,
+        &full,
+        &instance,
+        revision,
+        2,
+        PreparedExecutionPlanGeneration::new(1),
+        &provider,
+    )
+    .unwrap();
+    let original = plan.clone();
+    assert!(
+        start_first_native_history_prefill_plan(
+            &runtime, &instance, &full, 2, &first, 0, &mut plan,
+        )
+        .is_err()
+    );
+    assert_eq!(plan, original);
+    let mut changed = first.clone();
+    changed.fingerprint = Some("another-model".into());
+    assert!(
+        start_first_native_history_prefill_plan(
+            &runtime, &instance, &full, 2, &changed, 1, &mut plan,
+        )
+        .is_err()
+    );
+    assert_eq!(plan, original);
+    start_first_native_history_prefill_plan(&runtime, &instance, &full, 2, &first, 1, &mut plan)
+        .unwrap();
+    assert_eq!(plan.generation.value(), 2);
+    assert_eq!(plan.graph_fingerprint, semantic_graph_fingerprint(&first));
 }
 
 #[test]

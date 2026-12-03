@@ -98,6 +98,27 @@ pub fn validate_first_native_history_prefill_successor(
     if previous_position.checked_add(previous_tokens) != Some(next_position) {
         return Err(fail("chunk boundaries are not consecutive"));
     }
+    validate_history_prefill_compatibility(
+        previous,
+        previous_position,
+        previous_tokens,
+        next,
+        next_position,
+        next_tokens,
+    )
+}
+
+fn validate_history_prefill_compatibility(
+    previous: &ExecutionGraph,
+    previous_position: u64,
+    previous_tokens: u64,
+    next: &ExecutionGraph,
+    next_position: u64,
+    next_tokens: u64,
+) -> Result<(), InferenceApiError> {
+    let fail = |reason: &str| InferenceApiError::GraphPlanningFailed {
+        reason: format!("invalid history prefill compatibility: {reason}"),
+    };
     if previous.producer != next.producer
         || previous.model != next.model
         || previous.adapter != next.adapter
@@ -211,6 +232,45 @@ pub fn advance_first_native_history_decode_plan(
         PreparedExecutionPhase::Decode,
         1,
         1,
+        plan,
+    )
+}
+
+/// Replace a canonical full-prompt prefill plan with the first unpadded
+/// history-aware chunk. The graphs must describe the same producer, model and
+/// state schemas. A failure leaves the supplied plan untouched; this does not
+/// execute the chunk or publish session state.
+#[allow(clippy::too_many_arguments)]
+pub fn start_first_native_history_prefill_plan(
+    runtime: &Runtime,
+    instance: &ModelInstanceId,
+    full_graph: &ExecutionGraph,
+    prompt_tokens: u64,
+    first_graph: &ExecutionGraph,
+    first_tokens: u64,
+    plan: &mut PreparedExecutionPlan,
+) -> Result<(), InferenceApiError> {
+    if first_tokens == 0 || first_tokens > prompt_tokens {
+        return Err(InferenceApiError::GraphPlanningFailed {
+            reason: "invalid first history prefill chunk length".into(),
+        });
+    }
+    validate_history_prefill_compatibility(
+        full_graph,
+        0,
+        prompt_tokens,
+        first_graph,
+        0,
+        first_tokens,
+    )?;
+    replace_canonical_history_plan(
+        runtime,
+        instance,
+        full_graph,
+        first_graph,
+        PreparedExecutionPhase::Prefill,
+        prompt_tokens,
+        first_tokens,
         plan,
     )
 }
