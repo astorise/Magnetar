@@ -1074,6 +1074,63 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     assert!(failed.layer_resources.is_empty());
     assert!(failed.recurrent_resources.is_empty());
     assert!(failed.pending_recurrent_resources.is_empty());
+
+    // Fail an actual operator during the second chunk, after both chunks
+    // have already dispatched the recurrent mixer. No attempt-owned KV or
+    // recurrent tensors may survive, and the original plan must still work.
+    let mut failure_events = Vec::new();
+    let result = super::super::prefill_chunks::execute_history_prefill_attempt(
+        &mut execution_runtime,
+        &attempt,
+        &mut attempt_plan,
+        &mut failure_events,
+        |rows, position| {
+            build_history(rows, position, None).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })
+        },
+        |start, rows| {
+            let mut values = bindings(&reference.ids[start as usize..(start + rows) as usize]);
+            if start > 0 {
+                values
+                    .get_mut(&TensorEdgeId::new("weight.layers.0.geodesic_mixer.scale"))
+                    .unwrap()
+                    .data[0] = f32::NAN;
+            }
+            Ok(values)
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        failure_events
+            .iter()
+            .filter(|event| {
+                event.kind == InferenceApiObservationKind::GraphNodeReady
+                    && event.node.as_str() == mamba_node
+            })
+            .count(),
+        2,
+        "the failure must occur after execution starts in the second chunk"
+    );
+    assert_eq!(attempt_plan, original_plan);
+    let failed = execution_runtime.kv_cache(&cache).unwrap();
+    assert!(failed.layer_resources.is_empty());
+    assert!(failed.recurrent_resources.is_empty());
+    assert!(failed.pending_recurrent_resources.is_empty());
+    let kv_prefix = format!("kv.{cache}.");
+    let recurrent_prefix = format!("recurrent.{cache}.");
+    assert!(
+        execution_runtime
+            .memory()
+            .tensor_residencies()
+            .all(|resident| {
+                !resident.tensor.as_str().starts_with(&kv_prefix)
+                    && !resident.tensor.as_str().starts_with(&recurrent_prefix)
+            })
+    );
+
     let output = super::super::prefill_chunks::execute_history_prefill_attempt(
         &mut execution_runtime,
         &attempt,
