@@ -28,11 +28,13 @@ and retries the initial chunk against the upstream logits. It also injects a
 non-finite weight that fails a CPU operator after preceding nodes ran, and
 checks that the earlier staged recurrent and history tensors are unchanged.
 The same synthetic f32 tensors are also loaded as a production-shaped Model
-Artifact. On the Reference CPU Provider, production generation runs seven
-tokens in unpadded passes of two, two, two and one using the 1.19 Component.
+Artifact. On the Reference CPU Provider, after explicitly enabling chunking,
+production generation runs seven tokens in unpadded passes of two, two, two
+and one using the 1.19 Component.
 Its logits and subsequent decode steps match an unchunked generation, and its
 first generated logits match the upstream full-prefill logits. The test also
-checks a repeated session and the 1.18 Component's single-pass fallback.
+checks a repeated session, default-off and disable behavior, and the 1.18
+Component's single-pass fallback.
 
 This is not a real checkpoint, a BF16 projection, a GPU qualification or a
 multi-device pipeline qualification.

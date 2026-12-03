@@ -836,6 +836,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         Some(legacy_digest),
     )
     .unwrap();
+    assert!(!model.graph_cache.supports_history_prefill());
     model.set_prefill_buckets(Vec::new());
     model.set_prefill_chunk(0);
     let mut logits = Vec::new();
@@ -899,6 +900,12 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         Some(digest.clone()),
     )
     .unwrap();
+    assert!(model.graph_cache.supports_history_prefill());
+    assert_eq!(
+        model.prefill_chunk(),
+        0,
+        "experimental chunking starts disabled"
+    );
     model.set_prefill_buckets(Vec::new());
     let generate = |model: &mut ProductionLoadedModel, ids: &[u32], max_new_tokens| {
         let mut logits = Vec::new();
@@ -935,7 +942,6 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
             mamba_calls,
         )
     };
-    model.set_prefill_chunk(0);
     let full = generate(&mut model, &reference.ids, 1);
     assert_eq!(full.2, 1);
     close(
@@ -967,6 +973,10 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     let repeated = generate(&mut model, &reference.ids, 1);
     assert_eq!(repeated.2, 4, "a new session must run every chunk");
     close(&repeated.1[0], &full.1[0], "production repeated session");
+    model.set_prefill_chunk(0);
+    let disabled = generate(&mut model, &reference.ids, 1);
+    assert_eq!(disabled.2, 1, "chunking can be disabled again");
+    close(&disabled.1[0], &full.1[0], "production disabled chunking");
 
     // Exercise the same staged operation through the reusable attempt runner.
     let cache = new_cache(&mut execution_runtime, "olala-history-attempt");

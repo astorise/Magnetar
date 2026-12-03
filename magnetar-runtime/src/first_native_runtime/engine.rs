@@ -894,10 +894,14 @@ impl ComponentGraphCache {
         self.entries.lock().unwrap().clear();
     }
 
-    pub(crate) fn history_prefill_enabled(&self) -> bool {
+    pub(crate) fn supports_history_prefill(&self) -> bool {
         self.history_prefill_contract
             .load(std::sync::atomic::Ordering::Relaxed)
             && !self.tensor_parallel()
+    }
+
+    pub(crate) fn history_prefill_enabled(&self) -> bool {
+        self.supports_history_prefill() && self.prefill_chunk() > 0
     }
 
     /// The prefill graph length for a prompt of `prompt_tokens` tokens:
