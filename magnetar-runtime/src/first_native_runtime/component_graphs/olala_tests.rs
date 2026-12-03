@@ -542,8 +542,28 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         if let Some(expected) = expected {
             compare_state(&graph, &outputs, &pending, expected);
         }
-        history = Some(commit(&mut execution_runtime, &cache, &pending));
+        // Each pass consumes the previous staged history, but no partial
+        // chunk is published to the session before the whole prefill succeeds.
+        if let Some(previous) = history.replace(pending) {
+            for (layer, old) in previous {
+                let next = &history.as_ref().unwrap()[&layer];
+                for (prior, current) in [(&old.k, &next.k), (&old.v, &next.v)] {
+                    if prior != current {
+                        release_pending_kv_resource(&mut execution_runtime, &executor, prior);
+                    }
+                }
+            }
+        }
+        let staged_cache = execution_runtime.kv_cache(&cache).unwrap();
+        assert!(staged_cache.layer_resources.is_empty());
+        assert!(staged_cache.recurrent_resources.is_empty());
         start = end;
+    }
+    let pending = history.unwrap();
+    let _committed = commit(&mut execution_runtime, &cache, &pending);
+    for state in pending.values() {
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.k);
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.v);
     }
     execution_runtime.release_kv_cache(&cache).unwrap();
 
