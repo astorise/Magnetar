@@ -18,7 +18,7 @@
   - planner tests in magnetar-graph and magnetar-engine.
 
   Engine-level checks of the guards (no padding, no capture) run with the Qwen3.5 graph in 2.7.
-- [ ] 1.8 (1b) Step replay with paired committed/pending buffers, equal to the unreplayed steps.
+- [ ] 1.8 (1b) Step replay with paired committed/pending buffers, equal to the unreplayed steps. Carried by section 3 of `compile-decode-programs-at-load`.
 
 ## 2. Qwen3.5 hybrid graph (Qwen Component, Providers)
 
