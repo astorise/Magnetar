@@ -747,6 +747,78 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     );
     execution_runtime.release_kv_cache(&cache).unwrap();
 
+    // Load the same synthetic f32 tensors through the production-shaped
+    // Model Artifact path, then compare the first generated logits to the
+    // independent full-prefill reference. This does not load a checkpoint.
+    let (mut production, _) = super::super::tests::production_shaped_canonical_fixture();
+    production.config = first_native_model_config_from_architecture_config(
+        &config,
+        64,
+        production.manifest.architecture.family.clone(),
+    );
+    production.manifest.architecture_config = Some(config.clone());
+    let template = production.manifest.tensors[0].clone();
+    let mut offset = 0;
+    let mut bytes_by_name = BTreeMap::new();
+    production.manifest.tensors = reference
+        .weights
+        .iter()
+        .map(|(name, value)| {
+            let bytes: Vec<u8> = value.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut tensor = template.clone();
+            tensor.name = name.clone();
+            tensor.shape = value.shape.clone();
+            tensor.offset_bytes = Some(offset);
+            tensor.size_bytes = Some(bytes.len() as u64);
+            tensor.digest = Some(ModelDigest::sha256(&bytes));
+            offset += bytes.len() as u64;
+            bytes_by_name.insert(name.clone(), bytes);
+            tensor
+        })
+        .collect();
+    let mut tokenizer = production.tokenizer.metadata().clone();
+    tokenizer.vocabulary_size = 11;
+    tokenizer.token_id_range = TokenIdRange::new(0, 10);
+    tokenizer
+        .special_tokens
+        .retain(|token| token.kind == SpecialTokenKind::Eos);
+    tokenizer.added_token_count = 1;
+    production.tokenizer = FixtureTokenizer::new(tokenizer);
+    let payload = super::super::tests::ProductionIntegrationPayloadSource { bytes_by_name };
+    let trust =
+        ModelTrustStore::default().trust_digest(production.manifest.id.digest.value.clone());
+    let mut model = ProductionLoadedModel::load_with_component(
+        production,
+        &payload,
+        trust,
+        Arc::new(ReferenceCpuProvider::new()),
+        Some(legacy_digest),
+    )
+    .unwrap();
+    model.set_prefill_buckets(Vec::new());
+    model.set_prefill_chunk(0);
+    let mut logits = Vec::new();
+    model
+        .generate_streaming_with_logits(
+            ProductionGenerationRequest {
+                prompt: PromptInput::TokenIds(reference.ids.clone()),
+                parameters: GenerationParameters::greedy(),
+                stop_conditions: StopConditions::default(),
+                max_new_tokens: Some(1),
+                max_generation_millis: None,
+            },
+            None,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+            &mut |step| logits.push(step.to_vec()),
+        )
+        .unwrap();
+    assert_eq!(logits.len(), 1);
+    close(
+        &logits[0],
+        &reference.full.data[6 * 11..7 * 11],
+        "production prefill logits",
+    );
+
     weights.remove("layers.1.attention.gate_proj");
     assert!(build(weights, 3).is_err());
 }

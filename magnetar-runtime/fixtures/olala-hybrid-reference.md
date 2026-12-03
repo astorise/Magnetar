@@ -26,6 +26,8 @@ boundaries. It also rejects a mismatched continuation, discards staged state,
 and retries the initial chunk against the upstream logits. It also injects a
 non-finite weight that fails a CPU operator after preceding nodes ran, and
 checks that the earlier staged recurrent and history tensors are unchanged.
+The same synthetic f32 tensors are also loaded as a production-shaped Model
+Artifact, and the first generated logits match the upstream full-prefill logits.
 
 This is not a real checkpoint, a BF16 projection or a GPU qualification. The
 history-aware exports use the released 1.19 contract and are requested via the
