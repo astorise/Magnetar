@@ -28,12 +28,14 @@ and retries the initial chunk against the upstream logits. It also injects a
 non-finite weight that fails a CPU operator after preceding nodes ran, and
 checks that the earlier staged recurrent and history tensors are unchanged.
 The same synthetic f32 tensors are also loaded as a production-shaped Model
-Artifact, and the first generated logits match the upstream full-prefill logits.
+Artifact. On the Reference CPU Provider, production generation runs seven
+tokens in unpadded passes of two, two, two and one using the 1.19 Component.
+Its logits and subsequent decode steps match an unchunked generation, and its
+first generated logits match the upstream full-prefill logits. The test also
+checks a repeated session and the 1.18 Component's single-pass fallback.
 
-This is not a real checkpoint, a BF16 projection or a GPU qualification. The
-history-aware exports use the released 1.19 contract and are requested via the
-Runtime's explicit graph-building entry point; the production prefill path does
-not yet use them.
+This is not a real checkpoint, a BF16 projection, a GPU qualification or a
+multi-device pipeline qualification.
 
 Regenerate with PyTorch 2.15, einops 0.8.1 and the unmodified upstream file at
 revision `b40f8165ee2254c18601220e19842600c6d91794`, SHA-256

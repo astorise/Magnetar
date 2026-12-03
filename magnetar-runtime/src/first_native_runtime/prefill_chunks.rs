@@ -7,6 +7,8 @@
 //! (`replay-bucketed-prefill`), so every pass shares one graph and one plan.
 //! Graphs with recurrent state only use this path when every chunk is full:
 //! padding would otherwise advance that state beyond the prompt.
+//! A 1.19 Component on the Reference CPU can instead build unpadded graphs
+//! for each copy-history boundary and stage their state until final commit.
 
 use super::*;
 

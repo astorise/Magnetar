@@ -66,6 +66,8 @@ pub(crate) struct ComponentGraphCache {
     /// longer prompt runs in passes of this many rows. `0` runs every
     /// prompt in one pass.
     pub(super) prefill_chunk: Arc<std::sync::atomic::AtomicU64>,
+    /// A validated 1.19 Component on the qualified Reference CPU path.
+    pub(super) history_prefill_contract: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One graph length's graphs.
@@ -886,13 +888,25 @@ impl ComponentGraphCache {
         self.entries.lock().unwrap().clear();
     }
 
+    pub(crate) fn set_history_prefill_contract(&self, enabled: bool) {
+        self.history_prefill_contract
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.entries.lock().unwrap().clear();
+    }
+
+    pub(crate) fn history_prefill_enabled(&self) -> bool {
+        self.history_prefill_contract
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !self.tensor_parallel()
+    }
+
     /// The prefill graph length for a prompt of `prompt_tokens` tokens:
     /// its bucket when bucketing applies, the prompt's own length
     /// otherwise. A bucket length is never the exact length of an
     /// unbucketed prompt (those are longer than every bucket), so graphs
     /// stay keyed by this length alone.
     pub(crate) fn prefill_graph_length(&self, prompt_tokens: u64) -> u64 {
-        if self.tensor_parallel() {
+        if self.tensor_parallel() || self.history_prefill_enabled() {
             return prompt_tokens;
         }
         // A prompt longer than the chunk runs in passes of the chunk's
@@ -912,6 +926,7 @@ impl ComponentGraphCache {
     /// chunk's: one whose last rows may be padding.
     pub(crate) fn is_prefill_bucket(&self, graph_length: u64) -> bool {
         !self.tensor_parallel()
+            && !self.history_prefill_enabled()
             && (self.prefill_buckets.lock().unwrap().contains(&graph_length)
                 || self.prefill_chunk() == graph_length)
     }
@@ -920,7 +935,9 @@ impl ComponentGraphCache {
     /// (`replay-bucketed-prefill`), the chunk's length aside: only a
     /// bucket's prefills are pooled and recorded.
     pub(crate) fn is_bucket_length(&self, graph_length: u64) -> bool {
-        !self.tensor_parallel() && self.prefill_buckets.lock().unwrap().contains(&graph_length)
+        !self.tensor_parallel()
+            && !self.history_prefill_enabled()
+            && self.prefill_buckets.lock().unwrap().contains(&graph_length)
     }
 
     /// The chunk length of a chunked prefill (`chunk-long-prefills`), `0`
@@ -974,8 +991,9 @@ impl ComponentGraphCache {
         }
         let mut cached = CachedGraphs::new(graphs);
         cached.logits_row = logits_row;
-        cached.serves_longer_prompts =
-            !self.tensor_parallel() && self.prefill_chunk() == graph_length;
+        cached.serves_longer_prompts = !self.tensor_parallel()
+            && !self.history_prefill_enabled()
+            && self.prefill_chunk() == graph_length;
         cached
     }
 
@@ -2327,10 +2345,20 @@ impl E2eRuntimeModelExecutionEngine {
             // A bucketed prefill also writes its padding rows, and so does
             // the last pass of a chunked one (`chunk-long-prefills`).
             let chunked = generated_tokens.is_empty() && graph_length < prompt_token_count;
+            let history_chunk = self.graph_cache.as_ref().and_then(|cache| {
+                let size = cache.prefill_chunk();
+                (generated_tokens.is_empty()
+                    && component_graphs.history_input
+                    && cache.history_prefill_enabled()
+                    && size > 0
+                    && size < prompt_token_count)
+                    .then_some(size)
+            });
             // A bucket's prefill: padded, or of a bucket's length exactly.
             // A prompt of exactly the chunk's length runs the chunk's graph
             // in one pass, unpooled and unrecorded.
             let bucketed = !chunked
+                && history_chunk.is_none()
                 && (graph_length != prompt_token_count
                     || (component_graphs.logits_row
                         && self
@@ -2345,7 +2373,7 @@ impl E2eRuntimeModelExecutionEngine {
                     graph_length
                 })
                 .max(1);
-            let kv_stores = if self.copy_based_kv {
+            let kv_stores = if self.copy_based_kv || history_chunk.is_some() {
                 None
             } else if generated_tokens.is_empty() {
                 Some(self.prefill_kv_stores(
@@ -2363,7 +2391,7 @@ impl E2eRuntimeModelExecutionEngine {
                         .unwrap_or(KvStoreSpec::owned(rows_needed)),
                 )
             };
-            if kv_stores.is_some() {
+            if kv_stores.is_some() || history_chunk.is_some() {
                 self.check_kv_history_precisions(
                     runtime,
                     &mut kv_state,
@@ -2371,7 +2399,78 @@ impl E2eRuntimeModelExecutionEngine {
                     execution_plan,
                 )?;
             }
-            let (dispatch, mut bindings, layer_kv, resolved_provider) = if chunked {
+            let (dispatch, mut bindings, layer_kv, resolved_provider) = if let Some(chunk) =
+                history_chunk
+            {
+                #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+                {
+                    let digest = self.component_digest.as_ref().ok_or_else(|| {
+                        InferenceApiError::ModelComponentUnavailable {
+                            reason: "history-aware prefill requires a registered Component".into(),
+                        }
+                    })?;
+                    let architecture =
+                        architecture_config_from_first_native_model_config(&self.fixture.config);
+                    let shapes =
+                        weight_shapes_for_artifact(&architecture, &self.fixture.manifest.tensors);
+                    let attempt = super::prefill_chunks::HistoryPrefillAttempt {
+                        fixture: &self.fixture,
+                        instance: model_instance,
+                        cache: &kv_state.cache,
+                        baseline: &component_graphs.prefill,
+                        tokens: prompt_token_count,
+                        chunk,
+                    };
+                    super::prefill_chunks::execute_history_prefill_attempt(
+                        runtime,
+                        &attempt,
+                        execution_plan,
+                        &mut node_events,
+                        |rows, position| {
+                            build_first_native_history_prefill_graph_from_named_component(
+                                digest,
+                                &FirstNativeHistoryPrefillGraphRequest {
+                                    architecture: &architecture,
+                                    weight_shapes: &shapes,
+                                    identity: &self.fixture.identity,
+                                    sequence_length: rows,
+                                    cached_token_count: position,
+                                    max_positions: self.fixture.config.architecture.context_length,
+                                    segment: None,
+                                },
+                            )
+                            .map_err(|error| {
+                                InferenceApiError::GraphPlanningFailed {
+                                    reason: error.to_string(),
+                                }
+                            })
+                        },
+                        |start, rows| {
+                            let ids =
+                                &request.input_token_ids[start as usize..(start + rows) as usize];
+                            let tensor = HostTensor::new(
+                                [rows],
+                                ids.iter().map(|&id| id as f32).collect::<Vec<_>>(),
+                            )
+                            .map_err(runtime_generation_failed)?;
+                            Ok(BTreeMap::from([(
+                                TensorEdgeId::new("input.token_ids"),
+                                tensor,
+                            )]))
+                        },
+                    )?
+                }
+                #[cfg(not(all(
+                    not(target_arch = "wasm32"),
+                    feature = "wasmtime-component-engine"
+                )))]
+                {
+                    let _ = chunk;
+                    return Err(InferenceApiError::ModelComponentUnavailable {
+                        reason: "history-aware prefill requires the Component engine".into(),
+                    });
+                }
+            } else if chunked {
                 let kv_stores = kv_stores.ok_or_else(|| InferenceApiError::KvCacheUnavailable {
                     reason: "a chunked prefill continues KV history kept in place".into(),
                 })?;

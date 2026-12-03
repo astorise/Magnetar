@@ -829,9 +829,9 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     let trust =
         ModelTrustStore::default().trust_digest(production.manifest.id.digest.value.clone());
     let mut model = ProductionLoadedModel::load_with_component(
-        production,
+        production.clone(),
         &payload,
-        trust,
+        trust.clone(),
         Arc::new(ReferenceCpuProvider::new()),
         Some(legacy_digest),
     )
@@ -859,6 +859,114 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         &reference.full.data[6 * 11..7 * 11],
         "production prefill logits",
     );
+    model.set_prefill_chunk(2);
+    let mut legacy_logits = Vec::new();
+    model
+        .generate_streaming_with_logits(
+            ProductionGenerationRequest {
+                prompt: PromptInput::TokenIds(reference.ids.clone()),
+                parameters: GenerationParameters::greedy(),
+                stop_conditions: StopConditions::default(),
+                max_new_tokens: Some(1),
+                max_generation_millis: None,
+            },
+            None,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+            &mut |step| legacy_logits.push(step.to_vec()),
+        )
+        .unwrap();
+    assert_eq!(model.prefill_chunk(), 0);
+    close(&legacy_logits[0], &logits[0], "legacy production fallback");
+    drop(model);
+
+    // The 1.19 Component must take the actual unpadded production path,
+    // then decode from its committed KV and recurrent state. Compare with
+    // both a full prefill and the independent synthetic PyTorch reference.
+    let mamba_node = graphs
+        .prefill
+        .nodes
+        .values()
+        .find(|node| node.operator.name() == "mamba3-mixer")
+        .unwrap()
+        .id
+        .as_str()
+        .to_string();
+    let mut model = ProductionLoadedModel::load_with_component(
+        production,
+        &payload,
+        trust,
+        Arc::new(ReferenceCpuProvider::new()),
+        Some(digest.clone()),
+    )
+    .unwrap();
+    model.set_prefill_buckets(Vec::new());
+    let generate = |model: &mut ProductionLoadedModel, ids: &[u32], max_new_tokens| {
+        let mut logits = Vec::new();
+        let generation = model
+            .generate_streaming_with_logits(
+                ProductionGenerationRequest {
+                    prompt: PromptInput::TokenIds(ids.to_vec()),
+                    parameters: GenerationParameters::greedy(),
+                    stop_conditions: StopConditions::default(),
+                    max_new_tokens: Some(max_new_tokens),
+                    max_generation_millis: None,
+                },
+                None,
+                &mut |_| std::ops::ControlFlow::Continue(()),
+                &mut |step| logits.push(step.to_vec()),
+            )
+            .unwrap();
+        let mamba_calls = generation
+            .observer
+            .observations()
+            .iter()
+            .filter(|observation| {
+                observation.kind == InferenceApiObservationKind::GraphNodeReady
+                    && observation
+                        .message
+                        .split_once("node=")
+                        .and_then(|(_, suffix)| suffix.split_whitespace().next())
+                        == Some(mamba_node.as_str())
+            })
+            .count();
+        (
+            generation.result.output.generated_token_ids,
+            logits,
+            mamba_calls,
+        )
+    };
+    model.set_prefill_chunk(0);
+    let full = generate(&mut model, &reference.ids, 1);
+    assert_eq!(full.2, 1);
+    close(
+        &full.1[0],
+        &reference.full.data[6 * 11..7 * 11],
+        "production 1.19 full prefill logits",
+    );
+    let full_decode = generate(&mut model, &reference.ids, 4);
+    assert!(
+        full_decode.1.len() > 1,
+        "the comparison must exercise decode"
+    );
+    model.set_prefill_chunk(reference.ids.len() as u64);
+    let exact = generate(&mut model, &reference.ids, 1);
+    assert_eq!(exact.2, 1);
+    assert!(!model.graph_cache.get(7).unwrap().serves_longer_prompts);
+    close(&exact.1[0], &full.1[0], "production exact-length prefill");
+    model.set_prefill_chunk(2);
+    let chunked = generate(&mut model, &reference.ids, 1);
+    assert_eq!(chunked.2, 4, "seven tokens require chunks [2, 2, 2, 1]");
+    assert_eq!(chunked.0, full.0);
+    close(&chunked.1[0], &full.1[0], "production chunked prefill");
+    let chunked_decode = generate(&mut model, &reference.ids, 4);
+    assert_eq!(chunked_decode.0, full_decode.0);
+    assert_eq!(chunked_decode.1.len(), full_decode.1.len());
+    for (actual, expected) in chunked_decode.1.iter().zip(&full_decode.1) {
+        close(actual, expected, "production chunked decode");
+    }
+    let repeated = generate(&mut model, &reference.ids, 1);
+    assert_eq!(repeated.2, 4, "a new session must run every chunk");
+    close(&repeated.1[0], &full.1[0], "production repeated session");
 
     // Exercise the same staged operation through the reusable attempt runner.
     let cache = new_cache(&mut execution_runtime, "olala-history-attempt");
