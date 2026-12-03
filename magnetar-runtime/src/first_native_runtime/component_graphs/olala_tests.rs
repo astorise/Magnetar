@@ -442,6 +442,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     // A proposed 1.19 Component can build each prefill pass for its actual
     // committed position. Keep the 1.18 Component above as a compatibility
     // check; this second artifact only exercises the experimental exports.
+    let legacy_digest = digest.clone();
     let bytes = include_bytes!("../../../fixtures/components/olala-hybrid-history.component.wasm");
     let digest = ComponentDigest::sha256(bytes);
     let manifest = include_str!(
@@ -460,83 +461,46 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         &ComponentTrustStore::default().trust_digest(&digest.value),
     )
     .unwrap();
-    let history_runtime = named_component_runtime(&digest).unwrap();
-    let build_history = |tokens: u64, position: u64, segment: Option<(u32, u32)>| {
-        let mut manager = history_runtime.manager.lock().unwrap();
-        let instance = manager
-            .instantiate_prepared_component(history_runtime.definition)
-            .unwrap();
-        let key = manager.engine_instance_key(instance).unwrap().to_string();
-        history_runtime
-            .model_config_capability
-            .bind_config(&key, config.clone());
-        history_runtime.capability.prepare_session(
-            &key,
-            SessionContext {
-                component_id: fixture.identity.id.as_str().to_string(),
-                compatibility_key: qwen_component_compatibility_key(&fixture.identity),
-                kv_namespace: "qwen".into(),
-                weight_shapes: weights.clone(),
-                output_edge_name: "logits".into(),
-            },
-        );
-        history_runtime.capability.set_node_attribute_defaults(
-            &key,
-            checkpoint_node_attributes(&config.decoder_extensions),
-        );
-        let (operation, mut arguments) = (
-            if segment.is_some() {
-                "build-prefill-graph-segment-with-history"
-            } else {
-                "build-prefill-graph-with-history"
-            },
-            vec![
-                ComponentValue::S64(tokens.try_into().unwrap()),
-                ComponentValue::S64(position.try_into().unwrap()),
-            ],
-        );
-        if let Some((start, end)) = segment {
-            arguments.extend([ComponentValue::U32(start), ComponentValue::U32(end)]);
-        }
-        let result = manager
-            .invoke(
-                ComponentInvocation::new(
-                    instance,
-                    WitInterface::new(
-                        "magnetar:model-component-graph/model-component-graph-producer",
-                        "1.0.0",
-                    ),
-                    operation,
-                )
-                .with_arguments(arguments),
-            )
-            .unwrap();
-        let handle = expect_single_string_invocation_result(&result, operation).unwrap();
-        let graph = history_runtime
-            .capability
-            .take_graph(&key, &handle)
-            .unwrap();
-        require_declared_features_read(&history_runtime.model_config_capability, &key, operation)
-            .unwrap();
-        history_runtime.capability.clear_session(&key);
-        history_runtime.model_config_capability.clear_config(&key);
-        manager.destroy_instance(instance).unwrap();
-        validate_first_scope_graph(&graph).unwrap();
-        graph.validate(&initial_operator_catalog()).unwrap();
-        if let Some((start, end)) = segment {
-            validate_segment_recurrent_scope(&graph, ExecutionGraphPhase::Prefill, start, end)
-                .unwrap();
-        }
-        graph
+    let request = |tokens, position, segment| FirstNativeHistoryPrefillGraphRequest {
+        architecture: &config,
+        weight_shapes: &weights,
+        identity: &fixture.identity,
+        sequence_length: tokens,
+        cached_token_count: position,
+        max_positions: 64,
+        segment,
     };
+    let build_history = |tokens, position, segment| {
+        build_first_native_history_prefill_graph_from_named_component(
+            &digest,
+            &request(tokens, position, segment),
+        )
+    };
+    assert!(build_history(0, 0, None).is_err());
+    assert!(build_history(1, u64::MAX, None).is_err());
+    assert!(build_history(2, 63, None).is_err());
+    let mut limited = request(2, 3, None);
+    limited.max_positions = 4;
+    assert!(
+        build_first_native_history_prefill_graph_from_named_component(&digest, &limited).is_err()
+    );
+    assert!(build_history(2, 3, Some((1, 0))).is_err());
+    assert!(build_history(2, 3, Some((0, 3))).is_err());
+    assert!(
+        build_first_native_history_prefill_graph_from_named_component(
+            &legacy_digest,
+            &request(2, 3, None),
+        )
+        .is_err()
+    );
     for (start, end) in [(0, 1), (1, 2)] {
-        build_history(2, 3, Some((start, end)));
+        build_history(2, 3, Some((start, end))).unwrap();
     }
     let cache = new_cache(&mut execution_runtime, "olala-hybrid-chunks");
     let mut history = None;
     let mut start = 0;
     for (pass, tokens) in [2_u64, 1, 2, 2].into_iter().enumerate() {
-        let graph = build_history(tokens, start, None);
+        let graph = build_history(tokens, start, None).unwrap();
         let mut plan = prepare_first_native_plan_for_graph(
             &execution_runtime,
             &graph,

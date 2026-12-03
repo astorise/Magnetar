@@ -113,6 +113,16 @@ fn prefill_and_decode_require_paired_complete_histories() {
 }
 
 #[test]
+fn history_prefill_validates_the_requested_absolute_boundary() {
+    let mut prefill = graph(3);
+    prefill.phase = ExecutionGraphPhase::Prefill;
+    validate_history_prefill_graph(&prefill, 3, 1).unwrap();
+    assert!(validate_history_prefill_graph(&prefill, 2, 1).is_err());
+    assert!(validate_history_prefill_graph(&prefill, 3, 2).is_err());
+    assert!(validate_history_prefill_graph(&prefill, u64::MAX, 1).is_err());
+}
+
+#[test]
 fn advancing_history_plans_preserves_guards_and_rejects_invalid_replacements() {
     let fixture = e2e_fixture().unwrap();
     let mut runtime = build_runtime_trusting_fixture(&fixture);
