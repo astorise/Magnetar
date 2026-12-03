@@ -36,6 +36,10 @@ on:
         description: Run the 4K prompt three times alone (with the experts' pages kept, MAGNETAR_GGUF_RETAIN_EXPERT_BYTES), skipping every other measurement.
         required: false
         default: "false"
+      io_only:
+        description: Download the export and run the storage steps and the emulated reads of the 4K prompt alone (no build, no GPU step).
+        required: false
+        default: "false"
       only_long_timeline:
         description: Skip the two-GPU, synchronized and Device-timeline steps ("true" runs the first step and the 4K prompt's timeline alone).
         required: false
@@ -53,6 +57,7 @@ permissions:
 jobs:
   tiny:
     name: cuda / Qwen4-Exp tiny checkpoints
+    if: ${{ inputs.io_only != 'true' }}
     runs-on: arc-gpu-magnetar
     timeout-minutes: 60
     container:
@@ -98,7 +103,7 @@ jobs:
   real:
     name: cuda / Qwen3.8-Flash-Next IQ2_XS
     needs: tiny
-    if: ${{ inputs.real_export || contains(github.event.head_commit.message, '[real-export]') }}
+    if: ${{ !cancelled() && (needs.tiny.result == 'success' || needs.tiny.result == 'skipped') && (inputs.real_export || contains(github.event.head_commit.message, '[real-export]')) }}
     runs-on: arc-gpu-magnetar
     timeout-minutes: 300
     container:
@@ -138,16 +143,20 @@ jobs:
             exit 1
           fi
       - name: Fetch the pinned repositories this job builds
+        if: ${{ inputs.io_only != 'true' }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala
       - name: Install Rust
+        if: ${{ inputs.io_only != 'true' }}
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install pinned Rust toolchain
+        if: ${{ inputs.io_only != 'true' }}
         run: rustup show
       - name: Build the test
+        if: ${{ inputs.io_only != 'true' }}
         # Before the download: a compile error must not cost 68 GB of transfer.
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml --no-run
       - name: Download the export
@@ -175,6 +184,7 @@ jobs:
           [ "$(stat -c %s "$dir/$SECOND_FILE")" = "$SECOND_SIZE" ] || { echo "::error::$SECOND_FILE has the wrong size"; exit 1; }
           echo "MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Verify the export's digests
+        if: ${{ inputs.io_only != 'true' }}
         shell: bash
         run: |
           set -eu
@@ -289,9 +299,50 @@ jobs:
               } | tee -a "$GITHUB_STEP_SUMMARY"
             fi
           fi
+      - name: Emulated reads of the 4K prompt
+        if: ${{ inputs.io_only == 'true' }}
+        shell: bash
+        run: |
+          set -u
+          file="$MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR/$FIRST_FILE"
+          report="$RUNNER_TEMP/qwen4exp-report"
+          mkdir -p "$report"
+          cc -O2 -pthread -o "$RUNNER_TEMP/pipebench" .github/qwen4exp-pipebench.c
+          # 44 layers of three tables of 512 slices of 0.5 MiB, from 1 GiB into the file: 33 GiB, the
+          # prompt's 29 GB of experts and more; 260 ms of non-expert nodes a layer and 100 ms of experts' compute.
+          # Each pass drops the pages of its range first. The first and the last pass are the
+          # Provider's own reads (a hint on every expert of the two layers ahead), to see what the
+          # runner's storage does between two passes.
+          run_one() {
+            echo "- $*" >> "$report/passes.txt"
+            "$RUNNER_TEMP/pipebench" "$file" "$@" 2>&1 | tee -a "$report/report.md"
+          }
+          : > "$report/report.md"
+          {
+            echo "## Emulated reads of the 4K prompt (44 layers, 82 % of 512 experts needed, 16 readers, 260 ms + 100 ms a layer)"
+            echo
+            echo '```'
+          } >> "$report/report.md"
+          free -g | tee -a "$report/report.md"
+          # mode layers base_mib depth prefetch_threads non_expert_ms expert_compute_ms
+          run_one mmap-expert 44 1024 2 0 260 100
+          run_one none 44 1024 0 0 260 100
+          run_one mmap-expert-thread 44 1024 2 0 260 100
+          run_one mmap-table 44 1024 2 0 260 100
+          run_one mmap-table 44 1024 4 0 260 100
+          run_one mmap-table 44 1024 8 0 260 100
+          run_one ring-whole 44 1024 3 2 260 100
+          run_one ring-whole 44 1024 3 4 260 100
+          run_one ring-whole 44 1024 6 4 260 100
+          run_one ring-whole-buffered 44 1024 3 4 260 100
+          run_one ring-needed 44 1024 3 4 260 100
+          run_one ring-needed 44 1024 6 8 260 100
+          run_one mmap-expert 44 1024 2 0 260 100
+          echo '```' >> "$report/report.md"
+          cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Qwen3.8-Flash-Next IQ2_XS on the CUDA Provider
         id: one-gpu
-        if: ${{ inputs.long3_only != 'true' }}
+        if: ${{ inputs.long3_only != 'true' && inputs.io_only != 'true' }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -441,7 +492,7 @@ jobs:
         # kept as they evolve. The experts' pages are kept in the page cache up to 20 GB (the
         # drive gives 1.3 GB/s and a prompt reads 29 GB of the 37 GB of experts): the first
         # prompt finds those cached by the load's digest check, the next ones too.
-        if: ${{ !cancelled() && (inputs.long3_only == 'true' || (steps.one-gpu.conclusion != 'skipped' && inputs.long_prompt != 'false')) }}
+        if: ${{ !cancelled() && inputs.io_only != 'true' && (inputs.long3_only == 'true' || (steps.one-gpu.conclusion != 'skipped' && inputs.long_prompt != 'false')) }}
         timeout-minutes: 90
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
