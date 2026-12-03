@@ -499,25 +499,37 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     let cache = new_cache(&mut execution_runtime, "olala-hybrid-chunks");
     let mut history = None;
     let mut previous_graph = None;
+    let mut chunk_plan = None;
     let mut start = 0;
-    for (pass, tokens) in [2_u64, 1, 2, 2].into_iter().enumerate() {
+    for tokens in [2_u64, 1, 2, 2] {
         let graph = build_history(tokens, start, None).unwrap();
         if let Some((previous, position, count)) = &previous_graph {
-            super::super::history_decode_planning::validate_first_native_history_prefill_successor(
-                previous, *position, *count, &graph, start, tokens,
+            super::super::history_decode_planning::advance_first_native_history_prefill_plan(
+                &execution_runtime,
+                &instance,
+                previous,
+                *position,
+                *count,
+                &graph,
+                start,
+                tokens,
+                chunk_plan.as_mut().unwrap(),
             )
             .unwrap();
+        } else {
+            chunk_plan = Some(
+                prepare_first_native_plan_for_graph(
+                    &execution_runtime,
+                    &graph,
+                    &instance,
+                    revision,
+                    tokens,
+                    PreparedExecutionPlanGeneration::new(4),
+                    &provider,
+                )
+                .unwrap(),
+            );
         }
-        let mut plan = prepare_first_native_plan_for_graph(
-            &execution_runtime,
-            &graph,
-            &instance,
-            revision,
-            tokens,
-            PreparedExecutionPlanGeneration::new(4 + pass as u64),
-            &provider,
-        )
-        .unwrap();
         let end = start + tokens;
         let (_, outputs, pending, _) = execute_first_native_graph_materializing(
             &mut execution_runtime,
@@ -525,7 +537,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
             &instance,
             &cache,
             &graph,
-            &mut plan,
+            chunk_plan.as_mut().unwrap(),
             bindings(&reference.ids[start as usize..end as usize]),
             history.as_ref(),
             Some(start),

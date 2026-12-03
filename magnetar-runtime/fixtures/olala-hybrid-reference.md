@@ -21,8 +21,9 @@ executes the seven tokens in passes of two, one, two and two. It checks logits
 against the full upstream reference and states at the available boundaries,
 before and after the three-row attention window saturates. The two layer
 segments are built and validated, not executed as a pipeline in this test.
-The chunk test stages KV and recurrent state without publishing intermediate
-boundaries. It also rejects a mismatched continuation, discards staged state,
+The chunk test advances a validated execution plan for each changing chunk size
+and stages KV and recurrent state without publishing intermediate boundaries.
+It also rejects a mismatched continuation, discards staged state,
 and retries the initial chunk against the upstream logits. It also injects a
 non-finite weight that fails a CPU operator after preceding nodes ran, and
 checks that the earlier staged recurrent and history tensors are unchanged.

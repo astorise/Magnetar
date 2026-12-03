@@ -134,6 +134,12 @@ fn history_prefill_successor_requires_consecutive_matching_schemas() {
         validate_first_native_history_prefill_successor(&previous, u64::MAX, 1, &next, 0, 1)
             .is_err()
     );
+    let mut changed_identity = next.clone();
+    changed_identity.fingerprint = Some("another-model".into());
+    assert!(
+        validate_first_native_history_prefill_successor(&previous, 0, 1, &changed_identity, 1, 1,)
+            .is_err()
+    );
     let mut changed_history = next.clone();
     for edge in changed_history.edges.values_mut() {
         if let Some(history) = &mut edge.kv_cache {
@@ -154,6 +160,77 @@ fn history_prefill_successor_requires_consecutive_matching_schemas() {
         validate_first_native_history_prefill_successor(&previous, 0, 1, &changed_state, 1, 1)
             .is_err()
     );
+}
+
+#[test]
+fn advancing_prefill_plans_rejects_invalid_state_without_changing_the_plan() {
+    let fixture = e2e_fixture().unwrap();
+    let mut runtime = build_runtime_trusting_fixture(&fixture);
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let revision = require_ready_first_native_instance(&runtime, &instance)
+        .unwrap()
+        .status()
+        .mutation_version;
+    let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    let mut previous = graph(0);
+    previous.phase = ExecutionGraphPhase::Prefill;
+    let mut next = graph(1);
+    next.phase = ExecutionGraphPhase::Prefill;
+    let mut plan = prepare_first_native_plan_for_graph(
+        &runtime,
+        &previous,
+        &instance,
+        revision,
+        1,
+        PreparedExecutionPlanGeneration::new(1),
+        &provider,
+    )
+    .unwrap();
+    let original = plan.clone();
+    assert!(
+        advance_first_native_history_prefill_plan(
+            &runtime, &instance, &previous, 0, 1, &next, 2, 1, &mut plan,
+        )
+        .is_err()
+    );
+    assert_eq!(plan, original);
+    let mut altered = original.clone();
+    altered
+        .guards
+        .push(PlanGuard::Phase(PreparedExecutionPhase::Decode));
+    let before = altered.clone();
+    assert!(
+        advance_first_native_history_prefill_plan(
+            &runtime,
+            &instance,
+            &previous,
+            0,
+            1,
+            &next,
+            1,
+            1,
+            &mut altered,
+        )
+        .is_err()
+    );
+    assert_eq!(altered, before);
+    let lease = plan.acquire_lease().unwrap();
+    let before = plan.clone();
+    assert!(
+        advance_first_native_history_prefill_plan(
+            &runtime, &instance, &previous, 0, 1, &next, 1, 1, &mut plan,
+        )
+        .is_err()
+    );
+    assert_eq!(plan, before);
+    plan.release_lease(lease).unwrap();
+    advance_first_native_history_prefill_plan(
+        &runtime, &instance, &previous, 0, 1, &next, 1, 1, &mut plan,
+    )
+    .unwrap();
+    assert_eq!(plan.generation.value(), 2);
+    assert_eq!(plan.graph_fingerprint, semantic_graph_fingerprint(&next));
+    assert_eq!(plan.scope, original.scope);
 }
 
 #[test]
