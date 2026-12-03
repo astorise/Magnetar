@@ -123,6 +123,40 @@ fn history_prefill_validates_the_requested_absolute_boundary() {
 }
 
 #[test]
+fn history_prefill_successor_requires_consecutive_matching_schemas() {
+    let mut previous = graph(0);
+    previous.phase = ExecutionGraphPhase::Prefill;
+    let mut next = graph(1);
+    next.phase = ExecutionGraphPhase::Prefill;
+    validate_first_native_history_prefill_successor(&previous, 0, 1, &next, 1, 1).unwrap();
+    assert!(validate_first_native_history_prefill_successor(&previous, 0, 1, &next, 2, 1).is_err());
+    assert!(
+        validate_first_native_history_prefill_successor(&previous, u64::MAX, 1, &next, 0, 1)
+            .is_err()
+    );
+    let mut changed_history = next.clone();
+    for edge in changed_history.edges.values_mut() {
+        if let Some(history) = &mut edge.kv_cache {
+            history.compatibility_key = "another-history".into();
+        }
+    }
+    assert!(
+        validate_first_native_history_prefill_successor(&previous, 0, 1, &changed_history, 1, 1)
+            .is_err()
+    );
+    let mut changed_state = next.clone();
+    for edge in changed_state.edges.values_mut() {
+        if let Some(state) = &mut edge.recurrent_state {
+            state.compatibility_key = "another-state".into();
+        }
+    }
+    assert!(
+        validate_first_native_history_prefill_successor(&previous, 0, 1, &changed_state, 1, 1)
+            .is_err()
+    );
+}
+
+#[test]
 fn advancing_history_plans_preserves_guards_and_rejects_invalid_replacements() {
     let fixture = e2e_fixture().unwrap();
     let mut runtime = build_runtime_trusting_fixture(&fixture);

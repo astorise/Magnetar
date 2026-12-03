@@ -80,6 +80,53 @@ pub(super) fn validate_history_prefill_graph(
     history_schema(graph, ExecutionGraphPhase::Prefill, position, tokens).map(|_| ())
 }
 
+/// Check that two copy-history prefill graphs form consecutive, unpadded
+/// passes of one attempt, with identical history and recurrent-state schemas.
+/// This validates graph metadata only: execution must still bind the actual
+/// state owned by the session and commit or discard its updates atomically.
+pub fn validate_first_native_history_prefill_successor(
+    previous: &ExecutionGraph,
+    previous_position: u64,
+    previous_tokens: u64,
+    next: &ExecutionGraph,
+    next_position: u64,
+    next_tokens: u64,
+) -> Result<(), InferenceApiError> {
+    let fail = |reason: &str| InferenceApiError::GraphPlanningFailed {
+        reason: format!("invalid history prefill continuation: {reason}"),
+    };
+    if previous_position.checked_add(previous_tokens) != Some(next_position) {
+        return Err(fail("chunk boundaries are not consecutive"));
+    }
+    if history_schema(
+        previous,
+        ExecutionGraphPhase::Prefill,
+        previous_position,
+        previous_tokens,
+    )? != history_schema(
+        next,
+        ExecutionGraphPhase::Prefill,
+        next_position,
+        next_tokens,
+    )? {
+        return Err(fail("copy-history schemas differ"));
+    }
+    let previous_states = previous
+        .recurrent_state_bindings()
+        .map_err(|error| fail(&error.to_string()))?;
+    let next_states = next
+        .recurrent_state_bindings()
+        .map_err(|error| fail(&error.to_string()))?;
+    if !previous_states
+        .iter()
+        .map(|binding| &binding.layout)
+        .eq(next_states.iter().map(|binding| &binding.layout))
+    {
+        return Err(fail("recurrent-state schemas differ"));
+    }
+    Ok(())
+}
+
 /// A production prefill and its first decode must carry the same complete
 /// copy-based histories, with no padding or implicit missing history.
 pub(super) fn validate_history_graph_pair(

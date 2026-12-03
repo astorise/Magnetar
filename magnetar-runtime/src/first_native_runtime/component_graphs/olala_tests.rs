@@ -498,9 +498,16 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     }
     let cache = new_cache(&mut execution_runtime, "olala-hybrid-chunks");
     let mut history = None;
+    let mut previous_graph = None;
     let mut start = 0;
     for (pass, tokens) in [2_u64, 1, 2, 2].into_iter().enumerate() {
         let graph = build_history(tokens, start, None).unwrap();
+        if let Some((previous, position, count)) = &previous_graph {
+            super::super::history_decode_planning::validate_first_native_history_prefill_successor(
+                previous, *position, *count, &graph, start, tokens,
+            )
+            .unwrap();
+        }
         let mut plan = prepare_first_native_plan_for_graph(
             &execution_runtime,
             &graph,
@@ -557,6 +564,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         let staged_cache = execution_runtime.kv_cache(&cache).unwrap();
         assert!(staged_cache.layer_resources.is_empty());
         assert!(staged_cache.recurrent_resources.is_empty());
+        previous_graph = Some((graph, start, tokens));
         start = end;
     }
     let pending = history.unwrap();
