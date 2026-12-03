@@ -439,7 +439,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     );
     execution_runtime.release_kv_cache(&cache).unwrap();
 
-    // A proposed 1.19 Component can build each prefill pass for its actual
+    // A 1.19 Component can build each prefill pass for its actual
     // committed position. Keep the 1.18 Component above as a compatibility
     // check; this second artifact only exercises the experimental exports.
     let legacy_digest = digest.clone();
