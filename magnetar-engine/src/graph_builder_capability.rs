@@ -74,6 +74,7 @@ struct Session {
     node_attribute_defaults: BTreeMap<String, Vec<(String, OperatorAttributeValue)>>,
     graph: Option<ExecutionGraph>,
     graph_bounds: Option<(u64, u64)>,
+    expected_graph_bounds: Option<(ExecutionGraphPhase, u64, u64)>,
     finished: BTreeMap<String, ExecutionGraph>,
     next_handle: u64,
     recurrent_resources: BTreeMap<String, RecurrentResource>,
@@ -144,12 +145,31 @@ impl GraphBuilderCapability {
                 node_attribute_defaults: BTreeMap::new(),
                 graph: None,
                 graph_bounds: None,
+                expected_graph_bounds: None,
                 finished: BTreeMap::new(),
                 next_handle: 0,
                 recurrent_resources: BTreeMap::new(),
                 kv_resources: BTreeSet::new(),
             },
         );
+    }
+
+    /// Require every graph begun in this prepared session to use the phase,
+    /// real token count and absolute position requested by the Runtime.
+    /// Returns false if the session has not been prepared.
+    pub fn expect_graph_bounds(
+        &self,
+        instance_key: &str,
+        phase: ExecutionGraphPhase,
+        sequence_length: u64,
+        position_offset: u64,
+    ) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(instance_key) else {
+            return false;
+        };
+        session.expected_graph_bounds = Some((phase, sequence_length, position_offset));
+        true
     }
 
     /// Retrieves the real `ExecutionGraph` a prior `finish-graph` call
@@ -417,6 +437,16 @@ impl GraphBuilderCapability {
                 CAPABILITY_NAME,
                 instance_key,
                 "begin-graph called twice without an intervening finish-graph",
+            ));
+        }
+        if session
+            .expected_graph_bounds
+            .is_some_and(|expected| expected != (phase, sequence_length, position_offset))
+        {
+            return Err(rejected(
+                CAPABILITY_NAME,
+                instance_key,
+                "begin-graph does not match the Runtime-requested phase, length and position",
             ));
         }
         let graph_id = ExecutionGraphId::new(format!(
