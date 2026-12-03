@@ -15,12 +15,13 @@ reference CPU Provider. The Component fixture SHA-256 is
 The test checks logits and state values with absolute tolerance `3e-5` and
 relative tolerance `2e-5`, as well as tensor shapes and a fresh session.
 It also builds history-aware prefill graphs from experimental Component commit
-`b58cef181d446c3bd46c27157ca2d4dce592ebe5`, fixture SHA-256
-`b315cfe394438420a710068abb38c7be0dc67e19a72d89512be076d75907125b`, and
+`5197fa9dcdb7474d015c1144375d3fb0a9257ba9`, fixture SHA-256
+`8c2e4b9becb4d743f6bcebf844a055969afd705b3353ca82edcfa711b57b2210`, and
 executes the seven tokens in passes of two, one, two and two. It checks logits
 against the full upstream reference and states at the available boundaries,
 before and after the three-row attention window saturates. The two layer
 segments are built and validated, not executed as a pipeline in this test.
+The Component fixture was built with Rust 1.100.0 and wasm-tools 1.245.1.
 The chunk test advances a validated execution plan for each changing chunk size
 and stages KV and recurrent state without publishing intermediate boundaries.
 It also rejects a mismatched continuation, discards staged state,

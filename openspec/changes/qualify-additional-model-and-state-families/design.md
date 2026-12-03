@@ -226,7 +226,7 @@ source files with the Runtime's default features disabled; their pinned header
 and tensor ranges were verified by SHA-256. The tests compared full prefill,
 a two-token prefill and two cached steps, including all reported states. The
 Olala profile source used for the tests is unchanged between the pinned
-`d3d67d7` revision and the merged `a07f5ae` revision. These are isolated
+`d3d67d7` revision and the merged `5197fa9` revision. These are isolated
 operators with synthetic hidden inputs and checkpoint weights converted to
 f32, not a loaded checkpoint, a Runtime Component execution or native BF16
 and GPU qualification.
