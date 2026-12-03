@@ -253,6 +253,17 @@ fn reports_are_written_once_and_never_overwritten() {
 }
 
 #[test]
+fn a_float_survives_the_report_json_exactly() {
+    // `serde_json` parses floats through a fast path that can land one ULP off unless its
+    // `float_roundtrip` feature is on; a measured CPU utilization derived from wall-clock time
+    // (97.01014726140355 on a CI runner) then came back as ...356 and broke the report's equality.
+    let value = 97.01014726140355_f64;
+    let text = serde_json::to_string(&value).unwrap();
+    let back: f64 = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, value);
+}
+
+#[test]
 fn standard_grid_covers_every_declared_combination() {
     let grid = standard_profile_grid();
     assert_eq!(grid.len(), 4 * 3 * 2);
