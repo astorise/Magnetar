@@ -28,6 +28,10 @@ on:
         description: How many tokens to generate.
         required: false
         default: "8"
+      long_prompt:
+        description: Run the 4K prompt three times ("false" for a measurement of the decode step alone).
+        required: false
+        default: "true"
 
 # Its own group: the daily GPU smoke run must not be queued behind or replaced
 # by this one.
@@ -397,7 +401,7 @@ jobs:
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the 4K prompt three times
         # Strata's protocol takes the median of three prompts after a warm-up with its caches
         # kept as they evolve; the first of these reads the experts cold. No synchronization.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.long_prompt != 'false' }}
         timeout-minutes: 90
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
