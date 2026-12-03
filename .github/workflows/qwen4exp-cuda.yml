@@ -32,6 +32,10 @@ on:
         description: Run the 4K prompt three times ("false" for a measurement of the decode step alone).
         required: false
         default: "true"
+      only_long_timeline:
+        description: Skip the two-GPU, synchronized and Device-timeline steps ("true" runs the first step and the 4K prompt's timeline alone).
+        required: false
+        default: "false"
 
 # Its own group: the daily GPU smoke run must not be queued behind or replaced
 # by this one.
@@ -321,7 +325,7 @@ jobs:
         # (`MAGNETAR_LAYER_PLACEMENT=balanced`), each caching the experts of
         # its own: what the second GPU's memory is worth. Run whether or not
         # the single-GPU passes finished.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.only_long_timeline != 'true' }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -350,7 +354,7 @@ jobs:
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
         # The phase attribution of the last pass with a node's time being its
         # Device time (one synchronization per node).
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.only_long_timeline != 'true' }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -380,7 +384,7 @@ jobs:
         # The Device time of each node and of the gaps between them, from two
         # events around each node and no synchronization: is a decode step
         # bound by the Device (the nodes) or by the host (the gaps)?
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.only_long_timeline != 'true' }}
         timeout-minutes: 60
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -409,6 +413,7 @@ jobs:
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_CUDA_SYNC_NODES: "0"
           MAGNETAR_CUDA_NODE_EVENTS: "1"
+          MAGNETAR_CUDA_EXPERT_PHASES: "1"
           MAGNETAR_QWEN4EXP_STRATA: "all"
           MAGNETAR_QWEN4EXP_LONG_RUNS: "1"
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
