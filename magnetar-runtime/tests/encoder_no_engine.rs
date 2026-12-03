@@ -36,6 +36,7 @@ fn encoder_graph_fails_closed_without_a_component_engine() {
             expert_routing: None,
             bos_token_id: None,
             eos_token_id: None,
+            ..Default::default()
         },
         encoder: EncoderGraphConfig {
             norm_epsilon: 1e-5,
@@ -59,6 +60,7 @@ fn encoder_graph_fails_closed_without_a_component_engine() {
     );
     assert!(matches!(
         result,
-        Err(E2eConformanceError::ModelComponentFailed { .. })
+        Err(E2eConformanceError::ModelComponentFailed { reason })
+            if reason == "no Component engine is available on this build target"
     ));
 }
