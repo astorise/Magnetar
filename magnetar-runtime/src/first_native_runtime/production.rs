@@ -1681,6 +1681,20 @@ impl ProductionLoadedModel {
         let provider_binding = ProviderBinding::new(provider.metadata().name.clone());
         let provider_supports_multi_step_decode = provider.supports_multi_step_decode();
         let graph_cache = ComponentGraphCache::default();
+        let history_prefill = if provider_binding.as_str() == REFERENCE_CPU_PROVIDER_NAME
+            && fixture.config.architecture.context_length > 0
+        {
+            match &component_digest {
+                Some(digest) => registered_component_targets_history_prefill_contract(digest)
+                    .map_err(|error| InferenceApiError::ModelComponentUnavailable {
+                        reason: error.to_string(),
+                    })?,
+                None => false,
+            }
+        } else {
+            false
+        };
+        graph_cache.set_history_prefill_contract(history_prefill);
         let step_replay = StepReplay::default();
         step_replay
             .set_prefill_enabled(std::env::var("MAGNETAR_PREFILL_REPLAY").as_deref() != Ok("0"));
@@ -1726,13 +1740,13 @@ impl ProductionLoadedModel {
         )?;
         require_ready_first_native_instance(&runtime, &instance)?;
         graph_cache.set_fusion_provider(Some(provider_binding.clone()));
-        // A Provider that keeps no KV history in place would append a
-        // bucketed prefill's padding rows to the history, and could not
-        // continue a chunked prefill's.
-        if in_place_kv_supported(&runtime, &provider_binding) {
-            graph_cache.set_prefill_chunk(super::prefill_chunks::prefill_chunk_from_env());
-        } else {
+        // Copy-history chunking is experimental and starts disabled. A
+        // caller must opt in explicitly via `set_prefill_chunk`. Existing
+        // in-place paths retain their configured default.
+        if !in_place_kv_supported(&runtime, &provider_binding) {
             graph_cache.set_prefill_buckets(Vec::new());
+        } else if !graph_cache.supports_history_prefill() {
+            graph_cache.set_prefill_chunk(super::prefill_chunks::prefill_chunk_from_env());
         }
         Ok(Self {
             fixture,
@@ -1808,13 +1822,18 @@ impl ProductionLoadedModel {
     /// longer prompt runs in passes of this many rows, each continuing the
     /// KV history the passes before it wrote, so a pass's activations are
     /// bounded by the chunk instead of the prompt. `0` runs every prompt in
-    /// one pass. Defaults to `MAGNETAR_PREFILL_CHUNK` (2048 when unset).
-    /// A Provider that keeps no KV history in place, or tensor parallelism,
-    /// runs every prompt in one pass, and so does a model whose prefill
-    /// cannot continue a history (an attention reading K or V other than
-    /// its KV history's), from its first long prompt on.
+    /// one pass. For in-place history, defaults to `MAGNETAR_PREFILL_CHUNK`
+    /// (2048 when unset). Copy-history Components targeting 1.19 can also
+    /// use unpadded chunks on the Reference CPU Provider, but start disabled
+    /// until this method explicitly sets a nonzero length. Other Providers
+    /// without in-place KV, or tensor parallelism, run every prompt in one
+    /// pass, as does a model whose prefill cannot continue a history (an
+    /// attention reading K or V other than its KV history's), from its first
+    /// long prompt on.
     pub fn set_prefill_chunk(&mut self, chunk: u64) {
-        let chunk = if in_place_kv_supported(&self.runtime, &self.provider_binding) {
+        let chunk = if in_place_kv_supported(&self.runtime, &self.provider_binding)
+            || self.graph_cache.supports_history_prefill()
+        {
             chunk
         } else {
             0

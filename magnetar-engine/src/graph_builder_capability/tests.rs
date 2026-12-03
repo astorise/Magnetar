@@ -1966,3 +1966,32 @@ fn windowed_history_capability_validates_bounds_pairing_and_mode() {
             .is_err()
     );
 }
+
+#[test]
+fn expected_graph_bounds_reject_a_different_phase_length_or_position() {
+    let capability = GraphBuilderCapability::new();
+    assert!(!capability.expect_graph_bounds("missing", ExecutionGraphPhase::Prefill, 2, 3));
+    capability.prepare_session("bounded", context());
+    assert!(capability.expect_graph_bounds("bounded", ExecutionGraphPhase::Prefill, 2, 3));
+    let begin = |phase: &str, length, position| {
+        [
+            ComponentValue::Enum(phase.into()),
+            ComponentValue::S64(length),
+            ComponentValue::S64(position),
+        ]
+    };
+    for arguments in [
+        begin("decode", 2, 3),
+        begin("prefill", 1, 3),
+        begin("prefill", 2, 0),
+    ] {
+        assert!(
+            capability
+                .call("bounded", "begin-graph", &arguments)
+                .is_err()
+        );
+    }
+    capability
+        .call("bounded", "begin-graph", &begin("prefill", 2, 3))
+        .expect("the requested graph bounds are accepted");
+}

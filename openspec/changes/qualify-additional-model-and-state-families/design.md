@@ -219,6 +219,18 @@ states with the upstream PyTorch class on synthetic hidden states, retaining
 the class's bfloat16 attention-boundary rounding. This is not a qualification
 of native BF16 projections or end-to-end hybrid inference.
 
+On 2026-12-03, both opt-in real-weight tests passed on Windows x86-64
+(Intel i9-12900H, Rust 1.100.1, PyTorch 2.8.0 CPU, NumPy 2.3.5 and
+einops 0.8.1). An isolated test crate included the existing integration-test
+source files with the Runtime's default features disabled; their pinned header
+and tensor ranges were verified by SHA-256. The tests compared full prefill,
+a two-token prefill and two cached steps, including all reported states. The
+Olala profile source used for the tests is unchanged between the pinned
+`d3d67d7` revision and the merged `5197fa9` revision. These are isolated
+operators with synthetic hidden inputs and checkpoint weights converted to
+f32, not a loaded checkpoint, a Runtime Component execution or native BF16
+and GPU qualification.
+
 The production configuration bridge represents a non-RoPE model only when
 every layer explicitly disables RoPE. In that case a zero rotary base is
 accepted for a WebAssembly Component, which must read the declared selection;
@@ -636,6 +648,46 @@ A small 1.17 Wasmtime decoder exercises generation beyond a three-row window,
 compares cached steps to full-prefix execution, and verifies reset and retry.
 Operator-level tests separately compare synthetic results with PyTorch. These
 tests do not qualify a complete Olala checkpoint or a GPU provider.
+
+### History-aware prefill graph production
+
+The existing prefill exports accept a sequence length but no committed token
+count. A Component cannot use them to size finite-window history inputs or
+declare the absolute positions of a later multi-token chunk. Reusing the first
+chunk's graph would silently substitute an empty history; the Runtime therefore
+continues to use a full prefill for this profile until a continuation path is
+qualified.
+
+The additive `model-component-graph@1.19.0` contract exports a prefill graph with both
+`sequence-length` and `cached-token-count`, plus its layer-segment counterpart.
+Existing export signatures and Components remain unchanged. A zero cached count
+must describe the same semantics as ordinary prefill. A nonzero count denotes
+the absolute committed token boundary, not the number of retained K/V rows; the
+Component may use it to derive `min(cached-token-count, window)` history rows
+and position-dependent node attributes. Every segment for one pass uses the
+same position and sequence length. Empty chunks, overflow, counts beyond the
+model limit and invalid layer ranges fail closed.
+
+The Runtime must detect the new export from the validated Component contract,
+bind it to the same trusted model configuration and weight inventory, and
+validate the produced graph and state bindings as for existing graphs. It must
+not treat a trap or malformed graph as evidence that the export is absent.
+When a Component does not export the continuation capability, use the
+existing unchunked path. A recurrent pass contains only real tokens, so the
+last chunk is not padded. Recurrent slots and bounded K/V history keep distinct
+identities and their updates advance together; failure must not publish a
+partial boundary. Cache keys and any graph reuse distinguish history-dependent
+shapes, and absolute positions remain independent from retained history.
+
+Before enabling this path, test old and new Component linking, full prefill
+against several differently sized chunks (including a partial last chunk),
+cached decode, reset, failed retry, segments and session isolation against an
+independent upstream reference. Include an unsaturated and saturated window,
+and reject an absent or mismatched history. The explicit Runtime graph-building
+entry point now checks the requested phase, length, absolute position, context
+limit and history shapes; it does not bind or commit session state. The production
+prefill path does not yet use this entry point, and the Olala checkpoint is not
+qualified.
 
 ### Last-axis L2 normalization
 
