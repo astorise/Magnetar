@@ -194,7 +194,9 @@ pub fn stream_materialize_model_instance_weights(
 /// chunks) and registered as a [`RowTable`] on the instance, with no Provider
 /// copy and no Memory Manager allocation. A source that cannot map a tensor
 /// stages it as usual, so a bundle loads through any source; whether that
-/// is acceptable for a table too large to hold is the caller's call.
+/// is acceptable for a table too large to hold is the caller's call. Ordinary
+/// `embedding` nodes can read such a table when their ids are the graph's
+/// host `input.token_ids`; n-gram embeddings also support row tables.
 pub fn stream_materialize_model_instance_weights_with_row_tables(
     runtime: &mut Runtime,
     instance: &ModelInstanceId,
