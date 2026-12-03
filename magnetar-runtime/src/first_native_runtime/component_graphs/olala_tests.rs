@@ -567,6 +567,123 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     }
     execution_runtime.release_kv_cache(&cache).unwrap();
 
+    // A rejected continuation must leave the entire prefill attempt
+    // unpublished. Discard its staged state, then retry from position zero.
+    let cache = new_cache(&mut execution_runtime, "olala-hybrid-failed-chunks");
+    let first_graph = build_history(2, 0, None).unwrap();
+    let mut first_plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &first_graph,
+        &instance,
+        revision,
+        2,
+        PreparedExecutionPlanGeneration::new(20),
+        &provider,
+    )
+    .unwrap();
+    let (_, _, first_pending, _) = execute_first_native_graph_materializing(
+        &mut execution_runtime,
+        &execution_fixture,
+        &instance,
+        &cache,
+        &first_graph,
+        &mut first_plan,
+        bindings(&reference.ids[..2]),
+        None,
+        Some(0),
+        &mut Vec::new(),
+        MaterializedEdges::All,
+        None,
+        Some(KvStoreSpec::owned(64)),
+    )
+    .unwrap();
+    let staged_before = execution_runtime
+        .kv_cache(&cache)
+        .unwrap()
+        .pending_recurrent_resources
+        .clone();
+    assert!(!staged_before.is_empty());
+    let next_graph = build_history(1, 2, None).unwrap();
+    let mut next_plan = prepare_first_native_plan_for_graph(
+        &execution_runtime,
+        &next_graph,
+        &instance,
+        revision,
+        1,
+        PreparedExecutionPlanGeneration::new(21),
+        &provider,
+    )
+    .unwrap();
+    assert!(
+        execute_first_native_graph_materializing(
+            &mut execution_runtime,
+            &execution_fixture,
+            &instance,
+            &cache,
+            &next_graph,
+            &mut next_plan,
+            bindings(&reference.ids[2..3]),
+            Some(&first_pending),
+            Some(3),
+            &mut Vec::new(),
+            MaterializedEdges::All,
+            None,
+            Some(KvStoreSpec::owned(64)),
+        )
+        .is_err()
+    );
+    let failed = execution_runtime.kv_cache(&cache).unwrap();
+    assert!(failed.layer_resources.is_empty());
+    assert!(failed.recurrent_resources.is_empty());
+    assert_eq!(failed.pending_recurrent_resources, staged_before);
+    for state in first_pending.values() {
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.k);
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.v);
+    }
+    super::super::recurrent_state::discard_recurrent_state(
+        &mut execution_runtime,
+        &executor,
+        &cache,
+    );
+    assert!(
+        execution_runtime
+            .kv_cache(&cache)
+            .unwrap()
+            .pending_recurrent_resources
+            .is_empty()
+    );
+    let (_, retried, pending, _) = execute_first_native_graph_materializing(
+        &mut execution_runtime,
+        &execution_fixture,
+        &instance,
+        &cache,
+        &first_graph,
+        &mut first_plan,
+        bindings(&reference.ids[..2]),
+        None,
+        Some(0),
+        &mut Vec::new(),
+        MaterializedEdges::All,
+        None,
+        Some(KvStoreSpec::owned(64)),
+    )
+    .unwrap();
+    close(
+        &retried[&TensorEdgeId::new("logits")].data,
+        &reference.full.data[..22],
+        "retry logits",
+    );
+    for state in pending.values() {
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.k);
+        release_pending_kv_resource(&mut execution_runtime, &executor, &state.v);
+    }
+    super::super::recurrent_state::discard_recurrent_state(
+        &mut execution_runtime,
+        &executor,
+        &cache,
+    );
+    execution_runtime.release_kv_cache(&cache).unwrap();
+
     weights.remove("layers.1.attention.gate_proj");
     assert!(build(weights, 3).is_err());
 }
