@@ -43,6 +43,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check workspace
         run: cargo check --locked --workspace --all-targets --all-features
+      - name: Check Runtime tests without a Component engine
+        run: cargo check --locked -p magnetar-runtime --lib --tests --no-default-features
+      - name: Verify the encoder fails closed without a Component engine
+        run: cargo test --locked -p magnetar-runtime --no-default-features --test encoder_no_engine
 
   clippy:
     name: quality / clippy
