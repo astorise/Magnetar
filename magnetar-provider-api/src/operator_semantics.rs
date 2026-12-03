@@ -140,7 +140,16 @@ pub fn moe_route(logits: &[f32], top_k: usize, normalize: bool) -> Vec<(usize, f
     let exps: Vec<f32> = logits.iter().map(|&x| (x - max).exp()).collect();
     let sum: f32 = exps.iter().sum();
     let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.sort_by(|&a, &b| exps[b].total_cmp(&exps[a]).then(a.cmp(&b)));
+    let largest_first = |&a: &usize, &b: &usize| exps[b].total_cmp(&exps[a]).then(a.cmp(&b));
+    // The order is total (ties go to the lower index), so the `top_k` first are
+    // the same set a full sort puts first: pick them out, then sort only those
+    // (a prompt of 4,032 tokens routes 4,032 rows of 512 experts a layer).
+    let kept = top_k.min(order.len());
+    if kept > 0 && kept < order.len() {
+        order.select_nth_unstable_by(kept - 1, largest_first);
+        order.truncate(kept);
+    }
+    order.sort_by(largest_first);
     let mut chosen: Vec<(usize, f32)> = order
         .into_iter()
         .take(top_k)
