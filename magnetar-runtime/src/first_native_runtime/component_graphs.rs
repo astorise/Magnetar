@@ -158,6 +158,9 @@ pub(super) struct RegisteredComponentRuntime {
     pub(super) capability: Arc<GraphBuilderCapability>,
     pub(super) model_config_capability: Arc<ModelConfigCapability>,
     pub(super) definition: ComponentDefinitionId,
+    /// Captured from the manifest whose imports were validated against the
+    /// prepared artifact, not from a later registration of the same bytes.
+    pub(super) history_prefill_contract: bool,
     /// This Component's own declared [`ComponentManifest::
     /// supported_architecture_families`] (astorise/Magnetar#83 steps 6-7),
     /// captured at registration time so a later caller holding only this
@@ -335,6 +338,12 @@ pub fn register_inference_component_artifact(
             reason: error.to_string(),
         }
     })?;
+    let history_prefill_contract = ["graph-builder", "model-config"].iter().all(|interface| {
+        manifest.imports.contains(&WitInterface::new(
+            format!("magnetar:model-component-graph/{interface}"),
+            "1.19.0",
+        ))
+    });
     let mut registry = registry.lock().unwrap();
     // A racing caller may have finished registering the same digest first
     // while this thread was compiling -- keep whichever won, exactly like
@@ -345,6 +354,7 @@ pub fn register_inference_component_artifact(
             capability,
             model_config_capability,
             definition,
+            history_prefill_contract,
             supported_architecture_families: manifest.supported_architecture_families.clone(),
             supported_artifact_formats: manifest.supported_artifact_formats.clone(),
         })
@@ -366,6 +376,17 @@ pub(super) fn named_component_runtime(
                 digest.value
             ),
         })
+}
+
+/// Whether a registered Component's validated imports target the 1.19
+/// history-prefill contract. This is a capability selection hint, not proof
+/// that its exports or generated graphs are correct: an invocation failure
+/// must still be reported, not silently treated as an older Component.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn registered_component_targets_history_prefill_contract(
+    digest: &ComponentDigest,
+) -> Result<bool, E2eConformanceError> {
+    Ok(named_component_runtime(digest)?.history_prefill_contract)
 }
 
 /// [`build_first_native_graphs_from_real_qwen_component`]'s generic
