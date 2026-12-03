@@ -5,16 +5,14 @@
 //! staged on a Provider: Qwen4-Exp's n-gram embedding tables hold hundreds of
 //! millions of rows and a step reads a few thousand of them. Before a step's
 //! nodes run, the Runtime therefore
-//! 1. computes, for every `ngram-embedding` node that reads one, the rows its
-//!    tokens name ([`NgramEmbedding::row_ids`], the operator's own hash, from
-//!    the step's token ids and the layer's context),
+//! 1. computes the rows named by each token embedding or n-gram embedding
+//!    (the latter uses [`NgramEmbedding::row_ids`] and the layer's context),
 //! 2. hints all of those rows to their mappings at once, so the operating
 //!    system queues the reads of every layer together while the first layers
 //!    compute, and
-//! 3. when the node comes up, copies its rows into the gathered input
-//!    `[tokens * heads, head_dim]` and dispatches the node in its gathered
-//!    form (`gathered_rows`), which returns exactly what the dense form
-//!    returns from the whole table.
+//! 3. when the node comes up, copies its rows into a small table and
+//!    dispatches either the n-gram gathered form or the ordinary embedding
+//!    with positional ids into that table.
 
 use super::*;
 use crate::operator_semantics::ngram_embedding_from_attributes;
@@ -24,7 +22,7 @@ use magnetar_provider_api::NgramEmbedding;
 /// The attribute that makes an `ngram-embedding` node take gathered rows.
 const GATHERED_ROWS: &str = "gathered_rows";
 
-/// What one `ngram-embedding` node reads this step.
+/// What one embedding node reads this step.
 #[derive(Debug)]
 struct NodeRows {
     table: Arc<RowTable>,
@@ -40,7 +38,7 @@ pub(super) struct RowGather {
     nodes: BTreeMap<ExecutionNodeId, NodeRows>,
 }
 
-/// A step's tokens and the tokens before them that its n-grams reach back to.
+/// A step's tokens and, for n-grams, the tokens before them.
 #[derive(Debug)]
 pub(super) struct StepTokens {
     /// The step's token ids, in order.
@@ -57,69 +55,144 @@ impl RowGather {
         node: &'a ExecutionNode,
         row_tables: &'a BTreeMap<String, RowTableHandle>,
     ) -> Option<(&'a Arc<RowTable>, &'a TensorEdgeId)> {
-        if node.operator.name() != "ngram-embedding" {
-            return None;
-        }
-        let table_edge = node.inputs.get(2)?;
+        let table_index = match node.operator.name() {
+            "embedding" => 1,
+            "ngram-embedding" => 2,
+            _ => return None,
+        };
+        let table_edge = node.inputs.get(table_index)?;
         let name = weight_tensor_name_from_edge(table_edge.as_str())?;
         let handle = row_tables.get(&name)?;
         Some((&handle.0, table_edge))
     }
 
     /// The nodes of `graph` that read a row table, and their rows for the
-    /// step `step` describes (asked for once, with the first such node, only
-    /// if there is one). `None` when no node reads a row table: the step
-    /// is the dense one.
+    /// step `step` describes (asked at most once per embedding kind).
+    /// `None` when no node reads a row table: the step is the dense one.
     pub(super) fn plan(
         graph: &ExecutionGraph,
         row_tables: &BTreeMap<String, RowTableHandle>,
-        step: impl FnOnce(&ExecutionNode, &NgramEmbedding) -> Result<StepTokens, InferenceApiError>,
+        mut step: impl FnMut(
+            &ExecutionNode,
+            Option<&NgramEmbedding>,
+        ) -> Result<StepTokens, InferenceApiError>,
     ) -> Result<Option<Self>, InferenceApiError> {
         if row_tables.is_empty() {
             return Ok(None);
         }
-        let mut tokens: Option<StepTokens> = None;
-        let mut step = Some(step);
+        let mut ngram_tokens: Option<StepTokens> = None;
+        let mut embedding_tokens: Option<StepTokens> = None;
         let mut nodes = BTreeMap::new();
         for node in graph.nodes.values() {
             let Some((table, table_edge)) = Self::table_of(node, row_tables) else {
                 continue;
             };
-            let hash = ngram_embedding_from_attributes(&node.attributes).map_err(|error| {
-                InferenceApiError::GraphPlanningFailed {
-                    reason: format!("graph node '{}': {error}", node.id),
+            let hash = if node.operator.name() == "ngram-embedding" {
+                Some(
+                    ngram_embedding_from_attributes(&node.attributes).map_err(|error| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{}': {error}", node.id),
+                        }
+                    })?,
+                )
+            } else {
+                if node.inputs.len() != 2
+                    || node.inputs[0].as_str() != "input.token_ids"
+                    || graph.nodes.values().any(|producer| {
+                        producer.outputs.contains(&node.inputs[0])
+                            || producer.outputs.contains(table_edge)
+                    })
+                {
+                    return Err(InferenceApiError::GraphPlanningFailed {
+                        reason: format!(
+                            "graph node '{}' requires unproduced input.token_ids and weight edges for row-table lookup",
+                            node.id
+                        ),
+                    });
                 }
-            })?;
+                None
+            };
             let head_dim = graph
                 .edges
                 .get(table_edge)
                 .and_then(|edge| edge.descriptor.shape.dimensions.get(1).copied())
                 .ok_or_else(|| InferenceApiError::GraphPlanningFailed {
                     reason: format!(
-                        "graph node '{}': the n-gram table '{table_edge}' is not a matrix",
+                        "graph node '{}': the table '{table_edge}' is not a matrix",
                         node.id
                     ),
                 })?;
-            if tokens.is_none() {
-                let ask = step.take().expect("the step is described once");
-                tokens = Some(ask(node, &hash)?);
-            }
-            let step_tokens = tokens.as_ref().expect("described just above");
-            if step_tokens.context.len() != hash.context_len() {
-                return Err(InferenceApiError::GraphPlanningFailed {
-                    reason: format!(
-                        "graph node '{}' reads {} tokens of context, the step has {}",
-                        node.id,
-                        hash.context_len(),
-                        step_tokens.context.len()
-                    ),
-                });
-            }
-            let rows = hash
-                .row_ids(&step_tokens.tokens, &step_tokens.context)
-                .into_iter()
-                .flatten()
-                .collect();
+            let rows = if let Some(hash) = &hash {
+                if ngram_tokens.is_none() {
+                    ngram_tokens = Some(step(node, Some(hash))?);
+                }
+                let step_tokens = ngram_tokens.as_ref().expect("described just above");
+                if step_tokens.context.len() != hash.context_len() {
+                    return Err(InferenceApiError::GraphPlanningFailed {
+                        reason: format!(
+                            "graph node '{}' reads {} tokens of context, the step has {}",
+                            node.id,
+                            hash.context_len(),
+                            step_tokens.context.len()
+                        ),
+                    });
+                }
+                hash.row_ids(&step_tokens.tokens, &step_tokens.context)
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            } else {
+                let dimensions = &graph.edges[table_edge].descriptor.shape.dimensions;
+                if dimensions.as_slice() != [table.rows(), table.columns()] {
+                    return Err(InferenceApiError::GraphPlanningFailed {
+                        reason: format!(
+                            "graph node '{}' has a mismatched row table shape",
+                            node.id
+                        ),
+                    });
+                }
+                if embedding_tokens.is_none() {
+                    embedding_tokens = Some(step(node, None)?);
+                }
+                let tokens = &embedding_tokens
+                    .as_ref()
+                    .expect("described just above")
+                    .tokens;
+                let expected_ids = graph
+                    .edges
+                    .get(&node.inputs[0])
+                    .map(|edge| edge.descriptor.shape.dimensions.as_slice());
+                if expected_ids != Some(&[tokens.len() as u64][..]) {
+                    return Err(InferenceApiError::GraphPlanningFailed {
+                        reason: format!("graph node '{}' has a mismatched token id shape", node.id),
+                    });
+                }
+                // The ordinary embedding kernel receives f32 positional ids for
+                // the gathered rows, so each position must be exactly representable.
+                if tokens.len() > 16_777_216 {
+                    return Err(InferenceApiError::GraphPlanningFailed {
+                        reason: format!("graph node '{}' has too many token ids", node.id),
+                    });
+                }
+                let mut rows = Vec::with_capacity(tokens.len());
+                for &token in tokens {
+                    let row = u64::try_from(token).map_err(|_| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{}' has a negative token id", node.id),
+                        }
+                    })?;
+                    if row >= table.rows() {
+                        return Err(InferenceApiError::GraphPlanningFailed {
+                            reason: format!(
+                                "graph node '{}' token id {row} is past its row table",
+                                node.id
+                            ),
+                        });
+                    }
+                    rows.push(row);
+                }
+                rows
+            };
             nodes.insert(
                 node.id.clone(),
                 NodeRows {
@@ -145,7 +218,7 @@ impl RowGather {
         self.nodes.contains_key(node)
     }
 
-    /// `node`'s rows as the gathered input `[tokens * heads, head_dim]`.
+    /// `node`'s rows as a matrix, in token (and for n-grams, head) order.
     pub(super) fn gather(&self, node: &ExecutionNodeId) -> Result<HostTensor, InferenceApiError> {
         let rows = self
             .nodes
@@ -160,16 +233,29 @@ impl RowGather {
         HostTensor::new([rows.rows.len() as u64, rows.head_dim], values)
             .map_err(runtime_generation_failed)
     }
+
+    /// Positional ids for an ordinary embedding's gathered table.
+    pub(super) fn gathered_ids(
+        &self,
+        node: &ExecutionNodeId,
+    ) -> Result<HostTensor, InferenceApiError> {
+        let rows = self
+            .nodes
+            .get(node)
+            .ok_or_else(|| InferenceApiError::GraphPlanningFailed {
+                reason: format!("graph node '{node}' reads no row table this step"),
+            })?;
+        let ids: Vec<f32> = (0..rows.rows.len()).map(|index| index as f32).collect();
+        HostTensor::new([rows.rows.len() as u64], ids).map_err(runtime_generation_failed)
+    }
 }
 
-/// The step's tokens and context, read from its graph inputs: the token ids
-/// are a host input, and the context is the first reading node's recurrent
-/// state, the same one every layer's holds (each layer's context is the
-/// tokens before the step). A state a Provider holds is downloaded: a few
-/// values, once per step.
+/// The step's token ids are a host input. For n-grams, the context is also
+/// read from the first n-gram node's recurrent state, downloading that small
+/// state once if the Provider holds it.
 pub(super) fn step_tokens(
     node: &ExecutionNode,
-    hash: &NgramEmbedding,
+    hash: Option<&NgramEmbedding>,
     initial: &BTreeMap<TensorEdgeId, HostTensor>,
     resident: &BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
     provider: &Arc<dyn ProviderExecutionApi>,
@@ -182,6 +268,26 @@ pub(super) fn step_tokens(
                 node.id
             ),
         })?;
+    let tokens = token_ids(ids)?;
+    let Some(hash) = hash else {
+        if resident.contains_key(&TensorEdgeId::new("input.token_ids")) {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: format!(
+                    "graph node '{}' cannot gather with resident token ids",
+                    node.id
+                ),
+            });
+        }
+        if ids.shape.as_slice() != [ids.data.len() as u64] {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: format!("graph node '{}' needs rank-one token ids", node.id),
+            });
+        }
+        return Ok(StepTokens {
+            tokens,
+            context: Vec::new(),
+        });
+    };
     let context_edge =
         node.inputs
             .get(1)
@@ -205,19 +311,21 @@ pub(super) fn step_tokens(
         }
     };
     Ok(StepTokens {
-        tokens: token_ids(ids)?,
+        tokens,
         context: context_ids(&state, hash)?,
     })
 }
 
-/// `node` in its gathered form: the same node taking the gathered rows as its
-/// table input.
+/// The n-gram gathered form sets an attribute; an ordinary embedding keeps
+/// its attributes and receives positional ids into the gathered table.
 pub(super) fn gathered_form(node: &ExecutionNode) -> ExecutionNode {
     let mut node = node.clone();
-    node.attributes.insert(
-        GATHERED_ROWS.to_string(),
-        OperatorAttributeValue::Boolean(true),
-    );
+    if node.operator.name() == "ngram-embedding" {
+        node.attributes.insert(
+            GATHERED_ROWS.to_string(),
+            OperatorAttributeValue::Boolean(true),
+        );
+    }
     node
 }
 
