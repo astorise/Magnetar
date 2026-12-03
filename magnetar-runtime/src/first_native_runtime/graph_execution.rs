@@ -1456,6 +1456,28 @@ pub(super) fn dispatch_first_native_graph_node(
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
         }
+        "add-scalar" => {
+            if inputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects one add-scalar input"),
+                });
+            }
+            crate::operator_semantics::add_scalar_value(&node.attributes).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            dispatch_qwen_unary(
+                ctx,
+                node_id,
+                "add-scalar",
+                OperatorFamily::Tensor,
+                inputs.remove(0),
+                node.attributes.clone(),
+                Some(output_target),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
         "gelu" | "gelu-exact" => {
             if inputs.len() != 1 {
                 return Err(InferenceApiError::GraphPlanningFailed {
@@ -2219,6 +2241,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "flatten-heads"
                 | "l2-normalize"
                 | "remainder-scalar"
+                | "add-scalar"
                 | "row-scale"
                 | "activation"
                 | "attention"
@@ -2337,6 +2360,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "flatten-heads"
                 | "l2-normalize"
                 | "remainder-scalar"
+                | "add-scalar"
         ) {
             for edge_id in &node.outputs {
                 let output_id = dispatch_ctx.edge_resource(edge_id.as_str());
@@ -3155,6 +3179,8 @@ pub(super) fn materialize_first_native_graph_bindings(
     Ok(materialized_bindings)
 }
 
+#[cfg(test)]
+mod add_scalar_tests;
 #[cfg(test)]
 mod differential_attention_tests;
 #[cfg(test)]
