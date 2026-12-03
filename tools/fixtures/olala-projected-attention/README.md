@@ -38,8 +38,10 @@ python tools/fixtures/olala-projected-attention/real_checkpoint_reference.py tar
 
 Set `MAGNETAR_OLALA_ATTENTION_DIR` to the absolute path of `target`, then run
 `cargo test --manifest-path submodule-workspace/Cargo.toml -p magnetar-integration-production-loading --lib real_olala_attention_weights_match_pytorch_in_f32 -- --ignored --nocapture`.
-The test compares the output, both raw token-shift states and both attention
-histories for full prefill, a prefix and two cached steps. The upstream eager
-attention casts Q/K/V and its result to bfloat16 at the attention boundary;
+The test obtains the weights through the Hugging Face loader's checkpoint plans,
+which are checked against the Component's attention weight specifications for
+all seven attention layers. It compares the output, both raw token-shift states
+and both attention histories for full prefill, a prefix and two cached steps.
+The upstream eager attention casts Q/K/V and its result to bfloat16 at the attention boundary;
 the surrounding projections here run in f32. This is not full-model or native
 BF16 inference.

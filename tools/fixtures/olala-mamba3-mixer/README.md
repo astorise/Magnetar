@@ -39,5 +39,8 @@ python tools/fixtures/olala-mamba3-mixer/real_checkpoint_reference.py target/mod
 
 Set `MAGNETAR_OLALA_MAMBA3_DIR` to the absolute path of `target`, then run
 `cargo test --manifest-path submodule-workspace/Cargo.toml -p magnetar-integration-production-loading --lib real_olala_mamba3_weights_match_pytorch_in_f32 -- --ignored --nocapture`.
-The comparison covers full prefill, a prefix followed by two cached steps,
-and all four states. It does not cover BF16 arithmetic or the full model.
+The test obtains weights through the Hugging Face loader's checkpoint plans,
+which are checked against the Component's weight specifications for all 29
+Mamba-3 layers. The comparison covers full prefill, a prefix followed by two
+cached steps, and all four states. It does not cover BF16 arithmetic or the
+full model.
