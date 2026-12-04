@@ -11,9 +11,9 @@
 //! decode step, and KV history for the attention layers only.
 
 use crate::logit_comparison::{
-    Format, TableAccess, Timings, compare_on, compare_with_reference, compare_with_tables,
-    compare_with_decode_programs, compare_with_decode_programs_and_tables, compare_with_tables_in,
-    cpu_providers,
+    Format, TableAccess, Timings, compare_on, compare_with_decode_programs,
+    compare_with_decode_programs_and_tables, compare_with_reference, compare_with_tables,
+    compare_with_tables_in, cpu_providers,
 };
 
 #[test]
@@ -491,10 +491,7 @@ fn a_decode_program_replays_the_tiny_qwen4_exp_steps_like_the_per_node_path() {
             "{variant}: programs {on:?}; max |logit difference| {on_difference:.3e} \
              (per node {off_difference:.3e})"
         );
-        assert!(
-            on.replayed > 0,
-            "{variant}: no step was replayed: {on:?}"
-        );
+        assert!(on.replayed > 0, "{variant}: no step was replayed: {on:?}");
         assert_eq!(on.invalidated, 0, "{variant}: {on:?}");
     }
 }

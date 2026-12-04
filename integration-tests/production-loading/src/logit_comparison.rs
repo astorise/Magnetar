@@ -166,7 +166,10 @@ pub(crate) fn compare_with_decode_programs_and_tables(
         variant,
         format,
         family,
-        (|model: &mut ProductionLoadedModel| model.set_decode_program(true), None),
+        (
+            |model: &mut ProductionLoadedModel| model.set_decode_program(true),
+            None,
+        ),
         access,
     );
     (difference, model.decode_program_stats(), usage)
