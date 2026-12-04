@@ -110,6 +110,17 @@ The Runtime spends 33 ms of a 62 ms warm step (823 nodes) outside the Provider: 
 
 A **host replay** builds the program from two consecutive per-node steps. The Runtime records every Kernel submission and every Provider-side copy of a step (`decode_program.rs`), then diffs the two records one event at a time. A difference is accepted only when it is one of the four above; each is turned into a patch (an attribute advancing from its value, a state or history input bound to the resource the step at hand reads, a first dimension advancing from its value, a row-table input gathered for the step's tokens). Anything else (another Kernel, another attribute, a host-written resource, a bounded history, a shape that changed some other way, a result the Kernels do not write) declines the program for the request, which keeps running per node. A later step replays the second record with the patches applied, submits and completes each Kernel through the same Provider calls, and stages the recurrent state as the per-node step does.
 
+Measured on the real `IQ2_XS` export on the CUDA Provider of the GPU runner (run 47291658105, `qwen4exp-cuda.yml` on this change's branch; the prompt "The capital of France is", 16 tokens, the second warm pass, then the same prompt with `set_decode_program(false)`): the three passes built 3 programs and replayed 39 steps, none declined or invalidated, and the tokens equal the per-node step's.
+
+| configuration | with programs | per node |
+| --- | ---: | ---: |
+| one GPU, expert cache 5 GiB | 42 ms (24.1 tokens/s) | 61 ms (16.4 tokens/s) |
+| two GPUs, layers balanced, cache 6 GiB | 43 ms (23.4 tokens/s) | 66 ms (15.2 tokens/s) |
+| one GPU, cache 3 GiB (the prompt's experts do not all stay on the Device) | 83 ms (12.1 tokens/s) | 95 ms (10.5 tokens/s) |
+| one GPU, each node synchronized (`MAGNETAR_CUDA_SYNC_NODES=1`), cache 3 GiB | 111 ms | 151 ms |
+
+The step falls by the Runtime's own cost (19 to 23 ms of the 33 ms the host profile measured) while the experts are on the Device. Once their reads from the files dominate (3 GiB of cache, and the Strata protocol's short question: 81 ms on one GPU, 60 ms on two), the step is bound by the storage and a program saves only what the Runtime cost. Strata's 23.3 tokens/s is therefore matched on a warm step whose experts are cached, not on the protocol's decode, whose misses are a non-goal of this change.
+
 The per-node step stays the reference: a program only ever repeats what the per-node step did, the logits and tokens must be those of the per-node step, and `MAGNETAR_DECODE_PROGRAM=0` or `set_decode_program(false)` turns programs off. A request that cannot be replayed by a step capture (its history is kept by copy, or its Provider cannot capture) is a program's candidate; a request the capture serves is not.
 
 ## Migration and rollback

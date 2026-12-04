@@ -1306,11 +1306,16 @@ fn qwen4exp_real_export_generates_on_cuda() {
         per_node.generated, passes[2].generated,
         "the decode programs generate the tokens the per-node step does"
     );
-    if std::env::var("MAGNETAR_QWEN4EXP_REQUIRE_PROGRAM").as_deref() == Ok("1") {
+    // Programs are on unless `MAGNETAR_DECODE_PROGRAM=0` turned them off for
+    // the run: then none may have been built.
+    if std::env::var("MAGNETAR_DECODE_PROGRAM").as_deref() == Ok("0") {
+        assert_eq!(programs.built, 0, "{programs:?}");
+    } else {
         assert!(
             programs.replayed > 0,
             "no decode step was replayed: {programs:?}"
         );
+        assert_eq!(programs.invalidated, 0, "{programs:?}");
     }
     // `1`: the short questions; `all`: and the prompt of about 4K tokens.
     let strata = std::env::var("MAGNETAR_QWEN4EXP_STRATA").unwrap_or_default();
