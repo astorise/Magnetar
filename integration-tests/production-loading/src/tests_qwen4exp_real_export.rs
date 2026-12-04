@@ -394,26 +394,61 @@ fn write_phases(report: &mut String, phases: &PhaseAttributionReport) {
         if !matches!(summary.kind, StepKind::Decode | StepKind::Prefill) {
             continue;
         }
+        let steps = summary.steps.max(1) as f64;
         let _ = writeln!(
             report,
-            "\nPhase attribution, {:?}: {} steps, {:.2} s of wall time, {:.2} s unattributed\n",
+            "\nPhase attribution, {:?}: {} steps, {:.2} s of wall time ({:.2} ms a step), {:.2} s unattributed ({:.2} ms a step)\n",
             summary.kind,
             summary.steps,
             summary.wall_micros as f64 / 1e6,
-            summary.unattributed_micros as f64 / 1e6
+            summary.wall_micros as f64 / 1e3 / steps,
+            summary.unattributed_micros as f64 / 1e6,
+            summary.unattributed_micros as f64 / 1e3 / steps
         );
-        let _ = writeln!(report, "| phase | operator | count | seconds |");
-        let _ = writeln!(report, "| --- | --- | ---: | ---: |");
+        let _ = writeln!(
+            report,
+            "| phase | operator | count | seconds | ms a step | us each |"
+        );
+        let _ = writeln!(report, "| --- | --- | ---: | ---: | ---: | ---: |");
         let mut leaves: Vec<_> = summary.phases.iter().collect();
         leaves.sort_by_key(|(_, total)| std::cmp::Reverse(total.host_micros));
-        for (key, total) in leaves.into_iter().take(12) {
+        // Every leaf of a decode step: the point of the table is to say where
+        // the host's time goes, so no row is dropped for being small.
+        let limit = if summary.kind == StepKind::Decode {
+            usize::MAX
+        } else {
+            12
+        };
+        for (key, total) in leaves.into_iter().take(limit) {
             let _ = writeln!(
                 report,
-                "| {:?} | {} | {} | {:.2} |",
+                "| {:?} | {} | {} | {:.3} | {:.2} | {:.1} |",
                 key.phase,
                 key.operator.as_deref().unwrap_or(""),
                 total.count,
-                total.host_micros as f64 / 1e6
+                total.host_micros as f64 / 1e6,
+                total.host_micros as f64 / 1e3 / steps,
+                total.host_micros as f64 / total.count.max(1) as f64
+            );
+        }
+        // The same time by phase, the operator set aside.
+        let mut by_phase = std::collections::BTreeMap::new();
+        for (key, total) in &summary.phases {
+            let entry = by_phase
+                .entry(format!("{:?}", key.phase))
+                .or_insert((0u64, 0u64));
+            entry.0 += total.count;
+            entry.1 += total.host_micros;
+        }
+        let mut by_phase: Vec<_> = by_phase.into_iter().collect();
+        by_phase.sort_by_key(|(_, (_, micros))| std::cmp::Reverse(*micros));
+        let _ = writeln!(report, "\n| phase, all operators | count | ms a step |");
+        let _ = writeln!(report, "| --- | ---: | ---: |");
+        for (phase, (count, micros)) in by_phase {
+            let _ = writeln!(
+                report,
+                "| {phase} | {count} | {:.2} |",
+                micros as f64 / 1e3 / steps
             );
         }
     }
