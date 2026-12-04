@@ -168,6 +168,20 @@ fn generate(
     experts: &TableUse,
     ngram: &TableUse,
 ) -> Pass {
+    generate_with(model, prompt, max_tokens, experts, ngram, &mut || {})
+}
+
+/// [`generate`], calling `after_prefill` once the first step (the prefill) has
+/// produced its logits and before the second one starts: the moment a report
+/// can split what the prefill did from what the decode steps do.
+fn generate_with(
+    model: &mut ProductionLoadedModel,
+    prompt: &str,
+    max_tokens: usize,
+    experts: &TableUse,
+    ngram: &TableUse,
+    after_prefill: &mut dyn FnMut(),
+) -> Pass {
     let steps = std::cell::RefCell::new(Vec::new());
     let clock = std::cell::Cell::new(Instant::now());
     let non_finite = std::cell::Cell::new(0usize);
@@ -215,6 +229,9 @@ fn generate(
                 });
                 non_finite.set(non_finite.get() + logits.iter().filter(|v| !v.is_finite()).count());
                 all_logits.borrow_mut().push(logits.to_vec());
+                if steps.borrow().len() == 1 {
+                    after_prefill();
+                }
                 clock.set(Instant::now());
             },
         )
@@ -394,26 +411,61 @@ fn write_phases(report: &mut String, phases: &PhaseAttributionReport) {
         if !matches!(summary.kind, StepKind::Decode | StepKind::Prefill) {
             continue;
         }
+        let steps = summary.steps.max(1) as f64;
         let _ = writeln!(
             report,
-            "\nPhase attribution, {:?}: {} steps, {:.2} s of wall time, {:.2} s unattributed\n",
+            "\nPhase attribution, {:?}: {} steps, {:.2} s of wall time ({:.2} ms a step), {:.2} s unattributed ({:.2} ms a step)\n",
             summary.kind,
             summary.steps,
             summary.wall_micros as f64 / 1e6,
-            summary.unattributed_micros as f64 / 1e6
+            summary.wall_micros as f64 / 1e3 / steps,
+            summary.unattributed_micros as f64 / 1e6,
+            summary.unattributed_micros as f64 / 1e3 / steps
         );
-        let _ = writeln!(report, "| phase | operator | count | seconds |");
-        let _ = writeln!(report, "| --- | --- | ---: | ---: |");
+        let _ = writeln!(
+            report,
+            "| phase | operator | count | seconds | ms a step | us each |"
+        );
+        let _ = writeln!(report, "| --- | --- | ---: | ---: | ---: | ---: |");
         let mut leaves: Vec<_> = summary.phases.iter().collect();
         leaves.sort_by_key(|(_, total)| std::cmp::Reverse(total.host_micros));
-        for (key, total) in leaves.into_iter().take(12) {
+        // Every leaf of a decode step: the point of the table is to say where
+        // the host's time goes, so no row is dropped for being small.
+        let limit = if summary.kind == StepKind::Decode {
+            usize::MAX
+        } else {
+            12
+        };
+        for (key, total) in leaves.into_iter().take(limit) {
             let _ = writeln!(
                 report,
-                "| {:?} | {} | {} | {:.2} |",
+                "| {:?} | {} | {} | {:.3} | {:.2} | {:.1} |",
                 key.phase,
                 key.operator.as_deref().unwrap_or(""),
                 total.count,
-                total.host_micros as f64 / 1e6
+                total.host_micros as f64 / 1e6,
+                total.host_micros as f64 / 1e3 / steps,
+                total.host_micros as f64 / total.count.max(1) as f64
+            );
+        }
+        // The same time by phase, the operator set aside.
+        let mut by_phase = std::collections::BTreeMap::new();
+        for (key, total) in &summary.phases {
+            let entry = by_phase
+                .entry(format!("{:?}", key.phase))
+                .or_insert((0u64, 0u64));
+            entry.0 += total.count;
+            entry.1 += total.host_micros;
+        }
+        let mut by_phase: Vec<_> = by_phase.into_iter().collect();
+        by_phase.sort_by_key(|(_, (_, micros))| std::cmp::Reverse(*micros));
+        let _ = writeln!(report, "\n| phase, all operators | count | ms a step |");
+        let _ = writeln!(report, "| --- | ---: | ---: |");
+        for (phase, (count, micros)) in by_phase {
+            let _ = writeln!(
+                report,
+                "| {phase} | {count} | {:.2} |",
+                micros as f64 / 1e3 / steps
             );
         }
     }
@@ -816,8 +868,15 @@ fn strata_protocol(
         let tokens = token_count(tokenizer, prompt);
         (rig.reset)();
         (rig.reset_timings)();
+        // What the cache did in the prefill step, kept apart from the decode steps' (the
+        // counts are reset when the prefill ends): a short question's 60 tokens read most of
+        // the experts, and the decode's misses are what is left to compare with Strata.
+        let prefill_stats = std::cell::RefCell::new(None);
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            generate(model, prompt, max_tokens, experts, ngram)
+            generate_with(model, prompt, max_tokens, experts, ngram, &mut || {
+                *prefill_stats.borrow_mut() = Some((rig.stats)());
+                (rig.reset)();
+            })
         }));
         let pass = match attempt {
             Ok(pass) => pass,
@@ -851,11 +910,48 @@ fn strata_protocol(
                 "-".to_string()
             },
         );
-        let _ = writeln!(
-            report,
-            "\n  {title}: {}",
-            cache_lines(&(rig.stats)()).replace('\n', " ")
-        );
+        match prefill_stats.take() {
+            Some(prefill) if pass.steps.len() > 1 => {
+                let _ = writeln!(
+                    report,
+                    "\n  {title}, the prefill step: {}",
+                    cache_lines(&prefill).replace('\n', " ")
+                );
+                let decode_stats = (rig.stats)();
+                let _ = writeln!(
+                    report,
+                    "\n  {title}, the {} decode steps: {}",
+                    pass.steps.len() - 1,
+                    cache_lines(&decode_stats).replace('\n', " ")
+                );
+                let steps = (pass.steps.len() - 1) as f64;
+                for (gpu, stats) in decode_stats.iter().enumerate() {
+                    let _ = writeln!(
+                        report,
+                        "\n  {title}, GPU {gpu}, a decode step: {:.1} misses of {:.1} lookups \
+                         ({:.1} MB read); host time: routing {:.1} ms, reading the files {:.1} ms \
+                         (staging wait {:.1} ms, reading the bytes {:.1} ms), uploading {:.1} ms, \
+                         launching {:.1} ms",
+                        stats.misses as f64 / steps,
+                        (stats.hits + stats.misses) as f64 / steps,
+                        stats.bytes_read as f64 / 1e6 / steps,
+                        1e3 * stats.route_seconds / steps,
+                        1e3 * stats.read_seconds / steps,
+                        1e3 * stats.wait_seconds / steps,
+                        1e3 * stats.file_seconds / steps,
+                        1e3 * stats.upload_seconds / steps,
+                        1e3 * stats.launch_seconds / steps,
+                    );
+                }
+            }
+            _ => {
+                let _ = writeln!(
+                    report,
+                    "\n  {title}: {}",
+                    cache_lines(&(rig.stats)()).replace('\n', " ")
+                );
+            }
+        }
         write_kernel_timings(report, &(rig.timings)(), pass.steps.len());
         write_report(report);
     }
