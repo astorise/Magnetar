@@ -1283,6 +1283,35 @@ fn qwen4exp_real_export_generates_on_cuda() {
         passes[1].steps[0].seconds
     );
     write_report(&report);
+    // The same prompt with the decode programs off: the per-node step is the
+    // reference a program is held to (`compile-decode-programs-at-load`).
+    let programs = model.decode_program_stats();
+    model.set_decode_program(false);
+    (rig.reset)();
+    (rig.reset_timings)();
+    let per_node = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
+    model.set_decode_program(true);
+    let _ = writeln!(
+        report,
+        "\n### Decode programs\n\n- programs over the three passes: {programs:?}\n- median decode \
+         step: {:.3} s with programs (second warm pass), {:.3} s per node ({:.2} against {:.2} \
+         tokens/s)",
+        median_decode(&passes[2]),
+        median_decode(&per_node),
+        1.0 / median_decode(&passes[2]),
+        1.0 / median_decode(&per_node),
+    );
+    write_report(&report);
+    assert_eq!(
+        per_node.generated, passes[2].generated,
+        "the decode programs generate the tokens the per-node step does"
+    );
+    if std::env::var("MAGNETAR_QWEN4EXP_REQUIRE_PROGRAM").as_deref() == Ok("1") {
+        assert!(
+            programs.replayed > 0,
+            "no decode step was replayed: {programs:?}"
+        );
+    }
     // `1`: the short questions; `all`: and the prompt of about 4K tokens.
     let strata = std::env::var("MAGNETAR_QWEN4EXP_STRATA").unwrap_or_default();
     if matches!(strata.as_str(), "1" | "all") {

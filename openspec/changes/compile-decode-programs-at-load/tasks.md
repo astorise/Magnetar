@@ -2,9 +2,10 @@
 
 - [ ] 1.1 Profile the host side of a warm `qwen4_exp` decode step (the Runtime's dispatch loop, the recurrent state staging, the `moe-experts` handoff) and attribute the 24 ms of gaps between nodes to a cause. Record the profile with the run it comes from. The order of sections 2 to 4 follows this result.
 - [ ] 1.2 Record the baseline the change is measured against: warm median step, the Device-event timeline, the Strata protocol's decode and first-token figures, on the real export, five runs after a warm-up, with the runner and driver.
-- [ ] 1.3 Compare the decode graphs a Component builds for two prompt lengths and list which nodes, attributes and edges differ (open question 1), and which of them are `STEP_ADVANCING_ATTRIBUTES`.
+- [x] 1.3 Compare the decode graphs a Component builds for two prompt lengths and list which nodes, attributes and edges differ (open question 1), and which of them are `STEP_ADVANCING_ATTRIBUTES`. Measured on consecutive decode steps of one request, which is what a program repeats: see "What changes from one decode step to the next" in `design.md`.
 - [ ] 1.4 Confirm upstream dependencies, hardware access, checkpoint authorization, the logits tolerance and the memory budget of the Device (graph memory beside the expert arena).
 - [ ] 1.5 Prefer the current WIT and Provider API. Design the additive Provider API members (barrier declaration, segmented capture) with their defaults before implementing them.
+- [x] 1.6 Land the Runtime's host replay of the decode step (the first increment, before section 2): record two consecutive per-node steps, diff them under a closed set of patches, and replay the second one's Kernel submissions without the per-node dispatch work. No Provider API member is added; the equality test on the tiny `qwen4_exp` checkpoints holds the program to the per-node step.
 
 ## 2. Segmented capture with barriers
 
@@ -27,7 +28,7 @@
 - [ ] 4.1 Derive the decode program from the validated graph at load: the fusion passes the Provider advertises, the Kernel selection, the segment boundaries. Key it like a prepared plan and revalidate it on every reuse (instance mutation version, Provider, Kernel Registry revision).
 - [ ] 4.2 Ask the Provider to specialize and warm, before the first request, what needs no request (NVRTC modules, capture buffers, the expert arena's plan), overlapped with the weight ingestion; report the time it adds to the load.
 - [ ] 4.3 Bind a request's KV rows, state buffers and inputs to the program; record the first decode step of a store set and replay it for the next requests of that set.
-- [ ] 4.4 Add the disable control (`MAGNETAR_DECODE_PROGRAM=0` and `ProductionLoadedModel::set_decode_program`) and the structured trace reason for every fallback to the per-node step.
+- [x] 4.4 Add the disable control (`MAGNETAR_DECODE_PROGRAM=0` and `ProductionLoadedModel::set_decode_program`) and the structured trace reason for every fallback to the per-node step. Landed with 1.6: the reason of a declined request is traced with `MAGNETAR_STEP_CAPTURE_TRACE=1` and kept in `ProductionLoadedModel::decode_program_stats()`.
 - [ ] 4.5 Admit the program's graph memory through the Memory Manager; refuse the program, not the request, when the Device has no room.
 
 ## 5. Fusion passes for the nodes of this model

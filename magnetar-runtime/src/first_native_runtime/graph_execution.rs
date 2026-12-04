@@ -2804,17 +2804,24 @@ pub(super) fn execute_first_native_graph_nodes(
                             // Already written under the pending identity (the
                             // KV append above).
                             NodeValue::Resident { id, .. } if *id == pending_resource => Ok(()),
-                            NodeValue::Resident { id, .. } => dispatch_ctx
-                                .provider
-                                .copy_tensor_admitted(
-                                    dispatch_ctx.runtime.memory_mut(),
-                                    id,
-                                    pending_resource.clone(),
-                                    MemoryAllocationClass::Tensor,
-                                    MemoryAllocationOwner::Session(kv_cache_id.to_string()),
-                                )
-                                .map(|_allocation_id| ()),
+                            NodeValue::Resident { id, .. } => {
+                                let owner = MemoryAllocationOwner::Session(kv_cache_id.to_string());
+                                super::decode_program::note_copy(id, &pending_resource, &owner);
+                                dispatch_ctx
+                                    .provider
+                                    .copy_tensor_admitted(
+                                        dispatch_ctx.runtime.memory_mut(),
+                                        id,
+                                        pending_resource.clone(),
+                                        MemoryAllocationClass::Tensor,
+                                        owner,
+                                    )
+                                    .map(|_allocation_id| ())
+                            }
                             NodeValue::Host(_) => {
+                                super::decode_program::note_unsupported(format!(
+                                    "'{pending_resource}' is written from the host"
+                                ));
                                 let pending_tensor =
                                     output_tensor.clone().into_host(&dispatch_ctx.provider)?;
                                 dispatch_ctx.provider.write_tensor_value_admitted(
@@ -2881,6 +2888,9 @@ pub(super) fn execute_first_native_graph_nodes(
             // the value is explicitly (re-)written exactly as before.
             let output_shape = output_tensor.shape().to_vec();
             if needs_explicit_edge_write {
+                super::decode_program::note_unsupported(format!(
+                    "'{output_resource_id}' is written from the host"
+                ));
                 let edge_clock = dispatch_ctx.runtime.phase_ledger().clock();
                 let output_tensor = output_tensor.into_host(&dispatch_ctx.provider)?;
                 dispatch_ctx

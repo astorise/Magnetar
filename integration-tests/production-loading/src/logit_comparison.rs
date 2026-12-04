@@ -119,6 +119,59 @@ pub(crate) fn compare_on(
     .0
 }
 
+/// [`compare_on`] with decode programs `enabled` or not
+/// (`compile-decode-programs-at-load`): the largest logit difference and what
+/// the programs did.
+pub(crate) fn compare_with_decode_programs(
+    provider: Arc<dyn Provider>,
+    provider_label: &str,
+    family_directory: &str,
+    variant: &str,
+    format: Format,
+    family: &str,
+    enabled: bool,
+) -> (f32, magnetar_runtime::DecodeProgramStats) {
+    let (difference, model) = compare_configured(
+        provider,
+        provider_label,
+        family_directory,
+        variant,
+        format,
+        family,
+        (move |model| model.set_decode_program(enabled), None),
+    );
+    (difference, model.decode_program_stats())
+}
+
+/// [`compare_with_decode_programs`] with the tables whose names contain
+/// `suffix` served as `access` says: what the programs did, and what the
+/// Runtime asked of the tables.
+pub(crate) fn compare_with_decode_programs_and_tables(
+    provider: Arc<dyn Provider>,
+    provider_label: &str,
+    family_directory: &str,
+    variant: &str,
+    format: Format,
+    family: &str,
+    access: TableAccess,
+) -> (
+    f32,
+    magnetar_runtime::DecodeProgramStats,
+    Option<Arc<crate::mapped_tables::TableUse>>,
+) {
+    let (difference, model, usage, _) = compare_mapping(
+        provider,
+        provider_label,
+        family_directory,
+        variant,
+        format,
+        family,
+        (|model: &mut ProductionLoadedModel| model.set_decode_program(true), None),
+        access,
+    );
+    (difference, model.decode_program_stats(), usage)
+}
+
 /// [`compare_on`] with the prompt prefilled in passes of `chunk` rows
 /// (`chunk-long-prefills`). Returns the largest logit difference and the
 /// chunk length the model kept: `0` when it runs every prompt in one pass.
