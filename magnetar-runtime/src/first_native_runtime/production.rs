@@ -1860,6 +1860,18 @@ impl ProductionLoadedModel {
         self.step_replay.set_enabled(enabled);
     }
 
+    /// Turns decode programs (`compile-decode-programs-at-load`) on or off
+    /// for later steps. On by default unless `MAGNETAR_DECODE_PROGRAM=0`; a
+    /// request whose steps cannot be a program's runs every step per node.
+    pub fn set_decode_program(&mut self, enabled: bool) {
+        self.step_replay.set_program_enabled(enabled);
+    }
+
+    /// What the decode programs did since this model was loaded.
+    pub fn decode_program_stats(&self) -> super::engine::DecodeProgramStats {
+        self.step_replay.program_stats()
+    }
+
     /// Asks for KV stores in `precisions` instead of what
     /// `MAGNETAR_KV_PRECISION` names (`turboquant-kv-history`). Takes
     /// effect at the next prefill that creates stores, before any

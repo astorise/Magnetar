@@ -699,12 +699,16 @@ fn dispatch_reference_cpu_operator_multi_inner(
         selection_request = selection_request
             .with_output(KernelResource::new(output_resource.clone(), memory_class));
     }
-    for input in inputs {
+    let mut fresh_inputs = Vec::new();
+    for (input_index, input) in inputs.into_iter().enumerate() {
         let resource = match input {
             NodeInputResource::Fresh(id, descriptor, tensor) => {
                 let id = ctx.private_input_id(id);
                 let resource =
                     TensorResourceDescriptor::new(id.clone(), descriptor, affinity.clone());
+                if super::decode_program::is_recording() {
+                    fresh_inputs.push((input_index, id.clone(), tensor.clone()));
+                }
                 ctx.provider.write_tensor(id, tensor).map_err(|error| {
                     InferenceApiError::ProviderTensorWriteFailed {
                         reason: error.to_string(),
@@ -900,6 +904,18 @@ fn dispatch_reference_cpu_operator_multi_inner(
             ),
         });
     }
+    if super::decode_program::is_recording() {
+        super::decode_program::note_submission(
+            operation_id,
+            advertisement.implemented_operator.name(),
+            &plan.invocation,
+            advertisement
+                .workspace
+                .required
+                .then(|| advertisement.workspace.size_bytes_upper_bound.unwrap_or(1)),
+            fresh_inputs,
+        );
+    }
     ctx.node_events.push(PerNodeCausalEvent::new(
         InferenceApiObservationKind::ProviderCompleted,
         node.clone(),
@@ -1058,6 +1074,7 @@ pub(super) fn resolve_output_target(
 ) -> Result<(TensorResourceId, TensorDescriptor), InferenceApiError> {
     match output_target {
         Some((id, placement, owner)) => {
+            super::decode_program::note_admission(&id, &placement, &owner);
             ctx.runtime
                 .memory_mut()
                 .admit_kernel_output(
@@ -1345,13 +1362,17 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
         affinity.clone(),
     )
     .with_output(KernelResource::new(output_resource.clone(), memory_class));
-    for (name, value) in inputs {
+    let mut fresh_inputs = Vec::new();
+    for (input_index, (name, value)) in inputs.into_iter().enumerate() {
         let input = node_input_resource(operation_id, name, value);
         let resource = match input {
             NodeInputResource::Fresh(id, descriptor, tensor) => {
                 let id = ctx.private_input_id(id);
                 let resource =
                     TensorResourceDescriptor::new(id.clone(), descriptor, affinity.clone());
+                if super::decode_program::is_recording() {
+                    fresh_inputs.push((input_index, id.clone(), tensor.clone()));
+                }
                 ctx.provider.write_tensor(id, tensor).map_err(|error| {
                     InferenceApiError::ProviderTensorWriteFailed {
                         reason: error.to_string(),
@@ -1458,6 +1479,15 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
                 dispatch_result.error
             ),
         });
+    }
+    if super::decode_program::is_recording() {
+        super::decode_program::note_submission(
+            operation_id,
+            advertisement.implemented_operator.name(),
+            &plan.invocation,
+            None,
+            fresh_inputs,
+        );
     }
     let value = ctx
         .provider

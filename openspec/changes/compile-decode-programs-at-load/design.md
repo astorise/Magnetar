@@ -93,13 +93,43 @@ The qualification checkpoint is the real `qwen4_exp` export. A change is accepte
 - **Equality with the per-node step.** A fused node may sum in another order. The tolerance is the one this model already shows between thread counts, and an unexplained difference blocks the pass.
 - **The first request still records.** A program prepared at load shortens later steps, not the first one's capture. If the prepare stage cannot move the capture itself (open question 1), the first step of a store set costs one per-node step plus the instantiation.
 
+### What changes from one decode step to the next
+
+Measured on two consecutive per-node decode steps of one request (the tiny `qwen4_exp` checkpoints through a Provider that keeps every value resident, and the submission trace of the real export). The decode graph is the same object for every step of a request; the Kernel submissions differ only in:
+
+- the integer attributes of `STEP_ADVANCING_ATTRIBUTES` (a RoPE's `position_offset`, an attention's `key_count`, a KV write's `row_offset`), by exactly one;
+- the resource a recurrent state input reads: the previous step's staged output, under a new generation;
+- the resource a copy-based KV history read (the cache's committed generation), and the first dimension of every KV resource (the history, its append and the attention that reads it), by exactly one row;
+- the rows a node reads from a row table, which depend on the step's tokens.
+
+Nothing else differs: not the Kernels, the other attributes, the workspaces, the other shapes or the other resources.
+
+### A host replay comes first
+
+The Runtime spends 33 ms of a 62 ms warm step (823 nodes) outside the Provider: for every node it resolves the inputs, selects or revalidates a dispatch plan, builds the invocation and releases what it made. The Provider's launches take 27 ms and the Device about 37 ms, so the step is bound by the host. A CUDA graph removes both, but needs the segmented capture and the recurrent state work of sections 2 and 3. The measured differences above allow a first increment that needs neither.
+
+A **host replay** builds the program from two consecutive per-node steps. The Runtime records every Kernel submission and every Provider-side copy of a step (`decode_program.rs`), then diffs the two records one event at a time. A difference is accepted only when it is one of the four above; each is turned into a patch (an attribute advancing from its value, a state or history input bound to the resource the step at hand reads, a first dimension advancing from its value, a row-table input gathered for the step's tokens). Anything else (another Kernel, another attribute, a host-written resource, a bounded history, a shape that changed some other way, a result the Kernels do not write) declines the program for the request, which keeps running per node. A later step replays the second record with the patches applied, submits and completes each Kernel through the same Provider calls, and stages the recurrent state as the per-node step does.
+
+Measured on the real `IQ2_XS` export on the CUDA Provider of the GPU runner (run 47291658105, `qwen4exp-cuda.yml` on this change's branch; the prompt "The capital of France is", 16 tokens, the second warm pass, then the same prompt with `set_decode_program(false)`): the three passes built 3 programs and replayed 39 steps, none declined or invalidated, and the tokens equal the per-node step's.
+
+| configuration | with programs | per node |
+| --- | ---: | ---: |
+| one GPU, expert cache 5 GiB | 42 ms (24.1 tokens/s) | 61 ms (16.4 tokens/s) |
+| two GPUs, layers balanced, cache 6 GiB | 43 ms (23.4 tokens/s) | 66 ms (15.2 tokens/s) |
+| one GPU, cache 3 GiB (the prompt's experts do not all stay on the Device) | 83 ms (12.1 tokens/s) | 95 ms (10.5 tokens/s) |
+| one GPU, each node synchronized (`MAGNETAR_CUDA_SYNC_NODES=1`), cache 3 GiB | 111 ms | 151 ms |
+
+The step falls by the Runtime's own cost (19 to 23 ms of the 33 ms the host profile measured) while the experts are on the Device. Once their reads from the files dominate (3 GiB of cache, and the Strata protocol's short question: 81 ms on one GPU, 60 ms on two), the step is bound by the storage and a program saves only what the Runtime cost. Strata's 23.3 tokens/s is therefore matched on a warm step whose experts are cached, not on the protocol's decode, whose misses are a non-goal of this change.
+
+The per-node step stays the reference: a program only ever repeats what the per-node step did, the logits and tokens must be those of the per-node step, and `MAGNETAR_DECODE_PROGRAM=0` or `set_decode_program(false)` turns programs off. A request that cannot be replayed by a step capture (its history is kept by copy, or its Provider cannot capture) is a program's candidate; a request the capture serves is not.
+
 ## Migration and rollback
 
 Land the host profile and the equality tests on the per-node path first. Add the Provider API members with defaults, so every Provider keeps today's behavior. Land segmented capture with barriers on the CUDA Provider behind the disable control, off by default until qualified, then recurrent state, then load-time preparation. Each step can be reverted by the disable control without touching the others, and the per-node step stays the reference path. No public schema changes.
 
 ## Open questions
 
-1. Which parts of the decode graph depend on the prompt length? If two lengths differ only in advancing attributes, one program per model serves every request and the prepare stage can capture at load with a synthetic one-token request. If shapes differ, the program is per prompt length and only the Kernel selection and the NVRTC modules move to load.
+1. Which parts of the decode graph depend on the prompt length? If two lengths differ only in advancing attributes, one program per model serves every request and the prepare stage can capture at load with a synthetic one-token request. If shapes differ, the program is per prompt length and only the Kernel selection and the NVRTC modules move to load. (Answered for consecutive steps of one request, see above; the host replay is built per request from its own steps. Whether one program serves several requests is still open.)
 2. Does the host profile put the cost in the dispatch loop, in the recurrent state staging or in the barrier's handoff? The answer reorders the phases.
 3. Should the barrier's own launches become a replayable graph in this change, or stay with the CUDA Provider's own roadmap (fewer launches per expert, top-k on the Device)?
 4. Which fused nodes does the Provider API name: a closed list in the Runtime, as today, or a Provider-advertised pattern? A closed list keeps Components and Providers decoupled and is the default here.
