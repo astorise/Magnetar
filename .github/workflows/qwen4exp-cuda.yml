@@ -99,6 +99,10 @@ jobs:
       options: --gpus all
     env:
       CARGO_TERM_COLOR: always
+      # The experts' tables read ahead with direct reads, a budget of 4 GiB (the layer being
+      # read, the two hinted ahead and the one before): the 4K prompt takes 21 s instead of
+      # 28.5 s (run 47210165838, Magnetar-loader-GGUF#32).
+      MAGNETAR_GGUF_READAHEAD_BYTES: "4294967296"
       # The same export as qwen4exp-real-export.yml, pinned by revision, size
       # and sha256.
       REPOSITORY: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
