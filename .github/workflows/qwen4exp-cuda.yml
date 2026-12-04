@@ -154,14 +154,29 @@ jobs:
           dir="$RUNNER_TEMP/qwen4exp-export"
           mkdir -p "$dir"
           fetch() {
-            curl --fail --location --silent --show-error \
-              --retry 10 --retry-delay 15 --retry-all-errors --continue-at - \
-              "https://huggingface.co/$REPOSITORY/resolve/$REVISION/IQ2_XS/$1" -o "$dir/$1"
+            # Resumable and patient. The Hub's CDN cancels HTTP/2 streams (curl 92) and can
+            # stall, which `--retry 10` counts against one budget for a whole 39 GB file. Each
+            # attempt resumes where the file ended and asks the Hub again for a signed CDN URL;
+            # an attempt that moved the file forward costs nothing, twenty in a row that did
+            # not end the step.
+            name=$1; expected=$2; dest="$dir/$name"; failures=0
+            while :; do
+              have=$(stat -c %s "$dest" 2>/dev/null || echo 0)
+              [ "$have" = "$expected" ] && return 0
+              curl --fail --location --silent --show-error --http1.1 \
+                --connect-timeout 30 --speed-limit 1000000 --speed-time 120 --continue-at - \
+                "https://huggingface.co/$REPOSITORY/resolve/$REVISION/IQ2_XS/$name" -o "$dest" && continue
+              after=$(stat -c %s "$dest" 2>/dev/null || echo 0)
+              if [ "$after" -gt "$have" ]; then failures=0; else failures=$((failures + 1)); fi
+              echo "$name: the transfer stopped at $after of $expected bytes (attempts without progress: $failures)" >&2
+              [ "$failures" -lt 20 ] || { echo "::error::$name: no progress after $failures attempts" >&2; return 1; }
+              sleep 15
+            done
           }
           start=$(date +%s)
-          fetch "$FIRST_FILE" &
+          fetch "$FIRST_FILE" "$FIRST_SIZE" &
           first=$!
-          fetch "$SECOND_FILE" &
+          fetch "$SECOND_FILE" "$SECOND_SIZE" &
           second=$!
           status=0
           wait "$first" || status=1
