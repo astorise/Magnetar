@@ -872,9 +872,11 @@ fn strata_protocol(
         // counts are reset when the prefill ends): a short question's 60 tokens read most of
         // the experts, and the decode's misses are what is left to compare with Strata.
         let prefill_stats = std::cell::RefCell::new(None);
+        let prefill_reads = std::cell::RefCell::new(Vec::new());
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             generate_with(model, prompt, max_tokens, experts, ngram, &mut || {
                 *prefill_stats.borrow_mut() = Some((rig.stats)());
+                *prefill_reads.borrow_mut() = experts.read_histogram();
                 (rig.reset)();
             })
         }));
@@ -925,6 +927,13 @@ fn strata_protocol(
                     cache_lines(&decode_stats).replace('\n', " ")
                 );
                 let steps = (pass.steps.len() - 1) as f64;
+                write_read_histogram(
+                    report,
+                    title,
+                    &prefill_reads.borrow(),
+                    &experts.read_histogram(),
+                    steps,
+                );
                 for (gpu, stats) in decode_stats.iter().enumerate() {
                     let _ = writeln!(
                         report,
@@ -967,6 +976,53 @@ fn strata_protocol(
             tokens as f64 / median
         );
         write_report(report);
+    }
+}
+
+/// The experts' reads of a decode step by how long each took, from the counts at the end of
+/// the prefill step to the counts now: a read that waited for the drive takes hundreds of
+/// microseconds, one the page cache served tens.
+fn write_read_histogram(
+    report: &mut String,
+    title: &str,
+    at_prefill: &[(u64, u64, u64)],
+    now: &[(u64, u64, u64)],
+    steps: f64,
+) {
+    use crate::mapped_tables::READ_BUCKETS;
+    if at_prefill.len() != now.len() || now.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        report,
+        "\n  {title}, the decode steps' reads of the experts by the time each took (a step):\n"
+    );
+    let _ = writeln!(
+        report,
+        "| a read took | reads | MB | thread time | MB/s a thread |"
+    );
+    let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
+    for (index, (after, before)) in now.iter().zip(at_prefill).enumerate() {
+        let (reads, bytes, nanos) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        let label = match index {
+            0 => format!("under {} us", READ_BUCKETS[0]),
+            last if last == READ_BUCKETS.len() - 1 => {
+                format!("{} us and more", READ_BUCKETS[last - 1])
+            }
+            other => format!("{} to {} us", READ_BUCKETS[other - 1], READ_BUCKETS[other]),
+        };
+        let _ = writeln!(
+            report,
+            "| {label} | {:.1} | {:.1} | {:.1} ms | {:.0} |",
+            reads as f64 / steps,
+            bytes as f64 / 1e6 / steps,
+            nanos as f64 / 1e6 / steps,
+            if nanos == 0 {
+                0.0
+            } else {
+                bytes as f64 / (nanos as f64 / 1e9) / 1e6
+            }
+        );
     }
 }
 
