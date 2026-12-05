@@ -39,13 +39,21 @@ jobs:
           lscpu | grep -i 'model name\|^CPU(s)\|L3\|L2' || true
           nvidia-smi --query-gpu=name,pcie.link.gen.current,pcie.link.width.current --format=csv
           df -h "$RUNNER_TEMP" | tail -1
+      - name: The container's CPU and memory limits
+        run: |
+          for f in cpu.max cpu.stat memory.max memory.current memory.high cpuset.cpus.effective; do
+            echo "--- $f"; cat "/sys/fs/cgroup/$f" 2>&1 || true
+          done
+          ulimit -l
       - name: Build
         run: nvcc -O2 -Xcompiler -mavx2 -o "$RUNNER_TEMP/membench" tools/membench/membench.cu -lpthread
       - name: A file in the page cache, and the bench
         run: |
           dd if=/dev/zero of="$RUNNER_TEMP/bench.bin" bs=1M count=6144 status=none
           cat "$RUNNER_TEMP/bench.bin" > /dev/null
+          grep -E 'nr_throttled|throttled_usec' /sys/fs/cgroup/cpu.stat || true
           "$RUNNER_TEMP/membench" "$RUNNER_TEMP/bench.bin" | tee "$RUNNER_TEMP/membench.out"
+          grep -E 'nr_throttled|throttled_usec' /sys/fs/cgroup/cpu.stat || true
           {
             echo '### Host memory bench'
             echo '```'

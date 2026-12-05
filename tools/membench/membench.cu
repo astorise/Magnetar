@@ -78,11 +78,11 @@ int main(int argc, char **argv) {
     for (size_t p = 0; p < CHUNK; p += 4096) sink += map[offs[i] + p];
   }
   const char *names[] = {"memcpy", "non-temporal copy", "read only"};
-  int threads[] = {1, 2, 4, 8};
+  int threads[] = {1, 2, 3, 4, 6, 8};
   printf("host: copying 480 KiB chunks of the file's mapping (%d chunks, %.1f GB) into a ring of %d buffers of 1.25 MiB\n",
          POOL, POOL * CHUNK / 1e9, SLOTS);
   for (int m = 0; m < 3; m++)
-    for (int t = 0; t < 4; t++) {
+    for (int t = 0; t < 6; t++) {
       mode = m;
       nthreads = threads[t];
       per_thread = 6000 / nthreads;
