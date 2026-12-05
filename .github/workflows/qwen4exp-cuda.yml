@@ -33,6 +33,10 @@ on:
         description: How many tokens to generate.
         required: false
         default: "8"
+      extra_env:
+        description: Space-separated NAME=value settings for the real-export steps (an A/B of a Provider switch, e.g. MAGNETAR_CUDA_HITS_FIRST=0).
+        required: false
+        default: ""
 
 # Its own group: the daily GPU smoke run must not be queued behind or replaced
 # by this one.
@@ -286,6 +290,21 @@ jobs:
               } | tee -a "$GITHUB_STEP_SUMMARY"
             fi
           fi
+      - name: Extra settings of this run
+        # Read through the environment, never interpolated into the script: only
+        # `MAGNETAR_*` names are taken.
+        env:
+          EXTRA_ENV: ${{ inputs.extra_env }}
+        run: |
+          for setting in $EXTRA_ENV; do
+            case "$setting" in
+              MAGNETAR_[A-Z0-9_]*=[A-Za-z0-9_.,:/-]*)
+                echo "$setting" >> "$GITHUB_ENV"
+                echo "extra setting: $setting"
+                ;;
+              *) echo "::warning::extra setting ignored: $setting" ;;
+            esac
+          done
       - name: Qwen3.8-Flash-Next IQ2_XS on the CUDA Provider
         id: one-gpu
         timeout-minutes: 180
