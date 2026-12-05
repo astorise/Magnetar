@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
   int dev = 0;
   cudaGetDevice(&dev);
   int ro = -1, hostpt = -1;
-  cudaDeviceGetAttribute(&ro, cudaDevAttrReadOnlyHostRegisterSupported, dev);
+  cudaDeviceGetAttribute(&ro, cudaDevAttrHostRegisterReadOnlySupported, dev);
   cudaDeviceGetAttribute(&hostpt, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev);
   printf("gpu: read-only host registration supported %d, pageable access through host page tables %d\n", ro, hostpt);
   unsigned char *pinned, *devbuf;
