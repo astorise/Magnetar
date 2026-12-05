@@ -816,6 +816,24 @@ fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
 /// Each generation is measured with the cache's counts since the one before,
 /// and, when nodes are synchronized, the Kernels' time by name.
 #[allow(clippy::too_many_arguments)]
+/// The container's CPU throttling so far, from its control group: the periods in which it ran out
+/// of quota and the microseconds it waited.
+fn cpu_throttling() -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").ok()?;
+    let value = |name: &str| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+    };
+    Some((value("nr_throttled")?, value("throttled_usec")?))
+}
+
+/// The container's CPU quota (`cpu.max`: microseconds of CPU per period, then the period).
+fn cpu_quota() -> String {
+    std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
+        .map(|text| text.trim().to_string())
+        .unwrap_or_else(|_| "no cgroup limit read".to_string())
+}
+
 fn strata_protocol(
     report: &mut String,
     model: &mut ProductionLoadedModel,
@@ -873,6 +891,7 @@ fn strata_protocol(
         // the experts, and the decode's misses are what is left to compare with Strata.
         let prefill_stats = std::cell::RefCell::new(None);
         let prefill_reads = std::cell::RefCell::new(Vec::new());
+        let throttled_before = cpu_throttling();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             generate_with(model, prompt, max_tokens, experts, ngram, &mut || {
                 *prefill_stats.borrow_mut() = Some((rig.stats)());
@@ -892,6 +911,17 @@ fn strata_protocol(
                 return;
             }
         };
+        if let (Some((periods, micros)), Some((periods_before, micros_before))) =
+            (cpu_throttling(), throttled_before)
+        {
+            let _ = writeln!(
+                report,
+                "\n  {title}: the container's CPU quota ({}) throttled it {} times, for {:.0} ms",
+                cpu_quota(),
+                periods - periods_before,
+                (micros - micros_before) as f64 / 1e3,
+            );
+        }
         let first = pass.steps[0].seconds;
         if title.starts_with("prompt of about 4K tokens") {
             long_seconds.push((tokens, first));
