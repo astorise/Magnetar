@@ -809,13 +809,6 @@ fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
     text
 }
 
-/// Strata's protocol (`strata_bench.py`, benchmark/README.md): a short
-/// question of about 46 tokens answered with 100 (first token and decode),
-/// three times, and, with `long`, a prompt of about 4,019 tokens for the
-/// prefill. The numbers to meet are 23.3 tokens/s, 1.15 s and 353 tokens/s.
-/// Each generation is measured with the cache's counts since the one before,
-/// and, when nodes are synchronized, the Kernels' time by name.
-#[allow(clippy::too_many_arguments)]
 /// The container's CPU throttling so far, from its control group: the periods in which it ran out
 /// of quota and the microseconds it waited.
 fn cpu_throttling() -> Option<(u64, u64)> {
@@ -834,6 +827,13 @@ fn cpu_quota() -> String {
         .unwrap_or_else(|_| "no cgroup limit read".to_string())
 }
 
+/// Strata's protocol (`strata_bench.py`, benchmark/README.md): a short
+/// question of about 46 tokens answered with 100 (first token and decode),
+/// three times, and, with `long`, a prompt of about 4,019 tokens for the
+/// prefill. The numbers to meet are 23.3 tokens/s, 1.15 s and 353 tokens/s.
+/// Each generation is measured with the cache's counts since the one before,
+/// and, when nodes are synchronized, the Kernels' time by name.
+#[allow(clippy::too_many_arguments)]
 fn strata_protocol(
     report: &mut String,
     model: &mut ProductionLoadedModel,
