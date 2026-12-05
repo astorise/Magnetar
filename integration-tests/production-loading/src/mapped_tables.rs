@@ -37,6 +37,53 @@ pub(crate) struct TableUse {
     /// Prefetch hints, and the spans they carried.
     pub(crate) prefetches: AtomicU64,
     pub(crate) prefetched_spans: AtomicU64,
+    /// The reads by how long each took (see [`READ_BUCKETS`]): their count, the bytes they
+    /// copied and the nanoseconds they took. A read served by the page cache takes tens of
+    /// microseconds; one that waits for the drive takes hundreds.
+    pub(crate) read_buckets: [ReadBucket; READ_BUCKETS.len()],
+}
+
+/// The upper bounds, in microseconds, of the read durations the histogram separates (the
+/// last bucket holds the reads that took longer than the last bound).
+pub(crate) const READ_BUCKETS: [u64; 6] = [50, 100, 200, 500, 1_000, 5_000];
+
+/// The reads of one duration class.
+#[derive(Debug, Default)]
+pub(crate) struct ReadBucket {
+    pub(crate) reads: AtomicU64,
+    pub(crate) bytes: AtomicU64,
+    pub(crate) nanos: AtomicU64,
+}
+
+impl TableUse {
+    /// The histogram's counts now: per bucket, `(reads, bytes, nanoseconds)`, the shortest
+    /// reads first.
+    pub(crate) fn read_histogram(&self) -> Vec<(u64, u64, u64)> {
+        self.read_buckets
+            .iter()
+            .map(|bucket| {
+                (
+                    bucket.reads.load(Ordering::Relaxed),
+                    bucket.bytes.load(Ordering::Relaxed),
+                    bucket.nanos.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+
+    fn count_read(&self, bytes: usize, elapsed: std::time::Duration) {
+        let micros = elapsed.as_micros() as u64;
+        let index = READ_BUCKETS
+            .iter()
+            .position(|&bound| micros < bound)
+            .unwrap_or(READ_BUCKETS.len() - 1);
+        let bucket = &self.read_buckets[index];
+        bucket.reads.fetch_add(1, Ordering::Relaxed);
+        bucket.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        bucket
+            .nanos
+            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,9 +166,11 @@ impl MappedPayload for CountedMapping {
     fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), ProductionIngestionError> {
         let started = std::time::Instant::now();
         self.inner.read_at(offset, out)?;
+        let elapsed = started.elapsed();
         self.usage
             .read_nanos
-            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        self.usage.count_read(out.len(), elapsed);
         self.usage.reads.fetch_add(1, Ordering::Relaxed);
         self.usage
             .bytes_read
@@ -228,4 +277,30 @@ impl ProductionArtifactPayloadSource for MappedTables {
 pub(crate) fn drop_page_cache() -> bool {
     let _ = std::process::Command::new("sync").status();
     std::fs::write("/proc/sys/vm/drop_caches", "3").is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_read_is_counted_in_the_bucket_of_its_duration() {
+        let usage = TableUse::default();
+        usage.count_read(480, Duration::from_micros(10));
+        usage.count_read(480, Duration::from_micros(49));
+        usage.count_read(480, Duration::from_micros(50));
+        usage.count_read(1_000, Duration::from_micros(300));
+        usage.count_read(2_000, Duration::from_millis(40));
+        let histogram = usage.read_histogram();
+        assert_eq!(histogram.len(), READ_BUCKETS.len());
+        // Under 50 us: the first two; 50 to 100 us: the third; 200 to 500 us: the fourth;
+        // the last bucket holds every read past the last bound.
+        assert_eq!(histogram[0].0, 2);
+        assert_eq!(histogram[0].1, 960);
+        assert_eq!(histogram[1].0, 1);
+        assert_eq!(histogram[3], (1, 1_000, 300_000));
+        assert_eq!(histogram[READ_BUCKETS.len() - 1].0, 1);
+        assert_eq!(histogram.iter().map(|bucket| bucket.0).sum::<u64>(), 5);
+    }
 }
