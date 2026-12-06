@@ -182,7 +182,7 @@ jobs:
 
       - name: Upload test logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-qualcomm-smoke-logs
           path: ${{ runner.temp }}/qnn-results/
