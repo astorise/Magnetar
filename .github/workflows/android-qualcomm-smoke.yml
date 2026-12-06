@@ -1,0 +1,190 @@
+name: Android Qualcomm Runner Smoke Test
+
+# Opt-in manual workflow running on the Talos `[self-hosted, android-qualcomm]`
+# ARC runner connected over WireGuard to the Qualcomm Android device
+# (`ADB_TARGET`). Exercises:
+#   1. `providers/qnn` unit tests + hardware smoke tests (`Magnetar-provider-qnn`)
+#   2. `integration-tests/qnn-hardware` end-to-end integration tests (`Runtime`
+#      registration, ReferenceCpu conformance across HTP/GPU/CPU, heterogeneous
+#      CPU -> HTP -> GPU execution, SwiGLU MLP, HTP context binary cache).
+#
+# Never triggered automatically by PRs or pushes. Pass `qnn_ref` when testing a
+# branch or commit of `Magnetar-provider-qnn` before bumping `repositories.lock`.
+on:
+  workflow_dispatch:
+    inputs:
+      lib_dir:
+        description: Absolute directory holding the QAIRT runtime .so libraries on the Android device
+        required: true
+        default: /data/local/tmp/qnn-libs
+      android_api:
+        description: Android API level for NDK linker
+        required: false
+        default: "24"
+      qnn_ref:
+        description: Optional branch/tag/SHA in astorise/Magnetar-provider-qnn to test instead of pinned commit
+        required: false
+        default: ""
+      collect_device_info:
+        description: Collect getprop / uname device details into uploaded logs
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: android-qualcomm-smoke
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: aarch64-linux-android
+
+jobs:
+  smoke:
+    name: android-qualcomm / qnn integration smoke
+    runs-on: [self-hosted, android-qualcomm]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Magnetar
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Fetch pinned repositories (and optional QNN ref override)
+        env:
+          QNN_REF: ${{ inputs.qnn_ref }}
+        run: |
+          set -euo pipefail
+          tools/repositories.sh fetch
+          if [ -n "$QNN_REF" ]; then
+            git -C providers/qnn fetch --depth 1 origin "$QNN_REF"
+            git -C providers/qnn checkout --detach FETCH_HEAD
+          fi
+          echo "providers/qnn SHA: $(git -C providers/qnn rev-parse HEAD)"
+
+      - name: Install pinned Rust toolchain and Android target
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup show
+          rustup target add "$TARGET"
+
+      - name: Configure Android NDK linker
+        env:
+          ANDROID_API: ${{ inputs.android_api }}
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -d "$NDK" || { echo "::error::Android NDK not found in runner image"; exit 1; }
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG="$BIN/${TARGET}${ANDROID_API}-clang"
+          test -x "$CLANG" || { echo "::error::NDK linker missing at $CLANG"; exit 1; }
+          {
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CLANG"
+            echo "CC_aarch64_linux_android=$CLANG"
+            echo "AR_aarch64_linux_android=$BIN/llvm-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Cross-compile QNN provider and Magnetar integration tests
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/qnn-bin"
+          mkdir -p "$OUT"
+
+          extract_exe() {
+            sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1
+          }
+
+          QNN_UNIT=$(cargo test --release --locked --no-run --target "$TARGET" \
+            --manifest-path providers/qnn/Cargo.toml --lib --message-format=json | extract_exe)
+          QNN_SMOKE=$(cargo test --release --locked --no-run --target "$TARGET" \
+            --manifest-path providers/qnn/Cargo.toml --test hardware --message-format=json | extract_exe)
+          QNN_INTEG=$(cargo test --release --locked --no-run --target "$TARGET" \
+            --manifest-path submodule-workspace/Cargo.toml \
+            -p magnetar-integration-qnn-hardware --lib --message-format=json | extract_exe)
+
+          test -x "$QNN_UNIT" && test -x "$QNN_SMOKE" && test -x "$QNN_INTEG"
+          cp "$QNN_UNIT" "$OUT/qnn-unit-tests"
+          cp "$QNN_SMOKE" "$OUT/qnn-provider-smoke"
+          cp "$QNN_INTEG" "$OUT/magnetar-qnn-integration"
+          chmod 755 "$OUT/qnn-unit-tests" "$OUT/qnn-provider-smoke" "$OUT/magnetar-qnn-integration"
+
+      - name: Connect ADB and verify QAIRT libraries on device
+        env:
+          LIB_DIR: ${{ inputs.lib_dir }}
+          DEVICE_INFO: ${{ inputs.collect_device_info && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          : "${ADB_TARGET:?ADB_TARGET must be set by the android-qualcomm runner}"
+          RES="$RUNNER_TEMP/qnn-results"
+          mkdir -p "$RES"
+          adb version
+          adb connect "$ADB_TARGET"
+          timeout 90 adb -s "$ADB_TARGET" wait-for-device
+          adb -s "$ADB_TARGET" shell "test -f '$LIB_DIR/libQnnHtp.so'" || {
+            echo "::error::QAIRT libraries not found in $LIB_DIR on device"
+            exit 1
+          }
+          if [ "$DEVICE_INFO" = "1" ]; then
+            {
+              for prop in ro.product.manufacturer ro.product.model ro.product.device \
+                          ro.soc.manufacturer ro.soc.model ro.board.platform \
+                          ro.build.version.release ro.build.version.sdk ro.product.cpu.abi; do
+                echo "$prop=$(adb -s "$ADB_TARGET" shell getprop "$prop" | tr -d '\r')"
+              done
+              echo "kernel=$(adb -s "$ADB_TARGET" shell uname -a | tr -d '\r')"
+            } > "$RES/device.txt"
+          fi
+
+      - name: Push and execute test suites on Qualcomm Android device
+        env:
+          LIB_DIR: ${{ inputs.lib_dir }}
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/qnn-bin"
+          RES="$RUNNER_TEMP/qnn-results"
+          REMOTE=/data/local/tmp/magnetar-qnn
+          ADSP="$LIB_DIR;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"
+
+          adb -s "$ADB_TARGET" shell "rm -rf $REMOTE && mkdir -p $REMOTE/tmp && chmod 755 $REMOTE"
+          adb -s "$ADB_TARGET" push "$BIN/qnn-unit-tests" "$BIN/qnn-provider-smoke" "$BIN/magnetar-qnn-integration" "$REMOTE/" >/dev/null
+          adb -s "$ADB_TARGET" shell "chmod 755 $REMOTE/qnn-unit-tests $REMOTE/qnn-provider-smoke $REMOTE/magnetar-qnn-integration"
+
+          run_remote() {
+            local name="$1"; shift
+            local log="$RES/${name}.log"
+            local st
+            st=$(adb -s "$ADB_TARGET" shell "cd $REMOTE && TMPDIR=$REMOTE/tmp \
+                LD_LIBRARY_PATH='$LIB_DIR' ADSP_LIBRARY_PATH='$ADSP' \
+                MAGNETAR_QNN_HARDWARE=1 MAGNETAR_QNN_LIB_DIR='$LIB_DIR' \
+                ./$name $*; echo __EXIT__=\$?" | tr -d '\r' | tee -a "$log" | sed -n 's/^__EXIT__=//p' | tail -n 1)
+            [ "$st" = "0" ] || { echo "::error::$name exited with status ${st:-missing}"; return 1; }
+          }
+
+          run_remote qnn-unit-tests --nocapture
+          run_remote qnn-provider-smoke --ignored --nocapture --test-threads=1
+          run_remote magnetar-qnn-integration --nocapture
+          run_remote magnetar-qnn-integration --ignored --nocapture --test-threads=1
+
+          if grep -q '^SKIPPED:' "$RES/qnn-provider-smoke.log" "$RES/magnetar-qnn-integration.log"; then
+            echo "::error::Hardware tests reported SKIPPED instead of running"
+            exit 1
+          fi
+
+      - name: Disconnect ADB
+        if: always()
+        run: adb disconnect "$ADB_TARGET" >/dev/null 2>&1 || true
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-qualcomm-smoke-logs
+          path: ${{ runner.temp }}/qnn-results/
+          if-no-files-found: warn
+          retention-days: 14

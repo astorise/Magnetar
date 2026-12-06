@@ -1076,6 +1076,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "magnetar-integration-qnn-hardware"
+version = "0.1.0"
+dependencies = [
+ "magnetar-core",
+ "magnetar-graph",
+ "magnetar-kernel",
+ "magnetar-provider-api",
+ "magnetar-provider-cpu",
+ "magnetar-provider-qnn",
+ "magnetar-runtime",
+]
+
+[[package]]
 name = "magnetar-integration-resident-provider"
 version = "0.1.0"
 dependencies = [
@@ -1158,6 +1171,17 @@ name = "magnetar-provider-cuda"
 version = "1.0.0"
 dependencies = [
  "cudarc",
+ "magnetar-core",
+ "magnetar-graph",
+ "magnetar-kernel",
+ "magnetar-provider-api",
+]
+
+[[package]]
+name = "magnetar-provider-qnn"
+version = "0.1.0"
+dependencies = [
+ "libloading",
  "magnetar-core",
  "magnetar-graph",
  "magnetar-kernel",
