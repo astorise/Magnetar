@@ -37,6 +37,16 @@ on:
         description: Space-separated NAME=value settings for the real-export steps (an A/B of a Provider switch, e.g. MAGNETAR_CUDA_HITS_FIRST=0).
         required: false
         default: ""
+      arena_auto:
+        description: Leave the experts' arena to the Provider's own default in the one-GPU protocol step and the 4K prompt steps (no MAGNETAR_CUDA_EXPERT_CACHE_BYTES), the Device's memory pressure included.
+        required: false
+        type: boolean
+        default: false
+      protocol_only:
+        description: Skip the two-GPU, synchronized and timeline steps (the one-GPU protocol and the 4K prompt three times remain).
+        required: false
+        type: boolean
+        default: false
       arena_bytes:
         description: The experts' arena of the one-GPU protocol step, in bytes (default 6.5 GiB of the 7.9 that are free once the model is loaded; a decode-only step uses 0.5 GiB beside it, 0.9 GiB stay free).
         required: false
@@ -374,6 +384,7 @@ jobs:
         id: one-gpu
         timeout-minutes: 180
         env:
+          ARENA_AUTO: ${{ inputs.arena_auto }}
           MAGNETAR_REQUIRE_CUDA: "1"
           # The step's own speed: no synchronization after each node (the
           # last step of this job has one, for the phase attribution).
@@ -403,6 +414,10 @@ jobs:
           report="$RUNNER_TEMP/qwen4exp-report"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          if [ "$ARENA_AUTO" = true ]; then
+            unset MAGNETAR_CUDA_EXPERT_CACHE_BYTES
+            echo "the experts' arena is the Provider's own default"
+          fi
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
           free -g | tee "$report/memory-before.txt"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
@@ -414,7 +429,7 @@ jobs:
         # (`MAGNETAR_LAYER_PLACEMENT=balanced`), each caching the experts of
         # its own: what the second GPU's memory is worth. Run whether or not
         # the single-GPU passes finished.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' && inputs.protocol_only != 'true' }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -443,7 +458,7 @@ jobs:
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
         # The phase attribution of the last pass with a node's time being its
         # Device time (one synchronization per node).
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' && inputs.protocol_only != 'true' }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -473,7 +488,7 @@ jobs:
         # The Device time of each node and of the gaps between them, from two
         # events around each node and no synchronization: is a decode step
         # bound by the Device (the nodes) or by the host (the gaps)?
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' && inputs.protocol_only != 'true' }}
         timeout-minutes: 60
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -497,6 +512,7 @@ jobs:
         if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' }}
         timeout-minutes: 90
         env:
+          ARENA_AUTO: ${{ inputs.arena_auto }}
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_CUDA_SYNC_NODES: "0"
           MAGNETAR_QWEN4EXP_STRATA: "all"
@@ -510,6 +526,10 @@ jobs:
           report="$RUNNER_TEMP/qwen4exp-report/long3"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          if [ "$ARENA_AUTO" = true ]; then
+            unset MAGNETAR_CUDA_EXPERT_CACHE_BYTES
+            echo "the experts' arena is the Provider's own default"
+          fi
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
