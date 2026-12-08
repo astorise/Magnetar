@@ -851,9 +851,9 @@ fn strata_protocol(
     );
     let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: | --- |");
     let short = prompt_of(tokenizer, 46);
-    // A job's prefill options (the experts' preload, the readers of a prompt's reads), set before
-    // it runs; `None` leaves them as the environment has them.
-    type Options = Option<(bool, usize)>;
+    // A job's prefill options (the experts' preload, the readers of a prompt's reads, the mixers'
+    // int8 projections), set before it runs; `None` leaves them as the environment has them.
+    type Options = Option<(bool, usize, bool)>;
     let mut jobs: Vec<(&'static str, String, usize, &'static str, Options)> = vec![
         (
             "short question, run 1",
@@ -878,7 +878,8 @@ fn strata_protocol(
     // variant are not alone in a job, where the storage varies by a factor of two between two
     // of them): a comma-separated list, each variant a `+`-joined list of `preload` (the layer's
     // experts loaded while the host waits for the router) and `readersN` (N threads for the
-    // reads of a prompt, none for the Provider's default). `base` is neither.
+    // reads of a prompt, none for the Provider's default) and `int8` (the mixers' packed
+    // projections read as int8 codes on the Tensor Cores). `base` is none of them.
     let variants: Vec<(String, Options)> = std::env::var("MAGNETAR_QWEN4EXP_LONG_VARIANTS")
         .ok()
         .map(|list| {
@@ -893,7 +894,11 @@ fn strata_protocol(
                         .unwrap_or(0);
                     (
                         name.to_string(),
-                        Some((parts.contains(&"preload"), readers)),
+                        Some((
+                            parts.contains(&"preload"),
+                            readers,
+                            parts.contains(&"int8"),
+                        )),
                     )
                 })
                 .collect()
@@ -902,8 +907,9 @@ fn strata_protocol(
         .unwrap_or_else(|| vec![(String::new(), None)]);
     let mut long_seconds: Vec<(String, usize, f64)> = Vec::new();
     // The first long run's prefill logits and token: the other runs, whatever their variant, are
-    // compared with them (the settings change when and how the experts reach the Device, not the
-    // arithmetic, so the values are expected to be the same bit for bit).
+    // compared with them (the preload and the readers change when and how the experts reach the
+    // Device, not the arithmetic, so their values are expected to be the same bit for bit; the
+    // int8 projections round the activations to 8 bits, so theirs differ by that rounding).
     let mut long_reference: Option<(Vec<f32>, Vec<u32>)> = None;
     if long {
         let prompt = prompt_of(tokenizer, 4_019);
@@ -923,8 +929,9 @@ fn strata_protocol(
         }
     }
     for (title, prompt, max_tokens, strata, options) in jobs {
-        if let Some((preload, readers)) = options {
+        if let Some((preload, readers, int8)) = options {
             magnetar_provider_cuda::kernels::set_prefill_options(Some(preload), Some(readers));
+            magnetar_provider_cuda::kernels::set_int8_projections(Some(int8));
         }
         let prompt = &prompt;
         let tokens = token_count(tokenizer, prompt);
@@ -982,10 +989,21 @@ fn strata_protocol(
                             .zip(reference)
                             .map(|(a, b)| (a - b).abs())
                             .fold(0.0_f32, f32::max);
+                        let rms = |values: &mut dyn Iterator<Item = f32>| {
+                            let (sum, count) =
+                                values.fold((0.0_f64, 0_usize), |(sum, count), value| {
+                                    (sum + f64::from(value).powi(2), count + 1)
+                                });
+                            (sum / count.max(1) as f64).sqrt()
+                        };
+                        let difference =
+                            rms(&mut logits.iter().zip(reference).map(|(a, b)| a - b));
+                        let scale = rms(&mut reference.iter().copied());
                         let _ = writeln!(
                             report,
                             "\n  {title}: the prefill's logits differ from the first long run's by \
-                             at most {apart:e}; the token {:?} (the first run's {:?}).",
+                             at most {apart:e} (rms {difference:e} of the logits' rms {scale:e}); \
+                             the token {:?} (the first run's {:?}).",
                             pass.generated, generated
                         );
                     }
