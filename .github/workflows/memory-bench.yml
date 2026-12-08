@@ -52,7 +52,11 @@ jobs:
           dd if=/dev/zero of="$RUNNER_TEMP/bench.bin" bs=1M count=6144 status=none
           cat "$RUNNER_TEMP/bench.bin" > /dev/null
           grep -E 'nr_throttled|throttled_usec' /sys/fs/cgroup/cpu.stat || true
-          "$RUNNER_TEMP/membench" "$RUNNER_TEMP/bench.bin" | tee "$RUNNER_TEMP/membench.out"
+          # Each GPU in turn: GPU 1 sits on a narrower link than GPU 0 (nvidia-smi's pcie.link.width).
+          for gpu in 0 1; do
+            echo "=== GPU $gpu"
+            CUDA_VISIBLE_DEVICES=$gpu "$RUNNER_TEMP/membench" "$RUNNER_TEMP/bench.bin"
+          done | tee "$RUNNER_TEMP/membench.out"
           grep -E 'nr_throttled|throttled_usec' /sys/fs/cgroup/cpu.stat || true
           {
             echo '### Host memory bench'
