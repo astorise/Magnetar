@@ -31,7 +31,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Fetch the pinned Component repositories
-        run: tools/repositories.sh fetch components/qwen components/llama components/nemotron components/gemma components/kimi components/mistral components/deepseek components/glm components/olala components/kev components/laya components/modernbert components/smollm components/olmo
+        run: tools/repositories.sh fetch components/qwen components/llama components/nemotron components/gemma components/kimi components/mistral components/deepseek components/glm components/olala components/kev components/laya components/modernbert components/smollm components/olmo providers/qnn
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo data
@@ -86,7 +86,7 @@ jobs:
           MAGNETAR_MODERNBERT_TEST_COMPONENT: ${{ runner.temp }}/modernbert.component.wasm
         run: cargo test --locked -p magnetar-runtime modernbert_component_graph_matches_pinned_transformers
       - name: Checkout SmolLM2 numerical test dependencies
-        run: tools/repositories.sh fetch providers/cpu providers/cuda loaders/huggingface loaders/gguf formats/gguf formats/safetensors
+        run: tools/repositories.sh fetch providers/cpu providers/cuda loaders/huggingface loaders/gguf formats/gguf formats/safetensors providers/qnn
       - name: Build activation-validated Qwen, Llama and DeepSeek components
         shell: bash
         run: |
