@@ -102,6 +102,33 @@ jobs:
             echo "::error::$RUNNER_TEMP has $have GB free, the export and the build need about $need GB"
             exit 1
           fi
+      - name: List the export cache's volume
+        # The volume was found at 100G used and 32K free with 3 GB under
+        # magnetar-export (run 48071748933): this lists what holds the rest,
+        # hidden entries included, and the files a process still holds open
+        # after deleting them. Nothing is changed. Also in the step summary.
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        env:
+          EXPORT_CACHE_DIR: ${{ vars.MAGNETAR_EXPORT_CACHE_DIR || '/cache/magnetar-export' }}
+        run: |
+          volume=$(dirname "$EXPORT_CACHE_DIR")
+          {
+            echo '### The export cache volume'
+            echo '```'
+            mount | grep -F " $volume " || echo "no mount at $volume"
+            df -h "$volume" || true
+            df -i "$volume" || true
+            ls -la "$volume" || true
+            echo "-- the largest directories, three levels down (hidden ones included)"
+            timeout 600 du -h --max-depth=3 "$volume" 2>/dev/null | sort -h | tail -n 40 || true
+            echo "-- the files over 100 MB, newest first (date, owner, bytes, path)"
+            timeout 600 find "$volume" -xdev -type f -size +100M -printf '%TY-%Tm-%Td %TH:%TM  %u  %s  %p\n' 2>/dev/null | sort -r | head -n 60 || true
+            echo "-- the files a process of this job still holds open after deleting them"
+            ls -l /proc/[0-9]*/fd 2>/dev/null | grep -F '(deleted)' | head -n 20 || true
+            echo '```'
+          } 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Fetch the pinned repositories this job builds
         # Every repository integration-tests/production-loading path-depends on
         # (`cargo metadata` lists them; gpu-runner-smoke.yml lacks components/kev).
@@ -142,16 +169,29 @@ jobs:
               mkdir -p "$EXPORT_CACHE_DIR"
             fi
             if [ -d "$EXPORT_CACHE_DIR" ] && [ -w "$EXPORT_CACHE_DIR" ]; then
-              target="$EXPORT_CACHE_DIR/$REVISION"
+              cached="$EXPORT_CACHE_DIR/$REVISION"
               # The volume holds one export (68 GB of its 100 GiB): an older revision goes.
               for old in "$EXPORT_CACHE_DIR"/*/; do
-                [ -d "$old" ] && [ "${old%/}" != "$target" ] && { echo "removing the cached revision ${old%/}"; rm -rf "$old"; }
+                [ -d "$old" ] && [ "${old%/}" != "$cached" ] && { echo "removing the cached revision ${old%/}"; rm -rf "$old"; }
               done
-              mkdir -p "$target"
-              # One writer at a time: another job's partial download is resumed, not raced.
-              exec 9> "$EXPORT_CACHE_DIR/.lock"
-              if command -v flock > /dev/null; then flock 9; else echo "::warning::flock is missing: the cache is not locked"; fi
-              echo "the export's cache: $target ($(du -sh "$target" | cut -f1) held)"
+              # What the volume can still take, with what the revision already holds: the
+              # download writes into it only when the export fits (a volume with 3 GB free
+              # stopped both transfers at 1.6 GB each with curl 23, run 48067256336).
+              df -h "$EXPORT_CACHE_DIR" || true
+              du -sh "$(dirname "$EXPORT_CACHE_DIR")"/* 2>/dev/null | sort -h | tail -n 8 || true
+              free=$(df --output=avail -B1 "$EXPORT_CACHE_DIR" | tail -n 1 | tr -d ' ') || free=0
+              held=$(du -sb "$cached" 2>/dev/null | cut -f1) || held=0
+              needed=$((FIRST_SIZE + SECOND_SIZE))
+              if [ $((free + ${held:-0})) -lt "$needed" ]; then
+                echo "::warning::the export's cache ($EXPORT_CACHE_DIR) has $((free / 1000000000)) GB free and holds $((${held:-0} / 1000000000)) GB of the $((needed / 1000000000)) GB the export takes: downloading into the job's own disk"
+              else
+                target="$cached"
+                mkdir -p "$target"
+                # One writer at a time: another job's partial download is resumed, not raced.
+                exec 9> "$EXPORT_CACHE_DIR/.lock"
+                if command -v flock > /dev/null; then flock 9; else echo "::warning::flock is missing: the cache is not locked"; fi
+                echo "the export's cache: $target ($(du -sh "$target" | cut -f1) held)"
+              fi
             else
               echo "::warning::the export's cache ($EXPORT_CACHE_DIR) is not a writable directory in this job (is the volume mounted at /cache?): downloading into the job's own disk"
             fi
