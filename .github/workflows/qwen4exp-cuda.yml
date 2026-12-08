@@ -37,6 +37,15 @@ on:
         description: Space-separated NAME=value settings for the real-export steps (an A/B of a Provider switch, e.g. MAGNETAR_CUDA_HITS_FIRST=0).
         required: false
         default: ""
+      arena_bytes:
+        description: The experts' arena of the one-GPU protocol steps (the questions, and the 4K prompt three times), in bytes. Empty is the Provider's own size, which is what a user gets - the Device's free memory less an eighth of it, given back when a prompt needs the memory.
+        required: false
+        default: ""
+      protocol_only:
+        description: Skip the two-GPU, synchronized and timeline steps (the one-GPU protocol and the 4K prompt three times remain).
+        required: false
+        type: boolean
+        default: false
 
 # Its own group: the daily GPU smoke run must not be queued behind or replaced
 # by this one.
@@ -393,13 +402,14 @@ jobs:
           # Then Strata's protocol (strata_bench.py): short questions for the
           # first token and decode, a prompt of about 4K tokens for prefill.
           MAGNETAR_QWEN4EXP_STRATA: "1"
-          # The experts' arena: 5 GiB of the 7.9 that are free once the model
-          # is loaded. Runs 46794319303 (5 GiB) and 46801317183 (3 GiB) ran
-          # out of Device memory in a mixer because the allocation pool kept
-          # reserving memory it did not use (the trace below showed it: 9.4
-          # GiB reserved for 7.9 used); the pool now gives its idle memory
-          # back.
-          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "5368709120"
+          # The experts' arena is the Provider's own (no size set unless the
+          # run asks for one): the free memory once the model is loaded less
+          # an eighth of the Device, 6.4 of the 7.9 GiB here. At 5 GiB a
+          # decode step missed 404.6 of 1440 lookups (194 MB) and the
+          # protocol's decode took 76 ms; at 6.5 GiB, 301.9 misses (145 MB)
+          # and 67.5 ms (runs 47492773228 and 47996832305). A prompt that
+          # needs the memory makes the Provider give the arena back.
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash
@@ -419,7 +429,7 @@ jobs:
         # (`MAGNETAR_LAYER_PLACEMENT=balanced`), each caching the experts of
         # its own: what the second GPU's memory is worth. Run whether or not
         # the single-GPU passes finished.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != true && inputs.protocol_only != true }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -448,7 +458,7 @@ jobs:
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
         # The phase attribution of the last pass with a node's time being its
         # Device time (one synchronization per node).
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != true && inputs.protocol_only != true }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -478,7 +488,7 @@ jobs:
         # The Device time of each node and of the gaps between them, from two
         # events around each node and no synchronization: is a decode step
         # bound by the Device (the nodes) or by the host (the gaps)?
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != true && inputs.protocol_only != true }}
         timeout-minutes: 60
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -499,14 +509,17 @@ jobs:
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, the 4K prompt three times
         # Strata's protocol takes the median of three prompts after a warm-up with its caches
         # kept as they evolve; the first of these reads the experts cold. No synchronization.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != 'true' }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != true && inputs.protocol_only != true }}
         timeout-minutes: 90
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_CUDA_SYNC_NODES: "0"
           MAGNETAR_QWEN4EXP_STRATA: "all"
           MAGNETAR_QWEN4EXP_LONG_RUNS: "3"
-          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "3221225472"
+          # The Provider's own arena after the questions (it gives back the
+          # memory the 4K prompt needs: Magnetar-provider-CUDA#69 to #71), or
+          # the run's.
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash
