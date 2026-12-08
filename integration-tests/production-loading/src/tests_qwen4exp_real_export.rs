@@ -894,11 +894,7 @@ fn strata_protocol(
                         .unwrap_or(0);
                     (
                         name.to_string(),
-                        Some((
-                            parts.contains(&"preload"),
-                            readers,
-                            parts.contains(&"int8"),
-                        )),
+                        Some((parts.contains(&"preload"), readers, parts.contains(&"int8"))),
                     )
                 })
                 .collect()
@@ -990,14 +986,13 @@ fn strata_protocol(
                             .map(|(a, b)| (a - b).abs())
                             .fold(0.0_f32, f32::max);
                         let rms = |values: &mut dyn Iterator<Item = f32>| {
-                            let (sum, count) =
-                                values.fold((0.0_f64, 0_usize), |(sum, count), value| {
+                            let (sum, count) = values
+                                .fold((0.0_f64, 0_usize), |(sum, count), value| {
                                     (sum + f64::from(value).powi(2), count + 1)
                                 });
                             (sum / count.max(1) as f64).sqrt()
                         };
-                        let difference =
-                            rms(&mut logits.iter().zip(reference).map(|(a, b)| a - b));
+                        let difference = rms(&mut logits.iter().zip(reference).map(|(a, b)| a - b));
                         let scale = rms(&mut reference.iter().copied());
                         let _ = writeln!(
                             report,
