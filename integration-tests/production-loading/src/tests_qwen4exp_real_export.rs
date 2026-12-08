@@ -983,7 +983,17 @@ fn strata_protocol(
                     );
                 }
             }
-            _ => {
+            // A prompt that generates one token (the 4K prompts) is all prefill: its counts
+            // were taken when the prefill ended and reset then, so the cache's own counts
+            // read zero lookups here.
+            Some(prefill) => {
+                let _ = writeln!(
+                    report,
+                    "\n  {title}, the prefill step: {}",
+                    cache_lines(&prefill).replace('\n', " ")
+                );
+            }
+            None => {
                 let _ = writeln!(
                     report,
                     "\n  {title}: {}",
