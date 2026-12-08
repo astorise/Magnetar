@@ -147,6 +147,33 @@ jobs:
             echo "::error::$RUNNER_TEMP has $have GB free, the export and the build need about $need GB"
             exit 1
           fi
+      - name: List the export cache's volume
+        # The volume was found at 100G used and 32K free with 3 GB under
+        # magnetar-export (run 48071748933): this lists what holds the rest,
+        # hidden entries included, and the files a process still holds open
+        # after deleting them. Nothing is changed. Also in the step summary.
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        env:
+          EXPORT_CACHE_DIR: ${{ vars.MAGNETAR_EXPORT_CACHE_DIR || '/cache/magnetar-export' }}
+        run: |
+          volume=$(dirname "$EXPORT_CACHE_DIR")
+          {
+            echo '### The export cache volume'
+            echo '```'
+            mount | grep -F " $volume " || echo "no mount at $volume"
+            df -h "$volume" || true
+            df -i "$volume" || true
+            ls -la "$volume" || true
+            echo "-- the largest directories, three levels down (hidden ones included)"
+            timeout 600 du -h --max-depth=3 "$volume" 2>/dev/null | sort -h | tail -n 40 || true
+            echo "-- the files over 100 MB, newest first (date, owner, bytes, path)"
+            timeout 600 find "$volume" -xdev -type f -size +100M -printf '%TY-%Tm-%Td %TH:%TM  %u  %s  %p\n' 2>/dev/null | sort -r | head -n 60 || true
+            echo "-- the files a process of this job still holds open after deleting them"
+            ls -l /proc/[0-9]*/fd 2>/dev/null | grep -F '(deleted)' | head -n 20 || true
+            echo '```'
+          } 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Fetch the pinned repositories this job builds
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
