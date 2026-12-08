@@ -142,16 +142,28 @@ jobs:
               mkdir -p "$EXPORT_CACHE_DIR"
             fi
             if [ -d "$EXPORT_CACHE_DIR" ] && [ -w "$EXPORT_CACHE_DIR" ]; then
-              target="$EXPORT_CACHE_DIR/$REVISION"
+              cached="$EXPORT_CACHE_DIR/$REVISION"
               # The volume holds one export (68 GB of its 100 GiB): an older revision goes.
               for old in "$EXPORT_CACHE_DIR"/*/; do
-                [ -d "$old" ] && [ "${old%/}" != "$target" ] && { echo "removing the cached revision ${old%/}"; rm -rf "$old"; }
+                [ -d "$old" ] && [ "${old%/}" != "$cached" ] && { echo "removing the cached revision ${old%/}"; rm -rf "$old"; }
               done
-              mkdir -p "$target"
-              # One writer at a time: another job's partial download is resumed, not raced.
-              exec 9> "$EXPORT_CACHE_DIR/.lock"
-              if command -v flock > /dev/null; then flock 9; else echo "::warning::flock is missing: the cache is not locked"; fi
-              echo "the export's cache: $target ($(du -sh "$target" | cut -f1) held)"
+              # What the volume can still take, with what the revision already holds: the
+              # download writes into it only when the export fits (a volume with 3 GB free
+              # stopped both transfers at 1.6 GB each with curl 23, run 48067256336).
+              df -h "$EXPORT_CACHE_DIR" || true
+              free=$(df --output=avail -B1 "$EXPORT_CACHE_DIR" | tail -n 1 | tr -d ' ') || free=0
+              held=$(du -sb "$cached" 2>/dev/null | cut -f1) || held=0
+              needed=$((FIRST_SIZE + SECOND_SIZE))
+              if [ $((free + ${held:-0})) -lt "$needed" ]; then
+                echo "::warning::the export's cache ($EXPORT_CACHE_DIR) has $((free / 1000000000)) GB free and holds $((${held:-0} / 1000000000)) GB of the $((needed / 1000000000)) GB the export takes: downloading into the job's own disk"
+              else
+                target="$cached"
+                mkdir -p "$target"
+                # One writer at a time: another job's partial download is resumed, not raced.
+                exec 9> "$EXPORT_CACHE_DIR/.lock"
+                if command -v flock > /dev/null; then flock 9; else echo "::warning::flock is missing: the cache is not locked"; fi
+                echo "the export's cache: $target ($(du -sh "$target" | cut -f1) held)"
+              fi
             else
               echo "::warning::the export's cache ($EXPORT_CACHE_DIR) is not a writable directory in this job (is the volume mounted at /cache?): downloading into the job's own disk"
             fi
