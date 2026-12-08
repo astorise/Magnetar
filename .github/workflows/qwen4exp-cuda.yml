@@ -38,9 +38,9 @@ on:
         required: false
         default: ""
       arena_bytes:
-        description: The experts' arena of the one-GPU protocol step, in bytes (default 5 GiB of the 7.9 that are free once the model is loaded; a decode-only step uses 0.5 GiB beside it).
+        description: The experts' arena of the one-GPU protocol step, in bytes (default 6.5 GiB of the 7.9 that are free once the model is loaded; a decode-only step uses 0.5 GiB beside it, 0.9 GiB stay free).
         required: false
-        default: "5368709120"
+        default: "6979321856"
 
 # Its own group: the daily GPU smoke run must not be queued behind or replaced
 # by this one.
@@ -384,13 +384,17 @@ jobs:
           # Then Strata's protocol (strata_bench.py): short questions for the
           # first token and decode, a prompt of about 4K tokens for prefill.
           MAGNETAR_QWEN4EXP_STRATA: "1"
-          # The experts' arena: 5 GiB of the 7.9 that are free once the model
-          # is loaded. Runs 46794319303 (5 GiB) and 46801317183 (3 GiB) ran
-          # out of Device memory in a mixer because the allocation pool kept
-          # reserving memory it did not use (the trace below showed it: 9.4
-          # GiB reserved for 7.9 used); the pool now gives its idle memory
-          # back.
-          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes || '5368709120' }}
+          # The experts' arena: 6.5 GiB of the 7.9 that are free once the model
+          # is loaded (the questions' decode needs 0.5 GiB beside it: 0.9 GiB
+          # stay free). At 5 GiB a decode step missed 404.6 of 1440 lookups
+          # (194 MB) and the protocol's decode took 76 ms; at 6.5 GiB, 301.9
+          # misses (145 MB) and 67.5 ms (runs 47492773228 and 47996832305).
+          # Runs 46794319303 (5 GiB) and 46801317183 (3 GiB) ran out of Device
+          # memory in a mixer because the allocation pool kept reserving memory
+          # it did not use (the trace below showed it: 9.4 GiB reserved for 7.9
+          # used); the pool now gives its idle memory back. A prompt of 4K
+          # tokens needs its Device memory: its steps below keep 3 GiB.
+          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes || '6979321856' }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash
