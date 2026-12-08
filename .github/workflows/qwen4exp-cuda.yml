@@ -41,6 +41,11 @@ on:
         description: The experts' arena of the one-GPU protocol steps (the questions, and the 4K prompt three times), in bytes. Empty is the Provider's own size, which is what a user gets - the Device's free memory less an eighth of it, given back when a prompt needs the memory.
         required: false
         default: ""
+      remove_strata_data:
+        description: One-off, throwaway branch only. Remove Strata's Q2_0 model and pack from the export cache volume (and nothing else runs).
+        required: false
+        type: boolean
+        default: false
       protocol_only:
         description: Skip the two-GPU, synchronized and timeline steps (the one-GPU protocol and the 4K prompt three times remain).
         required: false
@@ -59,6 +64,7 @@ permissions:
 jobs:
   tiny:
     name: cuda / Qwen4-Exp tiny checkpoints
+    if: ${{ inputs.remove_strata_data != true }}
     runs-on: arc-gpu-magnetar
     timeout-minutes: 60
     container:
@@ -582,3 +588,54 @@ jobs:
       - name: Remove the export
         if: always()
         run: rm -rf "$RUNNER_TEMP/qwen4exp-export"
+
+  cleanup:
+    name: cache volume / list and remove Strata's data
+    if: ${{ inputs.remove_strata_data == true }}
+    runs-on: arc-gpu-magnetar
+    timeout-minutes: 60
+    container:
+      image: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+      options: --gpus all
+    steps:
+      - name: List the volume, and remove Strata's Q2_0 data
+        shell: bash
+        env:
+          REMOVE: "true"
+        run: |
+          set -eu
+          volume=/cache
+          data="$volume/magnetar-flash-next-q2/data"
+          mountpoint -q "$volume" || { echo "::error::$volume is not a mount in this job"; exit 1; }
+          list() {
+            echo "### $1"
+            echo '```'
+            df -h "$volume"
+            ls -la "$volume" "$volume/magnetar-flash-next-q2" "$data" 2>&1 || true
+            du -h --max-depth=3 "$volume" 2>/dev/null | sort -h | tail -n 20 || true
+            echo '```'
+          }
+          list "The volume before" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$REMOVE" != "true" ]; then
+            echo "not asked to remove anything"
+            exit 0
+          fi
+          model="$data/models/Q2_0"
+          pack="$data/packs/q2_0"
+          # Each must be a real directory under the data directory (not a link out of it), with
+          # the files the listing showed, or nothing is removed.
+          for dir in "$model" "$pack"; do
+            [ -d "$dir" ] && [ ! -L "$dir" ] || { echo "::error::$dir is not a plain directory: nothing removed"; exit 1; }
+            case "$(realpath "$dir")" in
+              "$data"/*) ;;
+              *) echo "::error::$dir resolves outside $data: nothing removed"; exit 1 ;;
+            esac
+          done
+          ls "$model"/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-0000*-of-00002.gguf > /dev/null
+          [ -f "$pack/experts.bin" ] && [ -f "$pack/dense.bin" ] || { echo "::error::$pack is not the pack the listing showed: nothing removed"; exit 1; }
+          echo "removing $model and $pack"
+          rm -rf -- "$model" "$pack"
+          # The now-empty parents; a directory that still holds something stays.
+          rmdir "$data/models" "$data/packs" 2>/dev/null || true
+          list "The volume after" | tee -a "$GITHUB_STEP_SUMMARY"
+
