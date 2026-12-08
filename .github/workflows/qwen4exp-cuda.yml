@@ -69,7 +69,7 @@ jobs:
       - name: Fetch the pinned repositories this job builds
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala providers/qnn
       - name: Verify GPU is visible
         run: |
           set -eux
@@ -141,7 +141,7 @@ jobs:
       - name: Fetch the pinned repositories this job builds
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala providers/qnn
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
@@ -154,27 +154,40 @@ jobs:
       - name: Download the export
         shell: bash
         env:
-          # A directory that outlives the job (a persistent volume mounted in the job's pod),
-          # set as the repository variable MAGNETAR_EXPORT_CACHE_DIR. The export is kept there
-          # per revision and copied to the job's own disk, so the experts are read from the
-          # same storage as without it. Unset, or not a writable directory in this job: the
-          # export is downloaded into the job's own disk every time.
-          EXPORT_CACHE_DIR: ${{ vars.MAGNETAR_EXPORT_CACHE_DIR }}
+          # A directory that outlives the job: the runner's persistent volume (the PVC
+          # arc-magnetar-data, 100 GiB of XFS on a second SSD) is mounted at /cache in the job's
+          # container, and this export lives in its subdirectory magnetar-export. The
+          # repository variable MAGNETAR_EXPORT_CACHE_DIR names another directory. The export
+          # is kept there per revision (the other revisions are removed) and copied to the
+          # job's own disk, so the experts are read from the same storage as without it. Not a
+          # writable directory in this job (no volume mounted at /cache): the export is
+          # downloaded into the job's own disk every time.
+          EXPORT_CACHE_DIR: ${{ vars.MAGNETAR_EXPORT_CACHE_DIR || '/cache/magnetar-export' }}
         run: |
           set -eu
           dir="$RUNNER_TEMP/qwen4exp-export"
           mkdir -p "$dir"
           target="$dir"
           if [ -n "${EXPORT_CACHE_DIR:-}" ]; then
+            # The subdirectory of a mounted volume is created on first use; a path that is not
+            # on a mount (no volume in this job) is not, or the "cache" would be the job's own
+            # disk, filled twice.
+            if [ ! -d "$EXPORT_CACHE_DIR" ] && mountpoint -q "$(dirname "$EXPORT_CACHE_DIR")" 2>/dev/null; then
+              mkdir -p "$EXPORT_CACHE_DIR"
+            fi
             if [ -d "$EXPORT_CACHE_DIR" ] && [ -w "$EXPORT_CACHE_DIR" ]; then
               target="$EXPORT_CACHE_DIR/$REVISION"
+              # The volume holds one export (68 GB of its 100 GiB): an older revision goes.
+              for old in "$EXPORT_CACHE_DIR"/*/; do
+                [ -d "$old" ] && [ "${old%/}" != "$target" ] && { echo "removing the cached revision ${old%/}"; rm -rf "$old"; }
+              done
               mkdir -p "$target"
               # One writer at a time: another job's partial download is resumed, not raced.
               exec 9> "$EXPORT_CACHE_DIR/.lock"
               if command -v flock > /dev/null; then flock 9; else echo "::warning::flock is missing: the cache is not locked"; fi
               echo "the export's cache: $target ($(du -sh "$target" | cut -f1) held)"
             else
-              echo "::warning::MAGNETAR_EXPORT_CACHE_DIR ($EXPORT_CACHE_DIR) is not a writable directory in this job: downloading into the job's own disk"
+              echo "::warning::the export's cache ($EXPORT_CACHE_DIR) is not a writable directory in this job (is the volume mounted at /cache?): downloading into the job's own disk"
             fi
           fi
           fetch() {
