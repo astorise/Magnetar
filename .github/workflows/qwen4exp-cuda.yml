@@ -517,8 +517,8 @@ jobs:
           MAGNETAR_QWEN4EXP_STRATA: "all"
           MAGNETAR_QWEN4EXP_LONG_RUNS: "3"
           # The Provider's own arena after the questions (it gives back the
-          # memory the 4K prompt needs: Magnetar-provider-CUDA#69 to #71), or
-          # the run's.
+          # memory the 4K prompt needs: Magnetar-provider-CUDA#69 to #71, run
+          # 48039143900), or the run's.
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
