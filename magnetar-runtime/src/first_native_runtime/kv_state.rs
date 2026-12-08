@@ -445,9 +445,31 @@ impl E2eRuntimeModelExecutionEngine {
                         self.step_replay.record(key, recorded);
                         return Ok((output, None));
                     }
-                    None => self.step_replay.decline(key),
+                    None => self.step_replay.decline(key.clone()),
                 }
             }
+        }
+        // A step the capture does not replay (its history is kept by copy,
+        // or its Provider cannot capture) is a program's after two per-node
+        // steps (`compile-decode-programs-at-load`).
+        if self.step_replay.program_enabled()
+            && !graphs.history_input
+            && kv_stores.is_none_or(|spec| spec.pool_set.is_none())
+            && (!replayable || self.step_replay.is_declined(&key))
+        {
+            return self.execute_programmed_decode_step(
+                runtime,
+                request,
+                kv_state,
+                execution_plan,
+                graphs,
+                model_instance,
+                ids_tensor,
+                absolute_position,
+                node_events,
+                kv_stores,
+                greedy,
+            );
         }
         execute_first_native_graph_namespaced(
             runtime,

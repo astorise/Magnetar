@@ -1,0 +1,20 @@
+[package]
+name = "magnetar-integration-qnn-hardware"
+version = "0.1.0"
+edition = "2024"
+workspace = "../../submodule-workspace"
+license = "MIT"
+# Never published: third-party integration crate exercising `magnetar-runtime`
+# together with `magnetar-provider-cpu` and `magnetar-provider-qnn` on real
+# Qualcomm Android hardware (`[self-hosted, android-qualcomm]`) as well as the
+# graceful-unavailability path when no QNN runtime is present.
+publish = false
+
+[dev-dependencies]
+magnetar-core = { path = "../../magnetar-core" }
+magnetar-graph = { path = "../../magnetar-graph" }
+magnetar-kernel = { path = "../../magnetar-kernel" }
+magnetar-provider-api = { path = "../../magnetar-provider-api" }
+magnetar-runtime = { path = "../../magnetar-runtime", default-features = false }
+magnetar-provider-cpu = { path = "../../providers/cpu" }
+magnetar-provider-qnn = { path = "../../providers/qnn" }

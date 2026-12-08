@@ -107,7 +107,7 @@ jobs:
         # (`cargo metadata` lists them; gpu-runner-smoke.yml lacks components/kev).
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala providers/qnn
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
@@ -119,21 +119,67 @@ jobs:
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml --no-run
       - name: Download the export
         shell: bash
+        env:
+          # A directory that outlives the job: the runner's persistent volume (the PVC
+          # arc-magnetar-data, 100 GiB of XFS on a second SSD) is mounted at /cache in the job's
+          # container, and this export lives in its subdirectory magnetar-export. The
+          # repository variable MAGNETAR_EXPORT_CACHE_DIR names another directory. The export
+          # is kept there per revision (the other revisions are removed) and copied to the
+          # job's own disk, so the experts are read from the same storage as without it. Not a
+          # writable directory in this job (no volume mounted at /cache): the export is
+          # downloaded into the job's own disk every time.
+          EXPORT_CACHE_DIR: ${{ vars.MAGNETAR_EXPORT_CACHE_DIR || '/cache/magnetar-export' }}
         run: |
           set -eu
           dir="$RUNNER_TEMP/qwen4exp-export"
           mkdir -p "$dir"
+          target="$dir"
+          if [ -n "${EXPORT_CACHE_DIR:-}" ]; then
+            # The subdirectory of a mounted volume is created on first use; a path that is not
+            # on a mount (no volume in this job) is not, or the "cache" would be the job's own
+            # disk, filled twice.
+            if [ ! -d "$EXPORT_CACHE_DIR" ] && mountpoint -q "$(dirname "$EXPORT_CACHE_DIR")" 2>/dev/null; then
+              mkdir -p "$EXPORT_CACHE_DIR"
+            fi
+            if [ -d "$EXPORT_CACHE_DIR" ] && [ -w "$EXPORT_CACHE_DIR" ]; then
+              target="$EXPORT_CACHE_DIR/$REVISION"
+              # The volume holds one export (68 GB of its 100 GiB): an older revision goes.
+              for old in "$EXPORT_CACHE_DIR"/*/; do
+                [ -d "$old" ] && [ "${old%/}" != "$target" ] && { echo "removing the cached revision ${old%/}"; rm -rf "$old"; }
+              done
+              mkdir -p "$target"
+              # One writer at a time: another job's partial download is resumed, not raced.
+              exec 9> "$EXPORT_CACHE_DIR/.lock"
+              if command -v flock > /dev/null; then flock 9; else echo "::warning::flock is missing: the cache is not locked"; fi
+              echo "the export's cache: $target ($(du -sh "$target" | cut -f1) held)"
+            else
+              echo "::warning::the export's cache ($EXPORT_CACHE_DIR) is not a writable directory in this job (is the volume mounted at /cache?): downloading into the job's own disk"
+            fi
+          fi
           fetch() {
-            # Resumable: the Hub redirects to a signed CDN URL that each retry
-            # asks for again.
-            curl --fail --location --silent --show-error \
-              --retry 10 --retry-delay 15 --retry-all-errors --continue-at - \
-              "https://huggingface.co/$REPOSITORY/resolve/$REVISION/IQ2_XS/$1" -o "$dir/$1"
+            # Resumable and patient. The Hub's CDN cancels HTTP/2 streams (curl 92) and can
+            # stall, which `--retry 10` counts against one budget for a whole 39 GB file. Each
+            # attempt resumes where the file ended and asks the Hub again for a signed CDN URL;
+            # an attempt that moved the file forward costs nothing, twenty in a row that did
+            # not end the step.
+            name=$1; expected=$2; dest="$target/$name"; failures=0
+            while :; do
+              have=$(stat -c %s "$dest" 2>/dev/null || echo 0)
+              [ "$have" = "$expected" ] && return 0
+              curl --fail --location --silent --show-error --http1.1 \
+                --connect-timeout 30 --speed-limit 1000000 --speed-time 120 --continue-at - \
+                "https://huggingface.co/$REPOSITORY/resolve/$REVISION/IQ2_XS/$name" -o "$dest" && continue
+              after=$(stat -c %s "$dest" 2>/dev/null || echo 0)
+              if [ "$after" -gt "$have" ]; then failures=0; else failures=$((failures + 1)); fi
+              echo "$name: the transfer stopped at $after of $expected bytes (attempts without progress: $failures)" >&2
+              [ "$failures" -lt 20 ] || { echo "::error::$name: no progress after $failures attempts" >&2; return 1; }
+              sleep 15
+            done
           }
           start=$(date +%s)
-          fetch "$FIRST_FILE" &
+          fetch "$FIRST_FILE" "$FIRST_SIZE" &
           first=$!
-          fetch "$SECOND_FILE" &
+          fetch "$SECOND_FILE" "$SECOND_SIZE" &
           second=$!
           status=0
           wait "$first" || status=1
@@ -142,8 +188,21 @@ jobs:
           elapsed=$(( $(date +%s) - start ))
           echo "downloaded in $elapsed s"
           ls -l "$dir"
-          [ "$(stat -c %s "$dir/$FIRST_FILE")" = "$FIRST_SIZE" ] || { echo "::error::$FIRST_FILE has the wrong size"; exit 1; }
-          [ "$(stat -c %s "$dir/$SECOND_FILE")" = "$SECOND_SIZE" ] || { echo "::error::$SECOND_FILE has the wrong size"; exit 1; }
+          [ "$(stat -c %s "$target/$FIRST_FILE")" = "$FIRST_SIZE" ] || { echo "::error::$FIRST_FILE has the wrong size"; exit 1; }
+          [ "$(stat -c %s "$target/$SECOND_FILE")" = "$SECOND_SIZE" ] || { echo "::error::$SECOND_FILE has the wrong size"; exit 1; }
+          if [ "$target" != "$dir" ]; then
+            start=$(date +%s)
+            cp "$target/$FIRST_FILE" "$dir/" &
+            first=$!
+            cp "$target/$SECOND_FILE" "$dir/" &
+            second=$!
+            status=0
+            wait "$first" || status=1
+            wait "$second" || status=1
+            [ "$status" = 0 ] || { echo "::error::copying the export from the cache failed"; exit 1; }
+            echo "copied from the cache in $(( $(date +%s) - start )) s"
+            echo "MAGNETAR_QWEN4EXP_EXPORT_CACHE=$target" >> "$GITHUB_ENV"
+          fi
           echo "- download: $elapsed s for $(( (FIRST_SIZE + SECOND_SIZE) / 1000000000 )) GB" >> "$RUNNER_TEMP/download.md"
           echo "MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Verify the export's digests
@@ -155,8 +214,21 @@ jobs:
           ( sha256sum "$dir/$FIRST_FILE" | cut -d' ' -f1 > "$RUNNER_TEMP/first.sha256" ) &
           ( sha256sum "$dir/$SECOND_FILE" | cut -d' ' -f1 > "$RUNNER_TEMP/second.sha256" ) &
           wait
-          [ "$(cat "$RUNNER_TEMP/first.sha256")" = "$FIRST_SHA256" ] || { echo "::error::$FIRST_FILE sha256 mismatch"; exit 1; }
-          [ "$(cat "$RUNNER_TEMP/second.sha256")" = "$SECOND_SHA256" ] || { echo "::error::$SECOND_FILE sha256 mismatch"; exit 1; }
+          # A file that fails its digest is also dropped from the export's cache, so that the
+          # next run downloads it again instead of failing on it for good.
+          status=0
+          for check in "$FIRST_FILE:first:$FIRST_SHA256" "$SECOND_FILE:second:$SECOND_SHA256"; do
+            name=${check%%:*}; rest=${check#*:}; label=${rest%%:*}; expected=${rest#*:}
+            if [ "$(cat "$RUNNER_TEMP/$label.sha256")" != "$expected" ]; then
+              echo "::error::$name sha256 mismatch"
+              status=1
+              if [ -n "${MAGNETAR_QWEN4EXP_EXPORT_CACHE:-}" ]; then
+                rm -f "$MAGNETAR_QWEN4EXP_EXPORT_CACHE/$name"
+                echo "removed $name from the cache"
+              fi
+            fi
+          done
+          [ "$status" = 0 ] || exit 1
           echo "digests verified in $(( $(date +%s) - start )) s"
       - name: Qwen3.8-Flash-Next IQ2_XS on the optimized CPU Provider
         timeout-minutes: 180

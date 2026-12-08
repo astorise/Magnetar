@@ -31,7 +31,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Fetch the pinned Component repositories
-        run: tools/repositories.sh fetch components/qwen components/llama components/nemotron components/gemma components/kimi components/mistral components/deepseek components/glm components/olala components/kev components/laya components/modernbert components/smollm components/olmo
+        run: tools/repositories.sh fetch components/qwen components/llama components/nemotron components/gemma components/kimi components/mistral components/deepseek components/glm components/olala components/kev components/laya components/modernbert components/smollm components/olmo providers/qnn
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo data
@@ -61,7 +61,7 @@ jobs:
             echo "::endgroup::"
           done
       - name: Install wasm-tools
-        uses: taiki-e/install-action@2aae0d6271e87c1871bed2ace5a47bd6fb096d84 # wasm-tools
+        uses: taiki-e/install-action@535129b7a29482ee204792afa088ac24c32841b6 # wasm-tools
       - name: Build the SmolLM2 graph component
         shell: bash
         run: |
@@ -86,7 +86,7 @@ jobs:
           MAGNETAR_MODERNBERT_TEST_COMPONENT: ${{ runner.temp }}/modernbert.component.wasm
         run: cargo test --locked -p magnetar-runtime modernbert_component_graph_matches_pinned_transformers
       - name: Checkout SmolLM2 numerical test dependencies
-        run: tools/repositories.sh fetch providers/cpu providers/cuda loaders/huggingface loaders/gguf formats/gguf formats/safetensors
+        run: tools/repositories.sh fetch providers/cpu providers/cuda loaders/huggingface loaders/gguf formats/gguf formats/safetensors providers/qnn
       - name: Build activation-validated Qwen, Llama and DeepSeek components
         shell: bash
         run: |
@@ -240,7 +240,7 @@ jobs:
       - name: Build and test the WGPU Provider
         run: cargo test --locked --manifest-path providers/wgpu/Cargo.toml
       - name: Install cargo-deny
-        uses: taiki-e/install-action@f6da25a13783af6ff6b299403b7e00a9f5a68938 # cargo-deny
+        uses: taiki-e/install-action@b5943e8627bedc09bc7c26251a67519251c8f857 # cargo-deny
       # The root `deny` job above never sees this submodule (it checks out
       # without submodules by design, `externalize-runtime-extension-
       # modules`'s "zero compile-time dependency on any externalized

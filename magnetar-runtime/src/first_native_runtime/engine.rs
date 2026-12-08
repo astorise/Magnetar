@@ -103,6 +103,25 @@ pub(super) struct StepReplayState {
     /// Decode steps recorded for pooled store sets, which outlive their
     /// requests (`reuse-decode-captures-across-requests`).
     pub(super) pooled_decodes: Mutex<PooledDecodeRecordings>,
+    /// Decode programs (`compile-decode-programs-at-load`), by KV state key.
+    pub(super) program_enabled: std::sync::atomic::AtomicBool,
+    pub(super) programs: Mutex<BTreeMap<String, super::decode_program::ProgramSlot>>,
+    pub(super) program_stats: Mutex<DecodeProgramStats>,
+}
+
+/// What the decode programs did (`compile-decode-programs-at-load`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodeProgramStats {
+    /// Programs built from two consecutive per-node steps.
+    pub built: u64,
+    /// Steps a program replayed.
+    pub replayed: u64,
+    /// Requests whose steps did not make a program, each once.
+    pub declined: u64,
+    /// Programs a step could no longer replay.
+    pub invalidated: u64,
+    /// Why the latest request was declined.
+    pub last_decline: Option<String>,
 }
 
 /// A prefill recording's key: the prefill graph, its bucket length and the
@@ -207,6 +226,11 @@ impl Default for StepReplayState {
                     .unwrap_or(super::prefill_buckets::DEFAULT_PREFILL_INTERMEDIATE_BYTES),
             ),
             pooled_decodes: Mutex::default(),
+            program_enabled: std::sync::atomic::AtomicBool::new(
+                std::env::var("MAGNETAR_DECODE_PROGRAM").as_deref() != Ok("0"),
+            ),
+            programs: Mutex::default(),
+            program_stats: Mutex::default(),
         }
     }
 }
@@ -506,8 +530,50 @@ impl StepReplay {
             .map_or(0, |decodes| decodes.recorded.len())
     }
 
+    pub(crate) fn set_program_enabled(&self, enabled: bool) {
+        self.0.program_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(super) fn program_enabled(&self) -> bool {
+        self.0.program_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Takes a request's decode program slot, to put it back once the step
+    /// is done: a request that ends meanwhile leaves none behind.
+    pub(super) fn take_program(&self, key: &str) -> super::decode_program::ProgramSlot {
+        self.0
+            .programs
+            .lock()
+            .ok()
+            .and_then(|mut programs| programs.remove(key))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn put_program(&self, key: String, slot: super::decode_program::ProgramSlot) {
+        if let Ok(mut programs) = self.0.programs.lock() {
+            programs.insert(key, slot);
+        }
+    }
+
+    pub(crate) fn program_stats(&self) -> DecodeProgramStats {
+        self.0
+            .program_stats
+            .lock()
+            .map(|stats| stats.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn count_program(&self, count: impl FnOnce(&mut DecodeProgramStats)) {
+        if let Ok(mut stats) = self.0.program_stats.lock() {
+            count(&mut stats);
+        }
+    }
+
     /// Forgets a request, releasing its capture.
     pub(super) fn release(&self, key: &str) {
+        if let Ok(mut programs) = self.0.programs.lock() {
+            programs.remove(key);
+        }
         if let Ok(mut declined) = self.0.declined.lock() {
             declined.remove(key);
         }

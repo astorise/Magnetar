@@ -77,6 +77,7 @@ mod tests;
 mod chat_session;
 mod component_graphs;
 mod conformance_report;
+mod decode_program;
 mod dispatch;
 mod engine;
 mod executor;
