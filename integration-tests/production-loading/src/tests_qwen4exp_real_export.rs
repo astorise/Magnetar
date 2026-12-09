@@ -1425,6 +1425,19 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
         )
     } else {
         String::new()
+    } + &if stats.pool_hits + stats.pool_admitted + stats.pool_rereads + stats.pool_resident > 0 {
+        format!(
+            "; decode pool: {} matrices served from it, {} read into it, {} it could not take \
+             that an earlier miss had read, {} held ({:.2} GiB, {:.2} GiB page-locked)",
+            stats.pool_hits,
+            stats.pool_admitted,
+            stats.pool_rereads,
+            stats.pool_resident,
+            stats.pool_resident_bytes as f64 / (1u64 << 30) as f64,
+            stats.pool_allocated_bytes as f64 / (1u64 << 30) as f64,
+        )
+    } else {
+        String::new()
     } + &if stats.preloaded > 0 {
         format!(
             "; {} of the matrices loaded ahead of the router in {:.2} s of the host's wait for it, \
