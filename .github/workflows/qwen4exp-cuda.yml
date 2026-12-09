@@ -213,8 +213,14 @@ jobs:
           # downloaded into the job's own disk every time.
           # Only when the dispatch asks for it (`export_cache`): see the input.
           EXPORT_CACHE_DIR: ${{ (inputs.export_cache && (vars.MAGNETAR_EXPORT_CACHE_DIR || '/cache/magnetar-export')) || '' }}
+          # The two transfers run at once: unthrottled, the runner lost its connection to the
+          # server within a minute of starting them (three runs on 9 December: 48257553856,
+          # 48288122853 and 48329527284, "lost communication" with no log). Each is held to
+          # this rate, about what the earlier downloads averaged (572 to 968 s for the 68 GB).
+          DOWNLOAD_RATE: 50M
         run: |
           set -eu
+          echo "each transfer is limited to $DOWNLOAD_RATE a second"
           dir="$RUNNER_TEMP/qwen4exp-export"
           mkdir -p "$dir"
           target="$dir"
@@ -263,7 +269,7 @@ jobs:
             while :; do
               have=$(stat -c %s "$dest" 2>/dev/null || echo 0)
               [ "$have" = "$expected" ] && return 0
-              curl --fail --location --silent --show-error --http1.1 \
+              curl --fail --location --silent --show-error --http1.1 --limit-rate "$DOWNLOAD_RATE" \
                 --connect-timeout 30 --speed-limit 1000000 --speed-time 120 --continue-at - \
                 "https://huggingface.co/$REPOSITORY/resolve/$REVISION/IQ2_XS/$name" -o "$dest" && continue
               after=$(stat -c %s "$dest" 2>/dev/null || echo 0)
