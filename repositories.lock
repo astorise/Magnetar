@@ -21,7 +21,7 @@ components/qwen https://github.com/astorise/Magnetar-component-Qwen abce518c7a1a
 components/smollm https://github.com/astorise/Magnetar-component-SmolLM b60566030fd5a13b2780256dc310e1d81c6630c3
 formats/gguf https://github.com/astorise/Magnetar-format-GGUF 122dff504620f297bdab7fc03d33ed90e303640a
 formats/safetensors https://github.com/astorise/Magnetar-format-safetensors e089e35223d308d7e93eba81164ac032a631effb
-loaders/gguf https://github.com/astorise/Magnetar-loader-GGUF 124de4f90b295e2c781aae85399dbe53cb591201
+loaders/gguf https://github.com/astorise/Magnetar-loader-GGUF d56664005cb31bbfd23b425a1272c0e90dfdad2f
 loaders/huggingface https://github.com/astorise/Magnetar-loader-HuggingFace 6be237afc864f58c1a236c72dbaa7ac645f0667b
 providers/cpu https://github.com/astorise/Magnetar-provider-CPU 37fcb81ab01c9349b124648fa75e99ae41ec1508
 providers/cuda https://github.com/astorise/Magnetar-provider-CUDA 3fa778e47802c6bd625892d062a49ad41e5b7c83
