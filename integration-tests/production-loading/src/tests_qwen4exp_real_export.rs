@@ -785,6 +785,12 @@ fn token_count(tokenizer: &dyn Tokenizer, text: &str) -> usize {
 /// A text of at least `tokens` tokens: sentences on varied subjects, so the
 /// router does not see one phrase 300 times.
 fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
+    prompt_shifted(tokenizer, tokens, 0)
+}
+
+/// [`prompt_of`], starting `shift` sentences in (and taking them in the reverse order when the
+/// shift is odd): another text of the same size and subjects, so another routing.
+fn prompt_shifted(tokenizer: &dyn Tokenizer, tokens: usize, shift: usize) -> String {
     const SENTENCES: [&str; 12] = [
         "The harbour town sits where a cold river meets the sea, and its fishing boats leave before dawn.",
         "A compiler turns text into a tree, the tree into a simpler tree, and that tree into instructions.",
@@ -802,7 +808,12 @@ fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
     let mut text = String::new();
     let mut index = 0;
     while token_count(tokenizer, &text) < tokens {
-        text.push_str(SENTENCES[index % SENTENCES.len()]);
+        let at = if shift % 2 == 1 {
+            SENTENCES.len() - 1 - (index + shift) % SENTENCES.len()
+        } else {
+            (index + shift) % SENTENCES.len()
+        };
+        text.push_str(SENTENCES[at]);
         text.push(' ');
         index += 1;
     }
@@ -853,7 +864,7 @@ fn strata_protocol(
     let short = prompt_of(tokenizer, 46);
     // A job's prefill options (the experts' preload, the readers of a prompt's reads, the mixers'
     // int8 projections), set before it runs; `None` leaves them as the environment has them.
-    type Options = Option<(bool, usize, bool)>;
+    type Options = Option<(bool, usize, bool, u64)>;
     let mut jobs: Vec<(&'static str, String, usize, &'static str, Options)> = vec![
         (
             "short question, run 1",
@@ -879,7 +890,10 @@ fn strata_protocol(
     // of them): a comma-separated list, each variant a `+`-joined list of `preload` (the layer's
     // experts loaded while the host waits for the router) and `readersN` (N threads for the
     // reads of a prompt, none for the Provider's default) and `int8` (the mixers' packed
-    // projections read as int8 codes on the Tensor Cores). `base` is none of them.
+    // projections read as int8 codes on the Tensor Cores) and `tierN` (N GiB of page-locked host
+    // memory keeping the first expert tables a prompt reads) and `other` (a different text of
+    // the same size, so another routing: what the tier holds of it is what a second prompt
+    // finds). `base` is none of them.
     let variants: Vec<(String, Options)> = std::env::var("MAGNETAR_QWEN4EXP_LONG_VARIANTS")
         .ok()
         .map(|list| {
@@ -892,9 +906,18 @@ fn strata_protocol(
                         .iter()
                         .find_map(|part| part.strip_prefix("readers")?.parse::<usize>().ok())
                         .unwrap_or(0);
+                    let tier_gib = parts
+                        .iter()
+                        .find_map(|part| part.strip_prefix("tier")?.parse::<u64>().ok())
+                        .unwrap_or(0);
                     (
                         name.to_string(),
-                        Some((parts.contains(&"preload"), readers, parts.contains(&"int8"))),
+                        Some((
+                            parts.contains(&"preload"),
+                            readers,
+                            parts.contains(&"int8"),
+                            tier_gib,
+                        )),
                     )
                 })
                 .collect()
@@ -909,8 +932,14 @@ fn strata_protocol(
     let mut long_reference: Option<(Vec<f32>, Vec<u32>)> = None;
     if long {
         let prompt = prompt_of(tokenizer, 4_019);
+        let other = prompt_shifted(tokenizer, 4_019, 5);
         for run in 1..=long_runs {
             for (name, options) in &variants {
+                let text = if name.split('+').any(|part| part.trim() == "other") {
+                    &other
+                } else {
+                    &prompt
+                };
                 let title: &'static str = match (long_runs, name.is_empty()) {
                     (1, true) => "prompt of about 4K tokens",
                     (_, true) => {
@@ -920,14 +949,15 @@ fn strata_protocol(
                         format!("prompt of about 4K tokens, run {run} [{name}]").into_boxed_str(),
                     ),
                 };
-                jobs.push((title, prompt.clone(), 1, "353 tok/s prefill", *options));
+                jobs.push((title, text.clone(), 1, "353 tok/s prefill", *options));
             }
         }
     }
     for (title, prompt, max_tokens, strata, options) in jobs {
-        if let Some((preload, readers, int8)) = options {
+        if let Some((preload, readers, int8, tier_gib)) = options {
             magnetar_provider_cuda::kernels::set_prefill_options(Some(preload), Some(readers));
             magnetar_provider_cuda::kernels::set_int8_projections(Some(int8));
+            magnetar_provider_cuda::kernels::set_host_tier_mib(Some(tier_gib << 10));
         }
         let prompt = &prompt;
         let tokens = token_count(tokenizer, prompt);
@@ -976,7 +1006,9 @@ fn strata_protocol(
                 .map(|(_, rest)| rest.trim_end_matches(']').to_string())
                 .unwrap_or_default();
             long_seconds.push((variant, tokens, first));
-            if let Some(logits) = pass.logits.first() {
+            if title.contains("other") {
+                // Another text: its logits have nothing to be compared with.
+            } else if let Some(logits) = pass.logits.first() {
                 match &long_reference {
                     None => long_reference = Some((logits.clone(), pass.generated.clone())),
                     Some((reference, generated)) => {
@@ -1381,7 +1413,19 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
         stats.file_seconds,
         stats.upload_seconds,
         stats.launch_seconds
-    ) + &if stats.preloaded > 0 {
+    ) + &if stats.tier_hits + stats.tier_admitted + stats.tier_resident > 0 {
+        format!(
+            "; host tier: {} matrices served from it, {} read into it, {} held ({:.2} GiB, \
+             {:.2} GiB page-locked)",
+            stats.tier_hits,
+            stats.tier_admitted,
+            stats.tier_resident,
+            stats.tier_resident_bytes as f64 / (1u64 << 30) as f64,
+            stats.tier_allocated_bytes as f64 / (1u64 << 30) as f64,
+        )
+    } else {
+        String::new()
+    } + &if stats.preloaded > 0 {
         format!(
             "; {} of the matrices loaded ahead of the router in {:.2} s of the host's wait for it, \
              and the node waited a further {:.2} s for them",
