@@ -851,15 +851,19 @@ fn strata_protocol(
     );
     let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: | --- |");
     let short = prompt_of(tokenizer, 46);
-    let mut jobs = vec![
+    // A job's prefill options (the experts' preload, the readers of a prompt's reads, the mixers'
+    // int8 projections), set before it runs; `None` leaves them as the environment has them.
+    type Options = Option<(bool, usize, bool)>;
+    let mut jobs: Vec<(&'static str, String, usize, &'static str, Options)> = vec![
         (
             "short question, run 1",
             short.clone(),
             100,
             "23.3 tok/s, 1.15 s",
+            None,
         ),
-        ("short question, run 2", short.clone(), 100, ""),
-        ("short question, run 3", short, 100, ""),
+        ("short question, run 2", short.clone(), 100, "", None),
+        ("short question, run 3", short, 100, "", None),
     ];
     // The prompt of about 4K tokens, `MAGNETAR_QWEN4EXP_LONG_RUNS` times (one by default):
     // Strata's protocol takes the median of three after a warm-up, its caches kept as
@@ -869,19 +873,62 @@ fn strata_protocol(
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|runs| *runs > 0)
         .unwrap_or(1);
-    let mut long_seconds: Vec<(usize, f64)> = Vec::new();
+    // `MAGNETAR_QWEN4EXP_LONG_VARIANTS` runs the prompt in turn with each of several settings of
+    // the prefill's host side, in the same process and over the same drive (the runs of a
+    // variant are not alone in a job, where the storage varies by a factor of two between two
+    // of them): a comma-separated list, each variant a `+`-joined list of `preload` (the layer's
+    // experts loaded while the host waits for the router) and `readersN` (N threads for the
+    // reads of a prompt, none for the Provider's default) and `int8` (the mixers' packed
+    // projections read as int8 codes on the Tensor Cores). `base` is none of them.
+    let variants: Vec<(String, Options)> = std::env::var("MAGNETAR_QWEN4EXP_LONG_VARIANTS")
+        .ok()
+        .map(|list| {
+            list.split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| {
+                    let parts: Vec<&str> = name.split('+').map(str::trim).collect();
+                    let readers = parts
+                        .iter()
+                        .find_map(|part| part.strip_prefix("readers")?.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    (
+                        name.to_string(),
+                        Some((parts.contains(&"preload"), readers, parts.contains(&"int8"))),
+                    )
+                })
+                .collect()
+        })
+        .filter(|variants: &Vec<(String, Options)>| !variants.is_empty())
+        .unwrap_or_else(|| vec![(String::new(), None)]);
+    let mut long_seconds: Vec<(String, usize, f64)> = Vec::new();
+    // The first long run's prefill logits and token: the other runs, whatever their variant, are
+    // compared with them (the preload and the readers change when and how the experts reach the
+    // Device, not the arithmetic, so their values are expected to be the same bit for bit; the
+    // int8 projections round the activations to 8 bits, so theirs differ by that rounding).
+    let mut long_reference: Option<(Vec<f32>, Vec<u32>)> = None;
     if long {
         let prompt = prompt_of(tokenizer, 4_019);
         for run in 1..=long_runs {
-            let title: &'static str = if long_runs == 1 {
-                "prompt of about 4K tokens"
-            } else {
-                Box::leak(format!("prompt of about 4K tokens, run {run}").into_boxed_str())
-            };
-            jobs.push((title, prompt.clone(), 1, "353 tok/s prefill"));
+            for (name, options) in &variants {
+                let title: &'static str = match (long_runs, name.is_empty()) {
+                    (1, true) => "prompt of about 4K tokens",
+                    (_, true) => {
+                        Box::leak(format!("prompt of about 4K tokens, run {run}").into_boxed_str())
+                    }
+                    (_, false) => Box::leak(
+                        format!("prompt of about 4K tokens, run {run} [{name}]").into_boxed_str(),
+                    ),
+                };
+                jobs.push((title, prompt.clone(), 1, "353 tok/s prefill", *options));
+            }
         }
     }
-    for (title, prompt, max_tokens, strata) in jobs {
+    for (title, prompt, max_tokens, strata, options) in jobs {
+        if let Some((preload, readers, int8)) = options {
+            magnetar_provider_cuda::kernels::set_prefill_options(Some(preload), Some(readers));
+            magnetar_provider_cuda::kernels::set_int8_projections(Some(int8));
+        }
         let prompt = &prompt;
         let tokens = token_count(tokenizer, prompt);
         (rig.reset)();
@@ -924,7 +971,39 @@ fn strata_protocol(
         }
         let first = pass.steps[0].seconds;
         if title.starts_with("prompt of about 4K tokens") {
-            long_seconds.push((tokens, first));
+            let variant = title
+                .split_once(" [")
+                .map(|(_, rest)| rest.trim_end_matches(']').to_string())
+                .unwrap_or_default();
+            long_seconds.push((variant, tokens, first));
+            if let Some(logits) = pass.logits.first() {
+                match &long_reference {
+                    None => long_reference = Some((logits.clone(), pass.generated.clone())),
+                    Some((reference, generated)) => {
+                        let apart = logits
+                            .iter()
+                            .zip(reference)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0_f32, f32::max);
+                        let rms = |values: &mut dyn Iterator<Item = f32>| {
+                            let (sum, count) = values
+                                .fold((0.0_f64, 0_usize), |(sum, count), value| {
+                                    (sum + f64::from(value).powi(2), count + 1)
+                                });
+                            (sum / count.max(1) as f64).sqrt()
+                        };
+                        let difference = rms(&mut logits.iter().zip(reference).map(|(a, b)| a - b));
+                        let scale = rms(&mut reference.iter().copied());
+                        let _ = writeln!(
+                            report,
+                            "\n  {title}: the prefill's logits differ from the first long run's by \
+                             at most {apart:e} (rms {difference:e} of the logits' rms {scale:e}); \
+                             the token {:?} (the first run's {:?}).",
+                            pass.generated, generated
+                        );
+                    }
+                }
+            }
         }
         let decode = median_decode(&pass);
         let _ = writeln!(
@@ -1004,19 +1083,43 @@ fn strata_protocol(
         write_kernel_timings(report, &(rig.timings)(), pass.steps.len());
         write_report(report);
     }
-    if long_seconds.len() > 1 {
-        let mut times: Vec<f64> = long_seconds.iter().map(|(_, seconds)| *seconds).collect();
+    // The median of each variant's runs (of all of them when there are no variants).
+    let mut names: Vec<&str> = Vec::new();
+    for (name, _, _) in &long_seconds {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    for name in names {
+        let mut times: Vec<f64> = long_seconds
+            .iter()
+            .filter(|(variant, _, _)| variant == name)
+            .map(|(_, _, seconds)| *seconds)
+            .collect();
+        if times.len() < 2 {
+            continue;
+        }
         times.sort_by(f64::total_cmp);
         let median = times[times.len() / 2];
-        let tokens = long_seconds[0].0;
+        let tokens = long_seconds[0].1;
         let _ = writeln!(
             report,
-            "\nThe prompt of about 4K tokens, median of {} runs: {median:.2} s ({:.0} tokens/s; Strata 353).",
+            "\nThe prompt of about 4K tokens{}, median of {} runs: {median:.2} s ({:.0} tokens/s; \
+             Strata 353), from {:.2} to {:.2} s.",
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(" [{name}]")
+            },
             times.len(),
-            tokens as f64 / median
+            tokens as f64 / median,
+            times[0],
+            times[times.len() - 1],
         );
         write_report(report);
     }
+    // The next jobs of the process start from the environment's settings again.
+    magnetar_provider_cuda::kernels::reset_prefill_options();
 }
 
 /// The experts' reads of a decode step by how long each took, from the counts at the end of
@@ -1278,7 +1381,15 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
         stats.file_seconds,
         stats.upload_seconds,
         stats.launch_seconds
-    )
+    ) + &if stats.preloaded > 0 {
+        format!(
+            "; {} of the matrices loaded ahead of the router in {:.2} s of the host's wait for it, \
+             and the node waited a further {:.2} s for them",
+            stats.preloaded, stats.preload_seconds, stats.preload_late_seconds
+        )
+    } else {
+        String::new()
+    }
 }
 
 /// The export on the CUDA Provider (`support-qwen38-flash-next` task 4.2):
