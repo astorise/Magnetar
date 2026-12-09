@@ -46,6 +46,11 @@ on:
         required: false
         type: boolean
         default: false
+      expert_trace:
+        description: Record the one-GPU steps' expert-arena lookups (expert-trace.txt in the report), to replay cache policies offline.
+        required: false
+        type: boolean
+        default: false
       export_cache:
         description: Download the export into the runner's volume (/cache) and copy it to the job's disk. Off by default - the copy took 855 s at 80 MB/s after a 572 s download (run 48162809213), longer than the 10 to 16 minutes of a direct download.
         required: false
@@ -472,12 +477,16 @@ jobs:
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+          EXPERT_TRACE: ${{ inputs.expert_trace }}
         shell: bash
         run: |
           set -o pipefail
           report="$RUNNER_TEMP/qwen4exp-report"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          if [ "$EXPERT_TRACE" = true ]; then
+            export MAGNETAR_CUDA_EXPERT_TRACE="$report/expert-trace.txt"
+          fi
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
           free -g | tee "$report/memory-before.txt"
           echo "memory limit of the container (cgroup): $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo none)" | tee -a "$report/memory-before.txt"
