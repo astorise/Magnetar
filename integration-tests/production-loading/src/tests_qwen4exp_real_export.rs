@@ -1178,7 +1178,7 @@ fn strata_protocol(
             );
             let stall = |now: Option<(u64, u64)>, before: Option<(u64, u64)>| match (now, before) {
                 (Some(now), Some(before)) => format!(
-                    "{:.0} ms ({:.0} ms with no task running)",
+                    "{:.0} ms ({:.0} ms with every task stalled)",
                     now.0.saturating_sub(before.0) as f64 / 1e3,
                     now.1.saturating_sub(before.1) as f64 / 1e3
                 ),
