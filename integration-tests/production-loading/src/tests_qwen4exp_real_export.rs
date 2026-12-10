@@ -1060,6 +1060,10 @@ fn strata_protocol(
         })
         .filter(|variants: &Vec<(String, Options)>| !variants.is_empty())
         .unwrap_or_else(|| vec![(String::new(), None)]);
+    // The rows from which a matmul takes the tile Kernels, for the sweep's prompts that set one
+    // (`MAGNETAR_QWEN4EXP_SWEEP_TILE`); every other job runs on the Provider's own.
+    let mut tile_rows: std::collections::HashMap<&'static str, u64> =
+        std::collections::HashMap::new();
     let mut long_seconds: Vec<(String, usize, f64)> = Vec::new();
     // The first long run's prefill logits and token: the other runs, whatever their variant, are
     // compared with them (the preload and the readers change when and how the experts reach the
@@ -1116,32 +1120,64 @@ fn strata_protocol(
             .and_then(|count| count.trim().parse().ok())
             .filter(|count| *count > 0)
             .unwrap_or(1);
+        // `MAGNETAR_QWEN4EXP_SWEEP_TILE` (rows, comma-separated): each size also at each of these
+        // values of the row count from which a matmul takes the tile Kernels (64 by default),
+        // each with its own text: what a prompt of 66 tokens pays for being over it.
+        let tiles: Vec<Option<u64>> = std::env::var("MAGNETAR_QWEN4EXP_SWEEP_TILE")
+            .ok()
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|rows| rows.trim().parse().ok())
+                    .filter(|rows| *rows > 0)
+                    .map(Some)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|tiles| !tiles.is_empty())
+            .unwrap_or_else(|| vec![None]);
         for (index, size) in sizes.iter().enumerate() {
             for turn in 0..modes.len() {
                 let at = (index + turn) % modes.len();
                 let mode = modes[at];
-                let text = prompt_shifted(tokenizer, *size, 2 * (at + 1));
-                for asking in 1..=repeat {
-                    let title: &'static str = Box::leak(
-                        if repeat > 1 {
-                            format!("prompt of about {size} tokens [la_{mode}], asking {asking}")
-                        } else {
-                            format!("prompt of about {size} tokens [la_{mode}]")
-                        }
-                        .into_boxed_str(),
+                for (which, tile) in tiles.iter().enumerate() {
+                    let text = prompt_shifted(
+                        tokenizer,
+                        *size,
+                        2 * (at * tiles.len() + (which + index) % tiles.len() + 1),
                     );
-                    jobs.push((
-                        title,
-                        text.clone(),
-                        1,
-                        "",
-                        Some((false, 0, false, 0, look_ahead_named(mode))),
-                    ));
+                    let tile_label = tile
+                        .map(|rows| format!(" [tile {rows}]"))
+                        .unwrap_or_default();
+                    for asking in 1..=repeat {
+                        let title: &'static str = Box::leak(
+                            if repeat > 1 {
+                                format!(
+                                    "prompt of about {size} tokens [la_{mode}]{tile_label}, asking {asking}"
+                                )
+                            } else {
+                                format!("prompt of about {size} tokens [la_{mode}]{tile_label}")
+                            }
+                            .into_boxed_str(),
+                        );
+                        if let Some(rows) = tile {
+                            tile_rows.insert(title, *rows);
+                        }
+                        jobs.push((
+                            title,
+                            text.clone(),
+                            1,
+                            "",
+                            Some((false, 0, false, 0, look_ahead_named(mode))),
+                        ));
+                    }
                 }
             }
         }
     }
     for (title, prompt, max_tokens, strata, options) in jobs {
+        // Some(0) hands the threshold back to the Provider's own (64 rows, or the environment's).
+        magnetar_provider_cuda::kernels::set_matmul_tile_min_rows(Some(
+            tile_rows.get(title).copied().unwrap_or(0),
+        ));
         if let Some((preload, readers, int8, tier_gib, look_ahead)) = options {
             magnetar_provider_cuda::kernels::set_look_ahead(look_ahead);
             magnetar_provider_cuda::kernels::set_prefill_options(Some(preload), Some(readers));
