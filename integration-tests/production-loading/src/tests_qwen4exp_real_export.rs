@@ -820,6 +820,19 @@ fn prompt_shifted(tokenizer: &dyn Tokenizer, tokens: usize, shift: usize) -> Str
     text
 }
 
+/// [`prompt_shifted`] cut back, a word at a time, to at most `tokens` tokens: a text of that
+/// size to within a word, where the sentences it is made of overshoot by up to a sentence.
+fn prompt_exact(tokenizer: &dyn Tokenizer, tokens: usize, shift: usize) -> String {
+    let mut text = prompt_shifted(tokenizer, tokens, shift);
+    while token_count(tokenizer, &text) > tokens {
+        match text.trim_end().rsplit_once(' ') {
+            Some((head, _)) => text = head.to_string(),
+            None => break,
+        }
+    }
+    text
+}
+
 /// The look-ahead mode a name stands for (`always`, `adaptive`, `off`).
 fn look_ahead_named(name: &str) -> Option<magnetar_provider_cuda::kernels::LookAhead> {
     use magnetar_provider_cuda::kernels::LookAhead;
@@ -968,11 +981,29 @@ fn strata_protocol(
     let mut jobs: Vec<(&'static str, String, usize, &'static str, Options)> = if three_questions {
         // Sentences 0-2, 4-6 and 8-10 of the text: three texts of the same size with no sentence
         // in common, hence three routings.
-        let questions = [
-            prompt_shifted(tokenizer, 46, 0),
-            prompt_shifted(tokenizer, 46, 4),
-            prompt_shifted(tokenizer, 46, 8),
-        ];
+        // `MAGNETAR_QWEN4EXP_QUESTION_SIZES` (three sizes in tokens, comma-separated) cuts each
+        // question to that size, as Strata's three are 51, 43 and 46 tokens: the sentences
+        // alone make ours 60, 60 and 66, and a prompt over 64 tokens takes other Kernels.
+        let sizes: Option<Vec<usize>> = std::env::var("MAGNETAR_QWEN4EXP_QUESTION_SIZES")
+            .ok()
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|size| size.trim().parse().ok())
+                    .collect::<Vec<usize>>()
+            })
+            .filter(|sizes| sizes.len() == 3 && sizes.iter().all(|size| *size > 0));
+        let questions = match &sizes {
+            Some(sizes) => [
+                prompt_exact(tokenizer, sizes[0], 0),
+                prompt_exact(tokenizer, sizes[1], 4),
+                prompt_exact(tokenizer, sizes[2], 8),
+            ],
+            None => [
+                prompt_shifted(tokenizer, 46, 0),
+                prompt_shifted(tokenizer, 46, 4),
+                prompt_shifted(tokenizer, 46, 8),
+            ],
+        };
         // `MAGNETAR_QWEN4EXP_QUESTION_TOKENS` is how many tokens each question asks for (100, as
         // Strata's protocol does): at 1 a pass is the prefill alone, and the kernel and node
         // tables printed after it are the first token's.
