@@ -1060,9 +1060,13 @@ fn strata_protocol(
         })
         .filter(|variants: &Vec<(String, Options)>| !variants.is_empty())
         .unwrap_or_else(|| vec![(String::new(), None)]);
-    // The rows from which a matmul takes the tile Kernels, for the sweep's prompts that set one
-    // (`MAGNETAR_QWEN4EXP_SWEEP_TILE`); every other job runs on the Provider's own.
-    let mut tile_rows: std::collections::HashMap<&'static str, u64> =
+    // The rows up to which a matmul reads a packed weight as it is, for the sweep's prompts that
+    // set one (`MAGNETAR_QWEN4EXP_SWEEP_PACKED`); every other job runs on the Provider's own.
+    let mut packed_rows: std::collections::HashMap<&'static str, u64> =
+        std::collections::HashMap::new();
+    // The prefill logits and token of the first prompt of each text of the sweep that set one:
+    // the same text under another setting is compared with them.
+    let mut packed_reference: std::collections::HashMap<String, (Vec<f32>, Vec<u32>)> =
         std::collections::HashMap::new();
     let mut long_seconds: Vec<(String, usize, f64)> = Vec::new();
     // The first long run's prefill logits and token: the other runs, whatever their variant, are
@@ -1120,10 +1124,12 @@ fn strata_protocol(
             .and_then(|count| count.trim().parse().ok())
             .filter(|count| *count > 0)
             .unwrap_or(1);
-        // `MAGNETAR_QWEN4EXP_SWEEP_TILE` (rows, comma-separated): each size also at each of these
-        // values of the row count from which a matmul takes the tile Kernels (64 by default),
-        // each with its own text: what a prompt of 66 tokens pays for being over it.
-        let tiles: Vec<Option<u64>> = std::env::var("MAGNETAR_QWEN4EXP_SWEEP_TILE")
+        // `MAGNETAR_QWEN4EXP_SWEEP_PACKED` (rows, comma-separated): each size also at each of these
+        // values of the row count up to which a matmul reads a packed weight as it is (64 by
+        // default; over it the weight is dequantized to f32 for the call). The values of a size
+        // share its text, whose prefill logits the later ones are compared with, and take it in
+        // an order that rotates from one size to the next.
+        let packed: Vec<Option<u64>> = std::env::var("MAGNETAR_QWEN4EXP_SWEEP_PACKED")
             .ok()
             .map(|list| {
                 list.split(',')
@@ -1132,34 +1138,31 @@ fn strata_protocol(
                     .map(Some)
                     .collect::<Vec<_>>()
             })
-            .filter(|tiles| !tiles.is_empty())
+            .filter(|values| !values.is_empty())
             .unwrap_or_else(|| vec![None]);
         for (index, size) in sizes.iter().enumerate() {
             for turn in 0..modes.len() {
                 let at = (index + turn) % modes.len();
                 let mode = modes[at];
-                for (which, tile) in tiles.iter().enumerate() {
-                    let text = prompt_shifted(
-                        tokenizer,
-                        *size,
-                        2 * (at * tiles.len() + (which + index) % tiles.len() + 1),
-                    );
-                    let tile_label = tile
-                        .map(|rows| format!(" [tile {rows}]"))
+                let text = prompt_shifted(tokenizer, *size, 2 * (at + 1));
+                for step in 0..packed.len() {
+                    let rows = packed[(step + index) % packed.len()];
+                    let label = rows
+                        .map(|rows| format!(" [packed {rows}]"))
                         .unwrap_or_default();
                     for asking in 1..=repeat {
                         let title: &'static str = Box::leak(
                             if repeat > 1 {
                                 format!(
-                                    "prompt of about {size} tokens [la_{mode}]{tile_label}, asking {asking}"
+                                    "prompt of about {size} tokens [la_{mode}]{label}, asking {asking}"
                                 )
                             } else {
-                                format!("prompt of about {size} tokens [la_{mode}]{tile_label}")
+                                format!("prompt of about {size} tokens [la_{mode}]{label}")
                             }
                             .into_boxed_str(),
                         );
-                        if let Some(rows) = tile {
-                            tile_rows.insert(title, *rows);
+                        if let Some(rows) = rows {
+                            packed_rows.insert(title, rows);
                         }
                         jobs.push((
                             title,
@@ -1174,9 +1177,9 @@ fn strata_protocol(
         }
     }
     for (title, prompt, max_tokens, strata, options) in jobs {
-        // Some(0) hands the threshold back to the Provider's own (64 rows, or the environment's).
-        magnetar_provider_cuda::kernels::set_matmul_tile_min_rows(Some(
-            tile_rows.get(title).copied().unwrap_or(0),
+        // Some(0) hands the limit back to the Provider's own (64 rows, or the environment's).
+        magnetar_provider_cuda::kernels::set_packed_matmul_max_rows(Some(
+            packed_rows.get(title).copied().unwrap_or(0),
         ));
         if let Some((preload, readers, int8, tier_gib, look_ahead)) = options {
             magnetar_provider_cuda::kernels::set_look_ahead(look_ahead);
@@ -1291,6 +1294,39 @@ fn strata_protocol(
                             pass.generated, generated
                         );
                     }
+                }
+            }
+        }
+        if title.contains(" [packed ")
+            && let Some(logits) = pass.logits.first()
+        {
+            match packed_reference.get(prompt) {
+                None => {
+                    packed_reference
+                        .insert(prompt.clone(), (logits.clone(), pass.generated.clone()));
+                }
+                Some((reference, generated)) => {
+                    let apart = logits
+                        .iter()
+                        .zip(reference)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    let rms = |values: &mut dyn Iterator<Item = f32>| {
+                        let (sum, count) = values
+                            .fold((0.0_f64, 0_usize), |(sum, count), value| {
+                                (sum + f64::from(value).powi(2), count + 1)
+                            });
+                        (sum / count.max(1) as f64).sqrt()
+                    };
+                    let difference = rms(&mut logits.iter().zip(reference).map(|(a, b)| a - b));
+                    let scale = rms(&mut reference.iter().copied());
+                    let _ = writeln!(
+                        report,
+                        "\n  {title}: the prefill's logits differ from the first setting's of the same text by \
+                             at most {apart:e} (rms {difference:e} of the logits' rms {scale:e}); \
+                             the token {:?} (the first setting's {:?}).",
+                        pass.generated, generated
+                    );
                 }
             }
         }
