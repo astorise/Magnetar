@@ -973,6 +973,14 @@ fn strata_protocol(
             prompt_shifted(tokenizer, 46, 4),
             prompt_shifted(tokenizer, 46, 8),
         ];
+        // `MAGNETAR_QWEN4EXP_QUESTION_TOKENS` is how many tokens each question asks for (100, as
+        // Strata's protocol does): at 1 a pass is the prefill alone, and the kernel and node
+        // tables printed after it are the first token's.
+        let asked: usize = std::env::var("MAGNETAR_QWEN4EXP_QUESTION_TOKENS")
+            .ok()
+            .and_then(|count| count.trim().parse().ok())
+            .filter(|count| *count > 0)
+            .unwrap_or(100);
         let mut jobs = Vec::new();
         for run in 1..=3usize {
             for (number, text) in questions.iter().enumerate() {
@@ -983,7 +991,7 @@ fn strata_protocol(
                 } else {
                     ""
                 };
-                jobs.push((title, text.clone(), 100, strata, None));
+                jobs.push((title, text.clone(), asked, strata, None));
             }
         }
         jobs
