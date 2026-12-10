@@ -52,7 +52,7 @@ on:
         type: boolean
         default: false
       expert_trace:
-        description: Record the one-GPU steps' expert-arena lookups (expert-trace.txt in the report), to replay cache policies offline.
+        description: Record the one-GPU steps' expert-arena lookups (expert-trace.txt in the report of the questions, long3/expert-trace.txt in the one of the 4K prompts), to replay cache policies offline.
         required: false
         type: boolean
         default: false
@@ -625,12 +625,18 @@ jobs:
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+          EXPERT_TRACE: ${{ inputs.expert_trace }}
         shell: bash
         run: |
           set -o pipefail
           report="$RUNNER_TEMP/qwen4exp-report/long3"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          # The questions and then the three 4K prompts, in one process: the trace of the 4K
+          # prompts, next to the trace of the first step's questions.
+          if [ "$EXPERT_TRACE" = true ]; then
+            export MAGNETAR_CUDA_EXPERT_TRACE="$report/expert-trace.txt"
+          fi
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
