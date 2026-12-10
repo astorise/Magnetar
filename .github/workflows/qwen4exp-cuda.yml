@@ -218,13 +218,23 @@ jobs:
           # downloaded into the job's own disk every time.
           # Only when the dispatch asks for it (`export_cache`): see the input.
           EXPORT_CACHE_DIR: ${{ (inputs.export_cache && (vars.MAGNETAR_EXPORT_CACHE_DIR || '/cache/magnetar-export')) || '' }}
-          # The two transfers run at once: unthrottled, the runner lost its connection to the
-          # server within a minute of starting them (three runs on 9 December: 48257553856,
-          # 48288122853 and 48329527284, "lost communication" with no log). Each is held to
-          # this rate, about what the earlier downloads averaged (572 to 968 s for the 68 GB).
+          # Each of the two transfers is held to this rate, about what the earlier downloads
+          # averaged (572 to 968 s for the 68 GB). It is not a fix for the lost runners of 9
+          # December (runs 48257553856, 48288122853, 48329527284, 48417137637 and 48422797177,
+          # "lost communication" with no log): the node's logs show Talos's OOM controller
+          # sending SIGKILL to the BestEffort runner pod at a memory peak of the job, and two
+          # of those runs were limited to this rate. The cure is the pods' quality of service
+          # (runner Guaranteed) and a job memory limit under the node's memory; the readings
+          # below (`memory_report`) say what the job itself takes.
           DOWNLOAD_RATE: 50M
         run: |
           set -eu
+          memory_report() {
+            echo "memory ($1): peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, now $(cat /sys/fs/cgroup/memory.current 2>/dev/null || echo n/a), limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a); events: $(tr '\n' ' ' 2>/dev/null < /sys/fs/cgroup/memory.events || echo n/a)"
+            grep -E '^(anon|file|file_dirty|file_writeback|shmem) ' /sys/fs/cgroup/memory.stat 2>/dev/null | tr '\n' ' ' || true
+            echo
+          }
+          memory_report "before the download"
           echo "each transfer is limited to $DOWNLOAD_RATE a second"
           dir="$RUNNER_TEMP/qwen4exp-export"
           mkdir -p "$dir"
@@ -294,6 +304,7 @@ jobs:
           wait "$second" || status=1
           [ "$status" = 0 ] || { echo "::error::a download failed"; exit 1; }
           echo "downloaded in $(( $(date +%s) - start )) s"
+          memory_report "after the download"
           [ "$(stat -c %s "$target/$FIRST_FILE")" = "$FIRST_SIZE" ] || { echo "::error::$FIRST_FILE has the wrong size"; exit 1; }
           [ "$(stat -c %s "$target/$SECOND_FILE")" = "$SECOND_SIZE" ] || { echo "::error::$SECOND_FILE has the wrong size"; exit 1; }
           if [ "$target" != "$dir" ]; then
@@ -493,6 +504,13 @@ jobs:
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
+          # What the job took of its memory limit (the cgroup's peak, its page cache and its
+          # anonymous memory, and whether the kernel killed anything in it).
+          {
+            echo "memory of the job after the real export: peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
+            cat /sys/fs/cgroup/memory.events 2>/dev/null || true
+            grep -E '^(anon|file|file_dirty|file_writeback|shmem) ' /sys/fs/cgroup/memory.stat 2>/dev/null || true
+          } | tee "$report/memory-after.txt"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Qwen3.8-Flash-Next IQ2_XS on both GPUs
         # The same passes with the layers split across the two GPUs
