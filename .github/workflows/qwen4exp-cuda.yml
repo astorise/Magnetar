@@ -46,6 +46,11 @@ on:
         required: false
         type: boolean
         default: false
+      two_gpus:
+        description: With protocol_only, still run the two-GPU step (Strata's protocol with the layers split across both GPUs, as Strata is measured), and none of the attribution steps.
+        required: false
+        type: boolean
+        default: false
       expert_trace:
         description: Record the one-GPU steps' expert-arena lookups (expert-trace.txt in the report), to replay cache policies offline.
         required: false
@@ -517,7 +522,7 @@ jobs:
         # (`MAGNETAR_LAYER_PLACEMENT=balanced`), each caching the experts of
         # its own: what the second GPU's memory is worth. Run whether or not
         # the single-GPU passes finished.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != true && inputs.protocol_only != true }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != true && (inputs.protocol_only != true || inputs.two_gpus == true) }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -526,7 +531,11 @@ jobs:
           MAGNETAR_LAYER_PLACEMENT: balanced
           # Then Strata's protocol (strata_bench.py): short questions for the
           # first token and decode, a prompt of about 4K tokens for prefill.
-          MAGNETAR_QWEN4EXP_STRATA: "1"
+          # With `two_gpus` the 4K prompt runs too, three times as Strata's
+          # benchmark does: Strata is measured on both GPUs, with the layers
+          # split across them.
+          MAGNETAR_QWEN4EXP_STRATA: ${{ inputs.two_gpus == true && 'all' || '1' }}
+          MAGNETAR_QWEN4EXP_LONG_RUNS: ${{ inputs.two_gpus == true && '3' || '1' }}
           # An arena of 6 GiB on each GPU (about 9.7 GiB are free on each
           # once its half of the model is loaded).
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "6442450944"
@@ -542,6 +551,11 @@ jobs:
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
+          {
+            echo "memory of the job after the two-GPU run: peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
+            cat /sys/fs/cgroup/memory.events 2>/dev/null || true
+            grep -E '^(anon|file|file_dirty|file_writeback|shmem) ' /sys/fs/cgroup/memory.stat 2>/dev/null || true
+          } | tee "$report/memory-after.txt"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
         # The phase attribution of the last pass with a node's time being its
