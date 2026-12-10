@@ -842,6 +842,49 @@ fn cpu_throttling() -> Option<(u64, u64)> {
     Some((value("nr_throttled")?, value("throttled_usec")?))
 }
 
+/// What the process has read so far, by which way: the bytes fetched from the storage (`read_bytes`
+/// of `/proc/self/io`, whether a direct read, a read call or a fault of the mapping brought them),
+/// the bytes the read calls returned (`rchar`, the cache's hits included), the mapping's major
+/// page faults, and the container's file cache. A prompt's difference says how much of its
+/// reading the loader's read-ahead (direct reads) did and how much fell to the mapping.
+#[derive(Clone, Copy)]
+struct ProcessIo {
+    storage: u64,
+    calls: u64,
+    major_faults: u64,
+    file_cache: Option<u64>,
+}
+
+fn process_io() -> Option<ProcessIo> {
+    let io = std::fs::read_to_string("/proc/self/io").ok()?;
+    let field = |name: &str| {
+        io.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+    };
+    // The command's name is in parentheses and may hold spaces: the fields count from after it,
+    // and the major faults are the tenth (`majflt`, the twelfth of the line).
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let major_faults = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(9)?
+        .parse()
+        .ok()?;
+    let file_cache = std::fs::read_to_string("/sys/fs/cgroup/memory.stat")
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix("file ")?.trim().parse::<u64>().ok())
+        });
+    Some(ProcessIo {
+        storage: field("read_bytes:")?,
+        calls: field("rchar:")?,
+        major_faults,
+        file_cache,
+    })
+}
+
 /// The container's CPU quota (`cpu.max`: microseconds of CPU per period, then the period).
 fn cpu_quota() -> String {
     std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
@@ -1060,6 +1103,7 @@ fn strata_protocol(
         let prefill_stats = std::cell::RefCell::new(None);
         let prefill_reads = std::cell::RefCell::new(Vec::new());
         let throttled_before = cpu_throttling();
+        let io_before = process_io();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             generate_with(model, prompt, max_tokens, experts, ngram, &mut || {
                 *prefill_stats.borrow_mut() = Some((rig.stats)());
@@ -1088,6 +1132,17 @@ fn strata_protocol(
                 cpu_quota(),
                 periods - periods_before,
                 (micros - micros_before) as f64 / 1e3,
+            );
+        }
+        if let (Some(now), Some(before)) = (process_io(), io_before) {
+            let _ = writeln!(
+                report,
+                "\n  {title}: process I/O: {:.0} MB fetched from the storage, {:.0} MB returned by read calls, {} major page faults of the mapping; the container's file cache {} -> {}",
+                now.storage.saturating_sub(before.storage) as f64 / 1e6,
+                now.calls.saturating_sub(before.calls) as f64 / 1e6,
+                now.major_faults.saturating_sub(before.major_faults),
+                gib(before.file_cache),
+                gib(now.file_cache),
             );
         }
         let first = pass.steps[0].seconds;
