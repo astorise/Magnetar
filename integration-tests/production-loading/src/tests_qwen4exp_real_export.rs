@@ -853,6 +853,26 @@ struct ProcessIo {
     calls: u64,
     major_faults: u64,
     file_cache: Option<u64>,
+    /// The microseconds some task (`.0`) and every task (`.1`) of the container stalled on
+    /// memory (`memory.pressure`) and on the drive (`io.pressure`).
+    memory_stall: Option<(u64, u64)>,
+    drive_stall: Option<(u64, u64)>,
+    /// The pages the container's direct reclaim scanned (`pgscan_direct`: the allocating task
+    /// itself freeing page cache) and the times it hit its memory limit (`memory.events`' `max`).
+    direct_scan: Option<u64>,
+    limit_hits: Option<u64>,
+}
+
+/// A pressure file's `total=` (microseconds) of its `some` and `full` lines.
+fn pressure_totals(path: &str) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let total = |kind: &str| {
+        text.lines()
+            .find(|line| line.starts_with(kind))?
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("total=")?.parse::<u64>().ok())
+    };
+    Some((total("some ")?, total("full ")?))
 }
 
 fn process_io() -> Option<ProcessIo> {
@@ -871,17 +891,29 @@ fn process_io() -> Option<ProcessIo> {
         .nth(9)?
         .parse()
         .ok()?;
-    let file_cache = std::fs::read_to_string("/sys/fs/cgroup/memory.stat")
-        .ok()
-        .and_then(|stat| {
+    let memory_stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok();
+    let stat_field = |name: &str| {
+        memory_stat.as_ref().and_then(|stat| {
             stat.lines()
-                .find_map(|line| line.strip_prefix("file ")?.trim().parse::<u64>().ok())
+                .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+        })
+    };
+    let limit_hits = std::fs::read_to_string("/sys/fs/cgroup/memory.events")
+        .ok()
+        .and_then(|events| {
+            events
+                .lines()
+                .find_map(|line| line.strip_prefix("max ")?.trim().parse::<u64>().ok())
         });
     Some(ProcessIo {
         storage: field("read_bytes:")?,
         calls: field("rchar:")?,
         major_faults,
-        file_cache,
+        file_cache: stat_field("file "),
+        memory_stall: pressure_totals("/sys/fs/cgroup/memory.pressure"),
+        drive_stall: pressure_totals("/sys/fs/cgroup/io.pressure"),
+        direct_scan: stat_field("pgscan_direct "),
+        limit_hits,
     })
 }
 
@@ -1143,6 +1175,26 @@ fn strata_protocol(
                 now.major_faults.saturating_sub(before.major_faults),
                 gib(before.file_cache),
                 gib(now.file_cache),
+            );
+            let stall = |now: Option<(u64, u64)>, before: Option<(u64, u64)>| match (now, before) {
+                (Some(now), Some(before)) => format!(
+                    "{:.0} ms ({:.0} ms with no task running)",
+                    now.0.saturating_sub(before.0) as f64 / 1e3,
+                    now.1.saturating_sub(before.1) as f64 / 1e3
+                ),
+                _ => "not read".to_string(),
+            };
+            let count = |now: Option<u64>, before: Option<u64>| match (now, before) {
+                (Some(now), Some(before)) => now.saturating_sub(before).to_string(),
+                _ => "not read".to_string(),
+            };
+            let _ = writeln!(
+                report,
+                "\n  {title}: stalled on memory {}, on the drive {}; direct reclaim scanned {} pages; the container hit its memory limit {} times",
+                stall(now.memory_stall, before.memory_stall),
+                stall(now.drive_stall, before.drive_stall),
+                count(now.direct_scan, before.direct_scan),
+                count(now.limit_hits, before.limit_hits),
             );
         }
         let first = pass.steps[0].seconds;
