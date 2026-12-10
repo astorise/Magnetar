@@ -17,7 +17,10 @@ Policies:
   usage-seeded the same, the arena starting with the most used matrices of the whole trace (a profile)
   usage-all    admission by use for every lookup, a prompt's included: a prompt's misses are admitted too when
                their use beats the sampled victim's by the margin (a matrix a prompt reads once is not)
-  belady       the best any policy could do on this sequence (decode misses admitted, prompt not): a bound
+  belady       an oracle: it evicts the matrix whose next lookup, a prompt's included, is the furthest
+               (decode misses admitted, prompt not). It is the best that sequence allows for the total
+               misses, not a strict bound on the decode hit rate alone: an objective of decode lookups
+               only could keep a matrix an imminent prompt does not need, and beat it there.
 """
 import argparse
 import heapq
