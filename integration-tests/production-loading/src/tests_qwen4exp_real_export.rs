@@ -820,6 +820,17 @@ fn prompt_shifted(tokenizer: &dyn Tokenizer, tokens: usize, shift: usize) -> Str
     text
 }
 
+/// The look-ahead mode a name stands for (`always`, `adaptive`, `off`).
+fn look_ahead_named(name: &str) -> Option<magnetar_provider_cuda::kernels::LookAhead> {
+    use magnetar_provider_cuda::kernels::LookAhead;
+    match name {
+        "always" => Some(LookAhead::Always),
+        "adaptive" => Some(LookAhead::Adaptive),
+        "off" => Some(LookAhead::Off),
+        _ => None,
+    }
+}
+
 /// The container's CPU throttling so far, from its control group: the periods in which it ran out
 /// of quota and the microseconds it waited.
 fn cpu_throttling() -> Option<(u64, u64)> {
@@ -869,7 +880,13 @@ fn strata_protocol(
     let short = prompt_of(tokenizer, 46);
     // A job's prefill options (the experts' preload, the readers of a prompt's reads, the mixers'
     // int8 projections), set before it runs; `None` leaves them as the environment has them.
-    type Options = Option<(bool, usize, bool, u64)>;
+    type Options = Option<(
+        bool,
+        usize,
+        bool,
+        u64,
+        Option<magnetar_provider_cuda::kernels::LookAhead>,
+    )>;
     let three_questions = std::env::var("MAGNETAR_QWEN4EXP_QUESTIONS")
         .map(|value| value.trim() == "3")
         .unwrap_or(false);
@@ -942,6 +959,9 @@ fn strata_protocol(
                         .iter()
                         .find_map(|part| part.strip_prefix("tier")?.parse::<u64>().ok())
                         .unwrap_or(0);
+                    let look_ahead = parts
+                        .iter()
+                        .find_map(|part| look_ahead_named(part.strip_prefix("la_")?));
                     (
                         name.to_string(),
                         Some((
@@ -949,6 +969,7 @@ fn strata_protocol(
                             readers,
                             parts.contains(&"int8"),
                             tier_gib,
+                            look_ahead,
                         )),
                     )
                 })
@@ -985,8 +1006,46 @@ fn strata_protocol(
             }
         }
     }
+    // `MAGNETAR_QWEN4EXP_SWEEP`: prompts of each of these sizes (tokens, comma-separated), one
+    // token asked of each, with each of `MAGNETAR_QWEN4EXP_SWEEP_MODES` (the look-ahead's modes,
+    // `always` and `adaptive` by default) in turn: how the first token's time follows a prompt's
+    // size, and what the look-ahead's whole-table hint costs the sizes it does not pay for
+    // (a 66-token prompt: run 48512819431). Each mode reads its own text of the size, and the
+    // order of the modes rotates from one size to the next, so that what one mode leaves in the
+    // page cache is not always what the other reads.
+    if let Ok(list) = std::env::var("MAGNETAR_QWEN4EXP_SWEEP") {
+        let sizes: Vec<usize> = list
+            .split(',')
+            .filter_map(|size| size.trim().parse().ok())
+            .filter(|size| *size > 0)
+            .collect();
+        let modes: Vec<&str> = std::env::var("MAGNETAR_QWEN4EXP_SWEEP_MODES")
+            .unwrap_or_else(|_| "always,adaptive".into())
+            .split(',')
+            .map(|mode| &*Box::leak(mode.trim().to_string().into_boxed_str()))
+            .filter(|mode| look_ahead_named(mode).is_some())
+            .collect();
+        for (index, size) in sizes.iter().enumerate() {
+            for turn in 0..modes.len() {
+                let at = (index + turn) % modes.len();
+                let mode = modes[at];
+                let text = prompt_shifted(tokenizer, *size, 2 * (at + 1));
+                let title: &'static str = Box::leak(
+                    format!("prompt of about {size} tokens [la_{mode}]").into_boxed_str(),
+                );
+                jobs.push((
+                    title,
+                    text,
+                    1,
+                    "",
+                    Some((false, 0, false, 0, look_ahead_named(mode))),
+                ));
+            }
+        }
+    }
     for (title, prompt, max_tokens, strata, options) in jobs {
-        if let Some((preload, readers, int8, tier_gib)) = options {
+        if let Some((preload, readers, int8, tier_gib, look_ahead)) = options {
+            magnetar_provider_cuda::kernels::set_look_ahead(look_ahead);
             magnetar_provider_cuda::kernels::set_prefill_options(Some(preload), Some(readers));
             magnetar_provider_cuda::kernels::set_int8_projections(Some(int8));
             magnetar_provider_cuda::kernels::set_host_tier_mib(Some(tier_gib << 10));
@@ -1462,6 +1521,13 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
             "; {} of the matrices loaded ahead of the router in {:.2} s of the host's wait for it, \
              and the node waited a further {:.2} s for them",
             stats.preloaded, stats.preload_seconds, stats.preload_late_seconds
+        )
+    } else {
+        String::new()
+    } + &if stats.look_ahead_tables + stats.look_ahead_held_back > 0 {
+        format!(
+            "; look-ahead: {} tables hinted whole to the loader, {} hints held back",
+            stats.look_ahead_tables, stats.look_ahead_held_back
         )
     } else {
         String::new()
