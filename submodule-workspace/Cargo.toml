@@ -16,5 +16,6 @@ members = [
     "../integration-tests/multi-device-cpu-cuda",
     "../integration-tests/cuda-first-native",
     "../integration-tests/resident-provider",
+    "../integration-tests/qnn-hardware",
 ]
 resolver = "2"

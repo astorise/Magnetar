@@ -168,6 +168,20 @@ fn generate(
     experts: &TableUse,
     ngram: &TableUse,
 ) -> Pass {
+    generate_with(model, prompt, max_tokens, experts, ngram, &mut || {})
+}
+
+/// [`generate`], calling `after_prefill` once the first step (the prefill) has
+/// produced its logits and before the second one starts: the moment a report
+/// can split what the prefill did from what the decode steps do.
+fn generate_with(
+    model: &mut ProductionLoadedModel,
+    prompt: &str,
+    max_tokens: usize,
+    experts: &TableUse,
+    ngram: &TableUse,
+    after_prefill: &mut dyn FnMut(),
+) -> Pass {
     let steps = std::cell::RefCell::new(Vec::new());
     let clock = std::cell::Cell::new(Instant::now());
     let non_finite = std::cell::Cell::new(0usize);
@@ -215,6 +229,9 @@ fn generate(
                 });
                 non_finite.set(non_finite.get() + logits.iter().filter(|v| !v.is_finite()).count());
                 all_logits.borrow_mut().push(logits.to_vec());
+                if steps.borrow().len() == 1 {
+                    after_prefill();
+                }
                 clock.set(Instant::now());
             },
         )
@@ -394,26 +411,61 @@ fn write_phases(report: &mut String, phases: &PhaseAttributionReport) {
         if !matches!(summary.kind, StepKind::Decode | StepKind::Prefill) {
             continue;
         }
+        let steps = summary.steps.max(1) as f64;
         let _ = writeln!(
             report,
-            "\nPhase attribution, {:?}: {} steps, {:.2} s of wall time, {:.2} s unattributed\n",
+            "\nPhase attribution, {:?}: {} steps, {:.2} s of wall time ({:.2} ms a step), {:.2} s unattributed ({:.2} ms a step)\n",
             summary.kind,
             summary.steps,
             summary.wall_micros as f64 / 1e6,
-            summary.unattributed_micros as f64 / 1e6
+            summary.wall_micros as f64 / 1e3 / steps,
+            summary.unattributed_micros as f64 / 1e6,
+            summary.unattributed_micros as f64 / 1e3 / steps
         );
-        let _ = writeln!(report, "| phase | operator | count | seconds |");
-        let _ = writeln!(report, "| --- | --- | ---: | ---: |");
+        let _ = writeln!(
+            report,
+            "| phase | operator | count | seconds | ms a step | us each |"
+        );
+        let _ = writeln!(report, "| --- | --- | ---: | ---: | ---: | ---: |");
         let mut leaves: Vec<_> = summary.phases.iter().collect();
         leaves.sort_by_key(|(_, total)| std::cmp::Reverse(total.host_micros));
-        for (key, total) in leaves.into_iter().take(12) {
+        // Every leaf of a decode step: the point of the table is to say where
+        // the host's time goes, so no row is dropped for being small.
+        let limit = if summary.kind == StepKind::Decode {
+            usize::MAX
+        } else {
+            12
+        };
+        for (key, total) in leaves.into_iter().take(limit) {
             let _ = writeln!(
                 report,
-                "| {:?} | {} | {} | {:.2} |",
+                "| {:?} | {} | {} | {:.3} | {:.2} | {:.1} |",
                 key.phase,
                 key.operator.as_deref().unwrap_or(""),
                 total.count,
-                total.host_micros as f64 / 1e6
+                total.host_micros as f64 / 1e6,
+                total.host_micros as f64 / 1e3 / steps,
+                total.host_micros as f64 / total.count.max(1) as f64
+            );
+        }
+        // The same time by phase, the operator set aside.
+        let mut by_phase = std::collections::BTreeMap::new();
+        for (key, total) in &summary.phases {
+            let entry = by_phase
+                .entry(format!("{:?}", key.phase))
+                .or_insert((0u64, 0u64));
+            entry.0 += total.count;
+            entry.1 += total.host_micros;
+        }
+        let mut by_phase: Vec<_> = by_phase.into_iter().collect();
+        by_phase.sort_by_key(|(_, (_, micros))| std::cmp::Reverse(*micros));
+        let _ = writeln!(report, "\n| phase, all operators | count | ms a step |");
+        let _ = writeln!(report, "| --- | ---: | ---: |");
+        for (phase, (count, micros)) in by_phase {
+            let _ = writeln!(
+                report,
+                "| {phase} | {count} | {:.2} |",
+                micros as f64 / 1e3 / steps
             );
         }
     }
@@ -733,6 +785,12 @@ fn token_count(tokenizer: &dyn Tokenizer, text: &str) -> usize {
 /// A text of at least `tokens` tokens: sentences on varied subjects, so the
 /// router does not see one phrase 300 times.
 fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
+    prompt_shifted(tokenizer, tokens, 0)
+}
+
+/// [`prompt_of`], starting `shift` sentences in (and taking them in the reverse order when the
+/// shift is odd): another text of the same size and subjects, so another routing.
+fn prompt_shifted(tokenizer: &dyn Tokenizer, tokens: usize, shift: usize) -> String {
     const SENTENCES: [&str; 12] = [
         "The harbour town sits where a cold river meets the sea, and its fishing boats leave before dawn.",
         "A compiler turns text into a tree, the tree into a simpler tree, and that tree into instructions.",
@@ -750,11 +808,34 @@ fn prompt_of(tokenizer: &dyn Tokenizer, tokens: usize) -> String {
     let mut text = String::new();
     let mut index = 0;
     while token_count(tokenizer, &text) < tokens {
-        text.push_str(SENTENCES[index % SENTENCES.len()]);
+        let at = if shift % 2 == 1 {
+            SENTENCES.len() - 1 - (index + shift) % SENTENCES.len()
+        } else {
+            (index + shift) % SENTENCES.len()
+        };
+        text.push_str(SENTENCES[at]);
         text.push(' ');
         index += 1;
     }
     text
+}
+
+/// The container's CPU throttling so far, from its control group: the periods in which it ran out
+/// of quota and the microseconds it waited.
+fn cpu_throttling() -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").ok()?;
+    let value = |name: &str| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+    };
+    Some((value("nr_throttled")?, value("throttled_usec")?))
+}
+
+/// The container's CPU quota (`cpu.max`: microseconds of CPU per period, then the period).
+fn cpu_quota() -> String {
+    std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
+        .map(|text| text.trim().to_string())
+        .unwrap_or_else(|_| "no cgroup limit read".to_string())
 }
 
 /// Strata's protocol (`strata_bench.py`, benchmark/README.md): a short
@@ -781,15 +862,19 @@ fn strata_protocol(
     );
     let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: | --- |");
     let short = prompt_of(tokenizer, 46);
-    let mut jobs = vec![
+    // A job's prefill options (the experts' preload, the readers of a prompt's reads, the mixers'
+    // int8 projections), set before it runs; `None` leaves them as the environment has them.
+    type Options = Option<(bool, usize, bool, u64)>;
+    let mut jobs: Vec<(&'static str, String, usize, &'static str, Options)> = vec![
         (
             "short question, run 1",
             short.clone(),
             100,
             "23.3 tok/s, 1.15 s",
+            None,
         ),
-        ("short question, run 2", short.clone(), 100, ""),
-        ("short question, run 3", short, 100, ""),
+        ("short question, run 2", short.clone(), 100, "", None),
+        ("short question, run 3", short, 100, "", None),
     ];
     // The prompt of about 4K tokens, `MAGNETAR_QWEN4EXP_LONG_RUNS` times (one by default):
     // Strata's protocol takes the median of three after a warm-up, its caches kept as
@@ -799,25 +884,97 @@ fn strata_protocol(
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|runs| *runs > 0)
         .unwrap_or(1);
-    let mut long_seconds: Vec<(usize, f64)> = Vec::new();
+    // `MAGNETAR_QWEN4EXP_LONG_VARIANTS` runs the prompt in turn with each of several settings of
+    // the prefill's host side, in the same process and over the same drive (the runs of a
+    // variant are not alone in a job, where the storage varies by a factor of two between two
+    // of them): a comma-separated list, each variant a `+`-joined list of `preload` (the layer's
+    // experts loaded while the host waits for the router) and `readersN` (N threads for the
+    // reads of a prompt, none for the Provider's default) and `int8` (the mixers' packed
+    // projections read as int8 codes on the Tensor Cores) and `tierN` (N GiB of page-locked host
+    // memory keeping the first expert tables a prompt reads) and `other` (a different text of
+    // the same size, so another routing: what the tier holds of it is what a second prompt
+    // finds). `base` is none of them.
+    let variants: Vec<(String, Options)> = std::env::var("MAGNETAR_QWEN4EXP_LONG_VARIANTS")
+        .ok()
+        .map(|list| {
+            list.split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| {
+                    let parts: Vec<&str> = name.split('+').map(str::trim).collect();
+                    let readers = parts
+                        .iter()
+                        .find_map(|part| part.strip_prefix("readers")?.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let tier_gib = parts
+                        .iter()
+                        .find_map(|part| part.strip_prefix("tier")?.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    (
+                        name.to_string(),
+                        Some((
+                            parts.contains(&"preload"),
+                            readers,
+                            parts.contains(&"int8"),
+                            tier_gib,
+                        )),
+                    )
+                })
+                .collect()
+        })
+        .filter(|variants: &Vec<(String, Options)>| !variants.is_empty())
+        .unwrap_or_else(|| vec![(String::new(), None)]);
+    let mut long_seconds: Vec<(String, usize, f64)> = Vec::new();
+    // The first long run's prefill logits and token: the other runs, whatever their variant, are
+    // compared with them (the preload and the readers change when and how the experts reach the
+    // Device, not the arithmetic, so their values are expected to be the same bit for bit; the
+    // int8 projections round the activations to 8 bits, so theirs differ by that rounding).
+    let mut long_reference: Option<(Vec<f32>, Vec<u32>)> = None;
     if long {
         let prompt = prompt_of(tokenizer, 4_019);
+        let other = prompt_shifted(tokenizer, 4_019, 5);
         for run in 1..=long_runs {
-            let title: &'static str = if long_runs == 1 {
-                "prompt of about 4K tokens"
-            } else {
-                Box::leak(format!("prompt of about 4K tokens, run {run}").into_boxed_str())
-            };
-            jobs.push((title, prompt.clone(), 1, "353 tok/s prefill"));
+            for (name, options) in &variants {
+                let text = if name.split('+').any(|part| part.trim() == "other") {
+                    &other
+                } else {
+                    &prompt
+                };
+                let title: &'static str = match (long_runs, name.is_empty()) {
+                    (1, true) => "prompt of about 4K tokens",
+                    (_, true) => {
+                        Box::leak(format!("prompt of about 4K tokens, run {run}").into_boxed_str())
+                    }
+                    (_, false) => Box::leak(
+                        format!("prompt of about 4K tokens, run {run} [{name}]").into_boxed_str(),
+                    ),
+                };
+                jobs.push((title, text.clone(), 1, "353 tok/s prefill", *options));
+            }
         }
     }
-    for (title, prompt, max_tokens, strata) in jobs {
+    for (title, prompt, max_tokens, strata, options) in jobs {
+        if let Some((preload, readers, int8, tier_gib)) = options {
+            magnetar_provider_cuda::kernels::set_prefill_options(Some(preload), Some(readers));
+            magnetar_provider_cuda::kernels::set_int8_projections(Some(int8));
+            magnetar_provider_cuda::kernels::set_host_tier_mib(Some(tier_gib << 10));
+        }
         let prompt = &prompt;
         let tokens = token_count(tokenizer, prompt);
         (rig.reset)();
         (rig.reset_timings)();
+        // What the cache did in the prefill step, kept apart from the decode steps' (the
+        // counts are reset when the prefill ends): a short question's 60 tokens read most of
+        // the experts, and the decode's misses are what is left to compare with Strata.
+        let prefill_stats = std::cell::RefCell::new(None);
+        let prefill_reads = std::cell::RefCell::new(Vec::new());
+        let throttled_before = cpu_throttling();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            generate(model, prompt, max_tokens, experts, ngram)
+            generate_with(model, prompt, max_tokens, experts, ngram, &mut || {
+                *prefill_stats.borrow_mut() = Some((rig.stats)());
+                *prefill_reads.borrow_mut() = experts.read_histogram();
+                (rig.reset)();
+            })
         }));
         let pass = match attempt {
             Ok(pass) => pass,
@@ -831,9 +988,54 @@ fn strata_protocol(
                 return;
             }
         };
+        if let (Some((periods, micros)), Some((periods_before, micros_before))) =
+            (cpu_throttling(), throttled_before)
+        {
+            let _ = writeln!(
+                report,
+                "\n  {title}: the container's CPU quota ({}) throttled it {} times, for {:.0} ms",
+                cpu_quota(),
+                periods - periods_before,
+                (micros - micros_before) as f64 / 1e3,
+            );
+        }
         let first = pass.steps[0].seconds;
         if title.starts_with("prompt of about 4K tokens") {
-            long_seconds.push((tokens, first));
+            let variant = title
+                .split_once(" [")
+                .map(|(_, rest)| rest.trim_end_matches(']').to_string())
+                .unwrap_or_default();
+            long_seconds.push((variant, tokens, first));
+            if title.contains("other") {
+                // Another text: its logits have nothing to be compared with.
+            } else if let Some(logits) = pass.logits.first() {
+                match &long_reference {
+                    None => long_reference = Some((logits.clone(), pass.generated.clone())),
+                    Some((reference, generated)) => {
+                        let apart = logits
+                            .iter()
+                            .zip(reference)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0_f32, f32::max);
+                        let rms = |values: &mut dyn Iterator<Item = f32>| {
+                            let (sum, count) = values
+                                .fold((0.0_f64, 0_usize), |(sum, count), value| {
+                                    (sum + f64::from(value).powi(2), count + 1)
+                                });
+                            (sum / count.max(1) as f64).sqrt()
+                        };
+                        let difference = rms(&mut logits.iter().zip(reference).map(|(a, b)| a - b));
+                        let scale = rms(&mut reference.iter().copied());
+                        let _ = writeln!(
+                            report,
+                            "\n  {title}: the prefill's logits differ from the first long run's by \
+                             at most {apart:e} (rms {difference:e} of the logits' rms {scale:e}); \
+                             the token {:?} (the first run's {:?}).",
+                            pass.generated, generated
+                        );
+                    }
+                }
+            }
         }
         let decode = median_decode(&pass);
         let _ = writeln!(
@@ -851,26 +1053,151 @@ fn strata_protocol(
                 "-".to_string()
             },
         );
-        let _ = writeln!(
-            report,
-            "\n  {title}: {}",
-            cache_lines(&(rig.stats)()).replace('\n', " ")
-        );
+        match prefill_stats.take() {
+            Some(prefill) if pass.steps.len() > 1 => {
+                let _ = writeln!(
+                    report,
+                    "\n  {title}, the prefill step: {}",
+                    cache_lines(&prefill).replace('\n', " ")
+                );
+                let decode_stats = (rig.stats)();
+                let _ = writeln!(
+                    report,
+                    "\n  {title}, the {} decode steps: {}",
+                    pass.steps.len() - 1,
+                    cache_lines(&decode_stats).replace('\n', " ")
+                );
+                let steps = (pass.steps.len() - 1) as f64;
+                write_read_histogram(
+                    report,
+                    title,
+                    &prefill_reads.borrow(),
+                    &experts.read_histogram(),
+                    steps,
+                );
+                for (gpu, stats) in decode_stats.iter().enumerate() {
+                    let _ = writeln!(
+                        report,
+                        "\n  {title}, GPU {gpu}, a decode step: {:.1} misses of {:.1} lookups \
+                         ({:.1} MB read); host time: routing {:.1} ms, reading the files {:.1} ms \
+                         (staging wait {:.1} ms, reading the bytes {:.1} ms), uploading {:.1} ms, \
+                         launching {:.1} ms",
+                        stats.misses as f64 / steps,
+                        (stats.hits + stats.misses) as f64 / steps,
+                        stats.bytes_read as f64 / 1e6 / steps,
+                        1e3 * stats.route_seconds / steps,
+                        1e3 * stats.read_seconds / steps,
+                        1e3 * stats.wait_seconds / steps,
+                        1e3 * stats.file_seconds / steps,
+                        1e3 * stats.upload_seconds / steps,
+                        1e3 * stats.launch_seconds / steps,
+                    );
+                }
+            }
+            // A prompt that generates one token (the 4K prompts) is all prefill: its counts
+            // were taken when the prefill ended and reset then, so the cache's own counts
+            // read zero lookups here.
+            Some(prefill) => {
+                let _ = writeln!(
+                    report,
+                    "\n  {title}, the prefill step: {}",
+                    cache_lines(&prefill).replace('\n', " ")
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    report,
+                    "\n  {title}: {}",
+                    cache_lines(&(rig.stats)()).replace('\n', " ")
+                );
+            }
+        }
         write_kernel_timings(report, &(rig.timings)(), pass.steps.len());
         write_report(report);
     }
-    if long_seconds.len() > 1 {
-        let mut times: Vec<f64> = long_seconds.iter().map(|(_, seconds)| *seconds).collect();
+    // The median of each variant's runs (of all of them when there are no variants).
+    let mut names: Vec<&str> = Vec::new();
+    for (name, _, _) in &long_seconds {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    for name in names {
+        let mut times: Vec<f64> = long_seconds
+            .iter()
+            .filter(|(variant, _, _)| variant == name)
+            .map(|(_, _, seconds)| *seconds)
+            .collect();
+        if times.len() < 2 {
+            continue;
+        }
         times.sort_by(f64::total_cmp);
         let median = times[times.len() / 2];
-        let tokens = long_seconds[0].0;
+        let tokens = long_seconds[0].1;
         let _ = writeln!(
             report,
-            "\nThe prompt of about 4K tokens, median of {} runs: {median:.2} s ({:.0} tokens/s; Strata 353).",
+            "\nThe prompt of about 4K tokens{}, median of {} runs: {median:.2} s ({:.0} tokens/s; \
+             Strata 353), from {:.2} to {:.2} s.",
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(" [{name}]")
+            },
             times.len(),
-            tokens as f64 / median
+            tokens as f64 / median,
+            times[0],
+            times[times.len() - 1],
         );
         write_report(report);
+    }
+    // The next jobs of the process start from the environment's settings again.
+    magnetar_provider_cuda::kernels::reset_prefill_options();
+}
+
+/// The experts' reads of a decode step by how long each took, from the counts at the end of
+/// the prefill step to the counts now: a read that waited for the drive takes hundreds of
+/// microseconds, one the page cache served tens.
+fn write_read_histogram(
+    report: &mut String,
+    title: &str,
+    at_prefill: &[(u64, u64, u64)],
+    now: &[(u64, u64, u64)],
+    steps: f64,
+) {
+    use crate::mapped_tables::READ_BUCKETS;
+    if at_prefill.len() != now.len() || now.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        report,
+        "\n  {title}, the decode steps' reads of the experts by the time each took (a step):\n"
+    );
+    let _ = writeln!(
+        report,
+        "| a read took | reads | MB | thread time | MB/s a thread |"
+    );
+    let _ = writeln!(report, "| --- | ---: | ---: | ---: | ---: |");
+    for (index, (after, before)) in now.iter().zip(at_prefill).enumerate() {
+        let (reads, bytes, nanos) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        let label = match index {
+            0 => format!("under {} us", READ_BUCKETS[0]),
+            last if last == READ_BUCKETS.len() - 1 => {
+                format!("{} us and more", READ_BUCKETS[last - 1])
+            }
+            other => format!("{} to {} us", READ_BUCKETS[other - 1], READ_BUCKETS[other]),
+        };
+        let _ = writeln!(
+            report,
+            "| {label} | {:.1} | {:.1} | {:.1} ms | {:.0} |",
+            reads as f64 / steps,
+            bytes as f64 / 1e6 / steps,
+            nanos as f64 / 1e6 / steps,
+            if nanos == 0 {
+                0.0
+            } else {
+                bytes as f64 / (nanos as f64 / 1e9) / 1e6
+            }
+        );
     }
 }
 
@@ -1086,7 +1413,27 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
         stats.file_seconds,
         stats.upload_seconds,
         stats.launch_seconds
-    )
+    ) + &if stats.tier_hits + stats.tier_admitted + stats.tier_resident > 0 {
+        format!(
+            "; host tier: {} matrices served from it, {} read into it, {} held ({:.2} GiB, \
+             {:.2} GiB page-locked)",
+            stats.tier_hits,
+            stats.tier_admitted,
+            stats.tier_resident,
+            stats.tier_resident_bytes as f64 / (1u64 << 30) as f64,
+            stats.tier_allocated_bytes as f64 / (1u64 << 30) as f64,
+        )
+    } else {
+        String::new()
+    } + &if stats.preloaded > 0 {
+        format!(
+            "; {} of the matrices loaded ahead of the router in {:.2} s of the host's wait for it, \
+             and the node waited a further {:.2} s for them",
+            stats.preloaded, stats.preload_seconds, stats.preload_late_seconds
+        )
+    } else {
+        String::new()
+    }
 }
 
 /// The export on the CUDA Provider (`support-qwen38-flash-next` task 4.2):
@@ -1283,6 +1630,40 @@ fn qwen4exp_real_export_generates_on_cuda() {
         passes[1].steps[0].seconds
     );
     write_report(&report);
+    // The same prompt with the decode programs off: the per-node step is the
+    // reference a program is held to (`compile-decode-programs-at-load`).
+    let programs = model.decode_program_stats();
+    model.set_decode_program(false);
+    (rig.reset)();
+    (rig.reset_timings)();
+    let per_node = generate(&mut model, &prompt, max_tokens, &experts, &ngram);
+    model.set_decode_program(true);
+    let _ = writeln!(
+        report,
+        "\n### Decode programs\n\n- programs over the three passes: {programs:?}\n- median decode \
+         step: {:.3} s with programs (second warm pass), {:.3} s per node ({:.2} against {:.2} \
+         tokens/s)",
+        median_decode(&passes[2]),
+        median_decode(&per_node),
+        1.0 / median_decode(&passes[2]),
+        1.0 / median_decode(&per_node),
+    );
+    write_report(&report);
+    assert_eq!(
+        per_node.generated, passes[2].generated,
+        "the decode programs generate the tokens the per-node step does"
+    );
+    // Programs are on unless `MAGNETAR_DECODE_PROGRAM=0` turned them off for
+    // the run: then none may have been built.
+    if std::env::var("MAGNETAR_DECODE_PROGRAM").as_deref() == Ok("0") {
+        assert_eq!(programs.built, 0, "{programs:?}");
+    } else {
+        assert!(
+            programs.replayed > 0,
+            "no decode step was replayed: {programs:?}"
+        );
+        assert_eq!(programs.invalidated, 0, "{programs:?}");
+    }
     // `1`: the short questions; `all`: and the prompt of about 4K tokens.
     let strata = std::env::var("MAGNETAR_QWEN4EXP_STRATA").unwrap_or_default();
     if matches!(strata.as_str(), "1" | "all") {

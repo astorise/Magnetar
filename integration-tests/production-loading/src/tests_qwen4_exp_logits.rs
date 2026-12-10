@@ -11,7 +11,8 @@
 //! decode step, and KV history for the attention layers only.
 
 use crate::logit_comparison::{
-    Format, TableAccess, Timings, compare_on, compare_with_reference, compare_with_tables,
+    Format, TableAccess, Timings, compare_on, compare_with_decode_programs,
+    compare_with_decode_programs_and_tables, compare_with_reference, compare_with_tables,
     compare_with_tables_in, cpu_providers,
 };
 
@@ -425,6 +426,133 @@ fn a_qwen4_exp_dense_bundle_matches_transformers_on_the_cpu_providers() {
         );
         eprintln!("{label}: max |logit difference| {difference:.3e}");
     }
+}
+
+/// The same checkpoints with every value held "on the Device"
+/// ([`magnetar_integration_resident_provider::ResidentReferenceCpuProvider`]):
+/// no node asks the Provider for an intermediate value's host bytes, so the
+/// Runtime runs the step as it does on a Device Provider (resident inputs
+/// and outputs, the mixers' state kept as resources).
+#[test]
+fn the_tiny_qwen4_exp_checkpoints_match_transformers_with_resident_values() {
+    let variants = [
+        ("dense", Format::HuggingFace, "qwen4_exp_text"),
+        ("sigmoid", Format::HuggingFace, "qwen4_exp_text"),
+        ("gguf", Format::Gguf, "qwen4exp"),
+    ];
+    for (variant, format, family) in variants {
+        let difference = compare_on(
+            std::sync::Arc::new(
+                magnetar_integration_resident_provider::ResidentReferenceCpuProvider::new(),
+            ),
+            "magnetar-reference-cpu-resident",
+            "qwen4_exp",
+            variant,
+            format,
+            family,
+        );
+        eprintln!("resident {variant}: max |logit difference| {difference:.3e}");
+    }
+}
+
+/// A decode program (`compile-decode-programs-at-load`) repeats the step the
+/// per-node path runs: the tiny checkpoints still match transformers, the
+/// programs replay steps, and `MAGNETAR_DECODE_PROGRAM=0`'s control
+/// (`set_decode_program(false)`) runs every step per node.
+#[test]
+fn a_decode_program_replays_the_tiny_qwen4_exp_steps_like_the_per_node_path() {
+    let variants = [
+        ("dense", Format::HuggingFace, "qwen4_exp_text"),
+        ("sigmoid", Format::HuggingFace, "qwen4_exp_text"),
+        ("gguf", Format::Gguf, "qwen4exp"),
+    ];
+    for (variant, format, family) in variants {
+        let run = |enabled| {
+            compare_with_decode_programs(
+                std::sync::Arc::new(
+                    magnetar_integration_resident_provider::ResidentReferenceCpuProvider::new(),
+                ),
+                "magnetar-reference-cpu-resident",
+                "qwen4_exp",
+                variant,
+                format,
+                family,
+                enabled,
+            )
+        };
+        let (off_difference, off) = run(false);
+        assert_eq!(
+            off,
+            magnetar_runtime::DecodeProgramStats::default(),
+            "{variant}: the control keeps every step per node"
+        );
+        let (on_difference, on) = run(true);
+        eprintln!(
+            "{variant}: programs {on:?}; max |logit difference| {on_difference:.3e} \
+             (per node {off_difference:.3e})"
+        );
+        assert!(on.replayed > 0, "{variant}: no step was replayed: {on:?}");
+        assert_eq!(on.invalidated, 0, "{variant}: {on:?}");
+    }
+}
+
+/// A request whose steps differ in more than a program patches stays per
+/// node: the Reference CPU Provider hands each value back to the host, so
+/// every node has host inputs that change from one step to the next. No
+/// program is built, the reason is kept, and the logits are still
+/// `transformers`'. The native CPU Provider keeps its values resident and
+/// runs the same steps as a program.
+#[test]
+fn a_request_a_decode_program_cannot_repeat_runs_per_node() {
+    let mut declined = 0;
+    let mut replayed = 0;
+    for (provider, label) in cpu_providers() {
+        let (difference, programs) = compare_with_decode_programs(
+            provider,
+            label,
+            "qwen4_exp",
+            "dense",
+            Format::HuggingFace,
+            "qwen4_exp_text",
+            true,
+        );
+        eprintln!("{label}: programs {programs:?}; max |logit difference| {difference:.3e}");
+        if programs.built == 0 {
+            assert_eq!(programs.replayed, 0, "{label}: {programs:?}");
+            assert_eq!(programs.declined, 1, "{label}: {programs:?}");
+            assert!(programs.last_decline.is_some(), "{label}: {programs:?}");
+            declined += 1;
+        } else {
+            assert!(programs.replayed > 0, "{label}: {programs:?}");
+            assert_eq!(programs.invalidated, 0, "{label}: {programs:?}");
+            replayed += 1;
+        }
+    }
+    assert!(declined > 0, "a Provider handing values back is declined");
+    assert!(replayed > 0, "a Provider keeping values resident replays");
+}
+
+/// A program gathers the rows of a table read by row for its own step's
+/// tokens, not the ones it was recorded with.
+#[test]
+fn a_decode_program_gathers_the_rows_of_a_table_read_by_row() {
+    use std::sync::atomic::Ordering;
+    let (difference, programs, usage) = compare_with_decode_programs_and_tables(
+        std::sync::Arc::new(
+            magnetar_integration_resident_provider::ResidentReferenceCpuProvider::new(),
+        ),
+        "magnetar-reference-cpu-resident",
+        "qwen4_exp",
+        "gguf",
+        Format::Gguf,
+        "qwen4exp",
+        TableAccess::Mapped(".ple.table"),
+    );
+    let usage = usage.expect("the tables were counted");
+    assert!(usage.reads.load(Ordering::Relaxed) > 0, "rows are read");
+    eprintln!("programs {programs:?}; max |logit difference| {difference:.3e}");
+    assert!(programs.replayed > 0, "no step was replayed: {programs:?}");
+    assert_eq!(programs.invalidated, 0, "{programs:?}");
 }
 
 /// The tiny Qwen4-Exp checkpoints on CUDA (`support-qwen38-flash-next`

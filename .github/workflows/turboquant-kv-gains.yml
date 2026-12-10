@@ -47,7 +47,7 @@ jobs:
     name: gpu / turboquant kv gains
     runs-on: arc-gpu-magnetar
     container:
-      image: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
       options: --gpus all
     env:
       CARGO_TERM_COLOR: always
@@ -59,7 +59,7 @@ jobs:
       - name: Checkout the submodules the test builds
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/laya components/modernbert components/nemotron components/olala
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/laya components/modernbert components/nemotron components/olala providers/qnn
       - name: Verify GPU is visible
         run: |
           set -eux
