@@ -15,6 +15,8 @@ Policies:
   usage        decode misses are admitted by usage (a decayed count of the lookups) against a sampled victim
                with a margin, as Strata's tier does (a prompt's misses are not admitted)
   usage-seeded the same, the arena starting with the most used matrices of the whole trace (a profile)
+  usage-all    admission by use for every lookup, a prompt's included: a prompt's misses are admitted too when
+               their use beats the sampled victim's by the margin (a matrix a prompt reads once is not)
   belady       the best any policy could do on this sequence (decode misses admitted, prompt not): a bound
 """
 import argparse
@@ -134,12 +136,12 @@ def replay(groups, arenas, policy, margin, decay, seed, popularity, nexts):
             if policy.startswith("usage") and decode_groups % (48 * 4) == 0:
                 for key in usage:
                     usage[key] *= decay
-        admit_on_miss = decode or policy == "lru"
+        admit_on_miss = decode or policy in ("lru", "usage-all")
         hits = 0
         for (t, e, c, real_hit) in lookups:
             key = (t, e)
             arena = residents[c]
-            if policy.startswith("usage") and decode:
+            if policy.startswith("usage") and (decode or policy == "usage-all"):
                 usage[key] += 1
             hit = key in arena.lru
             if policy == "belady":
@@ -207,9 +209,8 @@ def replay(groups, arenas, policy, margin, decay, seed, popularity, nexts):
                     arena.remove(k)
                     arena.add(key, now)
                     break
-        if decode:
-            per_group.append((gi, len(lookups), hits))
-        else:
+        per_group.append((gi, decode, len(lookups), hits))
+        if not decode:
             prompt_stats[0] += len(lookups)
             prompt_stats[1] += hits
     return per_group, prompt_stats, agree
@@ -221,7 +222,7 @@ def main():
     ap.add_argument("--margin", type=float, default=1.5)
     ap.add_argument("--decay", type=float, default=0.7)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--policies", default="lru,lru-decode,usage,usage-seeded,belady")
+    ap.add_argument("--policies", default="lru,lru-decode,usage,usage-all,usage-seeded,belady")
     args = ap.parse_args()
     classes, tables, arenas, groups = parse(args.trace)
     eps = episodes(groups)
@@ -267,7 +268,9 @@ def main():
     by_policy = {}
     for policy, (per_group, _, _) in results.items():
         agg = defaultdict(lambda: [0, 0])
-        for gi, n, h in per_group:
+        for gi, is_decode, n, h in per_group:
+            if not is_decode:
+                continue
             a = agg[ep_of_group[gi]]
             a[0] += n
             a[1] += h
@@ -280,6 +283,34 @@ def main():
         cells.append(f"{100.0 * r[1] / max(1, r[0]):>12.1f}")
         for policy in results:
             a = by_policy[policy][k]
+            cells.append(f"{100.0 * a[1] / max(1, a[0]):>12.1f}")
+        print("  ".join(cells))
+    # the prompt of each episode: what it finds in the arena the previous episode's decode left behind
+    print("prompt hit rate (%), by episode; 'real' is the trace's own")
+    print("  ".join(f"{h:>12}" for h in ["episode", "lookups"] + names))
+    real_prompt = defaultdict(lambda: [0, 0])
+    for gi, (decode, ahead, now, lookups) in enumerate(groups):
+        if not decode:
+            r = real_prompt[ep_of_group[gi]]
+            r[0] += len(lookups)
+            r[1] += sum(1 for l in lookups if l[3])
+    prompt_by_policy = {}
+    for policy, (per_group, _, _) in results.items():
+        agg = defaultdict(lambda: [0, 0])
+        for gi, is_decode, n, h in per_group:
+            if is_decode:
+                continue
+            a = agg[ep_of_group[gi]]
+            a[0] += n
+            a[1] += h
+        prompt_by_policy[policy] = agg
+    for k, ep in enumerate(eps):
+        r = real_prompt[k]
+        if r[0] == 0 or ep["decode"] == 0:
+            continue
+        cells = [f"{k:>12}", f"{r[0]:>12}", f"{100.0 * r[1] / max(1, r[0]):>12.1f}"]
+        for policy in results:
+            a = prompt_by_policy[policy][k]
             cells.append(f"{100.0 * a[1] / max(1, a[0]):>12.1f}")
         print("  ".join(cells))
     print("misses per decode step (1,440 lookups at 48 layers x 30 matrices), last episode with decode:")
