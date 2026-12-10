@@ -47,7 +47,7 @@ jobs:
     name: gpu / turboquant kv gains
     runs-on: arc-gpu-magnetar
     container:
-      image: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
       options: --gpus all
     env:
       CARGO_TERM_COLOR: always

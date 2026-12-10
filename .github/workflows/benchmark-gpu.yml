@@ -44,7 +44,7 @@ jobs:
     runs-on: arc-gpu-magnetar
     timeout-minutes: 360
     container:
-      image: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
       options: --gpus all
     defaults:
       run:
@@ -95,7 +95,7 @@ jobs:
     runs-on: arc-gpu-magnetar
     timeout-minutes: 360
     container:
-      image: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
       options: --gpus all
     defaults:
       run:
