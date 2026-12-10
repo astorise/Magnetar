@@ -548,8 +548,16 @@ jobs:
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
+          # The PCIe link of each GPU (its generation drops when it is idle, its width does not),
+          # and what each one's link carried a second at a time during the run (`rxpci` is what
+          # the host sent it, MB/s): the second GPU's expert layers take twice the first's for
+          # the same number of misses (run 48638046121).
+          nvidia-smi --query-gpu=index,pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max --format=csv | tee "$report/pcie-links.txt"
+          nvidia-smi dmon -s t -d 1 -o T > "$report/pcie-dmon.txt" 2>&1 &
+          dmon=$!
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          kill "$dmon" 2>/dev/null || true
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
           {
             echo "memory of the job after the two-GPU run: peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
