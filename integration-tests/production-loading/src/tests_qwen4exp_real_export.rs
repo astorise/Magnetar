@@ -1100,21 +1100,36 @@ fn strata_protocol(
             .map(|mode| &*Box::leak(mode.trim().to_string().into_boxed_str()))
             .filter(|mode| look_ahead_named(mode).is_some())
             .collect();
+        // `MAGNETAR_QWEN4EXP_SWEEP_REPEAT` asks each prompt that many times in a row, the same
+        // text: what the second and third asking cost is what the page cache and the arena
+        // saved, and what the first one costs is the drive's.
+        let repeat: usize = std::env::var("MAGNETAR_QWEN4EXP_SWEEP_REPEAT")
+            .ok()
+            .and_then(|count| count.trim().parse().ok())
+            .filter(|count| *count > 0)
+            .unwrap_or(1);
         for (index, size) in sizes.iter().enumerate() {
             for turn in 0..modes.len() {
                 let at = (index + turn) % modes.len();
                 let mode = modes[at];
                 let text = prompt_shifted(tokenizer, *size, 2 * (at + 1));
-                let title: &'static str = Box::leak(
-                    format!("prompt of about {size} tokens [la_{mode}]").into_boxed_str(),
-                );
-                jobs.push((
-                    title,
-                    text,
-                    1,
-                    "",
-                    Some((false, 0, false, 0, look_ahead_named(mode))),
-                ));
+                for asking in 1..=repeat {
+                    let title: &'static str = Box::leak(
+                        if repeat > 1 {
+                            format!("prompt of about {size} tokens [la_{mode}], asking {asking}")
+                        } else {
+                            format!("prompt of about {size} tokens [la_{mode}]")
+                        }
+                        .into_boxed_str(),
+                    );
+                    jobs.push((
+                        title,
+                        text.clone(),
+                        1,
+                        "",
+                        Some((false, 0, false, 0, look_ahead_named(mode))),
+                    ));
+                }
             }
         }
     }
