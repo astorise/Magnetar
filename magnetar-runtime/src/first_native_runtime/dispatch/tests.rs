@@ -7,6 +7,75 @@ use super::*;
 use crate::ExecutionGraphSemanticFingerprint;
 
 #[test]
+fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct Mapping {
+        bytes: Vec<u8>,
+        reads: Mutex<Vec<(u64, usize)>>,
+    }
+    impl crate::MappedPayload for Mapping {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn read_at(
+            &self,
+            offset: u64,
+            out: &mut [u8],
+        ) -> Result<(), crate::ProductionIngestionError> {
+            let start = usize::try_from(offset).unwrap();
+            let data = self.bytes.get(start..start + out.len()).ok_or_else(|| {
+                crate::ProductionIngestionError::PayloadOutOfBounds {
+                    identity: "head".into(),
+                }
+            })?;
+            out.copy_from_slice(data);
+            self.reads.lock().unwrap().push((offset, out.len()));
+            Ok(())
+        }
+        fn prefetch(&self, _: &[(u64, u64)]) {}
+    }
+
+    // More than one tile, with distinct rows and a short final tile.
+    let bytes = (0..67)
+        .flat_map(|row| [row as f32, 1.0, -1.0])
+        .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+        .collect();
+    let mapping = Arc::new(Mapping {
+        bytes,
+        reads: Mutex::new(Vec::new()),
+    });
+    let table = crate::RowTable::new(mapping.clone(), 67, 3, crate::RowTableDType::Bf16).unwrap();
+    let runtime = build_runtime();
+    let hidden = HostTensor::new([1, 3], vec![1.0, 2.0, -1.0]).unwrap();
+    let result = project_row_table_reference_cpu(&runtime, &hidden, &table).unwrap();
+    assert_eq!(result.logits.shape, [1, 67]);
+    assert_eq!(
+        result.logits.data,
+        (0..67).map(|row| row as f32 + 3.0).collect::<Vec<_>>()
+    );
+    assert_eq!(result.dispatches.len(), 2);
+    assert!(
+        result
+            .dispatches
+            .iter()
+            .all(|dispatch| dispatch.status == KernelResultStatus::Succeeded)
+    );
+    assert_eq!(
+        *mapping.reads.lock().unwrap(),
+        (0_u64..67)
+            .map(|row| (row * 6, 6_usize))
+            .collect::<Vec<_>>()
+    );
+
+    // Invalid geometry fails without reading another row.
+    let invalid = HostTensor::new([1, 2], vec![1.0, 2.0]).unwrap();
+    assert!(project_row_table_reference_cpu(&runtime, &invalid, &table).is_err());
+    assert_eq!(mapping.reads.lock().unwrap().len(), 67);
+}
+
+#[test]
 fn e2e_generation_step_logits_are_produced_by_the_evidence_bearing_dispatch() {
     let fixture = e2e_fixture().expect("fixture builds");
     let runtime = build_runtime();

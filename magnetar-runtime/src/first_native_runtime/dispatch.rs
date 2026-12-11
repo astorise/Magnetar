@@ -2,6 +2,78 @@
 
 use super::*;
 
+/// A row-wise reference projection and the dispatches that produced it.
+///
+/// This experimental helper is separate from production graph execution.
+/// It does not qualify native BF16, optimized Providers or GPU execution.
+pub struct ReferenceRowProjection {
+    /// `[1, vocabulary]` logits in table-row order.
+    pub logits: HostTensor,
+    /// One actual Reference CPU matmul dispatch per bounded tile.
+    pub dispatches: Vec<KernelDispatchResult>,
+}
+
+/// Multiply one `[1, hidden]` activation by a row-addressed
+/// `[vocabulary, hidden]` weight table, using bounded tiles and Reference CPU
+/// matmul dispatches. Only a tile is converted and transposed at a time; the
+/// entire table is never staged or transposed. The returned logits still
+/// occupy one f32 value per vocabulary entry.
+///
+/// The caller must ensure the table describes the authorized output weight.
+/// This is not a production graph operator or a GPU implementation.
+pub fn project_row_table_reference_cpu(
+    runtime: &Runtime,
+    hidden: &HostTensor,
+    table: &crate::RowTable,
+) -> Result<ReferenceRowProjection, InferenceApiError> {
+    const MAX_TILE_ROWS: u64 = 64;
+    const MAX_TILE_ELEMENTS: u64 = 1_048_576;
+    let failed = |reason: String| InferenceApiError::GenerationFailed { reason };
+    let (rows, columns) = hidden
+        .rows_cols()
+        .map_err(|error| failed(error.to_string()))?;
+    if rows != 1 || columns != table.columns() || columns > MAX_TILE_ELEMENTS {
+        return Err(failed(format!(
+            "row projection requires [1, {}] activations within the tile limit",
+            table.columns()
+        )));
+    }
+    let tile_rows = MAX_TILE_ROWS.min(MAX_TILE_ELEMENTS / columns);
+    let vocabulary = usize::try_from(table.rows())
+        .map_err(|_| failed("row projection vocabulary is too large".into()))?;
+    let mut logits = Vec::new();
+    logits
+        .try_reserve_exact(vocabulary)
+        .map_err(|error| failed(format!("cannot allocate row projection output: {error}")))?;
+    let mut dispatches = Vec::new();
+    let mut start = 0;
+    while start < table.rows() {
+        let end = start.saturating_add(tile_rows).min(table.rows());
+        let indices: Vec<_> = (start..end).collect();
+        table.prefetch(&indices);
+        let values = table
+            .read_rows(&indices)
+            .map_err(|error| failed(format!("cannot read projection rows: {error}")))?;
+        let stored = HostTensor::new([end - start, columns], values)
+            .map_err(|error| failed(error.to_string()))?;
+        let transposed = transpose_rows_cols(&stored).map_err(|error| failed(error.to_string()))?;
+        let (dispatch, output) = dispatch_matmul(runtime, hidden, &transposed)?;
+        if dispatch.provider != ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME) {
+            return Err(InferenceApiError::KernelUnavailable {
+                reason: "row projection requires a Reference CPU dispatch".into(),
+            });
+        }
+        logits.extend(output.data);
+        dispatches.push(dispatch);
+        start = end;
+    }
+    Ok(ReferenceRowProjection {
+        logits: HostTensor::new([1, table.rows()], logits)
+            .map_err(|error| failed(error.to_string()))?,
+        dispatches,
+    })
+}
+
 /// Physically transposes a rank-2 [`HostTensor`], returning a `[cols, rows]`
 /// tensor whose `[j, i]` entry is `tensor[i, j]`. [`dispatch_matmul`] always
 /// runs an untransposed `a @ b` (matching what the portable `matmul`
