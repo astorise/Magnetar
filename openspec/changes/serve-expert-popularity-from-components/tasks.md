@@ -1,7 +1,7 @@
 ## 1. Contract
 
 - [x] 1.1 Define contract 1.20.0 in `magnetar-component-api`: the optional `expert-priors` export and its `expert-popularity` types, the checksum, the provenance row, the cargo feature and the README range. It passes the crate's fmt, clippy, tests (including the additivity check), the `wasm32-wasip2` build and the docs, on branch `claude/expert-popularity`.
-- [ ] 1.2 Open the API repository's pull request and have 1.20.0 merged there. The Runtime's copy (3.1) is checked against the merged file.
+- [ ] 1.2 Open the API repository's pull request (opened: `magnetar-component-api` pull request 20) and have 1.20.0 merged there. The Runtime's copy (3.1) is checked against the merged file.
 
 ## 2. The Qwen Component
 
