@@ -79,6 +79,10 @@ on:
         required: false
         type: boolean
         default: false
+      cpu_techniques:
+        description: "With cpu_lane: also run S1 once for each of these MAGNETAR_CPU_KERNEL_TECHNIQUES masks, space-separated (the bit values are in providers/cpu src/native/quant.rs, module techniques), in this job so every mask reads the same CPU and quota. List 0 first and last to see the drift. Empty: none."
+        required: false
+        default: ""
       strata_ref:
         description: "With cpu_lane: also build and run Strata's own CPU expert benchmarks (kq_window_bench, iq_avx2_parity) at this commit, in the same job as S1 so both read the same CPU and quota. Empty: S1 only."
         required: false
@@ -196,6 +200,35 @@ jobs:
               echo "Round $round"
               echo '```'
               grep -E '^s1 ' "s1-round-$round.txt"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: S1 - the kernel techniques, one round each
+        if: ${{ inputs.cpu_techniques != '' }}
+        shell: bash
+        env:
+          TECHNIQUES: ${{ inputs.cpu_techniques }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TECHNIQUES" | grep -Eq '^[0-9]+( [0-9]+)*$'; then
+            echo "cpu_techniques must be space-separated integers" >&2
+            exit 1
+          fi
+          n=0
+          for mask in $TECHNIQUES; do
+            n=$((n + 1))
+            echo "::group::techniques $mask (step $n)"
+            MAGNETAR_CPU_KERNEL_TECHNIQUES="$mask" cargo test --locked --release --manifest-path providers/cpu/Cargo.toml s1_expert_matrix_costs -- --ignored --nocapture --test-threads=1 | tee "s1-techniques-$n-$mask.txt"
+            echo "::endgroup::"
+          done
+          {
+            echo '### S1 - the kernel techniques, in order'
+            n=0
+            for mask in $TECHNIQUES; do
+              n=$((n + 1))
+              echo "Mask $mask"
+              echo '```'
+              grep -E '^s1 ' "s1-techniques-$n-$mask.txt"
               echo '```'
             done
           } >> "$GITHUB_STEP_SUMMARY"
