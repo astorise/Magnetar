@@ -163,6 +163,13 @@ jobs:
           memory_report "after the setup"
       - name: Serve and measure, with and without the MTP draft layer
         timeout-minutes: 150
+        env:
+          # One line per request in the server log: where the decode time goes
+          # (waits, the CPU pool, the host, the plan, the activations, the jobs,
+          # the run) and the window's misses, hits and PCIe experts (Strata's
+          # docs/DETAILS.md, "Where a decode window's time goes"). The engine
+          # only counts and prints; nothing else changes.
+          STRATA_DECODE_TIMING: "1"
         run: |
           set -euo pipefail
           strata="$RUNNER_TEMP/strata"
