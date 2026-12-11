@@ -2,9 +2,9 @@
 //!
 //! This validates graph construction only; no checkpoint payload is loaded.
 
-use magnetar_component_olala::block_profile::MiniBlockProfile;
 use magnetar_loader_huggingface::{
     olala_attention_weights::plan_pinned_mini_attention_weights,
+    olala_block_weights::plan_pinned_mini_block_weights,
     olala_mamba_weights::plan_pinned_mini_mamba_weights, olala_profile::parse_pinned_mini_config,
 };
 use magnetar_runtime::{
@@ -48,33 +48,12 @@ fn component() -> (ComponentDigest, ModelComponentIdentity) {
     (digest, identity)
 }
 
-fn non_mixer_name(suffix: &str) -> &str {
-    match suffix {
-        "mixer_proj.weight" => "mixer_proj",
-        "gate_proj.weight" => "attention.gate_proj",
-        "geodesic_mixer.scale" => "geodesic_mixer.scale",
-        "geodesic_mixer.bias" => "geodesic_mixer.bias",
-        "geodesic_mlp.scale" => "geodesic_mlp.scale",
-        "geodesic_mlp.bias" => "geodesic_mlp.bias",
-        "mlp.moe_gate.weight" => "moe.router",
-        "mlp.expert_bias" => "moe.selection_bias",
-        "mlp.down_proj.weight" => "moe.routed_down",
-        "mlp.up_proj.weight" => "moe.routed_up",
-        "mlp.experts.experts.weight" => "moe.experts_in",
-        "mlp.experts.output_experts.weight" => "moe.experts_out",
-        "mlp.shared_experts.fc_1.weight" => "moe.shared.in",
-        "mlp.shared_experts.fc_2.weight" => "moe.shared.out",
-        other => panic!("unexpected Olala block weight {other}"),
-    }
-}
-
 #[test]
 fn pinned_olala_loader_plans_build_mamba_and_attention_component_segments() {
     let profile = parse_pinned_mini_config(CONFIG).unwrap();
     let inventory = magnetar_format_safetensors::parse_header(HEADER, 13_579_677_592)
         .unwrap()
         .tensors;
-    let block = MiniBlockProfile::from_huggingface_config(CONFIG).unwrap();
     let (digest, identity) = component();
 
     for (layer, operator, recurrent_count, history_count) in [
@@ -105,12 +84,15 @@ fn pinned_olala_loader_plans_build_mamba_and_attention_component_segments() {
                 );
             }
         }
-        let prefix = format!("model.layers.{layer}.");
-        for spec in block.plan_layer(layer).unwrap().weights {
-            let suffix = spec.checkpoint_name.strip_prefix(&prefix).unwrap();
-            let name = format!("layers.{layer}.{}", non_mixer_name(suffix));
-            let shape = spec.operator_shape.iter().map(|&n| n as u64).collect();
-            assert!(weights.insert(name, shape).is_none());
+        for plan in plan_pinned_mini_block_weights(CONFIG, &inventory, layer).unwrap() {
+            assert!(
+                weights
+                    .insert(
+                        plan.logical_name().to_owned(),
+                        plan.operator_shape().to_vec()
+                    )
+                    .is_none()
+            );
         }
         let request = FirstNativeHistoryPrefillGraphRequest {
             architecture: &profile.architecture,
@@ -139,24 +121,31 @@ fn pinned_olala_loader_plans_build_mamba_and_attention_component_segments() {
             let edge = &graph.edges[&TensorEdgeId::new(format!("weight.{name}"))];
             assert_eq!(&edge.descriptor.shape.dimensions, shape, "{name}");
         }
-        let missing = if layer == 1 {
+        let missing_mixer = if layer == 1 {
             "mamba3.in_proj"
         } else {
             "attention.query"
         };
-        weights.remove(&format!("layers.{layer}.{missing}"));
-        let request = FirstNativeHistoryPrefillGraphRequest {
-            architecture: &profile.architecture,
-            weight_shapes: &weights,
-            identity: &identity,
-            sequence_length: 2,
-            cached_token_count: 2,
-            max_positions: profile.max_positions,
-            segment: Some((layer as u32, layer as u32 + 1)),
-        };
-        assert!(
-            build_first_native_history_prefill_graph_from_named_component(&digest, &request)
-                .is_err()
-        );
+        for missing in [missing_mixer, "moe.router"] {
+            let mut incomplete = weights.clone();
+            assert!(
+                incomplete
+                    .remove(&format!("layers.{layer}.{missing}"))
+                    .is_some()
+            );
+            let request = FirstNativeHistoryPrefillGraphRequest {
+                architecture: &profile.architecture,
+                weight_shapes: &incomplete,
+                identity: &identity,
+                sequence_length: 2,
+                cached_token_count: 2,
+                max_positions: profile.max_positions,
+                segment: Some((layer as u32, layer as u32 + 1)),
+            };
+            assert!(
+                build_first_native_history_prefill_graph_from_named_component(&digest, &request)
+                    .is_err()
+            );
+        }
     }
 }
