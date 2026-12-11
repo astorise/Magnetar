@@ -52,7 +52,7 @@ The Hugging Face Kernel Hub illustrates the last point. Its kernels are PyTorch 
 
 ## Dependencies
 
-- Lots 0 to 4: [`define-kernel-artifact-sources`](../define-kernel-artifact-sources/proposal.md), [`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md), [`serve-kernel-bundles-and-swap-generations`](../serve-kernel-bundles-and-swap-generations/proposal.md), [`load-specialized-cpu-kernels`](../load-specialized-cpu-kernels/proposal.md), [`prepare-compiled-graph-artifacts`](../prepare-compiled-graph-artifacts/proposal.md).
+- Lots 0 to 4: [`define-kernel-artifact-sources`](../define-kernel-artifact-sources/proposal.md), [`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md), [`serve-kernel-bundles-and-swap-generations`](../serve-kernel-bundles-and-swap-generations/proposal.md), [`load-specialized-cpu-kernels`](../../../providers/cpu/openspec/changes/load-specialized-cpu-kernels/proposal.md), [`prepare-compiled-graph-artifacts`](../prepare-compiled-graph-artifacts/proposal.md).
 - C08 in [`run-bounded-external-autotuning`](../run-bounded-external-autotuning/proposal.md) for optimizer-produced variants.
 
 ## Compatibility and authority
