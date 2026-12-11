@@ -57,6 +57,8 @@ mod tests_olala_attention_checkpoint;
 #[cfg(test)]
 mod tests_olala_block_profile;
 #[cfg(test)]
+mod tests_olala_embedding_materialization;
+#[cfg(test)]
 mod tests_olala_loader_graph;
 #[cfg(test)]
 mod tests_olala_loader_profile;
