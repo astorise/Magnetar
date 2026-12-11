@@ -578,6 +578,12 @@ jobs:
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           kill "$dmon" 2>/dev/null || true
+          # What each GPU's link carried, in the log itself (the report is uploaded at the end of the job):
+          # the seconds the host sent it anything, its mean and its peak (MB/s).
+          awk '/^#/ { d = ($1 == "#") ? 1 : 0; for (i = 1; i <= NF; i++) { if ($i == "gpu") g = i - d; if ($i == "rxpci") r = i - d } next }
+               g && r && $r + 0 > 0 { n[$g]++; t[$g] += $r; if ($r + 0 > m[$g]) m[$g] = $r + 0 }
+               END { for (k in n) printf "PCIe, GPU %s: host to GPU in %d s, mean %.0f MB/s, peak %d MB/s\n", k, n[k], t[k] / n[k], m[k] }' \
+            "$report/pcie-dmon.txt" | sort | tee "$report/pcie-summary.txt"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
           {
             echo "memory of the job after the two-GPU run: peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
