@@ -1,6 +1,7 @@
 //! Connect the pinned Olala embedding plan to Runtime row-table loading.
 
 use magnetar_loader_huggingface::olala_embedding_source::prepare_pinned_mini_embedding_source;
+use magnetar_loader_huggingface::olala_profile::parse_pinned_mini_config;
 use magnetar_runtime::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -203,6 +204,58 @@ fn pinned_embedding_materializes_as_a_row_table_and_refuses_unmapped_sources() {
                     .row_table("token_embedding")
                     .is_none()
             );
+            assert!(reads.lock().unwrap().is_empty());
+        }
+    }
+}
+
+/// Exercise the production selector and the pinned loader adapter together.
+/// Only the embedding is in this synthetic manifest; it is not a full model.
+#[test]
+fn pinned_embedding_uses_the_production_row_table_selection() {
+    let profile = parse_pinned_mini_config(CONFIG).unwrap();
+    let inventory = magnetar_format_safetensors::parse_header(HEADER, 13_579_677_592)
+        .unwrap()
+        .tensors;
+    for mapped in [true, false] {
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let whole_reads = Arc::new(Mutex::new(0));
+        let source = Source {
+            mapped,
+            ranges: ranges.clone(),
+            reads: reads.clone(),
+            whole_reads: whole_reads.clone(),
+        };
+        let (metadata, source) =
+            prepare_pinned_mini_embedding_source(CONFIG, &inventory, source).unwrap();
+        let mut manifest = manifest(metadata);
+        manifest.architecture_config = Some(profile.architecture.clone());
+        let mut runtime = Runtime::builder()
+            .register_provider(Arc::new(ReferenceCpuProvider::new()))
+            .trust_store(ModelTrustStore::default().trust_digest(manifest.id.digest.value.clone()))
+            .build()
+            .unwrap();
+        let result = load_production_model_instance(&mut runtime, &manifest, &source);
+        assert_eq!(ranges.lock().unwrap()[0].identity, "model.embedding.weight");
+        assert_eq!(*whole_reads.lock().unwrap(), 0);
+        if mapped {
+            let instance = result.unwrap();
+            let table = runtime
+                .model_instance(&instance)
+                .unwrap()
+                .row_table("token_embedding")
+                .unwrap();
+            let values = table.read_rows(&[3, 0, 3]).unwrap();
+            assert!(values[..1536].iter().all(|&value| value == 4.0));
+            assert!(values[1536..3072].iter().all(|&value| value == 1.0));
+            assert!(values[3072..].iter().all(|&value| value == 4.0));
+            assert_eq!(
+                *reads.lock().unwrap(),
+                [(9216, 3072), (0, 3072), (9216, 3072)]
+            );
+        } else {
+            assert!(result.is_err());
             assert!(reads.lock().unwrap().is_empty());
         }
     }
