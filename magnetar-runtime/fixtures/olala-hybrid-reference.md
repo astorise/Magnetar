@@ -36,6 +36,9 @@ Its logits and subsequent decode steps match an unchunked generation, and its
 first generated logits match the upstream full-prefill logits. The test also
 checks a repeated session, default-off and disable behavior, and the 1.18
 Component's single-pass fallback.
+The 1.19 production test also supplies its synthetic token embedding through a
+row-mapped source that refuses whole-table reads; prefill and decode still match
+the synthetic reference. This does not authenticate or map a real checkpoint.
 
 This is not a real checkpoint, a BF16 projection, a GPU qualification or a
 multi-device pipeline qualification.
