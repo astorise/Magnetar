@@ -155,3 +155,72 @@ fn layers_sharing_kv_stay_with_their_source() {
         Err(LayerPlacementError::DoesNotFit { .. })
     ));
 }
+
+#[test]
+fn shares_weight_the_balanced_split_and_default_to_the_budgets() {
+    let bytes = LayerWeightBytes {
+        layers: vec![10; 10],
+        ..Default::default()
+    };
+    let devices = [(device("gpu0"), 1000), (device("gpu1"), 1000)];
+    let split = |plan: &LayerPlacement| plan.segments()[0].end_layer;
+    let equal = LayerPlacement::plan(&bytes, &devices, LayerPlacementPolicy::Balanced).unwrap();
+    assert_eq!(split(&equal), 5);
+    let none =
+        LayerPlacement::plan_with_shares(&bytes, &devices, LayerPlacementPolicy::Balanced, None)
+            .unwrap();
+    assert_eq!(none, equal);
+    let weighted = LayerPlacement::plan_with_shares(
+        &bytes,
+        &devices,
+        LayerPlacementPolicy::Balanced,
+        Some(&[3, 2]),
+    )
+    .unwrap();
+    assert_eq!(split(&weighted), 6);
+    // A share does not lift a Device's budget: GPU 0 holds 60 bytes at most here.
+    let small = [(device("gpu0"), 60), (device("gpu1"), 1000)];
+    let capped = LayerPlacement::plan_with_shares(
+        &bytes,
+        &small,
+        LayerPlacementPolicy::Balanced,
+        Some(&[9, 1]),
+    )
+    .unwrap();
+    assert_eq!(split(&capped), 6);
+    // Fill ignores the shares.
+    let fill = LayerPlacement::plan_with_shares(
+        &bytes,
+        &devices,
+        LayerPlacementPolicy::Fill,
+        Some(&[1, 9]),
+    )
+    .unwrap();
+    assert_eq!(fill.segments().len(), 1);
+}
+
+#[test]
+fn shares_are_one_positive_integer_per_device() {
+    assert_eq!(parse_shares("3,2", 2), Ok(vec![3, 2]));
+    assert_eq!(parse_shares(" 7 , 1 ", 2), Ok(vec![7, 1]));
+    for bad in ["3", "3,2,1", "3,x", "0,5", "", "3,-2"] {
+        assert!(
+            matches!(parse_shares(bad, 2), Err(LayerPlacementError::Invalid(_))),
+            "{bad:?} must be refused"
+        );
+    }
+    let bytes = LayerWeightBytes {
+        layers: vec![10; 4],
+        ..Default::default()
+    };
+    let devices = [(device("gpu0"), 100), (device("gpu1"), 100)];
+    assert!(matches!(
+        LayerPlacement::plan_with_shares(
+            &bytes,
+            &devices,
+            LayerPlacementPolicy::Balanced,
+            Some(&[1])
+        ),
+        Err(LayerPlacementError::Invalid(_))
+    ));
+}

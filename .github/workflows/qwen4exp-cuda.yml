@@ -51,6 +51,11 @@ on:
         required: false
         type: boolean
         default: false
+      placement_shares:
+        description: "Space-separated weights of the layers' split across the two GPUs (MAGNETAR_LAYER_PLACEMENT_SHARES, one integer per GPU, for instance \"default 3,2 7,3\"): the two-GPU step runs once for each, `default` being the Runtime's own split by memory. GPU 1 sits on a x4 PCIe link, GPU 0 on a x16."
+        required: false
+        type: string
+        default: ""
       expert_trace:
         description: Record the one-GPU steps' expert-arena lookups (expert-trace.txt in the report of the questions, long3/expert-trace.txt in the one of the 4K prompts), to replay cache policies offline.
         required: false
@@ -529,6 +534,7 @@ jobs:
           MAGNETAR_CUDA_SYNC_NODES: "0"
           MAGNETAR_CUDA_DEVICES: "0,1"
           MAGNETAR_LAYER_PLACEMENT: balanced
+          PLACEMENT_SHARES: ${{ inputs.placement_shares }}
           # Then Strata's protocol (strata_bench.py): short questions for the
           # first token and decode, a prompt of about 4K tokens for prefill.
           # With `two_gpus` the 4K prompt runs too, three times as Strata's
@@ -544,7 +550,21 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          report="$RUNNER_TEMP/qwen4exp-report/two-gpus"
+          # One run of the test for each split asked (`default`: the Runtime's own, by memory).
+          for shares in ${PLACEMENT_SHARES:-default}; do
+          if [ "$shares" != default ] && ! [[ "$shares" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            echo "placement_shares: '$shares' is not 'default' or integers separated by commas" >&2
+            exit 1
+          fi
+          sub=two-gpus
+          if [ "$shares" = default ]; then
+            unset MAGNETAR_LAYER_PLACEMENT_SHARES
+          else
+            export MAGNETAR_LAYER_PLACEMENT_SHARES="$shares"
+            sub="two-gpus-${shares//,/-}"
+          fi
+          echo "two GPUs, the layers split by shares: $shares (report $sub)"
+          report="$RUNNER_TEMP/qwen4exp-report/$sub"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
@@ -565,6 +585,7 @@ jobs:
             grep -E '^(anon|file|file_dirty|file_writeback|shmem) ' /sys/fs/cgroup/memory.stat 2>/dev/null || true
           } | tee "$report/memory-after.txt"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+          done
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
         # The phase attribution of the last pass with a node's time being its
         # Device time (one synchronization per node).
