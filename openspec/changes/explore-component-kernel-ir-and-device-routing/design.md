@@ -1,6 +1,6 @@
 ## Context
 
-The decode step of `qwen4_exp` on two RTX 3060 (12 GB) is 56 to 57 ms with the best layer split, against 40.2 ms for Strata on the same node and the same limits (rounds 25 to 31 of `support-qwen38-flash-next`; Strata run 48482270287). The Device's share is on par: 40 ms when every expert is resident, against 43 ms. The gap is the miss path: file reads 8.7 to 10.1 ms, routing 2.6 to 3 ms and launch 1.5 ms of host time a step, serialized with the Device through 48 barrier invocations (`compile-decode-programs-at-load`).
+The decode step of `qwen4_exp` on two RTX 3060 (12 GB) is 56 to 57 ms with the best layer split, against 40.2 ms for Strata on the same node and the same limits (rounds 25 to 31 of `support-qwen38-flash-next`; Strata run 48482270287). The Device's share is on par: 40 ms when every expert is resident, against 43 ms. The gap is the miss path: file reads 8.7 to 10.1 ms, routing 2.6 to 3 ms and launch 1.5 ms of host time a step, serialized with the Device by 48 host routing round trips a step, one per MoE layer, in a step the Runtime walks node by node (the host replay of `compile-decode-programs-at-load`; its segmented capture with barriers, section 2, is not implemented).
 
 What the rounds have already bounded, so this change does not re-measure it:
 
@@ -119,7 +119,7 @@ They run on measurement branches, one GPU job at a time, and their results are r
 
 - **Question.** Can routing and the lookup of an expert's slot move onto the Device, with the misses leaving it as a queue the host serves, and can a captured segment wait on that service without ending?
 - **Method.** Native kernels in the CUDA Provider: `top_k` over the router's logits, a table from expert to slot kept in Device memory, a compaction of the misses into pinned host memory. Whether a captured segment can wait on a flag the host writes (a stream memory operation inside a graph) is **not verified**; confirm it in the driver documentation and on the node's driver before building on it.
-- **Readout.** The chosen expert ids bit-identical to the host's routing on the recorded trace (the 549,999 lookups of round 26); the step's time with the barriers removed, against the current one.
+- **Readout.** The chosen expert ids bit-identical to the host's routing on the recorded trace (the 549,999 lookups of round 26); the step's time with the host routing round trips removed, against the current node-by-node step.
 - **Decision rule (proposed).** Routing and launch together are 4 to 5 ms of the 14 to 15 ms, so S2 pays alone only up to about that. It is a go if it is bit-identical and shortens the step, and it is judged together with S3.
 
 ### S3. Reading misses without a CPU copy
@@ -146,7 +146,7 @@ Checked on 2026-12-11 by parsing the 35 pending changes' spec deltas and proposa
 
 | Change | Overlap | Boundary |
 | --- | --- | --- |
-| `compile-decode-programs-at-load` | Device routing changes where barriers fall; the program is Runtime-derived from the graph | this change adds no node; a node or an attribute for Device routing is that change's delta if S2 goes |
+| `compile-decode-programs-at-load` | only its host replay has landed; its section 2 (segmented capture, barriers, task 2.5 making the barrier's launches replayable from a Device slot buffer) would change where the host routing round trips fall; the program is Runtime-derived from the graph | this change adds no node; S2 builds the Device routing and the slot table that task 2.5 needs and is judged with it; a node or an attribute for Device routing is that change's delta if S2 goes |
 | `execute-and-cache-moe-experts` | F05 trace-driven residency and hot-layer pinning are Runtime policy; the arena and tier are Provider-private | the Provider keeps the mechanics; policy inputs would come from F05 |
 | `operate-budgeted-weight-residency` | D11 pressure-driven admission with quotas that include prefetch; the host tier is sized for each Device by an environment variable | one authority for host-memory budgets; no textual conflict today |
 | `enforce-local-multigpu-and-expert-placement` | `Balanced` placement; `MAGNETAR_LAYER_PLACEMENT_SHARES` merged as an override | reconcile when that change is implemented; its tasks were not read in detail |
