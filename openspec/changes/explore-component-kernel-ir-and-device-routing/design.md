@@ -104,6 +104,44 @@ Computing a share of a layer's experts on the CPU makes the result depend on the
 - Derived from what S2 had to express, not designed ahead of it. The graph-builder WIT warns against claiming a generality no Component needs yet, and this applies here.
 - An interpreter first. One lowering (CUDA C text for NVRTC) second. Other backends only when a second Provider needs the same program.
 
+### D9. The host-memory budget: the Runtime owns it, a configuration declares it
+
+Recorded on 2026-12-11 with the maintainer, answering open question 6.
+
+- **One authority.** The Runtime is the single authority for the host memory that an expert tier, a reserve or a miss queue draws from. It holds one bound for the node and a quota for each Device inside the residency plan of `operate-budgeted-weight-residency`, whose D11 already requires separate and total quotas for weights, KV, workspace, prefetch and captures. Which of those quotas covers an expert tier is not decided here (open question 7).
+- **The Provider receives a quota.** It sizes its arena, tier and lane under it and no longer reads the size from an environment variable. Round 32 is the reason: two tiers of 12 GiB, each sized for one Device, pinned 24 GiB in a 24 GiB container and the job was killed.
+- **A declared configuration.** A hard bound for the node, stated as a share of the container's `memory.max` that leaves the page cache its part (under 24 GiB the page cache is the host tier that works, rounds 28 and 32), and a share for each Device. Both are validated at load and the sum is checked against the bound.
+- **Migration.** The `MAGNETAR_*` variables stay as overrides until the quota exists, with their defaults unchanged. This is track A's policy object and does not wait for the spikes.
+
+### D10. An optimizer in low-load phases is a stage of track A, optional, and comes after the configuration
+
+Recorded on 2026-12-11 with the maintainer.
+
+- **Configuration first.** A fixed, declared set of values (tier size, reserve, layer split, CPU-lane share) is what ships. An optimizer is an extension point on top of it, not a prerequisite for anything in this change, and not for closing the decode gap.
+- **A proposer, never an authority.** An optimizer would propose values for a few numeric settings inside an envelope the configuration declares. The proposals are data. The Runtime admits them through qualification, a canary, hysteresis and rollback; the optimizer holds no privilege and runs outside the decode path.
+- **It competes for the same resources.** It uses the node's memory and its 3-CPU quota, which the loaded models also use. It must yield as soon as load returns, and its use of host memory counts against the quota of D9.
+- **What exists today.** `run-bounded-external-autotuning` specifies campaigns outside the decode path, canaries, immutable generations, hysteresis and rollback for qualified kernel candidates. It does not cover policy parameters such as a budget share, and it does not name a language model as a proposer. Covering them is a delta of that change or a change of its own (open question 7).
+- **A model may not be needed.** About five numeric settings can be searched without one. Whether a language model adds anything is not established.
+
+### D11. S2 and task 2.5 of `compile-decode-programs-at-load` share one Device buffer
+
+Recorded on 2026-12-11 with the maintainer.
+
+- **Shared by data.** One Device buffer owned by the Provider holds the table from expert to slot and the queue of misses, with a stable layout. A captured segment receives it as a buffer argument. The launches of a barrier (task 2.5, which reads the experts' slots from a Device buffer) and the routing kernels of S2 read the same buffer, so routing and the slot table are built once, and a segment stays replayable when the slots change because only the buffer's content changes.
+- **No code sharing mechanism is needed.** No function pointer on the Device and no dynamic parallelism: a buffer argument is enough.
+- **The JIT and its cache (D5) are compatible and not required.** At load they specialize constants such as the number of experts and the top-k. They are not on S2's critical path.
+- **S2 is folded into task 2.5** as the spike that precedes it, placed after tasks 2.1 to 2.4 of that change. If S2 passes, its kernels are 2.5's implementation. What S2 must establish first is still **not verified**: whether a captured segment can wait on a flag the host writes. If it cannot, a segment ends at the barrier and the shared buffer still holds.
+
+### D12. The CPU lane: the mechanism with the Provider that owns the Device, the kernels from the CPU Provider, the behaviour declared by configuration
+
+Recorded on 2026-12-11 with the maintainer, answering open question 4 in part.
+
+- **Configuration.** Whether the lane exists, how many cores it may use, the largest share of a layer's misses it takes, and the accumulation mode of D7 (a declared tolerance or a fixed order) are settings. A feedback controller may move the share at run time inside the declared bound. An optimizer (D10) may propose values, never exceed the bound.
+- **The mechanism** (choosing the misses, sending them, adding the result into the Device's accumulation) lives with the Provider that owns the Device. **The expert kernels** come from the CPU Provider, whose AVX2 changes (`execute-quantized-weights-on-cpu`, `optimize-cpu-simd-and-locality`, `load-specialized-cpu-kernels`) have no task done, or, in track B, from the same program lowered to the CPU.
+- **Reserved cores.** The 3-CPU quota is shared with the Runtime's host threads and with the other loaded models, so the configuration reserves cores and the lane never takes more.
+- **Nothing ships before S1 and D7's choice.** If S1 finds fewer than about 10 % of a step's misses absorbable, there is no lane and no configuration for it. The default of the accumulation mode is still to be chosen before a lane ships.
+- **Where it is tracked.** Task 4.3 of `support-qwen38-flash-next` is attributed to `enforce-local-multigpu-and-expert-placement`. This change moves nothing.
+
 ## Spikes
 
 They run on measurement branches, one GPU job at a time, and their results are recorded in this design. None lands on `main` as a feature.
@@ -134,7 +172,7 @@ S2 and S3 together are bounded by about 47 ms (D1 table). Beyond it only a CPU l
 
 1. **Stage 0: S1, S2, S3.** S1 needs no GPU. The others use the node one job at a time, and a lost runner is not re-run.
 2. **Decision gate.** Record in this design: the ceiling the spikes found, whether track B is justified by performance, by portability only or not now, and the answers to the open questions. Spec deltas are written after it and not before.
-3. **Stage A, any time:** the Provider's policy object and a bound on the sum of the Devices' host memory. It is a change of its own.
+3. **Stage A, any time:** the Provider's policy object, the host-memory quota the Runtime hands it (D9) and a bound on the sum of the Devices' host memory. It is a change of its own. An optional optimizer of the declared values (D10) comes after it.
 4. **Stage B1:** the minimal IR with its interpreter and one CUDA lowering behind a Provider setting that is off by default, with the native implementation as oracle.
 5. **Stage B2:** one model-specific operator moved into the Qwen Component, then the others one at a time, each against its oracle.
 
@@ -146,14 +184,14 @@ Checked on 2026-12-11 by parsing the 35 pending changes' spec deltas and proposa
 
 | Change | Overlap | Boundary |
 | --- | --- | --- |
-| `compile-decode-programs-at-load` | only its host replay has landed; its section 2 (segmented capture, barriers, task 2.5 making the barrier's launches replayable from a Device slot buffer) would change where the host routing round trips fall; the program is Runtime-derived from the graph | this change adds no node; S2 builds the Device routing and the slot table that task 2.5 needs and is judged with it; a node or an attribute for Device routing is that change's delta if S2 goes |
+| `compile-decode-programs-at-load` | only its host replay has landed; its section 2 (segmented capture, barriers, task 2.5 making the barrier's launches replayable from a Device slot buffer) would change where the host routing round trips fall; the program is Runtime-derived from the graph | this change adds no node; S2 is folded into task 2.5 as the spike that precedes it and both read one Device buffer (D11); a node or an attribute for Device routing is that change's delta if S2 goes |
 | `execute-and-cache-moe-experts` | F05 trace-driven residency and hot-layer pinning are Runtime policy; the arena and tier are Provider-private | the Provider keeps the mechanics; policy inputs would come from F05 |
-| `operate-budgeted-weight-residency` | D11 pressure-driven admission with quotas that include prefetch; the host tier is sized for each Device by an environment variable | one authority for host-memory budgets; no textual conflict today |
+| `operate-budgeted-weight-residency` | D11 pressure-driven admission with quotas that include prefetch; the host tier is sized for each Device by an environment variable | the Runtime is the one authority for host-memory budgets and hands each Provider a quota (D9); which of D11's quotas covers an expert tier is open; no textual conflict today |
 | `enforce-local-multigpu-and-expert-placement` | `Balanced` placement; `MAGNETAR_LAYER_PLACEMENT_SHARES` merged as an override | reconcile when that change is implemented; its tasks were not read in detail |
 | `define-kernel-artifact-sources`, `prepare-prebuilt-cuda-kernels` | the binary path and a closed launch descriptor | two paths stay apart: lot 1 never compiles source, a kernel program is compiled |
 | `prepare-compiled-graph-artifacts` | the `CompiledGraph` kind | a kernel program is not a compiled graph; the names stay distinct (D3) |
 | `evaluate-iree-provider-compilation` | C07 is a compiler behind a Provider, an alternative lowering | an IR would be one more `KernelSourceFormat`; reuse that experiment's compile time, memory and steady-state measurements when choosing |
-| `run-bounded-external-autotuning` | campaigns outside the hot path | none: compilation is at load |
+| `run-bounded-external-autotuning` | campaigns outside the hot path, for qualified kernel candidates; an optimizer of declared policy values (D10) would use the same mechanism | none for compilation, which is at load; policy parameters are not covered today and would be that change's delta or a change of their own |
 
 ## Risks / Trade-offs
 
@@ -170,6 +208,7 @@ Checked on 2026-12-11 by parsing the 35 pending changes' spec deltas and proposa
 1. Is the first goal the portability and hygiene of B, or closing the gap to Strata with C? The order of the staging follows the answer.
 2. Must a shipped program be safe by construction, or is a Component signed by its owner trusted to ship CUDA C (O1)?
 3. How many backends beyond CUDA are expected soon (ROCm, Metal, WGPU)? They are what repays a lowering.
-4. For a CPU lane: a declared tolerance or a fixed accumulation order (D7)?
+4. For a CPU lane: a declared tolerance or a fixed accumulation order (D7)? D12 makes the mode a setting; the default is still to be chosen before a lane ships.
 5. Is the cache's policy declared by the Component with native code behind it, or entirely native?
-6. Who owns the host-memory budget the host tier and a miss lane draw from: the Runtime's residency plan or the Provider?
+6. Resolved on 2026-12-11 (D9): the Runtime owns the host-memory budget and hands the Provider a quota.
+7. Which quota of `operate-budgeted-weight-residency` covers an expert tier and a miss queue (prefetch or a new one), and should `run-bounded-external-autotuning` cover policy parameters, with a language model as an optional proposer (D9, D10)?

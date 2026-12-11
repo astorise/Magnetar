@@ -29,6 +29,7 @@ Exploration only. No code, no WIT and no spec delta.
 - **Three spikes with a readout and a decision rule each:** the ceiling of a CPU lane (S1), Device-side routing with a slot table and a miss queue (S2), and reading misses without a CPU copy inside a 24 GiB container (S3).
 - **A decision gate** after the spikes: track B is justified by performance, by portability only, or not now. Spec deltas are written only after it.
 - **What does not move to a Component:** the arena, the host tier, the reader pool, DMA, eviction and every native handle stay with the Provider.
+- **Four decisions recorded on 2026-12-11 with the maintainer** (design D9 to D12): the Runtime owns the host-memory budget and hands each Provider a quota declared by configuration; an optimizer of the declared values in low-load phases is an optional stage of track A, never an authority; S2 is folded into task 2.5 of `compile-decode-programs-at-load` and both read one Device buffer; the CPU lane's behaviour is declared by configuration, its mechanism stays with the Provider that owns the Device and its kernels come from the CPU Provider, and nothing ships before S1.
 - **The overlaps with pending changes**, with the boundary each keeps.
 
 ## Capabilities
@@ -63,7 +64,7 @@ None as prerequisites. Related changes, each keeping its own scope (the boundari
 - [`enforce-local-multigpu-and-expert-placement`](../enforce-local-multigpu-and-expert-placement/proposal.md): placement across Devices.
 - [`define-kernel-artifact-sources`](../define-kernel-artifact-sources/proposal.md), [`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md), [`prepare-compiled-graph-artifacts`](../prepare-compiled-graph-artifacts/proposal.md), [`publish-accelerator-packages`](../publish-accelerator-packages/proposal.md): delivery of binaries and compiled graphs.
 - [`evaluate-iree-provider-compilation`](../evaluate-iree-provider-compilation/proposal.md): a compiler behind a Provider, the closest alternative to a Magnetar IR.
-- [`run-bounded-external-autotuning`](../run-bounded-external-autotuning/proposal.md): campaigns outside the hot path.
+- [`run-bounded-external-autotuning`](../run-bounded-external-autotuning/proposal.md): campaigns outside the hot path, for qualified kernel candidates. Whether it also covers declared policy values (design D10) is open.
 - [`support-qwen38-flash-next`](../support-qwen38-flash-next/proposal.md): the checkpoint, the baseline and the measured rounds.
 
 ## Compatibility and authority
