@@ -820,6 +820,19 @@ fn prompt_shifted(tokenizer: &dyn Tokenizer, tokens: usize, shift: usize) -> Str
     text
 }
 
+/// [`prompt_shifted`] cut back, a word at a time, to at most `tokens` tokens: a text of that
+/// size to within a word, where the sentences it is made of overshoot by up to a sentence.
+fn prompt_exact(tokenizer: &dyn Tokenizer, tokens: usize, shift: usize) -> String {
+    let mut text = prompt_shifted(tokenizer, tokens, shift);
+    while token_count(tokenizer, &text) > tokens {
+        match text.trim_end().rsplit_once(' ') {
+            Some((head, _)) => text = head.to_string(),
+            None => break,
+        }
+    }
+    text
+}
+
 /// The look-ahead mode a name stands for (`always`, `adaptive`, `off`).
 fn look_ahead_named(name: &str) -> Option<magnetar_provider_cuda::kernels::LookAhead> {
     use magnetar_provider_cuda::kernels::LookAhead;
@@ -840,6 +853,81 @@ fn cpu_throttling() -> Option<(u64, u64)> {
             .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
     };
     Some((value("nr_throttled")?, value("throttled_usec")?))
+}
+
+/// What the process has read so far, by which way: the bytes fetched from the storage (`read_bytes`
+/// of `/proc/self/io`, whether a direct read, a read call or a fault of the mapping brought them),
+/// the bytes the read calls returned (`rchar`, the cache's hits included), the mapping's major
+/// page faults, and the container's file cache. A prompt's difference says how much of its
+/// reading the loader's read-ahead (direct reads) did and how much fell to the mapping.
+#[derive(Clone, Copy)]
+struct ProcessIo {
+    storage: u64,
+    calls: u64,
+    major_faults: u64,
+    file_cache: Option<u64>,
+    /// The microseconds some task (`.0`) and every task (`.1`) of the container stalled on
+    /// memory (`memory.pressure`) and on the drive (`io.pressure`).
+    memory_stall: Option<(u64, u64)>,
+    drive_stall: Option<(u64, u64)>,
+    /// The pages the container's direct reclaim scanned (`pgscan_direct`: the allocating task
+    /// itself freeing page cache) and the times it hit its memory limit (`memory.events`' `max`).
+    direct_scan: Option<u64>,
+    limit_hits: Option<u64>,
+}
+
+/// A pressure file's `total=` (microseconds) of its `some` and `full` lines.
+fn pressure_totals(path: &str) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let total = |kind: &str| {
+        text.lines()
+            .find(|line| line.starts_with(kind))?
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("total=")?.parse::<u64>().ok())
+    };
+    Some((total("some ")?, total("full ")?))
+}
+
+fn process_io() -> Option<ProcessIo> {
+    let io = std::fs::read_to_string("/proc/self/io").ok()?;
+    let field = |name: &str| {
+        io.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+    };
+    // The command's name is in parentheses and may hold spaces: the fields count from after it,
+    // and the major faults are the tenth (`majflt`, the twelfth of the line).
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let major_faults = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(9)?
+        .parse()
+        .ok()?;
+    let memory_stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok();
+    let stat_field = |name: &str| {
+        memory_stat.as_ref().and_then(|stat| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+        })
+    };
+    let limit_hits = std::fs::read_to_string("/sys/fs/cgroup/memory.events")
+        .ok()
+        .and_then(|events| {
+            events
+                .lines()
+                .find_map(|line| line.strip_prefix("max ")?.trim().parse::<u64>().ok())
+        });
+    Some(ProcessIo {
+        storage: field("read_bytes:")?,
+        calls: field("rchar:")?,
+        major_faults,
+        file_cache: stat_field("file "),
+        memory_stall: pressure_totals("/sys/fs/cgroup/memory.pressure"),
+        drive_stall: pressure_totals("/sys/fs/cgroup/io.pressure"),
+        direct_scan: stat_field("pgscan_direct "),
+        limit_hits,
+    })
 }
 
 /// The container's CPU quota (`cpu.max`: microseconds of CPU per period, then the period).
@@ -893,11 +981,37 @@ fn strata_protocol(
     let mut jobs: Vec<(&'static str, String, usize, &'static str, Options)> = if three_questions {
         // Sentences 0-2, 4-6 and 8-10 of the text: three texts of the same size with no sentence
         // in common, hence three routings.
-        let questions = [
-            prompt_shifted(tokenizer, 46, 0),
-            prompt_shifted(tokenizer, 46, 4),
-            prompt_shifted(tokenizer, 46, 8),
-        ];
+        // `MAGNETAR_QWEN4EXP_QUESTION_SIZES` (three sizes in tokens, comma-separated) cuts each
+        // question to that size, as Strata's three are 51, 43 and 46 tokens: the sentences
+        // alone make ours 60, 60 and 66, and a prompt over 64 tokens takes other Kernels.
+        let sizes: Option<Vec<usize>> = std::env::var("MAGNETAR_QWEN4EXP_QUESTION_SIZES")
+            .ok()
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|size| size.trim().parse().ok())
+                    .collect::<Vec<usize>>()
+            })
+            .filter(|sizes| sizes.len() == 3 && sizes.iter().all(|size| *size > 0));
+        let questions = match &sizes {
+            Some(sizes) => [
+                prompt_exact(tokenizer, sizes[0], 0),
+                prompt_exact(tokenizer, sizes[1], 4),
+                prompt_exact(tokenizer, sizes[2], 8),
+            ],
+            None => [
+                prompt_shifted(tokenizer, 46, 0),
+                prompt_shifted(tokenizer, 46, 4),
+                prompt_shifted(tokenizer, 46, 8),
+            ],
+        };
+        // `MAGNETAR_QWEN4EXP_QUESTION_TOKENS` is how many tokens each question asks for (100, as
+        // Strata's protocol does): at 1 a pass is the prefill alone, and the kernel and node
+        // tables printed after it are the first token's.
+        let asked: usize = std::env::var("MAGNETAR_QWEN4EXP_QUESTION_TOKENS")
+            .ok()
+            .and_then(|count| count.trim().parse().ok())
+            .filter(|count| *count > 0)
+            .unwrap_or(100);
         let mut jobs = Vec::new();
         for run in 1..=3usize {
             for (number, text) in questions.iter().enumerate() {
@@ -908,7 +1022,7 @@ fn strata_protocol(
                 } else {
                     ""
                 };
-                jobs.push((title, text.clone(), 100, strata, None));
+                jobs.push((title, text.clone(), asked, strata, None));
             }
         }
         jobs
@@ -977,6 +1091,14 @@ fn strata_protocol(
         })
         .filter(|variants: &Vec<(String, Options)>| !variants.is_empty())
         .unwrap_or_else(|| vec![(String::new(), None)]);
+    // The rows up to which a matmul reads a packed weight as it is, for the sweep's prompts that
+    // set one (`MAGNETAR_QWEN4EXP_SWEEP_PACKED`); every other job runs on the Provider's own.
+    let mut packed_rows: std::collections::HashMap<&'static str, u64> =
+        std::collections::HashMap::new();
+    // The prefill logits and token of the first prompt of each text of the sweep that set one:
+    // the same text under another setting is compared with them.
+    let mut packed_reference: std::collections::HashMap<String, (Vec<f32>, Vec<u32>)> =
+        std::collections::HashMap::new();
     let mut long_seconds: Vec<(String, usize, f64)> = Vec::new();
     // The first long run's prefill logits and token: the other runs, whatever their variant, are
     // compared with them (the preload and the readers change when and how the experts reach the
@@ -1025,25 +1147,71 @@ fn strata_protocol(
             .map(|mode| &*Box::leak(mode.trim().to_string().into_boxed_str()))
             .filter(|mode| look_ahead_named(mode).is_some())
             .collect();
+        // `MAGNETAR_QWEN4EXP_SWEEP_REPEAT` asks each prompt that many times in a row, the same
+        // text: what the second and third asking cost is what the page cache and the arena
+        // saved, and what the first one costs is the drive's.
+        let repeat: usize = std::env::var("MAGNETAR_QWEN4EXP_SWEEP_REPEAT")
+            .ok()
+            .and_then(|count| count.trim().parse().ok())
+            .filter(|count| *count > 0)
+            .unwrap_or(1);
+        // `MAGNETAR_QWEN4EXP_SWEEP_PACKED` (rows, comma-separated): each size also at each of these
+        // values of the row count up to which a matmul reads a packed weight as it is (64 by
+        // default; over it the weight is dequantized to f32 for the call). The values of a size
+        // share its text, whose prefill logits the later ones are compared with, and take it in
+        // an order that rotates from one size to the next.
+        let packed: Vec<Option<u64>> = std::env::var("MAGNETAR_QWEN4EXP_SWEEP_PACKED")
+            .ok()
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|rows| rows.trim().parse().ok())
+                    .filter(|rows| *rows > 0)
+                    .map(Some)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|values| !values.is_empty())
+            .unwrap_or_else(|| vec![None]);
         for (index, size) in sizes.iter().enumerate() {
             for turn in 0..modes.len() {
                 let at = (index + turn) % modes.len();
                 let mode = modes[at];
                 let text = prompt_shifted(tokenizer, *size, 2 * (at + 1));
-                let title: &'static str = Box::leak(
-                    format!("prompt of about {size} tokens [la_{mode}]").into_boxed_str(),
-                );
-                jobs.push((
-                    title,
-                    text,
-                    1,
-                    "",
-                    Some((false, 0, false, 0, look_ahead_named(mode))),
-                ));
+                for step in 0..packed.len() {
+                    let rows = packed[(step + index) % packed.len()];
+                    let label = rows
+                        .map(|rows| format!(" [packed {rows}]"))
+                        .unwrap_or_default();
+                    for asking in 1..=repeat {
+                        let title: &'static str = Box::leak(
+                            if repeat > 1 {
+                                format!(
+                                    "prompt of about {size} tokens [la_{mode}]{label}, asking {asking}"
+                                )
+                            } else {
+                                format!("prompt of about {size} tokens [la_{mode}]{label}")
+                            }
+                            .into_boxed_str(),
+                        );
+                        if let Some(rows) = rows {
+                            packed_rows.insert(title, rows);
+                        }
+                        jobs.push((
+                            title,
+                            text.clone(),
+                            1,
+                            "",
+                            Some((false, 0, false, 0, look_ahead_named(mode))),
+                        ));
+                    }
+                }
             }
         }
     }
     for (title, prompt, max_tokens, strata, options) in jobs {
+        // Some(0) hands the limit back to the Provider's own (64 rows, or the environment's).
+        magnetar_provider_cuda::kernels::set_packed_matmul_max_rows(Some(
+            packed_rows.get(title).copied().unwrap_or(0),
+        ));
         if let Some((preload, readers, int8, tier_gib, look_ahead)) = options {
             magnetar_provider_cuda::kernels::set_look_ahead(look_ahead);
             magnetar_provider_cuda::kernels::set_prefill_options(Some(preload), Some(readers));
@@ -1060,6 +1228,7 @@ fn strata_protocol(
         let prefill_stats = std::cell::RefCell::new(None);
         let prefill_reads = std::cell::RefCell::new(Vec::new());
         let throttled_before = cpu_throttling();
+        let io_before = process_io();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             generate_with(model, prompt, max_tokens, experts, ngram, &mut || {
                 *prefill_stats.borrow_mut() = Some((rig.stats)());
@@ -1088,6 +1257,37 @@ fn strata_protocol(
                 cpu_quota(),
                 periods - periods_before,
                 (micros - micros_before) as f64 / 1e3,
+            );
+        }
+        if let (Some(now), Some(before)) = (process_io(), io_before) {
+            let _ = writeln!(
+                report,
+                "\n  {title}: process I/O: {:.0} MB fetched from the storage, {:.0} MB returned by read calls, {} major page faults of the mapping; the container's file cache {} -> {}",
+                now.storage.saturating_sub(before.storage) as f64 / 1e6,
+                now.calls.saturating_sub(before.calls) as f64 / 1e6,
+                now.major_faults.saturating_sub(before.major_faults),
+                gib(before.file_cache),
+                gib(now.file_cache),
+            );
+            let stall = |now: Option<(u64, u64)>, before: Option<(u64, u64)>| match (now, before) {
+                (Some(now), Some(before)) => format!(
+                    "{:.0} ms ({:.0} ms with every task stalled)",
+                    now.0.saturating_sub(before.0) as f64 / 1e3,
+                    now.1.saturating_sub(before.1) as f64 / 1e3
+                ),
+                _ => "not read".to_string(),
+            };
+            let count = |now: Option<u64>, before: Option<u64>| match (now, before) {
+                (Some(now), Some(before)) => now.saturating_sub(before).to_string(),
+                _ => "not read".to_string(),
+            };
+            let _ = writeln!(
+                report,
+                "\n  {title}: stalled on memory {}, on the drive {}; direct reclaim scanned {} pages; the container hit its memory limit {} times",
+                stall(now.memory_stall, before.memory_stall),
+                stall(now.drive_stall, before.drive_stall),
+                count(now.direct_scan, before.direct_scan),
+                count(now.limit_hits, before.limit_hits),
             );
         }
         let first = pass.steps[0].seconds;
@@ -1125,6 +1325,39 @@ fn strata_protocol(
                             pass.generated, generated
                         );
                     }
+                }
+            }
+        }
+        if title.contains(" [packed ")
+            && let Some(logits) = pass.logits.first()
+        {
+            match packed_reference.get(prompt) {
+                None => {
+                    packed_reference
+                        .insert(prompt.clone(), (logits.clone(), pass.generated.clone()));
+                }
+                Some((reference, generated)) => {
+                    let apart = logits
+                        .iter()
+                        .zip(reference)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    let rms = |values: &mut dyn Iterator<Item = f32>| {
+                        let (sum, count) = values
+                            .fold((0.0_f64, 0_usize), |(sum, count), value| {
+                                (sum + f64::from(value).powi(2), count + 1)
+                            });
+                        (sum / count.max(1) as f64).sqrt()
+                    };
+                    let difference = rms(&mut logits.iter().zip(reference).map(|(a, b)| a - b));
+                    let scale = rms(&mut reference.iter().copied());
+                    let _ = writeln!(
+                        report,
+                        "\n  {title}: the prefill's logits differ from the first setting's of the same text by \
+                             at most {apart:e} (rms {difference:e} of the logits' rms {scale:e}); \
+                             the token {:?} (the first setting's {:?}).",
+                        pass.generated, generated
+                    );
                 }
             }
         }

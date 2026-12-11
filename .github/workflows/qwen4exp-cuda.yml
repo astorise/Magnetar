@@ -51,6 +51,11 @@ on:
         required: false
         type: boolean
         default: false
+      placement_shares:
+        description: "Space-separated weights of the layers' split across the two GPUs (MAGNETAR_LAYER_PLACEMENT_SHARES, one integer per GPU, for instance \"default 3,2 7,3\"): the two-GPU step runs once for each, `default` being the Runtime's own split by memory. GPU 1 sits on a x4 PCIe link, GPU 0 on a x16."
+        required: false
+        type: string
+        default: ""
       expert_trace:
         description: Record the one-GPU steps' expert-arena lookups (expert-trace.txt in the report of the questions, long3/expert-trace.txt in the one of the 4K prompts), to replay cache policies offline.
         required: false
@@ -529,6 +534,7 @@ jobs:
           MAGNETAR_CUDA_SYNC_NODES: "0"
           MAGNETAR_CUDA_DEVICES: "0,1"
           MAGNETAR_LAYER_PLACEMENT: balanced
+          PLACEMENT_SHARES: ${{ inputs.placement_shares }}
           # Then Strata's protocol (strata_bench.py): short questions for the
           # first token and decode, a prompt of about 4K tokens for prefill.
           # With `two_gpus` the 4K prompt runs too, three times as Strata's
@@ -544,12 +550,40 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          report="$RUNNER_TEMP/qwen4exp-report/two-gpus"
+          # One run of the test for each split asked (`default`: the Runtime's own, by memory).
+          for shares in ${PLACEMENT_SHARES:-default}; do
+          if [ "$shares" != default ] && ! [[ "$shares" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            echo "placement_shares: '$shares' is not 'default' or integers separated by commas" >&2
+            exit 1
+          fi
+          sub=two-gpus
+          if [ "$shares" = default ]; then
+            unset MAGNETAR_LAYER_PLACEMENT_SHARES
+          else
+            export MAGNETAR_LAYER_PLACEMENT_SHARES="$shares"
+            sub="two-gpus-${shares//,/-}"
+          fi
+          echo "two GPUs, the layers split by shares: $shares (report $sub)"
+          report="$RUNNER_TEMP/qwen4exp-report/$sub"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
+          # The PCIe link of each GPU (its generation drops when it is idle, its width does not),
+          # and what each one's link carried a second at a time during the run (`rxpci` is what
+          # the host sent it, MB/s): the second GPU's expert layers take twice the first's for
+          # the same number of misses (run 48638046121).
+          nvidia-smi --query-gpu=index,pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max --format=csv | tee "$report/pcie-links.txt"
+          nvidia-smi dmon -s t -d 1 -o T > "$report/pcie-dmon.txt" 2>&1 &
+          dmon=$!
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
+          kill "$dmon" 2>/dev/null || true
+          # What each GPU's link carried, in the log itself (the report is uploaded at the end of the job):
+          # the seconds the host sent it anything, its mean and its peak (MB/s).
+          awk '/^#/ { d = ($1 == "#") ? 1 : 0; for (i = 1; i <= NF; i++) { if ($i == "gpu") g = i - d; if ($i == "rxpci") r = i - d } next }
+               g && r && $r + 0 > 0 { n[$g]++; t[$g] += $r; if ($r + 0 > m[$g]) m[$g] = $r + 0 }
+               END { for (k in n) printf "PCIe, GPU %s: host to GPU in %d s, mean %.0f MB/s, peak %d MB/s\n", k, n[k], t[k] / n[k], m[k] }' \
+            "$report/pcie-dmon.txt" | sort | tee "$report/pcie-summary.txt"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
           {
             echo "memory of the job after the two-GPU run: peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
@@ -557,6 +591,7 @@ jobs:
             grep -E '^(anon|file|file_dirty|file_writeback|shmem) ' /sys/fs/cgroup/memory.stat 2>/dev/null || true
           } | tee "$report/memory-after.txt"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+          done
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
         # The phase attribution of the last pass with a node's time being its
         # Device time (one synchronization per node).

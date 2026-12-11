@@ -1546,7 +1546,8 @@ pub(super) fn layer_placement_bytes(
 /// `enforce-local-multigpu-and-expert-placement` G05: when `provider`
 /// exposes several Devices, the Runtime places the Model Instance's decoder
 /// layers across them ([`crate::layer_placement::LayerPlacement::plan`],
-/// policy from [`crate::layer_placement::LayerPlacementPolicy::from_env`])
+/// policy from [`crate::layer_placement::LayerPlacementPolicy::from_env`], its
+/// spread weighted by `MAGNETAR_LAYER_PLACEMENT_SHARES` when set)
 /// and hands the plan to the Provider before any weight is written. A
 /// single-Device Provider gets no plan.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -1601,8 +1602,15 @@ pub(super) fn apply_production_layer_placement(
             .and_then(|config| config.layer_layout.as_deref()),
         &mapped_tables,
     );
-    let placement = LayerPlacement::plan(&bytes, &devices, LayerPlacementPolicy::from_env())
+    let shares = LayerPlacementPolicy::shares_from_env(devices.len())
         .map_err(|error| failed(format!("layer placement: {error}")))?;
+    let placement = LayerPlacement::plan_with_shares(
+        &bytes,
+        &devices,
+        LayerPlacementPolicy::from_env(),
+        shares.as_deref(),
+    )
+    .map_err(|error| failed(format!("layer placement: {error}")))?;
     execution
         .apply_layer_placement(&placement)
         .map_err(|error| failed(format!("layer placement: {error}")))

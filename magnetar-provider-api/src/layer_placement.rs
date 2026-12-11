@@ -50,6 +50,41 @@ impl LayerPlacementPolicy {
             _ => Self::Fill,
         }
     }
+
+    /// `MAGNETAR_LAYER_PLACEMENT_SHARES=3,2` weights [`Self::Balanced`]'s
+    /// spread: each Device (in the order of its Provider) takes a share of
+    /// the weights proportional to its number instead of to its budget, for
+    /// Devices whose links to the host differ (a Device on a x4 link is
+    /// worse placed to stream experts than one on a x16 link). Nothing set
+    /// is `None`; a value that is not one positive integer per Device is an
+    /// error, not a silent default.
+    pub fn shares_from_env(devices: usize) -> Result<Option<Vec<u64>>, LayerPlacementError> {
+        match std::env::var("MAGNETAR_LAYER_PLACEMENT_SHARES") {
+            Ok(text) => parse_shares(&text, devices).map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// `text` as one positive integer per Device, separated by commas.
+pub fn parse_shares(text: &str, devices: usize) -> Result<Vec<u64>, LayerPlacementError> {
+    let invalid =
+        |reason: String| LayerPlacementError::Invalid(format!("shares {text:?}: {reason}"));
+    let shares = text
+        .split(',')
+        .map(|share| share.trim().parse::<u64>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| invalid(error.to_string()))?;
+    if shares.len() != devices {
+        return Err(invalid(format!(
+            "{} shares for {devices} Devices",
+            shares.len()
+        )));
+    }
+    if shares.contains(&0) {
+        return Err(invalid("a share is zero".into()));
+    }
+    Ok(shares)
 }
 
 /// Why no placement fits.
@@ -209,11 +244,33 @@ impl LayerPlacement {
         devices: &[(DeviceId, u64)],
         policy: LayerPlacementPolicy,
     ) -> Result<Self, LayerPlacementError> {
-        match Self::plan_once(bytes, devices, policy) {
+        Self::plan_with_shares(bytes, devices, policy, None)
+    }
+
+    /// [`Self::plan`] with `shares` (one per Device) weighting
+    /// [`LayerPlacementPolicy::Balanced`]'s targets instead of the Devices'
+    /// budgets. Every segment still stays within its Device's budget, and
+    /// `Fill` ignores the shares.
+    pub fn plan_with_shares(
+        bytes: &LayerWeightBytes,
+        devices: &[(DeviceId, u64)],
+        policy: LayerPlacementPolicy,
+        shares: Option<&[u64]>,
+    ) -> Result<Self, LayerPlacementError> {
+        if let Some(shares) = shares
+            && shares.len() != devices.len()
+        {
+            return Err(LayerPlacementError::Invalid(format!(
+                "{} shares for {} Devices",
+                shares.len(),
+                devices.len()
+            )));
+        }
+        match Self::plan_once(bytes, devices, policy, shares) {
             Err(LayerPlacementError::DoesNotFit { .. })
                 if policy == LayerPlacementPolicy::Balanced =>
             {
-                Self::plan_once(bytes, devices, LayerPlacementPolicy::Fill)
+                Self::plan_once(bytes, devices, LayerPlacementPolicy::Fill, None)
             }
             result => result,
         }
@@ -223,6 +280,7 @@ impl LayerPlacement {
         bytes: &LayerWeightBytes,
         devices: &[(DeviceId, u64)],
         policy: LayerPlacementPolicy,
+        shares: Option<&[u64]>,
     ) -> Result<Self, LayerPlacementError> {
         let layers = bytes.layers.len() as u32;
         if devices.is_empty() {
@@ -243,12 +301,17 @@ impl LayerPlacement {
         // How much each Device should take before the next one starts.
         let targets: Vec<u64> = match policy {
             LayerPlacementPolicy::Fill => devices.iter().map(|(_, budget)| *budget).collect(),
-            LayerPlacementPolicy::Balanced => devices
-                .iter()
-                .map(|(_, budget)| {
-                    ((u128::from(total) * u128::from(*budget)) / u128::from(available)) as u64
-                })
-                .collect(),
+            LayerPlacementPolicy::Balanced => {
+                let weights: Vec<u64> = match shares {
+                    Some(shares) => shares.to_vec(),
+                    None => devices.iter().map(|(_, budget)| *budget).collect(),
+                };
+                let sum: u128 = weights.iter().map(|weight| u128::from(*weight)).sum();
+                weights
+                    .iter()
+                    .map(|weight| ((u128::from(total) * u128::from(*weight)) / sum.max(1)) as u64)
+                    .collect()
+            }
         };
         let mut segments: Vec<LayerSegment> = Vec::new();
         let mut layer = 0_u32;
