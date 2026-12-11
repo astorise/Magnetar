@@ -881,25 +881,31 @@ pub fn load_production_model_instance_for_provider(
     Ok(instance)
 }
 
-/// The tensors a model's artifact keeps and reads by row instead of
-/// staging (`support-qwen38-flash-next`, design D8): the n-gram embedding
-/// table of every layer that declares one. A source that cannot map a table
-/// still stages it whole; only a source that maps (`map_payload`) makes it
-/// a row table.
+/// Tensors a model can keep in its artifact and read by row: the n-gram
+/// tables of declared layers and the token embedding of a geodesic hybrid.
+/// A source that cannot map a table still stages it whole; only a source that
+/// maps (`map_payload`) makes it a row table.
 pub fn row_addressed_tables(
     config: Option<&crate::ModelArchitectureConfig>,
 ) -> std::collections::BTreeSet<String> {
-    let Some(ngram) = config.and_then(|config| config.decoder_extensions.ngram_embeddings.as_ref())
-    else {
+    let Some(config) = config else {
         return std::collections::BTreeSet::new();
     };
-    ngram
-        .layers
-        .iter()
-        .enumerate()
-        .filter(|(_, has_embedding)| **has_embedding)
-        .map(|(layer, _)| format!("layers.{layer}.ple.table"))
-        .collect()
+    let mut tables = std::collections::BTreeSet::new();
+    if let Some(ngram) = &config.decoder_extensions.ngram_embeddings {
+        tables.extend(
+            ngram
+                .layers
+                .iter()
+                .enumerate()
+                .filter(|(_, has_embedding)| **has_embedding)
+                .map(|(layer, _)| format!("layers.{layer}.ple.table")),
+        );
+    }
+    if config.decoder_extensions.geodesic_hybrid.is_some() {
+        tables.insert("token_embedding".to_string());
+    }
+    tables
 }
 
 /// The tensors a model's artifact offers its Provider as expert tables
@@ -1510,7 +1516,7 @@ pub(super) const LAYER_PLACEMENT_WEIGHT_SHARE: (u64, u64) = (85, 100);
 /// resident bytes by layer, every layer reusing an earlier layer's K/V
 /// (`per-layer-kv-geometry`) kept on that layer's Device. The tensors in
 /// `mapped_tables` (the experts a Provider reads from tables, [`expert_tables`],
-/// and the n-gram tables read by row, [`row_addressed_tables`]: both stay in
+/// and the embedding tables read by row, [`row_addressed_tables`]: both stay in
 /// the artifact) take no Device memory and are not counted.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) fn layer_placement_bytes(
@@ -1591,6 +1597,9 @@ pub(super) fn apply_production_layer_placement(
     mapped_tables.extend(
         row_addressed_tables(manifest.architecture_config.as_ref())
             .into_iter()
+            // Mapping availability is not known at placement time. Keep
+            // the geodesic token table in the budget in case it is staged.
+            .filter(|name| name != "token_embedding")
             .map(|name| (name, 0)),
     );
     let bytes = layer_placement_bytes(

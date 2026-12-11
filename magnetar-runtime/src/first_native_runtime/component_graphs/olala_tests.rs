@@ -3,6 +3,68 @@
 use super::*;
 use std::collections::BTreeMap;
 
+/// A synthetic embedding mapping that records the rows read by production.
+#[derive(Debug)]
+struct TokenMapping {
+    bytes: Vec<u8>,
+    reads: std::sync::Mutex<Vec<(u64, usize)>>,
+}
+
+impl crate::MappedPayload for TokenMapping {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), crate::ProductionIngestionError> {
+        let invalid = || crate::ProductionIngestionError::PayloadOutOfBounds {
+            identity: "token_embedding".into(),
+        };
+        let start = usize::try_from(offset).map_err(|_| invalid())?;
+        let end = start.checked_add(out.len()).ok_or_else(invalid)?;
+        out.copy_from_slice(self.bytes.get(start..end).ok_or_else(invalid)?);
+        self.reads.lock().unwrap().push((offset, out.len()));
+        Ok(())
+    }
+
+    fn prefetch(&self, _: &[(u64, u64)]) {}
+}
+
+struct MappedEmbeddingSource<'a> {
+    inner: &'a super::super::tests::ProductionIntegrationPayloadSource,
+    mapping: Arc<TokenMapping>,
+}
+
+impl crate::ProductionArtifactPayloadSource for MappedEmbeddingSource<'_> {
+    fn read_payload(
+        &self,
+        range: &crate::ProductionPayloadRange,
+    ) -> Result<Vec<u8>, crate::ProductionIngestionError> {
+        if range.identity == "token_embedding" {
+            return Err(crate::ProductionIngestionError::UnsupportedFormat {
+                reason: "the embedding must be read by row".into(),
+            });
+        }
+        crate::ProductionArtifactPayloadSource::read_payload(self.inner, range)
+    }
+
+    fn map_payload(
+        &self,
+        range: &crate::ProductionPayloadRange,
+    ) -> Result<Option<Arc<dyn crate::MappedPayload>>, crate::ProductionIngestionError> {
+        if range.identity != "token_embedding" {
+            return Ok(None);
+        }
+        if range.length != self.mapping.bytes.len() as u64
+            || range.digest.as_ref() != Some(&ModelDigest::sha256(&self.mapping.bytes))
+        {
+            return Err(crate::ProductionIngestionError::PayloadOutOfBounds {
+                identity: range.identity.clone(),
+            });
+        }
+        Ok(Some(self.mapping.clone()))
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct ReferenceTensor {
     shape: Vec<u64>,
@@ -892,14 +954,30 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         .id
         .as_str()
         .to_string();
+    let mapping = Arc::new(TokenMapping {
+        bytes: payload.bytes_by_name["token_embedding"].clone(),
+        reads: std::sync::Mutex::new(Vec::new()),
+    });
+    let mapped_payload = MappedEmbeddingSource {
+        inner: &payload,
+        mapping: mapping.clone(),
+    };
     let mut model = ProductionLoadedModel::load_with_component(
         production,
-        &payload,
+        &mapped_payload,
         trust,
         Arc::new(ReferenceCpuProvider::new()),
         Some(digest.clone()),
     )
     .unwrap();
+    assert!(
+        model
+            .runtime
+            .model_instance(&model.instance)
+            .unwrap()
+            .row_table("token_embedding")
+            .is_some()
+    );
     assert!(model.graph_cache.supports_history_prefill());
     assert_eq!(
         model.prefill_chunk(),
@@ -944,6 +1022,15 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     };
     let full = generate(&mut model, &reference.ids, 1);
     assert_eq!(full.2, 1);
+    assert_eq!(mapping.reads.lock().unwrap().len(), reference.ids.len());
+    assert!(
+        mapping
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&(_, len)| len == 16)
+    );
     close(
         &full.1[0],
         &reference.full.data[6 * 11..7 * 11],
