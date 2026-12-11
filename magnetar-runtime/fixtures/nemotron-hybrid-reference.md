@@ -15,9 +15,11 @@ cached equivalence to the unmodified whole-model block.
 The real Wasmtime Component builds a four-block graph for these weights. The
 Reference CPU test compares full prefill, a shorter prefill followed by four
 cached steps, convolution and SSM states, attention K/V, and a new session
-after release. It also rejects unsupported position settings and missing
-weights. The fixture does not contain checkpoint weights and does not qualify
-checkpoint loading, native BF16 arithmetic or GPU execution.
+after release. It also executes two prefill chunks and compares logits and
+both recurrent and attention states at each boundary with the upstream
+composition. It rejects unsupported position settings and missing weights.
+The fixture does not contain checkpoint weights and does not qualify checkpoint
+loading, native BF16 arithmetic or GPU execution.
 
 A separate check runs the same synthetic weights and tokens through the
 `NemotronHBlock` and mixer definitions in the Transformers source at commit
