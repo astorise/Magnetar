@@ -424,17 +424,18 @@ impl ComponentEngine for WasmtimeComponentEngine {
             typed
                 .call(&mut state._store, ())
                 .map(|()| ComponentInvocationResult::empty())
-        } else {
-            let typed = state
-                ._instance
-                .get_typed_func::<(), (u32,)>(&mut state._store, invocation.operation.as_str())
-                .map_err(|source| ComponentError::InvocationFailed {
-                    instance: invocation.instance_id,
-                    message: redact_engine_message(source),
-                })?;
+        } else if let Ok(typed) = state
+            ._instance
+            .get_typed_func::<(), (u32,)>(&mut state._store, invocation.operation.as_str())
+        {
             typed
                 .call(&mut state._store, ())
                 .map(|(value,)| ComponentInvocationResult::single(ComponentValue::U32(value)))
+        } else {
+            // An export that takes nothing and returns a structured value
+            // (`expert-priors`) is neither of the two legacy shapes: it goes
+            // through the dynamic call with no arguments.
+            invoke_with_arguments(&mut state._store, &state._instance, invocation)
         };
         let host_failure = state._store.data().host_calls > host_calls_before;
         let result = result.map_err(|source| map_call_error(source, invocation, host_failure));

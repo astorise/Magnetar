@@ -197,6 +197,18 @@ pub struct RegisteredInferenceComponent {
     pub manifest: ComponentManifest,
 }
 
+/// Whether `version` (`major.minor.patch`) is at least `minimum`. A version
+/// that does not parse is never at least anything.
+fn version_is_at_least(version: &str, minimum: [u64; 3]) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>());
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) => {
+            [major, minor, patch] >= minimum
+        }
+        _ => false,
+    }
+}
+
 /// Registers an arbitrary Component artifact for generic first-native graph
 /// production, trusted against `trust` (the caller's own
 /// [`ComponentTrustStore`], never a hardcoded digest) rather than the single
@@ -311,9 +323,11 @@ pub fn register_inference_component_artifact(
     // `1.17.0` adds finite-window copy-based histories.
     // `1.18.0` adds explicit geodesic hybrid configuration.
     // `1.19.0` adds history-aware prefill exports.
+    // `1.20.0` adds the optional `expert-priors` export and the types-only
+    // `expert-popularity` interface it returns.
     for version in [
         "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.11.0",
-        "1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0", "1.19.0",
+        "1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0", "1.19.0", "1.20.0",
     ] {
         manager.provide_capability(
             WitInterface::new("magnetar:model-component-graph/graph-builder", version),
@@ -324,6 +338,12 @@ pub fn register_inference_component_artifact(
             model_config_capability.clone() as Arc<dyn HostCapability>,
         );
     }
+    // A types-only interface has no function to serve, so it is declared
+    // provided (and so authorized) without a capability behind it.
+    manager.provide_interface(WitInterface::new(
+        "magnetar:model-component-graph/expert-popularity",
+        "1.20.0",
+    ));
     let package = ComponentArtifactPackage::new(
         component_bytes,
         manifest_bytes,
@@ -339,10 +359,11 @@ pub fn register_inference_component_artifact(
         }
     })?;
     let history_prefill_contract = ["graph-builder", "model-config"].iter().all(|interface| {
-        manifest.imports.contains(&WitInterface::new(
-            format!("magnetar:model-component-graph/{interface}"),
-            "1.19.0",
-        ))
+        let name = format!("magnetar:model-component-graph/{interface}");
+        manifest
+            .imports
+            .iter()
+            .any(|import| import.name == name && version_is_at_least(&import.version, [1, 19, 0]))
     });
     let mut registry = registry.lock().unwrap();
     // A racing caller may have finished registering the same digest first

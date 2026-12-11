@@ -1089,6 +1089,173 @@ fn build_first_native_graphs_from_named_component_fails_closed_for_an_unregister
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
+fn probe_qwen_component_at_contract_1_20_0() {
+    // Exploration only: reads a Qwen Component compiled against 1.20.0 from
+    // MAGNETAR_QWEN_120_COMPONENT and reports, stage by stage, what the Runtime
+    // does with it. It skips when the variable is not set.
+    let Ok(path) = std::env::var("MAGNETAR_QWEN_120_COMPONENT") else {
+        eprintln!("probe skipped: MAGNETAR_QWEN_120_COMPONENT is not set");
+        return;
+    };
+    let bytes = std::fs::read(&path).unwrap();
+    let digest = ComponentDigest::sha256(&bytes);
+    let manifest = include_str!(
+        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+    )
+    .replace(
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        &digest.value,
+    )
+    .replace("1.14.0", "1.20.0")
+    .replace("  exports: []", "  exports: []\n");
+    // The executable also imports the types-only `expert-popularity` interface.
+    let manifest = manifest.replace(
+        "      interface: \"model-config\"\n      version: \"1.20.0\"\n",
+        "      interface: \"model-config\"\n      version: \"1.20.0\"\n    - package: \"magnetar:model-component-graph\"\n      interface: \"expert-popularity\"\n      version: \"1.20.0\"\n",
+    );
+    assert!(manifest.contains("expert-popularity"));
+    let registered = register_inference_component_artifact(
+        bytes.clone(),
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    );
+    eprintln!(
+        "PROBE stage 1, registration: {:?}",
+        registered.as_ref().map(|_| "ok")
+    );
+    if let Err(error) = &registered {
+        eprintln!("PROBE stage 1 error: {error:?}");
+        panic!("registration failed (see PROBE lines)");
+    }
+    let history = registered_component_targets_history_prefill_contract(&digest);
+    eprintln!("PROBE stage 2, history prefill contract flag: {history:?}");
+    let fixture = e2e_fixture().unwrap();
+    let mut config = architecture_config_from_first_native_model_config(&fixture.config);
+    config.hidden_activation = Some("silu".into());
+    let graphs =
+        build_first_native_graphs_from_named_component(&digest, &config, &fixture.identity, 4);
+    eprintln!(
+        "PROBE stage 3, prefill and decode graph: {:?}",
+        graphs
+            .as_ref()
+            .map(|(g, _, _)| (g.prefill.nodes.len(), g.decode.nodes.len()))
+            .map_err(|e| format!("{e:?}"))
+    );
+
+    // Stage 4: the history-aware prefill exports, validated by the Runtime.
+    let weights = weight_shapes_for_architecture_config(&config);
+    let history_request = |tokens, position, segment| FirstNativeHistoryPrefillGraphRequest {
+        architecture: &config,
+        weight_shapes: &weights,
+        identity: &fixture.identity,
+        sequence_length: tokens,
+        cached_token_count: position,
+        max_positions: 64,
+        segment,
+    };
+    for (tokens, position) in [(2u64, 0u64), (2, 3), (1, 5)] {
+        let built = build_first_native_history_prefill_graph_from_named_component(
+            &digest,
+            &history_request(tokens, position, None),
+        );
+        eprintln!(
+            "PROBE stage 4, history prefill of {tokens} token(s) after {position}: {:?}",
+            built
+                .as_ref()
+                .map(|graph| graph.nodes.len())
+                .map_err(|e| format!("{e:?}"))
+        );
+    }
+    let layers = config.num_hidden_layers;
+    let built = build_first_native_history_prefill_graph_from_named_component(
+        &digest,
+        &history_request(2, 3, Some((0, layers))),
+    );
+    eprintln!(
+        "PROBE stage 4, whole-stack segment: {:?}",
+        built
+            .as_ref()
+            .map(|graph| graph.nodes.len())
+            .map_err(|e| format!("{e:?}"))
+    );
+    for rejected in [(0u64, 0u64), (2, 63), (1, u64::MAX)] {
+        let built = build_first_native_history_prefill_graph_from_named_component(
+            &digest,
+            &history_request(rejected.0, rejected.1, None),
+        );
+        eprintln!(
+            "PROBE stage 4, rejected {rejected:?}: is_err={}",
+            built.is_err()
+        );
+    }
+
+    // Stage 5: the optional `expert-priors` export, with a Qwen4-Exp shaped
+    // configuration (48 layers, 512 routed experts) bound to the instance.
+    let runtime = named_component_runtime(&digest).unwrap();
+    let mut manager = runtime.manager.lock().unwrap();
+    let instance = manager
+        .instantiate_prepared_component(runtime.definition)
+        .unwrap();
+    let engine_key = manager.engine_instance_key(instance).unwrap().to_string();
+    let invoke_priors = |manager: &mut ComponentManager, key: &str, shape: (u32, u32)| {
+        let mut shaped = config.clone();
+        shaped.num_hidden_layers = shape.0;
+        shaped.mixture_of_experts = Some(MixtureOfExpertsConfig {
+            experts: shape.1,
+            experts_per_token: 10,
+            expert_intermediate_size: 512,
+            shared_expert_intermediate_size: Some(512),
+            normalize_top_k: true,
+        });
+        runtime.model_config_capability.bind_config(key, shaped);
+        manager.invoke(ComponentInvocation::new(
+            instance,
+            WitInterface::new(
+                "magnetar:model-component-graph/model-component-graph-producer",
+                "1.0.0",
+            ),
+            "expert-priors",
+        ))
+    };
+    for shape in [(48u32, 512u32), (48, 256), (40, 256), (24, 64)] {
+        match invoke_priors(&mut manager, &engine_key, shape) {
+            Ok(result) => match result.values.as_slice() {
+                [ComponentValue::Option(Some(ranking))] => {
+                    if let ComponentValue::Record(fields) = ranking.as_ref() {
+                        let get = |name: &str| {
+                            fields
+                                .iter()
+                                .find(|(n, _)| n == name)
+                                .map(|(_, v)| v.clone())
+                        };
+                        let pairs = match get("pairs") {
+                            Some(ComponentValue::List(list)) => list,
+                            _ => Vec::new(),
+                        };
+                        let head: Vec<_> = pairs.iter().take(4).collect();
+                        eprintln!(
+                            "PROBE stage 5, shape {shape:?}: layers={:?} experts-per-layer={:?} pairs={} head={head:?} source={:?}",
+                            get("layers"),
+                            get("experts-per-layer"),
+                            pairs.len(),
+                            get("source"),
+                        );
+                    } else {
+                        eprintln!("PROBE stage 5, shape {shape:?}: unexpected payload {ranking:?}");
+                    }
+                }
+                [ComponentValue::Option(None)] => {
+                    eprintln!("PROBE stage 5, shape {shape:?}: none (no bundled ranking)")
+                }
+                other => eprintln!("PROBE stage 5, shape {shape:?}: unexpected result {other:?}"),
+            },
+            Err(error) => eprintln!("PROBE stage 5, shape {shape:?}: invocation failed: {error}"),
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
 fn component_decode_graph_can_be_built_at_a_later_history_position() {
     let bytes = include_bytes!("../../../fixtures/components/kv-history-probe.component.wasm");
     let digest = ComponentDigest::sha256(bytes);
