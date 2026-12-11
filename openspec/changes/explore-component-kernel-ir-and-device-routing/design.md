@@ -152,6 +152,7 @@ They run on measurement branches, one GPU job at a time, and their results are r
 - **Method.** An AVX2 dequantizing matrix-vector kernel for `IQ2_XS` over the gate, up and down projections of one expert; microseconds an expert measured on the runner with its 3-CPU quota, alone and with the Runtime's own host threads running (reads and routing).
 - **Readout.** `absorbable misses = (cores left x 40 ms) / (microseconds an expert)`, set against the misses a step takes (311 of 1,440 lookups a step on one GPU with the 16 GiB tier, round 25; the two-GPU figure from the trace).
 - **Decision rule (proposed).** Fewer than about 10 % of a step's misses absorbable: no CPU lane, and the miss path is a Device and DMA problem only. This needs no GPU time.
+- **Result (round 33 of `support-qwen38-flash-next`, run 48828386224).** The experts of the export are not `IQ2_XS`: gate and up are `IQ2_S` (34 layers), `IQ2_XXS` (11) and `IQ1_M` (3), and down is `Q2_0`. On the runner an expert takes 814 us on one thread with the kernels as they were and 617 us with 256-value activation blocks and register accumulators, so the kernels alone could absorb 47 / 94 / 139 % (one, two, three threads) of a step's 311 misses before, and 63 / 122 / 181 % after. The rule's "no lane" branch is therefore not taken. The figure is a ceiling of the kernels: Strata's own pool takes about 2.8 times its kernels in a layer-joined step, the factor of a pool of ours is not measured, and the 256-value blocks need the tolerance of D7.
 
 ### S2. Device routing, a slot table and a miss queue
 
