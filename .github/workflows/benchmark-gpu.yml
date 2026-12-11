@@ -198,6 +198,12 @@ jobs:
             memory_report "the model loaded, $1"
           }
           stop() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
+          # The engine's stderr (where STRATA_DECODE_TIMING prints) goes to the
+          # run config's "log" file, not to the server's own output: keep it.
+          keep_log() {
+            engine_log="$("$py" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8-sig"))["log"])' "$cfg")"
+            if [[ -f "$engine_log" ]]; then cp "$engine_log" "$results/engine-$1.log"; else echo "::warning::no engine log at $engine_log"; fi
+          }
           measure() {
             model="$("$py" -c 'import json,sys; print(json.load(open(sys.argv[1]))["model"])' "$results/health-$1.json")"
             BENCH_ENGINE=strata BENCH_URL="$url" BENCH_MODEL="$model" BENCH_ENGINE_REF="$STRATA_REF" bash benchmark/ci.sh || echo "::warning::the Magnetar harness cell failed ($1)"
@@ -208,11 +214,13 @@ jobs:
           start mtp-on
           measure mtp-on
           stop
+          keep_log mtp-on
           # The run config's "mtp": false starts the engine without the draft layer.
           "$py" -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p, encoding="utf-8-sig")); c["mtp"]=False; open(p, "w", encoding="utf-8").write(json.dumps(c, indent=2))' "$cfg"
           start mtp-off
           measure mtp-off
           stop
+          keep_log mtp-off
           for run in mtp-on mtp-off; do
             echo "### Strata $STRATA_MODEL, $run" >> "$GITHUB_STEP_SUMMARY"
             for readme in "$results/strata-bench-$run"/*/README.md "$results/strata-bench-$run"/README.md; do
