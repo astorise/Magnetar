@@ -490,28 +490,30 @@ fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
             &reference.full.data[start * 24..(start + 4) * 24],
             "chunk logits",
         );
-        if start == 4 {
-            for slot in ["conv", "ssm"] {
-                let (edge, _) = chunk_graphs
-                    .prefill
-                    .edges
-                    .iter()
-                    .find(|(_, edge)| {
-                        edge.recurrent_state.as_ref().is_some_and(|state| {
-                            state.slot == slot
-                                && state.behavior == GraphRecurrentStateBehavior::Output
-                        })
+        let expected_state = if start == 0 {
+            &reference.prefix_state
+        } else {
+            final_state
+        };
+        for slot in ["conv", "ssm"] {
+            let (edge, _) = chunk_graphs
+                .prefill
+                .edges
+                .iter()
+                .find(|(_, edge)| {
+                    edge.recurrent_state.as_ref().is_some_and(|state| {
+                        state.slot == slot && state.behavior == GraphRecurrentStateBehavior::Output
                     })
-                    .unwrap();
-                close(&outputs[edge].data, &final_state[slot].data, slot);
-            }
-            for (role, resource) in [("keys", &pending[&1].k), ("values", &pending[&1].v)] {
-                close(
-                    &executor.read_tensor(resource).unwrap().data,
-                    &final_state[role].data,
-                    role,
-                );
-            }
+                })
+                .unwrap();
+            close(&outputs[edge].data, &expected_state[slot].data, slot);
+        }
+        for (role, resource) in [("keys", &pending[&1].k), ("values", &pending[&1].v)] {
+            close(
+                &executor.read_tensor(resource).unwrap().data,
+                &expected_state[role].data,
+                role,
+            );
         }
         chunks_history = Some(pending);
     }
