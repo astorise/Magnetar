@@ -1,5 +1,6 @@
-//! Connect the pinned Olala embedding plan to Runtime row-table loading.
+//! Connect pinned Olala embedding and LM-head plans to Runtime row tables.
 
+use magnetar_loader_huggingface::olala_block_weights::plan_pinned_mini_model_weights;
 use magnetar_loader_huggingface::olala_embedding_source::prepare_pinned_mini_embedding_source;
 use magnetar_loader_huggingface::olala_profile::parse_pinned_mini_config;
 use magnetar_runtime::*;
@@ -246,6 +247,48 @@ fn pinned_embedding_uses_the_production_row_table_selection() {
                 .unwrap()
                 .row_table("token_embedding")
                 .unwrap();
+            let values = table.read_rows(&[3, 0, 3]).unwrap();
+            assert!(values[..1536].iter().all(|&value| value == 4.0));
+            assert!(values[1536..3072].iter().all(|&value| value == 1.0));
+            assert!(values[3072..].iter().all(|&value| value == 4.0));
+            assert_eq!(
+                *reads.lock().unwrap(),
+                [(9216, 3072), (0, 3072), (9216, 3072)]
+            );
+        } else {
+            assert!(result.is_err());
+            assert!(reads.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn pinned_lm_head_exposes_stored_rows_without_reading_the_full_tensor() {
+    let inventory = magnetar_format_safetensors::parse_header(HEADER, 13_579_677_592)
+        .unwrap()
+        .tensors;
+    let plans = plan_pinned_mini_model_weights(CONFIG, &inventory).unwrap();
+    let head = plans
+        .iter()
+        .find(|plan| plan.logical_name() == "lm_head")
+        .unwrap();
+    assert_eq!(head.operator_shape(), [1536, 151_936]);
+    for mapped in [true, false] {
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let whole_reads = Arc::new(Mutex::new(0));
+        let source = Source {
+            mapped,
+            ranges: ranges.clone(),
+            reads: reads.clone(),
+            whole_reads: whole_reads.clone(),
+        };
+        let result = head.map_lm_head_rows(&source);
+        assert_eq!(ranges.lock().unwrap()[0].identity, "lm_head.weight");
+        assert_eq!(*whole_reads.lock().unwrap(), 0);
+        if mapped {
+            let table = result.unwrap();
+            assert_eq!((table.rows(), table.columns()), (151_936, 1536));
             let values = table.read_rows(&[3, 0, 3]).unwrap();
             assert!(values[..1536].iter().all(|&value| value == 4.0));
             assert!(values[1536..3072].iter().all(|&value| value == 1.0));
