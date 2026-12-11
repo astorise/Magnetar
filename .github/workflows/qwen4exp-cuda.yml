@@ -90,7 +90,7 @@ jobs:
     runs-on: arc-gpu-magnetar
     timeout-minutes: 60
     container:
-      image: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
       options: --gpus all
     env:
       CARGO_TERM_COLOR: always
@@ -136,7 +136,7 @@ jobs:
     runs-on: arc-gpu-magnetar
     timeout-minutes: 300
     container:
-      image: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
       options: --gpus all
     env:
       CARGO_TERM_COLOR: always
