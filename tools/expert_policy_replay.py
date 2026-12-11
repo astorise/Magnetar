@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Replays the CUDA Provider's expert-arena trace (MAGNETAR_CUDA_EXPERT_TRACE) under several cache policies.
 
-usage: expert_policy_replay.py TRACE [--margin 1.5] [--decay 0.7] [--seed 1]
+usage: expert_policy_replay.py TRACE [--margin 1.5] [--decay 0.7] [--seed 1] [--profile STRP [--profile-pairs N]]
+                                      [--slot-scale F]
 
 The trace is what the real arena was asked for, group by group, with whether it had each matrix. The
 real arena's own policy (LRU per class, admit every miss, a group's own matrices protected) is replayed
@@ -12,6 +13,9 @@ have to reserve): the replay counts it as a miss, as the real arena would pay fo
 Policies:
   lru          the arena as it is (checked against the trace's h/m)
   lru-decode   LRU, but a prompt's misses are not admitted (a prompt scans the experts and flushes the arena)
+  lru-profile  the arena as it is, but it starts holding the pairs (layer, expert) of a ranked profile (Strata's
+               STRP file: the hottest pairs first), each class filled with its pairs' matrices in rank order, as
+               Strata starts its expert cache. Needs --profile.
   usage        decode misses are admitted by usage (a decayed count of the lookups) against a sampled victim
                with a margin, as Strata's tier does (a prompt's misses are not admitted)
   usage-seeded the same, the arena starting with the most used matrices of the whole trace (a profile)
@@ -25,6 +29,8 @@ Policies:
 import argparse
 import heapq
 import random
+import re
+import struct
 import sys
 from collections import OrderedDict, defaultdict
 
@@ -77,6 +83,46 @@ def episodes(groups):
     return out
 
 
+def read_profile(path):
+    """The ranked (layer, expert) pairs of an STRP v1 file: 'STRP', five uint32 (version, layers, experts, slots,
+    pairs), then the pairs, hottest first, as two uint16 each. What follows them (a rank table) is not read."""
+    blob = open(path, "rb").read()
+    if blob[:4] != b"STRP":
+        raise SystemExit(f"{path}: not an STRP profile")
+    version, layers, experts, _, n = struct.unpack_from("<5I", blob, 4)
+    if version != 1 or len(blob) < 24 + 4 * n:
+        raise SystemExit(f"{path}: not an STRP v1 profile")
+    return layers, experts, [struct.unpack_from("<HH", blob, 24 + 4 * i) for i in range(n)]
+
+
+def table_layers(tables):
+    """table id -> layer, from names such as '...layers.12.moe.experts_gate_proj'."""
+    out = {}
+    for t, name in tables.items():
+        m = re.search(r"layers\.(\d+)\.", name)
+        if m:
+            out[t] = int(m.group(1))
+    return out
+
+
+def profile_seeds(profile_pairs, tables, groups, limit):
+    """Per class, the matrices (table, expert) of the profile's first `limit` pairs, in rank order."""
+    layer_of = table_layers(tables)
+    class_of = {}
+    for _, _, _, lookups in groups:
+        for (t, e, c, hit) in lookups:
+            class_of.setdefault(t, c)
+    by_layer = defaultdict(list)
+    for t, layer in layer_of.items():
+        if t in class_of:
+            by_layer[layer].append(t)
+    seeds = defaultdict(list)
+    for layer, expert in profile_pairs[:limit]:
+        for t in sorted(by_layer.get(layer, [])):
+            seeds[class_of[t]].append((t, expert))
+    return seeds
+
+
 class Arena:
     """One class's slots under a policy: an LRU order, and a list for sampling a victim in O(1)."""
 
@@ -107,7 +153,7 @@ class Arena:
         self.lru.move_to_end(key)
 
 
-def replay(groups, arenas, policy, margin, decay, seed, popularity, nexts):
+def replay(groups, arenas, policy, margin, decay, seed, popularity, nexts, seeds=None):
     rng = random.Random(seed)
     stats = defaultdict(lambda: [0, 0])  # group index -> [lookups, hits] for decode
     prompt_stats = [0, 0]
@@ -126,6 +172,10 @@ def replay(groups, arenas, policy, margin, decay, seed, popularity, nexts):
             usage.clear()
             heaps = {c: [] for c in residents}
             next_of = {}
+            if policy == "lru-profile":
+                for c, arena in residents.items():
+                    for key in (seeds or {}).get(c, [])[: arena.slots]:
+                        arena.add(key, -1)
             if policy == "usage-seeded":
                 by_class = defaultdict(list)
                 for key, count in popularity.items():
@@ -139,7 +189,7 @@ def replay(groups, arenas, policy, margin, decay, seed, popularity, nexts):
             if policy.startswith("usage") and decode_groups % (48 * 4) == 0:
                 for key in usage:
                     usage[key] *= decay
-        admit_on_miss = decode or policy in ("lru", "usage-all")
+        admit_on_miss = decode or policy in ("lru", "lru-profile", "usage-all")
         hits = 0
         for (t, e, c, real_hit) in lookups:
             key = (t, e)
@@ -226,8 +276,19 @@ def main():
     ap.add_argument("--decay", type=float, default=0.7)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--policies", default="lru,lru-decode,usage,usage-all,usage-seeded,belady")
+    ap.add_argument("--profile", help="an STRP v1 file (Strata's expert-profile.bin) for the lru-profile policy")
+    ap.add_argument("--profile-pairs", type=int, default=1 << 30,
+                    help="how many of the profile's first pairs may seed the arena (default: as many as fit)")
+    ap.add_argument("--slot-scale", type=float, default=1.0,
+                    help="multiplies every class's slots, to ask what a larger arena (a second GPU) would find")
     args = ap.parse_args()
     classes, tables, arenas, groups = parse(args.trace)
+    if args.slot_scale != 1.0:
+        arenas = [({c: max(1, round(n * args.slot_scale)) for c, n in slots.items()}, first) for slots, first in arenas]
+    seeds = None
+    if args.profile:
+        _, _, pairs = read_profile(args.profile)
+        seeds = profile_seeds(pairs, tables, groups, args.profile_pairs)
     eps = episodes(groups)
     n_lookups = sum(len(g[3]) for g in groups)
     print(f"{len(groups)} groups, {n_lookups} lookups, {len(arenas)} arena(s), {len(eps)} episode(s); "
@@ -247,7 +308,7 @@ def main():
         last[flat[i]] = i
     results = {}
     for policy in args.policies.split(","):
-        results[policy] = replay(groups, arenas, policy, args.margin, args.decay, args.seed, popularity, nexts)
+        results[policy] = replay(groups, arenas, policy, args.margin, args.decay, args.seed, popularity, nexts, seeds)
     if "lru" in results:
         a = results["lru"][2]
         print(f"replay of the arena's own policy finds the real hit/miss of {a[1]} of {a[0]} lookups "
