@@ -177,6 +177,8 @@ jobs:
         run: cargo test --locked --release --manifest-path providers/cpu/Cargo.toml q2_0_avx2 -- --nocapture
       - name: S1 - a routed expert's matrices, twice
         # Twice in the same job: the second run says how much a run varies.
+        # Bash: the container's default shell (sh) has no `pipefail`.
+        shell: bash
         run: |
           set -o pipefail
           for round in 1 2; do
