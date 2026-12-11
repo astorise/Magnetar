@@ -60,7 +60,7 @@ None. Lots 1 to 5 depend on this one:
 
 - [`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md);
 - [`serve-kernel-bundles-and-swap-generations`](../serve-kernel-bundles-and-swap-generations/proposal.md);
-- [`load-specialized-cpu-kernels`](../load-specialized-cpu-kernels/proposal.md);
+- [`load-specialized-cpu-kernels`](../../../providers/cpu/openspec/changes/load-specialized-cpu-kernels/proposal.md);
 - [`prepare-compiled-graph-artifacts`](../prepare-compiled-graph-artifacts/proposal.md);
 - [`publish-accelerator-packages`](../publish-accelerator-packages/proposal.md).
 
