@@ -509,11 +509,11 @@ fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
             close(&outputs[edge].data, &expected_state[slot].data, slot);
         }
         for (role, resource) in [("keys", &pending[&1].k), ("values", &pending[&1].v)] {
-            close(
-                &executor.read_tensor(resource).unwrap().data,
-                &expected_state[role].data,
-                role,
-            );
+            // The owned KV store is allocated for all eight tokens, even
+            // when only the first chunk's four rows have been populated.
+            let actual = executor.read_tensor(resource).unwrap();
+            let expected = &expected_state[role].data;
+            close(&actual.data[..expected.len()], expected, role);
         }
         chunks_history = Some(pending);
     }
