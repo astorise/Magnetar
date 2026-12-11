@@ -46,6 +46,16 @@ on:
         required: false
         type: boolean
         default: false
+      two_gpus:
+        description: With protocol_only, still run the two-GPU step (Strata's protocol with the layers split across both GPUs, as Strata is measured), and none of the attribution steps.
+        required: false
+        type: boolean
+        default: false
+      expert_trace:
+        description: Record the one-GPU steps' expert-arena lookups (expert-trace.txt in the report of the questions, long3/expert-trace.txt in the one of the 4K prompts), to replay cache policies offline.
+        required: false
+        type: boolean
+        default: false
       export_cache:
         description: Download the export into the runner's volume (/cache) and copy it to the job's disk. Off by default - the copy took 855 s at 80 MB/s after a 572 s download (run 48162809213), longer than the 10 to 16 minutes of a direct download.
         required: false
@@ -213,13 +223,23 @@ jobs:
           # downloaded into the job's own disk every time.
           # Only when the dispatch asks for it (`export_cache`): see the input.
           EXPORT_CACHE_DIR: ${{ (inputs.export_cache && (vars.MAGNETAR_EXPORT_CACHE_DIR || '/cache/magnetar-export')) || '' }}
-          # The two transfers run at once: unthrottled, the runner lost its connection to the
-          # server within a minute of starting them (three runs on 9 December: 48257553856,
-          # 48288122853 and 48329527284, "lost communication" with no log). Each is held to
-          # this rate, about what the earlier downloads averaged (572 to 968 s for the 68 GB).
+          # Each of the two transfers is held to this rate, about what the earlier downloads
+          # averaged (572 to 968 s for the 68 GB). It is not a fix for the lost runners of 9
+          # December (runs 48257553856, 48288122853, 48329527284, 48417137637 and 48422797177,
+          # "lost communication" with no log): the node's logs show Talos's OOM controller
+          # sending SIGKILL to the BestEffort runner pod at a memory peak of the job, and two
+          # of those runs were limited to this rate. The cure is the pods' quality of service
+          # (runner Guaranteed) and a job memory limit under the node's memory; the readings
+          # below (`memory_report`) say what the job itself takes.
           DOWNLOAD_RATE: 50M
         run: |
           set -eu
+          memory_report() {
+            echo "memory ($1): peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, now $(cat /sys/fs/cgroup/memory.current 2>/dev/null || echo n/a), limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a); events: $(tr '\n' ' ' 2>/dev/null < /sys/fs/cgroup/memory.events || echo n/a)"
+            grep -E '^(anon|file|file_dirty|file_writeback|shmem) ' /sys/fs/cgroup/memory.stat 2>/dev/null | tr '\n' ' ' || true
+            echo
+          }
+          memory_report "before the download"
           echo "each transfer is limited to $DOWNLOAD_RATE a second"
           dir="$RUNNER_TEMP/qwen4exp-export"
           mkdir -p "$dir"
@@ -289,6 +309,7 @@ jobs:
           wait "$second" || status=1
           [ "$status" = 0 ] || { echo "::error::a download failed"; exit 1; }
           echo "downloaded in $(( $(date +%s) - start )) s"
+          memory_report "after the download"
           [ "$(stat -c %s "$target/$FIRST_FILE")" = "$FIRST_SIZE" ] || { echo "::error::$FIRST_FILE has the wrong size"; exit 1; }
           [ "$(stat -c %s "$target/$SECOND_FILE")" = "$SECOND_SIZE" ] || { echo "::error::$SECOND_FILE has the wrong size"; exit 1; }
           if [ "$target" != "$dir" ]; then
@@ -472,25 +493,36 @@ jobs:
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+          EXPERT_TRACE: ${{ inputs.expert_trace }}
         shell: bash
         run: |
           set -o pipefail
           report="$RUNNER_TEMP/qwen4exp-report"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          if [ "$EXPERT_TRACE" = true ]; then
+            export MAGNETAR_CUDA_EXPERT_TRACE="$report/expert-trace.txt"
+          fi
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
           free -g | tee "$report/memory-before.txt"
           echo "memory limit of the container (cgroup): $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo none)" | tee -a "$report/memory-before.txt"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
+          # What the job took of its memory limit (the cgroup's peak, its page cache and its
+          # anonymous memory, and whether the kernel killed anything in it).
+          {
+            echo "memory of the job after the real export: peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
+            cat /sys/fs/cgroup/memory.events 2>/dev/null || true
+            grep -E '^(anon|file|file_dirty|file_writeback|shmem) ' /sys/fs/cgroup/memory.stat 2>/dev/null || true
+          } | tee "$report/memory-after.txt"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Qwen3.8-Flash-Next IQ2_XS on both GPUs
         # The same passes with the layers split across the two GPUs
         # (`MAGNETAR_LAYER_PLACEMENT=balanced`), each caching the experts of
         # its own: what the second GPU's memory is worth. Run whether or not
         # the single-GPU passes finished.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != true && inputs.protocol_only != true }}
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.first_step_only != true && (inputs.protocol_only != true || inputs.two_gpus == true) }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -499,7 +531,11 @@ jobs:
           MAGNETAR_LAYER_PLACEMENT: balanced
           # Then Strata's protocol (strata_bench.py): short questions for the
           # first token and decode, a prompt of about 4K tokens for prefill.
-          MAGNETAR_QWEN4EXP_STRATA: "1"
+          # With `two_gpus` the 4K prompt runs too, three times as Strata's
+          # benchmark does: Strata is measured on both GPUs, with the layers
+          # split across them.
+          MAGNETAR_QWEN4EXP_STRATA: ${{ inputs.two_gpus == true && 'all' || '1' }}
+          MAGNETAR_QWEN4EXP_LONG_RUNS: ${{ inputs.two_gpus == true && '3' || '1' }}
           # An arena of 6 GiB on each GPU (about 9.7 GiB are free on each
           # once its half of the model is loaded).
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "6442450944"
@@ -515,6 +551,11 @@ jobs:
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-after.txt"
+          {
+            echo "memory of the job after the two-GPU run: peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
+            cat /sys/fs/cgroup/memory.events 2>/dev/null || true
+            grep -E '^(anon|file|file_dirty|file_writeback|shmem) ' /sys/fs/cgroup/memory.stat 2>/dev/null || true
+          } | tee "$report/memory-after.txt"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Qwen3.8-Flash-Next IQ2_XS on one GPU, nodes synchronized
         # The phase attribution of the last pass with a node's time being its
@@ -584,12 +625,18 @@ jobs:
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
+          EXPERT_TRACE: ${{ inputs.expert_trace }}
         shell: bash
         run: |
           set -o pipefail
           report="$RUNNER_TEMP/qwen4exp-report/long3"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          # The questions and then the three 4K prompts, in one process: the trace of the 4K
+          # prompts, next to the trace of the first step's questions.
+          if [ "$EXPERT_TRACE" = true ]; then
+            export MAGNETAR_CUDA_EXPERT_TRACE="$report/expert-trace.txt"
+          fi
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
             qwen4exp_real_export_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$report/run.log"
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true

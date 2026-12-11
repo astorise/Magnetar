@@ -820,6 +820,17 @@ fn prompt_shifted(tokenizer: &dyn Tokenizer, tokens: usize, shift: usize) -> Str
     text
 }
 
+/// The look-ahead mode a name stands for (`always`, `adaptive`, `off`).
+fn look_ahead_named(name: &str) -> Option<magnetar_provider_cuda::kernels::LookAhead> {
+    use magnetar_provider_cuda::kernels::LookAhead;
+    match name {
+        "always" => Some(LookAhead::Always),
+        "adaptive" => Some(LookAhead::Adaptive),
+        "off" => Some(LookAhead::Off),
+        _ => None,
+    }
+}
+
 /// The container's CPU throttling so far, from its control group: the periods in which it ran out
 /// of quota and the microseconds it waited.
 fn cpu_throttling() -> Option<(u64, u64)> {
@@ -841,7 +852,12 @@ fn cpu_quota() -> String {
 /// Strata's protocol (`strata_bench.py`, benchmark/README.md): a short
 /// question of about 46 tokens answered with 100 (first token and decode),
 /// three times, and, with `long`, a prompt of about 4,019 tokens for the
-/// prefill. The numbers to meet are 23.3 tokens/s, 1.15 s and 353 tokens/s.
+/// prefill. The numbers to meet are Strata's of run 48482270287 (both GPUs, the pod held to
+/// 24 GiB, no drafter): 24.9 tokens/s (40.2 ms a token, 34.9 ms on a question asked again), 0.85 s
+/// to the first token and 232 tokens/s for the prefill (17.3 s). Its run of 2026-11-24 (45446491115,
+/// before the pod's limit) was 23.3 tokens/s, 1.15 s and 353 tokens/s.
+/// With `MAGNETAR_QWEN4EXP_QUESTIONS=3` the questions are Strata's benchmark's way: three different
+/// texts, the whole series asked three times, so a question comes back after the other two.
 /// Each generation is measured with the cache's counts since the one before,
 /// and, when nodes are synchronized, the Kernels' time by name.
 #[allow(clippy::too_many_arguments)]
@@ -864,18 +880,51 @@ fn strata_protocol(
     let short = prompt_of(tokenizer, 46);
     // A job's prefill options (the experts' preload, the readers of a prompt's reads, the mixers'
     // int8 projections), set before it runs; `None` leaves them as the environment has them.
-    type Options = Option<(bool, usize, bool, u64)>;
-    let mut jobs: Vec<(&'static str, String, usize, &'static str, Options)> = vec![
-        (
-            "short question, run 1",
-            short.clone(),
-            100,
-            "23.3 tok/s, 1.15 s",
-            None,
-        ),
-        ("short question, run 2", short.clone(), 100, "", None),
-        ("short question, run 3", short, 100, "", None),
-    ];
+    type Options = Option<(
+        bool,
+        usize,
+        bool,
+        u64,
+        Option<magnetar_provider_cuda::kernels::LookAhead>,
+    )>;
+    let three_questions = std::env::var("MAGNETAR_QWEN4EXP_QUESTIONS")
+        .map(|value| value.trim() == "3")
+        .unwrap_or(false);
+    let mut jobs: Vec<(&'static str, String, usize, &'static str, Options)> = if three_questions {
+        // Sentences 0-2, 4-6 and 8-10 of the text: three texts of the same size with no sentence
+        // in common, hence three routings.
+        let questions = [
+            prompt_shifted(tokenizer, 46, 0),
+            prompt_shifted(tokenizer, 46, 4),
+            prompt_shifted(tokenizer, 46, 8),
+        ];
+        let mut jobs = Vec::new();
+        for run in 1..=3usize {
+            for (number, text) in questions.iter().enumerate() {
+                let title: &'static str =
+                    Box::leak(format!("question {}, run {run}", number + 1).into_boxed_str());
+                let strata = if run == 1 && number == 0 {
+                    "24.9 tok/s, 0.85 s"
+                } else {
+                    ""
+                };
+                jobs.push((title, text.clone(), 100, strata, None));
+            }
+        }
+        jobs
+    } else {
+        vec![
+            (
+                "short question, run 1",
+                short.clone(),
+                100,
+                "24.9 tok/s, 0.85 s",
+                None,
+            ),
+            ("short question, run 2", short.clone(), 100, "", None),
+            ("short question, run 3", short, 100, "", None),
+        ]
+    };
     // The prompt of about 4K tokens, `MAGNETAR_QWEN4EXP_LONG_RUNS` times (one by default):
     // Strata's protocol takes the median of three after a warm-up, its caches kept as
     // they evolve, where a first run reads the experts cold.
@@ -910,6 +959,9 @@ fn strata_protocol(
                         .iter()
                         .find_map(|part| part.strip_prefix("tier")?.parse::<u64>().ok())
                         .unwrap_or(0);
+                    let look_ahead = parts
+                        .iter()
+                        .find_map(|part| look_ahead_named(part.strip_prefix("la_")?));
                     (
                         name.to_string(),
                         Some((
@@ -917,6 +969,7 @@ fn strata_protocol(
                             readers,
                             parts.contains(&"int8"),
                             tier_gib,
+                            look_ahead,
                         )),
                     )
                 })
@@ -949,12 +1002,50 @@ fn strata_protocol(
                         format!("prompt of about 4K tokens, run {run} [{name}]").into_boxed_str(),
                     ),
                 };
-                jobs.push((title, text.clone(), 1, "353 tok/s prefill", *options));
+                jobs.push((title, text.clone(), 1, "232 tok/s prefill", *options));
+            }
+        }
+    }
+    // `MAGNETAR_QWEN4EXP_SWEEP`: prompts of each of these sizes (tokens, comma-separated), one
+    // token asked of each, with each of `MAGNETAR_QWEN4EXP_SWEEP_MODES` (the look-ahead's modes,
+    // `always` and `adaptive` by default) in turn: how the first token's time follows a prompt's
+    // size, and what the look-ahead's whole-table hint costs the sizes it does not pay for
+    // (a 66-token prompt: run 48512819431). Each mode reads its own text of the size, and the
+    // order of the modes rotates from one size to the next, so that what one mode leaves in the
+    // page cache is not always what the other reads.
+    if let Ok(list) = std::env::var("MAGNETAR_QWEN4EXP_SWEEP") {
+        let sizes: Vec<usize> = list
+            .split(',')
+            .filter_map(|size| size.trim().parse().ok())
+            .filter(|size| *size > 0)
+            .collect();
+        let modes: Vec<&str> = std::env::var("MAGNETAR_QWEN4EXP_SWEEP_MODES")
+            .unwrap_or_else(|_| "always,adaptive".into())
+            .split(',')
+            .map(|mode| &*Box::leak(mode.trim().to_string().into_boxed_str()))
+            .filter(|mode| look_ahead_named(mode).is_some())
+            .collect();
+        for (index, size) in sizes.iter().enumerate() {
+            for turn in 0..modes.len() {
+                let at = (index + turn) % modes.len();
+                let mode = modes[at];
+                let text = prompt_shifted(tokenizer, *size, 2 * (at + 1));
+                let title: &'static str = Box::leak(
+                    format!("prompt of about {size} tokens [la_{mode}]").into_boxed_str(),
+                );
+                jobs.push((
+                    title,
+                    text,
+                    1,
+                    "",
+                    Some((false, 0, false, 0, look_ahead_named(mode))),
+                ));
             }
         }
     }
     for (title, prompt, max_tokens, strata, options) in jobs {
-        if let Some((preload, readers, int8, tier_gib)) = options {
+        if let Some((preload, readers, int8, tier_gib, look_ahead)) = options {
+            magnetar_provider_cuda::kernels::set_look_ahead(look_ahead);
             magnetar_provider_cuda::kernels::set_prefill_options(Some(preload), Some(readers));
             magnetar_provider_cuda::kernels::set_int8_projections(Some(int8));
             magnetar_provider_cuda::kernels::set_host_tier_mib(Some(tier_gib << 10));
@@ -1137,7 +1228,7 @@ fn strata_protocol(
         let _ = writeln!(
             report,
             "\nThe prompt of about 4K tokens{}, median of {} runs: {median:.2} s ({:.0} tokens/s; \
-             Strata 353), from {:.2} to {:.2} s.",
+             Strata 232), from {:.2} to {:.2} s.",
             if name.is_empty() {
                 String::new()
             } else {
@@ -1433,6 +1524,13 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
         )
     } else {
         String::new()
+    } + &if stats.look_ahead_tables + stats.look_ahead_held_back > 0 {
+        format!(
+            "; look-ahead: {} tables hinted whole to the loader, {} hints held back",
+            stats.look_ahead_tables, stats.look_ahead_held_back
+        )
+    } else {
+        String::new()
     }
 }
 
@@ -1443,7 +1541,7 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
 /// cold (the cache fills), warm (the experts the cold pass chose are on the
 /// Device), and a second warm one for the hit rate of a repeated prompt. It
 /// is the baseline the next Kernels are measured against; the target is
-/// Strata's 23.3 tokens a second (43 ms a token) on this runner.
+/// Strata's 24.9 tokens a second (40 ms a token) on this runner.
 ///
 /// Run by `.github/workflows/qwen4exp-cuda.yml`; by hand, as the CPU test
 /// (`MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR`, `MAGNETAR_QWEN4EXP_PROMPT`,
@@ -1624,7 +1722,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
     // file at all unless the budget could not keep it.
     let _ = writeln!(
         report,
-        "\n- Strata (run 45446491115): 23.3 tokens/s, 1.15 s to the first token; this run: median \
+        "\n- Strata (run 48482270287): 24.9 tokens/s, 0.85 s to the first token; this run: median \
          decode {:.3} s warm, first token {:.2} s warm",
         median_decode(&passes[1]),
         passes[1].steps[0].seconds

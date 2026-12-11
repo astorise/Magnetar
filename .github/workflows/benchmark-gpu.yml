@@ -125,6 +125,19 @@ jobs:
             lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-300
             echo "locked memory limit: $(ulimit -l)"
           } 2>&1 | tee "$results/host.txt"
+          # What the job itself takes of its memory limit (the pod's cgroup): Talos kills a pod that
+          # goes over it, and Strata sizes its caches from it.
+          cat > "$RUNNER_TEMP/memreport.sh" <<'EOF'
+          memory_report() {
+            {
+              echo "memory ($1): peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo n/a) bytes, now $(cat /sys/fs/cgroup/memory.current 2>/dev/null || echo n/a), limit $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a); events: $(tr '\n' ' ' 2>/dev/null < /sys/fs/cgroup/memory.events || echo n/a)"
+              grep -E '^(anon|file|file_dirty|file_writeback|shmem) ' /sys/fs/cgroup/memory.stat 2>/dev/null | tr '\n' ' ' || true
+              echo
+            } | tee -a "$RUNNER_TEMP/benchmark-results/memory-cgroup.txt"
+          }
+          EOF
+          . "$RUNNER_TEMP/memreport.sh"
+          memory_report "at the start"
       - name: Fetch Strata at the pinned commit
         run: |
           set -euo pipefail
@@ -146,12 +159,15 @@ jobs:
             --data-dir "$RUNNER_TEMP/strata-data" --no-browser --no-start --yes "${build[@]}" \
             < /dev/null 2>&1 | tee "$RUNNER_TEMP/benchmark-results/setup.log"
           df -h "$RUNNER_TEMP" | tee -a "$RUNNER_TEMP/benchmark-results/setup.log"
+          . "$RUNNER_TEMP/memreport.sh"
+          memory_report "after the setup"
       - name: Serve and measure, with and without the MTP draft layer
         timeout-minutes: 150
         run: |
           set -euo pipefail
           strata="$RUNNER_TEMP/strata"
           results="$RUNNER_TEMP/benchmark-results"
+          . "$RUNNER_TEMP/memreport.sh"
           cfg="$(find "$strata" -maxdepth 2 -name 'strata-*.json' -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2-)"
           [[ -n "$cfg" ]] || { echo "::error::setup wrote no strata-*.json run config"; exit 1; }
           py="$strata/terminal/.venv/bin/python"
@@ -172,6 +188,7 @@ jobs:
             done
             curl -sf "$url/health" > /dev/null || { echo "::error::the model did not load within 45 minutes ($1)"; exit 1; }
             { nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv; free -g; } > "$results/memory-$1.txt"
+            memory_report "the model loaded, $1"
           }
           stop() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
           measure() {
@@ -179,6 +196,7 @@ jobs:
             BENCH_ENGINE=strata BENCH_URL="$url" BENCH_MODEL="$model" BENCH_ENGINE_REF="$STRATA_REF" bash benchmark/ci.sh || echo "::warning::the Magnetar harness cell failed ($1)"
             "$py" "$strata/terminal/tools/strata_bench.py" --url "$url" --runs 3 --out "$results/strata-bench-$1" || echo "::warning::strata_bench failed ($1)"
             { nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv; free -g; } >> "$results/memory-$1.txt"
+            memory_report "after the measures, $1"
           }
           start mtp-on
           measure mtp-on
@@ -195,6 +213,7 @@ jobs:
             done
             cat "$results/memory-$run.txt" >> "$GITHUB_STEP_SUMMARY"
           done
+          { echo '### Memory of the job (cgroup)'; echo '```'; cat "$results/memory-cgroup.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the results
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
