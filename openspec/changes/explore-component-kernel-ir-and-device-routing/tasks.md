@@ -7,7 +7,7 @@
 ## 2. Spikes (measurement branches, results recorded in the design)
 
 - [ ] 2.1 S1: measure an AVX2 `IQ2_XS` expert kernel on the runner with its CPU quota and record the share of a step's misses the CPUs can absorb inside the Device's step, against the proposed 10 % threshold.
-- [ ] 2.2 S2: verify in the driver documentation and on the node's driver whether a captured segment can wait on a host-written flag; build Device routing, a slot table and a miss queue natively, check the chosen expert ids bit-identical to the host's routing on the recorded trace, and measure the step without barriers.
+- [ ] 2.2 S2: verify in the driver documentation and on the node's driver whether a captured segment can wait on a host-written flag; build Device routing, a slot table and a miss queue natively, check the chosen expert ids bit-identical to the host's routing on the recorded trace, and measure the step without the host routing round trips.
 - [ ] 2.3 S3: verify whether a file-backed mapping can be registered for Device reads; measure the container's file cache, `memory.events` and the step's time, and stop if the file cache collapses as it did with the 12 GiB tier.
 - [ ] 2.4 Record the combined ceiling of S2 and S3 against the 47 ms estimate and the remaining gap to Strata's 40.2 ms.
 
