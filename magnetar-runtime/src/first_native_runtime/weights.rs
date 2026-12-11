@@ -435,9 +435,10 @@ fn stage_expert_table(
     )
 }
 
-/// Registers `tensor` as a table read by row on `transaction`: `Ok(true)`
+/// Registers `tensor` as a table of stored rows on `transaction`: `Ok(true)`
 /// when the source mapped it, `Ok(false)` when it cannot (the caller stages
-/// the tensor the usual way).
+/// the tensor the usual way). Transposed storage retains its orientation so
+/// only consumers that explicitly support it can use those rows.
 fn stage_row_table(
     transaction: &mut WeightMaterializationTransaction,
     tensor: &ModelTensorMetadata,
@@ -460,6 +461,16 @@ fn stage_row_table(
         // Not a plain `[rows, columns]` table: only a dense stage reads it.
         return Ok(false);
     };
+    let transposed = match tensor.layout.as_deref() {
+        None => false,
+        Some(crate::packed_weight::TRANSPOSED_STORAGE_LAYOUT) => true,
+        Some(other) => {
+            return Err(failed(format!(
+                "table '{}' declares unsupported storage layout '{other}'",
+                tensor.name
+            )));
+        }
+    };
     let range = ProductionPayloadRange {
         identity: tensor.name.clone(),
         offset,
@@ -475,8 +486,12 @@ fn stage_row_table(
     let Some(mapped) = mapped else {
         return Ok(false);
     };
-    let table = RowTable::new(mapped, *rows, *columns, dtype)
-        .map_err(|error| failed(format!("table '{}': {error}", tensor.name)))?;
+    let table = if transposed {
+        RowTable::new_transposed_storage(mapped, *rows, *columns, dtype)
+    } else {
+        RowTable::new(mapped, *rows, *columns, dtype)
+    }
+    .map_err(|error| failed(format!("table '{}': {error}", tensor.name)))?;
     transaction
         .row_tables
         .push((tensor.name.clone(), RowTableHandle(Arc::new(table))));
