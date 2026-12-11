@@ -297,6 +297,28 @@ fn pinned_lm_head_exposes_stored_rows_without_reading_the_full_tensor() {
                 *reads.lock().unwrap(),
                 [(9216, 3072), (0, 3072), (9216, 3072)]
             );
+            reads.lock().unwrap().clear();
+            let runtime = Runtime::builder()
+                .register_provider(Arc::new(ReferenceCpuProvider::new()))
+                .build()
+                .unwrap();
+            let mut hidden = vec![0.0; 1536];
+            hidden[0] = 1.0;
+            let hidden = HostTensor::new([1, 1536], hidden).unwrap();
+            let projected =
+                project_row_table_range_reference_cpu(&runtime, &hidden, &table, 2..70).unwrap();
+            assert_eq!(projected.logits.shape, [1, 68]);
+            assert_eq!(
+                projected.logits.data,
+                (3..=70).map(|value| value as f32).collect::<Vec<_>>()
+            );
+            assert_eq!(projected.dispatches.len(), 2);
+            assert_eq!(
+                *reads.lock().unwrap(),
+                (2_u64..70)
+                    .map(|row| (row * 3072, 3072_usize))
+                    .collect::<Vec<_>>()
+            );
         } else {
             assert!(result.is_err());
             assert!(reads.lock().unwrap().is_empty());

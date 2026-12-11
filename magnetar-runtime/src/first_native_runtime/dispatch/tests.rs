@@ -69,10 +69,28 @@ fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
             .collect::<Vec<_>>()
     );
 
+    mapping.reads.lock().unwrap().clear();
+    let range = project_row_table_range_reference_cpu(&runtime, &hidden, &table, 2..67).unwrap();
+    assert_eq!(range.logits.shape, [1, 65]);
+    assert_eq!(range.logits.data, result.logits.data[2..]);
+    assert_eq!(range.dispatches.len(), 2);
+    assert_eq!(
+        *mapping.reads.lock().unwrap(),
+        (2_u64..67)
+            .map(|row| (row * 6, 6_usize))
+            .collect::<Vec<_>>()
+    );
+    for invalid_range in [0..0, 68..69, 66..68, std::ops::Range { start: 3, end: 2 }] {
+        assert!(
+            project_row_table_range_reference_cpu(&runtime, &hidden, &table, invalid_range)
+                .is_err()
+        );
+    }
+
     // Invalid geometry fails without reading another row.
     let invalid = HostTensor::new([1, 2], vec![1.0, 2.0]).unwrap();
     assert!(project_row_table_reference_cpu(&runtime, &invalid, &table).is_err());
-    assert_eq!(mapping.reads.lock().unwrap().len(), 67);
+    assert_eq!(mapping.reads.lock().unwrap().len(), 65);
 }
 
 #[test]
