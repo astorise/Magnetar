@@ -1555,16 +1555,20 @@ struct CudaRig {
     /// Each GPU's Kernel timings (empty unless nodes are synchronized).
     timings: Box<dyn Fn() -> Vec<KernelTimings>>,
     reset_timings: Box<dyn Fn()>,
-    /// Seeds each GPU's arena with the ranking in force (`set_expert_seed`): one line of the
-    /// report per GPU, what it admitted or why it admitted nothing.
-    seed: Box<dyn Fn() -> Vec<String>>,
+    /// Seeds each GPU's arena with the ranking in force (`set_expert_seed`): for each GPU one
+    /// line of the report, what it admitted or why it admitted nothing, and whether the seed was
+    /// applied (it admitted at least one pair).
+    seed: Box<dyn Fn() -> Vec<(String, bool)>>,
 }
 
-/// What a seeding of one GPU's arena did, for the report.
+/// What a seeding of one GPU's arena did, for the report, and whether it was applied: an error,
+/// no ranking in force and a seeding that admitted nothing all leave the arena as an unseeded
+/// run's, so none of them may be reported as the seeded arm.
 fn seed_line<E: std::fmt::Debug>(
     result: Result<Option<magnetar_provider_cuda::kernels::SeedReport>, E>,
-) -> String {
-    match result {
+) -> (String, bool) {
+    let applied = matches!(&result, Ok(Some(report)) if report.pairs > 0);
+    let line = match result {
         Ok(Some(report)) => format!(
             "{} pairs admitted ({} matrices, {:.0} MB read) in {:.2} s; left out: {} on another \
              Device, {} without an arena class, {} without a free slot; already held: {}",
@@ -1581,7 +1585,8 @@ fn seed_line<E: std::fmt::Debug>(
             "nothing to seed (no ranking in force, or no expert table of its layers)".into()
         }
         Err(error) => format!("the seeding failed: {error:?}"),
-    }
+    };
+    (line, applied)
 }
 
 /// The rig, or `None` when the CUDA Device(s) are not available.
@@ -1617,7 +1622,10 @@ fn cuda_rig() -> Option<CudaRig> {
                 seed.seed_expert_cache()
                     .into_iter()
                     .enumerate()
-                    .map(|(gpu, result)| format!("GPU {gpu}: {}", seed_line(result)))
+                    .map(|(gpu, result)| {
+                        let (line, applied) = seed_line(result);
+                        (format!("GPU {gpu}: {line}"), applied)
+                    })
                     .collect()
             }),
             stats: Box::new(move || stats.expert_cache_stats()),
@@ -1717,7 +1725,11 @@ fn seed_from_ranking(model: &ProductionLoadedModel, rig: &CudaRig) -> Vec<String
         ranking.source(),
     )];
     let started = Instant::now();
-    for line in (rig.seed)() {
+    let mut not_applied = Vec::new();
+    for (line, applied) in (rig.seed)() {
+        if !applied {
+            not_applied.push(line.clone());
+        }
         lines.push(format!("- expert seed, {line}"));
     }
     lines.push(format!(
@@ -1731,6 +1743,12 @@ fn seed_from_ranking(model: &ProductionLoadedModel, rig: &CudaRig) -> Vec<String
         cache_lines(&(rig.stats)()).replace('\n', " "),
         (rig.memory)()
     ));
+    // The diagnostics first: a seeding that did not apply fails the run after they are printed,
+    // so it cannot pass as the seeded arm of an A/B.
+    if !not_applied.is_empty() {
+        eprintln!("{}", lines.join("\n"));
+        panic!("the seed was asked for and was not applied: {not_applied:?}");
+    }
     lines
 }
 
