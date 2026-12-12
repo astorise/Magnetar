@@ -367,15 +367,14 @@ fn modernbert_component_graph_matches_pinned_transformers() {
     let digest = ComponentDigest::sha256(&bytes);
     // Derive a complete local-development manifest from the existing fixture;
     // its digest always identifies the exact Component bytes used by this test.
-    let manifest = include_str!(
-        "../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
-    )
-    .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
-        &digest.value,
-    )
-    .replace("magnetar.qwen.real", "magnetar.modernbert.test")
-    .replace("1.14.0", "1.12.0");
+    let manifest =
+        include_str!("../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml")
+            .replace(
+                "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+                &digest.value,
+            )
+            .replace("magnetar.qwen.real", "magnetar.modernbert.test")
+            .replace("1.14.0", "1.12.0");
     let trust = ComponentTrustStore::default().trust_digest(&digest.value);
     register_inference_component_artifact(bytes, manifest.into_bytes(), &trust).unwrap();
     let cases: Vec<Case> = serde_json::from_str(include_str!(

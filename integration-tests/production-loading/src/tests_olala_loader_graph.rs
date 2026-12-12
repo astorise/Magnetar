@@ -25,13 +25,18 @@ fn component() -> (ComponentDigest, ModelComponentIdentity) {
         "../../../magnetar-runtime/fixtures/components/olala-hybrid-history.component.wasm"
     );
     let digest = ComponentDigest::sha256(bytes);
-    let manifest = include_str!("../../../magnetar-runtime/fixtures/components/qwen-1.14.0-template.magnetar-component.yaml")
-        .replace("sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f", &digest.value)
-        .replace("magnetar.qwen.real", "magnetar.olala.loader-profile-test")
-        .replace("qwen-model-component", "olala-model-component")
-        .replace("    - qwen2\r\n", "    - olala\r\n")
-        .replace("    - qwen2\n", "    - olala\n")
-        .replace("1.14.0", "1.19.0");
+    let manifest = include_str!(
+        "../../../magnetar-runtime/fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
+    )
+    .replace(
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        &digest.value,
+    )
+    .replace("magnetar.qwen.real", "magnetar.olala.loader-profile-test")
+    .replace("qwen-model-component", "olala-model-component")
+    .replace("    - qwen2\r\n", "    - olala\r\n")
+    .replace("    - qwen2\n", "    - olala\n")
+    .replace("1.14.0", "1.19.0");
     register_inference_component_artifact(
         bytes.to_vec(),
         manifest.into_bytes(),

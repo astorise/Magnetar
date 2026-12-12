@@ -356,21 +356,23 @@ fn wasmtime_engine_builds_a_real_qwen_prefill_graph_through_the_graph_builder_ca
     let model_config_capability = Arc::new(crate::ModelConfigCapability::new());
     let mut engine = WasmtimeComponentEngine::new().unwrap();
     let graph_builder_interface =
-        WitInterface::new("magnetar:model-component-graph/graph-builder", "1.14.0");
+        WitInterface::new("magnetar:model-component-graph/graph-builder", "1.20.0");
     engine.register_capability(
         graph_builder_interface.clone(),
         capability.clone() as Arc<dyn HostCapability>,
     );
     let model_config_interface =
-        WitInterface::new("magnetar:model-component-graph/model-config", "1.14.0");
+        WitInterface::new("magnetar:model-component-graph/model-config", "1.20.0");
     engine.register_capability(
         model_config_interface.clone(),
         model_config_capability.clone() as Arc<dyn HostCapability>,
     );
 
+    let expert_popularity_interface =
+        WitInterface::new("magnetar:model-component-graph/expert-popularity", "1.20.0");
     let export_interface = WitInterface::new(
         "magnetar:model-component-graph/model-component-graph-producer",
-        "1.14.0",
+        "1.20.0",
     );
     let definition = ComponentDefinition {
         id: ComponentDefinitionId::new(200),
@@ -381,6 +383,7 @@ fn wasmtime_engine_builds_a_real_qwen_prefill_graph_through_the_graph_builder_ca
         )
         .with_import(graph_builder_interface.clone())
         .with_import(model_config_interface.clone())
+        .with_import(expert_popularity_interface.clone())
         .with_export(export_interface.clone()),
         artifact_path: artifact,
         manifest_path: None,
@@ -397,6 +400,11 @@ fn wasmtime_engine_builds_a_real_qwen_prefill_graph_through_the_graph_builder_ca
     });
     link_plan.insert_for_test(crate::ComponentEndpoint::Capability {
         interface: model_config_interface,
+    });
+    // The types-only interface of the optional `expert-priors` export has no
+    // function to serve; the plan only has to name it.
+    link_plan.insert_for_test(crate::ComponentEndpoint::RuntimeService {
+        interface: expert_popularity_interface,
     });
     let instance = engine.instantiate(&prepared, &link_plan).unwrap();
 
