@@ -163,7 +163,15 @@ fn mapped_projection_is_rejected_before_any_graph_node_runs() {
     let node = |id: &str, op: &str| {
         ExecutionNode::new(
             ExecutionNodeId::new(id),
-            OperatorId::magnetar(op, 1, OperatorFamily::Tensor),
+            OperatorId::magnetar(
+                op,
+                1,
+                if op == "matmul" {
+                    OperatorFamily::LinearAlgebra
+                } else {
+                    OperatorFamily::Tensor
+                },
+            ),
         )
     };
     let graph = ExecutionGraph::new(
