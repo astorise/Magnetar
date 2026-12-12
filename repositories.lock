@@ -17,7 +17,7 @@ components/modernbert https://github.com/astorise/Magnetar-component-ModernBERT 
 components/nemotron https://github.com/astorise/Magnetar-component-Nemotron 8e9788e22163c9fac2d6e118d47350e755317520
 components/olala https://github.com/astorise/Magnetar-component-Olala 5197fa9dcdb7474d015c1144375d3fb0a9257ba9
 components/olmo https://github.com/astorise/Magnetar-component-OLMo 74f3ffdb02b63b76b9545a5f69f7f61901591c57
-components/qwen https://github.com/astorise/Magnetar-component-Qwen abce518c7a1a348ff64564d8420b9ea24628ac95
+components/qwen https://github.com/astorise/Magnetar-component-Qwen 64a63a0df4231ad6539740dda077082d64d33e59
 components/smollm https://github.com/astorise/Magnetar-component-SmolLM b60566030fd5a13b2780256dc310e1d81c6630c3
 formats/gguf https://github.com/astorise/Magnetar-format-GGUF 122dff504620f297bdab7fc03d33ed90e303640a
 formats/safetensors https://github.com/astorise/Magnetar-format-safetensors e089e35223d308d7e93eba81164ac032a631effb
