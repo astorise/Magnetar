@@ -49,15 +49,17 @@ fn explicit_row_tables_reject_invalid_requests_before_reading() {
     check(&manifest, "weight");
     manifest.tensors[0].layout = None;
     manifest.tensors[0].name = "layers.0.moe.experts_up_proj".into();
-    let mut config = ModelArchitectureConfig::default();
-    config.num_hidden_layers = 1;
-    config.mixture_of_experts = Some(MixtureOfExpertsConfig {
-        experts: 2,
-        experts_per_token: 1,
-        expert_intermediate_size: 4,
-        shared_expert_intermediate_size: None,
-        normalize_top_k: false,
-    });
+    let config = ModelArchitectureConfig {
+        num_hidden_layers: 1,
+        mixture_of_experts: Some(MixtureOfExpertsConfig {
+            experts: 2,
+            experts_per_token: 1,
+            expert_intermediate_size: 4,
+            shared_expert_intermediate_size: None,
+            normalize_top_k: false,
+        }),
+        ..Default::default()
+    };
     manifest.architecture_config = Some(config);
     check(&manifest, "layers.0.moe.experts_up_proj");
 }
