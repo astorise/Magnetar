@@ -1452,6 +1452,12 @@ pub struct ProductionLoadedModel {
     /// Pooled in-place KV stores of bucketed prefills, shared with the
     /// engine (`replay-bucketed-prefill`).
     pub(super) kv_pool: KvStorePool,
+    /// What the Component's `expert-priors` export returned, asked once when
+    /// the instance was loaded and checked against its `model-config`
+    /// (`serve-expert-popularity-from-components`). Advisory: no request,
+    /// step or Device asks again, and a Provider that ignores it computes the
+    /// same tokens.
+    pub(super) expert_ranking: ExpertRankingOutcome,
 }
 
 /// `enforce-local-multigpu-and-expert-placement` tensor parallelism: with
@@ -1756,6 +1762,21 @@ impl ProductionLoadedModel {
             &provider_binding,
         )?;
         require_ready_first_native_instance(&runtime, &instance)?;
+        // Asked once, now that the instance is ready. A ranking that cannot
+        // be had or kept is dropped with its diagnostic and the instance runs
+        // as if the export were absent.
+        let expert_ranking = match &component_digest {
+            Some(digest) => request_expert_ranking_from_named_component(
+                digest,
+                &architecture_config_from_first_native_model_config(&fixture.config),
+            )
+            .unwrap_or_else(|error| {
+                ExpertRankingOutcome::Dropped(ExpertRankingRejection::InvocationFailed(
+                    error.to_string(),
+                ))
+            }),
+            None => ExpertRankingOutcome::NotServed,
+        };
         graph_cache.set_fusion_provider(Some(provider_binding.clone()));
         // Copy-history chunking is experimental and starts disabled. A
         // caller must opt in explicitly via `set_prefill_chunk`. Existing
@@ -1776,7 +1797,14 @@ impl ProductionLoadedModel {
             graph_cache,
             step_replay,
             kv_pool,
+            expert_ranking,
         })
+    }
+
+    /// The expert ranking the Model Component served for this instance, if
+    /// any (asked once at load, never per request).
+    pub fn expert_ranking(&self) -> &ExpertRankingOutcome {
+        &self.expert_ranking
     }
 
     pub fn model_instance_id(&self) -> &ModelInstanceId {

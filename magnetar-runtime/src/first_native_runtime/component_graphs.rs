@@ -161,6 +161,11 @@ pub(super) struct RegisteredComponentRuntime {
     /// Captured from the manifest whose imports were validated against the
     /// prepared artifact, not from a later registration of the same bytes.
     pub(super) history_prefill_contract: bool,
+    /// Whether the validated imports name the types-only `expert-popularity`
+    /// interface at `1.20.0` or later: a Component compiled against that
+    /// contract exports `expert-priors`, one compiled against an earlier
+    /// contract does not and is never asked.
+    pub(super) expert_priors_contract: bool,
     /// This Component's own declared [`ComponentManifest::
     /// supported_architecture_families`] (astorise/Magnetar#83 steps 6-7),
     /// captured at registration time so a later caller holding only this
@@ -195,6 +200,18 @@ pub(super) static REGISTERED_COMPONENT_RUNTIMES: std::sync::OnceLock<
 pub struct RegisteredInferenceComponent {
     pub digest: ComponentDigest,
     pub manifest: ComponentManifest,
+}
+
+/// Whether `version` (`major.minor.patch`) is at least `minimum`. A version
+/// that does not parse is never at least anything.
+fn version_is_at_least(version: &str, minimum: [u64; 3]) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>());
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) => {
+            [major, minor, patch] >= minimum
+        }
+        _ => false,
+    }
 }
 
 /// Registers an arbitrary Component artifact for generic first-native graph
@@ -311,9 +328,11 @@ pub fn register_inference_component_artifact(
     // `1.17.0` adds finite-window copy-based histories.
     // `1.18.0` adds explicit geodesic hybrid configuration.
     // `1.19.0` adds history-aware prefill exports.
+    // `1.20.0` adds the optional `expert-priors` export and the types-only
+    // `expert-popularity` interface it returns.
     for version in [
         "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.11.0",
-        "1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0", "1.19.0",
+        "1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0", "1.19.0", "1.20.0",
     ] {
         manager.provide_capability(
             WitInterface::new("magnetar:model-component-graph/graph-builder", version),
@@ -324,6 +343,12 @@ pub fn register_inference_component_artifact(
             model_config_capability.clone() as Arc<dyn HostCapability>,
         );
     }
+    // A types-only interface has no function to serve, so it is declared
+    // provided (and so authorized) without a capability behind it.
+    manager.provide_interface(WitInterface::new(
+        "magnetar:model-component-graph/expert-popularity",
+        "1.20.0",
+    ));
     let package = ComponentArtifactPackage::new(
         component_bytes,
         manifest_bytes,
@@ -339,10 +364,15 @@ pub fn register_inference_component_artifact(
         }
     })?;
     let history_prefill_contract = ["graph-builder", "model-config"].iter().all(|interface| {
-        manifest.imports.contains(&WitInterface::new(
-            format!("magnetar:model-component-graph/{interface}"),
-            "1.19.0",
-        ))
+        let name = format!("magnetar:model-component-graph/{interface}");
+        manifest
+            .imports
+            .iter()
+            .any(|import| import.name == name && version_is_at_least(&import.version, [1, 19, 0]))
+    });
+    let expert_priors_contract = manifest.imports.iter().any(|import| {
+        import.name == "magnetar:model-component-graph/expert-popularity"
+            && version_is_at_least(&import.version, [1, 20, 0])
     });
     let mut registry = registry.lock().unwrap();
     // A racing caller may have finished registering the same digest first
@@ -355,6 +385,7 @@ pub fn register_inference_component_artifact(
             model_config_capability,
             definition,
             history_prefill_contract,
+            expert_priors_contract,
             supported_architecture_families: manifest.supported_architecture_families.clone(),
             supported_artifact_formats: manifest.supported_artifact_formats.clone(),
         })
