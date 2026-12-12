@@ -1097,6 +1097,7 @@ fn probe_qwen_component_at_contract_1_20_0() {
         eprintln!("probe skipped: MAGNETAR_QWEN_120_COMPONENT is not set");
         return;
     };
+    let _turn = qwen_1_20_test_lock();
     let bytes = std::fs::read(&path).unwrap();
     let digest = ComponentDigest::sha256(&bytes);
     let manifest = include_str!(
@@ -1252,18 +1253,37 @@ fn probe_qwen_component_at_contract_1_20_0() {
             Err(error) => eprintln!("PROBE stage 5, shape {shape:?}: invocation failed: {error}"),
         }
     }
+    // The manager holds one instance at a time: give it back, or the next
+    // test that shares this Component cannot instantiate it.
+    runtime.model_config_capability.clear_config(&engine_key);
+    let _ = manager.destroy_instance(instance);
+}
+
+/// The tests that use the Qwen Component built for 1.20.0 share one
+/// registered Component, and its manager caps how many instances it holds at
+/// once (`exceeded resource limit 'instances'`): they take turns.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+static QWEN_1_20_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn qwen_1_20_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    QWEN_1_20_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Registers the Qwen Component compiled against contract 1.20.0
 /// (`MAGNETAR_QWEN_120_COMPONENT`) the way a caller would, with the
-/// `expert-popularity` import its manifest declares. `None` when the
-/// variable is unset: the probes that need it then skip.
+/// `expert-popularity` import its manifest declares, and holds the lock
+/// above for the test that asked. `None` when the variable is unset: the
+/// probes that need it then skip.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-fn register_qwen_1_20_component() -> Option<ComponentDigest> {
+fn register_qwen_1_20_component() -> Option<(ComponentDigest, std::sync::MutexGuard<'static, ()>)> {
     let Ok(path) = std::env::var("MAGNETAR_QWEN_120_COMPONENT") else {
         eprintln!("probe skipped: MAGNETAR_QWEN_120_COMPONENT is not set");
         return None;
     };
+    let guard = qwen_1_20_test_lock();
     let bytes = std::fs::read(&path).unwrap();
     let digest = ComponentDigest::sha256(&bytes);
     let manifest = include_str!(
@@ -1284,7 +1304,7 @@ fn register_qwen_1_20_component() -> Option<ComponentDigest> {
         &ComponentTrustStore::default().trust_digest(&digest.value),
     )
     .unwrap();
-    Some(digest)
+    Some((digest, guard))
 }
 
 /// A mixture-of-experts configuration of `layers` layers of `experts`
@@ -1311,7 +1331,7 @@ fn expert_shaped_config(layers: u32, experts: u32) -> ModelArchitectureConfig {
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
-    let Some(digest) = register_qwen_1_20_component() else {
+    let Some((digest, _turn)) = register_qwen_1_20_component() else {
         return;
     };
     // The three checkpoints Strata ranked, with their pair counts.
@@ -1385,7 +1405,7 @@ fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn probe_qwen_1_20_history_prefill_matches_the_whole_prompt() {
-    let Some(digest) = register_qwen_1_20_component() else {
+    let Some((digest, _turn)) = register_qwen_1_20_component() else {
         return;
     };
 
@@ -1563,7 +1583,7 @@ fn probe_qwen_1_20_history_prefill_matches_the_whole_prompt() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn probe_qwen_1_20_hybrid_history_prefill_matches_the_whole_prompt() {
-    let Some(digest) = register_qwen_1_20_component() else {
+    let Some((digest, _turn)) = register_qwen_1_20_component() else {
         return;
     };
 
