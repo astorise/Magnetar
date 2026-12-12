@@ -20,9 +20,11 @@ pub struct ReferenceRowProjection {
 /// occupy one f32 value per vocabulary entry.
 ///
 /// The caller must ensure the table describes the authorized output weight.
+/// A Reference CPU Provider must be registered with the Runtime. Temporary
+/// tensors and their allocations are managed by that Provider and Runtime.
 /// This is not a production graph operator or a GPU implementation.
 pub fn project_row_table_reference_cpu(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     hidden: &HostTensor,
     table: &crate::RowTable,
 ) -> Result<ReferenceRowProjection, InferenceApiError> {
@@ -34,7 +36,7 @@ pub fn project_row_table_reference_cpu(
 /// Like [`project_row_table_reference_cpu`], this is an experimental helper,
 /// separate from production graph execution.
 pub fn project_row_table_range_reference_cpu(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     hidden: &HostTensor,
     table: &crate::RowTable,
     range: std::ops::Range<u64>,
@@ -68,6 +70,40 @@ pub fn project_row_table_range_reference_cpu(
         .try_reserve_exact(vocabulary)
         .map_err(|error| failed(format!("cannot allocate row projection output: {error}")))?;
     let mut dispatches = Vec::new();
+    let binding = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    let provider = super::graph_execution::resolve_kernel_execution_provider(runtime, &binding)?;
+    static NEXT_ROW_PROJECTION: AtomicU64 = AtomicU64::new(0);
+    let mut id = NEXT_ROW_PROJECTION.load(Ordering::Relaxed);
+    loop {
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| failed("row projection identifiers exhausted".into()))?;
+        match NEXT_ROW_PROJECTION.compare_exchange_weak(
+            id,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(current) => id = current,
+        }
+    }
+    let namespace = format!("reference-row-projection-{id}");
+    let mut temporary_inputs = Vec::new();
+    let mut events = Vec::new();
+    let mut ctx = FirstNativeDispatchContext {
+        runtime,
+        resource_namespace: Some(namespace.clone()),
+        private_input_resources: Some(&mut temporary_inputs),
+        provider,
+        prepared_plan: None,
+        graph: None,
+        sequence_length: None,
+        last_provider_execution: None,
+        internal_selection: None,
+        bounded_kv_edges: BTreeMap::new(),
+        node_events: &mut events,
+    };
     let mut start = range.start;
     while start < range.end {
         let end = start.saturating_add(tile_rows).min(range.end);
@@ -79,8 +115,45 @@ pub fn project_row_table_range_reference_cpu(
         let stored = HostTensor::new([end - start, columns], values)
             .map_err(|error| failed(error.to_string()))?;
         let transposed = transpose_rows_cols(&stored).map_err(|error| failed(error.to_string()))?;
-        let (dispatch, output) = dispatch_matmul(runtime, hidden, &transposed)?;
-        if dispatch.provider != ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME) {
+        let output_id = TensorResourceId::new(format!("{namespace}.tile.{start}"));
+        let target = (
+            output_id.clone(),
+            MemoryPlacement::ProviderOwnedOpaque(binding.clone()),
+            MemoryAllocationOwner::Session(namespace.clone()),
+        );
+        let (dispatch, output) = dispatch_qwen_matmul(
+            &mut ctx,
+            "reference-row-projection",
+            NodeValue::Host(hidden.clone()),
+            NodeValue::Host(transposed),
+            Some(target),
+        )?;
+        let output = output.into_host(&ctx.provider);
+        let provider_release = ctx
+            .provider
+            .release_admitted_tensor(ctx.runtime.memory_mut(), &output_id)
+            .map_err(|error| failed(format!("cannot release row projection output: {error}")));
+        let allocation_release = if provider_release.is_ok()
+            && let Some(allocation) = ctx
+                .runtime
+                .memory_mut()
+                .remove_tensor_residency(&output_id)
+                .and_then(|residency| residency.allocation)
+                .filter(|allocation| ctx.runtime.memory().is_live_allocation(*allocation))
+        {
+            ctx.runtime
+                .memory_mut()
+                .release(allocation)
+                .map_err(|error| {
+                    failed(format!("cannot release row projection allocation: {error}"))
+                })
+        } else {
+            Ok(())
+        };
+        provider_release?;
+        allocation_release?;
+        let output = output?;
+        if dispatch.provider != binding {
             return Err(InferenceApiError::KernelUnavailable {
                 reason: "row projection requires a Reference CPU dispatch".into(),
             });
@@ -882,6 +955,13 @@ fn dispatch_reference_cpu_operator_multi_inner(
             })?)
         }
     };
+    if operation_id == "reference-row-projection"
+        && selection.kernel().provider != ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
+    {
+        return Err(InferenceApiError::KernelUnavailable {
+            reason: "row projection requires a Reference CPU dispatch".into(),
+        });
+    }
     // Borrowed from the registry for the rest of this dispatch alongside the
     // Memory Manager and the phase ledger (task group 7 / Correctif 13), so
     // the advertisement is not copied for every node.
