@@ -1101,10 +1101,10 @@ fn probe_qwen_component_at_contract_1_20_0() {
     let bytes = std::fs::read(&path).unwrap();
     let digest = ComponentDigest::sha256(&bytes);
     let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
     )
     .replace(
-        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
         &digest.value,
     )
     .replace("1.14.0", "1.20.0")
@@ -1287,10 +1287,10 @@ fn register_qwen_1_20_component() -> Option<(ComponentDigest, std::sync::MutexGu
     let bytes = std::fs::read(&path).unwrap();
     let digest = ComponentDigest::sha256(&bytes);
     let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
     )
     .replace(
-        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
         &digest.value,
     )
     .replace("1.14.0", "1.20.0")
@@ -1372,10 +1372,10 @@ fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
     );
 
     // A Component compiled against an earlier contract is not asked.
-    let bytes = include_bytes!("../../../fixtures/components/qwen-real.component.wasm");
+    let bytes = include_bytes!("../../../fixtures/components/llama-real.component.wasm");
     let legacy = ComponentDigest::sha256(bytes);
     let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../fixtures/components/llama-real.component.wasm.magnetar-component.yaml"
     );
     register_inference_component_artifact(
         bytes.to_vec(),
@@ -1836,10 +1836,10 @@ fn component_decode_graph_can_be_built_at_a_later_history_position() {
     let bytes = include_bytes!("../../../fixtures/components/kv-history-probe.component.wasm");
     let digest = ComponentDigest::sha256(bytes);
     let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
     )
     .replace(
-        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
         &digest.value,
     )
     .replace("magnetar.qwen.real", "magnetar.history.probe")
@@ -1936,10 +1936,10 @@ fn exercise_component_owned_copy_histories(windowed: bool) {
     };
     let digest = ComponentDigest::sha256(bytes);
     let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
     )
     .replace(
-        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
         &digest.value,
     )
     .replace("magnetar.qwen.real", "magnetar.history.generation-probe")

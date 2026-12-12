@@ -368,10 +368,10 @@ fn modernbert_component_graph_matches_pinned_transformers() {
     // Derive a complete local-development manifest from the existing fixture;
     // its digest always identifies the exact Component bytes used by this test.
     let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
     )
     .replace(
-        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
         &digest.value,
     )
     .replace("magnetar.qwen.real", "magnetar.modernbert.test")

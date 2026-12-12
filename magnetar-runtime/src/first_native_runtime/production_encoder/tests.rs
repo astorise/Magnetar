@@ -21,10 +21,10 @@ fn resident_encoder_releases_resources_after_success_failure_and_unload() {
     bytes.extend_from_slice(marker);
     let component = ComponentDigest::sha256(&bytes);
     let component_manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
     )
     .replace(
-        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
         &component.value,
     )
     .replace("magnetar.qwen.real", "magnetar.modernbert.resident-test")
