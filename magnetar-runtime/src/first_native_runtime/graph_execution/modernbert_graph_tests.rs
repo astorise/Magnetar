@@ -371,7 +371,7 @@ fn modernbert_component_graph_matches_pinned_transformers() {
         "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
     )
     .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
         &digest.value,
     )
     .replace("magnetar.qwen.real", "magnetar.modernbert.test")

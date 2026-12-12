@@ -1104,7 +1104,7 @@ fn probe_qwen_component_at_contract_1_20_0() {
         "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
     )
     .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
         &digest.value,
     )
     .replace("1.14.0", "1.20.0")
@@ -1290,7 +1290,7 @@ fn register_qwen_1_20_component() -> Option<(ComponentDigest, std::sync::MutexGu
         "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
     )
     .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
         &digest.value,
     )
     .replace("1.14.0", "1.20.0")
@@ -1839,7 +1839,7 @@ fn component_decode_graph_can_be_built_at_a_later_history_position() {
         "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
     )
     .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
         &digest.value,
     )
     .replace("magnetar.qwen.real", "magnetar.history.probe")
@@ -1939,7 +1939,7 @@ fn exercise_component_owned_copy_histories(windowed: bool) {
         "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
     )
     .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616",
         &digest.value,
     )
     .replace("magnetar.qwen.real", "magnetar.history.generation-probe")
