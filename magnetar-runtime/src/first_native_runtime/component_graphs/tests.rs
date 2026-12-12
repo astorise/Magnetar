@@ -197,15 +197,20 @@ fn failed_decoder_graph_builds_release_host_capability_state() {
             config.clone() as Arc<dyn HostCapability>,
         ),
     ] {
-        manager.provide_capability(
-            WitInterface::new(name, "1.14.0"),
-            Arc::new(RecordingCapability {
-                inner,
-                keys: keys.clone(),
-                reject_weights: name.ends_with("graph-builder"),
-            }),
-        );
+        let recording: Arc<dyn HostCapability> = Arc::new(RecordingCapability {
+            inner,
+            keys: keys.clone(),
+            reject_weights: name.ends_with("graph-builder"),
+        });
+        // The checked-in Component is built against the 1.20.0 contract.
+        for version in ["1.14.0", "1.20.0"] {
+            manager.provide_capability(WitInterface::new(name, version), recording.clone());
+        }
     }
+    manager.provide_interface(WitInterface::new(
+        "magnetar:model-component-graph/expert-popularity",
+        "1.20.0",
+    ));
     let definition = manager
         .prepare_pushed_package(qwen_real_component_package().unwrap())
         .unwrap();
