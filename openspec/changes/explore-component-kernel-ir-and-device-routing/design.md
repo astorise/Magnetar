@@ -153,6 +153,16 @@ They run on measurement branches, one GPU job at a time, and their results are r
 - **Readout.** `absorbable misses = (cores left x 40 ms) / (microseconds an expert)`, set against the misses a step takes (311 of 1,440 lookups a step on one GPU with the 16 GiB tier, round 25; the two-GPU figure from the trace).
 - **Decision rule (proposed).** Fewer than about 10 % of a step's misses absorbable: no CPU lane, and the miss path is a Device and DMA problem only. This needs no GPU time.
 - **Result (round 33 of `support-qwen38-flash-next`, run 48828386224).** The experts of the export are not `IQ2_XS`: gate and up are `IQ2_S` (34 layers), `IQ2_XXS` (11) and `IQ1_M` (3), and down is `Q2_0`. On the runner an expert takes 814 us on one thread with the kernels as they were and 617 us with 256-value activation blocks and register accumulators, so the kernels alone could absorb 47 / 94 / 139 % (one, two, three threads) of a step's 311 misses before, and 63 / 122 / 181 % after. The rule's "no lane" branch is therefore not taken. The figure is a ceiling of the kernels: Strata's own pool takes about 2.8 times its kernels in a layer-joined step, the factor of a pool of ours is not measured, and the 256-value blocks need the tolerance of D7.
+- **Step model over the recorded misses (`tools/cpu_lane_step_model.py`, no GPU).** The one-GPU trace (44,112 decode layer-groups) shows the decode path missing 2.48 experts a layer on average (p50 2, p90 5, p99 9, at most 10), about 119 experts a step, and 96 % of the missed experts miss all three matrices. With a layer taking 0.81 ms when every expert is held (39 ms over 48 layers) and the path that exists costing 0.14 ms for each missed expert (calibrated so that the step without a lane is 55.7 ms, against 55 to 57 ms measured), a lane that serves the missed experts while the Device computes the held ones gives, with two threads:
+
+  | Expert on the CPU | Device work the lane hides in: 0.4 ms of a layer | 0.8 ms of a layer |
+  |---|---|---|
+  | ours, 0.62 ms (mask 18) | 69.1 ms | 56.0 ms |
+  | Strata's kernel, 0.40 ms | 53.6 ms | 44.6 ms |
+
+  Today's step is 55.7 ms. With our kernels the lane beats it only if the hiding window is at least 0.8 ms and the misses fall to about 67 a step or fewer (44.9 ms at 67, 51.5 ms at 100); with one thread it never does. The reading is that at our miss count the lane is not what decides the step: the number of misses a step and the hiding window are.
+- **What the model leaves out.** The window (the Device's time between the router's answer and the layer's end) and the cost of handing activations over and getting the result back are not measured; the lane's contention with the host's own thread and the reader pool inside the 3-CPU quota is not modelled; one trace, one GPU, one calibration scalar, and the factor of about 2.8 that a real pool paid over its kernels in Strata's benchmark is not applied. It ranks which parameter decides, it does not predict a step.
+- **What would settle it.** The window from the Device's timeline (S2's capture, no extra GPU job beyond it) and the miss count after the arena and placement levers, then this model again with measured values.
 
 ### S2. Device routing, a slot table and a miss queue
 
