@@ -366,6 +366,30 @@ fn token_embedding_rejects_bad_ids_shapes_and_non_input_tokens() {
         }
     };
     let valid = graph("input.token_ids", &[4, 2]);
+    // Even a square table cannot use transposed storage as an embedding:
+    // matching dimensions alone do not make its stored rows logical rows.
+    let transposed = RowTable::new_transposed_storage(
+        Arc::new(MemoryPayload {
+            bytes: vec![0; 8],
+            hints: Mutex::new(Vec::new()),
+        }),
+        2,
+        2,
+        RowTableDType::Bf16,
+    )
+    .unwrap();
+    let transposed_tables = BTreeMap::from([(
+        "token_embedding".to_string(),
+        RowTableHandle(Arc::new(transposed)),
+    )]);
+    assert!(
+        RowGather::plan(
+            &graph("input.token_ids", &[2, 2]),
+            &transposed_tables,
+            step(vec![0, 1])
+        )
+        .is_err()
+    );
     assert!(RowGather::plan(&valid, &tables, step(vec![0, 4])).is_err());
     assert!(RowGather::plan(&valid, &tables, step(vec![-1, 0])).is_err());
     assert!(RowGather::plan(&valid, &tables, step(vec![0])).is_err());

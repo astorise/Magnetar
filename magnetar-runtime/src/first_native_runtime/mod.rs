@@ -79,7 +79,9 @@ mod component_graphs;
 mod conformance_report;
 mod decode_program;
 mod dispatch;
-pub use dispatch::{ReferenceRowProjection, project_row_table_reference_cpu};
+pub use dispatch::{
+    ReferenceRowProjection, project_row_table_range_reference_cpu, project_row_table_reference_cpu,
+};
 mod engine;
 mod executor;
 mod fixture;

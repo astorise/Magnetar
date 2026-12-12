@@ -7,7 +7,7 @@ use super::*;
 /// This experimental helper is separate from production graph execution.
 /// It does not qualify native BF16, optimized Providers or GPU execution.
 pub struct ReferenceRowProjection {
-    /// `[1, vocabulary]` logits in table-row order.
+    /// `[1, selected_rows]` logits in table-row order.
     pub logits: HostTensor,
     /// One actual Reference CPU matmul dispatch per bounded tile.
     pub dispatches: Vec<KernelDispatchResult>,
@@ -26,6 +26,19 @@ pub fn project_row_table_reference_cpu(
     hidden: &HostTensor,
     table: &crate::RowTable,
 ) -> Result<ReferenceRowProjection, InferenceApiError> {
+    project_row_table_range_reference_cpu(runtime, hidden, table, 0..table.rows())
+}
+
+/// Project the half-open range of stored table rows through the Reference CPU.
+/// The returned logits follow that range's order and contain no other rows.
+/// Like [`project_row_table_reference_cpu`], this is an experimental helper,
+/// separate from production graph execution.
+pub fn project_row_table_range_reference_cpu(
+    runtime: &Runtime,
+    hidden: &HostTensor,
+    table: &crate::RowTable,
+    range: std::ops::Range<u64>,
+) -> Result<ReferenceRowProjection, InferenceApiError> {
     const MAX_TILE_ROWS: u64 = 64;
     const MAX_TILE_ELEMENTS: u64 = 1_048_576;
     let failed = |reason: String| InferenceApiError::GenerationFailed { reason };
@@ -38,17 +51,26 @@ pub fn project_row_table_reference_cpu(
             table.columns()
         )));
     }
+    if range.start >= range.end || range.end > table.rows() {
+        return Err(failed(format!(
+            "row projection range {}..{} is outside {} rows or empty",
+            range.start,
+            range.end,
+            table.rows()
+        )));
+    }
     let tile_rows = MAX_TILE_ROWS.min(MAX_TILE_ELEMENTS / columns);
-    let vocabulary = usize::try_from(table.rows())
-        .map_err(|_| failed("row projection vocabulary is too large".into()))?;
+    let selected_rows = range.end - range.start;
+    let vocabulary = usize::try_from(selected_rows)
+        .map_err(|_| failed("row projection range is too large".into()))?;
     let mut logits = Vec::new();
     logits
         .try_reserve_exact(vocabulary)
         .map_err(|error| failed(format!("cannot allocate row projection output: {error}")))?;
     let mut dispatches = Vec::new();
-    let mut start = 0;
-    while start < table.rows() {
-        let end = start.saturating_add(tile_rows).min(table.rows());
+    let mut start = range.start;
+    while start < range.end {
+        let end = start.saturating_add(tile_rows).min(range.end);
         let indices: Vec<_> = (start..end).collect();
         table.prefetch(&indices);
         let values = table
@@ -68,7 +90,7 @@ pub fn project_row_table_reference_cpu(
         start = end;
     }
     Ok(ReferenceRowProjection {
-        logits: HostTensor::new([1, table.rows()], logits)
+        logits: HostTensor::new([1, selected_rows], logits)
             .map_err(|error| failed(error.to_string()))?,
         dispatches,
     })

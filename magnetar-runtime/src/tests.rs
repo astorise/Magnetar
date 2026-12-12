@@ -2615,6 +2615,111 @@ fn a_row_addressed_table_is_mapped_and_never_staged() {
     assert_eq!(active_allocation_bytes(&runtime) - allocated_before, 2 * 16);
 }
 
+#[test]
+fn a_transposed_weight_maps_its_stored_rows_without_staging() {
+    let mut manifest = manifest_with_tensors(vec![("weight.head", vec![2, 3])]);
+    manifest.tensors[0].layout = Some(crate::packed_weight::TRANSPOSED_STORAGE_LAYOUT.into());
+    let (mut runtime, instance, manifest, _) = streaming_materialization_fixture_for(manifest);
+    let bytes = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let source = MappingPayloadSource {
+        inner: RecordingPayloadSource::new(BTreeMap::from([("weight.head".into(), bytes)])),
+        mapped: std::collections::BTreeSet::from(["weight.head".into()]),
+        mapped_calls: std::sync::Mutex::new(Vec::new()),
+        fail_mapping: false,
+    };
+    stream_materialize_model_instance_weights_with_row_tables(
+        &mut runtime,
+        &instance,
+        "test",
+        &manifest.tensors,
+        &source,
+        &std::collections::BTreeSet::from(["weight.head".into()]),
+    )
+    .unwrap();
+    let model = runtime.model_instance(&instance).unwrap();
+    let table = model.row_table("weight.head").unwrap();
+    assert!(table.has_transposed_storage());
+    assert_eq!((table.rows(), table.columns()), (3, 2));
+    assert_eq!(table.read_rows(&[2, 0]).unwrap(), [5.0, 6.0, 1.0, 2.0]);
+    let hidden = HostTensor::new([1, 2], vec![1.0, 2.0]).unwrap();
+    let projection = crate::project_row_table_reference_cpu(&runtime, &hidden, table).unwrap();
+    assert_eq!(projection.logits.shape, [1, 3]);
+    assert_eq!(projection.logits.data, [5.0, 11.0, 17.0]);
+    assert!(source.inner.call_log().is_empty());
+    assert!(
+        !model
+            .definition()
+            .resource_bindings
+            .weights
+            .contains_key("weight.head")
+    );
+}
+
+#[test]
+fn an_unmapped_transposed_weight_still_stages_its_logical_matrix() {
+    let mut manifest = manifest_with_tensors(vec![("weight.head", vec![2, 3])]);
+    manifest.tensors[0].layout = Some(crate::packed_weight::TRANSPOSED_STORAGE_LAYOUT.into());
+    let (mut runtime, instance, manifest, executor) =
+        streaming_materialization_fixture_for(manifest);
+    let bytes = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let source = MappingPayloadSource {
+        inner: RecordingPayloadSource::new(BTreeMap::from([("weight.head".into(), bytes)])),
+        mapped: std::collections::BTreeSet::new(),
+        mapped_calls: std::sync::Mutex::new(Vec::new()),
+        fail_mapping: false,
+    };
+    stream_materialize_model_instance_weights_with_row_tables(
+        &mut runtime,
+        &instance,
+        "test",
+        &manifest.tensors,
+        &source,
+        &std::collections::BTreeSet::from(["weight.head".into()]),
+    )
+    .unwrap();
+    let model = runtime.model_instance(&instance).unwrap();
+    assert!(model.row_table("weight.head").is_none());
+    let resource = &model.definition().resource_bindings.weights["weight.head"];
+    let weight = executor.read_tensor(resource).unwrap();
+    assert_eq!(weight.shape, [2, 3]);
+    assert_eq!(weight.data, [1.0, 3.0, 5.0, 2.0, 4.0, 6.0]);
+    assert_eq!(source.inner.call_log(), ["weight.head"]);
+}
+
+#[test]
+fn an_unknown_row_table_layout_is_rejected_before_mapping() {
+    let mut manifest = manifest_with_tensors(vec![("weight.head", vec![2, 3])]);
+    manifest.tensors[0].layout = Some("unknown-layout".into());
+    let (mut runtime, instance, manifest, _) = streaming_materialization_fixture_for(manifest);
+    let source = mapping_source(&["weight.head"], false);
+    assert!(
+        stream_materialize_model_instance_weights_with_row_tables(
+            &mut runtime,
+            &instance,
+            "test",
+            &manifest.tensors,
+            &source,
+            &std::collections::BTreeSet::from(["weight.head".into()]),
+        )
+        .is_err()
+    );
+    assert!(source.mapped_calls.lock().unwrap().is_empty());
+    assert!(source.inner.call_log().is_empty());
+    assert!(
+        runtime
+            .model_instance(&instance)
+            .unwrap()
+            .row_table("weight.head")
+            .is_none()
+    );
+}
+
 /// A source that cannot map a row-addressed table stages it as usual, so the
 /// bundle still loads.
 #[test]

@@ -98,6 +98,7 @@ pub struct RowTable {
     rows: u64,
     columns: u64,
     dtype: RowTableDType,
+    transposed_storage: bool,
 }
 
 impl RowTable {
@@ -129,7 +130,27 @@ impl RowTable {
             rows,
             columns,
             dtype,
+            transposed_storage: false,
         })
+    }
+
+    /// Map stored rows for a logical `[rows, columns]` matrix whose bytes
+    /// are stored as `[columns, rows]`. `read_rows` addresses stored rows;
+    /// a graph consumer must explicitly support this orientation.
+    pub fn new_transposed_storage(
+        payload: Arc<dyn MappedPayload>,
+        logical_rows: u64,
+        logical_columns: u64,
+        dtype: RowTableDType,
+    ) -> Result<Self, RowTableError> {
+        let mut table = Self::new(payload, logical_columns, logical_rows, dtype)?;
+        table.transposed_storage = true;
+        Ok(table)
+    }
+
+    /// Whether the stored rows are the transpose of the logical matrix.
+    pub const fn has_transposed_storage(&self) -> bool {
+        self.transposed_storage
     }
 
     pub const fn rows(&self) -> u64 {

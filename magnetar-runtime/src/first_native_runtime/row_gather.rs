@@ -87,6 +87,14 @@ impl RowGather {
             let Some((table, table_edge)) = Self::table_of(node, row_tables) else {
                 continue;
             };
+            if table.has_transposed_storage() {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{}' cannot use a transposed-storage row table as an embedding",
+                        node.id
+                    ),
+                });
+            }
             let hash = if node.operator.name() == "ngram-embedding" {
                 Some(
                     ngram_embedding_from_attributes(&node.attributes).map_err(|error| {
