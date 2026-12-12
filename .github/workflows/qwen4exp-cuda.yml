@@ -51,6 +51,10 @@ on:
         required: false
         type: boolean
         default: false
+      two_gpu_arena_bytes:
+        description: "The experts' arena of EACH GPU in the two-GPU step, in bytes. `provider` is the Provider's own size (the Device's free memory less a reserve), which is what a user gets; the default stays the 6 GiB every earlier two-GPU run used."
+        required: false
+        default: "6442450944"
       placement_shares:
         description: "Space-separated weights of the layers' split across the two GPUs (MAGNETAR_LAYER_PLACEMENT_SHARES, one integer per GPU, for instance \"default 3,2 7,3\"): the two-GPU step runs once for each, `default` being the Runtime's own split by memory. GPU 1 sits on a x4 PCIe link, GPU 0 on a x16."
         required: false
@@ -727,14 +731,22 @@ jobs:
           # split across them.
           MAGNETAR_QWEN4EXP_STRATA: ${{ inputs.two_gpus == true && 'all' || '1' }}
           MAGNETAR_QWEN4EXP_LONG_RUNS: ${{ inputs.two_gpus == true && '3' || '1' }}
-          # An arena of 6 GiB on each GPU (about 9.7 GiB are free on each
-          # once its half of the model is loaded).
-          MAGNETAR_CUDA_EXPERT_CACHE_BYTES: "6442450944"
+          # The arena of each GPU: 6 GiB unless `two_gpu_arena_bytes` says
+          # otherwise (about 9.7 GiB are free on each once its half of the
+          # model is loaded); `provider` leaves the size to the Provider.
+          TWO_GPU_ARENA: ${{ inputs.two_gpu_arena_bytes }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash
         run: |
           set -o pipefail
+          if [ "$TWO_GPU_ARENA" = provider ]; then
+            unset MAGNETAR_CUDA_EXPERT_CACHE_BYTES
+            echo "two GPUs: each arena is the Provider's own size"
+          else
+            export MAGNETAR_CUDA_EXPERT_CACHE_BYTES="$TWO_GPU_ARENA"
+            echo "two GPUs: each arena is $TWO_GPU_ARENA bytes"
+          fi
           # One run of the test for each split asked (`default`: the Runtime's own, by memory).
           for shares in ${PLACEMENT_SHARES:-default}; do
           if [ "$shares" != default ] && ! [[ "$shares" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
