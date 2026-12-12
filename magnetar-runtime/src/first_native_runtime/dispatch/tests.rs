@@ -14,6 +14,7 @@ fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
     struct Mapping {
         bytes: Vec<u8>,
         reads: Mutex<Vec<(u64, usize)>>,
+        fail_at: Mutex<Option<u64>>,
     }
     impl crate::MappedPayload for Mapping {
         fn len(&self) -> u64 {
@@ -24,6 +25,11 @@ fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
             offset: u64,
             out: &mut [u8],
         ) -> Result<(), crate::ProductionIngestionError> {
+            if *self.fail_at.lock().unwrap() == Some(offset) {
+                return Err(crate::ProductionIngestionError::PayloadOutOfBounds {
+                    identity: "head".into(),
+                });
+            }
             let start = usize::try_from(offset).unwrap();
             let data = self.bytes.get(start..start + out.len()).ok_or_else(|| {
                 crate::ProductionIngestionError::PayloadOutOfBounds {
@@ -45,17 +51,32 @@ fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
     let mapping = Arc::new(Mapping {
         bytes,
         reads: Mutex::new(Vec::new()),
+        fail_at: Mutex::new(None),
     });
     let table = crate::RowTable::new(mapping.clone(), 67, 3, crate::RowTableDType::Bf16).unwrap();
-    let runtime = build_runtime();
+    let provider = Arc::new(ReferenceCpuProvider::new());
+    let executor = provider.executor();
+    let mut runtime = Runtime::builder()
+        .register_provider(provider)
+        .build()
+        .unwrap();
+    super::super::fixture::register_reference_cpu_prepared_kernels(&mut runtime);
+    let initial_bytes = crate::tests::active_allocation_bytes(&runtime);
     let hidden = HostTensor::new([1, 3], vec![1.0, 2.0, -1.0]).unwrap();
-    let result = project_row_table_reference_cpu(&runtime, &hidden, &table).unwrap();
+    let result = project_row_table_reference_cpu(&mut runtime, &hidden, &table).unwrap();
     assert_eq!(result.logits.shape, [1, 67]);
     assert_eq!(
         result.logits.data,
         (0..67).map(|row| row as f32 + 3.0).collect::<Vec<_>>()
     );
     assert_eq!(result.dispatches.len(), 2);
+    assert!(!executor.observations().is_empty());
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
     assert!(
         result
             .dispatches
@@ -70,7 +91,8 @@ fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
     );
 
     mapping.reads.lock().unwrap().clear();
-    let range = project_row_table_range_reference_cpu(&runtime, &hidden, &table, 2..67).unwrap();
+    let range =
+        project_row_table_range_reference_cpu(&mut runtime, &hidden, &table, 2..67).unwrap();
     assert_eq!(range.logits.shape, [1, 65]);
     assert_eq!(range.logits.data, result.logits.data[2..]);
     assert_eq!(range.dispatches.len(), 2);
@@ -82,15 +104,37 @@ fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
     );
     for invalid_range in [0..0, 68..69, 66..68, std::ops::Range { start: 3, end: 2 }] {
         assert!(
-            project_row_table_range_reference_cpu(&runtime, &hidden, &table, invalid_range)
+            project_row_table_range_reference_cpu(&mut runtime, &hidden, &table, invalid_range)
                 .is_err()
         );
     }
 
     // Invalid geometry fails without reading another row.
     let invalid = HostTensor::new([1, 2], vec![1.0, 2.0]).unwrap();
-    assert!(project_row_table_reference_cpu(&runtime, &invalid, &table).is_err());
+    assert!(project_row_table_reference_cpu(&mut runtime, &invalid, &table).is_err());
     assert_eq!(mapping.reads.lock().unwrap().len(), 65);
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
+
+    // A later read failure must not retain resources from an earlier tile.
+    *mapping.fail_at.lock().unwrap() = Some(64 * 6);
+    assert!(project_row_table_reference_cpu(&mut runtime, &hidden, &table).is_err());
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
+    *mapping.fail_at.lock().unwrap() = None;
+
+    let mut no_provider = Runtime::builder().build().unwrap();
+    mapping.reads.lock().unwrap().clear();
+    assert!(project_row_table_reference_cpu(&mut no_provider, &hidden, &table).is_err());
+    assert!(mapping.reads.lock().unwrap().is_empty());
 }
 
 #[test]
