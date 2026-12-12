@@ -20,18 +20,17 @@ fn resident_encoder_releases_resources_after_success_failure_and_unload() {
     bytes.extend_from_slice(&[0, (marker.len() + 1) as u8, marker.len() as u8]);
     bytes.extend_from_slice(marker);
     let component = ComponentDigest::sha256(&bytes);
-    let component_manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
-    )
-    .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
-        &component.value,
-    )
-    .replace("magnetar.qwen.real", "magnetar.modernbert.resident-test")
-    .replace("qwen-model-component", "modernbert-model-component")
-    .replace("    - qwen2\r\n", "    - modernbert\r\n")
-    .replace("    - qwen2\n", "    - modernbert\n")
-    .replace("1.14.0", "1.12.0");
+    let component_manifest =
+        include_str!("../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml")
+            .replace(
+                "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+                &component.value,
+            )
+            .replace("magnetar.qwen.real", "magnetar.modernbert.resident-test")
+            .replace("qwen-model-component", "modernbert-model-component")
+            .replace("    - qwen2\r\n", "    - modernbert\r\n")
+            .replace("    - qwen2\n", "    - modernbert\n")
+            .replace("1.14.0", "1.12.0");
     register_inference_component_artifact(
         bytes,
         component_manifest.into_bytes(),
