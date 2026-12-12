@@ -1254,16 +1254,15 @@ fn probe_qwen_component_at_contract_1_20_0() {
     }
 }
 
-/// Exploration only: the whole prompt against the same prompt asked in
-/// history-aware chunks, through a Qwen Component compiled against 1.20.0
-/// (`MAGNETAR_QWEN_120_COMPONENT`), on the reference CPU Provider with the
-/// fixture's real weights. The logits of every row must agree.
+/// Registers the Qwen Component compiled against contract 1.20.0
+/// (`MAGNETAR_QWEN_120_COMPONENT`) the way a caller would, with the
+/// `expert-popularity` import its manifest declares. `None` when the
+/// variable is unset: the probes that need it then skip.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-#[test]
-fn probe_qwen_1_20_history_prefill_matches_the_whole_prompt() {
+fn register_qwen_1_20_component() -> Option<ComponentDigest> {
     let Ok(path) = std::env::var("MAGNETAR_QWEN_120_COMPONENT") else {
         eprintln!("probe skipped: MAGNETAR_QWEN_120_COMPONENT is not set");
-        return;
+        return None;
     };
     let bytes = std::fs::read(&path).unwrap();
     let digest = ComponentDigest::sha256(&bytes);
@@ -1280,11 +1279,115 @@ fn probe_qwen_1_20_history_prefill_matches_the_whole_prompt() {
         "      interface: \"model-config\"\n      version: \"1.20.0\"\n    - package: \"magnetar:model-component-graph\"\n      interface: \"expert-popularity\"\n      version: \"1.20.0\"\n",
     );
     register_inference_component_artifact(
-        bytes.clone(),
+        bytes,
         manifest.into_bytes(),
         &ComponentTrustStore::default().trust_digest(&digest.value),
     )
     .unwrap();
+    Some(digest)
+}
+
+/// A mixture-of-experts configuration of `layers` layers of `experts`
+/// routed experts, over the e2e fixture's architecture.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn expert_shaped_config(layers: u32, experts: u32) -> ModelArchitectureConfig {
+    let fixture = e2e_fixture().unwrap();
+    let mut config = architecture_config_from_first_native_model_config(&fixture.config);
+    config.num_hidden_layers = layers;
+    config.mixture_of_experts = Some(MixtureOfExpertsConfig {
+        experts,
+        experts_per_token: 10,
+        expert_intermediate_size: 512,
+        shared_expert_intermediate_size: Some(512),
+        normalize_top_k: true,
+    });
+    config
+}
+
+/// `serve-expert-popularity-from-components` 3.2: the Runtime asks the Qwen
+/// Component for its ranking once per configuration, checks it, and keeps
+/// what it served; a Component compiled against an earlier contract is never
+/// asked.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
+    let Some(digest) = register_qwen_1_20_component() else {
+        return;
+    };
+    // The three checkpoints Strata ranked, with their pair counts.
+    for (layers, experts, pairs) in [
+        (48u32, 512u32, 24_576usize),
+        (48, 256, 12_288),
+        (40, 256, 10_240),
+    ] {
+        let outcome = request_expert_ranking_from_named_component(
+            &digest,
+            &expert_shaped_config(layers, experts),
+        )
+        .unwrap();
+        let ExpertRankingOutcome::Valid(ranking) = &outcome else {
+            panic!("{layers}x{experts}: expected a valid ranking, got {outcome:?}");
+        };
+        assert_eq!(ranking.len(), pairs, "{layers}x{experts}");
+        assert_eq!(
+            (ranking.layers(), ranking.experts_per_layer()),
+            (layers, experts)
+        );
+        assert!(ranking.source().contains("Strata"), "{}", ranking.source());
+        eprintln!(
+            "PROBE ranking {layers}x{experts}: {} pairs, first {:?}, source {:?}",
+            ranking.len(),
+            ranking.pairs().next(),
+            ranking.source()
+        );
+        // Every pair is in range and appears once, as the validator checked.
+        let distinct: BTreeSet<_> = ranking.pairs().collect();
+        assert_eq!(distinct.len(), pairs);
+    }
+    // A shape the Component has no ranking for: not served, not an error.
+    assert_eq!(
+        request_expert_ranking_from_named_component(&digest, &expert_shaped_config(24, 64))
+            .unwrap(),
+        ExpertRankingOutcome::NotServed
+    );
+
+    // A Component compiled against an earlier contract is not asked.
+    let bytes = include_bytes!("../../../fixtures/components/qwen-real.component.wasm");
+    let legacy = ComponentDigest::sha256(bytes);
+    let manifest = include_str!(
+        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+    );
+    register_inference_component_artifact(
+        bytes.to_vec(),
+        manifest.as_bytes().to_vec(),
+        &ComponentTrustStore::default().trust_digest(&legacy.value),
+    )
+    .unwrap();
+    assert_eq!(
+        request_expert_ranking_from_named_component(&legacy, &expert_shaped_config(48, 512))
+            .unwrap(),
+        ExpertRankingOutcome::NotServed
+    );
+    // A digest nothing registered is a failure of the caller, not advice.
+    assert!(
+        request_expert_ranking_from_named_component(
+            &ComponentDigest::sha256(b"not registered"),
+            &expert_shaped_config(48, 512)
+        )
+        .is_err()
+    );
+}
+
+/// Exploration only: the whole prompt against the same prompt asked in
+/// history-aware chunks, through a Qwen Component compiled against 1.20.0
+/// (`MAGNETAR_QWEN_120_COMPONENT`), on the reference CPU Provider with the
+/// fixture's real weights. The logits of every row must agree.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn probe_qwen_1_20_history_prefill_matches_the_whole_prompt() {
+    let Some(digest) = register_qwen_1_20_component() else {
+        return;
+    };
 
     let fixture = e2e_fixture().unwrap();
     let mut config = architecture_config_from_first_native_model_config(&fixture.config);
@@ -1460,30 +1563,9 @@ fn probe_qwen_1_20_history_prefill_matches_the_whole_prompt() {
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn probe_qwen_1_20_hybrid_history_prefill_matches_the_whole_prompt() {
-    let Ok(path) = std::env::var("MAGNETAR_QWEN_120_COMPONENT") else {
-        eprintln!("probe skipped: MAGNETAR_QWEN_120_COMPONENT is not set");
+    let Some(digest) = register_qwen_1_20_component() else {
         return;
     };
-    let bytes = std::fs::read(&path).unwrap();
-    let digest = ComponentDigest::sha256(&bytes);
-    let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
-    )
-    .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
-        &digest.value,
-    )
-    .replace("1.14.0", "1.20.0")
-    .replace(
-        "      interface: \"model-config\"\n      version: \"1.20.0\"\n",
-        "      interface: \"model-config\"\n      version: \"1.20.0\"\n    - package: \"magnetar:model-component-graph\"\n      interface: \"expert-popularity\"\n      version: \"1.20.0\"\n",
-    );
-    register_inference_component_artifact(
-        bytes.clone(),
-        manifest.into_bytes(),
-        &ComponentTrustStore::default().trust_digest(&digest.value),
-    )
-    .unwrap();
 
     // Two layers: gated delta, then gated full attention.
     let mut model_config = crate::FirstNativeModelConfig::new(

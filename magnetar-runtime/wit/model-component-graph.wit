@@ -1,4 +1,4 @@
-package magnetar:model-component-graph@1.19.0;
+package magnetar:model-component-graph@1.20.0;
 
 /// Runtime-owned graph-builder Capability (`model-component-graph-contract`):
 /// a Model Component calls these operations to incrementally describe an
@@ -733,6 +733,33 @@ interface model-config {
   geodesic-hybrid: func() -> option<geodesic-hybrid-config>;
 }
 
+/// Added in `1.20.0` (`serve-expert-popularity-from-components`): what a Model
+/// Component knows, before a single token has been routed, about which routed
+/// experts its model uses most. A Provider that holds only some of a model's
+/// experts in fast memory can start with the hottest instead of with none.
+///
+/// The ranking is advisory: it decides which experts are resident first and
+/// never what a graph computes, so a Runtime may ignore it, and a wrong or
+/// stale one costs speed and nothing else.
+interface expert-popularity {
+  /// The routed experts of one model, hottest first.
+  record expert-ranking {
+    /// The decoder layers, and the routed experts in each one, the ranking
+    /// was made for. A Runtime ignores a ranking that does not match the
+    /// active Model Instance's `model-config`.
+    layers: u32,
+    experts-per-layer: u32,
+    /// The pairs `(layer, expert)`, the most used first, each as
+    /// `layer << 16 | expert` (layers and experts are below 65,536). A pair
+    /// the list leaves out ranks after every pair it holds; a repeated or
+    /// out-of-range pair is ignored.
+    pairs: list<u32>,
+    /// Where the ranking comes from (a calibration and its revision), for a
+    /// trace. It means nothing to the Runtime.
+    source: string,
+  }
+}
+
 /// A separate graph-producing world for one bidirectional encoder pass.
 /// Inputs are token IDs and a binary key mask; the output is per-token
 /// hidden states. It does not expose generation or decoder KV semantics.
@@ -815,4 +842,17 @@ world model-component-graph-producer {
   /// uses the same sequence length and absolute committed-token boundary.
   /// A whole-stack segment is equivalent to the whole-graph export above.
   export build-prefill-graph-segment-with-history: func(sequence-length: u64, cached-token-count: u64, start-layer: u32, end-layer: u32) -> string;
+
+  use expert-popularity.{expert-ranking};
+
+  /// Added in `1.20.0` (`serve-expert-popularity-from-components`): the
+  /// ranking of the active Model Instance's routed experts this Component
+  /// ships, hottest first, or `none` when it has none for the instance's
+  /// `model-config` (the layers and experts a ranking is for are part of it).
+  /// The Runtime asks once per Model Instance, after `model-config` is
+  /// available and before the first graph is built, and may ignore the
+  /// answer: the ranking is advisory (see `expert-popularity`). Older
+  /// Components continue linking; the Runtime treats their absence of this
+  /// export as `none`.
+  export expert-priors: func() -> option<expert-ranking>;
 }

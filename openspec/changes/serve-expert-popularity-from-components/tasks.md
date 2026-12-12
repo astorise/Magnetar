@@ -11,7 +11,7 @@
 
 ## 3. The Runtime
 
-- [ ] 3.1 Move the Runtime's copy of the contract to 1.20.0 and check that the Component Engine instantiates a 1.20.0 Component (it names the types-only `expert-popularity` instance) and still every earlier one (D7).
+- [x] 3.1 Move the Runtime's copy of the contract to 1.20.0 and check that the Component Engine instantiates a 1.20.0 Component (it names the types-only `expert-popularity` instance) and still every earlier one (D7). The copy is the API repository's `wit/1.20.0` at `b35686eb` (`tools/check_component_contract_copy.py`). Three Runtime changes were needed for a 1.20.0 Component to register and run: the generic registry authorizes `expert-popularity@1.20.0` and the 1.20.0 graph-builder and model-config; `history_prefill_contract` accepts any version from 1.19.0; the wasmtime engine invokes an export that takes nothing and returns a structured value. The 172 engine tests and the 964 Runtime tests pass with the Qwen Component built for 1.20.0, and the Components of 1.14.0, 1.16.0 and 1.19.0 still instantiate.
 - [ ] 3.2 Invoke `expert-priors` once per Model Instance after `model-config` is bound, validate the ranking (D2) and keep it with the instance.
 - [ ] 3.3 Hand a valid ranking to the Providers that declare they can use one, as a hint beside the host-memory quota (D3), after `operate-budgeted-weight-residency` defines where it lives.
 - [ ] 3.4 Tests: no export, an invalid ranking (wrong shape, out-of-range pair, repeated pair, too long), a valid ranking, and a Provider that ignores it; the tokens are the same in every case.

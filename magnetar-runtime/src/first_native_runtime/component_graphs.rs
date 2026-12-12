@@ -161,6 +161,11 @@ pub(super) struct RegisteredComponentRuntime {
     /// Captured from the manifest whose imports were validated against the
     /// prepared artifact, not from a later registration of the same bytes.
     pub(super) history_prefill_contract: bool,
+    /// Whether the validated imports name the types-only `expert-popularity`
+    /// interface at `1.20.0` or later: a Component compiled against that
+    /// contract exports `expert-priors`, one compiled against an earlier
+    /// contract does not and is never asked.
+    pub(super) expert_priors_contract: bool,
     /// This Component's own declared [`ComponentManifest::
     /// supported_architecture_families`] (astorise/Magnetar#83 steps 6-7),
     /// captured at registration time so a later caller holding only this
@@ -365,6 +370,10 @@ pub fn register_inference_component_artifact(
             .iter()
             .any(|import| import.name == name && version_is_at_least(&import.version, [1, 19, 0]))
     });
+    let expert_priors_contract = manifest.imports.iter().any(|import| {
+        import.name == "magnetar:model-component-graph/expert-popularity"
+            && version_is_at_least(&import.version, [1, 20, 0])
+    });
     let mut registry = registry.lock().unwrap();
     // A racing caller may have finished registering the same digest first
     // while this thread was compiling -- keep whichever won, exactly like
@@ -376,6 +385,7 @@ pub fn register_inference_component_artifact(
             model_config_capability,
             definition,
             history_prefill_contract,
+            expert_priors_contract,
             supported_architecture_families: manifest.supported_architecture_families.clone(),
             supported_artifact_formats: manifest.supported_artifact_formats.clone(),
         })

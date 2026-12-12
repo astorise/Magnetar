@@ -84,6 +84,7 @@ pub use dispatch::{
 };
 mod engine;
 mod executor;
+mod expert_ranking;
 mod fixture;
 mod graph_execution;
 mod history_decode_planning;
@@ -109,6 +110,7 @@ pub use conformance_report::*;
 pub(crate) use dispatch::*;
 pub use engine::*;
 pub use executor::*;
+pub use expert_ranking::*;
 pub use fixture::*;
 pub use graph_execution::*;
 pub use history_decode_planning::*;
