@@ -218,7 +218,7 @@ pub(crate) fn encoder_graph_request(
     .to_vec();
     let digest = ComponentDigest::sha256(&bytes);
     let manifest = include_str!(
-        "../../../magnetar-runtime/fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../magnetar-runtime/fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
     )
     .replace(
         "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",

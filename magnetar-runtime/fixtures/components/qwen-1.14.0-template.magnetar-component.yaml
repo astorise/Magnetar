@@ -1,0 +1,59 @@
+# Test template, not a shipped Component manifest. Tests of other
+# Components (Nemotron, Olala, Laya, ModernBERT, the history probes) derive
+# their manifest from this one: they replace its digest and the contract
+# version of its imports. It keeps the 1.14.0 imports the Qwen manifest had
+# before the checked-in Qwen Component moved to the 1.20.0 contract.
+schema: magnetar-component-artifact
+schema_version: 1
+artifact:
+  kind: component
+  digest:
+    algorithm: sha256
+    value: "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f"
+component:
+  name: "magnetar.qwen.real"
+  version: "0.5.0"
+  description: "The configurable, production Qwen Model Component"
+  role: "qwen-model-component"
+runtime:
+  magnetar:
+    min_version: "0.1.2"
+compatibility:
+  architecture_families:
+    - qwen2
+    - qwen2moe
+    - qwen2_moe
+    - qwen3_5
+    - qwen3_5_text
+    - qwen4_exp
+    - qwen4_exp_text
+    # llama.cpp's architecture name for Qwen4-Exp (the GGUF family).
+    - qwen4exp
+  artifact_formats:
+    - huggingface
+    - gguf
+wit:
+  imports:
+    - package: "magnetar:model-component-graph"
+      interface: "graph-builder"
+      version: "1.14.0"
+    - package: "magnetar:model-component-graph"
+      interface: "model-config"
+      version: "1.14.0"
+  exports: []
+capabilities:
+  requires: []
+authority:
+  requires: []
+engine:
+  profile: "native"
+  features:
+    - component-model
+    - resource-limits
+publisher:
+  id: "local-dev"
+  name: "Local Development"
+source:
+  kind: "local"
+  uri: "./fixtures/components/qwen-real.component.wasm"
+signatures: []

@@ -197,15 +197,20 @@ fn failed_decoder_graph_builds_release_host_capability_state() {
             config.clone() as Arc<dyn HostCapability>,
         ),
     ] {
-        manager.provide_capability(
-            WitInterface::new(name, "1.14.0"),
-            Arc::new(RecordingCapability {
-                inner,
-                keys: keys.clone(),
-                reject_weights: name.ends_with("graph-builder"),
-            }),
-        );
+        let recording: Arc<dyn HostCapability> = Arc::new(RecordingCapability {
+            inner,
+            keys: keys.clone(),
+            reject_weights: name.ends_with("graph-builder"),
+        });
+        // The checked-in Component is built against the 1.20.0 contract.
+        for version in ["1.14.0", "1.20.0"] {
+            manager.provide_capability(WitInterface::new(name, version), recording.clone());
+        }
     }
+    manager.provide_interface(WitInterface::new(
+        "magnetar:model-component-graph/expert-popularity",
+        "1.20.0",
+    ));
     let definition = manager
         .prepare_pushed_package(qwen_real_component_package().unwrap())
         .unwrap();
@@ -1100,15 +1105,14 @@ fn probe_qwen_component_at_contract_1_20_0() {
     let _turn = qwen_1_20_test_lock();
     let bytes = std::fs::read(&path).unwrap();
     let digest = ComponentDigest::sha256(&bytes);
-    let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
-    )
-    .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
-        &digest.value,
-    )
-    .replace("1.14.0", "1.20.0")
-    .replace("  exports: []", "  exports: []\n");
+    let manifest =
+        include_str!("../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml")
+            .replace(
+                "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+                &digest.value,
+            )
+            .replace("1.14.0", "1.20.0")
+            .replace("  exports: []", "  exports: []\n");
     // The executable also imports the types-only `expert-popularity` interface.
     let manifest = manifest.replace(
         "      interface: \"model-config\"\n      version: \"1.20.0\"\n",
@@ -1287,7 +1291,7 @@ fn register_qwen_1_20_component() -> Option<(ComponentDigest, std::sync::MutexGu
     let bytes = std::fs::read(&path).unwrap();
     let digest = ComponentDigest::sha256(&bytes);
     let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml"
     )
     .replace(
         "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
@@ -1372,10 +1376,10 @@ fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
     );
 
     // A Component compiled against an earlier contract is not asked.
-    let bytes = include_bytes!("../../../fixtures/components/qwen-real.component.wasm");
+    let bytes = include_bytes!("../../../fixtures/components/llama-real.component.wasm");
     let legacy = ComponentDigest::sha256(bytes);
     let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+        "../../../fixtures/components/llama-real.component.wasm.magnetar-component.yaml"
     );
     register_inference_component_artifact(
         bytes.to_vec(),
@@ -1835,15 +1839,14 @@ fn probe_qwen_1_20_hybrid_history_prefill_matches_the_whole_prompt() {
 fn component_decode_graph_can_be_built_at_a_later_history_position() {
     let bytes = include_bytes!("../../../fixtures/components/kv-history-probe.component.wasm");
     let digest = ComponentDigest::sha256(bytes);
-    let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
-    )
-    .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
-        &digest.value,
-    )
-    .replace("magnetar.qwen.real", "magnetar.history.probe")
-    .replace("1.14.0", "1.16.0");
+    let manifest =
+        include_str!("../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml")
+            .replace(
+                "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+                &digest.value,
+            )
+            .replace("magnetar.qwen.real", "magnetar.history.probe")
+            .replace("1.14.0", "1.16.0");
     register_inference_component_artifact(
         bytes.to_vec(),
         manifest.into_bytes(),
@@ -1935,15 +1938,14 @@ fn exercise_component_owned_copy_histories(windowed: bool) {
         include_bytes!("../../../fixtures/components/kv-history-generation-probe.component.wasm")
     };
     let digest = ComponentDigest::sha256(bytes);
-    let manifest = include_str!(
-        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
-    )
-    .replace(
-        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
-        &digest.value,
-    )
-    .replace("magnetar.qwen.real", "magnetar.history.generation-probe")
-    .replace("1.14.0", if windowed { "1.17.0" } else { "1.16.0" });
+    let manifest =
+        include_str!("../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml")
+            .replace(
+                "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+                &digest.value,
+            )
+            .replace("magnetar.qwen.real", "magnetar.history.generation-probe")
+            .replace("1.14.0", if windowed { "1.17.0" } else { "1.16.0" });
     register_inference_component_artifact(
         bytes.to_vec(),
         manifest.into_bytes(),
