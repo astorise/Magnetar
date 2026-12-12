@@ -7,7 +7,7 @@
 
 - [x] 2.1 Compile the Component against 1.20.0 through the API crate (its own copy of the WIT file goes), implement the two history-aware prefill exports (D5) and `expert-priors`, and bundle Strata's three rankings with their license (D6). Branch `claude/expert-priors` of the Qwen repository; its tests parse each file, check it against its own rank table and pin its checksum.
 - [ ] 2.2 Verify the history prefill exports against the Runtime (D5): build a history prefill and a segment from the Qwen Component for a Qwen3.5 reference fixture, pass the Runtime's history-prefill checks, and show that a cached continuation gives the same logits as the whole prompt.
-- [ ] 2.3 Add the module-level spec delta for the rankings to the Qwen repository's `qwen-model-component` capability, then repin the Component in `repositories.lock` once 2.2 and 3.1 hold.
+- [x] 2.3 Add the module-level spec delta for the rankings to the Qwen repository's `qwen-model-component` capability, then repin the Component in `repositories.lock` once 2.2 and 3.1 hold. Done: the delta is `Magnetar-component-Qwen` pull request 25, and `components/qwen` is pinned to its merge commit `64a63a0`. The pin was moved while 2.2 is still open, on the maintainer's decision: the history-prefill equality is shown on a dense fixture and on a tiny synthetic hybrid one (pull request 348), not on a Qwen3.5 reference fixture. The pin only changes what the nightly downstream workflow builds; the checked-in `qwen-real.component.wasm` fixture (contract 1.14.0) that the tests and the production path load is not rebuilt by it.
 
 ## 3. The Runtime
 
