@@ -2640,14 +2640,10 @@ fn a_transposed_weight_maps_its_stored_rows_without_staging() {
     )
     .unwrap();
     let model = runtime.model_instance(&instance).unwrap();
-    let table = model.row_table("weight.head").unwrap();
+    let table = model.row_table("weight.head").unwrap().clone();
     assert!(table.has_transposed_storage());
     assert_eq!((table.rows(), table.columns()), (3, 2));
     assert_eq!(table.read_rows(&[2, 0]).unwrap(), [5.0, 6.0, 1.0, 2.0]);
-    let hidden = HostTensor::new([1, 2], vec![1.0, 2.0]).unwrap();
-    let projection = crate::project_row_table_reference_cpu(&runtime, &hidden, table).unwrap();
-    assert_eq!(projection.logits.shape, [1, 3]);
-    assert_eq!(projection.logits.data, [5.0, 11.0, 17.0]);
     assert!(source.inner.call_log().is_empty());
     assert!(
         !model
@@ -2656,6 +2652,10 @@ fn a_transposed_weight_maps_its_stored_rows_without_staging() {
             .weights
             .contains_key("weight.head")
     );
+    let hidden = HostTensor::new([1, 2], vec![1.0, 2.0]).unwrap();
+    let projection = crate::project_row_table_reference_cpu(&mut runtime, &hidden, &table).unwrap();
+    assert_eq!(projection.logits.shape, [1, 3]);
+    assert_eq!(projection.logits.data, [5.0, 11.0, 17.0]);
 }
 
 #[test]
