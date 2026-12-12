@@ -19,9 +19,9 @@
 
 ## 4. The CUDA Provider and the measurement
 
-- [ ] 4.1 Seed the arena's first admissions by rank, per class and within its quota, behind its own switch, default off.
-- [ ] 4.2 Measure it on the real export (the section Measurement of the design) and record the readout, the run and the limits of a single run in `support-qwen38-flash-next`.
-- [ ] 4.3 Apply the decision rule: keep it off by default with the export, or turn it on by default.
+- [x] 4.1 Seed the arena's first admissions by rank, per class and within its quota, behind its own switch, default off. (`MAGNETAR_CUDA_EXPERT_SEED` or `set_expert_seed`, called through `seed_expert_cache`; its test on a Device runs in the Provider's CI.)
+- [x] 4.2 Measure it on the real export (the section Measurement of the design) and record the readout, the run and the limits of a single run in `support-qwen38-flash-next`. (Run 48986738457, recorded in the design of `support-qwen38-flash-next`. The readout with the ranking cut to the first N pairs was not run, and no time is attributed to the seeding: the second arm inherited the first's file cache.)
+- [x] 4.3 Apply the decision rule: keep it off by default with the export, or turn it on by default. (Off by default, the export kept: the prompt hits of the questions' first appearances rose by 4.1, 0.6 and 0.6 points, under the 10 of the rule. The process's first request, with an empty arena, rose by 11.2; that is a reading and not the verdict, and the rule's premise is not the harness's.)
 
 ## 5. Rankings of our own
 
