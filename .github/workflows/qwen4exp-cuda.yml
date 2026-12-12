@@ -61,7 +61,7 @@ on:
         type: string
         default: ""
       expert_trace:
-        description: Record the one-GPU steps' expert-arena lookups (expert-trace.txt in the report of the questions, long3/expert-trace.txt in the one of the 4K prompts), to replay cache policies offline.
+        description: Record the expert-arena lookups (expert-trace.txt in the report of the one-GPU questions, long3/expert-trace.txt in the one of the 4K prompts, and two-gpus*/expert-trace.txt for the two-GPU step, where both GPUs' arenas write one file and the layer in a table's name says which GPU served it), to replay cache policies offline.
         required: false
         type: boolean
         default: false
@@ -735,6 +735,7 @@ jobs:
           # otherwise (about 9.7 GiB are free on each once its half of the
           # model is loaded); `provider` leaves the size to the Provider.
           TWO_GPU_ARENA: ${{ inputs.two_gpu_arena_bytes }}
+          EXPERT_TRACE: ${{ inputs.expert_trace }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
         shell: bash
@@ -764,6 +765,10 @@ jobs:
           report="$RUNNER_TEMP/qwen4exp-report/$sub"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
+          # The lookups of both arenas in one file: the table's layer tells which GPU's arena served it.
+          if [ "$EXPERT_TRACE" = true ]; then
+            export MAGNETAR_CUDA_EXPERT_TRACE="$report/expert-trace.txt"
+          fi
           nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv | tee "$report/gpu-before.txt"
           # The PCIe link of each GPU (its generation drops when it is idle, its width does not),
           # and what each one's link carried a second at a time during the run (`rxpci` is what
