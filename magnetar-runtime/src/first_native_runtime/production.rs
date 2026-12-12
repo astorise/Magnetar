@@ -845,6 +845,52 @@ pub fn load_production_model_instance_for_provider(
     payload_source: &dyn crate::production_model_ingestion::ProductionArtifactPayloadSource,
     provider_binding: &ProviderBinding,
 ) -> Result<ModelInstanceId, InferenceApiError> {
+    load_production_model_instance_for_provider_with_row_tables(
+        runtime,
+        manifest,
+        payload_source,
+        provider_binding,
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+/// Load a production instance with additional explicitly row-addressed
+/// tensors, alongside the tables selected from its architecture config.
+/// Each additional name must identify a supported matrix in the manifest
+/// and must not also be selected as an expert table. The caller must ensure
+/// the graph consumer supports the table's stored orientation: a mapped
+/// transposed table is not a dense graph weight. If a source cannot map a
+/// table, normal dense staging remains the fallback; a caller requiring
+/// bounded reads must supply a source that refuses whole-tensor reads.
+pub fn load_production_model_instance_for_provider_with_row_tables(
+    runtime: &mut Runtime,
+    manifest: &ModelManifest,
+    payload_source: &dyn crate::production_model_ingestion::ProductionArtifactPayloadSource,
+    provider_binding: &ProviderBinding,
+    additional_row_tables: &std::collections::BTreeSet<String>,
+) -> Result<ModelInstanceId, InferenceApiError> {
+    let expert_tables = expert_tables(manifest.architecture_config.as_ref());
+    for name in additional_row_tables {
+        let Some(tensor) = manifest.tensors.iter().find(|tensor| &tensor.name == name) else {
+            return Err(InferenceApiError::ModelLoadingFailed {
+                reason: format!("row-addressed tensor '{name}' is absent from the manifest"),
+            });
+        };
+        if expert_tables.contains_key(name)
+            || tensor.shape.len() != 2
+            || crate::RowTableDType::from_model(tensor.storage_dtype).is_none()
+            || !matches!(
+                tensor.layout.as_deref(),
+                None | Some(crate::packed_weight::TRANSPOSED_STORAGE_LAYOUT)
+            )
+        {
+            return Err(InferenceApiError::ModelLoadingFailed {
+                reason: format!("tensor '{name}' cannot be requested as a row table"),
+            });
+        }
+    }
+    let mut row_tables = row_addressed_tables(manifest.architecture_config.as_ref());
+    row_tables.extend(additional_row_tables.iter().cloned());
     let mut coordinator = ModelLoadingCoordinator::new();
     let architecture_implementation = ModelArchitectureImplementation {
         architecture: manifest.architecture.clone(),
@@ -875,8 +921,8 @@ pub fn load_production_model_instance_for_provider(
         manifest.id.name.as_str(),
         &manifest.tensors,
         payload_source,
-        &row_addressed_tables(manifest.architecture_config.as_ref()),
-        &expert_tables(manifest.architecture_config.as_ref()),
+        &row_tables,
+        &expert_tables,
     )?;
     Ok(instance)
 }

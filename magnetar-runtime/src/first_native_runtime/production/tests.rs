@@ -5,6 +5,63 @@
 use super::super::tests::*;
 use super::*;
 
+#[test]
+fn explicit_row_tables_reject_invalid_requests_before_reading() {
+    struct NeverRead;
+    impl crate::ProductionArtifactPayloadSource for NeverRead {
+        fn read_payload(
+            &self,
+            _: &crate::ProductionPayloadRange,
+        ) -> Result<Vec<u8>, crate::ProductionIngestionError> {
+            panic!("invalid requests must not read payloads")
+        }
+        fn map_payload(
+            &self,
+            _: &crate::ProductionPayloadRange,
+        ) -> Result<Option<Arc<dyn crate::MappedPayload>>, crate::ProductionIngestionError>
+        {
+            panic!("invalid requests must not map payloads")
+        }
+    }
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    let check = |manifest: &ModelManifest, name: &str| {
+        let mut runtime = build_runtime();
+        assert!(
+            load_production_model_instance_for_provider_with_row_tables(
+                &mut runtime,
+                manifest,
+                &NeverRead,
+                &provider,
+                &BTreeSet::from([name.to_string()]),
+            )
+            .is_err()
+        );
+    };
+    let mut manifest = crate::tests::manifest_with_tensors(vec![("weight", vec![2, 3])]);
+    check(&manifest, "missing");
+    manifest.tensors[0].shape = vec![6];
+    check(&manifest, "weight");
+    manifest.tensors[0].shape = vec![2, 3];
+    manifest.tensors[0].storage_dtype = ModelDType::Q8;
+    check(&manifest, "weight");
+    manifest.tensors[0].storage_dtype = ModelDType::F32;
+    manifest.tensors[0].layout = Some("unknown".into());
+    check(&manifest, "weight");
+    manifest.tensors[0].layout = None;
+    manifest.tensors[0].name = "layers.0.moe.experts_up_proj".into();
+    let mut config = ModelArchitectureConfig::default();
+    config.num_hidden_layers = 1;
+    config.mixture_of_experts = Some(MixtureOfExpertsConfig {
+        experts: 2,
+        experts_per_token: 1,
+        expert_intermediate_size: 4,
+        shared_expert_intermediate_size: None,
+        normalize_top_k: false,
+    });
+    manifest.architecture_config = Some(config);
+    check(&manifest, "layers.0.moe.experts_up_proj");
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn production_config_round_trips_explicit_nonrotary_layers() {

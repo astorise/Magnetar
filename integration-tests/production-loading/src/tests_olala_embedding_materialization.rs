@@ -348,20 +348,36 @@ fn pinned_lm_head_materializes_transposed_rows_for_reference_projection() {
         assert_eq!(metadata.name, "lm_head");
         assert_eq!(metadata.shape, [1536, 151_936]);
         assert_eq!(metadata.layout.as_deref(), Some("transposed"));
-        let manifest = manifest(metadata);
-        let (mut runtime, instance) = setup(&manifest);
-        let result = stream_materialize_model_instance_weights_with_row_tables(
+        let mut manifest = manifest(metadata);
+        manifest.architecture_config = Some(parse_pinned_mini_config(CONFIG).unwrap().architecture);
+        let mut runtime = Runtime::builder()
+            .register_provider(Arc::new(ReferenceCpuProvider::new()))
+            .trust_store(ModelTrustStore::default().trust_digest(manifest.id.digest.value.clone()))
+            .build()
+            .unwrap();
+        let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+        assert!(
+            load_production_model_instance_for_provider_with_row_tables(
+                &mut runtime,
+                &manifest,
+                &source,
+                &provider,
+                &BTreeSet::from(["missing".to_string()]),
+            )
+            .is_err()
+        );
+        assert!(ranges.lock().unwrap().is_empty());
+        let result = load_production_model_instance_for_provider_with_row_tables(
             &mut runtime,
-            &instance,
-            "olala-head-test",
-            &manifest.tensors,
+            &manifest,
             &source,
+            &provider,
             &BTreeSet::from(["lm_head".to_string()]),
         );
         assert_eq!(ranges.lock().unwrap()[0].identity, "lm_head.weight");
         assert_eq!(*whole_reads.lock().unwrap(), 0);
         if mapped {
-            result.unwrap();
+            let instance = result.unwrap();
             let table = runtime
                 .model_instance(&instance)
                 .unwrap()
@@ -388,13 +404,6 @@ fn pinned_lm_head_materializes_transposed_rows_for_reference_projection() {
             );
         } else {
             assert!(result.is_err());
-            assert!(
-                runtime
-                    .model_instance(&instance)
-                    .unwrap()
-                    .row_table("lm_head")
-                    .is_none()
-            );
             assert!(reads.lock().unwrap().is_empty());
         }
     }
