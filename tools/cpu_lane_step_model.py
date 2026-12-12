@@ -50,6 +50,8 @@ def missed_experts_per_layer(path):
         for _table, expert, _class, hit in lookups:
             hits.setdefault(expert, []).append(hit)
         out.append(sum(1 for h in hits.values() if not all(h)))
+    if not out:
+        sys.exit(f"{path}: the trace has no decode groups, so there is no decode step to model")
     return out
 
 
@@ -76,7 +78,9 @@ def main():
     per_step = sum(missed) * LAYERS / n
     exposed = args.exposed_ms
     if exposed is None:
-        exposed = (args.measured_ms - args.layer_ms * LAYERS) / per_step
+        # With no decode miss in the trace there is nothing to calibrate the path that exists on: the step is
+        # then the layer cost alone, and the cost of a missed expert is left at zero.
+        exposed = (args.measured_ms - args.layer_ms * LAYERS) / per_step if per_step else 0.0
     ordered = sorted(missed)
     print(f"{n} decode layer-groups; experts missed per layer: mean {sum(missed) / n:.2f}, p50 {ordered[n // 2]}, "
           f"p90 {ordered[int(.9 * n)]}, p99 {ordered[int(.99 * n)]}, max {ordered[-1]}; {per_step:.1f} a step")
@@ -92,17 +96,21 @@ def main():
                 row = "  ".join(f"{step_ms(missed, args.layer_ms, exposed, args.join_ms, expert_ms, threads, window, c):6.1f}"
                                 for c in (3, 5, 99))
                 print(f"  {expert_ms:4.2f} ({label:28s}) {threads}        {row}")
+    if not per_step:
+        print("\nthe trace has no decode miss: nothing to thin, the step is the layer cost alone")
+        return
     random.seed(7)
     print("\nthe recorded layers thinned (each missed expert kept with probability p: a larger arena or a better policy)")
-    print("  misses a step   no lane   ours, 2 thr, window 0.4   ours, 2 thr, window 0.8   Strata's kernel, 2 thr, window 0.8")
+    print("each lane column is to be read against the 'no lane' column of the same row, which has the same misses")
+    print("  misses a step   no lane   ours 2 thr w0.4   ours 2 thr w0.8   ours 1 thr w0.8   Strata's 2 thr w0.8")
     for target in (119, 100, 80, 67, 50, 35, 20):
         p = min(1.0, target / per_step)
         thin = [sum(1 for _ in range(m) if random.random() < p) for m in missed]
         got = sum(thin) * LAYERS / n
         cells = [step_ms(thin, args.layer_ms, exposed, 0, 1, 1, .5, 0)]
-        for expert_ms, window in ((0.62, 0.4), (0.62, 0.8), (0.40, 0.8)):
-            cells.append(step_ms(thin, args.layer_ms, exposed, args.join_ms, expert_ms, 2, window, 99))
-        print(f"  {got:6.1f}         " + "          ".join(f"{c:6.1f}" for c in cells))
+        for expert_ms, threads, window in ((0.62, 2, 0.4), (0.62, 2, 0.8), (0.62, 1, 0.8), (0.40, 2, 0.8)):
+            cells.append(step_ms(thin, args.layer_ms, exposed, args.join_ms, expert_ms, threads, window, 99))
+        print(f"  {got:6.1f}         " + "       ".join(f"{c:6.1f}" for c in cells))
 
 
 if __name__ == "__main__":
