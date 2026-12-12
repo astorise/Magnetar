@@ -1089,6 +1089,749 @@ fn build_first_native_graphs_from_named_component_fails_closed_for_an_unregister
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
+fn probe_qwen_component_at_contract_1_20_0() {
+    // Exploration only: reads a Qwen Component compiled against 1.20.0 from
+    // MAGNETAR_QWEN_120_COMPONENT and reports, stage by stage, what the Runtime
+    // does with it. It skips when the variable is not set.
+    let Ok(path) = std::env::var("MAGNETAR_QWEN_120_COMPONENT") else {
+        eprintln!("probe skipped: MAGNETAR_QWEN_120_COMPONENT is not set");
+        return;
+    };
+    let _turn = qwen_1_20_test_lock();
+    let bytes = std::fs::read(&path).unwrap();
+    let digest = ComponentDigest::sha256(&bytes);
+    let manifest = include_str!(
+        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+    )
+    .replace(
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        &digest.value,
+    )
+    .replace("1.14.0", "1.20.0")
+    .replace("  exports: []", "  exports: []\n");
+    // The executable also imports the types-only `expert-popularity` interface.
+    let manifest = manifest.replace(
+        "      interface: \"model-config\"\n      version: \"1.20.0\"\n",
+        "      interface: \"model-config\"\n      version: \"1.20.0\"\n    - package: \"magnetar:model-component-graph\"\n      interface: \"expert-popularity\"\n      version: \"1.20.0\"\n",
+    );
+    assert!(manifest.contains("expert-popularity"));
+    let registered = register_inference_component_artifact(
+        bytes.clone(),
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    );
+    eprintln!(
+        "PROBE stage 1, registration: {:?}",
+        registered.as_ref().map(|_| "ok")
+    );
+    if let Err(error) = &registered {
+        eprintln!("PROBE stage 1 error: {error:?}");
+        panic!("registration failed (see PROBE lines)");
+    }
+    let history = registered_component_targets_history_prefill_contract(&digest);
+    eprintln!("PROBE stage 2, history prefill contract flag: {history:?}");
+    let fixture = e2e_fixture().unwrap();
+    let mut config = architecture_config_from_first_native_model_config(&fixture.config);
+    config.hidden_activation = Some("silu".into());
+    let graphs =
+        build_first_native_graphs_from_named_component(&digest, &config, &fixture.identity, 4);
+    eprintln!(
+        "PROBE stage 3, prefill and decode graph: {:?}",
+        graphs
+            .as_ref()
+            .map(|(g, _, _)| (g.prefill.nodes.len(), g.decode.nodes.len()))
+            .map_err(|e| format!("{e:?}"))
+    );
+
+    // Stage 4: the history-aware prefill exports, validated by the Runtime.
+    let weights = weight_shapes_for_architecture_config(&config);
+    let history_request = |tokens, position, segment| FirstNativeHistoryPrefillGraphRequest {
+        architecture: &config,
+        weight_shapes: &weights,
+        identity: &fixture.identity,
+        sequence_length: tokens,
+        cached_token_count: position,
+        max_positions: 64,
+        segment,
+    };
+    for (tokens, position) in [(2u64, 0u64), (2, 3), (1, 5)] {
+        let built = build_first_native_history_prefill_graph_from_named_component(
+            &digest,
+            &history_request(tokens, position, None),
+        );
+        eprintln!(
+            "PROBE stage 4, history prefill of {tokens} token(s) after {position}: {:?}",
+            built
+                .as_ref()
+                .map(|graph| graph.nodes.len())
+                .map_err(|e| format!("{e:?}"))
+        );
+    }
+    let layers = config.num_hidden_layers;
+    let built = build_first_native_history_prefill_graph_from_named_component(
+        &digest,
+        &history_request(2, 3, Some((0, layers))),
+    );
+    eprintln!(
+        "PROBE stage 4, whole-stack segment: {:?}",
+        built
+            .as_ref()
+            .map(|graph| graph.nodes.len())
+            .map_err(|e| format!("{e:?}"))
+    );
+    for rejected in [(0u64, 0u64), (2, 63), (1, u64::MAX)] {
+        let built = build_first_native_history_prefill_graph_from_named_component(
+            &digest,
+            &history_request(rejected.0, rejected.1, None),
+        );
+        eprintln!(
+            "PROBE stage 4, rejected {rejected:?}: is_err={}",
+            built.is_err()
+        );
+    }
+
+    // Stage 5: the optional `expert-priors` export, with a Qwen4-Exp shaped
+    // configuration (48 layers, 512 routed experts) bound to the instance.
+    let runtime = named_component_runtime(&digest).unwrap();
+    let mut manager = runtime.manager.lock().unwrap();
+    let instance = manager
+        .instantiate_prepared_component(runtime.definition)
+        .unwrap();
+    let engine_key = manager.engine_instance_key(instance).unwrap().to_string();
+    let invoke_priors = |manager: &mut ComponentManager, key: &str, shape: (u32, u32)| {
+        let mut shaped = config.clone();
+        shaped.num_hidden_layers = shape.0;
+        shaped.mixture_of_experts = Some(MixtureOfExpertsConfig {
+            experts: shape.1,
+            experts_per_token: 10,
+            expert_intermediate_size: 512,
+            shared_expert_intermediate_size: Some(512),
+            normalize_top_k: true,
+        });
+        runtime.model_config_capability.bind_config(key, shaped);
+        manager.invoke(ComponentInvocation::new(
+            instance,
+            WitInterface::new(
+                "magnetar:model-component-graph/model-component-graph-producer",
+                "1.0.0",
+            ),
+            "expert-priors",
+        ))
+    };
+    for shape in [(48u32, 512u32), (48, 256), (40, 256), (24, 64)] {
+        match invoke_priors(&mut manager, &engine_key, shape) {
+            Ok(result) => match result.values.as_slice() {
+                [ComponentValue::Option(Some(ranking))] => {
+                    if let ComponentValue::Record(fields) = ranking.as_ref() {
+                        let get = |name: &str| {
+                            fields
+                                .iter()
+                                .find(|(n, _)| n == name)
+                                .map(|(_, v)| v.clone())
+                        };
+                        let pairs = match get("pairs") {
+                            Some(ComponentValue::List(list)) => list,
+                            _ => Vec::new(),
+                        };
+                        let head: Vec<_> = pairs.iter().take(4).collect();
+                        eprintln!(
+                            "PROBE stage 5, shape {shape:?}: layers={:?} experts-per-layer={:?} pairs={} head={head:?} source={:?}",
+                            get("layers"),
+                            get("experts-per-layer"),
+                            pairs.len(),
+                            get("source"),
+                        );
+                    } else {
+                        eprintln!("PROBE stage 5, shape {shape:?}: unexpected payload {ranking:?}");
+                    }
+                }
+                [ComponentValue::Option(None)] => {
+                    eprintln!("PROBE stage 5, shape {shape:?}: none (no bundled ranking)")
+                }
+                other => eprintln!("PROBE stage 5, shape {shape:?}: unexpected result {other:?}"),
+            },
+            Err(error) => eprintln!("PROBE stage 5, shape {shape:?}: invocation failed: {error}"),
+        }
+    }
+    // The manager holds one instance at a time: give it back, or the next
+    // test that shares this Component cannot instantiate it.
+    runtime.model_config_capability.clear_config(&engine_key);
+    let _ = manager.destroy_instance(instance);
+}
+
+/// The tests that use the Qwen Component built for 1.20.0 share one
+/// registered Component, and its manager caps how many instances it holds at
+/// once (`exceeded resource limit 'instances'`): they take turns.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+static QWEN_1_20_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn qwen_1_20_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    QWEN_1_20_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Registers the Qwen Component compiled against contract 1.20.0
+/// (`MAGNETAR_QWEN_120_COMPONENT`) the way a caller would, with the
+/// `expert-popularity` import its manifest declares, and holds the lock
+/// above for the test that asked. `None` when the variable is unset: the
+/// probes that need it then skip.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn register_qwen_1_20_component() -> Option<(ComponentDigest, std::sync::MutexGuard<'static, ()>)> {
+    let Ok(path) = std::env::var("MAGNETAR_QWEN_120_COMPONENT") else {
+        eprintln!("probe skipped: MAGNETAR_QWEN_120_COMPONENT is not set");
+        return None;
+    };
+    let guard = qwen_1_20_test_lock();
+    let bytes = std::fs::read(&path).unwrap();
+    let digest = ComponentDigest::sha256(&bytes);
+    let manifest = include_str!(
+        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+    )
+    .replace(
+        "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+        &digest.value,
+    )
+    .replace("1.14.0", "1.20.0")
+    .replace(
+        "      interface: \"model-config\"\n      version: \"1.20.0\"\n",
+        "      interface: \"model-config\"\n      version: \"1.20.0\"\n    - package: \"magnetar:model-component-graph\"\n      interface: \"expert-popularity\"\n      version: \"1.20.0\"\n",
+    );
+    register_inference_component_artifact(
+        bytes,
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    )
+    .unwrap();
+    Some((digest, guard))
+}
+
+/// A mixture-of-experts configuration of `layers` layers of `experts`
+/// routed experts, over the e2e fixture's architecture.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn expert_shaped_config(layers: u32, experts: u32) -> ModelArchitectureConfig {
+    let fixture = e2e_fixture().unwrap();
+    let mut config = architecture_config_from_first_native_model_config(&fixture.config);
+    config.num_hidden_layers = layers;
+    config.mixture_of_experts = Some(MixtureOfExpertsConfig {
+        experts,
+        experts_per_token: 10,
+        expert_intermediate_size: 512,
+        shared_expert_intermediate_size: Some(512),
+        normalize_top_k: true,
+    });
+    config
+}
+
+/// `serve-expert-popularity-from-components` 3.2: the Runtime asks the Qwen
+/// Component for its ranking once per configuration, checks it, and keeps
+/// what it served; a Component compiled against an earlier contract is never
+/// asked.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
+    let Some((digest, _turn)) = register_qwen_1_20_component() else {
+        return;
+    };
+    // The three checkpoints Strata ranked, with their pair counts.
+    for (layers, experts, pairs) in [
+        (48u32, 512u32, 24_576usize),
+        (48, 256, 12_288),
+        (40, 256, 10_240),
+    ] {
+        let outcome = request_expert_ranking_from_named_component(
+            &digest,
+            &expert_shaped_config(layers, experts),
+        )
+        .unwrap();
+        let ExpertRankingOutcome::Valid(ranking) = &outcome else {
+            panic!("{layers}x{experts}: expected a valid ranking, got {outcome:?}");
+        };
+        assert_eq!(ranking.len(), pairs, "{layers}x{experts}");
+        assert_eq!(
+            (ranking.layers(), ranking.experts_per_layer()),
+            (layers, experts)
+        );
+        assert!(ranking.source().contains("Strata"), "{}", ranking.source());
+        eprintln!(
+            "PROBE ranking {layers}x{experts}: {} pairs, first {:?}, source {:?}",
+            ranking.len(),
+            ranking.pairs().next(),
+            ranking.source()
+        );
+        // Every pair is in range and appears once, as the validator checked.
+        let distinct: BTreeSet<_> = ranking.pairs().collect();
+        assert_eq!(distinct.len(), pairs);
+    }
+    // A shape the Component has no ranking for: not served, not an error.
+    assert_eq!(
+        request_expert_ranking_from_named_component(&digest, &expert_shaped_config(24, 64))
+            .unwrap(),
+        ExpertRankingOutcome::NotServed
+    );
+
+    // A Component compiled against an earlier contract is not asked.
+    let bytes = include_bytes!("../../../fixtures/components/qwen-real.component.wasm");
+    let legacy = ComponentDigest::sha256(bytes);
+    let manifest = include_str!(
+        "../../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml"
+    );
+    register_inference_component_artifact(
+        bytes.to_vec(),
+        manifest.as_bytes().to_vec(),
+        &ComponentTrustStore::default().trust_digest(&legacy.value),
+    )
+    .unwrap();
+    assert_eq!(
+        request_expert_ranking_from_named_component(&legacy, &expert_shaped_config(48, 512))
+            .unwrap(),
+        ExpertRankingOutcome::NotServed
+    );
+    // A digest nothing registered is a failure of the caller, not advice.
+    assert!(
+        request_expert_ranking_from_named_component(
+            &ComponentDigest::sha256(b"not registered"),
+            &expert_shaped_config(48, 512)
+        )
+        .is_err()
+    );
+}
+
+/// Exploration only: the whole prompt against the same prompt asked in
+/// history-aware chunks, through a Qwen Component compiled against 1.20.0
+/// (`MAGNETAR_QWEN_120_COMPONENT`), on the reference CPU Provider with the
+/// fixture's real weights. The logits of every row must agree.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn probe_qwen_1_20_history_prefill_matches_the_whole_prompt() {
+    let Some((digest, _turn)) = register_qwen_1_20_component() else {
+        return;
+    };
+
+    let fixture = e2e_fixture().unwrap();
+    let mut config = architecture_config_from_first_native_model_config(&fixture.config);
+    config.hidden_activation = Some("silu".into());
+    let weights = weight_shapes_for_architecture_config(&config);
+    let real_weights = e2e_fixture_weights_from_real_artifact(&fixture.config).unwrap();
+    let mut runtime = build_runtime_trusting_fixture(&fixture);
+    let instance =
+        load_fixture_instance_with_weights(&fixture, &mut runtime, &real_weights).unwrap();
+    let revision = require_ready_first_native_instance(&runtime, &instance)
+        .unwrap()
+        .status()
+        .mutation_version;
+    let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    let vocab = config.vocab_size as u32;
+    let ids: Vec<u32> = (0..6u32).map(|index| (index * 7 + 1) % vocab).collect();
+    let new_cache = |runtime: &mut Runtime, name: &str| {
+        runtime
+            .create_kv_cache(KvCache::new(
+                KvCacheId::new(name).unwrap(),
+                KvCacheScope::Session,
+                KvCacheCompatibility::new(
+                    GenerationModelReference::ModelInstance(instance.clone()),
+                    TokenizerId::new("tokenizer").unwrap(),
+                ),
+                KvCacheLayoutMetadata::contiguous(
+                    config.num_hidden_layers,
+                    config.num_key_value_heads,
+                    config.head_dim as u32,
+                    64,
+                    ComputeDType::Float32,
+                ),
+            ))
+            .unwrap()
+    };
+    let token_bindings = |ids: &[u32]| {
+        BTreeMap::from([(
+            TensorEdgeId::new("input.token_ids"),
+            HostTensor::new(
+                [ids.len() as u64],
+                ids.iter().map(|&id| id as f32).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )])
+    };
+
+    // The whole prompt in one prefill.
+    let (graphs, _, _) =
+        build_first_native_graphs_from_named_component(&digest, &config, &fixture.identity, 6)
+            .unwrap();
+    let whole_cache = new_cache(&mut runtime, "probe-1-20-whole");
+    let mut whole_plan = prepare_first_native_plan_for_graph(
+        &runtime,
+        &graphs.prefill,
+        &instance,
+        revision,
+        6,
+        PreparedExecutionPlanGeneration::new(1),
+        &provider,
+    )
+    .unwrap();
+    let (_, whole_outputs, _, _) = execute_first_native_graph_materializing(
+        &mut runtime,
+        &fixture,
+        &instance,
+        &whole_cache,
+        &graphs.prefill,
+        &mut whole_plan,
+        token_bindings(&ids),
+        None,
+        Some(0),
+        &mut Vec::new(),
+        MaterializedEdges::All,
+        None,
+        Some(KvStoreSpec::owned(64)),
+    )
+    .unwrap();
+    let whole = whole_outputs[&TensorEdgeId::new("logits")].clone();
+    let width = whole.data.len() / 6;
+    eprintln!("PROBE whole prompt logits shape {:?}", whole.shape);
+
+    // The same prompt in history-aware chunks of 2, 1 and 3 tokens. A second
+    // run changes only the first token: the later chunks must then differ,
+    // which shows the committed history really reaches them.
+    let spread = whole.data.iter().cloned().fold(f32::MIN, f32::max)
+        - whole.data.iter().cloned().fold(f32::MAX, f32::min);
+    eprintln!("PROBE whole prompt logits spread {spread}");
+    assert!(spread > 1e-3, "the whole prompt's logits are degenerate");
+    let run_chunks = |runtime: &mut Runtime, cache_name: &str, chunk_ids: &[u32]| {
+        let chunk_cache = new_cache(runtime, cache_name);
+        let mut history: Option<LayerKvMap> = None;
+        let mut start = 0u64;
+        let mut per_chunk = Vec::new();
+        for (index, tokens) in [2u64, 1, 3].into_iter().enumerate() {
+            let request = FirstNativeHistoryPrefillGraphRequest {
+                architecture: &config,
+                weight_shapes: &weights,
+                identity: &fixture.identity,
+                sequence_length: tokens,
+                cached_token_count: start,
+                max_positions: 64,
+                segment: None,
+            };
+            let graph =
+                build_first_native_history_prefill_graph_from_named_component(&digest, &request)
+                    .unwrap();
+            let mut plan = prepare_first_native_plan_for_graph(
+                runtime,
+                &graph,
+                &instance,
+                revision,
+                tokens,
+                PreparedExecutionPlanGeneration::new(2 + index as u64),
+                &provider,
+            )
+            .unwrap();
+            let end = start + tokens;
+            let (_, outputs, pending, _) = execute_first_native_graph_materializing(
+                runtime,
+                &fixture,
+                &instance,
+                &chunk_cache,
+                &graph,
+                &mut plan,
+                token_bindings(&chunk_ids[start as usize..end as usize]),
+                history.as_ref(),
+                Some(start),
+                &mut Vec::new(),
+                MaterializedEdges::All,
+                None,
+                Some(KvStoreSpec::owned(64)),
+            )
+            .unwrap();
+            let logits = &outputs[&TensorEdgeId::new("logits")];
+            assert_eq!(
+                logits.data.len(),
+                tokens as usize * width,
+                "chunk {index} shape"
+            );
+            let expected = &whole.data[start as usize * width..end as usize * width];
+            let diff = logits
+                .data
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs() / (1e-4 + b.abs()))
+                .fold(0.0f32, f32::max);
+            per_chunk.push(diff);
+            history = Some(pending);
+            start = end;
+        }
+        per_chunk
+    };
+    let same = run_chunks(&mut runtime, "probe-1-20-chunks", &ids);
+    eprintln!("PROBE chunks of the same prompt, worst relative differences per chunk: {same:?}");
+    assert!(
+        same.iter().all(|diff| *diff < 1e-3),
+        "chunked prefill diverges from the whole prompt"
+    );
+    let mut changed = ids.clone();
+    changed[0] = (changed[0] + 3) % vocab;
+    let control = run_chunks(&mut runtime, "probe-1-20-control", &changed);
+    eprintln!("PROBE control with the first token changed, differences per chunk: {control:?}");
+    assert!(
+        control[1] > 1e-3 && control[2] > 1e-3,
+        "changing the first token did not reach the later chunks"
+    );
+}
+
+/// Exploration only: the same comparison on a tiny Qwen3.5-style hybrid
+/// (a gated-delta layer and a full-attention layer with an output gate),
+/// whose linear layer keeps a convolution and a delta-rule state between
+/// chunks instead of KV rows. The weights are deterministic and synthetic.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn probe_qwen_1_20_hybrid_history_prefill_matches_the_whole_prompt() {
+    let Some((digest, _turn)) = register_qwen_1_20_component() else {
+        return;
+    };
+
+    // Two layers: gated delta, then gated full attention.
+    let mut model_config = crate::FirstNativeModelConfig::new(
+        crate::first_native_architecture_metadata(16, 2, 2, 1, 8, 24, 32, 64),
+        crate::FirstNativeRopeConfig::standard(8),
+    );
+    model_config.linear_attention = Some(crate::LinearAttentionConfig {
+        layers: vec![true, false],
+        key_heads: 1,
+        value_heads: 2,
+        key_head_dim: 4,
+        value_head_dim: 4,
+        conv_kernel: 3,
+    });
+    model_config.attention_output_gate = true;
+    model_config.norm_weight_offset = Some(1.0);
+    let mut config = architecture_config_from_first_native_model_config(&model_config);
+    config.hidden_activation = Some("silu".into());
+    let weights = weight_shapes_for_architecture_config(&config);
+    for (name, shape) in &weights {
+        eprintln!("PROBE hybrid weight {name} {shape:?}");
+    }
+
+    let mut fixture = e2e_fixture().unwrap();
+    fixture.config = model_config.clone();
+    let synthetic = |name: &str, shape: &[u64]| -> HostTensor {
+        // FNV-1a of the name seeds a small xorshift generator.
+        let mut state = name.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        }) | 1;
+        let count: u64 = shape.iter().product();
+        let norm_like = name.contains("norm");
+        let data: Vec<f32> = (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let unit = (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+                if norm_like {
+                    1.0 + 0.1 * unit
+                } else {
+                    0.7 * unit
+                }
+            })
+            .collect();
+        HostTensor::new(shape.to_vec(), data).unwrap()
+    };
+    let weight_bindings: BTreeMap<TensorEdgeId, HostTensor> = weights
+        .iter()
+        .map(|(name, shape)| {
+            (
+                TensorEdgeId::new(format!("weight.{name}")),
+                synthetic(name, shape),
+            )
+        })
+        .collect();
+
+    let dense_fixture = e2e_fixture().unwrap();
+    let mut runtime = build_runtime_trusting_fixture(&dense_fixture);
+    let (instance, _) = load_fixture_instance(&dense_fixture, &mut runtime).unwrap();
+    let revision = require_ready_first_native_instance(&runtime, &instance)
+        .unwrap()
+        .status()
+        .mutation_version;
+    let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    let vocab = config.vocab_size as u32;
+    let ids: Vec<u32> = (0..6u32).map(|index| (index * 7 + 1) % vocab).collect();
+    let layout = KvCacheLayoutMetadata::contiguous(
+        model_config.kv_layer_count() as u32,
+        config.num_key_value_heads,
+        config.head_dim as u32,
+        64,
+        ComputeDType::Float32,
+    )
+    .with_layer_row_widths(model_config.kv_row_widths())
+    .with_layer_value_row_widths(model_config.kv_value_row_widths());
+    let new_cache = |runtime: &mut Runtime, name: &str| {
+        runtime
+            .create_kv_cache(KvCache::new(
+                KvCacheId::new(name).unwrap(),
+                KvCacheScope::Session,
+                KvCacheCompatibility::new(
+                    GenerationModelReference::ModelInstance(instance.clone()),
+                    TokenizerId::new("tokenizer").unwrap(),
+                ),
+                layout.clone(),
+            ))
+            .unwrap()
+    };
+    let bindings = |ids: &[u32]| {
+        let mut result = weight_bindings.clone();
+        result.insert(
+            TensorEdgeId::new("input.token_ids"),
+            HostTensor::new(
+                [ids.len() as u64],
+                ids.iter().map(|&id| id as f32).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        result
+    };
+
+    // The whole prompt in one prefill.
+    let (graphs, _, _) =
+        build_first_native_graphs_from_named_component(&digest, &config, &fixture.identity, 6)
+            .unwrap();
+    assert!(
+        graphs
+            .prefill
+            .nodes
+            .values()
+            .any(|node| node.operator.name() == "gated-delta-mixer"),
+        "the hybrid prefill graph has no gated-delta node: the comparison would be vacuous"
+    );
+    let whole_cache = new_cache(&mut runtime, "probe-hybrid-whole");
+    let mut whole_plan = prepare_first_native_plan_for_graph(
+        &runtime,
+        &graphs.prefill,
+        &instance,
+        revision,
+        6,
+        PreparedExecutionPlanGeneration::new(1),
+        &provider,
+    )
+    .unwrap();
+    let (_, whole_outputs, _, _) = execute_first_native_graph_materializing(
+        &mut runtime,
+        &fixture,
+        &instance,
+        &whole_cache,
+        &graphs.prefill,
+        &mut whole_plan,
+        bindings(&ids),
+        None,
+        Some(0),
+        &mut Vec::new(),
+        MaterializedEdges::All,
+        None,
+        Some(KvStoreSpec::owned(64)),
+    )
+    .unwrap();
+    let whole = whole_outputs[&TensorEdgeId::new("logits")].clone();
+    let width = whole.data.len() / 6;
+    let spread = whole.data.iter().cloned().fold(f32::MIN, f32::max)
+        - whole.data.iter().cloned().fold(f32::MAX, f32::min);
+    eprintln!(
+        "PROBE hybrid whole prompt logits shape {:?} spread {spread}",
+        whole.shape
+    );
+    assert!(spread > 1e-3, "the whole prompt's logits are degenerate");
+
+    // `reset_state` gives every chunk a fresh cache: the KV history still
+    // travels, but the convolution and delta-rule state restart from zero.
+    let run_chunks =
+        |runtime: &mut Runtime, cache_name: &str, chunk_ids: &[u32], reset_state: bool| {
+            let mut chunk_cache = new_cache(runtime, cache_name);
+            let mut history: Option<LayerKvMap> = None;
+            let mut start = 0u64;
+            let mut per_chunk = Vec::new();
+            for (index, tokens) in [2u64, 1, 3].into_iter().enumerate() {
+                if reset_state && index > 0 {
+                    chunk_cache = new_cache(runtime, &format!("{cache_name}-{index}"));
+                }
+                let request = FirstNativeHistoryPrefillGraphRequest {
+                    architecture: &config,
+                    weight_shapes: &weights,
+                    identity: &fixture.identity,
+                    sequence_length: tokens,
+                    cached_token_count: start,
+                    max_positions: 64,
+                    segment: None,
+                };
+                let graph = build_first_native_history_prefill_graph_from_named_component(
+                    &digest, &request,
+                )
+                .unwrap();
+                let mut plan = prepare_first_native_plan_for_graph(
+                    runtime,
+                    &graph,
+                    &instance,
+                    revision,
+                    tokens,
+                    PreparedExecutionPlanGeneration::new(2 + index as u64),
+                    &provider,
+                )
+                .unwrap();
+                let end = start + tokens;
+                let (_, outputs, pending, _) = execute_first_native_graph_materializing(
+                    runtime,
+                    &fixture,
+                    &instance,
+                    &chunk_cache,
+                    &graph,
+                    &mut plan,
+                    bindings(&chunk_ids[start as usize..end as usize]),
+                    history.as_ref(),
+                    Some(start),
+                    &mut Vec::new(),
+                    MaterializedEdges::All,
+                    None,
+                    Some(KvStoreSpec::owned(64)),
+                )
+                .unwrap();
+                let logits = &outputs[&TensorEdgeId::new("logits")];
+                assert_eq!(
+                    logits.data.len(),
+                    tokens as usize * width,
+                    "chunk {index} shape"
+                );
+                let expected = &whole.data[start as usize * width..end as usize * width];
+                let diff = logits
+                    .data
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| (a - b).abs() / (1e-4 + b.abs()))
+                    .fold(0.0f32, f32::max);
+                per_chunk.push(diff);
+                history = Some(pending);
+                start = end;
+            }
+            per_chunk
+        };
+    let same = run_chunks(&mut runtime, "probe-hybrid-chunks", &ids, false);
+    eprintln!("PROBE hybrid chunks of the same prompt, worst relative differences: {same:?}");
+    assert!(
+        same.iter().all(|diff| *diff < 1e-3),
+        "chunked hybrid prefill diverges from the whole prompt"
+    );
+    let reset = run_chunks(&mut runtime, "probe-hybrid-reset", &ids, true);
+    eprintln!("PROBE hybrid control with the recurrent state reset per chunk: {reset:?}");
+    assert!(
+        reset[1] > 1e-3 || reset[2] > 1e-3,
+        "resetting the recurrent state changed nothing: the comparison is vacuous"
+    );
+    let mut changed = ids.clone();
+    changed[0] = (changed[0] + 3) % vocab;
+    let control = run_chunks(&mut runtime, "probe-hybrid-control", &changed, false);
+    eprintln!("PROBE hybrid control with the first token changed: {control:?}");
+    assert!(
+        control[1] > 1e-3 && control[2] > 1e-3,
+        "changing the first token did not reach the later chunks"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
 fn component_decode_graph_can_be_built_at_a_later_history_position() {
     let bytes = include_bytes!("../../../fixtures/components/kv-history-probe.component.wasm");
     let digest = ComponentDigest::sha256(bytes);
