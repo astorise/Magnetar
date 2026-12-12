@@ -74,6 +74,19 @@ on:
         description: "The 4K prompt's rounds, each run once with every variant in turn in the same process (the drive varies by a factor of two between two jobs): a comma-separated list, each variant a plus-joined list of preload (the layer's experts loaded while the host waits for the router), readersN (N threads for the prompt's reads), int8 (the mixers' packed projections read as int8 codes on the Tensor Cores), tierN (N GiB of page-locked host memory keeping the first expert tables a prompt reads) and other (a different text of the same size), base being none of them. E.g. base,tier12,tier16,tier16+int8,tier16+other. Empty runs the prompt as the environment has it."
         required: false
         default: ""
+      cpu_lane:
+        description: Run only S1 of explore-component-kernel-ir-and-device-routing - the CPU Provider's costs of a routed expert's three matrices on this runner, with its CPU quota (no GPU, no download). Skips the tiny checkpoints and the real export.
+        required: false
+        type: boolean
+        default: false
+      cpu_techniques:
+        description: "With cpu_lane: also run S1 once for each of these MAGNETAR_CPU_KERNEL_TECHNIQUES masks, space-separated (the bit values are in providers/cpu src/native/quant.rs, module techniques), in this job so every mask reads the same CPU and quota. List 0 first and last to see the drift. Empty: none."
+        required: false
+        default: ""
+      strata_ref:
+        description: "With cpu_lane: also build and run Strata's own CPU expert benchmarks (kq_window_bench, iq_avx2_parity) at this commit, in the same job as S1 so both read the same CPU and quota. Empty: S1 only."
+        required: false
+        default: ""
 
 # Its own group: the daily GPU smoke run must not be queued behind or replaced
 # by this one.
@@ -87,6 +100,7 @@ permissions:
 jobs:
   tiny:
     name: cuda / Qwen4-Exp tiny checkpoints
+    if: ${{ !inputs.cpu_lane }}
     runs-on: arc-gpu-magnetar
     timeout-minutes: 60
     container:
@@ -128,6 +142,177 @@ jobs:
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml the_tiny_qwen4_exp_checkpoints_match_transformers_on_cuda -- --include-ignored --test-threads=1 --nocapture
+
+  cpu_lane:
+    name: cpu / S1 expert matrix costs
+    if: ${{ inputs.cpu_lane }}
+    runs-on: arc-gpu-magnetar
+    timeout-minutes: 100
+    # No `--gpus`: the job measures the node's CPUs under the job container's
+    # own quota, which is what a CPU lane would have next to a decode step.
+    container:
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Install build dependencies
+        run: |
+          opts="-o Acquire::ForceIPv4=true -o Acquire::Retries=5 -o Acquire::http::Timeout=30"
+          apt-get $opts update && apt-get $opts install -y --no-install-recommends git curl build-essential ca-certificates procps util-linux
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Fetch the pinned CPU Provider
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          tools/repositories.sh fetch providers/cpu
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: The machine
+        run: |
+          set -x
+          nproc
+          lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core|Socket|MHz|L1d|L2|L3|Flags" | sed -E 's/(Flags:).*(avx[^ ]*).*/\1 ... \2 .../' || true
+          grep -o -w -E "avx2|avx512f|fma|f16c" /proc/cpuinfo | sort | uniq -c
+          cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat || true
+          free -g
+          cat /proc/loadavg
+          ps -eo pid,pcpu,comm --sort=-pcpu | head -8
+      - name: The Q2_0 kernel against the generic one and the dequantized product, on this CPU
+        run: cargo test --locked --release --manifest-path providers/cpu/Cargo.toml q2_0_avx2 -- --nocapture
+      - name: S1 - a routed expert's matrices, twice
+        # Twice in the same job: the second run says how much a run varies.
+        # Bash: the container's default shell (sh) has no `pipefail`.
+        shell: bash
+        run: |
+          set -o pipefail
+          for round in 1 2; do
+            echo "::group::round $round"
+            cargo test --locked --release --manifest-path providers/cpu/Cargo.toml s1_expert_matrix_costs -- --ignored --nocapture --test-threads=1 | tee "s1-round-$round.txt"
+            echo "::endgroup::"
+          done
+          {
+            echo '### S1 - a routed expert'"'"'s matrices on this runner'
+            for round in 1 2; do
+              echo "Round $round"
+              echo '```'
+              grep -E '^s1 ' "s1-round-$round.txt"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: S1 - the kernel techniques, one round each
+        if: ${{ inputs.cpu_techniques != '' }}
+        shell: bash
+        env:
+          TECHNIQUES: ${{ inputs.cpu_techniques }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TECHNIQUES" | grep -Eq '^[0-9]+( [0-9]+)*$'; then
+            echo "cpu_techniques must be space-separated integers" >&2
+            exit 1
+          fi
+          n=0
+          for mask in $TECHNIQUES; do
+            n=$((n + 1))
+            echo "::group::techniques $mask (step $n)"
+            MAGNETAR_CPU_KERNEL_TECHNIQUES="$mask" cargo test --locked --release --manifest-path providers/cpu/Cargo.toml s1_expert_matrix_costs -- --ignored --nocapture --test-threads=1 | tee "s1-techniques-$n-$mask.txt"
+            echo "::endgroup::"
+          done
+          {
+            echo '### S1 - the kernel techniques, in order'
+            n=0
+            for mask in $TECHNIQUES; do
+              n=$((n + 1))
+              echo "Mask $mask"
+              echo '```'
+              grep -E '^s1 ' "s1-techniques-$n-$mask.txt"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Strata - build its CPU expert benchmarks at the given commit
+        if: ${{ inputs.strata_ref != '' }}
+        timeout-minutes: 50
+        shell: bash
+        env:
+          STRATA_REF: ${{ inputs.strata_ref }}
+        run: |
+          set -euo pipefail
+          opts="-o Acquire::ForceIPv4=true -o Acquire::Retries=5 -o Acquire::http::Timeout=30"
+          apt-get $opts install -y --no-install-recommends cmake ninja-build
+          # The same public repository the Strata benchmark workflow clones;
+          # only the one commit is fetched.
+          git init -q "$RUNNER_TEMP/strata"
+          git -C "$RUNNER_TEMP/strata" remote add origin https://github.com/Niko1221/Strata.git
+          git -C "$RUNNER_TEMP/strata" fetch -q --depth 1 origin "$STRATA_REF"
+          git -C "$RUNNER_TEMP/strata" checkout -q --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/strata" rev-parse HEAD | tee strata-revision.txt
+          cd "$RUNNER_TEMP/strata/engine"
+          # The CPU preset with ggml, which the two benchmarks link; no GPU,
+          # no download. The quota's three CPUs.
+          cmake --preset cpu-check-native -DSTRATA_BUILD_CONVERSATION_TESTS=OFF
+          cmake --build build/cpu-check-native --target kq_window_bench iq_avx2_parity -j3
+      - name: Strata - the CPU pool on the shapes of S1, twice
+        # kq_window_bench replays a decode step's missed experts the way the
+        # engine's pool computes them: per layer a join between gate/up and
+        # down, the experts drawn at random from a multi-GB arena (every one
+        # a cold read). 2.2 experts a layer is S1's 311 matrices of a step on
+        # one GPU with the 16 GiB tier; one token row each. iq_avx2_parity
+        # --bench is the kernels alone, one thread, the weights from DRAM.
+        # The layers carry the real export's formats: IQ2_S (34), IQ2_XXS (11)
+        # and IQ1_M (3) for gate and up, Q2_0 (ggml 42) for down.
+        if: ${{ inputs.strata_ref != '' }}
+        timeout-minutes: 40
+        shell: bash
+        run: |
+          set -euo pipefail
+          bench="$RUNNER_TEMP/strata/engine/build/cpu-check-native"
+          for l in $(seq 0 47); do
+            if [ "$l" -lt 34 ]; then g=22; elif [ "$l" -lt 45 ]; then g=16; else g=29; fi
+            echo "$l $g 42"
+          done > qwen4exp-native-experts.txt
+          stat() { grep -E '^(nr_throttled|throttled_usec)' /sys/fs/cgroup/cpu.stat | tr '\n' ' '; echo; }
+          for round in 1 2; do
+            echo "::group::round $round"
+            {
+              echo "cpu.stat before: $(stat)"
+              for t in 1 2 3; do
+                "$bench/kq_window_bench" --layers qwen4exp-native-experts.txt --windows 60 --threads "$t" --distinct 2.2 --rows 1.0 --arena-mb 1024 --reps 3
+              done
+              echo "cpu.stat after: $(stat)"
+              "$bench/iq_avx2_parity" --bench --nt 1 --mb 512 --reps 5 --pairs iq2_s/q2_0,iq2_xxs/q2_0
+            } 2>&1 | tee "strata-cpu-round-$round.txt"
+            echo "::endgroup::"
+          done
+          {
+            echo '### Strata - its CPU pool on the real export'"'"'s formats'
+            echo "Commit $(cat strata-revision.txt)"
+            for round in 1 2; do
+              echo "Round $round"
+              echo '```'
+              grep -E 'kq_window_bench:|median|cpu.stat|iq2_s/q2_0|iq2_xxs/q2_0|engine|gather|scalar|vnni|ggml' "strata-cpu-round-$round.txt" | grep -v '^  rep'
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Strata's rounds
+        if: ${{ always() && inputs.strata_ref != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: strata-cpu-pool
+          path: |
+            strata-cpu-round-*.txt
+            strata-revision.txt
+            qwen4exp-native-experts.txt
+          if-no-files-found: ignore
+      - name: Upload the rounds
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: s1-expert-matrix-costs
+          path: s1-round-*.txt
+          if-no-files-found: ignore
 
   real:
     name: cuda / Qwen3.8-Flash-Next IQ2_XS
