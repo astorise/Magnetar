@@ -150,6 +150,129 @@ fn mapped_token_embedding_matches_dense_graph_without_reading_the_table_whole() 
 }
 
 #[test]
+fn mapped_projection_is_rejected_before_any_graph_node_runs() {
+    let mapping = Arc::new(TokenEmbeddingMapping {
+        bytes: vec![0; 12],
+        reads: std::sync::Mutex::new(Vec::new()),
+    });
+    let table =
+        crate::RowTable::new_transposed_storage(mapping.clone(), 2, 3, crate::RowTableDType::Bf16)
+            .unwrap();
+    let shape = |dims: &[u64]| f32_tensor_descriptor_from_shape(dims);
+    let edge = |id: &str, dims: &[u64]| TensorEdge::new(TensorEdgeId::new(id), shape(dims));
+    let node = |id: &str, op: &str| {
+        ExecutionNode::new(
+            ExecutionNodeId::new(id),
+            OperatorId::magnetar(op, 1, OperatorFamily::Tensor),
+        )
+    };
+    let graph = ExecutionGraph::new(
+        ExecutionGraphId::new("mapped-head"),
+        ExecutionGraphPhase::Prefill,
+    )
+    .with_edge(edge("input.x", &[1, 2]))
+    .with_edge(edge("input.y", &[1, 2]))
+    .with_edge(edge("hidden", &[1, 2]))
+    .with_edge(edge("weight.mapped_head", &[2, 3]))
+    .with_edge(edge("logits", &[1, 3]))
+    .with_node(
+        node("add", "add")
+            .with_input(TensorEdgeId::new("input.x"))
+            .with_input(TensorEdgeId::new("input.y"))
+            .with_output(TensorEdgeId::new("hidden")),
+    )
+    .with_node(
+        node("head", "matmul")
+            .with_input(TensorEdgeId::new("hidden"))
+            .with_input(TensorEdgeId::new("weight.mapped_head"))
+            .with_output(TensorEdgeId::new("logits")),
+    );
+    graph.validate(&initial_operator_catalog()).unwrap();
+    let fixture = e2e_fixture().unwrap();
+    let mut runtime = build_runtime_trusting_fixture(&fixture);
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    runtime
+        .model_instances_mut()
+        .instance_mut(&instance)
+        .unwrap()
+        .definition
+        .resource_bindings
+        .row_tables
+        .insert("mapped_head".into(), crate::RowTableHandle(Arc::new(table)));
+    let revision = require_ready_first_native_instance(&runtime, &instance)
+        .unwrap()
+        .status()
+        .mutation_version;
+    let mut plan = prepare_first_native_plan_for_graph(
+        &runtime,
+        &graph,
+        &instance,
+        revision,
+        1,
+        PreparedExecutionPlanGeneration::new(1),
+        &ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME),
+    )
+    .unwrap();
+    let provider = resolve_kernel_execution_provider(
+        &runtime,
+        &ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME),
+    )
+    .unwrap();
+    let observations_before = provider.observations().len();
+    let bindings = BTreeMap::from([
+        (
+            TensorEdgeId::new("input.x"),
+            HostTensor::new([1, 2], vec![1.0, 2.0]).unwrap(),
+        ),
+        (
+            TensorEdgeId::new("input.y"),
+            HostTensor::new([1, 2], vec![3.0, 4.0]).unwrap(),
+        ),
+    ]);
+    let mut events = Vec::new();
+    let result = execute_first_native_graph(
+        &mut runtime,
+        &fixture,
+        &instance,
+        &KvCacheId::new("mapped-head").unwrap(),
+        &graph,
+        &mut plan,
+        bindings.clone(),
+        None,
+        Some(0),
+        &mut events,
+    );
+    assert!(
+        matches!(result, Err(InferenceApiError::GraphPlanningFailed { reason }) if reason.contains("mapped row-table projection 'mapped_head'"))
+    );
+    assert_eq!(provider.observations().len(), observations_before);
+    assert!(events.is_empty());
+    assert!(mapping.reads.lock().unwrap().is_empty());
+
+    // An explicitly bound dense matrix remains a valid graph input.
+    let mut dense = bindings;
+    dense.insert(
+        TensorEdgeId::new("weight.mapped_head"),
+        HostTensor::new([2, 3], vec![1.0; 6]).unwrap(),
+    );
+    let (_, outputs, _, _) = execute_first_native_graph(
+        &mut runtime,
+        &fixture,
+        &instance,
+        &KvCacheId::new("mapped-head").unwrap(),
+        &graph,
+        &mut plan,
+        dense,
+        None,
+        Some(0),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(outputs[&TensorEdgeId::new("logits")].data, vec![10.0; 3]);
+    assert!(mapping.reads.lock().unwrap().is_empty());
+}
+
+#[test]
 fn e2e_graph_nodes_transport_stays_tensor_value_typed() {
     check_execute_qwen_graph_nodes_transport_has_no_host_tensor_typed_calls().expect(
         "execute_first_native_graph_nodes's per-node transport has no direct HostTensor-typed calls",
