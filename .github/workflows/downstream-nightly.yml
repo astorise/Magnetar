@@ -61,7 +61,7 @@ jobs:
             echo "::endgroup::"
           done
       - name: Install wasm-tools
-        uses: taiki-e/install-action@535129b7a29482ee204792afa088ac24c32841b6 # wasm-tools
+        uses: taiki-e/install-action@30264b643e8bbb7266b142f3c35374d9f82a64b9 # wasm-tools
       - name: Build the SmolLM2 graph component
         shell: bash
         run: |
@@ -240,7 +240,7 @@ jobs:
       - name: Build and test the WGPU Provider
         run: cargo test --locked --manifest-path providers/wgpu/Cargo.toml
       - name: Install cargo-deny
-        uses: taiki-e/install-action@b5943e8627bedc09bc7c26251a67519251c8f857 # cargo-deny
+        uses: taiki-e/install-action@0614e0a5e6fe0661086946cfd68c8fbcc0b19549 # cargo-deny
       # The root `deny` job above never sees this submodule (it checks out
       # without submodules by design, `externalize-runtime-extension-
       # modules`'s "zero compile-time dependency on any externalized
