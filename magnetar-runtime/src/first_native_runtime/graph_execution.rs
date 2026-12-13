@@ -58,18 +58,21 @@ pub(super) fn weight_tensor_name_from_edge(edge_id: &str) -> Option<String> {
     edge_id.strip_prefix("weight.").map(str::to_string)
 }
 
-/// A mapped projection is not yet a graph operator: a plan for the full
-/// matrix does not authorize dispatches with tile-sized shapes. Detect this
-/// before any node is executed, rather than failing at the projection after
-/// earlier nodes have already run.
-fn reject_unbound_mapped_projections(
+/// A small transposed mapped matrix can be materialized within this bound and
+/// dispatched using the graph's unchanged matrix shape and prepared kernel.
+/// Larger matrices need a separately authorized tiled execution plan.
+const MAX_MAPPED_PROJECTION_ELEMENTS: u64 = 1_048_576;
+
+fn plan_mapped_projections(
     order: &[ExecutionNodeId],
     graph: &ExecutionGraph,
     weights: &BTreeMap<String, TensorResourceId>,
     row_tables: &BTreeMap<String, RowTableHandle>,
     initial: &BTreeMap<TensorEdgeId, HostTensor>,
     resident: &BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
-) -> Result<(), InferenceApiError> {
+    plan: &PreparedExecutionPlan,
+) -> Result<BTreeMap<ExecutionNodeId, Arc<crate::RowTable>>, InferenceApiError> {
+    let mut projections = BTreeMap::new();
     for node in order.iter().filter_map(|id| graph.nodes.get(id)) {
         if node.operator.name() != "matmul" {
             continue;
@@ -80,7 +83,7 @@ fn reject_unbound_mapped_projections(
         let Some(name) = weight_tensor_name_from_edge(edge.as_str()) else {
             continue;
         };
-        if row_tables.contains_key(&name)
+        if let Some(table) = row_tables.get(&name)
             && !weights.contains_key(&name)
             && !initial.contains_key(edge)
             && !resident.contains_key(edge)
@@ -89,15 +92,33 @@ fn reject_unbound_mapped_projections(
                 .values()
                 .any(|producer| producer.outputs.contains(edge))
         {
-            return Err(InferenceApiError::GraphPlanningFailed {
-                reason: format!(
-                    "graph node '{}' cannot execute mapped row-table projection '{name}' through its prepared plan",
-                    node.id
-                ),
+            let descriptor = graph.edges.get(edge).map(|edge| &edge.descriptor);
+            let cpu = plan.node_binding(&node.id).is_some_and(|binding| {
+                binding.provider == ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
             });
+            let bounded = table
+                .0
+                .rows()
+                .checked_mul(table.0.columns())
+                .is_some_and(|elements| elements <= MAX_MAPPED_PROJECTION_ELEMENTS);
+            let matching = descriptor.is_some_and(|descriptor| {
+                descriptor.shape.dimensions.as_slice() == [table.0.columns(), table.0.rows()]
+                    && descriptor.dtype == DTypeDescriptor::portable(ComputeDType::Float32)
+                    && descriptor.layout == LayoutDescriptor::Contiguous
+                    && descriptor.view.is_none()
+            });
+            if !cpu || !bounded || !matching || !table.0.has_transposed_storage() {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{}' cannot execute mapped row-table projection '{name}' through its prepared plan",
+                        node.id
+                    ),
+                });
+            }
+            projections.insert(node.id.clone(), table.0.clone());
         }
     }
-    Ok(())
+    Ok(projections)
 }
 
 /// Resolves a graph weight edge to its tensor value by looking up its
@@ -2064,13 +2085,14 @@ pub(super) fn execute_first_native_graph_nodes(
     mut written_resources: Option<&mut Vec<TensorResourceId>>,
 ) -> Result<FirstNativeGraphNodesOutput, InferenceApiError> {
     let graph = fingerprinted.graph();
-    reject_unbound_mapped_projections(
+    let mapped_projections = plan_mapped_projections(
         order,
         graph,
         weight_bindings,
         row_tables,
         &initial_bindings,
         &resident_bindings,
+        prepared_plan,
     )?;
     // Recurrent state inputs read the KV cache's state: pending in this
     // attempt, else committed, else zeros (`support-qwen38-flash-next`).
@@ -2340,6 +2362,24 @@ pub(super) fn execute_first_native_graph_nodes(
             _ => (node, false),
         };
         for (input_index, edge_id) in node.inputs.iter().enumerate() {
+            if input_index == 1
+                && let Some(table) = mapped_projections.get(node_id)
+            {
+                let rows: Vec<_> = (0..table.rows()).collect();
+                table.prefetch(&rows);
+                let data = table.read_rows(&rows).map_err(|error| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: format!(
+                            "graph node '{node_id}' cannot read mapped projection: {error}"
+                        ),
+                    }
+                })?;
+                let stored = HostTensor::new([table.rows(), table.columns()], data)
+                    .map_err(runtime_generation_failed)?;
+                let matrix = transpose_rows_cols(&stored).map_err(runtime_generation_failed)?;
+                inputs.push(NodeValue::Host(matrix));
+                continue;
+            }
             if gathers_rows && let Some(gather) = &row_gather {
                 match (node.operator.name(), input_index) {
                     // The ordinary embedding kernel reads a small table using
