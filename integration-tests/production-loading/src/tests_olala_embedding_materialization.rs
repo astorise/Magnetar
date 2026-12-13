@@ -387,18 +387,24 @@ fn pinned_lm_head_materializes_transposed_rows_for_reference_projection() {
                 .clone();
             assert!(table.has_transposed_storage());
             assert_eq!((table.rows(), table.columns()), (151_936, 1536));
-            let mut hidden = vec![0.0; 1536];
+            let mut hidden = vec![0.0; 2 * 1536];
             hidden[0] = 1.0;
-            let hidden = HostTensor::new([1, 1536], hidden).unwrap();
+            hidden[1536] = 2.0;
+            hidden[1537] = 1.0;
+            let hidden = HostTensor::new([2, 1536], hidden).unwrap();
             let output =
                 project_row_table_range_reference_cpu(&mut runtime, &hidden, &table, 2..70)
                     .unwrap();
-            assert_eq!(output.logits.shape, [1, 68]);
+            assert_eq!(output.logits.shape, [2, 68]);
             assert_eq!(
                 output.logits.data,
-                (3..=70).map(|value| value as f32).collect::<Vec<_>>()
+                (3..=70)
+                    .map(|value| value as f32)
+                    .chain((3..=70).map(|value| 3.0 * value as f32))
+                    .collect::<Vec<_>>()
             );
             assert_eq!(output.dispatches.len(), 2);
+            assert_eq!(*whole_reads.lock().unwrap(), 0);
             assert_eq!(
                 *reads.lock().unwrap(),
                 (2_u64..70)

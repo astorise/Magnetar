@@ -151,6 +151,50 @@ fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
         initial_bytes
     );
 
+    // Streaming returns the actual per-dispatch values without a full logits buffer.
+    mapping.reads.lock().unwrap().clear();
+    let mut tiles = Vec::new();
+    project_row_table_tiles_reference_cpu(
+        &mut runtime,
+        &prefill,
+        &table,
+        2..67,
+        |range, values, dispatch| {
+            assert_eq!(dispatch.status, KernelResultStatus::Succeeded);
+            tiles.push((range, values.clone()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[0].0, 2..66);
+    assert_eq!(tiles[1].0, 66..67);
+    assert_eq!(tiles[0].1.shape, [2, 64]);
+    assert_eq!(tiles[1].1.shape, [2, 1]);
+    assert_eq!(&tiles[0].1.data[..64], &expected[..64]);
+    assert_eq!(&tiles[0].1.data[64..], &expected[65..129]);
+    assert_eq!(tiles[1].1.data, [expected[64], expected[129]]);
+
+    // A consumer failure stops further reads after the first released tile.
+    mapping.reads.lock().unwrap().clear();
+    let error =
+        project_row_table_tiles_reference_cpu(&mut runtime, &prefill, &table, 2..67, |_, _, _| {
+            Err(InferenceApiError::GenerationFailed {
+                reason: "consumer stopped".into(),
+            })
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, InferenceApiError::GenerationFailed { reason } if reason == "consumer stopped")
+    );
+    assert_eq!(mapping.reads.lock().unwrap().len(), 64);
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
+
     // The activation copy must also fit the temporary-element bound.
     mapping.reads.lock().unwrap().clear();
     let oversized = HostTensor::new([349_526, 3], vec![0.0; 349_526 * 3]).unwrap();

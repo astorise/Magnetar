@@ -13,6 +13,45 @@ pub struct ReferenceRowProjection {
     pub dispatches: Vec<KernelDispatchResult>,
 }
 
+const MAX_ROW_PROJECTION_TILE_ROWS: u64 = 64;
+const MAX_ROW_PROJECTION_TILE_ELEMENTS: u64 = 1_048_576;
+
+fn validate_row_projection(
+    hidden: &HostTensor,
+    table: &crate::RowTable,
+    range: &std::ops::Range<u64>,
+) -> Result<(u64, u64, u64), InferenceApiError> {
+    let failed = |reason: String| InferenceApiError::GenerationFailed { reason };
+    let (rows, columns) = hidden
+        .rows_cols()
+        .map_err(|error| failed(error.to_string()))?;
+    if rows == 0
+        || rows > MAX_ROW_PROJECTION_TILE_ELEMENTS
+        || columns != table.columns()
+        || columns > MAX_ROW_PROJECTION_TILE_ELEMENTS
+        || rows
+            .checked_mul(columns)
+            .is_none_or(|elements| elements > MAX_ROW_PROJECTION_TILE_ELEMENTS)
+    {
+        return Err(failed(format!(
+            "row projection requires nonempty [rows, {}] activations within the tile limit",
+            table.columns()
+        )));
+    }
+    if range.start >= range.end || range.end > table.rows() {
+        return Err(failed(format!(
+            "row projection range {}..{} is outside {} rows or empty",
+            range.start,
+            range.end,
+            table.rows()
+        )));
+    }
+    let tile_rows = MAX_ROW_PROJECTION_TILE_ROWS
+        .min(MAX_ROW_PROJECTION_TILE_ELEMENTS / columns)
+        .min(MAX_ROW_PROJECTION_TILE_ELEMENTS / rows);
+    Ok((rows, columns, tile_rows))
+}
+
 /// Multiply `[activation_rows, hidden]` activations by a row-addressed
 /// `[vocabulary, hidden]` weight table, using bounded tiles and Reference CPU
 /// matmul dispatches. Only a tile is converted and transposed at a time; the
@@ -43,36 +82,8 @@ pub fn project_row_table_range_reference_cpu(
     table: &crate::RowTable,
     range: std::ops::Range<u64>,
 ) -> Result<ReferenceRowProjection, InferenceApiError> {
-    const MAX_TILE_ROWS: u64 = 64;
-    const MAX_TILE_ELEMENTS: u64 = 1_048_576;
     let failed = |reason: String| InferenceApiError::GenerationFailed { reason };
-    let (rows, columns) = hidden
-        .rows_cols()
-        .map_err(|error| failed(error.to_string()))?;
-    if rows == 0
-        || rows > MAX_TILE_ELEMENTS
-        || columns != table.columns()
-        || columns > MAX_TILE_ELEMENTS
-        || rows
-            .checked_mul(columns)
-            .is_none_or(|elements| elements > MAX_TILE_ELEMENTS)
-    {
-        return Err(failed(format!(
-            "row projection requires nonempty [rows, {}] activations within the tile limit",
-            table.columns()
-        )));
-    }
-    if range.start >= range.end || range.end > table.rows() {
-        return Err(failed(format!(
-            "row projection range {}..{} is outside {} rows or empty",
-            range.start,
-            range.end,
-            table.rows()
-        )));
-    }
-    let tile_rows = MAX_TILE_ROWS
-        .min(MAX_TILE_ELEMENTS / columns)
-        .min(MAX_TILE_ELEMENTS / rows);
+    let (rows, _, _) = validate_row_projection(hidden, table, &range)?;
     let selected_rows = range.end - range.start;
     let vocabulary = usize::try_from(selected_rows)
         .map_err(|_| failed("row projection range is too large".into()))?;
@@ -87,6 +98,55 @@ pub fn project_row_table_range_reference_cpu(
         .map_err(|error| failed(format!("cannot allocate row projection output: {error}")))?;
     logits.resize(output_elements, 0.0);
     let mut dispatches = Vec::new();
+    let range_start = range.start;
+    project_row_table_tiles_reference_cpu(
+        runtime,
+        hidden,
+        table,
+        range,
+        |tile, output, dispatch| {
+            let tile_width = usize::try_from(tile.end - tile.start)
+                .map_err(|_| failed("row projection tile is too large".into()))?;
+            let offset = usize::try_from(tile.start - range_start)
+                .map_err(|_| failed("row projection offset is too large".into()))?;
+            for activation in 0..activation_rows {
+                let source = activation * tile_width;
+                let destination = activation * vocabulary + offset;
+                logits[destination..destination + tile_width]
+                    .copy_from_slice(&output.data[source..source + tile_width]);
+            }
+            dispatches.push(dispatch.clone());
+            Ok(())
+        },
+    )?;
+    Ok(ReferenceRowProjection {
+        logits: HostTensor::new([rows, selected_rows], logits)
+            .map_err(|error| failed(error.to_string()))?,
+        dispatches,
+    })
+}
+
+/// Visit each bounded output tile in table-row order, without allocating the
+/// full logits matrix. Each tensor has shape `[activation_rows, tile_rows]`.
+/// The callback runs after the tile's Provider resources are released. If it
+/// fails, the error is returned and no subsequent tile is read or dispatched;
+/// side effects from earlier callbacks are not rolled back. This experimental
+/// helper is separate from prepared graph execution.
+pub fn project_row_table_tiles_reference_cpu(
+    runtime: &mut Runtime,
+    hidden: &HostTensor,
+    table: &crate::RowTable,
+    range: std::ops::Range<u64>,
+    mut visit: impl FnMut(
+        std::ops::Range<u64>,
+        &HostTensor,
+        &KernelDispatchResult,
+    ) -> Result<(), InferenceApiError>,
+) -> Result<(), InferenceApiError> {
+    let failed = |reason: String| InferenceApiError::GenerationFailed { reason };
+    let (rows, columns, tile_rows) = validate_row_projection(hidden, table, &range)?;
+    let activation_rows = usize::try_from(rows)
+        .map_err(|_| failed("row projection activation count is too large".into()))?;
     let binding = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
     let provider = super::graph_execution::resolve_kernel_execution_provider(runtime, &binding)?;
     static NEXT_ROW_PROJECTION: AtomicU64 = AtomicU64::new(0);
@@ -145,6 +205,10 @@ pub fn project_row_table_range_reference_cpu(
             NodeValue::Host(transposed),
             Some(target),
         )?;
+        // This helper returns per-tile dispatch evidence through `visit` and
+        // has no graph observer. Do not retain events for every vocabulary
+        // tile when the caller uses the streaming API.
+        ctx.node_events.clear();
         let output = output.into_host(&ctx.provider);
         let provider_release = ctx
             .provider
@@ -187,22 +251,10 @@ pub fn project_row_table_range_reference_cpu(
                 "row projection Provider returned invalid tile data".into(),
             ));
         }
-        let offset = usize::try_from(start - range.start)
-            .map_err(|_| failed("row projection offset is too large".into()))?;
-        for activation in 0..activation_rows {
-            let source = activation * tile_width;
-            let destination = activation * vocabulary + offset;
-            logits[destination..destination + tile_width]
-                .copy_from_slice(&output.data[source..source + tile_width]);
-        }
-        dispatches.push(dispatch);
+        visit(start..end, &output, &dispatch)?;
         start = end;
     }
-    Ok(ReferenceRowProjection {
-        logits: HostTensor::new([rows, selected_rows], logits)
-            .map_err(|error| failed(error.to_string()))?,
-        dispatches,
-    })
+    Ok(())
 }
 
 /// Physically transposes a rank-2 [`HostTensor`], returning a `[cols, rows]`
