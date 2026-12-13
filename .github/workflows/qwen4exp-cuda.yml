@@ -344,10 +344,12 @@ jobs:
           apt-get $opts update && apt-get $opts install -y --no-install-recommends git curl build-essential ca-certificates procps util-linux pciutils
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Fetch the pinned CUDA Provider
+      - name: Fetch the pinned CUDA Provider and the CPU Provider it lists as a dev-dependency
+        # cargo reads every manifest of the graph, the dev-dependencies' too: the
+        # first run failed on the missing providers/cpu/Cargo.toml.
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tools/repositories.sh fetch providers/cuda
+          tools/repositories.sh fetch providers/cuda providers/cpu
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
