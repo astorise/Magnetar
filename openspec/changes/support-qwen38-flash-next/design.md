@@ -703,6 +703,20 @@ Three measurements made on the node after the memory limits of the pods were fix
 - **Prompts.** The replay also gives the prompts' hit rates (GPU 0 / GPU 1: 79.8 / 72.9 % at the default, 51.8 / 99.4 % at 30 layers). They are not priced, because the first token has no cost fitted per GPU; the measured first tokens (0.99 to 1.34 s at the default, 0.94 to 1.05 s at `5,3`) go the same way as GPU 1's prompt hits.
 - **Limits.** The cost has three parameters and six distinct configurations (the default and `5,3`, three questions each): `5,3`, where GPU 1 misses nearly nothing, fixes the first coefficient, and the default's points, where the two GPUs' misses are correlated, the second. The slot line comes from two points and the arena of the pod depends on the free memory there, so a boundary far from 23 to 30 layers is an extrapolation. The routing is one run of three questions asked three times. The replay ranks the boundaries, it does not time them, and 30 against 31 layers is below its resolution.
 
+- **The routed decode mode on the real export (runs 49132614346 with the mode, 49139956128 the same day without it, one GPU, the Provider's own arena; `explore-component-kernel-ir-and-device-routing` task 2.8).** The mode (`MAGNETAR_CUDA_ROUTED_DECODE=1` with `CUDA_MODULE_LOADING=EAGER`; Provider PR 86) queues each routed MoE layer on the stream without a read of the router's logits and lets a host thread serve what the arena misses. The three questions of the protocol, asked three times (the second and third appearances, six steps of 99 tokens each):
+
+| | the mode off (49139956128) | the mode on (49132614346) |
+|---|---|---|
+| decode step, median of the six | 76.5 ms | 62.5 ms |
+| decode step, range | 63 to 93 ms | 58 to 67 ms |
+| first token, median of the six | 2.21 s | 1.79 s |
+| experts missed a step, questions 1 / 2 / 3 | 304.9 / 261.9 / 388.6 | 294.8 / 268.0 / 329.1 |
+| read from the storage in the third appearance, questions 1 / 2 / 3 | 1,971 / 176 / 98 MB | 1 / 0 / 0 MB |
+
+  A first run of the mode off (49127222241, in fact the run that was meant to have the mode on: the workflow dropped `CUDA_MODULE_LOADING`, the Provider printed "routed decode mode is off" and the mode did not start) gave 81.5 ms and 2.41 s, with 235 to 2,665 MB read in the third appearance. The earlier runs of the same step without the mode (round 28) gave 70 to 74 ms with no read. The generated text of the three passes is the same in both runs (8 tokens).
+- **What it shows, and what it does not.** The step is about 14 ms shorter with the mode (18 %), against the 2.7 ms estimated before the run (the host's routing, 4 to 9 ms a step, and its launches are what the mode removes from the step; they are not printed in this mode, so the split is not measured). The miss counts are alike for questions 1 and 2 and 15 % lower for question 3, where the mode's different eviction (a layer with no miss does not refresh its experts' recency) may account for part of the gain. The reads from the storage do not match between the arms: the mode off read 98 to 1,971 MB where the mode on read none, and the container hit its memory limit 77 to 550 times against 0 to 19, so a share of the gain may come from the file cache of that run and not from the mode; against the earlier runs, which read nothing, the gain is 8 to 12 ms. The lookups counted are 1,131 a step in the mode on and 1,440 in the host path (the host does not see a layer with no miss), so the hit rates of the two are not comparable and are not given.
+- **Limits.** One run for each arm, one pod, one GPU. The two-GPU step, the one Strata's 40.2 ms is compared with, was not measured with the mode (each executor has its own server; its multi-GPU rig prints no server line). The mode needs `CUDA_MODULE_LOADING=EAGER` from the start of the process, and stays off by default.
+
 ## Risks / Trade-offs
 
 - **QSA and residual semantics.** They are defined by D7's pinned source, which is public and Apache-2.0. Fixtures come from running that source, never from Strata's binary engine.
