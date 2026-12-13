@@ -1,0 +1,101 @@
+## Context
+
+Stage A of [`explore-component-kernel-ir-and-device-routing`](../explore-component-kernel-ir-and-device-routing/design.md) (decisions D9 and D10, recorded on 2026-12-11 with the maintainer). It needs no spike and moves no performance number. It closes a safety gap that round 32 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md) hit, and it gives every later setting (tier size, reserve, layer split, CPU-lane share) one declared place.
+
+What the code does today (read on 2026-12-13, Provider checkout `6ab6604`, Magnetar `main` `f9331ede`):
+
+| Question | Answer | Where |
+| --- | --- | --- |
+| Who bounds pinned host memory? | The Runtime has a field, `max_pinned_host_bytes` (0 is unbounded, and the check only runs when it is above 0), and `allow_native_pinned_memory`. | `magnetar-graph/src/memory.rs`, `MemoryManagerConfig` |
+| Does the CUDA Provider draw from it? | No. It page-locks through `alloc_pinned` in the arena's ring slots and in the host tier, and through `cuMemHostAlloc` in the host signal. | `providers/cuda/src/kernels/{expert_arena,host_tier,host_signal}.rs` |
+| What caps a host tier? | 60 % of the smaller of `MemTotal` and the container's `memory.max`, for each tier. Each Device has its own cache and tier, and nothing sums them. | `host_tier.rs`, `safe_limit` and `share_of` |
+| How are the CUDA Provider's values set? | 28 distinct `MAGNETAR_*` names in its sources, test hooks excluded: 6 diagnostics (`EXPERT_TRACE`, `HOST_TIMINGS`, `NODE_EVENTS`, `SYNC_NODES`, `TRACE_MEMORY`, `STEP_CAPTURE_TRACE`) and 22 values to tune. Some have a process-global setter (`set_host_tier_mib`, `set_look_ahead`, `set_packed_matmul_max_rows`, `set_expert_seed`), some a builder on one cache (`with_arena_budget`, `with_host_tier`, `with_ring`); the variable is read where the value is used. | `prefill_options.rs`, `expert_tables.rs`, `expert_seed.rs` |
+| What is the pattern for a Runtime-owned decision? | The layer placement: the Runtime plans it, `ProviderExecutionApi::apply_layer_placement` hands it over before any weight is written, and a default method accepts "nothing to do". | `magnetar-provider-api/src/{layer_placement,provider_api}.rs` |
+| What does a Device budget cover? | Weights, KV, workspace, transient, transfer buffer, headroom. No host-memory class, no expert tier, no miss queue. | `magnetar-runtime/src/multi_device_placement.rs`, `DeviceMemoryBudget` |
+
+The Runtime's own `MAGNETAR_*` reads (13 distinct names in `magnetar-runtime`, test files and test hooks excluded, including `MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES`; `MAGNETAR_STEP_CAPTURE_TRACE` is also among the CUDA Provider's six diagnostics) are not migrated here. Task 1.3 inventories them to decide whether they belong to the same policy.
+
+## Goals / Non-Goals
+
+**Goals**
+
+- One declared, typed and bounded set of tuning values for a Provider, validated at load.
+- One Runtime-owned budget of pinned host memory, split across the Devices, that a Provider draws from and cannot exceed.
+- A refusal that names the exhausted class, where today the kernel kills the container.
+- The effective values and the quota in a run's report.
+
+**Non-Goals**
+
+- A new default value for any setting. A default moves only with a measurement and in its own change.
+- An optimizer of the values (D10). The bounds a value declares are what one would need; no proposer, canary or rollback is built here.
+- A choice of which quota of `operate-budgeted-weight-residency` D11 covers an expert tier (open question 1).
+- The CPU lane, the routed decode mode, kernel programs, and any move of code to a Component.
+
+## Decisions
+
+### P1. The Runtime computes the quota, and hands it over before the Provider pins anything
+
+The shape is that of `apply_layer_placement`: an additive method of the Provider API with a default that does nothing, called after the Provider's Devices are known and before any pinned allocation. A Provider that pins nothing keeps the default. Its name and exact signature are task 1.1's output, after reading `ProviderExecutionApi` and `production.rs`.
+
+The quota holds the node bound and one share for each Device. The Runtime validates it at load: each share is within the node bound, and the shares sum to no more than the bound.
+
+### P2. One bound counts three kinds of draw
+
+The arena's ring slots, the host tier and the host signal words are all page-locked and all count. The signal words are one small allocation for each routed server, that is one for each Device that runs the routed decode mode (`HostSignal::new` in `routed_server.rs`; a few tens of bytes of words, which the driver rounds up to a page). They are required for correctness, so they are reserved first and never refused; the tier is what gives way. Ring slots follow the arena's size and are refused before the tier is.
+
+### P3. The Provider allocates, enforces locally and reports; the Runtime checks the sum and sees the total
+
+Page-locking needs the Device's CUDA context, which the Provider holds. The leading option is therefore that the Provider keeps allocating, refuses locally anything beyond its share, and reports the pinned bytes it holds so that the Runtime's own accounting (`pinned_bytes`) includes them. The alternative is that the manager allocates on the Provider's behalf. Task 1.2 decides, and it must read how the manager's pinned placements are built before choosing.
+
+### P4. A value is declared, and its source is fixed
+
+Each tuning value has: a name; a type and a unit; a default; bounds; the Provider that owns it; and a class (size, count or switch). It is resolved in this order: explicit configuration; the legacy environment override with its present name and meaning; the default. A value outside its bounds, or of the wrong type, is rejected at load, and the error names the value and the source it came from.
+
+Diagnostics are not tuning values. They stay environment switches read where they are used, because they must not require a configuration to turn on.
+
+Where the explicit configuration is declared (a field of `RuntimeConfig`, a file, or the Component's manifest) is open question 3: `RuntimeConfig` carries a `MemoryManagerConfig` today, but production loading reads the environment.
+
+### P5. Defaults do not move, with one safety exception
+
+With no configuration, every value and every size equals today's. One thing changes on purpose. The 60 % share of `memory.max` that capped each tier becomes the node bound that the Devices' tiers share, instead of applying to each tier on its own. For one Device, nothing changes. For several, the sum of the tiers is capped by the same share that capped one tier before. A run that asked for more than that was at risk of being killed and no longer is.
+
+This does not say 60 % is right. Rounds 28 and 32 show that under 24 GiB the page cache is the host tier that works and that pinned memory beyond a small amount costs decode time. Changing the share, or the tier's default of zero, needs its own measurement.
+
+### P6. The effective values are in the report
+
+At load the Provider prints one line with the values in force and the quota it received (the expert arena already prints one line about its size). A run's report then says what ran. The measurement protocol has lacked this: the arena capacity and the tier of a run are read from other lines today, and the routed mode's environment from the workflow's input.
+
+### P7. An optimizer is not in this change
+
+D10 puts an optimizer after the configuration, as a proposer inside an envelope the configuration declares, admitted through the Runtime's qualification, canary, hysteresis and rollback. The bounds of P4 are that envelope. Whether `run-bounded-external-autotuning` covers policy values, or a change of its own does, stays open question 2 of that decision.
+
+## Boundaries with pending changes
+
+| Change | Overlap | Boundary |
+| --- | --- | --- |
+| `operate-budgeted-weight-residency` | D11 requires separate and total quotas for weights, KV, workspace, prefetch and captures, with admission and rejection. | This change defines the host-memory quota and the hand-off. Which D11 class an expert tier or a miss queue falls in is not decided here; whichever it is, the Provider draws from one quota. No textual conflict. |
+| `run-bounded-external-autotuning` | C06 and C08: campaigns outside the decode path for qualified kernel candidates. | Kernel candidates only. Policy values are outside it today. This change adds none of its machinery. |
+| `enforce-local-multigpu-and-expert-placement` | `MAGNETAR_LAYER_PLACEMENT` and `_SHARES`, Runtime-side. | The placement stays as it is and is the pattern. Moving the shares into the declared configuration is a later step. |
+| `serve-expert-popularity-from-components` | The rankings seed the arena; the tier and arena sizes come from the Provider. | Independent. The rankings choose what to hold; this change bounds how much memory holds it. |
+| `explore-component-kernel-ir-and-device-routing` | D9 and D10 are recorded there. | This is the change D9 and D10 name. |
+
+## Risks / Trade-offs
+
+- **A bound that is too tight costs decode time.** The page cache is the host tier that works under 24 GiB; the quota must leave it its part. The share is a setting, and no default is chosen here.
+- **Two sources of truth during migration.** The environment overrides and the declared values coexist. Each group of variables moves in its own step, with the same effective value before and after.
+- **A reserved signal must never be the thing that fails.** If a Device's share is smaller than its signal words (one page), loading fails with the exhausted class named, and no decode starts.
+- **The Runtime's `max_pinned_host_bytes` is 0 by default, which means unbounded.** Treating 0 as a bound of zero would change behavior. P5 keeps it, and the quota the Runtime computes is what bounds the Provider.
+- **A configuration that is easy to write wrongly.** Validation at load names the value and its source; there is no silent clamp.
+
+## What this design does not establish
+
+- Whether a bound on pinned memory changes any measured number. It is expected not to, since the defaults are kept, and one two-GPU run of the protocol checks it. It is one run on one pod.
+- The right node share. The 60 % is today's constant.
+- That the Provider's three allocation sites are the only ones that page-lock. Task 1.2 greps for the others (the CPU Provider, the loader).
+
+## Open Questions
+
+1. Which quota of `operate-budgeted-weight-residency` D11 covers an expert tier and a miss queue: prefetch, or a new class? (Shared with open question 7 of the exploration.)
+2. Does `run-bounded-external-autotuning` cover policy values with a model as an optional proposer, or does a change of its own? (D10; not needed before an optimizer exists.)
+3. Where is the explicit configuration declared: a `RuntimeConfig` field, a file read at load, or the Component's manifest?
+4. Does the Provider allocate and report (P3, leading), or does the manager allocate for it?
