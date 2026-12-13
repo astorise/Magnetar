@@ -205,6 +205,10 @@ pub fn project_row_table_tiles_reference_cpu(
             NodeValue::Host(transposed),
             Some(target),
         )?;
+        // This helper returns per-tile dispatch evidence through `visit` and
+        // has no graph observer. Do not retain events for every vocabulary
+        // tile when the caller uses the streaming API.
+        ctx.node_events.clear();
         let output = output.into_host(&ctx.provider);
         let provider_release = ctx
             .provider
