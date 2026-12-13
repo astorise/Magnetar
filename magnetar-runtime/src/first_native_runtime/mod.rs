@@ -81,6 +81,7 @@ mod decode_program;
 mod dispatch;
 pub use dispatch::{
     ReferenceRowProjection, project_row_table_range_reference_cpu, project_row_table_reference_cpu,
+    project_row_table_tiles_reference_cpu,
 };
 mod engine;
 mod executor;
