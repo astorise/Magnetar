@@ -131,6 +131,32 @@ fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
     );
     *mapping.fail_at.lock().unwrap() = None;
 
+    // Prefill projects each activation independently, even across a tile boundary.
+    mapping.reads.lock().unwrap().clear();
+    let prefill = HostTensor::new([2, 3], vec![1.0, 2.0, -1.0, 2.0, 0.0, 1.0]).unwrap();
+    let projected =
+        project_row_table_range_reference_cpu(&mut runtime, &prefill, &table, 2..67).unwrap();
+    assert_eq!(projected.logits.shape, [2, 65]);
+    let expected = (2..67)
+        .map(|row| row as f32 + 3.0)
+        .chain((2..67).map(|row| 2.0 * row as f32 - 1.0))
+        .collect::<Vec<_>>();
+    assert_eq!(projected.logits.data, expected);
+    assert_eq!(projected.dispatches.len(), 2);
+    assert_eq!(mapping.reads.lock().unwrap().len(), 65);
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
+
+    // The activation copy must also fit the temporary-element bound.
+    mapping.reads.lock().unwrap().clear();
+    let oversized = HostTensor::new([349_526, 3], vec![0.0; 349_526 * 3]).unwrap();
+    assert!(project_row_table_reference_cpu(&mut runtime, &oversized, &table).is_err());
+    assert!(mapping.reads.lock().unwrap().is_empty());
+
     let mut no_provider = Runtime::builder().build().unwrap();
     mapping.reads.lock().unwrap().clear();
     assert!(project_row_table_reference_cpu(&mut no_provider, &hidden, &table).is_err());
