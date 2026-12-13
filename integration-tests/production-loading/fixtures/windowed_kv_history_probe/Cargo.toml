@@ -10,4 +10,4 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-magnetar-component-api = { git = "https://github.com/astorise/magnetar-component-api", rev = "94b0fcae8a79663dc64681407fe2245bf5ebdcaf", features = ["v1_17"] }
+magnetar-component-api = { git = "https://github.com/astorise/magnetar-component-api", rev = "20bd1264af623f75f8546edb3c59e4c6372d2e51", features = ["v1_17"] }
