@@ -20,7 +20,9 @@ What it does, for each boundary of the sweep:
      (--reports), the warm rounds only. The defaults are the fit of run 49020636710 (12 steps, rms 0.62 ms).
 
 The routing is the trace's own, so the experts asked for do not depend on the split; a trace of the other split gives
-the second column of each sweep. The output ranks boundaries; it is not a timing. The cost fit has three parameters
+the second column of each sweep. --policy belady replays the optimum an offline policy could reach (decode admissions
+only), the ceiling of any cache policy at that capacity; --scale0 and --scale1 multiply each GPU's slots, to ask what
+more memory on a GPU would buy (the questions repeat, so extra capacity is favoured). The output ranks boundaries; it is not a timing. The cost fit has three parameters
 on six distinct configurations, and the slot line comes from two points, so a boundary far from the two used is an
 extrapolation. Only the questions' arenas are replayed: the trace's groups from the arena of the long prompts on are
 left out.
@@ -109,7 +111,17 @@ def arena_for(trace, gpu, lo, hi, lines):
     return {cls: int(total * n / whole) for cls, n in demand.items()}
 
 
-def run(trace, boundary, lines, questions, observed=False):
+def next_uses(groups):
+    """For each lookup in order, the position of the next lookup of the same matrix (what the optimal policy needs)."""
+    flat = [(cls, (table, expert)) for g in groups for (table, expert, cls, _hit) in g[3]]
+    last, out = {}, [0] * len(flat)
+    for i in range(len(flat) - 1, -1, -1):
+        out[i] = last.get(flat[i], 1 << 60)
+        last[flat[i]] = i
+    return out
+
+
+def run(trace, boundary, lines, questions, observed=False, policy="lru", scales=(1.0, 1.0)):
     """Per GPU: slots, decode misses a step (matrices), decode hit rate (%), prompt hit rate (%), agreement with the trace."""
     steps_of = lambda e: e["decode"] / 48
     long = [k for k, e in enumerate(trace.episodes) if e["decode"] >= LONG_STEPS * 48]
@@ -119,7 +131,9 @@ def run(trace, boundary, lines, questions, observed=False):
     for gpu, (lo, hi) in enumerate(((0, boundary), (boundary, trace.layers))):
         idx = [i for i, g in enumerate(trace.groups) if g[3] and lo <= trace.layer_of[g[3][0][0]] < hi]
         slots = trace.observed[gpu] if observed else arena_for(trace, gpu, lo, hi, lines)
-        per_group, _prompt, agree = replay.replay([trace.groups[i] for i in idx], [(slots, 0)], "lru", 1.5, 0.7, 1, {}, None)
+        slots = {c: max(1, round(n * scales[gpu])) for c, n in slots.items()}
+        sub = [trace.groups[i] for i in idx]
+        per_group, _prompt, agree = replay.replay(sub, [(slots, 0)], policy, 1.5, 0.7, 1, {}, next_uses(sub) if policy == "belady" else None)
         d_miss = d_all = p_miss = p_all = 0
         for gi, decode, n, hits in per_group:
             if trace.episode_of[idx[gi]] not in warm:
@@ -184,6 +198,9 @@ def main():
     ap.add_argument("--step", type=int, default=2)
     ap.add_argument("--questions", type=int, default=3, help="distinct questions: the first round of them is cold and left out")
     ap.add_argument("--layers", type=int, default=48)
+    ap.add_argument("--policy", choices=("lru", "belady"), default="lru", help="the arena's policy to replay (belady: the offline optimum)")
+    ap.add_argument("--scale0", type=float, default=1.0, help="multiplies GPU 0's slots")
+    ap.add_argument("--scale1", type=float, default=1.0, help="multiplies GPU 1's slots")
     args = ap.parse_args()
     a, b = Trace(args.trace_a, args.layers), Trace(args.trace_b, args.layers)
     lines = slot_lines(a, b)
@@ -208,7 +225,7 @@ def main():
         best = None
         rows = []
         for boundary in boundaries:
-            g0, g1 = run(t, boundary, lines, args.questions)
+            g0, g1 = run(t, boundary, lines, args.questions, policy=args.policy, scales=(args.scale0, args.scale1))
             step = f + a0 * g0["misses"] + a1 * g1["misses"]
             rows.append((boundary, g0, g1, step))
             best = step if best is None else min(best, step)
