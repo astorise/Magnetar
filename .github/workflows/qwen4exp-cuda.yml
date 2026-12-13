@@ -728,13 +728,14 @@ jobs:
           fi
       - name: Extra settings of this run
         # Read through the environment, never interpolated into the script: only
-        # `MAGNETAR_*` names are taken.
+        # `MAGNETAR_*` names are taken, and `CUDA_MODULE_LOADING=EAGER` (the routed decode
+        # mode needs the driver to load every kernel when CUDA starts).
         env:
           EXTRA_ENV: ${{ inputs.extra_env }}
         run: |
           for setting in $EXTRA_ENV; do
             case "$setting" in
-              MAGNETAR_[A-Z0-9_]*=[A-Za-z0-9_.,:/-]*)
+              MAGNETAR_[A-Z0-9_]*=[A-Za-z0-9_.,:/-]*|CUDA_MODULE_LOADING=EAGER)
                 echo "$setting" >> "$GITHUB_ENV"
                 echo "extra setting: $setting"
                 ;;
