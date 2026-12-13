@@ -14,8 +14,8 @@
 //! that is stuck: each thread's state, kernel wait channel and system call,
 //! how many CPU ticks it spent over a short gap (a thread that spins in the
 //! driver burns CPU, one blocked on a lock does not), the container's memory
-//! events and pressure, and the GPUs' utilization. It does not name the line
-//! of Rust a thread is in.
+//! events and pressure, the GPUs' utilization and, from the CUDA Provider, where each routed
+//! decode server and the executor's node are. It does not name the line of Rust a thread is in.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -238,6 +238,13 @@ fn stall_report(label: &str, silent: Duration, beats: u64) -> String {
             row.name,
             thread_file(&row.tid, "stack").replace('\n', " <- ")
         );
+    }
+    let routed = magnetar_provider_cuda::routed_debug_states();
+    if routed.is_empty() {
+        let _ = writeln!(text, "routed servers: none alive");
+    }
+    for (index, state) in routed.iter().enumerate() {
+        let _ = writeln!(text, "routed server {index}: {state}");
     }
     let _ = writeln!(
         text,
