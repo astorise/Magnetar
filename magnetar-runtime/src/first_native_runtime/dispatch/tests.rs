@@ -151,6 +151,12 @@ fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
         initial_bytes
     );
 
+    // The activation copy must also fit the temporary-element bound.
+    mapping.reads.lock().unwrap().clear();
+    let oversized = HostTensor::new([349_526, 3], vec![0.0; 349_526 * 3]).unwrap();
+    assert!(project_row_table_reference_cpu(&mut runtime, &oversized, &table).is_err());
+    assert!(mapping.reads.lock().unwrap().is_empty());
+
     let mut no_provider = Runtime::builder().build().unwrap();
     mapping.reads.lock().unwrap().clear();
     assert!(project_row_table_reference_cpu(&mut no_provider, &hidden, &table).is_err());

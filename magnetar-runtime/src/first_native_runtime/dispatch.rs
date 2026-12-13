@@ -18,6 +18,8 @@ pub struct ReferenceRowProjection {
 /// matmul dispatches. Only a tile is converted and transposed at a time; the
 /// entire table is never staged or transposed. The returned logits still
 /// occupy one f32 value per activation and vocabulary entry.
+/// The activation matrix and each temporary tile are limited to 1,048,576
+/// elements; the caller must split longer prefills into smaller batches.
 ///
 /// The caller must ensure the table describes the authorized output weight.
 /// A Reference CPU Provider must be registered with the Runtime. Temporary
@@ -51,6 +53,9 @@ pub fn project_row_table_range_reference_cpu(
         || rows > MAX_TILE_ELEMENTS
         || columns != table.columns()
         || columns > MAX_TILE_ELEMENTS
+        || rows
+            .checked_mul(columns)
+            .is_none_or(|elements| elements > MAX_TILE_ELEMENTS)
     {
         return Err(failed(format!(
             "row projection requires nonempty [rows, {}] activations within the tile limit",
