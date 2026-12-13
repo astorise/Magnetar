@@ -58,6 +58,48 @@ pub(super) fn weight_tensor_name_from_edge(edge_id: &str) -> Option<String> {
     edge_id.strip_prefix("weight.").map(str::to_string)
 }
 
+/// A mapped projection is not yet a graph operator: a plan for the full
+/// matrix does not authorize dispatches with tile-sized shapes. Detect this
+/// before any node is executed, rather than failing at the projection after
+/// earlier nodes have already run.
+fn reject_unbound_mapped_projections(
+    order: &[ExecutionNodeId],
+    graph: &ExecutionGraph,
+    weights: &BTreeMap<String, TensorResourceId>,
+    row_tables: &BTreeMap<String, RowTableHandle>,
+    initial: &BTreeMap<TensorEdgeId, HostTensor>,
+    resident: &BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
+) -> Result<(), InferenceApiError> {
+    for node in order.iter().filter_map(|id| graph.nodes.get(id)) {
+        if node.operator.name() != "matmul" {
+            continue;
+        }
+        let Some(edge) = node.inputs.get(1) else {
+            continue;
+        };
+        let Some(name) = weight_tensor_name_from_edge(edge.as_str()) else {
+            continue;
+        };
+        if row_tables.contains_key(&name)
+            && !weights.contains_key(&name)
+            && !initial.contains_key(edge)
+            && !resident.contains_key(edge)
+            && !graph
+                .nodes
+                .values()
+                .any(|producer| producer.outputs.contains(edge))
+        {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: format!(
+                    "graph node '{}' cannot execute mapped row-table projection '{name}' through its prepared plan",
+                    node.id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Resolves a graph weight edge to its tensor value by looking up its
 /// canonical name in `weight_bindings` (the active Model Instance's
 /// Runtime-owned weight resource bindings -- see `bind_qwen_fixture_weights`)
@@ -2022,6 +2064,14 @@ pub(super) fn execute_first_native_graph_nodes(
     mut written_resources: Option<&mut Vec<TensorResourceId>>,
 ) -> Result<FirstNativeGraphNodesOutput, InferenceApiError> {
     let graph = fingerprinted.graph();
+    reject_unbound_mapped_projections(
+        order,
+        graph,
+        weight_bindings,
+        row_tables,
+        &initial_bindings,
+        &resident_bindings,
+    )?;
     // Recurrent state inputs read the KV cache's state: pending in this
     // attempt, else committed, else zeros (`support-qwen38-flash-next`).
     let recurrent = super::recurrent_state::recurrent_bindings(graph)?;
