@@ -1436,6 +1436,10 @@ fn strata_protocol(
                 );
             }
         }
+        let routed = (rig.routed)();
+        if !routed.is_empty() {
+            let _ = writeln!(report, "  {title}: {routed}");
+        }
         write_kernel_timings(report, &(rig.timings)(), pass.steps.len());
         write_report(report);
     }
@@ -1559,6 +1563,10 @@ struct CudaRig {
     /// line of the report, what it admitted or why it admitted nothing, and whether the seed was
     /// applied (it admitted at least one pair).
     seed: Box<dyn Fn() -> Vec<(String, bool)>>,
+    /// What the routed-decode server has done since the process started, as one line, or an
+    /// empty string when the mode is not running (it is off unless `MAGNETAR_CUDA_ROUTED_DECODE=1`
+    /// and `CUDA_MODULE_LOADING=EAGER` are set; one GPU only).
+    routed: Box<dyn Fn() -> String>,
 }
 
 /// What a seeding of one GPU's arena did, for the report, and whether it was applied: an error,
@@ -1630,6 +1638,7 @@ fn cuda_rig() -> Option<CudaRig> {
             }),
             stats: Box::new(move || stats.expert_cache_stats()),
             reset: Box::new(move || reset.reset_expert_cache_stats()),
+            routed: Box::new(String::new),
             timings: Box::new(move || timings.kernel_timings()),
             reset_timings: Box::new(move || reset_timings.reset_kernel_timings()),
             memory: Box::new(move || {
@@ -1655,7 +1664,8 @@ fn cuda_rig() -> Option<CudaRig> {
         return None;
     }
     let executor = provider.executor()?;
-    let (stats, reset, timings, seed, reset_timings) = (
+    let (stats, reset, timings, seed, reset_timings, routed) = (
+        executor.clone(),
         executor.clone(),
         executor.clone(),
         executor.clone(),
@@ -1668,6 +1678,14 @@ fn cuda_rig() -> Option<CudaRig> {
         seed: Box::new(move || vec![seed_line(seed.seed_expert_cache())]),
         stats: Box::new(move || vec![stats.expert_cache_stats()]),
         reset: Box::new(move || reset.reset_expert_cache_stats()),
+        routed: Box::new(move || {
+            routed.routed_server_stats().map_or_else(String::new, |stats| {
+                format!(
+                    "routed decode server since the start: {} layers queued, {} requests served, {} matrices loaded, {:.3} s serving",
+                    stats.layers, stats.requests, stats.matrices, stats.serve_seconds
+                )
+            })
+        }),
         timings: Box::new(move || vec![timings.kernel_timings()]),
         reset_timings: Box::new(move || reset_timings.reset_kernel_timings()),
         memory: Box::new(move || device_memory(&memory)),
