@@ -17,6 +17,36 @@ What the code does today (read on 2026-12-13, Provider checkout `6ab6604`, Magne
 
 The Runtime's own `MAGNETAR_*` reads (13 distinct names in `magnetar-runtime`, test files and test hooks excluded, including `MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES`; `MAGNETAR_STEP_CAPTURE_TRACE` is also among the CUDA Provider's six diagnostics) are not migrated here. Task 1.3 inventories them to decide whether they belong to the same policy.
 
+## Inventory (task 1.3, in part)
+
+Read from the code on 2026-12-13, one row for each name; five rows were re-checked against the source (the cache reserves, the host tier's shift, the prefill buckets, the multi-capture switch). Classes of the 28 names the CUDA Provider reads: 4 sizes, 3 counts, 3 modes, 11 switches, 1 path (the seed) and 6 diagnostics. The 13 names of the Runtime: 4 sizes, 1 list (the prefill buckets), 4 modes, 2 switches, 1 path and 1 diagnostic shared with the Provider. The values that migrate first (task 3.4) are the sizes, then the counts:
+
+| Value | Type and unit | Default when unset | Programmatic override |
+| --- | --- | --- | --- |
+| `MAGNETAR_CUDA_EXPERT_CACHE_BYTES` | bytes | free Device memory minus a reserve that depends on the reader (below) | `with_arena_budget`, `with_budget` |
+| `MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB` | MiB, shifted to bytes at the read | 0 (tier off) | `set_host_tier_mib` (MiB), `with_host_tier` (bytes) |
+| `MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS` | rows, must be above 0 | 64 | `set_packed_matmul_max_rows` |
+| `MAGNETAR_CUDA_ROUTED_STUCK_SECONDS` | seconds, must be above 0 | 120 | none; read on every call |
+| `MAGNETAR_CUDA_EXPERT_RING` | staging buffers | 64; below 16 is clamped to 16 | `with_ring` |
+| `MAGNETAR_CUDA_EXPERT_READERS` | threads | adaptive: 3 warm, 8 cold; `0` means 16 | none |
+| `MAGNETAR_CUDA_PROMPT_READERS` | threads, must be above 0 | 16 | `set_prefill_options` |
+| `MAGNETAR_KV_POOL_BYTES` | bytes | 1 GiB | none public |
+| `MAGNETAR_PREFILL_REPLAY_BYTES` | bytes | 1 GiB | none public |
+| `MAGNETAR_KV_EXACT_ROWS` | rows | 1024 | `KvPrecisions::with_exact_rows` |
+| `MAGNETAR_PREFILL_CHUNK` | tokens | 2048 | `set_prefill_chunk` |
+
+Whether `MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES` count host or Device bytes is not established; task 1.3 settles it before they join the quota.
+
+What the inventory shows, and what P4 has to settle:
+
+- **One name, two readers, different results.** `MAGNETAR_CUDA_EXPERT_CACHE_BYTES` is read by the arena (reserve `max(total/8, 1 GiB)`, or `max(total/5, 3 GiB)` under pressure) and by the cache's own budget (reserve `max(total/10, 2 GiB)`). A builder overrides only its own reader.
+- **Units differ.** The host tier's variable and setter are in MiB; its builder is in bytes.
+- **A parse failure is handled in three ways.** Most values fall back to the default silently, the KV precision values turn an invalid text into an error, and an unknown mode text (look-ahead, tensor cores, multi-GPU) becomes the default.
+- **The time of the read differs.** Some are read once at construction, some once for the process, some on every call. The precedence of P4 needs one rule for when a configured value takes effect.
+- **A comment contradicts the code.** The documentation of `ProductionLoadedModel::set_prefill_buckets` gives the default buckets as 16, 32, 64 and 128; the constant is 8, 16, 24, 32, 40, 48, 56, 64, 96 and 128.
+- **No class for a time limit.** `MAGNETAR_CUDA_ROUTED_STUCK_SECONDS` is a duration; the classes of P4 gain a duration, or it is a size with a unit.
+- **`MAGNETAR_STEP_CAPTURE_TRACE` is read by the Provider and by the Runtime.** A diagnostic stays in both; it is the one name two crates share.
+
 ## Goals / Non-Goals
 
 **Goals**

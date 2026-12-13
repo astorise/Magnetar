@@ -2,7 +2,7 @@
 
 - [ ] 1.1 Read `ProviderExecutionApi` (`magnetar-provider-api/src/provider_api.rs`), `apply_layer_placement` and the Runtime's `production.rs`, and fix in the design the name and signature of the additive hand-off method, the quota type, and where it is called relative to the first pinned allocation.
 - [ ] 1.2 Decide design P3 (the Provider allocates, enforces and reports, or the manager allocates for it): read how the manager builds its pinned placements, and grep every Provider and the loaders for page-locking calls other than the three of the CUDA Provider (`alloc_pinned` in `expert_arena.rs` and `host_tier.rs`, `cuMemHostAlloc` in `host_signal.rs`).
-- [ ] 1.3 Inventory the CUDA Provider's 22 tuning values and 6 diagnostics, and the Runtime's 13 names: type, unit, default, bounds, the code that reads each, and whether it sizes memory. Record the table in the design. Decide for each Runtime name whether it belongs to the policy.
+- [ ] 1.3 Inventory the CUDA Provider's 22 tuning values and 6 diagnostics, and the Runtime's 13 names: type, unit, default, bounds, the code that reads each, and whether it sizes memory. Record the table in the design. Decide for each Runtime name whether it belongs to the policy. Done in part (design, Inventory): classes, the sizes and counts, and the findings; left: the bounds of each value, the table of the switches and modes, whether the KV pool and the prefill replay bytes are host or Device, and the Runtime decisions.
 - [ ] 1.4 Decide where the explicit configuration is declared (design open question 3) and record it.
 
 ## 2. Runtime side
