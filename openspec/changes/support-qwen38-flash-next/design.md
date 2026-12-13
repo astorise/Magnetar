@@ -679,6 +679,28 @@ Three measurements made on the node after the memory limits of the pods were fix
 - **Against the step model.** At 30 misses a step the model of S1 gives 43 ms without a lane, and the run measured 46 to 48 ms: it under-predicts by 3 to 5 ms (one calibration scalar from one GPU, none for the second GPU's link). In the same table a lane with our kernels would gain about 3 ms at 35 misses if the window is 0.8 ms, and lose if it is 0.4 ms. The lane, which could not pay at 119 misses, is therefore worth measuring at 30; the window of S2 decides, and it is the next measurement.
 - **Limits.** One run (it repeats a second one on the same node, the same day, in the same job order, default then `5,3`), one pod. The questions are the same three asked three times, which favours a cache; the steps counted are 919 of them, 99 for each appearance. The boundary comes from the calls each GPU ran, not from a log line of the split.
 
+- **The split, replayed on each GPU offline (`tools/expert_split_study.py`, no GPU; the two traces and reports of run 49020636710).** The tool sizes each GPU's arena for any boundary: the slots of the line through the two real arenas (GPU 0 held 17,711 slots with 23 layers and 16,662 with 30, GPU 1 17,082 with 25 and 17,829 with 18), shared between the classes of matrices in proportion to the matrices the GPU hosts (this rule gives the four real arenas to one slot). It replays the LRU on each GPU's own layers over the second and third rounds of the three questions (with the real arenas the replay agrees with both traces on 100 % of the lookups), and prices the misses with a cost for each GPU fitted on the 12 warm steps of the two reports: a step takes 40.2 ms plus 0.086 ms for each matrix missed on GPU 0 and 0.190 ms for each missed on GPU 1 (rms 0.62 ms), that is 0.26 and 0.57 ms for an expert of three matrices. The routing is the default trace's; the `5,3` trace gives the same ranking, within 0.5 ms up to 32 layers on GPU 0 and 3.5 ms at 40.
+
+| layers on GPU 0 | arena slots, GPU 0 + GPU 1 | decode hits, GPU 0 / GPU 1 | experts missed a step, GPU 0 + GPU 1 | step in the model |
+|---|---|---|---|---|
+| 16 | 18,759 + 16,334 | 100.0 / 90.6 % | 0.0 + 30.1 | 57.4 ms |
+| 20 | 18,158 + 16,761 | 96.2 / 92.5 % | 7.5 + 21.0 | 54.1 ms |
+| 23 (default) | 17,708 + 17,080 | 94.8 / 94.0 % | 12.0 + 15.1 | 51.9 ms (measured 47 to 55) |
+| 26 | 17,259 + 17,401 | 93.3 / 95.4 % | 17.5 + 10.0 | 50.4 ms |
+| 28 | 16,960 + 17,615 | 92.4 / 96.4 % | 21.2 + 7.2 | 49.8 ms |
+| 29 | 16,810 + 17,720 | 91.9 / 97.1 % | 23.6 + 5.5 | 49.4 ms |
+| 30 (`5,3`) | 16,660 + 17,828 | 91.1 / 99.8 % | 26.7 + 0.3 | 47.2 ms (measured 46 to 48) |
+| 31 | 16,511 + 17,934 | 90.4 / 100.0 % | 29.9 + 0.0 | 47.9 ms |
+| 32 | 16,360 + 18,041 | 89.8 / 100.0 % | 32.6 + 0.0 | 48.6 ms |
+| 36 | 15,760 + 18,468 | 87.2 / 100.0 % | 46.0 + 0.0 | 52.1 ms |
+| 40 | 15,161 + 18,895 | 84.0 / 100.0 % | 64.2 + 0.0 | 56.8 ms |
+
+  *(An expert missed is a count of missed matrices over three, so the figures differ a little from the experts-with-any-miss of the table above, and they are the warm rounds only: the 3.5 missed experts of GPU 1 at `5,3` above include the cold first round, the warm rounds miss 0.3.)*
+- **What it shows.** Between 22 and 30 layers the total stays at 27 to 29 missed experts a step (27.3 at 22, 27.1 at the default, 28.4 at 28, 29.0 at 29, 26.9 at 30); what the boundary changes is where they land. A miss on GPU 1's x4 link costs 2.2 times one on GPU 0's x16 link, so each expert moved from GPU 1 to GPU 0 saves about 0.3 ms, until GPU 1 has none left to miss, which is the case at 30 layers (0.3 a step). Past that GPU 0's misses grow with its layers while its arena shrinks (about 150 slots a layer) and GPU 1 has nothing more to give: 32 layers gives 48.6 ms, 36 gives 52.1 and 40 gives 56.8. The lowest step is at 30 layers, the shares `5,3` the run measured (47.2 against 46 to 48), and 29 and 31 are 2.2 and 0.7 ms above it, the second within the cost model's error. **No other split of this node is worth a GPU job.**
+- **What is left on two GPUs.** The model's step with no miss at all is 40.2 ms (the all-hit steps measured 41 to 43 ms), which is Strata's step, so the 7 ms between `5,3` and Strata are the 26.7 experts GPU 0 misses a step at 0.26 ms each. Placement cannot remove them; the levers are the cost of serving a miss on GPU 0 (hiding it behind the GPU's work, or a CPU lane for part of it, whose window S2 has not measured) and the capacity of GPU 0's arena.
+- **Prompts.** The replay also gives the prompts' hit rates (GPU 0 / GPU 1: 79.8 / 72.9 % at the default, 51.8 / 99.4 % at 30 layers). They are not priced, because the first token has no cost fitted per GPU; the measured first tokens (0.99 to 1.34 s at the default, 0.94 to 1.05 s at `5,3`) go the same way as GPU 1's prompt hits.
+- **Limits.** The cost has three parameters and six distinct configurations (the default and `5,3`, three questions each): `5,3`, where GPU 1 misses nearly nothing, fixes the first coefficient, and the default's points, where the two GPUs' misses are correlated, the second. The slot line comes from two points and the arena of the pod depends on the free memory there, so a boundary far from 23 to 30 layers is an extrapolation. The routing is one run of three questions asked three times. The replay ranks the boundaries, it does not time them, and 30 against 31 layers is below its resolution.
+
 ## Risks / Trade-offs
 
 - **QSA and residual semantics.** They are defined by D7's pinned source, which is public and Apache-2.0. Fixtures come from running that source, never from Strata's binary engine.
