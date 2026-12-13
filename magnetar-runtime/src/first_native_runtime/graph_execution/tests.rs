@@ -150,14 +150,14 @@ fn mapped_token_embedding_matches_dense_graph_without_reading_the_table_whole() 
 }
 
 #[test]
-fn mapped_projection_is_rejected_before_any_graph_node_runs() {
+fn mapped_projection_checks_orientation_then_uses_prepared_graph() {
     let mapping = Arc::new(TokenEmbeddingMapping {
-        bytes: vec![0; 12],
+        bytes: (1..=6)
+            .flat_map(|x| (((x as f32).to_bits() >> 16) as u16).to_le_bytes())
+            .collect(),
         reads: std::sync::Mutex::new(Vec::new()),
     });
-    let table =
-        crate::RowTable::new_transposed_storage(mapping.clone(), 2, 3, crate::RowTableDType::Bf16)
-            .unwrap();
+    let table = crate::RowTable::new(mapping.clone(), 3, 2, crate::RowTableDType::Bf16).unwrap();
     let shape = |dims: &[u64]| f32_tensor_descriptor_from_shape(dims);
     let edge = |id: &str, dims: &[u64]| TensorEdge::new(TensorEdgeId::new(id), shape(dims));
     let node = |id: &str, op: &str| {
@@ -257,11 +257,89 @@ fn mapped_projection_is_rejected_before_any_graph_node_runs() {
     assert!(events.is_empty());
     assert!(mapping.reads.lock().unwrap().is_empty());
 
+    // A correctly shaped table beyond the staging bound is rejected without reading it.
+    #[derive(Debug)]
+    struct LargeMapping;
+    impl crate::MappedPayload for LargeMapping {
+        fn len(&self) -> u64 {
+            (MAX_MAPPED_PROJECTION_ELEMENTS + 2) * 2
+        }
+        fn read_at(&self, _: u64, _: &mut [u8]) -> Result<(), crate::ProductionIngestionError> {
+            panic!("oversized projection must not be read")
+        }
+        fn prefetch(&self, _: &[(u64, u64)]) {
+            panic!("oversized projection must not be prefetched")
+        }
+    }
+    let rows = MAX_MAPPED_PROJECTION_ELEMENTS / 2 + 1;
+    let large_table = crate::RowTable::new_transposed_storage(
+        Arc::new(LargeMapping),
+        2,
+        rows,
+        crate::RowTableDType::Bf16,
+    )
+    .unwrap();
+    let mut large_graph = graph.clone();
+    large_graph
+        .edges
+        .get_mut(&TensorEdgeId::new("weight.mapped_head"))
+        .unwrap()
+        .descriptor = shape(&[2, rows]);
+    let large_tables = BTreeMap::from([(
+        "mapped_head".into(),
+        crate::RowTableHandle(Arc::new(large_table)),
+    )]);
+    assert!(
+        plan_mapped_projections(
+            &[ExecutionNodeId::new("head")],
+            &large_graph,
+            &BTreeMap::new(),
+            &large_tables,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &plan
+        )
+        .is_err()
+    );
+
+    // The transposed table has the exact logical shape of the prepared node.
+    let table =
+        crate::RowTable::new_transposed_storage(mapping.clone(), 2, 3, crate::RowTableDType::Bf16)
+            .unwrap();
+    runtime
+        .model_instances_mut()
+        .instance_mut(&instance)
+        .unwrap()
+        .definition
+        .resource_bindings
+        .row_tables
+        .insert("mapped_head".into(), crate::RowTableHandle(Arc::new(table)));
+    let (_, mapped_outputs, _, _) = execute_first_native_graph(
+        &mut runtime,
+        &fixture,
+        &instance,
+        &KvCacheId::new("mapped-head").unwrap(),
+        &graph,
+        &mut plan,
+        bindings.clone(),
+        None,
+        Some(0),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        mapped_outputs[&TensorEdgeId::new("logits")].data,
+        vec![16.0, 36.0, 56.0]
+    );
+    assert!(provider.observations().len() > observations_before);
+    assert_eq!(*mapping.reads.lock().unwrap(), [(0, 4), (4, 4), (8, 4)]);
+    mapping.reads.lock().unwrap().clear();
+
     // An explicitly bound dense matrix remains a valid graph input.
     let mut dense = bindings;
     dense.insert(
         TensorEdgeId::new("weight.mapped_head"),
-        HostTensor::new([2, 3], vec![1.0; 6]).unwrap(),
+        HostTensor::new([2, 3], vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]).unwrap(),
     );
     let (_, outputs, _, _) = execute_first_native_graph(
         &mut runtime,
@@ -276,7 +354,10 @@ fn mapped_projection_is_rejected_before_any_graph_node_runs() {
         &mut Vec::new(),
     )
     .unwrap();
-    assert_eq!(outputs[&TensorEdgeId::new("logits")].data, vec![10.0; 3]);
+    assert_eq!(
+        outputs[&TensorEdgeId::new("logits")].data,
+        vec![16.0, 36.0, 56.0]
+    );
     assert!(mapping.reads.lock().unwrap().is_empty());
 }
 
