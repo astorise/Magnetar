@@ -73,7 +73,7 @@ The quota holds the node bound and one share for each Device. The Runtime valida
 
 ### P2. One bound counts three kinds of draw
 
-The arena's ring slots, the host tier and the host signal words are all page-locked and all count. The signal words are one small allocation for each routed server, that is one for each Device that runs the routed decode mode (`HostSignal::new` in `routed_server.rs`; a few tens of bytes of words, which the driver rounds up to a page). They are required for correctness, so they are reserved first and never refused; the tier is what gives way. Ring slots follow the arena's size and are refused before the tier is.
+The arena's ring slots, the host tier and the host signal words are all page-locked and all count. The signal words are one small allocation for each routed server, that is one for each Device that runs the routed decode mode (`HostSignal::new` in `routed_server.rs`; a few tens of bytes of words, which the driver rounds up to a page). They are required for correctness, so they are reserved first and never refused; the tier is what gives way. The arena cannot work without its ring slots and the tier is optional, so under pressure the tier is cut or refused before a ring slot is.
 
 ### P3. The Provider allocates, enforces locally and reports; the Runtime checks the sum and sees the total
 
