@@ -25,6 +25,10 @@ Policies:
                (decode misses admitted, prompt not). It is the best that sequence allows for the total
                misses, not a strict bound on the decode hit rate alone: an objective of decode lookups
                only could keep a matrix an imminent prompt does not need, and beat it there.
+  belady-decode the oracle of the decode lookups alone: its next use is the next decode lookup of the matrix, and a
+               prompt's misses may be admitted (the prompt loads the matrix anyway) when a decode lookup
+               needs it sooner than the victim's. It is the bound on the decode hit rate that any policy
+               working from this sequence, a ranking or a seed included, has to respect.
 """
 import argparse
 import heapq
@@ -189,7 +193,7 @@ def replay(groups, arenas, policy, margin, decay, seed, popularity, nexts, seeds
             if policy.startswith("usage") and decode_groups % (48 * 4) == 0:
                 for key in usage:
                     usage[key] *= decay
-        admit_on_miss = decode or policy in ("lru", "lru-profile", "usage-all")
+        admit_on_miss = decode or policy in ("lru", "lru-profile", "usage-all", "belady-decode")
         hits = 0
         for (t, e, c, real_hit) in lookups:
             key = (t, e)
@@ -197,7 +201,7 @@ def replay(groups, arenas, policy, margin, decay, seed, popularity, nexts, seeds
             if policy.startswith("usage") and (decode or policy == "usage-all"):
                 usage[key] += 1
             hit = key in arena.lru
-            if policy == "belady":
+            if policy in ("belady", "belady-decode"):
                 nxt = nexts[pos]
                 if hit:
                     next_of[(c, key)] = nxt
@@ -214,11 +218,11 @@ def replay(groups, arenas, policy, margin, decay, seed, popularity, nexts, seeds
                 continue
             if not arena.full():
                 arena.add(key, now)
-                if policy == "belady":
+                if policy in ("belady", "belady-decode"):
                     next_of[(c, key)] = nexts[pos - 1]
                     heapq.heappush(heaps[c], (-nexts[pos - 1], key))
                 continue
-            if policy == "belady":
+            if policy in ("belady", "belady-decode"):
                 heap = heaps[c]
                 skipped = []
                 victim = None
@@ -295,9 +299,11 @@ def main():
           f"slots {arenas[0][0] if arenas else {}}", file=sys.stderr)
     popularity = defaultdict(int)
     flat = []
+    is_decode = []
     for decode, ahead, now, lookups in groups:
         for (t, e, c, hit) in lookups:
             flat.append((c, (t, e)))
+            is_decode.append(decode)
             if decode:
                 popularity[(t, e, c)] += 1
     last = {}
@@ -306,9 +312,17 @@ def main():
     for i in range(len(flat) - 1, -1, -1):
         nexts[i] = last.get(flat[i], INF)
         last[flat[i]] = i
+    # the next use of a matrix as a decode lookup, whatever kind of lookup asks now
+    last = {}
+    nexts_decode = [0] * len(flat)
+    for i in range(len(flat) - 1, -1, -1):
+        nexts_decode[i] = last.get(flat[i], INF)
+        if is_decode[i]:
+            last[flat[i]] = i
     results = {}
     for policy in args.policies.split(","):
-        results[policy] = replay(groups, arenas, policy, args.margin, args.decay, args.seed, popularity, nexts, seeds)
+        results[policy] = replay(groups, arenas, policy, args.margin, args.decay, args.seed, popularity,
+                                  nexts_decode if policy == "belady-decode" else nexts, seeds)
     if "lru" in results:
         a = results["lru"][2]
         print(f"replay of the arena's own policy finds the real hit/miss of {a[1]} of {a[0]} lookups "

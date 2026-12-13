@@ -6,7 +6,7 @@ usage: expert_gpu_misses.py TRACE --boundary N [--layers 48]
 TRACE is a MAGNETAR_CUDA_EXPERT_TRACE file written by the two-GPU step (the workflow's `expert_trace` input):
 both GPUs' arenas write one file, and a lookup carries no arena, but a table's name carries its layer (`...layers.N.moe...` or `blk.N....`), and the
 layers split across the GPUs at a boundary: layers below N are the first GPU's, the others the second's. N is the
-split the run used (24 for the default of two equal GPUs, 30 for the shares 5,3); the run's report names it.
+split the run used (23 for the default of two equal GPUs, 30 for the shares 5,3); the run's report names it.
 
 For each GPU the tool prints the slots of its arena (the `S` lines of the file in blocks, one arena each), the
 hit rate of the matrices its decode steps asked for, and the experts a decode step misses (an expert is missed
