@@ -189,30 +189,134 @@ fn gpu_utilization() -> String {
     }
 }
 
-/// The text of the dump: every thread's state, wait channel and system call
-/// with the CPU ticks it spent over [`SAMPLE_GAP`], the container's memory
-/// events, and the GPUs.
+/// What a thread-stack capture needs from the C library (the harness is a test crate that links
+/// it already): a handler for `SIGUSR2` that records the stack of the thread it interrupts, and
+/// `tgkill` to ask each thread for it. Linux on x86-64 only; elsewhere the dump has no stacks.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod stacks {
+    use std::backtrace::Backtrace;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static CAPTURED: Mutex<Vec<(i64, Backtrace)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" {
+        fn signal(signal: i32, handler: usize) -> usize;
+        fn syscall(number: i64, ...) -> i64;
+        fn getpid() -> i32;
+    }
+    const SIGUSR2: i64 = 12;
+    const SYS_GETTID: i64 = 186;
+    const SYS_TGKILL: i64 = 234;
+
+    extern "C" fn capture(_signal: i32) {
+        // The frames only; the symbols are resolved when the text is formatted, outside.
+        let backtrace = Backtrace::force_capture();
+        // SAFETY: `gettid` takes no argument and cannot fail.
+        let tid = unsafe { syscall(SYS_GETTID) };
+        if let Ok(mut captured) = CAPTURED.try_lock() {
+            captured.push((tid, backtrace));
+        }
+    }
+
+    /// Asks each of `tids` for its stack and gives what came back within `wait`, formatted.
+    pub(super) fn of_threads(tids: &[i64], wait: Duration) -> Vec<(i64, String)> {
+        // SAFETY: installs a handler with the C signature `signal` expects.
+        unsafe { signal(SIGUSR2 as i32, capture as extern "C" fn(i32) as usize) };
+        if let Ok(mut captured) = CAPTURED.lock() {
+            captured.clear();
+        }
+        // SAFETY: `getpid` takes no argument and cannot fail.
+        let pid = i64::from(unsafe { getpid() });
+        for &tid in tids {
+            // SAFETY: a signal to a thread of this process; a thread that has ended is an error
+            // the call reports and nothing else.
+            unsafe { syscall(SYS_TGKILL, pid, tid, SIGUSR2) };
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            let seen = CAPTURED.lock().map_or(0, |captured| captured.len());
+            if seen >= tids.len() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let captured = CAPTURED
+            .lock()
+            .map(|mut captured| std::mem::take(&mut *captured))
+            .unwrap_or_default();
+        captured
+            .into_iter()
+            .map(|(tid, backtrace)| (tid, format!("{backtrace}")))
+            .collect()
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+mod stacks {
+    use std::time::Duration;
+
+    pub(super) fn of_threads(_tids: &[i64], _wait: Duration) -> Vec<(i64, String)> {
+        Vec::new()
+    }
+}
+
+/// Runs `ask` on a thread of its own and gives its answer, or `unanswered` if it has not come
+/// within `wait`: a driver call can wait for ever on a lock a stuck call holds, and the dump
+/// must go on without it.
+fn within<T: Send + 'static>(
+    wait: Duration,
+    unanswered: String,
+    ask: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(ask());
+    });
+    receiver.recv_timeout(wait).map_err(|_| unanswered)
+}
+
+/// A frame line worth keeping out of a stack that is mostly the runtime's own start-up.
+fn is_noise(line: &str) -> bool {
+    line.contains("std::sys::backtrace")
+        || line.contains("std::rt::")
+        || line.contains("core::ops::function")
+        || line.contains("std::thread::Builder")
+        || line.contains("__rust_begin_short_backtrace")
+        || line.contains("stall_watch::stacks")
+}
+
+/// The dump, section by section: each is printed as soon as it is read, since a later one can be
+/// the one that never answers. Every thread's state, wait channel and system call with the CPU
+/// ticks it spent over [`SAMPLE_GAP`], the routed servers' state, the container's memory events,
+/// the GPUs, and the stack of every thread that is not an idle reader of a pool.
 fn stall_report(label: &str, silent: Duration, beats: u64) -> String {
+    let mut text = String::new();
+    let mut section = |part: String| {
+        eprintln!("{part}");
+        text.push_str(&part);
+        text.push('\n');
+    };
     let before = thread_rows();
     std::thread::sleep(SAMPLE_GAP);
     let after = thread_rows();
-    let mut text = String::new();
+    let mut table = String::new();
     let _ = writeln!(
-        text,
+        table,
         "STALL: no progress for {} s while {label} ({beats} steps seen); pid {}",
         silent.as_secs(),
         std::process::id()
     );
     let _ = writeln!(
-        text,
+        table,
         "threads ({} s apart); ticks are 10 ms of CPU, state R running, S sleeping, D waiting on I/O:",
         SAMPLE_GAP.as_secs()
     );
     let _ = writeln!(
-        text,
+        table,
         "| tid | name | state | ticks in the gap | wait channel | system call |"
     );
-    let _ = writeln!(text, "| --- | --- | --- | ---: | --- | --- |");
+    let _ = writeln!(table, "| --- | --- | --- | ---: | --- | --- |");
     for row in &after {
         let gap = before
             .iter()
@@ -220,7 +324,7 @@ fn stall_report(label: &str, silent: Duration, beats: u64) -> String {
             .map_or(row.ticks, |earlier| row.ticks.saturating_sub(earlier.ticks));
         let syscall = thread_file(&row.tid, "syscall");
         let _ = writeln!(
-            text,
+            table,
             "| {} | {} | {} | {} | {} | {} |",
             row.tid,
             row.name,
@@ -230,65 +334,120 @@ fn stall_report(label: &str, silent: Duration, beats: u64) -> String {
             syscall.chars().take(48).collect::<String>()
         );
     }
-    for row in after.iter().filter(|row| row.state == 'D') {
-        let _ = writeln!(
-            text,
-            "kernel stack of {} ({}): {}",
-            row.tid,
-            row.name,
-            thread_file(&row.tid, "stack").replace('\n', " <- ")
-        );
+    section(table.trim_end().to_string());
+
+    let routed = within(
+        Duration::from_secs(10),
+        "(the Provider did not answer in 10 s)".to_string(),
+        magnetar_provider_cuda::routed_debug_states,
+    );
+    let mut servers = String::new();
+    match routed {
+        Ok(states) if states.is_empty() => servers.push_str("routed servers: none alive"),
+        Ok(states) => {
+            for (index, state) in states.iter().enumerate() {
+                let _ = writeln!(servers, "routed server {index}: {state}");
+            }
+        }
+        Err(note) => servers.push_str(&format!("routed servers: {note}")),
     }
-    let routed = magnetar_provider_cuda::routed_debug_states();
-    if routed.is_empty() {
-        let _ = writeln!(text, "routed servers: none alive");
-    }
-    for (index, state) in routed.iter().enumerate() {
-        let _ = writeln!(text, "routed server {index}: {state}");
-    }
+    section(servers.trim_end().to_string());
+
+    let mut container = String::new();
     let _ = writeln!(
-        text,
+        container,
         "memory.events: {}",
         read_or_note("/sys/fs/cgroup/memory.events").replace('\n', ", ")
     );
     let _ = writeln!(
-        text,
+        container,
         "memory.pressure: {}",
         read_or_note("/sys/fs/cgroup/memory.pressure").replace('\n', " | ")
     );
     let _ = writeln!(
-        text,
+        container,
         "io.pressure: {}",
         read_or_note("/sys/fs/cgroup/io.pressure").replace('\n', " | ")
     );
     let _ = writeln!(
-        text,
+        container,
         "cgroup.events: {}",
         read_or_note("/sys/fs/cgroup/cgroup.events").replace('\n', ", ")
     );
-    let _ = writeln!(
-        text,
+    let _ = write!(
+        container,
         "GPUs (index, GPU %, memory %, MiB used, SM MHz): {}",
         gpu_utilization().replace('\n', " | ")
     );
+    section(container);
+
+    // One thread of each pool of idle readers is enough: they are all in the same place.
+    let mut seen_pools: Vec<String> = Vec::new();
+    let wanted: Vec<&ThreadRow> = after
+        .iter()
+        .filter(|row| {
+            let pool = ["magnetar-expert", "magnetar-gguf-r", "cuda0000"]
+                .iter()
+                .find(|prefix| row.name.starts_with(**prefix));
+            match pool {
+                Some(prefix) if seen_pools.iter().any(|seen| seen == prefix) => false,
+                Some(prefix) => {
+                    seen_pools.push((*prefix).to_string());
+                    true
+                }
+                None => row.name != "stall-watch",
+            }
+        })
+        .collect();
+    let tids: Vec<i64> = wanted
+        .iter()
+        .filter_map(|row| row.tid.parse::<i64>().ok())
+        .collect();
+    let names: std::collections::HashMap<i64, String> = wanted
+        .iter()
+        .filter_map(|row| Some((row.tid.parse::<i64>().ok()?, row.name.clone())))
+        .collect();
+    match within(
+        Duration::from_secs(60),
+        "(the stacks were not formatted in 60 s)".to_string(),
+        move || stacks::of_threads(&tids, Duration::from_secs(15)),
+    ) {
+        Ok(found) if found.is_empty() => {
+            section("stacks: no thread answered the signal".to_string());
+        }
+        Ok(mut found) => {
+            found.sort_by_key(|(tid, _)| *tid);
+            for (tid, stack) in found {
+                let name = names.get(&tid).map_or("?", String::as_str);
+                let frames: Vec<&str> = stack
+                    .lines()
+                    .filter(|line| !is_noise(line))
+                    .take(60)
+                    .collect();
+                section(format!("stack of {tid} ({name}):\n{}", frames.join("\n")));
+            }
+        }
+        Err(note) => section(format!("stacks: {note}")),
+    }
     text
 }
 
 /// Prints the dump, keeps a copy beside the report, and ends the process.
 fn report_and_exit(label: &str, silent: Duration, beats: u64) {
+    // Whatever in the dump waits for ever, the process ends: this timer is the first thing started.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(180));
+        eprintln!("STALL: the dump did not end in 180 s; the process is aborted");
+        std::process::abort();
+    });
     let text = stall_report(label, silent, beats);
-    eprintln!("{text}");
     if let Some(path) = std::env::var_os("MAGNETAR_QWEN4EXP_REPORT") {
         let mut copy = std::path::PathBuf::from(path).into_os_string();
         copy.push(".stall.txt");
         let _ = std::fs::write(copy, &text);
     }
-    // `exit` runs the CUDA driver's teardown, which can itself wait on the
-    // stuck work: give it a few seconds, then end the process outright.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(20));
-        std::process::abort();
-    });
+    // `exit` runs the CUDA driver's teardown, which can itself wait on the stuck work: the timer
+    // above ends the process if it does.
     std::process::exit(EXIT_CODE);
 }
 
@@ -374,6 +533,8 @@ mod tests {
         );
         assert!(text.contains("memory.events:"));
         assert!(text.contains("GPUs (index, GPU %, memory %, MiB used, SM MHz):"));
+        assert!(text.contains("routed servers: none alive"), "{text}");
+        assert!(text.contains("stack of "), "{text}");
         // The test thread running this very function is one of the rows.
         let own = std::thread::current();
         let name = own.name().unwrap_or_default();
