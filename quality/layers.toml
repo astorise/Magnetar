@@ -38,6 +38,7 @@ trace_id = "core"
 
 # Graph and memory.
 execution_graph = "graph"
+graph_passes = "graph"
 graph_fusion = "graph"
 memory = "graph"
 
