@@ -588,3 +588,48 @@ fn per_layer_value_row_widths_size_v_apart_from_k() {
         2 * (12 + 8) * 10 * 4
     );
 }
+
+/// A history is continued and reused only in the KV precisions it was
+/// written in (`quantize-kv-history` 1.3): K and V precisions are both part
+/// of the compatibility key, so `f32` never matches a quantized history, a
+/// K-only quantization never matches a V-only one, and an identical pair
+/// reuses.
+#[test]
+fn kv_cache_reuse_rejects_a_different_kv_precision() {
+    let f32_history = compatibility();
+    let mut k_tq4 = compatibility();
+    k_tq4.quantization_mode = Some("turboquant-kv:k=tq4,v=f32".into());
+    let mut v_tq4 = compatibility();
+    v_tq4.quantization_mode = Some("turboquant-kv:k=f32,v=tq4".into());
+    let mut both_tq4 = compatibility();
+    both_tq4.quantization_mode = Some("turboquant-kv:k=tq4,v=tq4".into());
+
+    assert_eq!(
+        f32_history.validate_reuse(&both_tq4),
+        Err(KvCacheError::CacheDTypeMismatch)
+    );
+    assert_eq!(
+        both_tq4.validate_reuse(&f32_history),
+        Err(KvCacheError::CacheDTypeMismatch)
+    );
+    assert_eq!(
+        k_tq4.validate_reuse(&v_tq4),
+        Err(KvCacheError::CacheDTypeMismatch)
+    );
+    assert_eq!(both_tq4.validate_reuse(&both_tq4.clone()), Ok(()));
+
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let mut created = cache(KvCacheScope::RuntimeCache);
+    created.policy.sharing = KvCacheSharingPolicy::AllowReadOnlySealed;
+    created.compatibility = both_tq4.clone();
+    let id = runtime.create_kv_cache(created).unwrap();
+    runtime.prefill_kv_cache_completed(&id, 3).unwrap();
+    runtime
+        .validate_kv_cache_reuse(&id, &both_tq4, None)
+        .unwrap();
+    assert!(
+        runtime
+            .validate_kv_cache_reuse(&id, &f32_history, None)
+            .is_err()
+    );
+}

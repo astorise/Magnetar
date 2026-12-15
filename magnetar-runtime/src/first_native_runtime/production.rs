@@ -1983,6 +1983,17 @@ impl ProductionLoadedModel {
         kv_bytes_per_token(&self.fixture.config, precisions)
     }
 
+    /// The tokens of KV history that fit `budget_bytes` at this model's
+    /// stored size per token (`quantize-kv-history` 1.4): the longest context
+    /// a KV budget admits in the precisions the stores use. `None` when a
+    /// token takes no KV bytes.
+    pub fn kv_context_tokens_within(&self, budget_bytes: u64) -> Option<u64> {
+        match self.kv_bytes_per_token() {
+            0 => None,
+            bytes_per_token => Some(budget_bytes / bytes_per_token),
+        }
+    }
+
     /// The precisions this model's KV stores use and why a requested one
     /// was not used, once a prefill resolved them.
     pub fn kv_precision_resolution(&self) -> Option<KvPrecisionResolution> {

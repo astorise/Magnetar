@@ -333,3 +333,43 @@ fn a_metric_with_too_few_samples_blocks_qualification_even_with_enough_runs() {
     )));
     assert!(!report.verdict.qualifies_production_performance);
 }
+
+/// The KV history a campaign ran with is reported in its JSON and Markdown
+/// summary (`quantize-kv-history` 1.4), and recording it leaves the manifest
+/// digest, the report's identity, unchanged. An unrecorded history is
+/// absent from the JSON, so reports written before it existed read back as
+/// they were.
+#[test]
+fn a_recorded_kv_history_is_reported_without_changing_the_manifest_digest() {
+    let plain = campaign(EvidenceClass::RealCheckpoint, 5).finish(hardware(), run_cell(), vec![]);
+    let mut recorded = campaign(EvidenceClass::RealCheckpoint, 5);
+    let kv = KvHistoryReport {
+        key_precision: "tq4".into(),
+        value_precision: "f32".into(),
+        exact_rows: 1024,
+        bytes_per_token: 1234,
+        kv_budget_bytes: 1 << 20,
+        longest_admitted_context_tokens: (1 << 20) / 1234,
+        fallbacks: vec!["V: tq4 requested, but the Provider does not advertise it".into()],
+    };
+    recorded.record_kv_history(kv.clone());
+    let report = recorded.finish(hardware(), run_cell(), vec![]);
+
+    assert_eq!(report.kv_history, Some(kv));
+    assert_eq!(report.manifest_digest, plain.manifest_digest);
+    assert!(report.manifest_digest_matches());
+    assert!(
+        report
+            .markdown_summary()
+            .contains("849 tokens admitted in a 1048576 byte budget"),
+        "{}",
+        report.markdown_summary()
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["kv_history"]["key_precision"], "tq4");
+    assert_eq!(json["kv_history"]["longest_admitted_context_tokens"], 849);
+    let plain_json = serde_json::to_value(&plain).unwrap();
+    assert!(plain_json.get("kv_history").is_none());
+    let read_back: CampaignReport = serde_json::from_value(plain_json).unwrap();
+    assert_eq!(read_back.kv_history, None);
+}

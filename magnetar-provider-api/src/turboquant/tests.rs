@@ -221,3 +221,42 @@ fn an_exact_head_keeps_its_rows_unchanged() {
             .map(|codes| codes + 2 * 64 * 4)
     );
 }
+
+/// The stored size of a TurboQuant store (`quantize-kv-history` 1.2) is the
+/// size of what the codec produces: every head of every row quantized and
+/// packed, its 4-byte norm with its packed codes, plus the rows an exact
+/// head keeps as `f32`. Admission uses [`KvStorePrecision::stored_bytes_with_head`],
+/// so a mismatch here is an admitted size the store does not occupy.
+#[test]
+fn stored_sizes_are_the_bytes_the_codec_packs() {
+    for precision in [KvStorePrecision::Tq4, KvStorePrecision::Tq3] {
+        let bits = precision.bits().unwrap();
+        for d in [8usize, 16, 64, 128] {
+            let heads = 2usize;
+            let width = d * heads;
+            let capacity = 5u64;
+            let signs = turboquant_signs(d as u64);
+            let codebook = turboquant_codebook(d as u64, bits);
+            for exact_rows in [0u64, 2, 9] {
+                let mut packed_bytes = 0u64;
+                for row in 0..capacity {
+                    for head in pseudo_random_row(width, row + 11).chunks(d) {
+                        let quantized = turboquant_quantize_head(head, &signs, &codebook);
+                        packed_bytes += 4 + turboquant_pack(&quantized.indices, bits).len() as u64;
+                    }
+                }
+                let exact_bytes = exact_rows.min(capacity) * width as u64 * 4;
+                assert_eq!(
+                    precision.stored_bytes_with_head(capacity, width as u64, d as u64, exact_rows),
+                    Some(packed_bytes + exact_bytes),
+                    "{precision:?}, head {d}, {exact_rows} exact rows"
+                );
+                assert_eq!(
+                    precision.head_row_bytes(d as u64) as usize * heads * capacity as usize,
+                    packed_bytes as usize,
+                    "{precision:?}, head {d}: one head row is its norm and codes"
+                );
+            }
+        }
+    }
+}

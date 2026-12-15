@@ -564,6 +564,26 @@ pub trait ProviderExecutionApi: Send + Sync {
         Ok(false)
     }
 
+    /// The bytes a KV store of `capacity` rows of `width` values in
+    /// `precision` takes, whole heads of `head_dimension` values, its first
+    /// `exact_rows` rows kept exact (`quantize-kv-history` 1.2). The Runtime
+    /// admits the store at this size before creating it with
+    /// [`Self::write_zeroed_kv_store_with_exact_head`], so it is the size the
+    /// Provider allocates. The default is the layout every Provider stores
+    /// ([`crate::KvStorePrecision::stored_bytes_with_head`]); a Provider whose
+    /// layout differs overrides it. `None` when the shape cannot be stored
+    /// in `precision`.
+    fn kv_store_stored_bytes(
+        &self,
+        precision: crate::KvStorePrecision,
+        capacity: u64,
+        width: u64,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Option<u64> {
+        precision.stored_bytes_with_head(capacity, width, head_dimension, exact_rows)
+    }
+
     /// The [`TensorValue`] counterpart to [`Self::write_tensor_admitted`]:
     /// admits `value`'s byte size (when it is [`TensorValue::Host`]; a
     /// Provider whose [`TensorValue::Opaque`] resources have their own
