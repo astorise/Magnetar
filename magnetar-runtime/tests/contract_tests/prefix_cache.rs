@@ -296,3 +296,34 @@ fn inference_api_prefix_cache_policy_covers_scope_sharing_ttl_budget_privacy_reu
     assert_eq!(policy.sharing, PrefixCacheSharingPolicy::SessionLocal);
     assert_eq!(policy.ttl_millis, Some(60_000));
 }
+
+/// A prefix written in one KV precision is not reused by a request in
+/// another (`quantize-kv-history` 1.3): the lookup is an incompatible hit
+/// naming the precision and reuses nothing, while the same precision reuses
+/// the entry.
+#[test]
+fn prefix_cache_does_not_reuse_a_prefix_across_kv_precisions() {
+    let quantized = Some("turboquant-kv:k=tq4,v=tq4".to_string());
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let kv = create_backing(&mut runtime);
+    let mut written = prefix_entry(&runtime, &kv);
+    written.compatibility.quantization_mode = quantized.clone();
+    runtime
+        .create_prefix_cache_entry(written, &PrefixCachePolicy::default())
+        .unwrap();
+
+    let mut same = lookup_request(&[1, 2, 3]);
+    same.compatibility.quantization_mode = quantized;
+    let reused = runtime.lookup_prefix_cache(&same);
+    assert_eq!(reused.kind, PrefixCacheMatchKind::ExactPrefixHit);
+    assert_eq!(reused.reusable_prefix_token_length, 3);
+
+    // The f32 request: the entry's history is quantized, so it is refused.
+    let refused = runtime.lookup_prefix_cache(&lookup_request(&[1, 2, 3]));
+    assert_eq!(refused.kind, PrefixCacheMatchKind::IncompatibleHit);
+    assert_eq!(
+        refused.error,
+        Some(PrefixCacheError::PrefixKvPrecisionMismatch)
+    );
+    assert_eq!(refused.reusable_prefix_token_length, 0);
+}

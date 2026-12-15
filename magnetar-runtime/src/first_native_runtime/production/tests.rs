@@ -170,6 +170,38 @@ fn turboquant_kv_stores_fall_back_to_f32_for_unsupported_head_widths() {
     assert_eq!(tq_tokens, f32_tokens);
 }
 
+/// A KV budget admits the context its model's stored bytes per token allow
+/// (`quantize-kv-history` 1.4): the budget over one token's K and V bytes at
+/// every layer, `f32` until a prefill resolves another precision.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_kv_budget_admits_the_context_its_stored_bytes_per_token_allow() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads");
+    let config = &model.fixture.config;
+    let f32_per_token: u64 = config
+        .kv_row_widths()
+        .into_iter()
+        .zip(config.kv_value_row_widths())
+        .filter_map(|(key, value)| key.zip(value))
+        .map(|(key, value)| (key + value) * 4)
+        .sum();
+    let per_token = model.kv_bytes_per_token();
+    assert_eq!(per_token, f32_per_token);
+    assert_eq!(
+        model.kv_context_tokens_within(per_token * 4096 + per_token - 1),
+        Some(4096)
+    );
+    assert_eq!(model.kv_context_tokens_within(per_token - 1), Some(0));
+    assert_eq!(model.kv_context_tokens_within(0), Some(0));
+}
+
 /// A production generation encodes a plain-text prompt with the
 /// tokenizer's special tokens (its beginning-of-sequence token); a chat
 /// prompt, whose template writes them, and token ids are used as they are

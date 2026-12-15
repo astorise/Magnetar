@@ -2,8 +2,8 @@
 
 - [ ] 1.1 KV precision policy: instance setting, request override, `MAGNETAR_KV_PRECISION` (K and V), resolution against Provider advertisements with recorded fallback, `f32` default.
 - [ ] 1.2 Memory Manager admission at the Provider-reported stored size; conformance test that admitted and allocated sizes match.
-- [ ] 1.3 Precision in KV layout metadata and the compatibility key; prefix reuse and resumed sessions reject a precision mismatch.
-- [ ] 1.4 Report the precision, bytes per token and longest admitted context in qualification outputs.
+- [x] 1.3 Precision in KV layout metadata and the compatibility key; prefix reuse and resumed sessions reject a precision mismatch.
+- [x] 1.4 Report the precision, bytes per token and longest admitted context in qualification outputs.
 
 ## 2. CUDA Provider: bf16
 

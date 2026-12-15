@@ -198,6 +198,10 @@ pub struct PrefixCacheCompatibility {
     pub template: Option<String>,
     pub position_encoding: Option<String>,
     pub attention_implementation: Option<String>,
+    /// The KV precision of the history the prefix was written in, named as
+    /// `KvCacheCompatibility::quantization_mode` names it
+    /// (`quantize-kv-history` 1.3); `None` for f32 history.
+    pub quantization_mode: Option<String>,
 }
 
 impl PrefixCacheCompatibility {
@@ -210,6 +214,7 @@ impl PrefixCacheCompatibility {
             template: None,
             position_encoding: None,
             attention_implementation: None,
+            quantization_mode: None,
         }
     }
 
@@ -230,6 +235,9 @@ impl PrefixCacheCompatibility {
         }
         if self.attention_implementation != requested.attention_implementation {
             return Err(PrefixCacheError::PrefixEntryIncompatible);
+        }
+        if self.quantization_mode != requested.quantization_mode {
+            return Err(PrefixCacheError::PrefixKvPrecisionMismatch);
         }
         Ok(())
     }
@@ -835,6 +843,7 @@ pub enum PrefixCacheError {
     PrefixTokenizerMismatch,
     PrefixTemplateMismatch,
     PrefixPositionMismatch,
+    PrefixKvPrecisionMismatch,
     PrefixPolicyDenied,
     PrefixSharingDenied,
     PrefixPrivacyDenied,
@@ -864,6 +873,7 @@ impl fmt::Display for PrefixCacheError {
             Self::PrefixTokenizerMismatch => "prefix tokenizer mismatch",
             Self::PrefixTemplateMismatch => "prefix template mismatch",
             Self::PrefixPositionMismatch => "prefix position mismatch",
+            Self::PrefixKvPrecisionMismatch => "prefix KV precision mismatch",
             Self::PrefixPolicyDenied => "prefix policy denied",
             Self::PrefixSharingDenied => "prefix sharing denied",
             Self::PrefixPrivacyDenied => "prefix privacy denied",
