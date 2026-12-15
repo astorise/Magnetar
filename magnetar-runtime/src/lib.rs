@@ -32,6 +32,7 @@ pub mod first_native_runtime;
 pub mod generation;
 pub use magnetar_engine::graph_builder_capability;
 pub use magnetar_graph::graph_fusion;
+pub use magnetar_graph::graph_passes;
 pub mod inference_api;
 pub use magnetar_kernel::kernel;
 pub use magnetar_kernel::kernel_artifact;

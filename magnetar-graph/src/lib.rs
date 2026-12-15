@@ -12,6 +12,7 @@ pub(crate) use magnetar_core::*;
 
 pub mod execution_graph;
 pub mod graph_fusion;
+pub mod graph_passes;
 pub mod memory;
 
 pub use execution_graph::*;

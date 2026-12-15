@@ -1252,6 +1252,8 @@ fn cached_graphs_reuse_prepared_plans_until_the_registry_changes() {
         .prepared_plans(&runtime, &instance, 2, &provider)
         .unwrap();
     assert_eq!(graphs.preparations(), 1);
+    // The cached copy validates against the registry on every reuse.
+    assert!(plan_bindings_current(runtime.kernel_registry(), &second));
     assert_eq!(first.prefill, second.prefill);
     assert_eq!(first.decode, second.decode);
     // The copy is what a fresh preparation returns.
@@ -1276,9 +1278,96 @@ fn cached_graphs_reuse_prepared_plans_until_the_registry_changes() {
         .prepared_plans(&runtime, &instance, 2, &provider)
         .unwrap();
     assert_eq!(graphs.preparations(), 2);
+    assert_eq!(graphs.invalidations(), 1);
     // Unchanged again: the new plans are reused.
     graphs
         .prepared_plans(&runtime, &instance, 2, &provider)
         .unwrap();
     assert_eq!(graphs.preparations(), 2);
+    assert_eq!(graphs.invalidations(), 1);
+}
+
+/// C02: a Model Instance mutation changes the cache key, so the cached plan
+/// is dropped and prepared again before anything runs with it.
+#[test]
+fn cached_plans_are_invalidated_by_a_model_instance_mutation() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = build_runtime_with_model_execution_engine(&fixture);
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graphs = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (1, 0));
+    runtime
+        .model_instances_mut()
+        .instance_mut(&instance)
+        .unwrap()
+        .record_mutation(crate::model_instance::ModelInstanceMutationKind::Reload);
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
+}
+
+/// C02: a cached binding that names a Prepared Kernel the registry does not
+/// have active is not reused, even though the key still matches. The plans
+/// are prepared again, and the corrected copy is reused afterwards.
+#[test]
+fn a_cached_binding_to_a_kernel_that_is_not_active_is_prepared_again() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = build_runtime_with_model_execution_engine(&fixture);
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graphs = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    {
+        let mut slot = graphs.plans.lock().unwrap();
+        let (_, plans) = slot.as_mut().expect("plans were cached");
+        let binding = plans
+            .decode
+            .node_bindings
+            .first_mut()
+            .expect("the decode plan binds at least one node");
+        binding.prepared_kernel =
+            Some(crate::kernel_artifact::PreparedKernelIdAllocator::default().allocate());
+        binding.prepared_kernel_generation =
+            Some(crate::kernel_artifact::PreparedKernelGeneration::new(1));
+    }
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
+}
+
+/// C02: the graph fingerprint separates graphs of different prompt lengths
+/// and is the same for graphs built the same way.
+#[test]
+fn graph_fingerprints_separate_prompt_lengths() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let two = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let two_again = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let three = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 3).expect("component graphs build"),
+    );
+    assert_eq!(two.fingerprint, two_again.fingerprint);
+    assert_ne!(two.fingerprint, three.fingerprint);
 }

@@ -278,3 +278,38 @@ fn row_parallel_matmuls_keep_their_addends_only_under_tensor_parallelism() {
         assert_eq!(fuse_matmul_residual(&fused).1, layers);
     }
 }
+
+/// The C03 graph gate publishes every fusion of the real Qwen graphs, in the
+/// order production applies them: each candidate passes
+/// `graph_passes::publish_rewrite` and fuses something. A rejection here
+/// would make production silently keep the unfused graph.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_graph_gate_publishes_every_fusion_of_the_real_qwen_graphs() {
+    let mut fixture = e2e_fixture().expect("fixture builds");
+    fixture.config.attention_bias = true;
+    let (graphs, _definition, _instance) =
+        crate::first_native_runtime::build_first_native_graphs_from_real_qwen_component(
+            &fixture, 3,
+        )
+        .expect("the real Qwen Component builds its graphs");
+    let catalog = crate::shared_initial_operator_catalog();
+    type Pass = Box<dyn Fn(&ExecutionGraph) -> (ExecutionGraph, usize)>;
+    let passes: Vec<(&str, Pass)> = vec![
+        (
+            "matmul-bias",
+            Box::new(|graph| fuse_matmul_bias(graph, is_weight)),
+        ),
+        ("matmul-residual", Box::new(fuse_matmul_residual)),
+        ("silu-mul", Box::new(fuse_silu_mul)),
+        ("gated-matmul", Box::new(fuse_gated_matmul)),
+    ];
+    for (phase, mut current) in [("prefill", graphs.prefill), ("decode", graphs.decode)] {
+        for (name, pass) in &passes {
+            let (candidate, count) = pass(&current);
+            assert!(count > 0, "{name} fuses nothing in the {phase} graph");
+            current = crate::graph_passes::publish_rewrite(&current, candidate, catalog)
+                .unwrap_or_else(|rejection| panic!("{name} in {phase} rejected: {rejection}"));
+        }
+    }
+}
