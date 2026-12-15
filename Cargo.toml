@@ -48,5 +48,6 @@ members = [
     "tools/release-publish",
     "tools/inference-qualification",
     "tools/layering-check",
+    "tools/cache-policy-sim",
 ]
 resolver = "2"
