@@ -124,6 +124,8 @@ row_table = "runtime"
 runtime = "runtime"
 sampling = "runtime"
 scheduler = "runtime"
+serving_loop = "runtime"
+serving_routing = "runtime"
 session = "runtime"
 tokenizer = "runtime"
 
