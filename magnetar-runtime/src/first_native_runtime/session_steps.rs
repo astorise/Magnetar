@@ -530,9 +530,15 @@ impl ProductionLoadedModel {
                 reason: error.to_string(),
             })?
             .prefill;
+        // A span at absolute row `start` writes `span_len` padded rows, and
+        // `start` can be any row up to the last prompt row: a one-row span is
+        // accepted and a shorter span is padded, so the furthest write ends at
+        // `prompt - 1 + span_len`. Rounding the prompt up to a multiple of the
+        // pass length does not cover it.
+        let furthest_padded_row = prompt.saturating_add(span_len).saturating_sub(1);
         let rows_needed = (session.request.input_token_ids.len() as u64)
             .saturating_add(session.request.max_new_tokens as u64)
-            .max(prompt.div_ceil(span_len) * span_len);
+            .max(furthest_padded_row);
         let kv_stores = self.execution_engine.prefill_kv_stores(
             &mut self.runtime,
             &session.request,

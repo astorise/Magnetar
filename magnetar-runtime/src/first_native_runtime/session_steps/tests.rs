@@ -263,6 +263,40 @@ fn span_prefill_matches_the_whole_prompt_tokens() {
     }
 }
 
+/// Spans shorter than the pass length are padded to it, so a short span late in
+/// the prompt writes padded rows past the prompt rounded up to the pass length.
+/// An 8-token prompt at pass length 4 in spans of 3, 3, 2 pads the last span to
+/// rows 6..10, one past the 9 rows the stores held. A one-row last span reaches
+/// furthest, so it is covered as well.
+#[test]
+fn short_spans_padded_past_the_rounded_prompt_match_whole_prompt_tokens() {
+    let mut model = loaded_model();
+    // "abcdef" tokenizes to the 8-token prompt of the example.
+    let prompt = "abcdef";
+    let tokens = prompt_tokens(&mut model, prompt);
+    assert_eq!(tokens.len(), 8, "the fixture prompt is 8 tokens");
+    let expected = step_tokens(&mut model, prompt, 1);
+    assert_eq!(expected, loop_tokens(&mut model, prompt, 1));
+
+    let span_sets: [&[u64]; 2] = [&[3, 3, 2], &[3, 3, 1, 1]];
+    for spans in span_sets {
+        let mut session = model
+            .begin_step_session(PromptInput::TokenIds(tokens.clone()), 1)
+            .expect("session begins");
+        session.set_span_length(4).expect("pass length is fixed");
+        let mut logits = None;
+        for (index, &rows) in spans.iter().enumerate() {
+            logits = model
+                .step_prefill_span(&mut session, rows)
+                .unwrap_or_else(|error| panic!("spans {spans:?}, span {index}: {error:?}"));
+            assert_eq!(logits.is_some(), index + 1 == spans.len());
+        }
+        let logits = logits.expect("the last span returns the prompt's logits");
+        let stepped = decode_greedily(&mut model, &mut session, logits, 1);
+        assert_eq!(stepped, expected, "spans {spans:?}");
+    }
+}
+
 /// A prefix whose tokens, scope or boundary do not match is a safe miss: the
 /// session is untouched and still prefills normally.
 #[test]

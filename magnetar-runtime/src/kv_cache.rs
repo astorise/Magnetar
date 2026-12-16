@@ -1139,11 +1139,12 @@ impl KvCacheManager {
         self.validate_reuse(source, requested, None)?;
 
         let parent = self.cache(source)?;
-        let (scope_kind, compatibility, policy, residency) = (
+        let (scope_kind, compatibility, policy, residency, session) = (
             parent.scope,
             parent.compatibility.clone(),
             parent.policy.clone(),
             parent.residency.clone(),
+            parent.session.clone(),
         );
         let mut layout = parent.layout.clone();
         let id = KvCacheId::runtime_issued(self.next_id);
@@ -1154,9 +1155,13 @@ impl KvCacheManager {
 
         layout.current_token_length = tokens;
         layout.position_end_exclusive = layout.position_start.saturating_add(u64::from(tokens));
+        // The fork keeps its source's session: session close and expiry find
+        // caches by `session`, so a fork without it would keep the shared
+        // pages leased after its session has ended.
         let mut cache = KvCache::new(id.clone(), scope_kind, compatibility, layout)
             .with_policy(policy)
             .with_residency(residency);
+        cache.session = session;
         cache.residency.memory_allocation = None;
         cache.lifecycle = if tokens == 0 {
             KvCacheLifecycleState::Empty

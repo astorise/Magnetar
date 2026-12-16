@@ -3919,3 +3919,89 @@ fn runtime_memory_quota_gates_instance_creation_and_is_off_by_default() {
     assert_eq!(quota.charged_of(&instance).unwrap(), residency);
     assert_eq!(quota.reserved_bytes(), residency);
 }
+
+/// A runtime whose MemoryManager holds at most `max_runtime_bytes`, with the
+/// creation fixture's trust registered.
+fn creation_runtime(max_runtime_bytes: Option<u64>, manifest: &ModelManifest) -> Runtime {
+    Runtime::builder()
+        .config(RuntimeConfig {
+            memory: MemoryManagerConfig {
+                max_runtime_bytes,
+                ..MemoryManagerConfig::default()
+            },
+            ..RuntimeConfig::default()
+        })
+        .register_provider(std::sync::Arc::new(ReferenceCpuProvider::new()))
+        .trust_store(ModelTrustStore::default().trust_digest(manifest.id.digest.value.clone()))
+        .build()
+        .unwrap()
+}
+
+fn load_creation_model(runtime: &mut Runtime, manifest: &ModelManifest) -> LoadedModelContext {
+    let mut coordinator = ModelLoadingCoordinator::new();
+    coordinator.register_architecture(sealed_creation_implementation());
+    let core = ModelLoadingRequest::new(ModelLoadingRequestId::new("load-1"), manifest.id.clone());
+    load_model(
+        &mut coordinator,
+        runtime,
+        ModelLoadingApiRequest::new(core),
+        manifest,
+    )
+    .unwrap()
+}
+
+/// With a budget that holds the model once, the load's own reservation has
+/// already taken it. Instance creation must count that reservation as the
+/// model's bytes, not demand a second model-sized allocation.
+#[test]
+fn quota_admission_counts_the_load_reservation_instead_of_a_second_copy() {
+    let manifest = sealed_creation_manifest();
+    let affinity = || ResourceAffinity::new(FallbackClass::Transparent);
+    let residency = load_creation_model(&mut creation_runtime(None, &manifest), &manifest)
+        .plan()
+        .expected_resident_bytes;
+
+    let mut runtime = creation_runtime(Some(residency), &manifest);
+    let loaded = load_creation_model(&mut runtime, &manifest);
+    runtime.enable_model_memory_quota(residency).unwrap();
+    let instance = runtime
+        .create_model_instance(&loaded, sealed_creation_implementation(), affinity())
+        .expect("the budget holds the model once, which is all creation needs");
+    let quota = runtime.model_memory_quota().unwrap();
+    assert_eq!(quota.charged_of(&instance).unwrap(), residency);
+}
+
+/// A budget below the model's residency still refuses: loading cannot reserve
+/// the model, and creation without a live reservation must fit on its own.
+#[test]
+fn quota_admission_still_refuses_a_model_that_exceeds_the_budget() {
+    let manifest = sealed_creation_manifest();
+    let affinity = || ResourceAffinity::new(FallbackClass::Transparent);
+    let residency = load_creation_model(&mut creation_runtime(None, &manifest), &manifest)
+        .plan()
+        .expected_resident_bytes;
+
+    let mut too_small = creation_runtime(Some(residency - 1), &manifest);
+    let core = ModelLoadingRequest::new(ModelLoadingRequestId::new("load-2"), manifest.id.clone());
+    let mut coordinator = ModelLoadingCoordinator::new();
+    coordinator.register_architecture(sealed_creation_implementation());
+    assert!(
+        load_model(
+            &mut coordinator,
+            &mut too_small,
+            ModelLoadingApiRequest::new(core),
+            &manifest,
+        )
+        .is_err(),
+        "the load reservation itself does not fit"
+    );
+
+    let mut loaded = load_creation_model(&mut creation_runtime(None, &manifest), &manifest);
+    loaded.allocation = None;
+    too_small.enable_model_memory_quota(residency).unwrap();
+    assert_eq!(
+        too_small.create_model_instance(&loaded, sealed_creation_implementation(), affinity()),
+        Err(ModelInstanceError::ModelInstanceMemoryPressure)
+    );
+    assert_eq!(too_small.model_memory_quota().unwrap().reserved_bytes(), 0);
+}

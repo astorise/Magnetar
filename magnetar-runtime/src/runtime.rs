@@ -683,7 +683,16 @@ impl Runtime {
         // With the quota enabled, the instance's residency must also fit the
         // MemoryManager right now. The ledger check happens inside
         // `create`, so a refusal from either leaves no instance behind.
-        if self.model_instances.memory_quota().is_some() && definition.usage.residency_bytes > 0 {
+        // The load's reservation is still live in this MemoryManager and
+        // already holds `covered` bytes of the model, so only the residency
+        // beyond it needs admission: a budget that fits the model once admits
+        // it, and a second model-sized allocation is not required.
+        let covered = loaded
+            .allocation
+            .as_ref()
+            .map_or(0, |allocation| allocation.request.size_bytes);
+        let uncovered = definition.usage.residency_bytes.saturating_sub(covered);
+        if self.model_instances.memory_quota().is_some() && uncovered > 0 {
             let (placement, owner) = match &loaded.allocation {
                 Some(allocation) => (
                     allocation.request.placement.clone(),
@@ -696,7 +705,7 @@ impl Runtime {
             };
             let request = MemoryAllocationRequest::new(
                 MemoryAllocationClass::ModelArtifact,
-                definition.usage.residency_bytes,
+                uncovered,
                 placement,
                 owner,
             );
