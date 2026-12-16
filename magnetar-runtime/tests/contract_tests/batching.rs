@@ -4,10 +4,10 @@ use magnetar_runtime::{
     CancellationMetadata, GenerationMemoryEstimate, GenerationModelReference, GenerationParameters,
     GenerationPriority, GenerationRequest, GenerationRequestId, GenerationTokenizerReference,
     KvCacheId, MemoryAdmissionDecision, MemoryAllocationClass, MemoryManagerConfig,
-    MemoryPlacement, ModelArtifactId, ModelArtifactKind, ModelDigest, ModelName, ModelRevision,
-    Runtime, RuntimeConfig, SpecialToken, SpecialTokenKind, StopConditions, StreamingMode,
-    TokenIdRange, TokenizerArtifactId, TokenizerFamily, TokenizerId, TokenizerMetadata,
-    TokenizerRevision,
+    MemoryPlacement, MemoryPressureLevel, ModelArtifactId, ModelArtifactKind, ModelDigest,
+    ModelName, ModelRevision, PrefixCacheEntryId, Runtime, RuntimeConfig, SpecialToken,
+    SpecialTokenKind, StopConditions, StreamingMode, TokenIdRange, TokenizerArtifactId,
+    TokenizerFamily, TokenizerId, TokenizerMetadata, TokenizerRevision,
 };
 
 fn model_reference(name: &str) -> GenerationModelReference {
@@ -299,4 +299,122 @@ fn scheduling_policy_limits_queue_and_reports_stable_errors() {
         .unwrap_err();
 
     assert_eq!(error.code(), BatchingErrorCode::QueueFull);
+}
+
+/// E07 positive case: a slot whose leading tokens are a validated Prefix Cache
+/// hit computes only the suffix in its prefill step. The avoided tokens are
+/// credited to the reuse ledger when that step is scheduled, and not again on
+/// later decode steps.
+#[test]
+fn prefix_reuse_prefill_computes_only_the_validated_suffix_and_reports_avoided_tokens() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let batch = runtime.create_continuous_batch(BatchingPolicy::default());
+    let request = generation_request("prefix-op-a", "batch-model", "batch-tokenizer");
+    let slot = runtime.admit_generation_to_batch(&batch, &request).unwrap();
+    let prompt_len = runtime
+        .batching()
+        .slot(&slot)
+        .unwrap()
+        .current_sequence_length;
+    assert_eq!(prompt_len, 3);
+
+    runtime
+        .batching_mut()
+        .apply_prefix_cache_hit(&slot, PrefixCacheEntryId::new("prefix-cache-7").unwrap(), 2)
+        .unwrap();
+
+    let prefill = runtime.schedule_batch_prefill(&batch, 8).unwrap();
+    assert_eq!(prefill.total_sequence_tokens, 1);
+    assert_eq!(prefill.avoided_prefill_tokens, 2);
+    assert_eq!(runtime.batching().prefix_reuse().hits_applied(), 1);
+    assert_eq!(
+        runtime.batching().prefix_reuse().avoided_prefill_tokens(),
+        2
+    );
+    assert_eq!(runtime.batching().prefix_reuse().denied_hits(), 0);
+
+    runtime
+        .batching_mut()
+        .transition_slot(&slot, BatchedOperationState::DecodePending)
+        .unwrap();
+    let decode = runtime.schedule_batch_decode(&batch, 8).unwrap();
+    assert_eq!(decode.total_sequence_tokens, 3);
+    assert_eq!(decode.avoided_prefill_tokens, 0);
+    assert_eq!(
+        runtime.batching().prefix_reuse().avoided_prefill_tokens(),
+        2
+    );
+}
+
+/// Without a hit, the prefill step computes the whole prompt and the savings
+/// ledger stays at zero.
+#[test]
+fn prefix_reuse_without_a_hit_schedules_full_prefill_and_no_savings() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let batch = runtime.create_continuous_batch(BatchingPolicy::default());
+    let request = generation_request("prefix-op-b", "batch-model", "batch-tokenizer");
+    let _slot = runtime.admit_generation_to_batch(&batch, &request).unwrap();
+
+    let prefill = runtime.schedule_batch_prefill(&batch, 8).unwrap();
+    assert_eq!(prefill.total_sequence_tokens, 3);
+    assert_eq!(prefill.avoided_prefill_tokens, 0);
+    assert_eq!(runtime.batching().prefix_reuse().hits_applied(), 0);
+    assert_eq!(
+        runtime.batching().prefix_reuse().avoided_prefill_tokens(),
+        0
+    );
+}
+
+/// Failure case: a hit whose boundary is empty or beyond the prompt, or that
+/// arrives under High memory pressure, is refused as a safe miss. The slot
+/// keeps no reuse state, the step runs a full prefill, and nothing is counted
+/// as saved.
+#[test]
+fn prefix_reuse_under_pressure_or_invalid_boundary_is_a_safe_miss() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let batch = runtime.create_continuous_batch(BatchingPolicy::default());
+    let request = generation_request("prefix-op-c", "batch-model", "batch-tokenizer");
+    let slot = runtime.admit_generation_to_batch(&batch, &request).unwrap();
+
+    let entry = || PrefixCacheEntryId::new("prefix-cache-8").unwrap();
+    assert_eq!(
+        runtime
+            .batching_mut()
+            .apply_prefix_cache_hit(&slot, entry(), 0),
+        Err(BatchingError::PrefixCacheReuseDenied)
+    );
+    assert_eq!(
+        runtime
+            .batching_mut()
+            .apply_prefix_cache_hit(&slot, entry(), 4),
+        Err(BatchingError::PrefixCacheReuseDenied)
+    );
+
+    runtime
+        .batching_mut()
+        .batch_mut(&batch)
+        .unwrap()
+        .memory_pressure = Some(MemoryPressureLevel::High);
+    assert_eq!(
+        runtime
+            .batching_mut()
+            .apply_prefix_cache_hit(&slot, entry(), 2),
+        Err(BatchingError::PrefixCacheReuseDenied)
+    );
+    assert_eq!(
+        runtime
+            .batching()
+            .slot(&slot)
+            .unwrap()
+            .prefix_reuse_boundary_tokens,
+        None
+    );
+
+    let prefill = runtime.schedule_batch_prefill(&batch, 8).unwrap();
+    assert_eq!(prefill.total_sequence_tokens, 3);
+    assert_eq!(prefill.avoided_prefill_tokens, 0);
+    let ledger = runtime.batching().prefix_reuse();
+    assert_eq!(ledger.denied_hits(), 3);
+    assert_eq!(ledger.hits_applied(), 0);
+    assert_eq!(ledger.avoided_prefill_tokens(), 0);
 }
