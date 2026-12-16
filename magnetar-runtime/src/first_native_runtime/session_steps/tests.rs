@@ -417,3 +417,46 @@ fn serving_loop_over_step_sessions_matches_the_generation_loop() {
         assert_eq!(served[&id], *expected, "{}", prompts[index]);
     }
 }
+
+/// Explicit KV-history inputs (the copy-history probe Component) advance the
+/// decode plan at every step: a session generating four tokens, so reaching
+/// several decode positions, picks the same tokens the generation loop picks
+/// (`generate_streaming_with_logits` on the same request).
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn history_input_step_session_matches_the_generation_loop_tokens() {
+    let (mut model, _, _) = copy_history_probe_model(false);
+    let prompt = || PromptInput::TokenIds(vec![1, 2, 3]);
+    let stop_conditions = || StopConditions {
+        eos: EosPolicy {
+            mode: EosMode::Ignore,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let expected = model
+        .generate_streaming_with_logits(
+            ProductionGenerationRequest {
+                prompt: prompt(),
+                parameters: GenerationParameters::greedy(),
+                stop_conditions: stop_conditions(),
+                max_new_tokens: Some(4),
+                max_generation_millis: None,
+            },
+            None,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+            &mut |_| {},
+        )
+        .expect("generation loop succeeds")
+        .result
+        .output
+        .generated_token_ids;
+    assert_eq!(expected.len(), 4, "loop stopped early");
+
+    let mut session = model
+        .begin_step_session(prompt(), 4)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut session).expect("prefill step");
+    let stepped = decode_greedily(&mut model, &mut session, logits, 4);
+    assert_eq!(stepped, expected);
+}

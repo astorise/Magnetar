@@ -706,7 +706,17 @@ impl KvPagePool {
             let slot = self.alloc.slots[tail.0 as usize];
             slot.owners > 1 || slot.fences > 0
         };
-        self.admit(usize::from(copy_tail))?;
+        // Dropped pages that no other owner or fence holds return to the free
+        // list as soon as they are dropped, so they count toward the one page
+        // the tail copy needs. Pages a fence pins only become free later.
+        let releasing = sequence.pages[keep..]
+            .iter()
+            .filter(|page| {
+                let slot = self.alloc.slots[page.0 as usize];
+                slot.owners == 1 && slot.fences == 0
+            })
+            .count();
+        self.admit_releasing(usize::from(copy_tail), releasing)?;
 
         let page_count = self.config.page_count;
         let config = self.config;
@@ -911,12 +921,20 @@ impl KvPagePool {
     }
 
     fn admit(&self, needed: usize) -> Result<(), KvPagePoolError> {
-        let free = self.alloc.free_count(self.config.page_count);
-        if needed <= free as usize {
+        self.admit_releasing(needed, 0)
+    }
+
+    /// [`Self::admit`] for a change that first drops `releasing` owner
+    /// references on pages no other holder keeps. Those pages are free for
+    /// the change, so they count as free here; the refusal reports them so.
+    fn admit_releasing(&self, needed: usize, releasing: usize) -> Result<(), KvPagePoolError> {
+        let free = self.alloc.free_count(self.config.page_count) as usize + releasing;
+        if needed <= free {
             return Ok(());
         }
         let pending_recycle = self.alloc.pending_recycle;
         let needed = saturating_u32(needed);
+        let free = saturating_u32(free);
         if needed as usize <= free as usize + pending_recycle as usize {
             Err(KvPagePoolError::AwaitingRecycle {
                 needed,

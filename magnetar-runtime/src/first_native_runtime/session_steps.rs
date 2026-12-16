@@ -318,6 +318,16 @@ impl ProductionLoadedModel {
         decode: bool,
     ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
         let engine = self.step_engine()?;
+        if decode {
+            // As the generation loop does before each decode, let the engine
+            // advance the decode plan to this step's history position.
+            engine.prepare_decode_step(
+                &mut self.runtime,
+                &session.request,
+                &session.committed,
+                &mut session.plans.decode,
+            )?;
+        }
         self.runtime.phase_ledger_mut().begin_step(kind);
         let result = if decode {
             engine.execute_generation_step(
