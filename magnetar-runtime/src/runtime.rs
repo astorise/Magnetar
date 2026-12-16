@@ -680,6 +680,42 @@ impl Runtime {
         }
         let definition =
             ModelInstanceDefinition::from_loaded_context(loaded, architecture, affinity);
+        // With the quota enabled, the instance's residency must also fit the
+        // MemoryManager right now. The ledger check happens inside
+        // `create`, so a refusal from either leaves no instance behind.
+        // The load's reservation, while it is still live in this MemoryManager,
+        // already holds `covered` bytes of the model, so only the residency
+        // beyond it needs admission: a budget that fits the model once admits
+        // it, and a second model-sized allocation is not required. A snapshot
+        // whose reservation was already released (by an earlier instance
+        // creation from the same context) covers nothing.
+        let covered = loaded
+            .allocation
+            .as_ref()
+            .filter(|allocation| self.memory.is_live_allocation(allocation.id))
+            .map_or(0, |allocation| allocation.request.size_bytes);
+        let uncovered = definition.usage.residency_bytes.saturating_sub(covered);
+        if self.model_instances.memory_quota().is_some() && uncovered > 0 {
+            let (placement, owner) = match &loaded.allocation {
+                Some(allocation) => (
+                    allocation.request.placement.clone(),
+                    allocation.request.owner.clone(),
+                ),
+                None => (
+                    MemoryPlacement::HostOrdinary,
+                    MemoryAllocationOwner::Runtime,
+                ),
+            };
+            let request = MemoryAllocationRequest::new(
+                MemoryAllocationClass::ModelArtifact,
+                uncovered,
+                placement,
+                owner,
+            );
+            if !self.memory.feasibility(&request).feasible {
+                return Err(ModelInstanceError::ModelInstanceMemoryPressure);
+            }
+        }
         let instance = self.model_instances.create(definition)?;
         // `loaded.allocation` is the whole-artifact-level Memory Manager
         // reservation `ModelLoadingCoordinator::load` admitted, proving
@@ -736,6 +772,74 @@ impl Runtime {
         instance: &ModelInstanceId,
     ) -> Result<(), ModelInstanceError> {
         self.model_instances.release_usage(instance)
+    }
+
+    /// Enables per-model memory quotas under a shared `budget_bytes`. Off by
+    /// default. Must be called before the first Model Instance is created.
+    pub fn enable_model_memory_quota(
+        &mut self,
+        budget_bytes: u64,
+    ) -> Result<(), crate::model_instance_quota::ModelInstanceQuotaError> {
+        self.model_instances.enable_memory_quota(budget_bytes)
+    }
+
+    /// The per-model quota ledger, when enabled.
+    pub fn model_memory_quota(
+        &self,
+    ) -> Option<&crate::model_instance_quota::ModelInstanceQuotaLedger> {
+        self.model_instances.memory_quota()
+    }
+
+    /// Enables a bounded adapter slot pool for a Model Instance.
+    pub fn enable_model_adapter_slots(
+        &mut self,
+        instance: &ModelInstanceId,
+        base: crate::adapter::AdapterBaseModelCompatibility,
+        config: crate::adapter_slots::AdapterSlotPoolConfig,
+    ) -> Result<(), crate::adapter_slots::AdapterSlotError> {
+        self.model_instances
+            .enable_adapter_slots(instance, base, config)
+    }
+
+    /// Attaches an adapter on a Model Instance's pool for `session`.
+    pub fn attach_model_adapter(
+        &mut self,
+        instance: &ModelInstanceId,
+        artifact: &crate::adapter::AdapterArtifact,
+        estimated_bytes: u64,
+        session: &InferenceSessionId,
+    ) -> Result<crate::adapter_slots::AdapterSlotLease, crate::adapter_slots::AdapterSlotError>
+    {
+        self.model_instances
+            .attach_adapter(instance, artifact, estimated_bytes, session)
+    }
+
+    /// Releases an adapter lease on a Model Instance's pool.
+    pub fn release_model_adapter_lease(
+        &mut self,
+        instance: &ModelInstanceId,
+        lease: crate::adapter_slots::AdapterLeaseId,
+    ) -> Result<(), crate::adapter_slots::AdapterSlotError> {
+        self.model_instances.release_adapter_lease(instance, lease)
+    }
+
+    /// Retires an idle adapter from a Model Instance's pool. The returned
+    /// invalidation names the adapter set whose dependent caches must go.
+    pub fn retire_model_adapter(
+        &mut self,
+        instance: &ModelInstanceId,
+        adapter: &crate::adapter::AdapterArtifactId,
+    ) -> Result<crate::adapter_slots::AdapterSetInvalidation, crate::adapter_slots::AdapterSlotError>
+    {
+        self.model_instances.retire_adapter(instance, adapter)
+    }
+
+    /// A Model Instance's adapter slot pool, when enabled.
+    pub fn model_adapter_slots(
+        &self,
+        instance: &ModelInstanceId,
+    ) -> Option<&crate::adapter_slots::AdapterSlotPool> {
+        self.model_instances.adapter_slots(instance)
     }
     pub fn unload_model_instance(
         &mut self,
@@ -918,6 +1022,12 @@ impl Runtime {
         self.kv_caches
             .validate_reuse(cache, compatibility, affinity)
     }
+    /// Checks, without changing state, that `tokens` more committed tokens
+    /// are admitted by the KV page ledger for `cache`.
+    pub fn kv_cache_can_append(&self, cache: &KvCacheId, tokens: u32) -> Result<(), KvCacheError> {
+        self.kv_caches.can_append_tokens(cache, tokens)
+    }
+
     pub fn prefill_kv_cache_completed(
         &mut self,
         cache: &KvCacheId,

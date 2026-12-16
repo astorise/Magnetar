@@ -3,14 +3,14 @@ use magnetar_runtime::{
     GenerationParameters, GenerationTokenizerReference, KvCache, KvCacheCompatibility,
     KvCacheError, KvCacheId, KvCacheLayoutMetadata, KvCacheLifecycleState, KvCacheObservationKind,
     KvCachePageMetadata, KvCachePolicy, KvCacheResidency, KvCacheRetentionPolicy, KvCacheScope,
-    KvCacheSharingPolicy, MemoryAllocationClass, MemoryAllocationState, MemoryManagerConfig,
-    MemoryPlacement, ModelArtifactId, ModelArtifactKind, ModelDigest, ModelInstanceId, ModelName,
-    ModelRevision, PrefixCacheBackingKvCache, PrefixCacheCompatibility, PrefixCacheEntry,
-    PrefixCacheEntryId, PrefixCacheFingerprint, PrefixCacheLifecycleState, PrefixCachePolicy,
-    PrefixCacheSharingPolicy, PrefixFingerprint, ProviderBinding, ResourceAffinity, Runtime,
-    RuntimeConfig, SessionCreationRequest, SessionMemoryBudget, SessionPolicy, SpecialToken,
-    SpecialTokenKind, TokenIdRange, TokenizerArtifactId, TokenizerFamily, TokenizerId,
-    TokenizerMetadata, TokenizerRevision,
+    KvCacheSharingPolicy, KvTenantId, MemoryAllocationClass, MemoryAllocationState,
+    MemoryManagerConfig, MemoryPlacement, ModelArtifactId, ModelArtifactKind, ModelDigest,
+    ModelInstanceId, ModelName, ModelRevision, PrefixCacheBackingKvCache, PrefixCacheCompatibility,
+    PrefixCacheEntry, PrefixCacheEntryId, PrefixCacheFingerprint, PrefixCacheLifecycleState,
+    PrefixCachePolicy, PrefixCacheSharingPolicy, PrefixFingerprint, ProviderBinding,
+    ResourceAffinity, Runtime, RuntimeConfig, SessionCreationRequest, SessionMemoryBudget,
+    SessionPolicy, SpecialToken, SpecialTokenKind, TokenIdRange, TokenizerArtifactId,
+    TokenizerFamily, TokenizerId, TokenizerMetadata, TokenizerRevision,
 };
 use std::collections::BTreeSet;
 
@@ -397,6 +397,86 @@ fn kv_cache_session_policy_can_release_or_retain_on_close() {
     );
 }
 
+/// A session-scoped source that releases with its session, forked for a
+/// tenant. Returns the source and its fork.
+fn session_source_with_fork(
+    runtime: &mut Runtime,
+    session: &magnetar_runtime::InferenceSessionId,
+) -> (KvCacheId, KvCacheId) {
+    let tenant = KvTenantId::new("tenant-a").unwrap();
+    let mut source = cache(KvCacheScope::Session).with_session(session.clone());
+    source.policy = KvCachePolicy {
+        retention: KvCacheRetentionPolicy::ReleaseOnSessionClose,
+        sharing: KvCacheSharingPolicy::AllowReadOnlySealed,
+        ..KvCachePolicy::default()
+    };
+    let source_id = runtime
+        .kv_caches_mut()
+        .create_for_tenant(&tenant, source)
+        .unwrap();
+    runtime.prefill_kv_cache_completed(&source_id, 3).unwrap();
+    let fork_id = runtime
+        .kv_caches_mut()
+        .fork_prefix(
+            &tenant,
+            &source_id,
+            &compatibility(),
+            magnetar_runtime::kv_page_pool::KvForkScope::SealedPrefix,
+        )
+        .unwrap();
+    (source_id, fork_id)
+}
+
+/// A fork of a session-scoped cache belongs to that session, so closing the
+/// session releases the fork and its shared pages with the source.
+#[test]
+fn closing_the_source_session_releases_its_prefix_fork() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let session = runtime
+        .create_inference_session(session_creation_request())
+        .unwrap();
+    let (source, fork) = session_source_with_fork(&mut runtime, &session);
+    assert_eq!(
+        runtime.kv_cache(&fork).unwrap().session,
+        Some(session.clone())
+    );
+
+    runtime.close_inference_session(&session).unwrap();
+
+    assert_eq!(
+        runtime.kv_cache(&source).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(
+        runtime.kv_cache(&fork).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(runtime.kv_caches().page_pool().stats().live_pages, 0);
+}
+
+/// Expiring the source session releases its fork too.
+#[test]
+fn expiring_the_source_session_releases_its_prefix_fork() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let mut request = session_creation_request();
+    request.policy.total_ttl_millis = Some(100);
+    request.created_at_millis = 1;
+    let session = runtime.create_inference_session(request).unwrap();
+    let (source, fork) = session_source_with_fork(&mut runtime, &session);
+
+    assert_eq!(runtime.expire_inference_sessions(200), vec![session]);
+
+    assert_eq!(
+        runtime.kv_cache(&source).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(
+        runtime.kv_cache(&fork).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(runtime.kv_caches().page_pool().stats().live_pages, 0);
+}
+
 #[test]
 fn kv_cache_releases_session_state_on_cancel() {
     let mut runtime = Runtime::initialize(RuntimeConfig::default());
@@ -586,5 +666,50 @@ fn per_layer_value_row_widths_size_v_apart_from_k() {
     assert_eq!(
         layered.estimated_storage_bytes().unwrap(),
         2 * (12 + 8) * 10 * 4
+    );
+}
+
+/// A history is continued and reused only in the KV precisions it was
+/// written in (`quantize-kv-history` 1.3): K and V precisions are both part
+/// of the compatibility key, so `f32` never matches a quantized history, a
+/// K-only quantization never matches a V-only one, and an identical pair
+/// reuses.
+#[test]
+fn kv_cache_reuse_rejects_a_different_kv_precision() {
+    let f32_history = compatibility();
+    let mut k_tq4 = compatibility();
+    k_tq4.quantization_mode = Some("turboquant-kv:k=tq4,v=f32".into());
+    let mut v_tq4 = compatibility();
+    v_tq4.quantization_mode = Some("turboquant-kv:k=f32,v=tq4".into());
+    let mut both_tq4 = compatibility();
+    both_tq4.quantization_mode = Some("turboquant-kv:k=tq4,v=tq4".into());
+
+    assert_eq!(
+        f32_history.validate_reuse(&both_tq4),
+        Err(KvCacheError::CacheDTypeMismatch)
+    );
+    assert_eq!(
+        both_tq4.validate_reuse(&f32_history),
+        Err(KvCacheError::CacheDTypeMismatch)
+    );
+    assert_eq!(
+        k_tq4.validate_reuse(&v_tq4),
+        Err(KvCacheError::CacheDTypeMismatch)
+    );
+    assert_eq!(both_tq4.validate_reuse(&both_tq4.clone()), Ok(()));
+
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let mut created = cache(KvCacheScope::RuntimeCache);
+    created.policy.sharing = KvCacheSharingPolicy::AllowReadOnlySealed;
+    created.compatibility = both_tq4.clone();
+    let id = runtime.create_kv_cache(created).unwrap();
+    runtime.prefill_kv_cache_completed(&id, 3).unwrap();
+    runtime
+        .validate_kv_cache_reuse(&id, &both_tq4, None)
+        .unwrap();
+    assert!(
+        runtime
+            .validate_kv_cache_reuse(&id, &f32_history, None)
+            .is_err()
     );
 }

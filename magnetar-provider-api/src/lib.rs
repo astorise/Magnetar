@@ -25,6 +25,7 @@ pub(crate) use magnetar_kernel::*;
 pub mod compute_support;
 pub mod execution;
 pub mod expert_table;
+pub mod kv_block_codec;
 pub mod layer_placement;
 pub mod operator_semantics;
 pub mod packed_weight;

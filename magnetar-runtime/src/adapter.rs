@@ -961,4 +961,4 @@ fn validate_target_module_name(value: &str) -> Result<(), AdapterError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

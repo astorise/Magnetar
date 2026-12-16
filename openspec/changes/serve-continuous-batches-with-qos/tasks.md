@@ -7,8 +7,8 @@
 ## 2. E01 Production continuous batching loop
 
 - [ ] 2.1 Implement E01: Runtime SHALL admit real production sessions into mixed decode steps with isolated KV, stop conditions, token commits and stream attribution through existing batching contracts.
-- [ ] 2.2 Add the positive conformance case: when requests enter and leave a running batch, verify each result matches its per-session reference and released slots are reused only after completion.
-- [ ] 2.3 Add the failure/isolation case: when one session cancels or errors during a submitted step, verify only its future work stops and other sessions retain their correct state and outputs.
+- [x] 2.2 Add the positive conformance case: when requests enter and leave a running batch, verify each result matches its per-session reference and released slots are reused only after completion.
+- [x] 2.3 Add the failure/isolation case: when one session cancels or errors during a submitted step, verify only its future work stops and other sessions retain their correct state and outputs.
 
 ## 3. E02 Fair chunked prefill
 
@@ -19,14 +19,14 @@
 ## 4. E05 Local cost aware request routing
 
 - [ ] 4.1 Implement E05: Runtime SHALL route locally among eligible Model Instances using context length, occupied KV, FLOP quota, pressure and TTFT/TPOT objectives after affinity and admission validation.
-- [ ] 4.2 Add the positive conformance case: when several compatible local execution candidates are available, verify routing records its costs and preserves session-affine placement unless movement is explicitly authorized.
-- [ ] 4.3 Add the failure/isolation case: when the lowest-cost candidate conflicts with active KV affinity, verify it is excluded rather than causing implicit session migration.
+- [x] 4.2 Add the positive conformance case: when several compatible local execution candidates are available, verify routing records its costs and preserves session-affine placement unless movement is explicitly authorized.
+- [x] 4.3 Add the failure/isolation case: when the lowest-cost candidate conflicts with active KV affinity, verify it is excluded rather than causing implicit session migration.
 
 ## 5. E06 Serving QoS and bounded streaming
 
 - [ ] 5.1 Implement E06: Serving SHALL enforce profile-defined priority, deadlines, fairness, starvation protection, backpressure, per-session cancellation and request budgets.
-- [ ] 5.2 Add the positive conformance case: when sessions at concurrency 1, 4, 16 or 32 run when capacity permits, verify tail latency, starvation and cancellation behavior are measured under the declared policy.
-- [ ] 5.3 Add the failure/isolation case: when a slow stream consumer or expired deadline exhausts its budget, verify bounded buffering and policy-driven cancellation protect other sessions and preserve completion safety.
+- [x] 5.2 Add the positive conformance case: when sessions at concurrency 1, 4, 16 or 32 run when capacity permits, verify tail latency, starvation and cancellation behavior are measured under the declared policy.
+- [x] 5.3 Add the failure/isolation case: when a slow stream consumer or expired deadline exhausts its budget, verify bounded buffering and policy-driven cancellation protect other sessions and preserve completion safety.
 
 ## 6. Qualification, rollout and documentation
 
@@ -37,3 +37,7 @@
 - [ ] 6.5 Check third-party licenses, SBOM, signatures/provenance and artifact reproducibility where native libraries or generated artifacts change.
 - [ ] 6.6 Verify targeted disable, safe fallback/Unsupported, pinned mode and generation rollback; document support limits, public architecture/API migration and measurements.
 - [ ] 6.7 Update the roadmap coverage/support matrix with evidence and actual maturity only after implementation gates pass; archive only completed scope.
+
+## Implementation status (runtime-side, Reference CPU)
+
+`serving_loop` now has an E02 prefill time budget (`ServingPolicy::prefill_time_budget_micros` over an estimated per-token cost, deterministic) and a driver (`drive_to_completion`, `serve_precomputed`, `ServingEntry`; default `Direct`). The loop is not yet driving real per-step generation: sessions are served from token sequences produced ahead of time on the Reference CPU, so the loop schedules delivery, backpressure and cancellation, not per-step compute. `serving_routing` is not wired (no production path selects among several local Model Instances). Tasks stay unticked: E01 and E02 are not yet driven by production generation, and the qualification items remain open.

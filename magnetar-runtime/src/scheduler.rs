@@ -10,6 +10,7 @@ pub use crate::execution::{
 };
 use crate::memory::*;
 use crate::observability::*;
+use crate::overlap_scheduling::{OverlapEvent, OverlapPipeline, StepId};
 pub use crate::provider_status::{
     ProviderExecutionDiagnostic, ProviderExecutionError, ProviderExecutionErrorCode,
     ProviderExecutionPhase, ScheduledOperationId, SchedulerErrorCode,
@@ -78,7 +79,26 @@ pub struct Scheduler {
     operations: BTreeMap<ScheduledOperationId, ScheduledOperation>,
     observations: Vec<RuntimeEvent>,
     next_order: u64,
+    overlap: Option<OverlapState>,
 }
+
+/// Overlap pipeline state. `prepared` and `in_flight` pair each pipeline step
+/// with the operation it carries.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct OverlapState {
+    pipeline: OverlapPipeline<ScheduledOperationId>,
+    prepared: Option<(StepId, ScheduledOperationId)>,
+    in_flight: Option<(StepId, ScheduledOperationId)>,
+}
+
+impl OverlapState {
+    fn blocks_submission(&self) -> bool {
+        self.pipeline.in_flight().is_some()
+            || self.pipeline.failure().is_some()
+            || self.pipeline.is_cancelled()
+    }
+}
+
 impl Scheduler {
     pub fn new(policy: SchedulingPolicy, capacity: usize) -> Self {
         Self {
@@ -87,6 +107,7 @@ impl Scheduler {
             operations: BTreeMap::new(),
             observations: Vec::new(),
             next_order: 0,
+            overlap: None,
         }
     }
     pub fn policy(&self) -> SchedulingPolicy {
@@ -100,6 +121,85 @@ impl Scheduler {
     }
     pub fn observations(&self) -> &[RuntimeEvent] {
         &self.observations
+    }
+    /// Enables overlap scheduling (E03). Off by default; with it off the
+    /// scheduler's behaviour is unchanged.
+    pub fn with_overlap_scheduling(mut self) -> Self {
+        self.overlap = Some(OverlapState::default());
+        self
+    }
+    pub fn overlap_scheduling_enabled(&self) -> bool {
+        self.overlap.is_some()
+    }
+    /// Whether a successor was prepared while its predecessor was in flight.
+    pub fn overlap_observed(&self) -> bool {
+        self.overlap
+            .as_ref()
+            .is_some_and(|overlap| overlap.pipeline.overlap_observed())
+    }
+    /// Overlap pipeline trace, when overlap scheduling is enabled.
+    pub fn overlap_events(&self) -> Option<&[OverlapEvent]> {
+        self.overlap
+            .as_ref()
+            .map(|overlap| overlap.pipeline.events())
+    }
+    /// Clears a fence raised by a failed completion. Returns `false` when
+    /// there was no failure to resolve.
+    pub fn resolve_overlap_failure(&mut self) -> bool {
+        self.overlap
+            .as_mut()
+            .is_some_and(|overlap| overlap.pipeline.resolve_failure().is_ok())
+    }
+    fn overlap_prepare(&mut self, id: ScheduledOperationId) -> Result<(), String> {
+        let overlap = self.overlap.as_mut().expect("overlap enabled");
+        if let Some((_, prepared)) = overlap.prepared {
+            if prepared == id {
+                return Ok(());
+            }
+            overlap.pipeline.discard_prepared();
+            overlap.prepared = None;
+        }
+        let step = overlap
+            .pipeline
+            .begin_prepare()
+            .map_err(|error| format!("{error:?}"))?;
+        overlap
+            .pipeline
+            .complete_prepare(step, id)
+            .map_err(|error| format!("{error:?}"))?;
+        overlap.prepared = Some((step, id));
+        Ok(())
+    }
+    fn overlap_discard_prepared(&mut self) {
+        if let Some(overlap) = self.overlap.as_mut() {
+            overlap.pipeline.discard_prepared();
+            overlap.prepared = None;
+        }
+    }
+    fn overlap_forget_prepared(&mut self, id: ScheduledOperationId) {
+        if let Some(overlap) = self.overlap.as_mut()
+            && overlap.prepared.is_some_and(|(_, prepared)| prepared == id)
+        {
+            overlap.pipeline.discard_prepared();
+            overlap.prepared = None;
+        }
+    }
+    fn overlap_complete(&mut self, id: ScheduledOperationId) {
+        if let Some(overlap) = self.overlap.as_mut()
+            && overlap.in_flight.is_some_and(|(_, current)| current == id)
+        {
+            let (step, _) = overlap.in_flight.take().expect("checked above");
+            let _ = overlap.pipeline.complete(step);
+        }
+    }
+    fn overlap_fail(&mut self, id: ScheduledOperationId) {
+        if let Some(overlap) = self.overlap.as_mut()
+            && overlap.in_flight.is_some_and(|(_, current)| current == id)
+        {
+            let (step, _) = overlap.in_flight.take().expect("checked above");
+            let _ = overlap.pipeline.fail(step);
+            overlap.prepared = None;
+        }
     }
     pub fn schedule(
         &mut self,
@@ -182,13 +282,77 @@ impl Scheduler {
         self.operations.insert(id, operation);
         Ok(id)
     }
+    /// Submits the next queued operation.
+    ///
+    /// Without overlap scheduling (the default) this submits the queue head
+    /// immediately. With [`Scheduler::with_overlap_scheduling`] enabled, the
+    /// head is prepared as an immutable generation, submission is withheld
+    /// until the previously submitted operation reaches its completion
+    /// barrier, and the following operation is prepared while the submitted
+    /// one is in flight. A failed completion fences further submissions until
+    /// [`Scheduler::resolve_overlap_failure`] is called.
     pub fn submit_next(
         &mut self,
         runtime: &Runtime,
     ) -> Result<Option<ScheduledOperationId>, SchedulerError> {
+        if self
+            .overlap
+            .as_ref()
+            .is_some_and(OverlapState::blocks_submission)
+        {
+            return Ok(None);
+        }
         let Some(id) = self.queue.pop_next() else {
             return Ok(None);
         };
+        if self.overlap.is_none() {
+            return self.submit_operation(runtime, id).map(Some);
+        }
+        self.submit_overlapped(runtime, id).map(Some)
+    }
+
+    fn submit_overlapped(
+        &mut self,
+        runtime: &Runtime,
+        id: ScheduledOperationId,
+    ) -> Result<ScheduledOperationId, SchedulerError> {
+        if let Err(reason) = self.overlap_prepare(id) {
+            self.queue.order.push_front(id);
+            return Err(SchedulerError::SubmissionFailed {
+                operation: id,
+                reason,
+            });
+        }
+        if let Err(error) = self.submit_operation(runtime, id) {
+            self.overlap_discard_prepared();
+            return Err(error);
+        }
+        let overlap = self.overlap.as_mut().expect("overlap enabled");
+        if let Err(error) = overlap.pipeline.submit() {
+            overlap.prepared = None;
+            return Err(SchedulerError::SubmissionFailed {
+                operation: id,
+                reason: format!("{error:?}"),
+            });
+        }
+        overlap.prepared = None;
+        let step = overlap
+            .pipeline
+            .in_flight()
+            .expect("submit marks a step in flight");
+        overlap.in_flight = Some((step, id));
+        // Overlap: prepare the successor's metadata while this step is in flight.
+        if let Some(next) = self.queue.order.front().copied() {
+            let _ = self.overlap_prepare(next);
+        }
+        Ok(id)
+    }
+
+    fn submit_operation(
+        &mut self,
+        runtime: &Runtime,
+        id: ScheduledOperationId,
+    ) -> Result<ScheduledOperationId, SchedulerError> {
         let provider = self
             .operations
             .get(&id)
@@ -270,7 +434,7 @@ impl Scheduler {
             .with_provider(operation.plan.provider.clone())
         };
         self.observations.push(started_event);
-        Ok(Some(id))
+        Ok(id)
     }
     pub fn complete(&mut self, id: ScheduledOperationId) -> Result<(), SchedulerError> {
         let event = {
@@ -302,6 +466,7 @@ impl Scheduler {
             .with_provider(operation.plan.provider.clone())
         };
         self.observations.push(event);
+        self.overlap_complete(id);
         Ok(())
     }
     pub fn fail(
@@ -345,6 +510,7 @@ impl Scheduler {
             .with_diagnostic_code(RuntimeDiagnosticCode::ExecutionFailed)
         };
         self.observations.push(event);
+        self.overlap_fail(id);
         Ok(())
     }
     pub fn cancel(&mut self, id: ScheduledOperationId) -> Result<(), SchedulerError> {
@@ -352,6 +518,7 @@ impl Scheduler {
         match state {
             SchedulingState::Accepted | SchedulingState::Queued | SchedulingState::Ready => {
                 self.queue.remove(id);
+                self.overlap_forget_prepared(id);
                 let event = {
                     let operation = self.operation_mut(id)?;
                     operation.state = SchedulingState::Cancelled;

@@ -723,6 +723,25 @@ pub(super) fn rope_banded_scaling_supported(runtime: &Runtime, provider: &Provid
     )
 }
 
+/// The `(kv-write, attention)` features a Provider advertises to create
+/// and read stores in `precision`; `None` for `f32`, which every Provider
+/// stores.
+pub(super) fn kv_precision_features(
+    precision: KvStorePrecision,
+) -> Option<(&'static str, &'static str)> {
+    use crate::operator::*;
+    match precision {
+        KvStorePrecision::F32 => None,
+        KvStorePrecision::Bf16 => Some((KV_WRITE_BF16_FEATURE, ATTENTION_BF16_KV_FEATURE)),
+        KvStorePrecision::Q8_0 => Some((KV_WRITE_Q8_0_FEATURE, ATTENTION_Q8_0_KV_FEATURE)),
+        KvStorePrecision::Q4_0 => Some((KV_WRITE_Q4_0_FEATURE, ATTENTION_Q4_0_KV_FEATURE)),
+        KvStorePrecision::Q2_0 => Some((KV_WRITE_Q2_0_FEATURE, ATTENTION_Q2_0_KV_FEATURE)),
+        KvStorePrecision::Tq4 | KvStorePrecision::Tq3 => {
+            Some((KV_WRITE_TURBOQUANT_FEATURE, ATTENTION_TURBOQUANT_KV_FEATURE))
+        }
+    }
+}
+
 /// Whether `provider` has an active `operator` Kernel and every one of them
 /// advertises `feature`: an attribute only some Kernels honour must not
 /// reach the others.
@@ -801,12 +820,71 @@ pub(crate) struct CachedGraphs {
     pub(crate) history_input: bool,
     pub(crate) prefill_memo: GraphExecutionMemo,
     pub(crate) decode_memo: GraphExecutionMemo,
+    /// Digest of the graphs' content (`graph_content_fingerprint`), taken
+    /// once when they were built. Part of every plan's cache key.
+    pub(super) fingerprint: u64,
     /// The Prepared Execution Plans last prepared for these graphs, with
-    /// what they were prepared against. A request whose key matches starts
-    /// from a copy instead of selecting a Kernel for every node again.
+    /// what they were prepared against: one plan generation, replaced as
+    /// soon as its key or its bindings stop matching. A request whose key
+    /// matches and whose bindings still validate starts from a copy instead
+    /// of selecting a Kernel for every node again.
     pub(super) plans: std::sync::Mutex<Option<(FirstNativePlanCacheKey, FirstNativePreparedPlans)>>,
     /// How many times `prepared_plans` had to prepare (tests).
     pub(super) preparations: std::sync::atomic::AtomicU64,
+    /// How many cached plan generations were dropped as stale (tests).
+    pub(super) invalidations: std::sync::atomic::AtomicU64,
+}
+
+/// A stable digest of a graph's content: operators, attributes, edges with
+/// their descriptors and cache metadata. Two graphs with the same digest
+/// are prepared identically. Computed once per graph build, not per request.
+pub(crate) fn graph_content_fingerprint(graphs: &FirstNativeComponentGraphs) -> u64 {
+    use std::hash::Hasher;
+    struct Digest(std::collections::hash_map::DefaultHasher);
+    impl std::fmt::Write for Digest {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0.write(text.as_bytes());
+            Ok(())
+        }
+    }
+    let mut digest = Digest(std::collections::hash_map::DefaultHasher::new());
+    std::fmt::Write::write_fmt(
+        &mut digest,
+        format_args!("{:?}|{:?}", graphs.prefill, graphs.decode),
+    )
+    .expect("hashing never fails");
+    digest.0.finish()
+}
+
+/// Whether every node binding of `plans` still names the Prepared Kernel
+/// the registry has active for it, at the same generation and Device. A
+/// binding without a Prepared Kernel has nothing to check.
+pub(crate) fn plan_bindings_current(
+    registry: &KernelRegistry,
+    plans: &FirstNativePreparedPlans,
+) -> bool {
+    [&plans.prefill, &plans.decode].into_iter().all(|plan| {
+        plan.node_bindings.iter().all(|binding| {
+            match (
+                &binding.prepared_kernel,
+                &binding.prepared_kernel_generation,
+            ) {
+                (None, None) => true,
+                (Some(id), Some(generation)) => registry
+                    .active_prepared_kernel(&binding.kernel)
+                    .is_some_and(|active| {
+                        &active.id == id
+                            && &active.generation == generation
+                            && active.provider == binding.provider
+                            && binding
+                                .device
+                                .as_ref()
+                                .is_none_or(|device| *device == active.device)
+                    }),
+                _ => false,
+            }
+        })
+    })
 }
 
 /// Everything a first-native plan preparation depends on besides its
@@ -818,6 +896,10 @@ pub(crate) struct FirstNativePlanCacheKey {
     pub(super) mutation_version: u64,
     pub(super) provider: ProviderBinding,
     pub(super) registry_revision: u64,
+    /// `CachedGraphs::fingerprint`: the graphs the plans were prepared for.
+    pub(super) graph_fingerprint: u64,
+    /// The prompt length the plans were prepared for.
+    pub(super) prompt_token_count: u64,
 }
 
 impl CachedGraphs {
@@ -826,6 +908,7 @@ impl CachedGraphs {
             || super::recurrent_state::has_recurrent_state(&graphs.decode);
         let history_input = super::kv_history_inputs::has_history_inputs(&graphs.prefill)
             || super::kv_history_inputs::has_history_inputs(&graphs.decode);
+        let fingerprint = graph_content_fingerprint(&graphs);
         Self {
             graphs,
             logits_row: false,
@@ -834,8 +917,10 @@ impl CachedGraphs {
             history_input,
             prefill_memo: GraphExecutionMemo::default(),
             decode_memo: GraphExecutionMemo::default(),
+            fingerprint,
             plans: std::sync::Mutex::new(None),
             preparations: std::sync::atomic::AtomicU64::new(0),
+            invalidations: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -857,11 +942,30 @@ impl CachedGraphs {
             mutation_version: status.status().mutation_version,
             provider: provider.clone(),
             registry_revision: runtime.kernel_registry().revision(),
+            graph_fingerprint: self.fingerprint,
+            prompt_token_count,
         };
-        if let Some((cached_key, plans)) = self.plans.lock().unwrap().as_ref()
-            && *cached_key == key
+        // Validated on every reuse: the key must match, and each cached
+        // binding must still name the active Prepared Kernel at its
+        // generation and Device. A generation that fails either check is
+        // dropped before anything is submitted, and the plans are prepared
+        // again below.
         {
-            return Ok(plans.clone());
+            let mut slot = self.plans.lock().unwrap();
+            match slot.as_ref() {
+                Some((cached_key, plans))
+                    if *cached_key == key
+                        && plan_bindings_current(runtime.kernel_registry(), plans) =>
+                {
+                    return Ok(plans.clone());
+                }
+                Some(_) => {
+                    *slot = None;
+                    self.invalidations
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                None => {}
+            }
         }
         let plans = prepare_first_native_execution_plans_serving(
             runtime,
@@ -884,6 +988,12 @@ impl CachedGraphs {
     #[cfg(test)]
     pub(crate) fn preparations(&self) -> u64 {
         self.preparations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidations(&self) -> u64 {
+        self.invalidations
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1113,12 +1223,24 @@ impl ComponentGraphCache {
                 Box::new(crate::graph_fusion::fuse_gated_matmul),
             ),
         ];
+        // Each rewrite is published only if the graph gate accepts it
+        // (`graph_passes::publish_rewrite`: valid, KV writes and aliasing
+        // unchanged, outputs kept). A rejected rewrite leaves the graph and
+        // its node count as they were.
+        let catalog = shared_initial_operator_catalog();
+        let gated = |graph: &ExecutionGraph, pass: &Pass<'_>| {
+            let (candidate, fused) = pass(graph);
+            match crate::graph_passes::publish_rewrite(graph, candidate, catalog) {
+                Ok(published) => (published, fused),
+                Err(_) => (graph.clone(), 0),
+            }
+        };
         for (operator, pass) in passes {
             if !provider_advertises_operator(runtime, &provider, operator) {
                 continue;
             }
-            let (prefill, prefill_fused) = pass(&graphs.prefill);
-            let (decode, decode_fused) = pass(&graphs.decode);
+            let (prefill, prefill_fused) = gated(&graphs.prefill, &pass);
+            let (decode, decode_fused) = gated(&graphs.decode, &pass);
             graphs.prefill = prefill;
             graphs.prefill_node_count -= prefill_fused;
             graphs.decode = decode;
@@ -1729,7 +1851,7 @@ impl E2eRuntimeModelExecutionEngine {
     /// capacity bucket for a bucketed prefill (`replay-bucketed-prefill`),
     /// stores of exactly `rows_needed` rows owned by the request otherwise,
     /// or when the pool cannot hold the set.
-    fn prefill_kv_stores(
+    pub(super) fn prefill_kv_stores(
         &self,
         runtime: &mut Runtime,
         request: &GenerationRequest,
@@ -1742,7 +1864,11 @@ impl E2eRuntimeModelExecutionEngine {
             .node_bindings
             .first()
             .map(|binding| binding.provider.clone());
-        let precisions = self.resolve_kv_precisions(runtime, provider.as_ref());
+        let (precisions, fallbacks) =
+            self.request_kv_precisions(runtime, request, provider.as_ref());
+        for fallback in &fallbacks {
+            eprintln!("[kv precision] request {}: {fallback}", request.request_id);
+        }
         let (set, capacity, dropped) = match (bucketed, provider) {
             (true, Some(provider)) => {
                 // Never past the model's context, when that holds the request.
@@ -1788,78 +1914,100 @@ impl E2eRuntimeModelExecutionEngine {
         runtime: &Runtime,
         provider: Option<&ProviderBinding>,
     ) -> KvPrecisions {
-        let head_dimensions = self.fixture.config.kv_head_dimensions();
         self.kv_pool.resolve_precisions(|requested| {
-            let mut fallbacks = Vec::new();
-            let mut resolve_role =
-                |role: &str, precision: KvStorePrecision, pick: fn(&(u64, u64)) -> u64| {
-                    if precision == KvStorePrecision::F32 {
-                        return KvStorePrecision::F32;
-                    }
-                    let advertised = provider.is_some_and(|provider| {
-                        provider_kernels_declare(
-                            runtime,
-                            provider,
-                            "kv-write",
-                            crate::operator::KV_WRITE_TURBOQUANT_FEATURE,
-                        ) && provider_kernels_declare(
-                            runtime,
-                            provider,
-                            "attention",
-                            crate::operator::ATTENTION_TURBOQUANT_KV_FEATURE,
-                        )
-                    });
-                    if !advertised {
-                        fallbacks.push(format!(
-                            "{role}: {} requested, but the Provider does not advertise TurboQuant \
-                         KV stores on kv-write and every attention Kernel; f32 stores",
-                            precision.as_str()
-                        ));
-                        return KvStorePrecision::F32;
-                    }
-                    if let Some(width) = head_dimensions
-                        .iter()
-                        .flatten()
-                        .map(pick)
-                        .find(|width| !precision.supports_head_dimension(*width))
-                    {
-                        fallbacks.push(format!(
-                            "{role}: {} requested, but a layer's {role} heads are {width} wide \
-                         (not a power of two of at least 8); f32 stores",
-                            precision.as_str()
-                        ));
-                        return KvStorePrecision::F32;
-                    }
-                    precision
-                };
-            let mut resolved = KvPrecisions {
-                k: resolve_role("K", requested.k, |(key, _)| *key),
-                v: resolve_role("V", requested.v, |(_, value)| *value),
-                exact_rows: 0,
-            };
-            // An exact head (`keep-turboquant-kv-head-exact`) only where a
-            // TurboQuant store is, and the Provider keeps one.
-            if requested.exact_rows > 0 && resolved.quantized() {
-                let advertised = provider.is_some_and(|provider| {
-                    provider_kernels_declare(
-                        runtime,
-                        provider,
-                        "kv-write",
-                        crate::operator::KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE,
-                    )
-                });
-                if advertised {
-                    resolved.exact_rows = requested.exact_rows;
-                } else {
-                    fallbacks.push(format!(
-                        "exact head of {} rows requested, but the Provider does not advertise \
-                         exact heads on kv-write; every row quantized",
-                        requested.exact_rows
-                    ));
-                }
-            }
-            (resolved, fallbacks)
+            self.resolve_requested_kv_precisions(runtime, provider, requested)
         })
+    }
+
+    /// The precisions a request's stores use: its own override
+    /// (`quantize-kv-history` 1.1) resolved against `provider`, or the
+    /// model's. An override is not cached on the model, so it can differ
+    /// from the model's own resolution; its fallbacks are reported.
+    pub(super) fn request_kv_precisions(
+        &self,
+        runtime: &Runtime,
+        request: &GenerationRequest,
+        provider: Option<&ProviderBinding>,
+    ) -> (KvPrecisions, Vec<String>) {
+        match request.parameters.kv_precisions {
+            None => (self.resolve_kv_precisions(runtime, provider), Vec::new()),
+            Some(requested) => self.resolve_requested_kv_precisions(runtime, provider, requested),
+        }
+    }
+
+    /// `requested` resolved against `provider`, with the reasons for each
+    /// role that falls back to f32. Not cached.
+    fn resolve_requested_kv_precisions(
+        &self,
+        runtime: &Runtime,
+        provider: Option<&ProviderBinding>,
+        requested: KvPrecisions,
+    ) -> (KvPrecisions, Vec<String>) {
+        let head_dimensions = self.fixture.config.kv_head_dimensions();
+        let mut fallbacks = Vec::new();
+        let mut resolve_role =
+            |role: &str, precision: KvStorePrecision, pick: fn(&(u64, u64)) -> u64| {
+                if precision == KvStorePrecision::F32 {
+                    return KvStorePrecision::F32;
+                }
+                let advertised = provider.is_some_and(|provider| {
+                    kv_precision_features(precision).is_some_and(|(write, read)| {
+                        provider_kernels_declare(runtime, provider, "kv-write", write)
+                            && provider_kernels_declare(runtime, provider, "attention", read)
+                    })
+                });
+                if !advertised {
+                    fallbacks.push(format!(
+                        "{role}: {} requested, but the Provider does not advertise {} KV \
+                     stores on kv-write and every attention Kernel; f32 stores",
+                        precision.as_str(),
+                        precision.as_str()
+                    ));
+                    return KvStorePrecision::F32;
+                }
+                if let Some(width) = head_dimensions
+                    .iter()
+                    .flatten()
+                    .map(pick)
+                    .find(|width| !precision.supports_head_dimension(*width))
+                {
+                    fallbacks.push(format!(
+                        "{role}: {} requested, but a layer's {role} heads are {width} wide, \
+                     which {} cannot store; f32 stores",
+                        precision.as_str(),
+                        precision.as_str()
+                    ));
+                    return KvStorePrecision::F32;
+                }
+                precision
+            };
+        let mut resolved = KvPrecisions {
+            k: resolve_role("K", requested.k, |(key, _)| *key),
+            v: resolve_role("V", requested.v, |(_, value)| *value),
+            exact_rows: 0,
+        };
+        // An exact head (`keep-turboquant-kv-head-exact`) only where a
+        // TurboQuant store is, and the Provider keeps one.
+        if requested.exact_rows > 0 && resolved.turboquant() {
+            let advertised = provider.is_some_and(|provider| {
+                provider_kernels_declare(
+                    runtime,
+                    provider,
+                    "kv-write",
+                    crate::operator::KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE,
+                )
+            });
+            if advertised {
+                resolved.exact_rows = requested.exact_rows;
+            } else {
+                fallbacks.push(format!(
+                    "exact head of {} rows requested, but the Provider does not advertise \
+                     exact heads on kv-write; every row quantized",
+                    requested.exact_rows
+                ));
+            }
+        }
+        (resolved, fallbacks)
     }
 
     /// A KV history's precisions (`turboquant-kv-history`): a prefill
@@ -1867,9 +2015,10 @@ impl E2eRuntimeModelExecutionEngine {
     /// compatibility and KV layout metadata; a later step only continues a
     /// history whose recorded precisions are those this model's stores now
     /// resolve to, and refuses any other as incompatible.
-    fn check_kv_history_precisions(
+    pub(super) fn check_kv_history_precisions(
         &self,
         runtime: &mut Runtime,
+        request: &GenerationRequest,
         kv_state: &mut FirstNativeExecutionKvState,
         prefill: bool,
         execution_plan: &PreparedExecutionPlan,
@@ -1878,7 +2027,9 @@ impl E2eRuntimeModelExecutionEngine {
             .node_bindings
             .first()
             .map(|binding| binding.provider.clone());
-        let mode = kv_quantization_mode(self.resolve_kv_precisions(runtime, provider.as_ref()));
+        // A step's precisions were reported at its prefill.
+        let (precisions, _) = self.request_kv_precisions(runtime, request, provider.as_ref());
+        let mode = kv_quantization_mode(precisions);
         if !prefill {
             let mut requested = kv_state.compatibility.clone();
             requested.quantization_mode = mode;
@@ -2464,6 +2615,7 @@ impl E2eRuntimeModelExecutionEngine {
             if kv_stores.is_some() || history_chunk.is_some() {
                 self.check_kv_history_precisions(
                     runtime,
+                    request,
                     &mut kv_state,
                     generated_tokens.is_empty(),
                     execution_plan,
@@ -2826,9 +2978,12 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
         let validation = (|| -> Result<(), InferenceApiError> {
             let mut candidate = runtime.kv_cache(&state.cache)?.clone();
             if generated_tokens_before_step.is_empty() {
-                candidate.complete_prefill(request.prompt_token_count as u32)?;
+                let prompt_tokens = request.prompt_token_count as u32;
+                candidate.complete_prefill(prompt_tokens)?;
+                runtime.kv_cache_can_append(&state.cache, prompt_tokens)?;
             } else {
                 candidate.append_tokens(1)?;
+                runtime.kv_cache_can_append(&state.cache, 1)?;
             }
             Ok(())
         })();

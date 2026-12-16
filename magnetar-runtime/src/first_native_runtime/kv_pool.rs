@@ -18,7 +18,8 @@ pub(crate) const DEFAULT_KV_POOL_BYTES: u64 = 1 << 30;
 pub(crate) const KV_STORE_POOL_OWNER: &str = "kv-store-pool";
 
 /// The variable naming the KV storage precision of K and V
-/// (`turboquant-kv-history`): `f32` (the default), `tq4` or `tq3`.
+/// (`turboquant-kv-history`, `quantize-kv-history`): `f32` (the default),
+/// `bf16`, `q8_0`, `q4_0`, `q2_0`, `tq4` or `tq3`.
 pub(crate) const KV_PRECISION_ENV: &str = "MAGNETAR_KV_PRECISION";
 /// Overrides [`KV_PRECISION_ENV`] for K.
 pub(crate) const KV_PRECISION_K_ENV: &str = "MAGNETAR_KV_PRECISION_K";
@@ -58,15 +59,21 @@ impl KvPrecisions {
     }
 
     /// These precisions with `exact_rows` first rows kept exact in
-    /// TurboQuant stores; none when both roles are f32.
+    /// TurboQuant stores; none when no role is TurboQuant.
     pub fn with_exact_rows(mut self, exact_rows: u64) -> Self {
-        self.exact_rows = if self.quantized() { exact_rows } else { 0 };
+        self.exact_rows = if self.turboquant() { exact_rows } else { 0 };
         self
     }
 
-    /// Whether a role is stored in a TurboQuant precision.
+    /// Whether a role is stored in a precision other than `f32`.
     pub fn quantized(&self) -> bool {
         self.k != KvStorePrecision::F32 || self.v != KvStorePrecision::F32
+    }
+
+    /// Whether a role is stored in a TurboQuant precision (the only ones
+    /// with an exact head).
+    pub fn turboquant(&self) -> bool {
+        self.k.is_turboquant() || self.v.is_turboquant()
     }
 
     pub(super) fn for_role(&self, role: KvRole) -> KvStorePrecision {
@@ -83,7 +90,12 @@ impl KvPrecisions {
             match std::env::var(name) {
                 Err(_) => Ok(None),
                 Ok(value) => KvStorePrecision::parse(&value).map(Some).ok_or_else(|| {
-                    format!("{name}='{value}' is not a KV precision (f32, tq4, tq3)")
+                    let names: Vec<&str> =
+                        KvStorePrecision::ALL.iter().map(|p| p.as_str()).collect();
+                    format!(
+                        "{name}='{value}' is not a KV precision ({})",
+                        names.join(", ")
+                    )
                 }),
             }
         };
@@ -144,8 +156,18 @@ pub struct KvPrecisionResolution {
 /// histories keep the compatibility they always had.
 pub(crate) fn kv_quantization_mode(precisions: KvPrecisions) -> Option<String> {
     precisions.quantized().then(|| {
+        // Histories in f32 and TurboQuant keep the name they always had;
+        // the other precisions name theirs apart.
+        let turboquant_only = [precisions.k, precisions.v]
+            .into_iter()
+            .all(|precision| precision == KvStorePrecision::F32 || precision.is_turboquant());
+        let family = if turboquant_only {
+            "turboquant-kv"
+        } else {
+            "kv-precision"
+        };
         let mode = format!(
-            "turboquant-kv:k={},v={}",
+            "{family}:k={},v={}",
             precisions.k.as_str(),
             precisions.v.as_str()
         );
@@ -167,10 +189,10 @@ pub(crate) fn kv_exact_head_bytes(
 ) -> u64 {
     let rows = precisions.exact_rows.min(capacity);
     let head = |precision: KvStorePrecision, width: u64| {
-        if precision == KvStorePrecision::F32 {
-            0
-        } else {
+        if precision.is_turboquant() {
             rows.saturating_mul(width).saturating_mul(4)
+        } else {
+            0
         }
     };
     config

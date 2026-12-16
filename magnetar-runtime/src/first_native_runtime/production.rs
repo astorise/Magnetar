@@ -1504,6 +1504,10 @@ pub struct ProductionLoadedModel {
     /// step or Device asks again, and a Provider that ignores it computes the
     /// same tokens.
     pub(super) expert_ranking: ExpertRankingOutcome,
+    /// The concrete engine this instance's Runtime executes through, kept
+    /// beside it so the step API (`session_steps`) can reach the engine's
+    /// own KV state. Shares every map with the registered executor.
+    pub(super) execution_engine: E2eRuntimeModelExecutionEngine,
 }
 
 /// `enforce-local-multigpu-and-expert-placement` tensor parallelism: with
@@ -1768,19 +1772,20 @@ impl ProductionLoadedModel {
         step_replay
             .set_prefill_enabled(std::env::var("MAGNETAR_PREFILL_REPLAY").as_deref() != Ok("0"));
         let kv_pool = KvStorePool::default();
+        let execution_engine = E2eRuntimeModelExecutionEngine {
+            fixture: fixture.clone(),
+            kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            component_digest: component_digest.clone(),
+            forced_token: None,
+            graph_cache: Some(graph_cache.clone()),
+            copy_based_kv: false,
+            step_replay: step_replay.clone(),
+            kv_pool: kv_pool.clone(),
+        };
         let mut runtime = Runtime::builder()
             .register_provider(provider.clone())
-            .model_execution_engine(std::sync::Arc::new(E2eRuntimeModelExecutionEngine {
-                fixture: fixture.clone(),
-                kv_states: Arc::new(Mutex::new(BTreeMap::new())),
-                pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
-                component_digest: component_digest.clone(),
-                forced_token: None,
-                graph_cache: Some(graph_cache.clone()),
-                copy_based_kv: false,
-                step_replay: step_replay.clone(),
-                kv_pool: kv_pool.clone(),
-            }))
+            .model_execution_engine(std::sync::Arc::new(execution_engine.clone()))
             .trust_store(trust_store)
             .build()
             .map_err(|error| InferenceApiError::InferenceApiUnavailable {
@@ -1844,6 +1849,7 @@ impl ProductionLoadedModel {
             step_replay,
             kv_pool,
             expert_ranking,
+            execution_engine,
         })
     }
 
@@ -1981,6 +1987,17 @@ impl ProductionLoadedModel {
             .map(|resolution| resolution.resolved)
             .unwrap_or_default();
         kv_bytes_per_token(&self.fixture.config, precisions)
+    }
+
+    /// The tokens of KV history that fit `budget_bytes` at this model's
+    /// stored size per token (`quantize-kv-history` 1.4): the longest context
+    /// a KV budget admits in the precisions the stores use. `None` when a
+    /// token takes no KV bytes.
+    pub fn kv_context_tokens_within(&self, budget_bytes: u64) -> Option<u64> {
+        match self.kv_bytes_per_token() {
+            0 => None,
+            bytes_per_token => Some(budget_bytes / bytes_per_token),
+        }
     }
 
     /// The precisions this model's KV stores use and why a requested one

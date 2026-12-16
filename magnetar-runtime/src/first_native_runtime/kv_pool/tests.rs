@@ -466,6 +466,50 @@ fn a_set_serves_only_requests_in_its_precisions() {
 /// f32 histories keep the compatibility they always had; TurboQuant ones
 /// name both precisions.
 #[test]
+fn kv_quantization_modes_name_every_non_f32_precision_apart() {
+    let mode = |k, v| {
+        kv_quantization_mode(KvPrecisions {
+            k,
+            v,
+            exact_rows: 0,
+        })
+    };
+    // Histories in f32 and TurboQuant keep the names they always had.
+    assert_eq!(
+        mode(KvStorePrecision::Tq4, KvStorePrecision::F32).as_deref(),
+        Some("turboquant-kv:k=tq4,v=f32")
+    );
+    // The other precisions name theirs apart, so no two histories share a
+    // mode unless they hold their rows in the same precisions.
+    let names = [
+        KvStorePrecision::Bf16,
+        KvStorePrecision::Q8_0,
+        KvStorePrecision::Q4_0,
+        KvStorePrecision::Q2_0,
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for k in names {
+        for v in names {
+            let name = mode(k, v).expect("a quantized history has a mode");
+            assert_eq!(
+                name,
+                format!("kv-precision:k={},v={}", k.as_str(), v.as_str())
+            );
+            assert!(seen.insert(name));
+        }
+    }
+    // A block precision beside a TurboQuant one is named apart too.
+    assert_eq!(
+        mode(KvStorePrecision::Q8_0, KvStorePrecision::Tq3).as_deref(),
+        Some("kv-precision:k=q8_0,v=tq3")
+    );
+    // Exact heads apply to TurboQuant only: a bf16 history has none.
+    assert_eq!(KvPrecisions::uniform(KvStorePrecision::Bf16).exact_rows, 0);
+    assert!(!KvPrecisions::uniform(KvStorePrecision::Q4_0).turboquant());
+    assert!(KvPrecisions::uniform(KvStorePrecision::Tq4).turboquant());
+}
+
+#[test]
 fn kv_quantization_modes_name_turboquant_precisions_only() {
     assert_eq!(kv_quantization_mode(KvPrecisions::default()), None);
     assert_eq!(

@@ -1,13 +1,14 @@
 use magnetar_runtime::PrefixCachePrivacyPolicy;
 use magnetar_runtime::{
-    ComputeDType, FallbackClass, GenerationModelReference, KvCache, KvCacheId,
-    KvCacheLayoutMetadata, KvCachePolicy, KvCacheResidency, KvCacheScope, KvCacheSharingPolicy,
-    MemoryAllocationClass, MemoryAllocationState, MemoryManagerConfig, ModelArtifactId,
-    ModelArtifactKind, ModelDigest, ModelName, ModelRevision, PrefixCacheBackingKvCache,
-    PrefixCacheCompatibility, PrefixCacheEntry, PrefixCacheEntryId, PrefixCacheError,
-    PrefixCacheFingerprint, PrefixCacheLifecycleState, PrefixCacheLookupRequest,
-    PrefixCacheMatchKind, PrefixCacheObservationKind, PrefixCachePolicy, PrefixCacheSharingPolicy,
-    PrefixFingerprint, ProviderBinding, ResourceAffinity, Runtime, RuntimeConfig, TokenizerId,
+    AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, AdapterSetId, ComputeDType,
+    FallbackClass, GenerationModelReference, KvCache, KvCacheId, KvCacheLayoutMetadata,
+    KvCachePolicy, KvCacheResidency, KvCacheScope, KvCacheSharingPolicy, MemoryAllocationClass,
+    MemoryAllocationState, MemoryManagerConfig, ModelArtifactId, ModelArtifactKind, ModelDigest,
+    ModelName, ModelRevision, PrefixCacheBackingKvCache, PrefixCacheCompatibility,
+    PrefixCacheEntry, PrefixCacheEntryId, PrefixCacheError, PrefixCacheFingerprint,
+    PrefixCacheLifecycleState, PrefixCacheLookupRequest, PrefixCacheMatchKind,
+    PrefixCacheObservationKind, PrefixCachePolicy, PrefixCacheSharingPolicy, PrefixFingerprint,
+    ProviderBinding, ResourceAffinity, Runtime, RuntimeConfig, TokenizerId,
 };
 
 fn model_reference(name: &str) -> GenerationModelReference {
@@ -295,4 +296,126 @@ fn inference_api_prefix_cache_policy_covers_scope_sharing_ttl_budget_privacy_reu
     assert!(policy.allow_partial_reuse);
     assert_eq!(policy.sharing, PrefixCacheSharingPolicy::SessionLocal);
     assert_eq!(policy.ttl_millis, Some(60_000));
+}
+
+/// A prefix written in one KV precision is not reused by a request in
+/// another (`quantize-kv-history` 1.3): the lookup is an incompatible hit
+/// naming the precision and reuses nothing, while the same precision reuses
+/// the entry.
+#[test]
+fn prefix_cache_does_not_reuse_a_prefix_across_kv_precisions() {
+    let quantized = Some("turboquant-kv:k=tq4,v=tq4".to_string());
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let kv = create_backing(&mut runtime);
+    let mut written = prefix_entry(&runtime, &kv);
+    written.compatibility.quantization_mode = quantized.clone();
+    runtime
+        .create_prefix_cache_entry(written, &PrefixCachePolicy::default())
+        .unwrap();
+
+    let mut same = lookup_request(&[1, 2, 3]);
+    same.compatibility.quantization_mode = quantized;
+    let reused = runtime.lookup_prefix_cache(&same);
+    assert_eq!(reused.kind, PrefixCacheMatchKind::ExactPrefixHit);
+    assert_eq!(reused.reusable_prefix_token_length, 3);
+
+    // The f32 request: the entry's history is quantized, so it is refused.
+    let refused = runtime.lookup_prefix_cache(&lookup_request(&[1, 2, 3]));
+    assert_eq!(refused.kind, PrefixCacheMatchKind::IncompatibleHit);
+    assert_eq!(
+        refused.error,
+        Some(PrefixCacheError::PrefixKvPrecisionMismatch)
+    );
+    assert_eq!(refused.reusable_prefix_token_length, 0);
+}
+
+fn adapter_set(digest_nibble: char) -> AdapterSetId {
+    let digest =
+        AdapterDigest::parse(format!("sha256:{}", digest_nibble.to_string().repeat(64))).unwrap();
+    AdapterSetId::from_adapters([AdapterArtifactId::new(
+        AdapterName::new("lora-a").unwrap(),
+        AdapterRevision::new("r1").unwrap(),
+        digest,
+    )])
+}
+
+/// Same tokens, model, tokenizer and template, but a different adapter set:
+/// the lookup is a safe miss, and reuses nothing. An absent adapter set and
+/// the empty adapter set are the same scope and do reuse.
+#[test]
+fn prefix_cache_adapter_mismatch_is_a_safe_miss() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let kv = create_backing(&mut runtime);
+    let mut written = prefix_entry(&runtime, &kv);
+    written.compatibility.adapter = Some(adapter_set('a'));
+    runtime
+        .create_prefix_cache_entry(written, &PrefixCachePolicy::default())
+        .unwrap();
+
+    let mut same_adapter = lookup_request(&[1, 2, 3]);
+    same_adapter.compatibility.adapter = Some(adapter_set('a'));
+    let reused = runtime.lookup_prefix_cache(&same_adapter);
+    assert_eq!(reused.kind, PrefixCacheMatchKind::ExactPrefixHit);
+    assert_eq!(reused.reusable_prefix_token_length, 3);
+
+    let mut other_adapter = lookup_request(&[1, 2, 3]);
+    other_adapter.compatibility.adapter = Some(adapter_set('b'));
+    let refused = runtime.lookup_prefix_cache(&other_adapter);
+    assert_eq!(refused.kind, PrefixCacheMatchKind::IncompatibleHit);
+    assert_eq!(refused.error, Some(PrefixCacheError::PrefixAdapterMismatch));
+    assert_eq!(refused.reusable_prefix_token_length, 0);
+
+    // The base model (no adapter) must not reuse adapter-specific history.
+    let refused_base = runtime.lookup_prefix_cache(&lookup_request(&[1, 2, 3]));
+    assert_eq!(refused_base.kind, PrefixCacheMatchKind::IncompatibleHit);
+    assert_eq!(
+        refused_base.error,
+        Some(PrefixCacheError::PrefixAdapterMismatch)
+    );
+    assert_eq!(refused_base.reusable_prefix_token_length, 0);
+
+    let mut empty_set = lookup_request(&[1, 2, 3]);
+    empty_set.compatibility.adapter = Some(AdapterSetId::empty());
+    let mut empty_entry_runtime = Runtime::initialize(RuntimeConfig::default());
+    let empty_kv = create_backing(&mut empty_entry_runtime);
+    empty_entry_runtime
+        .create_prefix_cache_entry(
+            prefix_entry(&empty_entry_runtime, &empty_kv),
+            &PrefixCachePolicy::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        empty_entry_runtime.lookup_prefix_cache(&empty_set).kind,
+        PrefixCacheMatchKind::ExactPrefixHit
+    );
+}
+
+/// A tenant-scoped entry is refused for a request from another tenant with the
+/// same tokens. The denial names no entry identity, so the other tenant
+/// learns nothing about the cached scope.
+#[test]
+fn prefix_cache_tenant_scope_mismatch_is_a_safe_miss_without_entry_identity() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let kv = create_backing(&mut runtime);
+    let mut written = prefix_entry(&runtime, &kv);
+    written.sharing = PrefixCacheSharingPolicy::Tenant;
+    written.tenant = Some("tenant-a".into());
+    runtime
+        .create_prefix_cache_entry(written, &PrefixCachePolicy::default())
+        .unwrap();
+
+    let mut same_tenant = lookup_request(&[1, 2, 3]);
+    same_tenant.owner = Some("owner-b".into());
+    same_tenant.tenant = Some("tenant-a".into());
+    let reused = runtime.lookup_prefix_cache(&same_tenant);
+    assert_eq!(reused.kind, PrefixCacheMatchKind::ExactPrefixHit);
+
+    let mut other_tenant = lookup_request(&[1, 2, 3]);
+    other_tenant.owner = Some("owner-b".into());
+    other_tenant.tenant = Some("tenant-b".into());
+    let refused = runtime.lookup_prefix_cache(&other_tenant);
+    assert_eq!(refused.kind, PrefixCacheMatchKind::PolicyDeniedHit);
+    assert_eq!(refused.error, Some(PrefixCacheError::PrefixSharingDenied));
+    assert_eq!(refused.entry, None);
+    assert_eq!(refused.reusable_prefix_token_length, 0);
 }

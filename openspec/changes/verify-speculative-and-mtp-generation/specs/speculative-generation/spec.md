@@ -17,12 +17,12 @@ When speculation is enabled for a request, the Runtime SHALL verify draft tokens
 
 ### Requirement: Only accepted tokens reach committed KV
 
-KV rows written for draft tokens SHALL become committed only for accepted tokens and the target's correction. Rows of rejected drafts SHALL never be visible to later steps, sessions or requests, and a failed, cancelled or timed-out verification step SHALL leave committed KV unchanged.
+A verification step SHALL commit the rows of the pending token and of the accepted drafts only (`j + 1` rows for `j` accepted drafts). The target's correction is not committed by the step that produces it: it becomes the pending token, and its row is written and committed by the next step, which feeds it as input. Rows of rejected drafts SHALL never be visible to later steps, sessions or requests, and a failed, cancelled or timed-out verification step SHALL leave committed KV unchanged.
 
 #### Scenario: Partial acceptance
 
 - **WHEN** a verification step accepts two of four drafts
-- **THEN** the committed KV length grows by three (two drafts and the correction), and the next step's attention covers exactly those rows
+- **THEN** the committed KV length grows by three (the pending token and the two accepted drafts), the target's correction becomes the pending token, and the next step's attention covers exactly those committed rows
 
 #### Scenario: Cancellation during verification
 

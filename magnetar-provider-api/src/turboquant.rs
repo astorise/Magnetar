@@ -27,12 +27,24 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// A KV store's storage precision.
+use crate::kv_block_codec;
+
+/// A KV store's storage precision (`turboquant-kv-history`,
+/// `quantize-kv-history`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum KvStorePrecision {
     /// Every value as `f32` (the reference).
     #[default]
     F32,
+    /// Every value as `bfloat16`: 2 bytes.
+    Bf16,
+    /// GGUF `block_q8_0` blocks of 32 values: 34 bytes per block.
+    Q8_0,
+    /// GGUF `block_q4_0` blocks of 32 values: 18 bytes per block.
+    Q4_0,
+    /// 2-bit blocks of 32 values with an `f16` scale: 10 bytes per block.
+    /// Lossy: opt-in only, until qualified (see `kv_block_codec`).
+    Q2_0,
     /// TurboQuant, 4-bit codes.
     Tq4,
     /// TurboQuant, 3-bit codes.
@@ -40,49 +52,78 @@ pub enum KvStorePrecision {
 }
 
 impl KvStorePrecision {
-    /// Parses `f32`, `tq4` or `tq3`.
+    /// Every precision, `f32` first.
+    pub const ALL: [Self; 7] = [
+        Self::F32,
+        Self::Bf16,
+        Self::Q8_0,
+        Self::Q4_0,
+        Self::Q2_0,
+        Self::Tq4,
+        Self::Tq3,
+    ];
+
+    /// Parses `f32`, `bf16`, `q8_0`, `q4_0`, `q2_0`, `tq4` or `tq3`.
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
-            "f32" => Some(Self::F32),
-            "tq4" => Some(Self::Tq4),
-            "tq3" => Some(Self::Tq3),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|precision| precision.as_str() == value.trim())
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::F32 => "f32",
+            Self::Bf16 => "bf16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+            Self::Q2_0 => "q2_0",
             Self::Tq4 => "tq4",
             Self::Tq3 => "tq3",
         }
     }
 
-    /// The code width of a TurboQuant precision, `None` for `f32`.
+    /// The code width of a TurboQuant precision, `None` otherwise.
     pub fn bits(self) -> Option<u32> {
         match self {
-            Self::F32 => None,
             Self::Tq4 => Some(4),
             Self::Tq3 => Some(3),
+            Self::F32 | Self::Bf16 | Self::Q8_0 | Self::Q4_0 | Self::Q2_0 => None,
         }
     }
 
+    /// Whether this is a TurboQuant precision (rotated, norm-scaled codes
+    /// with offsets and an optional exact head).
+    pub fn is_turboquant(self) -> bool {
+        self.bits().is_some()
+    }
+
     /// Whether a head of `head_dimension` values can be stored in this
-    /// precision: any width as `f32`; a power of two of at least 8 for
-    /// TurboQuant (whole bytes of 3-bit codes).
+    /// precision: any width as `f32` or `bf16`; a whole number of 32-value
+    /// blocks for `q8_0`, `q4_0` and `q2_0`; a power of two of at least 8
+    /// for TurboQuant (whole bytes of 3-bit codes).
     pub fn supports_head_dimension(self, head_dimension: u64) -> bool {
         match self {
-            Self::F32 => head_dimension > 0,
+            Self::F32 | Self::Bf16 => head_dimension > 0,
+            Self::Q8_0 | Self::Q4_0 | Self::Q2_0 => {
+                head_dimension > 0 && head_dimension.is_multiple_of(32)
+            }
             Self::Tq4 | Self::Tq3 => head_dimension >= 8 && head_dimension.is_power_of_two(),
         }
     }
 
-    /// Bytes one head's row takes: `4 d` as `f32`; the packed codes and an
-    /// `f32` norm in TurboQuant.
+    /// Bytes one head's row takes: `4 d` as `f32`; `2 d` as `bf16`; the
+    /// blocks of `q8_0`, `q4_0`, `q2_0` (`head_dimension` a multiple of 32);
+    /// the packed codes and an `f32` norm in TurboQuant.
     pub fn head_row_bytes(self, head_dimension: u64) -> u64 {
-        match self.bits() {
-            None => 4 * head_dimension,
-            Some(bits) => head_dimension * u64::from(bits) / 8 + 4,
+        match self {
+            Self::F32 => 4 * head_dimension,
+            Self::Bf16 => 2 * head_dimension,
+            Self::Q8_0 | Self::Q4_0 | Self::Q2_0 => {
+                kv_block_codec::kv_row_bytes(self, head_dimension).unwrap_or(0)
+            }
+            Self::Tq4 | Self::Tq3 => {
+                head_dimension * u64::from(self.bits().unwrap_or_default()) / 8 + 4
+            }
         }
     }
 
@@ -109,7 +150,7 @@ impl KvStorePrecision {
         exact_rows: u64,
     ) -> Option<u64> {
         let codes = self.stored_bytes(capacity, width, head_dimension)?;
-        if self.bits().is_none() {
+        if !self.is_turboquant() {
             return Some(codes);
         }
         exact_rows
@@ -364,21 +405,26 @@ pub fn turboquant_dequantize_head(
 }
 
 /// `row` (whole heads of `head_dimension` values) as a store in `precision`
-/// holds it: unchanged for `f32`, each head quantized and read back for
-/// TurboQuant. `None` when the head width is unsupported or `row` is not
-/// whole heads.
+/// holds it: unchanged for `f32`; each value rounded to `bf16`, or each
+/// 32-value block read back from its `q8_0`, `q4_0` or `q2_0` record
+/// ([`kv_block_codec`]); each head quantized and read back for TurboQuant.
+/// `None` when the head width is unsupported or `row` is not whole heads.
 pub fn kv_store_round_trip(
     row: &[f32],
     head_dimension: u64,
     precision: KvStorePrecision,
 ) -> Option<Vec<f32>> {
-    let Some(bits) = precision.bits() else {
+    if precision == KvStorePrecision::F32 {
         return Some(row.to_vec());
-    };
+    }
     let d = head_dimension as usize;
     if !precision.supports_head_dimension(head_dimension) || !row.len().is_multiple_of(d) {
         return None;
     }
+    let Some(bits) = precision.bits() else {
+        let bytes = kv_block_codec::encode_kv_row(row, precision)?;
+        return kv_block_codec::decode_kv_row(&bytes, precision);
+    };
     let signs = turboquant_signs(head_dimension);
     let codebook = turboquant_codebook(head_dimension, bits);
     Some(
@@ -423,8 +469,10 @@ pub fn kv_store_round_trip_with_offsets(
     precision: KvStorePrecision,
     offsets: &[f32],
 ) -> Option<Vec<f32>> {
-    if precision.bits().is_none() {
-        return Some(rows.to_vec());
+    // Offsets are a TurboQuant device; other precisions store the rows as
+    // they are.
+    if !precision.is_turboquant() {
+        return kv_store_round_trip(rows, head_dimension, precision);
     }
     let width = offsets.len();
     if width == 0
@@ -451,9 +499,9 @@ pub fn kv_store_round_trip_with_offsets(
     Some(stored)
 }
 
-/// What a Provider that keeps a TurboQuant store's rows as their round trip
+/// What a Provider that keeps a non-f32 store's rows as their round trip
 /// (the CPU Providers) knows of the store: its precision, head width,
-/// offsets and exact head.
+/// offsets (TurboQuant only) and exact head (TurboQuant only).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurboQuantStoreState {
     pub precision: KvStorePrecision,
@@ -477,9 +525,14 @@ impl TurboQuantStoreState {
         }
     }
 
-    /// This store with its first `exact_rows` rows kept exact.
+    /// This store with its first `exact_rows` rows kept exact. An exact
+    /// head is a TurboQuant one: any other precision keeps none.
     pub fn with_exact_rows(mut self, exact_rows: u64) -> Self {
-        self.exact_rows = exact_rows;
+        self.exact_rows = if self.precision.is_turboquant() {
+            exact_rows
+        } else {
+            0
+        };
         self
     }
 
@@ -492,7 +545,7 @@ impl TurboQuantStoreState {
         if width == 0 || !rows.len().is_multiple_of(width) {
             return None;
         }
-        if row_offset == 0 && !rows.is_empty() {
+        if self.precision.is_turboquant() && row_offset == 0 && !rows.is_empty() {
             self.offsets = turboquant_store_offsets(rows, width);
         }
         let mut stored = kv_store_round_trip_with_offsets(
