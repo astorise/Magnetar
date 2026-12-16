@@ -723,9 +723,56 @@ pub(crate) fn decode_step_from_device_greedy(
     Ok((sampling_result, step))
 }
 
+/// The token the generation loop selects for `logits` after `generated_so_far`
+/// under `parameters`, with the loop's own sampling policy. The step path
+/// selects through this function, so its exclusions (special, pad, unknown,
+/// additional-special and beginning-of-sequence tokens) are the loop's.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(crate) fn loop_selected_token(
+    request: &GenerationRequest,
+    parameters: &GenerationParameters,
+    generated_so_far: &[TokenId],
+    logits: Vec<f32>,
+) -> Result<TokenId, GenerationError> {
+    let sampling_request = sampling_request_for_parameters(
+        request,
+        parameters,
+        generated_so_far,
+        logits,
+        SamplingPolicy::default(),
+        None,
+    )?;
+    let selected = crate::select_next_token(&sampling_request).map_err(|error| {
+        GenerationError::SamplingModeUnsupported {
+            message: error.to_string(),
+        }
+    })?;
+    Ok(selected.selected_token_id)
+}
+
 /// The sampling request a generation step's `logits` are selected with.
 pub(crate) fn sampling_request_for(
     request: &GenerationRequest,
+    generated_so_far: &[TokenId],
+    logits: Vec<f32>,
+    policy: SamplingPolicy,
+    rng_state: Option<SamplingRngState>,
+) -> Result<SamplingRequest, GenerationError> {
+    sampling_request_for_parameters(
+        request,
+        &request.parameters,
+        generated_so_far,
+        logits,
+        policy,
+        rng_state,
+    )
+}
+
+/// [`sampling_request_for`] under `parameters` rather than the request's own:
+/// a step session selects under the parameters of the request it serves.
+pub(crate) fn sampling_request_for_parameters(
+    request: &GenerationRequest,
+    parameters: &GenerationParameters,
     generated_so_far: &[TokenId],
     logits: Vec<f32>,
     policy: SamplingPolicy,
@@ -750,17 +797,16 @@ pub(crate) fn sampling_request_for(
         .chain(generated_so_far.iter())
         .copied()
         .collect();
-    sampling_request.parameters = request.parameters.clone();
-    sampling_request.processors = request
-        .parameters
+    sampling_request.parameters = parameters.clone();
+    sampling_request.processors = parameters
         .logits_processors
         .iter()
         .map(crate::LogitsProcessorConfig::from_generation)
         .collect();
-    sampling_request.rng_seed = request.parameters.seed;
+    sampling_request.rng_seed = parameters.seed;
     sampling_request.rng_state = rng_state;
-    sampling_request.deterministic = request.parameters.deterministic;
-    sampling_request.banned_token_ids = request.parameters.banned_token_ids.clone();
+    sampling_request.deterministic = parameters.deterministic;
+    sampling_request.banned_token_ids = parameters.banned_token_ids.clone();
     sampling_request.stop = SamplingStopMetadata {
         eos_token_ids: request.stop_conditions.eos.eos_token_ids.clone(),
         stop_token_ids: request.stop_conditions.stop_token_ids.clone(),

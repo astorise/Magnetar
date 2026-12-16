@@ -2,9 +2,11 @@
 //! real Qwen Component fixture over Reference CPU, as the step-API tests do.
 
 use super::super::production::*;
+use super::super::session_steps::greedy_token_from_logits;
 use super::super::tests::*;
 use super::*;
 use crate::speculative_generation::SpeculationSettings;
+use crate::tokenizer::{FixtureTokenizer, SpecialToken, SpecialTokenKind, Tokenizer};
 use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision};
 use std::ops::ControlFlow;
 
@@ -480,6 +482,7 @@ fn a_prefix_is_never_shared_across_scopes_or_adapter_sets() {
     let generation = model
         .generate_tokens_by_steps(
             &full,
+            &GenerationParameters::greedy(),
             3,
             Some(&sharing_key(SCOPE, None)),
             &SpeculationSettings::default(),
@@ -622,6 +625,7 @@ fn speculate_with(
     model
         .generate_tokens_by_steps(
             tokens,
+            &GenerationParameters::greedy(),
             max_new,
             None,
             &speculative(4),
@@ -843,6 +847,7 @@ fn a_consumer_break_inside_a_verified_batch_returns_only_the_delivered_tokens() 
     let run = model
         .generate_tokens_by_steps(
             &tokens,
+            &GenerationParameters::greedy(),
             6,
             None,
             &speculative(4),
@@ -928,4 +933,219 @@ fn prefilled_target_hands_back_its_first_token_only_for_its_prompt() {
     assert_eq!(target.prefill_greedy(&tokens), Ok(first));
     drop(target);
     model.step_cancel(&mut session).expect("cancel");
+}
+
+/// The production model with `token` declared a special token of `kind` in
+/// the fixture's tokenizer metadata. Its logits are unchanged: only the
+/// generation loop's exclusions see the declaration.
+fn model_with_special_token(kind: SpecialTokenKind, token: TokenId) -> ProductionLoadedModel {
+    let (mut fixture, payload_source) = production_shaped_canonical_fixture();
+    let mut metadata = Tokenizer::metadata(&fixture.tokenizer).clone();
+    metadata
+        .special_tokens
+        .push(SpecialToken::new(kind, format!("<test-{token}>"), token));
+    metadata.validate().expect("the extended metadata is valid");
+    fixture.tokenizer = FixtureTokenizer::new(metadata);
+    loaded_model_over((fixture, payload_source))
+}
+
+/// The ids the fixture's tokenizer already declares special.
+fn fixture_special_tokens() -> Vec<TokenId> {
+    let (fixture, _) = production_shaped_canonical_fixture();
+    let metadata = Tokenizer::metadata(&fixture.tokenizer);
+    metadata
+        .special_tokens
+        .iter()
+        .chain(metadata.additional_special_tokens.iter())
+        .map(|token| token.id)
+        .collect()
+}
+
+/// The raw argmax of the first `steps` rows the loop computes for `tokens`:
+/// the token the unmodified model ranks first at each step, before any
+/// exclusion.
+fn raw_argmax_per_step(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+    steps: usize,
+) -> Vec<TokenId> {
+    let mut rows: Vec<Vec<f32>> = Vec::new();
+    model
+        .generate_streaming_with_logits(
+            request(tokens, GenerationParameters::greedy(), steps),
+            None,
+            &mut |_| ControlFlow::Continue(()),
+            &mut |logits: &[f32]| rows.push(logits.to_vec()),
+        )
+        .expect("the loop runs");
+    rows.iter()
+        .map(|row| greedy_token_from_logits(row).expect("a logits row"))
+        .collect()
+}
+
+#[test]
+fn a_special_token_ranked_first_at_a_step_is_never_selected_on_any_route() {
+    // Each case declares the token the unmodified model ranks first at a step
+    // at or after `from` a special token of `kind`: the first such step whose
+    // raw choice is new, so earlier steps are unaffected. Beginning-of-sequence
+    // tokens are suppressed only after the first token, so that case starts
+    // later.
+    let cases = [
+        (SpecialTokenKind::Pad, 0),
+        (SpecialTokenKind::Unknown, 1),
+        (SpecialTokenKind::Additional, 2),
+        (SpecialTokenKind::Bos, 1),
+    ];
+    for text in ["abcdefgh", "abababab"] {
+        let mut plain = loaded_model();
+        let tokens = prompt_tokens(&mut plain, text);
+        let raw = raw_argmax_per_step(&mut plain, &tokens, 6);
+        for (kind, from) in cases {
+            let step = (from..raw.len())
+                .find(|&step| !raw[..step].contains(&raw[step]))
+                .unwrap_or_else(|| panic!("no new raw choice: {raw:?} for {text}"));
+            let token = raw[step];
+            assert!(
+                !fixture_special_tokens().contains(&token),
+                "{text}: the raw choice is already special"
+            );
+            let mut model = model_with_special_token(kind, token);
+            let expected = baseline(&mut model, &tokens, 6);
+            assert_eq!(expected.len(), 6, "{text}: the loop stopped early");
+            assert_ne!(expected[step], token, "{text}: the loop excluded the token");
+            let label = format!("{text}: {kind:?} at step {step}");
+            for k in [1, 2, 4] {
+                let run = generate_with(
+                    &mut model,
+                    &tokens,
+                    GenerationParameters::greedy().with_speculation(speculative(k)),
+                    6,
+                );
+                assert_eq!(
+                    run.result.output.generated_token_ids, expected,
+                    "{label}: speculation k={k}"
+                );
+            }
+            let run = generate_with(
+                &mut model,
+                &tokens,
+                GenerationParameters::greedy().with_prefix_scope(SCOPE),
+                6,
+            );
+            assert_eq!(
+                run.result.output.generated_token_ids, expected,
+                "{label}: prefix scope"
+            );
+            let (streamed, finished, returned) = stream(
+                &mut model,
+                request(
+                    &tokens,
+                    GenerationParameters::greedy().with_speculation(speculative(4)),
+                    6,
+                ),
+            );
+            assert_eq!(streamed, expected, "{label}: streamed speculation");
+            assert_eq!(returned, expected, "{label}: returned speculation");
+            assert_eq!(finished, Some(FinishReason::MaxNewTokens), "{label}");
+        }
+    }
+}
+
+#[test]
+fn verification_rows_select_the_loops_token_at_each_row() {
+    // The special token is the raw choice at step 2, a new choice on this
+    // prompt. Row `i` of a pass over the pending token and the loop's next
+    // drafts is the choice after input `i`, which is the loop's token `i + 1`;
+    // row 1 is step 2.
+    let mut plain = loaded_model();
+    let tokens = prompt_tokens(&mut plain, "abcdefgh");
+    let raw = raw_argmax_per_step(&mut plain, &tokens, 6);
+    let mut model = model_with_special_token(SpecialTokenKind::Additional, raw[2]);
+    let expected = baseline(&mut model, &tokens, 6);
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(tokens.clone()), 6)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut session).expect("prefill");
+    let first = session.select_token(logits).expect("selects");
+    assert_eq!(first, expected[0]);
+    model.step_commit(&mut session, first).expect("commit");
+    let committed_rows = session.committed_rows() as usize;
+    let input = expected[..4].to_vec();
+    let rows = ProductionVerifyTarget::new(&mut model, &mut session)
+        .verify_greedy(committed_rows, &input)
+        .expect("verification runs");
+    assert_eq!(rows, expected[1..5].to_vec());
+    model.step_cancel(&mut session).expect("cancel");
+}
+
+#[test]
+fn an_expired_deadline_cancels_before_any_work_on_every_route() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let with_deadline = |parameters: GenerationParameters, max_new: usize, deadline: u64| {
+        ProductionGenerationRequest {
+            max_generation_millis: Some(deadline),
+            ..request(&tokens, parameters, max_new)
+        }
+    };
+    for max_new in [1, 6] {
+        let reference = model
+            .generate(
+                with_deadline(GenerationParameters::greedy(), max_new, 0),
+                None,
+            )
+            .expect("the loop runs")
+            .result
+            .output;
+        assert!(reference.generated_token_ids.is_empty(), "{max_new}");
+        assert_eq!(reference.finish_reason, FinishReason::Cancelled);
+        for parameters in [
+            GenerationParameters::greedy().with_prefix_scope(SCOPE),
+            GenerationParameters::greedy().with_speculation(speculative(4)),
+        ] {
+            let misses = model.prefix_reuse_misses();
+            let run = model
+                .generate(with_deadline(parameters, max_new, 0), None)
+                .expect("the step path runs")
+                .result
+                .output;
+            assert_eq!(run.generated_token_ids, reference.generated_token_ids);
+            assert_eq!(
+                run.finish_reason, reference.finish_reason,
+                "budget {max_new}"
+            );
+            assert_eq!(run.usage, reference.usage, "budget {max_new}");
+            assert_eq!(
+                model.prefix_reuse_misses(),
+                misses,
+                "an expired request looks up no prefix"
+            );
+        }
+        for parameters in [
+            GenerationParameters::greedy().with_prefix_scope(SCOPE),
+            GenerationParameters::greedy().with_speculation(speculative(4)),
+        ] {
+            let (streamed, finished, returned) =
+                stream(&mut model, with_deadline(parameters, max_new, 0));
+            assert!(
+                streamed.is_empty(),
+                "budget {max_new}: streamed {streamed:?}"
+            );
+            assert!(returned.is_empty(), "budget {max_new}");
+            assert_eq!(finished, Some(FinishReason::Cancelled), "budget {max_new}");
+        }
+    }
+    // A deadline that has not passed changes nothing.
+    let expected = baseline(&mut model, &tokens, 6);
+    let run = model
+        .generate(
+            with_deadline(
+                GenerationParameters::greedy().with_prefix_scope(SCOPE),
+                6,
+                60_000,
+            ),
+            None,
+        )
+        .expect("the step path runs");
+    assert_eq!(run.result.output.generated_token_ids, expected);
 }

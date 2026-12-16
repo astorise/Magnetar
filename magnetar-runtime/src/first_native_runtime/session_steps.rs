@@ -19,6 +19,7 @@
 use super::prefill_buckets::{LOGITS_ROW_INPUT, pad_prompt_ids};
 use super::recurrent_state::{recurrent_bindings, recurrent_frontier_miss};
 use super::*;
+use crate::generation::loop_selected_token;
 use crate::serving_loop::{
     ContinuousServingLoop, PrefillChunk, ServingError, ServingPolicy, ServingRequest,
     ServingSessionId, ServingStep, ServingStepExecutor, StepOutcome, drive_to_completion,
@@ -88,6 +89,10 @@ pub struct FirstNativeStepSession {
     /// The caller's sharing scope. Only sessions begun under the same scope
     /// key may reuse each other's prefix rows; `None` never shares.
     scope: Option<String>,
+    /// The parameters the session's tokens are selected under: the serving
+    /// request's, so every selection is the generation loop's for that
+    /// request (`GenerationParameters::greedy` until the caller sets them).
+    selection: GenerationParameters,
 }
 
 /// A verification pass between its run and its commit.
@@ -120,6 +125,31 @@ impl FirstNativeStepSession {
     /// The tokens this session committed, in generation order.
     pub fn committed_tokens(&self) -> &[TokenId] {
         &self.committed
+    }
+
+    /// Sets the parameters this session's tokens are selected under: those of
+    /// the request it serves.
+    pub(crate) fn set_selection(&mut self, parameters: &GenerationParameters) {
+        self.selection = parameters.clone();
+    }
+
+    /// The token the generation loop selects for `logits` after the committed
+    /// tokens: the loop's own selection under this session's parameters.
+    pub(crate) fn select_token(&self, logits: Vec<f32>) -> Result<TokenId, InferenceApiError> {
+        self.select_token_after(&[], logits)
+    }
+
+    /// The token the generation loop selects for `logits` after the committed
+    /// tokens followed by `drafts`. Verification uses it for each row, so a
+    /// row's choice is the loop's choice at that position.
+    pub(crate) fn select_token_after(
+        &self,
+        drafts: &[TokenId],
+        logits: Vec<f32>,
+    ) -> Result<TokenId, InferenceApiError> {
+        let history: Vec<TokenId> = self.committed.iter().chain(drafts).copied().collect();
+        loop_selected_token(&self.request, &self.selection, &history, logits)
+            .map_err(InferenceApiError::from)
     }
 
     pub fn prompt_token_count(&self) -> u64 {
@@ -225,6 +255,7 @@ impl ProductionLoadedModel {
         let sequence = STEP_SESSION_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut request = prepared.generation_request;
         request.request_id = GenerationRequestId::new(format!("step-session-{sequence}"))?;
+        let selection = request.parameters.clone();
         Ok(FirstNativeStepSession {
             session: prepared.session,
             request,
@@ -237,6 +268,7 @@ impl ProductionLoadedModel {
             verify: None,
             verify_plans: BTreeMap::new(),
             scope: scope.map(str::to_owned),
+            selection,
         })
     }
 
@@ -1259,7 +1291,10 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
             .model
             .step_prefill(self.session)
             .map_err(|error| error.to_string())?;
-        let token = greedy_token_from_logits(&logits).ok_or("the prefill produced no logits")?;
+        let token = self
+            .session
+            .select_token(logits)
+            .map_err(|error| error.to_string())?;
         self.model
             .step_commit(self.session, token)
             .map_err(|error| error.to_string())?;
@@ -1284,9 +1319,14 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
             .model
             .step_verify(self.session, &tokens[1..])
             .map_err(|error| error.to_string())?;
-        rows.iter()
-            .map(|row| {
-                greedy_token_from_logits(row).ok_or_else(|| "an empty logits row".to_string())
+        // Row `i` is the choice after input `i`: after the committed tokens
+        // and the first `i` drafts. Nothing was committed by the pass.
+        rows.into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                self.session
+                    .select_token_after(&tokens[1..index + 1], row)
+                    .map_err(|error| error.to_string())
             })
             .collect()
     }
@@ -1395,11 +1435,12 @@ impl<'a> StepServingExecutor<'a> {
 
     /// Commits the greedy token of `logits` for `id` and reports it.
     fn emit(&mut self, id: ServingSessionId, logits: &[f32]) -> StepOutcome {
-        let Some(token) = greedy_token_from_logits(logits) else {
-            return StepOutcome::Failed("step produced no logits".into());
-        };
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} is not open"));
+        };
+        let token = match session.step.select_token(logits.to_vec()) {
+            Ok(token) => token,
+            Err(error) => return StepOutcome::Failed(error.to_string()),
         };
         if let Err(error) = self.model.step_commit(&mut session.step, token) {
             return StepOutcome::Failed(error.to_string());
