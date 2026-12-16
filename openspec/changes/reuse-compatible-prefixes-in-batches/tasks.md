@@ -13,7 +13,7 @@
 ## 3. E07 Measured prefix savings in batches
 
 - [x] 3.1 Implement E07: Batch scheduling SHALL integrate compatible prefix reuse and report actual avoided prefill tokens/time separately from cache lookups and prefetch hits.
-- [ ] 3.2 Add the positive conformance case: when a batch contains requests with authorized common prefixes, verify results match uncached generation and useful saved-prefill work is reported.
+- [x] 3.2 Add the positive conformance case: when a batch contains requests with authorized common prefixes, verify results match uncached generation and useful saved-prefill work is reported.
 - [x] 3.3 Add the failure/isolation case: when prefix sharing increases memory pressure or crosses a privacy scope, verify admission uses a safe miss or eviction without counting lookup hits as performance savings.
 
 ## 4. Qualification, rollout and documentation
@@ -65,3 +65,16 @@ Ticked in this pass: none. Not ticked, with reasons:
 - 3.1 and 3.2: the batch scheduler (`batching.rs`, `serve_on_production_model`) does not use prefix reuse; the serving requests carry no generation parameters. The production generation call does, so the positive identity holds there, but no batch contract is measured.
 - 4.x: not run across both workspaces and extension repositories for this slice; no real-checkpoint or hardware campaign; cancellation during a lease is not covered.
 - Timing and savings are not measured here; hit counts only show that the suffix ran over the registered rows.
+
+## Implementation status (serving batch slice: prefix reuse on the service path)
+
+Wired: `serve_on_production_model_with` (`first_native_runtime/session_steps.rs`) takes per-session `ServingSessionSpec` values. A session with `prefix_scope` is credited, at submission, with the longest registered prefix of its prompt under the same sharing key (`ContinuousServingLoop::submit_with_prefilled_prefix`), so the loop plans only the suffix. The executor binds the prefix rows when the loop admits the session (`bind_serving_prefix`, a hit). If the bind is a safe miss (bf16 or q8_0 stores, or a recurrent model), the executor prefills the prefix rows itself, so the tokens do not change. `ServedOnModel.prefix` reports hits, misses and `prefill_rows_avoided`, kept apart from lookups. Sessions that name an adapter set are refused on this path, and the sharing key includes the scope.
+
+Ticked: 3.2. Evidence, on Reference CPU with the registered Qwen fixture: `serving_prefix_reuse_matches_the_loop_and_counts_bound_rows` (f32: two sessions sharing a registered prefix equal the uncached reference, with 2 hits and 2 x boundary rows avoided; bf16 and q8_0: counted safe misses with identical tokens) and `serving_prefix_is_never_shared_across_scopes_prompts_or_adapters` (other scope, non-prefix prompt and adapter set: no credit, no bound rows). Mutation checks: dropping the scope from the lookup, dropping the prefix-row prefill on a miss, and dropping the loop credit each fail these tests.
+
+Not done, with reasons:
+- 2.1: versioned fingerprints and the Radix/Trie benchmark are not implemented; the lookup keys on scope and exact token prefix.
+- Time is not measured. Only avoided prefill rows are counted; no speed claim is made.
+- `batching.rs` is not changed. The serving loop (`serving_loop.rs`) is the batch path here; the batch contract types are not consumed.
+- `first_native_runtime/reuse.rs` gained two `pub(crate)` methods (`serving_prefix_boundary`, `bind_serving_prefix`), because the prefix registry is private to that module. `recurrent_state.rs` is unchanged.
+- 4.x: no qualification across workspaces, no real-checkpoint or hardware campaign, and lease retirement under cancellation is not exercised on this path.

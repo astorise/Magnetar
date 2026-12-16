@@ -193,6 +193,9 @@ impl ServingStep {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StepOutcome {
     Token(u32),
+    /// The token is delivered, then the session stops: the generation loop
+    /// delivers its EOS token before it stops.
+    StopAfter(u32),
     Stop,
     Failed(String),
 }
@@ -417,6 +420,29 @@ impl ContinuousServingLoop {
         Ok(())
     }
 
+    /// Submits a session whose first `prefilled` prompt tokens are already
+    /// bound from a shared prefix (`reuse-compatible-prefixes-in-batches`).
+    /// The loop plans only the remaining prompt, starting at `prefilled`; the
+    /// executor is responsible for those rows being in the session's KV before
+    /// its first chunk runs. `prefilled` must be strictly below the prompt
+    /// length, so the suffix always produces the first token's logits.
+    pub fn submit_with_prefilled_prefix(
+        &mut self,
+        request: ServingRequest,
+        prefilled: usize,
+    ) -> Result<(), ServingError> {
+        if prefilled == 0 || prefilled >= request.prompt_tokens {
+            return Err(ServingError::InvalidRequest {
+                reason: "a bound prefix must be a non-empty strict prefix of the prompt",
+            });
+        }
+        self.submit(request)?;
+        if let Some(session) = self.sessions.get_mut(&request.id) {
+            session.processed = prefilled;
+        }
+        Ok(())
+    }
+
     /// Cancels a session. Its future work stops now. If it is part of the
     /// step in flight, its KV commitment is kept until that step completes.
     pub fn cancel(&mut self, id: ServingSessionId) -> Result<(), ServingError> {
@@ -575,10 +601,12 @@ impl ContinuousServingLoop {
             }
             match outcomes.get(id) {
                 None if *emits => return Err(ServingError::MissingStepOutcome(*id)),
-                Some(StepOutcome::Token(_) | StepOutcome::Stop) if !*emits => {
+                Some(StepOutcome::Token(_) | StepOutcome::StopAfter(_) | StepOutcome::Stop)
+                    if !*emits =>
+                {
                     return Err(ServingError::UnexpectedStepOutcome(*id));
                 }
-                Some(StepOutcome::Token(_))
+                Some(StepOutcome::Token(_) | StepOutcome::StopAfter(_))
                     if session.stream.len() >= self.policy.stream_capacity =>
                 {
                     return Err(ServingError::StreamOverflow(*id));
@@ -606,6 +634,10 @@ impl ContinuousServingLoop {
     fn apply_decode(&mut self, id: ServingSessionId, outcome: Option<StepOutcome>) {
         match outcome {
             Some(StepOutcome::Token(value)) => self.emit_token(id, value),
+            Some(StepOutcome::StopAfter(value)) => {
+                self.emit_token(id, value);
+                self.finish_session(id, SessionOutcome::Stopped);
+            }
             Some(StepOutcome::Stop) => {
                 self.finish_session(id, SessionOutcome::Stopped);
             }
@@ -633,6 +665,13 @@ impl ContinuousServingLoop {
                     session.phase = SessionPhase::Decode;
                 }
                 self.emit_token(id, value);
+            }
+            Some(StepOutcome::StopAfter(value)) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.phase = SessionPhase::Decode;
+                }
+                self.emit_token(id, value);
+                self.finish_session(id, SessionOutcome::Stopped);
             }
             Some(StepOutcome::Stop) => {
                 self.finish_session(id, SessionOutcome::Stopped);

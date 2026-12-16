@@ -41,3 +41,15 @@
 ## Implementation status (runtime-side, Reference CPU)
 
 `serving_loop` now has an E02 prefill time budget (`ServingPolicy::prefill_time_budget_micros` over an estimated per-token cost, deterministic) and a driver (`drive_to_completion`, `serve_precomputed`, `ServingEntry`; default `Direct`). The loop is not yet driving real per-step generation: sessions are served from token sequences produced ahead of time on the Reference CPU, so the loop schedules delivery, backpressure and cancellation, not per-step compute. `serving_routing` is not wired (no production path selects among several local Model Instances). Tasks stay unticked: E01 and E02 are not yet driven by production generation, and the qualification items remain open.
+
+## Implementation status (service requests carry generation parameters)
+
+Wired: `ServingSessionSpec` (`first_native_runtime/session_steps.rs`) carries each session's `GenerationParameters` and `StopConditions`. Selection is the generation loop's `loop_selected_token`, through the step session's selection. EOS stopping is the loop's `stop_reason_for`. As in the loop, the EOS token is delivered and then the session stops, through the new `StepOutcome::StopAfter`. The served result reports each session's `SessionOutcome` (Completed, Stopped or Failed). The deadline is the loop's `deadline_step`, unchanged. Serving refuses, with `InvalidRequest`, sampling without greedy selection, speculation, adapter sets, request-level KV precision, logits processors, and stop tokens or sequences.
+
+Evidence, on Reference CPU with the registered Qwen fixture: `serving_sessions_select_and_stop_like_the_loop_under_their_own_settings`, `serving_eos_output_policy_matches_the_loop_under_either_policy`, `serving_refuses_the_settings_it_does_not_carry`. Mutation checks: removing the loop's stop check, and delivering EOS as an ordinary token, each fail these tests. Dropping the loop's prefix credit fails `serving_prefix_reuse_matches_the_loop_and_counts_bound_rows`.
+
+Not ticked, with reasons:
+- 2.1: stop tokens, stop sequences and wall-clock `max_generation_millis` are not carried by serving requests, and this is not the default service path (`A05` is not wired).
+- 3.1, 3.2: chunked-prefill fairness and TTFT/TPOT are not measured.
+- 4.x, 5.x: routing (`serving_routing.rs`) is not wired, and QoS budgets are not measured.
+- 6.x: qualification, real hardware and rollout were not run.
