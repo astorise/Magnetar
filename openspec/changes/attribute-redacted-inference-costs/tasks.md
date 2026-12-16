@@ -12,9 +12,9 @@
 
 ## 3. D01 Anonymized access traces and cache simulation
 
-- [ ] 3.1 Implement D01: Offline tools SHALL evaluate LRU, LFU, SLRU, weighted-cost and offline-optimum cache policies from redacted tensor/expert access traces and budget ladders.
-- [ ] 3.2 Add the positive conformance case: when a versioned trace is replayed, verify the simulator reports hit, prefetch, bytes moved, stall costs and an offline-oracle bound under identical budgets.
-- [ ] 3.3 Add the failure/isolation case: when a trace lacks complete future access information or contains sensitive identities, verify the oracle is marked unavailable and sensitive content is removed before export.
+- [x] 3.1 Implement D01: Offline tools SHALL evaluate LRU, LFU, SLRU, weighted-cost and offline-optimum cache policies from redacted tensor/expert access traces and budget ladders.
+- [x] 3.2 Add the positive conformance case: when a versioned trace is replayed, verify the simulator reports hit, prefetch, bytes moved, stall costs and an offline-oracle bound under identical budgets.
+- [x] 3.3 Add the failure/isolation case: when a trace lacks complete future access information or contains sensitive identities, verify the oracle is marked unavailable and sensitive content is removed before export.
 
 ## 4. Qualification, rollout and documentation
 

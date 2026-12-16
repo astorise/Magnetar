@@ -137,6 +137,23 @@ pub struct LoadSample {
     pub resources: ResourceUsage,
 }
 
+/// The KV history a campaign ran with (`quantize-kv-history` 1.4): the
+/// precisions its K and V stores resolved to, why any requested precision
+/// fell back, the bytes one token of history takes, and the longest context
+/// the campaign's KV budget admits at those bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KvHistoryReport {
+    pub key_precision: String,
+    pub value_precision: String,
+    /// The first rows kept exact (`keep-turboquant-kv-head-exact`); 0 for none.
+    pub exact_rows: u64,
+    pub bytes_per_token: u64,
+    pub kv_budget_bytes: u64,
+    pub longest_admitted_context_tokens: u64,
+    /// Why a requested precision was not used, empty when all were.
+    pub fallbacks: Vec<String>,
+}
+
 /// Summaries over the measured (post-warmup) samples only.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WarmStatistics {
@@ -220,6 +237,10 @@ pub struct CampaignReport {
     pub manifest: RunManifest,
     pub manifest_digest: String,
     pub load: Option<LoadSample>,
+    /// The KV history the campaign ran with, when it recorded one. Not part
+    /// of the manifest, so the manifest digest is the same with or without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_history: Option<KvHistoryReport>,
     pub samples: Vec<RunSample>,
     pub warm_statistics: WarmStatistics,
     pub hardware: HardwareCapabilityMatrix,
@@ -290,6 +311,18 @@ impl CampaignReport {
         if let Some(load) = &self.load {
             out.push_str(&format!("Model load: {:.0} ms.\n\n", load.duration_ms));
         }
+        if let Some(kv) = &self.kv_history {
+            out.push_str(&format!(
+                "KV history: K `{}`, V `{}`, {} exact rows, {} bytes per token; \
+                 {} tokens admitted in a {} byte budget.\n\n",
+                kv.key_precision,
+                kv.value_precision,
+                kv.exact_rows,
+                kv.bytes_per_token,
+                kv.longest_admitted_context_tokens,
+                kv.kv_budget_bytes,
+            ));
+        }
         out.push_str("| Warm metric | Median | p95 | Samples |\n|---|---|---|---|\n");
         out.push_str(&summary_row("TTFT", &stats.time_to_first_token_ms, "ms"));
         out.push_str(&summary_row("TPOT", &stats.time_per_output_token_ms, "ms"));
@@ -337,6 +370,7 @@ impl CampaignReport {
 pub struct Campaign {
     manifest: RunManifest,
     load: Option<LoadSample>,
+    kv_history: Option<KvHistoryReport>,
     samples: Vec<RunSample>,
 }
 
@@ -345,6 +379,7 @@ impl Campaign {
         Self {
             manifest,
             load: None,
+            kv_history: None,
             samples: Vec::new(),
         }
     }
@@ -355,6 +390,12 @@ impl Campaign {
 
     pub fn record_load(&mut self, load: LoadSample) {
         self.load = Some(load);
+    }
+
+    /// Records the KV history the campaign ran with (`quantize-kv-history`
+    /// 1.4); the report carries it.
+    pub fn record_kv_history(&mut self, kv_history: KvHistoryReport) {
+        self.kv_history = Some(kv_history);
     }
 
     pub fn record(
@@ -499,6 +540,7 @@ impl Campaign {
             manifest_digest: self.manifest.digest(),
             manifest: self.manifest,
             load: self.load,
+            kv_history: self.kv_history,
             samples: self.samples,
             warm_statistics,
             hardware,

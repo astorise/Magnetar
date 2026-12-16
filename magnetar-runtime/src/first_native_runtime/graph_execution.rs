@@ -2638,8 +2638,9 @@ pub(super) fn execute_first_native_graph_nodes(
                             node_id,
                         );
                         // A store in a TurboQuant precision is admitted at
-                        // its stored size and created by the Provider in
-                        // that precision (`turboquant-kv-history`).
+                        // the stored size its Provider reports for it, and
+                        // created by the Provider in that precision
+                        // (`turboquant-kv-history`, `quantize-kv-history` 1.2).
                         let precision = spec.precisions.for_role(role);
                         let head_dimension = profile
                             .kv_head_dimensions
@@ -2656,7 +2657,9 @@ pub(super) fn execute_first_native_graph_nodes(
                         let compact = match head_dimension {
                             Some(head) if precision != KvStorePrecision::F32 => Some((
                                 head,
-                                precision.stored_bytes_with_head(capacity, width, head, exact_rows),
+                                dispatch_ctx.provider.kv_store_stored_bytes(
+                                    precision, capacity, width, head, exact_rows,
+                                ),
                             )),
                             _ => None,
                         };

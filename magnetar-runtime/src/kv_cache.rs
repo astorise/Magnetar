@@ -6,6 +6,7 @@
 //! compatibility, memory accounting, policy, affinity, and redacted
 //! observability for this state.
 
+use crate::kv_page_pool::{KvPagePool, KvPagePoolError, KvPoolPressure, KvSequenceState};
 use crate::model_instance::ModelInstanceId;
 use crate::{
     ComputeDType, DTypeDescriptor, DeviceBinding, FallbackClass, GenerationModelReference,
@@ -714,11 +715,23 @@ impl KvCacheObservation {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Tokens per page of the page ledger that a [`KvCacheManager`] keeps.
+pub const DEFAULT_KV_PAGE_SIZE_TOKENS: u32 = 16;
+
+/// Pages in the default page ledger: 16,777,216 tokens across live caches.
+/// Pages are materialized only as they are used, so the budget costs memory
+/// in proportion to live tokens.
+pub const DEFAULT_KV_PAGE_COUNT: u32 = 1 << 20;
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct KvCacheManager {
     next_id: u64,
     caches: BTreeMap<KvCacheId, KvCache>,
     observations: Vec<KvCacheObservation>,
+    /// Page authority for every cache's lifecycle: a cache's sequence in this
+    /// ledger holds the pages its committed tokens occupy. The Provider-owned
+    /// K/V tensors are not moved; see [`KvPagePool::new_ledger`].
+    pages: KvPagePool,
 }
 
 impl Default for KvCacheManager {
@@ -729,11 +742,35 @@ impl Default for KvCacheManager {
 
 impl KvCacheManager {
     pub fn new() -> Self {
+        let pages = KvPagePool::new_ledger(DEFAULT_KV_PAGE_SIZE_TOKENS, DEFAULT_KV_PAGE_COUNT)
+            .expect("default KV page budget is non-zero");
+        Self::with_page_pool(pages)
+    }
+
+    /// A manager whose page ledger is `pages`, for a bounded page budget.
+    pub fn with_page_pool(pages: KvPagePool) -> Self {
         Self {
             next_id: 1,
             caches: BTreeMap::new(),
             observations: Vec::new(),
+            pages,
         }
+    }
+
+    /// The page ledger that backs this manager's cache lifecycle.
+    pub fn page_pool(&self) -> &KvPagePool {
+        &self.pages
+    }
+
+    /// Page accounting of one cache, in the [`KvCachePageMetadata`] shape.
+    pub fn page_metadata(&self, id: &KvCacheId) -> Result<KvCachePageMetadata, KvCacheError> {
+        self.pages.page_metadata(id).map_err(pool_error)
+    }
+
+    /// Whether `tokens` more committed tokens fit the page ledger now. Pages
+    /// pending recycle do not count.
+    pub fn can_append_tokens(&self, id: &KvCacheId, tokens: u32) -> Result<(), KvCacheError> {
+        self.pages.check_append(id, tokens).map_err(pool_error)
     }
 
     pub fn caches(&self) -> impl Iterator<Item = &KvCache> {
@@ -768,6 +805,14 @@ impl KvCacheManager {
             return Err(KvCacheError::CacheAdmissionDenied);
         }
         let id = KvCacheId::runtime_issued(self.next_id);
+        let tokens = cache.layout.current_token_length;
+        if tokens == 0 {
+            self.pages.create_sequence(id.clone()).map_err(pool_error)?;
+        } else {
+            self.pages
+                .create_sequence_with_tokens(id.clone(), tokens)
+                .map_err(pool_error)?;
+        }
         self.next_id = self.next_id.saturating_add(1);
         cache.id = id.clone();
         cache.lifecycle = KvCacheLifecycleState::Empty;
@@ -786,6 +831,16 @@ impl KvCacheManager {
         memory: &mut MemoryManager,
     ) -> Result<MemoryAllocationId, KvCacheError> {
         let request = self.cache(id)?.allocation_request()?;
+        // MemoryManager admission for K/V pages: refuse before allocating
+        // when the page ledger has no page free or pending recycle.
+        if self.pages.pressure() == KvPoolPressure::Exhausted {
+            self.observe(
+                KvCacheObservationKind::MemoryPressure,
+                Some(id.clone()),
+                "kv page ledger exhausted",
+            );
+            return Err(KvCacheError::CacheMemoryPressure);
+        }
         let allocation = memory
             .allocate(request)
             .map_err(|_| KvCacheError::CacheAllocationFailed)?;
@@ -825,7 +880,7 @@ impl KvCacheManager {
     }
 
     pub fn prefill_completed(&mut self, id: &KvCacheId, tokens: u32) -> Result<(), KvCacheError> {
-        self.cache_mut(id)?.complete_prefill(tokens)?;
+        self.commit_tokens(id, tokens, KvCache::complete_prefill)?;
         self.observe(
             KvCacheObservationKind::PrefillCompleted,
             Some(id.clone()),
@@ -835,7 +890,7 @@ impl KvCacheManager {
     }
 
     pub fn decode_append(&mut self, id: &KvCacheId, tokens: u32) -> Result<(), KvCacheError> {
-        self.cache_mut(id)?.append_tokens(tokens)?;
+        self.commit_tokens(id, tokens, |cache, tokens| cache.append_tokens(tokens))?;
         self.observe(
             KvCacheObservationKind::DecodeAppend,
             Some(id.clone()),
@@ -864,6 +919,7 @@ impl KvCacheManager {
         );
         self.cache_mut(id)?
             .transition_to(KvCacheLifecycleState::Evicted)?;
+        self.retire_pages(id, KvPagePool::release)?;
         self.observe(
             KvCacheObservationKind::Evicted,
             Some(id.clone()),
@@ -884,6 +940,9 @@ impl KvCacheManager {
 
     pub fn release(&mut self, id: &KvCacheId) -> Result<(), KvCacheError> {
         self.cache_mut(id)?.lifecycle = KvCacheLifecycleState::Released;
+        // A released cache stops future work; pages a read still pins stay
+        // leased until that read completes.
+        self.retire_pages(id, KvPagePool::cancel)?;
         self.observe(
             KvCacheObservationKind::Released,
             Some(id.clone()),
@@ -898,6 +957,9 @@ impl KvCacheManager {
         if self.cache_mut(id)?.lifecycle != KvCacheLifecycleState::Released {
             return Err(KvCacheError::CacheMutationDenied);
         }
+        // The page record of a released cache is already retired by
+        // `release`; dropping it here only frees the bookkeeping.
+        let _ = self.pages.forget(id);
         self.caches.remove(id).ok_or(KvCacheError::CacheNotFound)
     }
 
@@ -934,6 +996,35 @@ impl KvCacheManager {
         Ok(ids)
     }
 
+    /// Validates the cache transition on a copy, then commits `tokens` to the
+    /// page ledger and the cache together, so a refused commit changes neither.
+    fn commit_tokens(
+        &mut self,
+        id: &KvCacheId,
+        tokens: u32,
+        transition: impl FnOnce(&mut KvCache, u32) -> Result<(), KvCacheError>,
+    ) -> Result<(), KvCacheError> {
+        let mut next = self.cache(id)?.clone();
+        transition(&mut next, tokens)?;
+        self.pages.check_append(id, tokens).map_err(pool_error)?;
+        self.pages.append_tokens(id, tokens).map_err(pool_error)?;
+        *self.cache_mut(id)? = next;
+        Ok(())
+    }
+
+    /// Retires the page record of `id` if it is still active. A cache whose
+    /// record is already retired, or that has none, is left alone.
+    fn retire_pages(
+        &mut self,
+        id: &KvCacheId,
+        retire: fn(&mut KvPagePool, &KvCacheId) -> Result<(), KvPagePoolError>,
+    ) -> Result<(), KvCacheError> {
+        if self.pages.sequence_state(id) == Ok(KvSequenceState::Active) {
+            retire(&mut self.pages, id).map_err(pool_error)?;
+        }
+        Ok(())
+    }
+
     fn observe(
         &mut self,
         kind: KvCacheObservationKind,
@@ -942,6 +1033,20 @@ impl KvCacheManager {
     ) {
         self.observations
             .push(KvCacheObservation::redacted(kind, cache, message));
+    }
+}
+
+/// Maps a page ledger refusal onto the cache error that callers already
+/// handle: exhaustion and pending recycle are memory pressure.
+fn pool_error(error: KvPagePoolError) -> KvCacheError {
+    match error {
+        KvPagePoolError::PoolExhausted { .. } | KvPagePoolError::AwaitingRecycle { .. } => {
+            KvCacheError::CacheMemoryPressure
+        }
+        KvPagePoolError::SequenceNotFound => KvCacheError::CacheNotFound,
+        KvPagePoolError::SequenceNotActive(_) => KvCacheError::CacheReleased,
+        KvPagePoolError::TokenCountOverflow => KvCacheError::CacheCapacityExceeded,
+        _ => KvCacheError::CacheInternal,
     }
 }
 
@@ -1026,3 +1131,6 @@ fn validate_kv_cache_identity(value: &str) -> Result<(), KvCacheError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

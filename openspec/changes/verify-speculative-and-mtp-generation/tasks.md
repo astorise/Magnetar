@@ -7,7 +7,7 @@
 ## 2. Verification and n-gram drafts (stage 1)
 
 - [ ] 2.1 Implement the verify step: extend graph over the last committed token plus `k` drafts, greedy acceptance, the target's correction, KV commit of accepted rows only.
-- [ ] 2.2 Implement the n-gram draft source over the request's prompt and generated tokens.
+- [x] 2.2 Implement the n-gram draft source over the request's prompt and generated tokens.
 - [ ] 2.3 Add `GenerationParameters` speculation settings, the instance default, the disable control and drafted/accepted usage counts.
 - [ ] 2.4 Capture and replay verify steps for a small set of draft lengths; adaptive length within the bound; per-request fallback to target-only steps.
 - [ ] 2.5 Tests: greedy identity with target-only generation (tiny bundle on Reference CPU, real checkpoint on CUDA); all-rejected and all-accepted steps; cancellation during verification leaves committed KV unchanged; no cross-request draft input.
@@ -31,3 +31,13 @@
 - [ ] 5.1 cargo fmt/clippy/tests in the Runtime, affected Providers and Components; WIT validation; native and `wasm32` builds.
 - [ ] 5.2 Document the controls, the exactness guarantee, the measured gains per prompt class and the limits (no prefill effect, acceptance-dependent).
 - [ ] 5.3 Update the roadmap coverage index (E08 for stages 1-2, F03 and E09 for stage 3) only with qualified evidence.
+
+## Implementation status (runtime slice, Reference CPU not yet driven)
+
+Ticked: 2.2 (n-gram source, earlier change). Changed without ticking: `GenerationUsage.speculation` is populated from `SpeculativeSession` stats via `SpeculativeOutput::usage` (2.3 part); the env disable mirror `MAGNETAR_DISABLE_SPECULATION` is applied in `SpeculativeSession::new`. The commit rule was reviewed: the spec and design now both state that the pending token and accepted drafts are committed by a step, and the correction becomes the next pending token (measured: the rule does not change verify passes per token).
+
+Not ticked, with reasons:
+- 2.1: the verify step over an extend graph is not implemented; `build-extend-graph` (1.1) and the multi-row attention check (1.2) are open.
+- 2.3: the per-Model-Instance default is not added; no real generation path consumes it yet.
+- 2.4, 2.5, 2.6: no adaptive captured lengths, no real-Component identity tests, no campaign.
+- 3.x, 4.x, 5.x: not started.
