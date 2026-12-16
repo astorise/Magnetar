@@ -75,3 +75,19 @@ Stage 1 (extend graph, verification, n-gram) lands behind the disabled-by-defaul
 - Default `k` and n-gram length per profile, from the first campaign.
 - Whether the draft model shares the target's Provider stream (simplest) or runs concurrently on another Device.
 - The exact MTP head declaration, once a Component for an MTP model family exists.
+
+## Engine design: prefix reuse, variable commit, multi-row verify (Reference CPU slice)
+
+This section records the runtime decisions for the first engine slice (`first_native_runtime`, `speculative_generation`). Graph export (`build-extend-graph`) is out of scope: the verify pass uses the Component's existing history-prefill graph at each draft length, so no WIT change is made.
+
+**(A) Prefill from a validated prefix boundary: copy-on-bind.** A prefix's committed KV rows are in-place stores (`append-kv-history-in-place`). Sharing them would let the new session's appends write rows the prefix session still owns, so the new session copies the prefix's first `boundary` rows, per layer and role, into stores it admits itself (host read of the committed store, then `write_tensor_value_admitted`). Cost: one copy of the prefix rows; the prefix compute is still saved. Scope: f32 stores only. A bf16, TurboQuant or block-quantized store cannot be row-copied by this path, so those requests get a safe `Miss`, not a partial copy. After the copy, the suffix runs as ordinary span prefill from `start = boundary`, which reads the copied rows as history.
+
+**(B) Variable commit of accepted rows.** A verify step over `[pending, d1..dk]` writes `k+1` rows in place at `start = committed rows`, without adopting them. Commit takes the pending token's row and the `j` accepted drafts (`j+1` rows): the engine sets each layer's valid rows to `start + j + 1`, promotes through `KvUpdateTransaction` and advances the cache count by `j+1` (`append_decode_kv_cache`). The correction `s(j+1)` becomes the new pending token and has no row yet, as in a decode step. Admission is checked once for the worst case (`kv_cache_can_append(k+1)`) before the pass.
+
+Rejected rows need no rollback. Attention is causal over absolute positions, and the cache count and the layer row count bound what is committed, so rejected rows are never adopted and the next pass overwrites them. `KvCacheManager::truncate` is a page-based operation (copy of partial tails, read fences) that the in-place path does not use, so this slice does not call it. Discard of an uncommitted verify state never releases the committed in-place stores (the existing rule for `rows.is_some()` with a committed cache).
+
+**(C) Host-side multi-row verify (Reference CPU).** The verify pass runs the history-prefill graph at length `k+1`, built without the last-row logits gather (`prepare` adds the gather, so verify uses a separate prepare path), and materializes the whole `logits` tensor on the host; each row's greedy choice is the row's argmax. Prepared plans are keyed by pass length, never reused across lengths (stale-plan rule). The in-place capacity check uses the store's physical rows, and the precision check requires f32 stores.
+
+**Trait change.** `VerifyTarget` gains `prefill_greedy` (commits prompt rows, returns the first pending token) and `commit_verified(accepted, next)`; `verify_greedy` stays non-committing. The speculative session commits through `commit_verified` after acceptance, so a failed verification changes no state.
+
+**Tests.** Uncached equality for (A) on the real Qwen Component (Reference CPU); speculative greedy identity against the non-speculative generation for `k` in {1, 2, 4}; all-rejected and all-accepted steps with a scripted draft source; bf16 and non-f32 prefix requests give a safe miss.

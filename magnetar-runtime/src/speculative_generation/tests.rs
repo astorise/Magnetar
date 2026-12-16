@@ -59,6 +59,8 @@ struct ToyTarget {
     rows: Vec<TokenId>,
     calls: usize,
     fail_on_call: Option<usize>,
+    /// Every commit the session made: the accepted drafts and the correction.
+    commits: Vec<(Vec<TokenId>, TokenId)>,
 }
 
 impl ToyTarget {
@@ -68,11 +70,25 @@ impl ToyTarget {
             rows: Vec::new(),
             calls: 0,
             fail_on_call: None,
+            commits: Vec::new(),
         }
     }
 }
 
 impl VerifyTarget for ToyTarget {
+    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+        let selections = self.verify_greedy(0, prompt)?;
+        selections
+            .last()
+            .copied()
+            .ok_or_else(|| "empty prompt".to_string())
+    }
+
+    fn commit_verified(&mut self, accepted: &[TokenId], next: TokenId) -> Result<(), String> {
+        self.commits.push((accepted.to_vec(), next));
+        Ok(())
+    }
+
     fn verify_greedy(
         &mut self,
         committed_rows: usize,
@@ -640,4 +656,27 @@ fn disabled_session_reports_target_only_stats_with_usage() {
         reference(copy_next, &prompt, 16, &[])
     );
     assert_eq!(output.usage(prompt.len()).speculation, Some(output.stats));
+}
+
+/// Each verification commits exactly what the step reports: the accepted
+/// drafts, then the correction as the next pending token.
+#[test]
+fn commit_receives_exactly_the_accepted_drafts_and_the_correction() {
+    let mut target = ToyTarget::new(copy_next);
+    let mut speculative = session(&[1, 2, 3], 2, true, 6, Vec::new());
+    speculative.prefill(&mut target).expect("prefill");
+    for drafts in [vec![1, 2], vec![9, 9], Vec::new()] {
+        let report = speculative
+            .step_with_drafts(&mut target, drafts.clone())
+            .expect("step");
+        let correction = *report.emitted.last().expect("a selection is emitted");
+        let (accepted, next) = target.commits.last().expect("a commit").clone();
+        assert_eq!(
+            accepted,
+            report.emitted[..report.accepted].to_vec(),
+            "{drafts:?}"
+        );
+        assert_eq!(next, correction, "{drafts:?}");
+        assert_eq!(accepted, drafts[..report.accepted].to_vec(), "{drafts:?}");
+    }
 }
