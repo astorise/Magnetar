@@ -27,6 +27,8 @@ pub use magnetar_core::device;
 #[allow(dead_code)]
 mod e2e_conformance;
 pub use magnetar_graph::execution_graph;
+pub use magnetar_kernel::accelerator_package;
+pub use magnetar_kernel::compiled_graph;
 pub use magnetar_kernel::execution_stream;
 pub use magnetar_provider_api::execution;
 pub mod first_native_implementation_cut;
