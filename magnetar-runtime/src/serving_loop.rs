@@ -55,6 +55,14 @@ pub struct ServingPolicy {
     pub stall_budget_steps: u64,
     /// Waiting steps that buy one priority level (starvation protection).
     pub aging_steps_per_level: u64,
+    /// Optional time budget, in estimated microseconds, for the chunkable
+    /// prefill tokens of one step (E02). `None` keeps segmentation bounded by
+    /// the token budgets only. The budget is applied to an estimate, not to a
+    /// wall clock, so planning stays deterministic.
+    pub prefill_time_budget_micros: Option<u64>,
+    /// Estimated cost of one prefill token in microseconds. Used only with
+    /// `prefill_time_budget_micros`; zero means no estimate is available.
+    pub prefill_token_cost_micros: u64,
 }
 
 impl ServingPolicy {
@@ -74,6 +82,13 @@ impl ServingPolicy {
         if self.aging_steps_per_level == 0 {
             return Err(ServingError::InvalidPolicy {
                 reason: "aging interval must be non-zero",
+            });
+        }
+        if let Some(budget) = self.prefill_time_budget_micros
+            && (self.prefill_token_cost_micros == 0 || budget < self.prefill_token_cost_micros)
+        {
+            return Err(ServingError::InvalidPolicy {
+                reason: "prefill time budget must cover at least one estimated prefill token",
             });
         }
         // Guarantees that a chunkable prefill never takes more than half of a
@@ -338,6 +353,17 @@ impl ContinuousServingLoop {
             .any(|session| session.phase != SessionPhase::Finished)
     }
 
+    /// Prefill tokens one step may take under the time budget (E02). Always at
+    /// least one token when a budget is set, because validation requires the
+    /// budget to cover one estimated token.
+    fn prefill_time_cap(&self) -> usize {
+        match self.policy.prefill_time_budget_micros {
+            Some(budget) => usize::try_from(budget / self.policy.prefill_token_cost_micros)
+                .unwrap_or(usize::MAX),
+            None => usize::MAX,
+        }
+    }
+
     pub fn submit(&mut self, request: ServingRequest) -> Result<(), ServingError> {
         if request.prompt_tokens == 0 || request.max_new_tokens == 0 {
             return Err(ServingError::InvalidRequest {
@@ -455,6 +481,10 @@ impl ContinuousServingLoop {
             .collect();
 
         let mut left = budget - decode.len();
+        // Time budget (E02) limits chunkable prefill only; an unsegmentable
+        // prompt that fits the token budget still runs whole, so it cannot
+        // starve behind the time cap.
+        let mut time_left = self.prefill_time_cap();
         let mut prefill = Vec::new();
         for id in prefill_order {
             if left == 0 {
@@ -466,6 +496,7 @@ impl ContinuousServingLoop {
                 remaining
                     .min(self.policy.max_prefill_chunk_tokens)
                     .min(left)
+                    .min(time_left)
             } else if remaining <= left {
                 remaining
             } else {
@@ -481,6 +512,7 @@ impl ContinuousServingLoop {
                 completes_prefill: len == remaining,
             });
             left -= len;
+            time_left = time_left.saturating_sub(len);
         }
 
         if decode.is_empty() && prefill.is_empty() {
@@ -784,6 +816,128 @@ pub fn held_sessions(loop_state: &ContinuousServingLoop) -> BTreeSet<ServingSess
         .filter(|(_, session)| session.holds_commit)
         .map(|(id, _)| *id)
         .collect()
+}
+
+/// Executes one planned step and reports the outcome of every session the
+/// step expects to emit (decode sessions, and prefill chunks that complete a
+/// prompt).
+pub trait ServingStepExecutor {
+    fn execute(&mut self, step: &ServingStep) -> BTreeMap<ServingSessionId, StepOutcome>;
+}
+
+/// Executor that replays token sequences computed ahead of time, one token per
+/// emitting step. A session whose sequence is exhausted stops.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PrecomputedTokenExecutor {
+    streams: BTreeMap<ServingSessionId, VecDeque<u32>>,
+}
+
+impl PrecomputedTokenExecutor {
+    pub fn new(sequences: impl IntoIterator<Item = (ServingSessionId, Vec<u32>)>) -> Self {
+        Self {
+            streams: sequences
+                .into_iter()
+                .map(|(id, tokens)| (id, tokens.into_iter().collect()))
+                .collect(),
+        }
+    }
+}
+
+impl ServingStepExecutor for PrecomputedTokenExecutor {
+    fn execute(&mut self, step: &ServingStep) -> BTreeMap<ServingSessionId, StepOutcome> {
+        step.decode
+            .iter()
+            .copied()
+            .chain(
+                step.prefill
+                    .iter()
+                    .filter(|chunk| chunk.completes_prefill)
+                    .map(|chunk| chunk.session),
+            )
+            .map(|id| {
+                let outcome = match self.streams.get_mut(&id).and_then(VecDeque::pop_front) {
+                    Some(token) => StepOutcome::Token(token),
+                    None => StepOutcome::Stop,
+                };
+                (id, outcome)
+            })
+            .collect()
+    }
+}
+
+/// Drives the loop until every submitted session is finished. Stream tokens
+/// are drained after each step, so the bounded per-session queues never
+/// overflow for a consumer that keeps up. Returns the tokens per session.
+pub fn drive_to_completion(
+    loop_state: &mut ContinuousServingLoop,
+    executor: &mut dyn ServingStepExecutor,
+    sessions: &[ServingSessionId],
+) -> Result<BTreeMap<ServingSessionId, Vec<u32>>, ServingError> {
+    let mut delivered: BTreeMap<ServingSessionId, Vec<u32>> =
+        sessions.iter().map(|id| (*id, Vec::new())).collect();
+    while loop_state.has_unfinished_sessions() {
+        let Some(step) = loop_state.plan_step()? else {
+            return Err(ServingError::InvalidRequest {
+                reason: "serving loop made no progress with unfinished sessions",
+            });
+        };
+        let outcomes = executor.execute(&step);
+        loop_state.complete_step(step.id, &outcomes)?;
+        for id in sessions {
+            let tokens = loop_state.drain_stream(*id, usize::MAX)?;
+            delivered
+                .entry(*id)
+                .or_default()
+                .extend(tokens.into_iter().map(|token| token.value));
+        }
+    }
+    Ok(delivered)
+}
+
+/// Selects how precomputed per-session generations are served.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ServingEntry {
+    /// Tokens are returned exactly as produced. The default.
+    #[default]
+    Direct,
+    /// Tokens are delivered through the continuous serving loop with the given
+    /// policy: admission against KV capacity, bounded stream queues, deadlines
+    /// and cancellation. Tokens are unchanged by construction.
+    ContinuousLoop(ServingPolicy),
+}
+
+/// Serves already generated token sequences under the selected entry. Each
+/// request's `max_new_tokens` must equal its sequence length.
+pub fn serve_precomputed(
+    entry: ServingEntry,
+    sessions: &[(ServingRequest, Vec<u32>)],
+) -> Result<BTreeMap<ServingSessionId, Vec<u32>>, ServingError> {
+    for (request, tokens) in sessions {
+        if request.max_new_tokens != tokens.len() {
+            return Err(ServingError::InvalidRequest {
+                reason: "max_new_tokens must equal the precomputed sequence length",
+            });
+        }
+    }
+    match entry {
+        ServingEntry::Direct => Ok(sessions
+            .iter()
+            .map(|(request, tokens)| (request.id, tokens.clone()))
+            .collect()),
+        ServingEntry::ContinuousLoop(policy) => {
+            let mut loop_state = ContinuousServingLoop::new(policy)?;
+            for (request, _) in sessions {
+                loop_state.submit(*request)?;
+            }
+            let ids: Vec<ServingSessionId> = sessions.iter().map(|(r, _)| r.id).collect();
+            let mut executor = PrecomputedTokenExecutor::new(
+                sessions
+                    .iter()
+                    .map(|(request, tokens)| (request.id, tokens.clone())),
+            );
+            drive_to_completion(&mut loop_state, &mut executor, &ids)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -139,7 +139,7 @@ struct Fence {
     failed_step: StepId,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Prepared<M> {
     generation: Arc<MetadataGeneration<M>>,
 }
@@ -148,7 +148,7 @@ struct Prepared<M> {
 ///
 /// Resident state is bounded: at most one step in flight, and at most one
 /// step being prepared or prepared-and-waiting at a time.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverlapPipeline<M> {
     next_step: u64,
     preparing: Option<StepId>,
@@ -367,6 +367,15 @@ impl<M> OverlapPipeline<M> {
             }),
             None => Ok(()),
         }
+    }
+
+    /// Discards a prepared but not yet submitted successor, for example when
+    /// its operation was cancelled before submission. Returns the discarded
+    /// step, if one was prepared.
+    pub fn discard_prepared(&mut self) -> Option<StepId> {
+        let step = self.prepared_step();
+        self.withhold_prepared();
+        step
     }
 
     fn withhold_prepared(&mut self) {

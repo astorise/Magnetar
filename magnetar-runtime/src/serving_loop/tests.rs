@@ -15,6 +15,8 @@ fn policy() -> ServingPolicy {
         stream_capacity: 4,
         stall_budget_steps: 2,
         aging_steps_per_level: 4,
+        prefill_time_budget_micros: None,
+        prefill_token_cost_micros: 0,
     }
 }
 
@@ -626,4 +628,122 @@ fn cancellation_at_higher_concurrency_frees_only_the_cancelled_commitment() {
             );
         }
     }
+}
+
+fn time_policy(budget: Option<u64>) -> ServingPolicy {
+    ServingPolicy {
+        prefill_time_budget_micros: budget,
+        prefill_token_cost_micros: 1000,
+        ..policy()
+    }
+}
+
+#[test]
+fn prefill_time_budget_must_cover_one_estimated_token() {
+    assert!(matches!(
+        ContinuousServingLoop::new(time_policy(Some(500))),
+        Err(ServingError::InvalidPolicy { .. })
+    ));
+    let without_cost = ServingPolicy {
+        prefill_time_budget_micros: Some(2000),
+        prefill_token_cost_micros: 0,
+        ..policy()
+    };
+    assert!(matches!(
+        ContinuousServingLoop::new(without_cost),
+        Err(ServingError::InvalidPolicy { .. })
+    ));
+    assert!(ContinuousServingLoop::new(time_policy(None)).is_ok());
+}
+
+#[test]
+fn prefill_time_budget_caps_each_step_and_still_completes() {
+    // 2000 us budget at 1000 us per token: at most two prefill tokens per step.
+    let mut serving = ContinuousServingLoop::new(time_policy(Some(2000))).unwrap();
+    serving.submit(request(1, 8, 2)).unwrap();
+    let mut executor = PrecomputedTokenExecutor::new([(sid(1), vec![11, 12])]);
+    let mut largest_chunk = 0;
+    let mut tokens = Vec::new();
+    while serving.has_unfinished_sessions() {
+        let step = serving.plan_step().unwrap().expect("progress");
+        for chunk in &step.prefill {
+            largest_chunk = largest_chunk.max(chunk.len);
+        }
+        let outcomes = executor.execute(&step);
+        serving.complete_step(step.id, &outcomes).unwrap();
+        tokens.extend(
+            serving
+                .drain_stream(sid(1), usize::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|token| token.value),
+        );
+    }
+    assert!(
+        largest_chunk <= 2,
+        "chunk of {largest_chunk} exceeds the time cap"
+    );
+    assert_eq!(tokens, vec![11, 12]);
+}
+
+#[test]
+fn serving_entry_delivers_precomputed_tokens_unchanged_with_and_without_loop() {
+    let sessions = vec![
+        (request(1, 3, 4), vec![5, 6, 7, 8]),
+        (request(2, 9, 2), vec![40, 41]),
+    ];
+    let direct = serve_precomputed(ServingEntry::Direct, &sessions).unwrap();
+    assert_eq!(direct[&sid(1)], vec![5, 6, 7, 8]);
+    assert_eq!(direct[&sid(2)], vec![40, 41]);
+    let looped = serve_precomputed(ServingEntry::ContinuousLoop(policy()), &sessions).unwrap();
+    assert_eq!(looped, direct);
+    let timed = serve_precomputed(
+        ServingEntry::ContinuousLoop(time_policy(Some(2000))),
+        &sessions,
+    )
+    .unwrap();
+    assert_eq!(timed, direct);
+}
+
+#[test]
+fn serving_entry_rejects_length_mismatch() {
+    let sessions = vec![(request(1, 3, 4), vec![5, 6])];
+    assert!(matches!(
+        serve_precomputed(ServingEntry::Direct, &sessions),
+        Err(ServingError::InvalidRequest { .. })
+    ));
+}
+
+#[test]
+fn serving_loop_on_reference_cpu_generation_is_token_identical() {
+    let generation =
+        crate::first_native_runtime::run_first_native_fixture_generation("hi").unwrap();
+    let tokens = generation.result.output.generated_token_ids.clone();
+    assert!(
+        !tokens.is_empty(),
+        "reference generation produced no tokens"
+    );
+    let prompt_tokens = generation.result.output.usage.prompt_tokens.max(1);
+    let id = sid(7);
+    let sessions = vec![(
+        ServingRequest {
+            id,
+            prompt_tokens,
+            max_new_tokens: tokens.len(),
+            priority: 0,
+            deadline_step: None,
+            supports_chunked_prefill: true,
+        },
+        tokens.clone(),
+    )];
+    let direct = serve_precomputed(ServingEntry::Direct, &sessions).unwrap();
+    let looped = serve_precomputed(ServingEntry::ContinuousLoop(policy()), &sessions).unwrap();
+    let timed = serve_precomputed(
+        ServingEntry::ContinuousLoop(time_policy(Some(2000))),
+        &sessions,
+    )
+    .unwrap();
+    assert_eq!(direct[&id], tokens);
+    assert_eq!(looped, direct);
+    assert_eq!(timed, direct);
 }
