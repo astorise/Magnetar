@@ -55,3 +55,13 @@ Not ticked, with reasons:
 - 4.3: lease retirement while a slot is in flight is not covered by this slice.
 
 Pre-existing, found while testing and not changed here: after a session finishes, its graph intermediates (`edge.*`, `layerN.*` outputs) stay admitted under the session's KV-cache owner, so a finished session leaves about 60 live allocations on the tiny fixture, with or without prefix reuse. The bound prefix stores themselves are released.
+
+## Implementation status (production path slice: explicit prefix registration on the generation call)
+
+Wired: `ProductionLoadedModel::register_prefix(scope, adapter_set, tokens)` keeps a committed step session over a prefix alive under a sharing key (scope plus adapter identity, length-prefixed). A request with `GenerationParameters::prefix_scope` set reuses the longest registered prefix of its prompt under the same key through `step_prefill_from_prefix` (copy-on-bind, f32 only). Counters: `prefix_reuse_hits()` and `prefix_reuse_misses()`. Registrations are bounded (`MAX_REGISTERED_PREFIXES`), and cleared on unload. The KV compatibility of the plain loop now carries the request's adapter set (`KvCacheCompatibility.adapter`, `engine.rs`). Step sessions do not carry an adapter set, so the step path refuses requests that name one. Verified on Reference CPU, real Qwen Component fixture: `a_registered_shared_prefix_is_reused_and_counted`, `a_prefix_is_never_shared_across_scopes_or_adapter_sets`, `a_registered_prefix_that_is_not_the_prompts_prefix_is_not_reused`, `the_registered_prefix_store_is_bounded_and_clearable`, `greedy_tokens_are_identical_under_bf16_and_q8_0_kv` (a registered prefix under bf16 is a safe miss with identical tokens), `sharing_keys_separate_scopes_and_adapter_sets`, `the_adapter_identity_is_refused_on_the_step_path_and_carried_by_kv_compatibility`. Mutation checks: a removed hit counter, a sharing key that ignores the adapter, and a removed adapter compatibility are each caught.
+
+Ticked in this pass: none. Not ticked, with reasons:
+- 2.1: versioned fingerprints and the Radix/Trie benchmark are not done; the production path keys on scope and adapter text.
+- 3.1 and 3.2: the batch scheduler (`batching.rs`, `serve_on_production_model`) does not use prefix reuse; the serving requests carry no generation parameters. The production generation call does, so the positive identity holds there, but no batch contract is measured.
+- 4.x: not run across both workspaces and extension repositories for this slice; no real-checkpoint or hardware campaign; cancellation during a lease is not covered.
+- Timing and savings are not measured here; hit counts only show that the suffix ran over the registered rows.

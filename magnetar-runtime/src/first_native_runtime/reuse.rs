@@ -1,0 +1,646 @@
+//! Prefix reuse and speculative decoding on the production generation path
+//! (`reuse-compatible-prefixes-in-batches`, `verify-speculative-and-mtp-generation`).
+//!
+//! A request whose parameters enable a prefix sharing scope or speculation runs
+//! through the per-session step API (`session_steps`) instead of the plain
+//! generation loop. The step path implements plain greedy selection only. Its
+//! tokens equal the loop's tokens for the same request: the step API and
+//! speculative verification are exact under greedy selection, and their
+//! identity is covered by `session_steps/tests.rs` and `reuse/tests.rs`.
+//!
+//! Prefix reuse is explicit. A caller registers a prefix (`register_prefix`),
+//! which keeps a committed step session over those tokens alive under a
+//! sharing key. A later request with the same scope and adapter identity whose
+//! prompt starts with a registered prefix prefills only its suffix over that
+//! prefix's KV rows. Any other pairing is a safe miss and prefills the whole
+//! prompt. Speculation verifies n-gram drafts with the target's own greedy
+//! choices, so it never changes the tokens.
+
+use super::session_steps::{
+    FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, ProductionVerifyTarget,
+    greedy_token_from_logits,
+};
+use super::*;
+use crate::speculative_generation::{
+    DraftSourceKind, NgramDraftSource, SPECULATION_DISABLE_ENV, SpeculationError,
+    SpeculationSettings, SpeculationStats, SpeculativeSession, VerifyTarget,
+};
+use crate::{AdapterSetId, FinishReason};
+use std::ops::ControlFlow;
+
+#[cfg(test)]
+mod tests;
+
+/// Most prefixes a model keeps registered at once. The least recently used
+/// registration is cancelled to make room.
+pub const MAX_REGISTERED_PREFIXES: usize = 8;
+
+/// A registered prefix: its sharing key, its tokens and the committed step
+/// session holding its KV rows.
+struct RegisteredPrefix {
+    key: String,
+    tokens: Vec<TokenId>,
+    session: FirstNativeStepSession,
+}
+
+/// The model's registered prefixes, least recently used first, and the reuse
+/// counters. A hit is a lookup whose suffix prefill really ran over a
+/// registered prefix's rows; a miss is any other lookup.
+#[derive(Default)]
+pub(crate) struct PrefixStore {
+    entries: Vec<RegisteredPrefix>,
+    hits: u64,
+    misses: u64,
+}
+
+/// The sharing key of a scope under an adapter set. The adapter identity is
+/// part of the key, so a prefix computed under one set is never shared with
+/// another, even within one scope. The scope is length-prefixed so that no two
+/// (scope, adapter) pairs produce the same key.
+pub(crate) fn sharing_key(scope: &str, adapter_set: Option<&AdapterSetId>) -> String {
+    let empty = AdapterSetId::empty();
+    let adapter = adapter_set.unwrap_or(&empty);
+    format!("{}:{scope}|{}", scope.len(), adapter.as_str())
+}
+
+/// Why the step path cannot serve `parameters` exactly, if it cannot. Each
+/// reason names a setting the step path does not implement; the request is
+/// refused rather than run with different tokens.
+fn step_path_refusal(parameters: &GenerationParameters) -> Option<&'static str> {
+    if !(parameters.greedy || !parameters.sampling_enabled) {
+        return Some("prefix reuse and speculation require greedy selection");
+    }
+    if !parameters.logits_processors.is_empty()
+        || !parameters.banned_token_ids.is_empty()
+        || parameters.allowed_token_ids.is_some()
+        || parameters.repetition_penalty.is_some()
+        || parameters.frequency_penalty.is_some()
+        || parameters.presence_penalty.is_some()
+    {
+        return Some(
+            "the step path implements plain greedy selection only; logits processors, \
+             token filters and penalties are not supported with prefix reuse or speculation",
+        );
+    }
+    if parameters.kv_precisions.is_some() {
+        return Some(
+            "a request-level KV precision is not carried by step sessions; \
+             use the model's KV precision with prefix reuse or speculation",
+        );
+    }
+    if parameters.adapter_set.is_some() {
+        return Some(
+            "step sessions do not carry an adapter set; prefix reuse and speculation \
+             support only the base model",
+        );
+    }
+    None
+}
+
+/// Stop conditions the step path does not evaluate. The EOS policy is
+/// honored; anything else is refused.
+fn stop_condition_refusal(stop: &StopConditions) -> Option<&'static str> {
+    if !stop.stop_token_ids.is_empty()
+        || !stop.stop_token_patterns.is_empty()
+        || !stop.stop_text_sequences.is_empty()
+        || !stop.prepared_stop_sequences.is_empty()
+    {
+        return Some("stop sequences are not supported with prefix reuse or speculation");
+    }
+    None
+}
+
+/// The outcome of one step-path generation.
+pub(super) struct StepGeneration {
+    pub(super) tokens: Vec<TokenId>,
+    pub(super) finish_reason: FinishReason,
+    pub(super) speculation: Option<SpeculationStats>,
+}
+
+/// Proposes up to `k` draft tokens that may continue `history`.
+pub(super) type DraftProposer<'a> = dyn FnMut(&[TokenId], usize) -> Vec<TokenId> + 'a;
+
+/// The target of a speculative session whose prompt was already prefilled by
+/// the step path (possibly over a reused prefix). Its prefill hands back the
+/// first token that prefill chose; verification and commits are the production
+/// target's own.
+struct PrefilledTarget<'a> {
+    inner: ProductionVerifyTarget<'a>,
+    prompt: Vec<TokenId>,
+    first: TokenId,
+}
+
+impl VerifyTarget for PrefilledTarget<'_> {
+    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+        if prompt != self.prompt.as_slice() {
+            return Err("the speculative prefill differs from the step session's prompt".into());
+        }
+        Ok(self.first)
+    }
+
+    fn verify_greedy(
+        &mut self,
+        committed_rows: usize,
+        tokens: &[TokenId],
+    ) -> Result<Vec<TokenId>, String> {
+        self.inner.verify_greedy(committed_rows, tokens)
+    }
+
+    fn commit_verified(&mut self, accepted: &[TokenId], next: TokenId) -> Result<(), String> {
+        self.inner.commit_verified(accepted, next)
+    }
+}
+
+fn greedy_or_fail(logits: &[f32]) -> Result<TokenId, InferenceApiError> {
+    greedy_token_from_logits(logits).ok_or_else(|| InferenceApiError::GenerationFailed {
+        reason: "the step produced no logits".into(),
+    })
+}
+
+fn speculation_failed(error: SpeculationError) -> InferenceApiError {
+    InferenceApiError::GenerationFailed {
+        reason: error.to_string(),
+    }
+}
+
+impl ProductionLoadedModel {
+    /// Registers `tokens` as a shareable prefix under `scope` and `adapter_set`
+    /// (`reuse-compatible-prefixes-in-batches`). The prefix is prefilled and its
+    /// first token committed, and its KV rows stay owned by the model until the
+    /// registration is evicted, cleared or the model unloads. Requests reuse it
+    /// through `GenerationParameters::prefix_scope` with the same scope and
+    /// adapter set.
+    pub fn register_prefix(
+        &mut self,
+        scope: &str,
+        adapter_set: Option<&AdapterSetId>,
+        tokens: &[TokenId],
+    ) -> Result<(), InferenceApiError> {
+        if scope.is_empty() || scope.len() > MAX_PREFIX_SCOPE_BYTES {
+            return Err(InferenceApiError::GenerationFailed {
+                reason: format!(
+                    "prefix scope must be between 1 and {MAX_PREFIX_SCOPE_BYTES} bytes"
+                ),
+            });
+        }
+        let key = sharing_key(scope, adapter_set);
+        let mut session = self.begin_step_session_in_scope(
+            PromptInput::TokenIds(tokens.to_vec()),
+            1,
+            Some(key.as_str()),
+        )?;
+        // Prefilled and its first token committed: the shape a prefix must
+        // have to serve a boundary (`prefix_miss_reason`).
+        let prefilled = self.step_prefill(&mut session).and_then(|logits| {
+            let token = greedy_or_fail(&logits)?;
+            self.step_commit(&mut session, token)
+        });
+        if let Err(error) = prefilled {
+            let _ = self.step_cancel(&mut session);
+            return Err(error);
+        }
+        // Replacing an identical registration; then keep the store bounded.
+        if let Some(index) = self
+            .prefix_store
+            .entries
+            .iter()
+            .position(|entry| entry.key == key && entry.tokens == tokens)
+        {
+            let mut replaced = self.prefix_store.entries.remove(index);
+            self.step_cancel(&mut replaced.session)?;
+        }
+        while self.prefix_store.entries.len() >= MAX_REGISTERED_PREFIXES {
+            let mut evicted = self.prefix_store.entries.remove(0);
+            self.step_cancel(&mut evicted.session)?;
+        }
+        self.prefix_store.entries.push(RegisteredPrefix {
+            key,
+            tokens: tokens.to_vec(),
+            session,
+        });
+        Ok(())
+    }
+
+    /// Cancels every registered prefix, releasing its KV rows.
+    pub fn clear_registered_prefixes(&mut self) -> Result<(), InferenceApiError> {
+        let entries = std::mem::take(&mut self.prefix_store.entries);
+        for mut entry in entries {
+            self.step_cancel(&mut entry.session)?;
+        }
+        Ok(())
+    }
+
+    /// How many prefixes are registered.
+    pub fn registered_prefix_count(&self) -> usize {
+        self.prefix_store.entries.len()
+    }
+
+    /// Lookups that reused a registered prefix's KV rows.
+    pub fn prefix_reuse_hits(&self) -> u64 {
+        self.prefix_store.hits
+    }
+
+    /// Lookups that prefilled the whole prompt (no match, or a safe miss).
+    pub fn prefix_reuse_misses(&self) -> u64 {
+        self.prefix_store.misses
+    }
+
+    /// Whether the whole-prompt prefill graphs of a `prompt_len` prompt carry
+    /// recurrent state. The whole-prompt prefill caches them under the
+    /// bucketed graph length (`prefill_graph_length`), so that is the key read.
+    /// Called after the prefill ran, when the entry is present.
+    fn prompt_graphs_recurrent(&self, prompt_len: usize) -> bool {
+        let graph_length = self.graph_cache.prefill_graph_length(prompt_len as u64);
+        self.graph_cache
+            .get(graph_length)
+            .is_some_and(|graphs| graphs.recurrent)
+    }
+
+    /// Whether the model's KV stores are quantized, as resolved by the last
+    /// prefill.
+    fn kv_stores_quantized(&self) -> bool {
+        self.kv_precision_resolution()
+            .is_some_and(|resolution| kv_quantization_mode(resolution.resolved).is_some())
+    }
+
+    /// Reuses the longest registered prefix of `prompt` under `key`, when one
+    /// applies. Returns the suffix prefill's logits on a hit, `None` otherwise.
+    fn reuse_registered_prefix(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        prompt: &[TokenId],
+        key: Option<&str>,
+    ) -> Result<Option<Vec<f32>>, InferenceApiError> {
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let candidate = self
+            .prefix_store
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.key == key
+                    && entry.tokens.len() < prompt.len()
+                    && prompt.starts_with(&entry.tokens)
+            })
+            .max_by_key(|(_, entry)| entry.tokens.len())
+            .map(|(index, _)| index);
+        let Some(index) = candidate else {
+            self.prefix_store.misses += 1;
+            return Ok(None);
+        };
+        // Taken out for the call, since the step API borrows the prefix
+        // session and the model mutably at once. Reinserted at the most recent
+        // end whatever the outcome.
+        let entry = self.prefix_store.entries.remove(index);
+        let boundary = entry.tokens.len();
+        let outcome = self.step_prefill_from_prefix(session, &entry.session, boundary);
+        self.prefix_store.entries.push(entry);
+        match outcome? {
+            FirstNativePrefixPrefill::Reused { logits } => {
+                self.prefix_store.hits += 1;
+                Ok(Some(logits))
+            }
+            FirstNativePrefixPrefill::Miss { .. } => {
+                self.prefix_store.misses += 1;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Generates greedily through one step session: prefix reuse when `key`
+    /// names a scope with a matching registration, then either speculative
+    /// verification or plain decode. `on_token` sees each token as it is
+    /// emitted; breaking stops the run as a cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn generate_tokens_by_steps(
+        &mut self,
+        prompt: &[TokenId],
+        max_new_tokens: usize,
+        key: Option<&str>,
+        speculation: &SpeculationSettings,
+        eos: &[TokenId],
+        propose: &mut DraftProposer<'_>,
+        should_cancel: &mut dyn FnMut(usize) -> bool,
+        on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
+    ) -> Result<StepGeneration, InferenceApiError> {
+        let mut session = self.begin_step_session_in_scope(
+            PromptInput::TokenIds(prompt.to_vec()),
+            max_new_tokens,
+            key,
+        )?;
+        let outcome = self.run_session_steps(
+            &mut session,
+            prompt,
+            max_new_tokens,
+            speculation,
+            eos,
+            propose,
+            should_cancel,
+            on_token,
+            key,
+        );
+        match outcome {
+            Ok(generation) => {
+                if session.phase() == FirstNativeStepPhase::Committed {
+                    self.step_finish(&mut session)?;
+                } else {
+                    self.step_cancel(&mut session)?;
+                }
+                Ok(generation)
+            }
+            Err(error) => {
+                let _ = self.step_cancel(&mut session);
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_session_steps(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        prompt: &[TokenId],
+        max_new_tokens: usize,
+        speculation: &SpeculationSettings,
+        eos: &[TokenId],
+        propose: &mut DraftProposer<'_>,
+        should_cancel: &mut dyn FnMut(usize) -> bool,
+        on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
+        key: Option<&str>,
+    ) -> Result<StepGeneration, InferenceApiError> {
+        let prefilled = self.reuse_registered_prefix(session, prompt, key)?;
+        let logits = match prefilled {
+            Some(logits) => logits,
+            None => self.step_prefill(session)?,
+        };
+        let first = greedy_or_fail(&logits)?;
+        self.step_commit(session, first)?;
+
+        let speculate = speculation.enabled;
+        if speculate && self.prompt_graphs_recurrent(prompt.len()) {
+            return Err(InferenceApiError::Unsupported {
+                reason: "speculative decoding is not supported on recurrent models".into(),
+            });
+        }
+        // Verification writes drafted rows in place, which only f32 stores
+        // support. A quantized model keeps the target-only path: same tokens,
+        // no drafts.
+        if speculate && !self.kv_stores_quantized() {
+            return self.run_speculative(
+                session,
+                prompt,
+                max_new_tokens,
+                speculation,
+                eos,
+                first,
+                propose,
+                should_cancel,
+                on_token,
+            );
+        }
+        self.run_plain(session, max_new_tokens, eos, first, should_cancel, on_token)
+    }
+
+    /// Target-only decode: one step per token.
+    fn run_plain(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        max_new_tokens: usize,
+        eos: &[TokenId],
+        first: TokenId,
+        should_cancel: &mut dyn FnMut(usize) -> bool,
+        on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
+    ) -> Result<StepGeneration, InferenceApiError> {
+        let mut generated = Vec::new();
+        let mut token = first;
+        let finish_reason = loop {
+            if eos.contains(&token) {
+                break FinishReason::EosToken;
+            }
+            generated.push(token);
+            if on_token(token).is_break() {
+                break FinishReason::Cancelled;
+            }
+            if generated.len() >= max_new_tokens {
+                break FinishReason::MaxNewTokens;
+            }
+            if should_cancel(generated.len()) {
+                break FinishReason::Cancelled;
+            }
+            let logits = self.step_decode(session)?;
+            token = greedy_or_fail(&logits)?;
+            self.step_commit(session, token)?;
+        };
+        Ok(StepGeneration {
+            tokens: generated,
+            finish_reason,
+            speculation: None,
+        })
+    }
+
+    /// Speculative decode: each verification pass checks up to `k` drafts
+    /// against the target's greedy choices, and emits the accepted prefix plus
+    /// the target's correction.
+    #[allow(clippy::too_many_arguments)]
+    fn run_speculative(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        prompt: &[TokenId],
+        max_new_tokens: usize,
+        speculation: &SpeculationSettings,
+        eos: &[TokenId],
+        first: TokenId,
+        propose: &mut DraftProposer<'_>,
+        should_cancel: &mut dyn FnMut(usize) -> bool,
+        on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
+    ) -> Result<StepGeneration, InferenceApiError> {
+        let greedy = GenerationParameters::greedy();
+        let mut spec = SpeculativeSession::new(
+            prompt,
+            speculation.clone(),
+            &greedy,
+            max_new_tokens,
+            eos.to_vec(),
+        )
+        .map_err(speculation_failed)?;
+        let mut target = PrefilledTarget {
+            inner: ProductionVerifyTarget::new(self, session),
+            prompt: prompt.to_vec(),
+            first,
+        };
+        spec.prefill(&mut target).map_err(speculation_failed)?;
+        let mut history = prompt.to_vec();
+        let mut cancelled = false;
+        for &token in spec.generated() {
+            history.push(token);
+            if on_token(token).is_break() {
+                cancelled = true;
+                break;
+            }
+        }
+        while !cancelled && spec.finish_reason().is_none() {
+            if should_cancel(spec.generated().len()) {
+                cancelled = true;
+                break;
+            }
+            let drafts = propose(&history, spec.draft_length());
+            let report = spec
+                .step_with_drafts(&mut target, drafts)
+                .map_err(speculation_failed)?;
+            for token in report.emitted {
+                history.push(token);
+                if on_token(token).is_break() {
+                    cancelled = true;
+                    break;
+                }
+            }
+        }
+        let stats = spec.stats();
+        let finish_reason = if cancelled {
+            FinishReason::Cancelled
+        } else {
+            spec.finish_reason().unwrap_or(FinishReason::MaxNewTokens)
+        };
+        Ok(StepGeneration {
+            tokens: spec.generated().to_vec(),
+            finish_reason,
+            speculation: Some(stats),
+        })
+    }
+
+    /// Runs `request` through the step path and returns the same result shape
+    /// as [`Self::generate`].
+    pub(super) fn generate_by_steps(
+        &mut self,
+        request: ProductionGenerationRequest,
+        chat_formatter: Option<&dyn ChatTemplateFormatter>,
+        on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
+    ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
+        if let Some(reason) = step_path_refusal(&request.parameters) {
+            return Err(InferenceApiError::Unsupported {
+                reason: reason.into(),
+            });
+        }
+        if let Some(reason) = stop_condition_refusal(&request.stop_conditions) {
+            return Err(InferenceApiError::Unsupported {
+                reason: reason.into(),
+            });
+        }
+        let speculation = request.parameters.speculation.clone();
+        let speculation = speculation
+            .with_disable_override(std::env::var(SPECULATION_DISABLE_ENV).ok().as_deref());
+        let key = request
+            .parameters
+            .prefix_scope
+            .as_deref()
+            .map(|scope| sharing_key(scope, None));
+        let drafter = match speculation.source {
+            DraftSourceKind::NGram { max_ngram } if speculation.enabled => {
+                Some(NgramDraftSource::new(max_ngram).map_err(speculation_failed)?)
+            }
+            _ => None,
+        };
+        let prepared = self.prepare_generation(request, chat_formatter)?;
+        // Borrowed from the prepared request: nothing is copied per request.
+        let prompt = &prepared.generation_request.input_token_ids;
+        let eos = &prepared
+            .generation_request
+            .stop_conditions
+            .eos
+            .eos_token_ids;
+        let max_new_tokens = prepared.generation_request.max_new_tokens;
+        let deadline = prepared
+            .max_generation_millis
+            .map(std::time::Duration::from_millis);
+        let started_at = std::time::Instant::now();
+        let mut should_cancel =
+            |_generated: usize| deadline.is_some_and(|deadline| started_at.elapsed() >= deadline);
+        let mut propose = |history: &[TokenId], k: usize| match &drafter {
+            Some(drafter) => drafter.propose(history, k),
+            None => Vec::new(),
+        };
+        let outcome = self.generate_tokens_by_steps(
+            prompt,
+            max_new_tokens,
+            key.as_deref(),
+            &speculation,
+            eos,
+            &mut propose,
+            &mut should_cancel,
+            on_token,
+        );
+        let generation = match outcome {
+            Ok(generation) => generation,
+            Err(error) => {
+                return Err(self.cleanup_failed_request(
+                    &prepared.session,
+                    Some(&prepared.generation_request),
+                    error,
+                ));
+            }
+        };
+        let mut output = GenerationOutput::new(
+            &prepared.generation_request,
+            generation.tokens,
+            generation.finish_reason,
+        );
+        output.usage.speculation = generation.speculation;
+        let result = GenerationResult {
+            output,
+            decoded_text: None,
+            model_instance: Some(self.instance.clone()),
+            cache_usage: CacheUsageSummary::default(),
+            redacted: false,
+            error: None,
+        };
+        self.finish_generation(
+            prepared.session,
+            &prepared.generation_request,
+            result,
+            prepared.observer,
+        )
+    }
+
+    /// [`Self::generate_by_steps`] delivering each token as a stream event,
+    /// then the finish event, as [`Self::generate_streaming`] does.
+    pub(super) fn generate_streaming_by_steps(
+        &mut self,
+        request: ProductionGenerationRequest,
+        chat_formatter: Option<&dyn ChatTemplateFormatter>,
+        on_event: &mut dyn FnMut(GenerationStreamEvent) -> ControlFlow<()>,
+    ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
+        let tokenizer = self.fixture.tokenizer.clone();
+        let mut generated_so_far: Vec<TokenId> = Vec::new();
+        let mut previously_emitted_text = String::new();
+        let mut on_token = |token_id: TokenId| -> ControlFlow<()> {
+            generated_so_far.push(token_id);
+            let full_text = decode_tokens_streaming(
+                &tokenizer,
+                StreamingDecodeRequest::new(generated_so_far.clone()),
+            )
+            .map(|decoded| decoded.text)
+            .ok();
+            let text_delta = full_text.as_ref().and_then(|full_text| {
+                full_text
+                    .strip_prefix(previously_emitted_text.as_str())
+                    .filter(|delta| !delta.is_empty())
+                    .map(str::to_string)
+            });
+            if let Some(full_text) = full_text {
+                previously_emitted_text = full_text;
+            }
+            on_event(GenerationStreamEvent::Token {
+                token_id,
+                text_delta,
+            })
+        };
+        let generation = self.generate_by_steps(request, chat_formatter, &mut on_token)?;
+        let _ = on_event(GenerationStreamEvent::Finished {
+            finish_reason: generation.result.output.finish_reason,
+            usage: generation.result.output.usage.clone(),
+        });
+        Ok(generation)
+    }
+}
