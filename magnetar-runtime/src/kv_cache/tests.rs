@@ -1,6 +1,6 @@
 use super::*;
-use crate::MemoryManagerConfig;
-use crate::kv_page_pool::KvPagePool;
+use crate::kv_page_pool::{KvForkScope, KvPagePool};
+use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, MemoryManagerConfig};
 
 /// Creates a contiguous F32 cache of `capacity` tokens, optionally bound to
 /// `session`, and returns its runtime-issued id.
@@ -503,4 +503,155 @@ fn page_budget_is_derived_from_the_memory_manager_byte_budget() {
         KvCacheManager::with_memory_budget(&tiny, &layout).map(|_| ()),
         Err(KvCacheError::CacheAdmissionDenied)
     );
+}
+
+/// A cache owned by `owner` whose compatibility names `adapter`.
+fn adapter_scoped_cache(
+    manager: &mut KvCacheManager,
+    owner: &KvTenantId,
+    model: GenerationModelReference,
+    adapter: Option<AdapterSetId>,
+) -> KvCacheId {
+    let mut compat = compatibility(model);
+    compat.adapter = adapter;
+    let layout = KvCacheLayoutMetadata::contiguous(1, 1, 1, 64, ComputeDType::Float32);
+    let cache = KvCache::new(
+        KvCacheId::new("unissued").expect("placeholder id is valid"),
+        KvCacheScope::Session,
+        compat,
+        layout,
+    )
+    .with_policy(sharing_policy());
+    manager
+        .create_for_tenant(owner, cache)
+        .expect("tenant cache is admitted")
+}
+
+fn adapter_set_for(digest_nibble: char) -> AdapterSetId {
+    let digest = AdapterDigest::parse(format!("sha256:{}", digest_nibble.to_string().repeat(64)))
+        .expect("digest is valid");
+    AdapterSetId::from_adapters([AdapterArtifactId::new(
+        AdapterName::new("lora-a").expect("name is valid"),
+        AdapterRevision::new("r1").expect("revision is valid"),
+        digest,
+    )])
+}
+
+#[test]
+fn tenant_scoped_reads_refuse_another_tenants_cache_and_its_pages() {
+    let mut manager = bounded(2, 16);
+    let a = tenant("tenant-a");
+    let b = tenant("tenant-b");
+    let model = instance_model("kv-model-a");
+    let shared = tenant_cache(&mut manager, &a, model.clone(), sharing_policy());
+    manager.prefill_completed(&shared, 4).unwrap();
+    let fork = manager
+        .fork_prefix(
+            &a,
+            &shared,
+            &compatibility(model.clone()),
+            KvForkScope::SealedPrefix,
+        )
+        .unwrap();
+
+    // Tenant B reads neither the source nor the shared prefix fork: record,
+    // page table and reuse check all answer as an unknown id does.
+    for id in [&shared, &fork] {
+        assert_eq!(
+            manager.cache_for_tenant(&b, id).map(|_| ()),
+            Err(KvCacheError::CacheNotFound)
+        );
+        assert_eq!(
+            manager.page_metadata_for_tenant(&b, id),
+            Err(KvCacheError::CacheNotFound)
+        );
+        assert_eq!(
+            manager.validate_reuse_for_tenant(&b, id, &compatibility(model.clone()), None),
+            Err(KvCacheError::CacheNotFound)
+        );
+    }
+    assert!(manager.caches_for_tenant(&b).next().is_none());
+
+    // The owner reads both, and sees only its own caches.
+    assert_eq!(manager.cache_for_tenant(&a, &fork).unwrap().id, fork);
+    assert_eq!(
+        manager
+            .page_metadata_for_tenant(&a, &fork)
+            .unwrap()
+            .page_count,
+        2
+    );
+    assert_eq!(manager.caches_for_tenant(&a).count(), 2);
+
+    // Pool-wide counters carry no sequence data and remain available.
+    assert_eq!(manager.page_pool_stats().live_pages, 2);
+    assert_eq!(manager.page_pool_stats().shared_pages, 2);
+}
+
+#[test]
+fn adapter_identity_scopes_kv_reuse_to_its_adapter_set() {
+    let mut manager = bounded(2, 16);
+    let owner = tenant("tenant-a");
+    let model = instance_model("kv-model-a");
+    let x = adapter_set_for('a');
+    let y = adapter_set_for('b');
+    let scoped = adapter_scoped_cache(&mut manager, &owner, model.clone(), Some(x.clone()));
+    manager.prefill_completed(&scoped, 4).unwrap();
+    let plain = adapter_scoped_cache(&mut manager, &owner, model.clone(), None);
+    manager.prefill_completed(&plain, 4).unwrap();
+
+    let requested = |adapter: Option<AdapterSetId>| {
+        let mut compat = compatibility(model.clone());
+        compat.adapter = adapter;
+        compat
+    };
+
+    // Computed under X: reused under X only, never under Y or under none.
+    assert_eq!(
+        manager.validate_reuse(&scoped, &requested(Some(x.clone())), None),
+        Ok(())
+    );
+    assert_eq!(
+        manager.validate_reuse(&scoped, &requested(Some(y.clone())), None),
+        Err(KvCacheError::CacheAdapterMismatch)
+    );
+    assert_eq!(
+        manager.validate_reuse(&scoped, &requested(None), None),
+        Err(KvCacheError::CacheAdapterMismatch)
+    );
+    assert_eq!(
+        manager.validate_reuse(&scoped, &requested(Some(AdapterSetId::empty())), None),
+        Err(KvCacheError::CacheAdapterMismatch)
+    );
+
+    // Computed under none: an adapter set is refused, the empty set is the same
+    // scope as none.
+    assert_eq!(
+        manager.validate_reuse(&plain, &requested(Some(x.clone())), None),
+        Err(KvCacheError::CacheAdapterMismatch)
+    );
+    assert_eq!(
+        manager.validate_reuse(&plain, &requested(Some(AdapterSetId::empty())), None),
+        Ok(())
+    );
+    assert_eq!(
+        manager.validate_reuse(&plain, &requested(None), None),
+        Ok(())
+    );
+
+    // A fork under another adapter set shares no pages.
+    let live_before = manager.page_pool_stats().live_pages;
+    let caches_before = manager.caches().count();
+    assert_eq!(
+        manager.fork_prefix(
+            &owner,
+            &scoped,
+            &requested(Some(y)),
+            KvForkScope::SealedPrefix
+        ),
+        Err(KvCacheError::CacheAdapterMismatch)
+    );
+    assert_eq!(manager.caches().count(), caches_before);
+    assert_eq!(manager.page_pool_stats().live_pages, live_before);
+    assert_eq!(manager.page_pool_stats().shared_pages, 0);
 }

@@ -7,14 +7,16 @@
 //! observability for this state.
 
 use crate::kv_page_pool::{
-    KvForkScope, KvPagePool, KvPagePoolError, KvPoolPressure, KvReadFence, KvSequenceState,
+    KvForkScope, KvPagePool, KvPagePoolError, KvPoolPressure, KvPoolStats, KvReadFence,
+    KvSequenceState,
 };
 use crate::model_instance::ModelInstanceId;
 use crate::{
-    ComputeDType, DTypeDescriptor, DeviceBinding, FallbackClass, GenerationModelReference,
-    InferenceSessionId, MemoryAllocationClass, MemoryAllocationId, MemoryAllocationLifetime,
-    MemoryAllocationOwner, MemoryAllocationRequest, MemoryDTypeRelation, MemoryManager,
-    MemoryPlacement, ProviderBinding, ResourceAffinity, TensorResourceId, TokenId, TokenizerId,
+    AdapterSetId, ComputeDType, DTypeDescriptor, DeviceBinding, FallbackClass,
+    GenerationModelReference, InferenceSessionId, MemoryAllocationClass, MemoryAllocationId,
+    MemoryAllocationLifetime, MemoryAllocationOwner, MemoryAllocationRequest, MemoryDTypeRelation,
+    MemoryManager, MemoryPlacement, ProviderBinding, ResourceAffinity, TensorResourceId, TokenId,
+    TokenizerId,
 };
 use magnetar_core::CompletionTokenId;
 use sha2::{Digest, Sha256};
@@ -268,6 +270,20 @@ impl KvCacheLayoutMetadata {
         Ok(())
     }
 
+    /// Bytes one page of `page_size_tokens` tokens occupies in the unified
+    /// page pool: the per-token storage this layout costs, times the page
+    /// size. Pool pages are fixed-size, so a partly filled page is charged in
+    /// full. Quota accounting charges a cache `pages * page_storage_bytes`.
+    pub fn page_storage_bytes(&self, page_size_tokens: u32) -> Result<u64, KvCacheError> {
+        let mut per_token = self.clone();
+        per_token.token_capacity = 1;
+        per_token.current_token_length = 0;
+        per_token
+            .estimated_storage_bytes()?
+            .checked_mul(u64::from(page_size_tokens))
+            .ok_or(KvCacheError::CacheInternal)
+    }
+
     pub fn estimated_storage_bytes(&self) -> Result<u64, KvCacheError> {
         if let Some(widths) = &self.layer_row_widths {
             // K and V of each layer that keeps its own; V as wide as K unless
@@ -354,6 +370,11 @@ pub struct KvCacheCompatibility {
     pub position_encoding: Option<String>,
     pub attention_implementation: Option<String>,
     pub quantization_mode: Option<String>,
+    /// The active adapter set the cached K/V were computed under. A cache
+    /// computed under one set is never reused under another set or under
+    /// none; an absent set and the empty set are the same scope (see
+    /// [`AdapterSetId::effective`]). Mirrors `PrefixCacheCompatibility::adapter`.
+    pub adapter: Option<AdapterSetId>,
 }
 
 impl KvCacheCompatibility {
@@ -368,11 +389,18 @@ impl KvCacheCompatibility {
             position_encoding: None,
             attention_implementation: None,
             quantization_mode: None,
+            adapter: None,
         }
     }
 
     pub fn with_prefix_fingerprint(mut self, fingerprint: PrefixFingerprint) -> Self {
         self.prefix_fingerprint = Some(fingerprint);
+        self
+    }
+
+    /// Scopes the cache to the adapter set it was computed under.
+    pub fn with_adapter_set(mut self, adapter: AdapterSetId) -> Self {
+        self.adapter = Some(adapter);
         self
     }
 
@@ -399,6 +427,11 @@ impl KvCacheCompatibility {
         }
         if self.quantization_mode != requested.quantization_mode {
             return Err(KvCacheError::CacheDTypeMismatch);
+        }
+        if AdapterSetId::effective(self.adapter.as_ref())
+            != AdapterSetId::effective(requested.adapter.as_ref())
+        {
+            return Err(KvCacheError::CacheAdapterMismatch);
         }
         Ok(())
     }
@@ -832,14 +865,111 @@ impl KvCacheManager {
         }
     }
 
-    /// The page ledger that backs this manager's cache lifecycle.
-    pub fn page_pool(&self) -> &KvPagePool {
+    /// The page ledger that backs this manager's cache lifecycle. Test-only and
+    /// crate-private: the pool reports every sequence's page table and token
+    /// count regardless of tenant, so production code reads aggregates through
+    /// [`Self::page_pool_stats`] and one tenant's pages through
+    /// [`Self::page_metadata_for_tenant`].
+    #[cfg(test)]
+    pub(crate) fn page_pool(&self) -> &KvPagePool {
         &self.pages
+    }
+
+    /// Pool-wide page counters across every tenant. Carries no sequence data.
+    pub fn page_pool_stats(&self) -> KvPoolStats {
+        self.pages.stats()
+    }
+
+    /// The bytes `id` holds in the unified page pool: its page table length
+    /// times the page size in bytes. Zero once the cache is released or
+    /// evicted, because its pages are then retired. This is the figure the
+    /// owning Model Instance's quota is charged for the cache.
+    pub(crate) fn pool_charge_bytes(&self, id: &KvCacheId) -> Result<u64, KvCacheError> {
+        let cache = self.cache(id)?;
+        if matches!(
+            cache.lifecycle,
+            KvCacheLifecycleState::Released | KvCacheLifecycleState::Evicted
+        ) {
+            return Ok(0);
+        }
+        let pages = self.page_metadata(id)?.page_count;
+        let page_bytes = cache
+            .layout
+            .page_storage_bytes(self.pages.config().page_size_tokens)?;
+        u64::from(pages)
+            .checked_mul(page_bytes)
+            .ok_or(KvCacheError::CacheInternal)
+    }
+
+    /// The pool charge `id` will hold once `tokens` more are committed: the
+    /// page table holds `ceil(tokens / page_size)` pages, so the charge is
+    /// known before the commit and can refuse it.
+    pub(crate) fn pool_charge_after_commit(
+        &self,
+        id: &KvCacheId,
+        tokens: u32,
+    ) -> Result<u64, KvCacheError> {
+        let cache = self.cache(id)?;
+        let committed = self.pages.token_count(id).map_err(pool_error)?;
+        let total = u64::from(committed)
+            .checked_add(u64::from(tokens))
+            .ok_or(KvCacheError::CacheCapacityExceeded)?;
+        let page_size = u64::from(self.pages.config().page_size_tokens);
+        let pages = total.div_ceil(page_size);
+        let page_bytes = cache
+            .layout
+            .page_storage_bytes(self.pages.config().page_size_tokens)?;
+        pages
+            .checked_mul(page_bytes)
+            .ok_or(KvCacheError::CacheInternal)
     }
 
     /// Page accounting of one cache, in the [`KvCachePageMetadata`] shape.
     pub fn page_metadata(&self, id: &KvCacheId) -> Result<KvCachePageMetadata, KvCacheError> {
         self.pages.page_metadata(id).map_err(pool_error)
+    }
+
+    /// The cache `id`, if `tenant` owns it. Any other tenant, and an id that
+    /// does not exist, get the same `CacheNotFound`.
+    pub fn cache_for_tenant(
+        &self,
+        tenant: &KvTenantId,
+        id: &KvCacheId,
+    ) -> Result<&KvCache, KvCacheError> {
+        self.authorize(tenant, id)?;
+        self.cache(id)
+    }
+
+    /// The caches `tenant` owns, and no other tenant's.
+    pub fn caches_for_tenant<'a>(
+        &'a self,
+        tenant: &'a KvTenantId,
+    ) -> impl Iterator<Item = &'a KvCache> + 'a {
+        self.caches
+            .values()
+            .filter(move |cache| self.owners.get(&cache.id) == Some(tenant))
+    }
+
+    /// Page accounting of a cache `tenant` owns.
+    pub fn page_metadata_for_tenant(
+        &self,
+        tenant: &KvTenantId,
+        id: &KvCacheId,
+    ) -> Result<KvCachePageMetadata, KvCacheError> {
+        self.authorize(tenant, id)?;
+        self.page_metadata(id)
+    }
+
+    /// Reuse check for a cache `tenant` owns; see [`Self::validate_reuse`].
+    pub fn validate_reuse_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        id: &KvCacheId,
+        requested: &KvCacheCompatibility,
+        affinity: Option<&ResourceAffinity>,
+    ) -> Result<(), KvCacheError> {
+        self.authorize(tenant, id)?;
+        self.validate_reuse(id, requested, affinity)
     }
 
     /// Whether `tokens` more committed tokens fit the page ledger now. Pages
@@ -1085,7 +1215,9 @@ impl KvCacheManager {
     }
 
     /// The tenant that owns `id`, if it was created or forked for a tenant.
-    pub fn owner_of(&self, id: &KvCacheId) -> Option<&KvTenantId> {
+    /// Test-only: production code authorizes through the tenant-scoped methods.
+    #[cfg(test)]
+    pub(crate) fn owner_of(&self, id: &KvCacheId) -> Option<&KvTenantId> {
         self.owners.get(id)
     }
 
@@ -1340,6 +1472,7 @@ pub enum KvCacheError {
     CacheTokenizerMismatch,
     CacheDTypeMismatch,
     CacheLayoutMismatch,
+    CacheAdapterMismatch,
     CacheProviderMismatch,
     CacheDeviceMismatch,
     CacheMovementRequired,
@@ -1371,6 +1504,7 @@ impl fmt::Display for KvCacheError {
             Self::CacheTokenizerMismatch => "kv cache tokenizer mismatch",
             Self::CacheDTypeMismatch => "kv cache dtype mismatch",
             Self::CacheLayoutMismatch => "kv cache layout mismatch",
+            Self::CacheAdapterMismatch => "kv cache adapter mismatch",
             Self::CacheProviderMismatch => "kv cache provider mismatch",
             Self::CacheDeviceMismatch => "kv cache device mismatch",
             Self::CacheMovementRequired => "kv cache movement required",

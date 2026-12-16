@@ -1,7 +1,8 @@
 use magnetar_runtime::{
     AdapterSetId, BatchCompatibility, ComputeDType, FallbackClass, GenerationModelReference,
-    KvCache, KvCacheCompatibility, KvCacheId, KvCacheLayoutMetadata, KvCacheLifecycleState,
-    KvCacheScope, MemoryPressureLevel, ModelArchitecture, ModelArchitectureImplementation,
+    KvCache, KvCacheCompatibility, KvCacheError, KvCacheId, KvCacheLayoutMetadata,
+    KvCacheLifecycleState, KvCachePolicy, KvCacheScope, KvCacheSharingPolicy, KvTenantId,
+    MemoryPressureLevel, ModelArchitecture, ModelArchitectureImplementation,
     ModelArchitectureImplementationKind, ModelInstanceDefinition, ModelInstanceError,
     ModelInstanceId, ModelInstanceLifecycleState, ModelInstanceObservationKind,
     ModelInstanceReadiness, ModelInstanceReadinessChecks, ModelInstanceReloadRequest,
@@ -775,4 +776,288 @@ fn inference_api_diagnostics_and_status_debug_output_never_exposes_raw_pointer_m
     let debug_output = format!("{diagnostics:?} {instance:?}");
     assert!(!debug_output.contains("0x"));
     assert!(!debug_output.to_ascii_lowercase().contains("pointer"));
+}
+
+/// A Runtime whose model memory quota is enabled, with one instance created
+/// under it and `headroom` bytes reserved beyond its residency for KV pages.
+/// Returns the runtime, the instance, and its residency charge.
+fn quota_runtime(headroom: u64) -> (Runtime, ModelInstanceId, u64) {
+    let mut runtime = trusted_runtime();
+    runtime.enable_model_memory_quota(1 << 40).unwrap();
+    let instance = create_instance(&mut runtime);
+    let residency = runtime
+        .model_memory_quota()
+        .unwrap()
+        .charged_of(&instance)
+        .unwrap();
+    runtime
+        .reserve_model_memory_quota(&instance, headroom)
+        .unwrap();
+    (runtime, instance, residency)
+}
+
+/// A cache bound to `instance` whose page is 128 bytes: one token is 8 bytes
+/// (one layer, K and V, one head of width one, F32) and a page is 16 tokens.
+fn instance_kv_cache(instance: &ModelInstanceId, scope: KvCacheScope) -> KvCache {
+    let compatibility = KvCacheCompatibility::new(
+        GenerationModelReference::ModelInstance(instance.clone()),
+        TokenizerId::new("instance-tokenizer").unwrap(),
+    );
+    KvCache::new(
+        KvCacheId::new("temporary-cache-id").unwrap(),
+        scope,
+        compatibility,
+        KvCacheLayoutMetadata::contiguous(1, 1, 1, 64, ComputeDType::Float32),
+    )
+}
+
+const PAGE_BYTES: u64 = 128;
+
+fn kv_charge(runtime: &Runtime, instance: &ModelInstanceId, cache: &KvCacheId) -> u64 {
+    runtime
+        .model_memory_quota()
+        .unwrap()
+        .keyed_charge_of(
+            instance,
+            &magnetar_runtime::ModelCharge::KvCache(cache.clone()),
+        )
+        .unwrap()
+}
+
+/// Pages are charged at their current count, once per cache: prefill charges
+/// the first page, a decode that crosses a page boundary charges the second,
+/// and a decode that stays inside the page charges nothing more. Release
+/// returns every byte, and a repeated release changes nothing.
+#[test]
+fn kv_pages_are_charged_once_per_cache_and_released_with_it() {
+    let (mut runtime, instance, residency) = quota_runtime(2 * PAGE_BYTES);
+    let cache = runtime
+        .create_kv_cache(instance_kv_cache(&instance, KvCacheScope::ModelInstance))
+        .unwrap();
+
+    runtime.prefill_kv_cache_completed(&cache, 16).unwrap();
+    assert_eq!(kv_charge(&runtime, &instance, &cache), PAGE_BYTES);
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency + PAGE_BYTES
+    );
+
+    runtime.append_decode_kv_cache(&cache, 1).unwrap();
+    assert_eq!(kv_charge(&runtime, &instance, &cache), 2 * PAGE_BYTES);
+    runtime.append_decode_kv_cache(&cache, 15).unwrap();
+    assert_eq!(kv_charge(&runtime, &instance, &cache), 2 * PAGE_BYTES);
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency + 2 * PAGE_BYTES
+    );
+
+    runtime.release_kv_cache(&cache).unwrap();
+    assert_eq!(kv_charge(&runtime, &instance, &cache), 0);
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency
+    );
+    runtime.release_kv_cache(&cache).unwrap();
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency,
+        "a second release credits nothing more"
+    );
+}
+
+#[test]
+fn evicting_a_kv_cache_returns_its_page_charge() {
+    let (mut runtime, instance, residency) = quota_runtime(PAGE_BYTES);
+    let cache = runtime
+        .create_kv_cache(instance_kv_cache(&instance, KvCacheScope::ModelInstance))
+        .unwrap();
+    runtime.prefill_kv_cache_completed(&cache, 3).unwrap();
+    assert_eq!(kv_charge(&runtime, &instance, &cache), PAGE_BYTES);
+
+    runtime.evict_kv_cache(&cache).unwrap();
+    assert_eq!(kv_charge(&runtime, &instance, &cache), 0);
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency
+    );
+}
+
+/// A commit that would take the instance past its quota is refused before it
+/// changes the cache, its pages or its charge.
+#[test]
+fn a_kv_commit_past_the_instance_quota_is_refused_and_changes_nothing() {
+    let (mut runtime, instance, residency) = quota_runtime(PAGE_BYTES);
+    let cache = runtime
+        .create_kv_cache(instance_kv_cache(&instance, KvCacheScope::ModelInstance))
+        .unwrap();
+    runtime.prefill_kv_cache_completed(&cache, 16).unwrap();
+
+    // The 17th token needs a second page, which the quota does not hold.
+    assert_eq!(
+        runtime.append_decode_kv_cache(&cache, 1),
+        Err(KvCacheError::CacheMemoryPressure)
+    );
+    let kept = runtime.kv_cache(&cache).unwrap();
+    assert_eq!(kept.layout.current_token_length, 16);
+    assert_eq!(kept.lifecycle, KvCacheLifecycleState::Ready);
+    assert_eq!(kv_charge(&runtime, &instance, &cache), PAGE_BYTES);
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 1);
+
+    // A new cache that needs a page the quota cannot hold is refused too.
+    let second = runtime
+        .create_kv_cache(instance_kv_cache(&instance, KvCacheScope::ModelInstance))
+        .unwrap();
+    assert_eq!(
+        runtime.prefill_kv_cache_completed(&second, 1),
+        Err(KvCacheError::CacheMemoryPressure)
+    );
+    assert_eq!(
+        runtime.kv_cache(&second).unwrap().lifecycle,
+        KvCacheLifecycleState::Empty
+    );
+    assert_eq!(kv_charge(&runtime, &instance, &second), 0);
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency + PAGE_BYTES
+    );
+}
+
+/// A prefix fork shares the source's full page and holds it in its own page
+/// table, so it is charged a page of its own. Past the quota it is refused and
+/// removed again, leaving the shared page with its source alone.
+#[test]
+fn a_prefix_fork_past_the_instance_quota_is_refused_and_removed() {
+    let (mut runtime, instance, residency) = quota_runtime(PAGE_BYTES);
+    let owner = KvTenantId::new("tenant-a").unwrap();
+    let mut source = instance_kv_cache(&instance, KvCacheScope::ModelInstance);
+    source.policy = KvCachePolicy {
+        sharing: KvCacheSharingPolicy::AllowWithinSession,
+        ..KvCachePolicy::default()
+    };
+    let source_id = runtime.create_kv_cache_for_tenant(&owner, source).unwrap();
+    runtime.prefill_kv_cache_completed(&source_id, 16).unwrap();
+    let requested = KvCacheCompatibility::new(
+        GenerationModelReference::ModelInstance(instance.clone()),
+        TokenizerId::new("instance-tokenizer").unwrap(),
+    );
+
+    assert_eq!(
+        runtime
+            .fork_kv_prefix_for_tenant(
+                &owner,
+                &source_id,
+                &requested,
+                magnetar_runtime::kv_page_pool::KvForkScope::SealedPrefix,
+            )
+            .map(|_| ()),
+        Err(KvCacheError::CacheMemoryPressure)
+    );
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 1);
+    assert_eq!(runtime.kv_page_pool_stats().shared_pages, 0);
+    assert_eq!(kv_charge(&runtime, &instance, &source_id), PAGE_BYTES);
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency + PAGE_BYTES
+    );
+}
+
+/// With room for the fork's page, the fork is charged on creation and its
+/// charge goes when it is released, while the source keeps its own.
+#[test]
+fn a_prefix_fork_is_charged_to_the_instance_and_released_with_it() {
+    let (mut runtime, instance, residency) = quota_runtime(2 * PAGE_BYTES);
+    let owner = KvTenantId::new("tenant-a").unwrap();
+    let mut source = instance_kv_cache(&instance, KvCacheScope::ModelInstance);
+    source.policy = KvCachePolicy {
+        sharing: KvCacheSharingPolicy::AllowWithinSession,
+        ..KvCachePolicy::default()
+    };
+    let source_id = runtime.create_kv_cache_for_tenant(&owner, source).unwrap();
+    runtime.prefill_kv_cache_completed(&source_id, 16).unwrap();
+    let requested = KvCacheCompatibility::new(
+        GenerationModelReference::ModelInstance(instance.clone()),
+        TokenizerId::new("instance-tokenizer").unwrap(),
+    );
+    let fork = runtime
+        .fork_kv_prefix_for_tenant(
+            &owner,
+            &source_id,
+            &requested,
+            magnetar_runtime::kv_page_pool::KvForkScope::SealedPrefix,
+        )
+        .unwrap();
+    assert_eq!(kv_charge(&runtime, &instance, &fork), PAGE_BYTES);
+    assert_eq!(kv_charge(&runtime, &instance, &source_id), PAGE_BYTES);
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency + 2 * PAGE_BYTES
+    );
+
+    runtime.release_kv_cache_for_tenant(&owner, &fork).unwrap();
+    assert_eq!(kv_charge(&runtime, &instance, &fork), 0);
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency + PAGE_BYTES
+    );
+}
+
+/// Unloading the instance releases its reservation with every charge it holds,
+/// and releases its KV caches, so nothing stays accounted to a gone model.
+#[test]
+fn unloading_an_instance_releases_its_kv_charges_and_reservation() {
+    let (mut runtime, instance, _residency) = quota_runtime(2 * PAGE_BYTES);
+    reach_ready(&mut runtime, &instance);
+    let cache = runtime
+        .create_kv_cache(instance_kv_cache(&instance, KvCacheScope::ModelInstance))
+        .unwrap();
+    runtime.prefill_kv_cache_completed(&cache, 16).unwrap();
+    assert_eq!(kv_charge(&runtime, &instance, &cache), PAGE_BYTES);
+
+    runtime
+        .unload_model_instance(&instance, ModelInstanceUnloadPolicy::DrainActiveUse)
+        .unwrap();
+
+    let ledger = runtime.model_memory_quota().unwrap();
+    assert!(!ledger.is_registered(&instance));
+    assert_eq!(ledger.reserved_bytes(), 0);
+    assert_eq!(
+        runtime.kv_cache(&cache).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
 }

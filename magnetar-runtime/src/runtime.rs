@@ -28,8 +28,9 @@ use crate::inference_api::{RuntimeModelExecutionEngine, SharedRuntimeModelExecut
 use crate::kernel_registry::KernelRegistry;
 use crate::kv_cache::{
     KvCache, KvCacheCompatibility, KvCacheError, KvCacheId, KvCacheLifecycleState, KvCacheManager,
-    KvCacheRetentionPolicy,
+    KvCacheObservation, KvCachePageMetadata, KvCacheRetentionPolicy, KvTenantId,
 };
+use crate::kv_page_pool::{KvForkScope, KvPoolStats};
 use crate::memory::{
     MemoryAdmissionDecision, MemoryAdmissionRequest, MemoryAllocationClass, MemoryAllocationId,
     MemoryAllocationOwner, MemoryAllocationRequest, MemoryManager, MemoryManagerConfig,
@@ -41,6 +42,7 @@ use crate::model_instance::{
     ModelInstanceManager, ModelInstanceStatus, ModelInstanceUnloadPolicy,
     ModelInstanceUnloadReport,
 };
+use crate::model_instance_quota::ModelCharge;
 use crate::model_loading::{LoadedModelContext, ModelArchitectureImplementation};
 use crate::observability::{CorrelationId, RuntimeDiagnostic, RuntimeDiagnosticCode, TraceId};
 use crate::phase_attribution::PhaseLedger;
@@ -337,10 +339,13 @@ impl Runtime {
     pub fn model_instances_mut(&mut self) -> &mut ModelInstanceManager {
         &mut self.model_instances
     }
-    pub fn kv_caches(&self) -> &KvCacheManager {
+    /// The KV cache manager. Crate-private: handing it out would expose every
+    /// tenant's caches and the page pool to any caller. Outside the crate, KV
+    /// caches are reached through the Runtime methods below.
+    pub(crate) fn kv_caches(&self) -> &KvCacheManager {
         &self.kv_caches
     }
-    pub fn kv_caches_mut(&mut self) -> &mut KvCacheManager {
+    pub(crate) fn kv_caches_mut(&mut self) -> &mut KvCacheManager {
         &mut self.kv_caches
     }
     pub fn prefix_caches(&self) -> &PrefixCacheManager {
@@ -645,6 +650,119 @@ impl Runtime {
     pub fn create_kv_cache(&mut self, cache: KvCache) -> Result<KvCacheId, KvCacheError> {
         self.kv_caches.create(cache)
     }
+    /// Creates a cache owned by `tenant`. Only `tenant`'s tenant-scoped
+    /// methods reach it.
+    pub fn create_kv_cache_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        cache: KvCache,
+    ) -> Result<KvCacheId, KvCacheError> {
+        self.kv_caches.create_for_tenant(tenant, cache)
+    }
+    /// The cache `id`, when `tenant` owns it. Any other tenant gets
+    /// `CacheNotFound`, as does an unknown id.
+    pub fn kv_cache_for_tenant(
+        &self,
+        tenant: &KvTenantId,
+        id: &KvCacheId,
+    ) -> Result<&KvCache, KvCacheError> {
+        self.kv_caches.cache_for_tenant(tenant, id)
+    }
+    /// Page accounting of a cache `tenant` owns.
+    pub fn kv_cache_page_metadata_for_tenant(
+        &self,
+        tenant: &KvTenantId,
+        id: &KvCacheId,
+    ) -> Result<KvCachePageMetadata, KvCacheError> {
+        self.kv_caches.page_metadata_for_tenant(tenant, id)
+    }
+    /// Pool-wide page counters across every tenant. Carries no sequence data.
+    pub fn kv_page_pool_stats(&self) -> KvPoolStats {
+        self.kv_caches.page_pool_stats()
+    }
+    /// Redacted KV cache observations, all tenants.
+    pub fn kv_cache_observations(&self) -> &[KvCacheObservation] {
+        self.kv_caches.observations()
+    }
+    /// Reuse check for a cache `tenant` owns.
+    pub fn validate_kv_cache_reuse_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        cache: &KvCacheId,
+        compatibility: &KvCacheCompatibility,
+        affinity: Option<&ResourceAffinity>,
+    ) -> Result<(), KvCacheError> {
+        self.kv_caches
+            .validate_reuse_for_tenant(tenant, cache, compatibility, affinity)
+    }
+    /// Forks `source`, a cache `tenant` owns, into a new cache owned by
+    /// `tenant`. The fork's page charge must fit its Model Instance's quota,
+    /// or the fork is refused and removed again.
+    pub fn fork_kv_prefix_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        source: &KvCacheId,
+        requested: &KvCacheCompatibility,
+        scope: KvForkScope,
+    ) -> Result<KvCacheId, KvCacheError> {
+        let fork = self
+            .kv_caches
+            .fork_prefix(tenant, source, requested, scope)?;
+        if let Err(error) = self.sync_kv_quota(&fork) {
+            let _ = self.release_kv_cache(&fork);
+            let _ = self.kv_caches.forget_released(&fork);
+            return Err(error);
+        }
+        Ok(fork)
+    }
+    /// Drops the last `rows` committed tokens of a cache `tenant` owns.
+    pub fn truncate_kv_cache_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        cache: &KvCacheId,
+        rows: u32,
+    ) -> Result<(), KvCacheError> {
+        self.kv_caches.truncate(tenant, cache, rows)?;
+        self.sync_kv_quota(cache)
+    }
+    /// Releases a cache `tenant` owns, with its memory and prefix entries.
+    pub fn release_kv_cache_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        cache: &KvCacheId,
+    ) -> Result<(), KvCacheError> {
+        self.kv_caches.cache_for_tenant(tenant, cache)?;
+        self.release_kv_cache(cache)
+    }
+    /// Evicts a cache `tenant` owns, with its memory.
+    pub fn evict_kv_cache_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        cache: &KvCacheId,
+    ) -> Result<(), KvCacheError> {
+        self.kv_caches.cache_for_tenant(tenant, cache)?;
+        self.evict_kv_cache(cache)
+    }
+    /// Releases every live KV cache of a Model Instance, through the same path
+    /// as an unload: MemoryManager allocations, prefix entries and the quota
+    /// charge all go with each cache.
+    pub fn release_model_instance_kv_caches(
+        &mut self,
+        instance: &ModelInstanceId,
+    ) -> Result<Vec<KvCacheId>, KvCacheError> {
+        let model = GenerationModelReference::ModelInstance(instance.clone());
+        let ids = self
+            .kv_caches
+            .caches()
+            .filter(|cache| cache.compatibility.model == model)
+            .filter(|cache| cache.lifecycle != KvCacheLifecycleState::Released)
+            .map(|cache| cache.id.clone())
+            .collect::<Vec<_>>();
+        for id in &ids {
+            self.release_kv_cache(id)?;
+        }
+        Ok(ids)
+    }
     pub fn create_continuous_batch(&mut self, policy: BatchingPolicy) -> BatchId {
         self.batching.create_batch(policy)
     }
@@ -772,6 +890,18 @@ impl Runtime {
         instance: &ModelInstanceId,
     ) -> Result<(), ModelInstanceError> {
         self.model_instances.release_usage(instance)
+    }
+
+    /// Grows a Model Instance's quota by `bytes` out of the unreserved budget.
+    /// The quota is sized to the instance's residency when it is created, and
+    /// KV pages and adapters charge against the same quota, so an instance that
+    /// will hold caches or adapters reserves headroom for them here.
+    pub fn reserve_model_memory_quota(
+        &mut self,
+        instance: &ModelInstanceId,
+        bytes: u64,
+    ) -> Result<(), crate::model_instance_quota::ModelInstanceQuotaError> {
+        self.model_instances.reserve_model_quota(instance, bytes)
     }
 
     /// Enables per-model memory quotas under a shared `budget_bytes`. Off by
@@ -1033,14 +1163,18 @@ impl Runtime {
         cache: &KvCacheId,
         tokens: u32,
     ) -> Result<(), KvCacheError> {
-        self.kv_caches.prefill_completed(cache, tokens)
+        self.admit_kv_commit(cache, tokens)?;
+        self.kv_caches.prefill_completed(cache, tokens)?;
+        self.sync_kv_quota(cache)
     }
     pub fn append_decode_kv_cache(
         &mut self,
         cache: &KvCacheId,
         tokens: u32,
     ) -> Result<(), KvCacheError> {
-        self.kv_caches.decode_append(cache, tokens)
+        self.admit_kv_commit(cache, tokens)?;
+        self.kv_caches.decode_append(cache, tokens)?;
+        self.sync_kv_quota(cache)
     }
     pub fn seal_kv_cache(&mut self, cache: &KvCacheId) -> Result<(), KvCacheError> {
         self.kv_caches.seal(cache)
@@ -1051,6 +1185,7 @@ impl Runtime {
         if result.is_ok() {
             self.prefix_caches
                 .mark_backing_kv_cache_state(cache, KvCacheLifecycleState::Evicted);
+            self.sync_kv_quota(cache)?;
         }
         result
     }
@@ -1060,8 +1195,54 @@ impl Runtime {
         if result.is_ok() {
             self.prefix_caches
                 .mark_backing_kv_cache_state(cache, KvCacheLifecycleState::Released);
+            self.sync_kv_quota(cache)?;
         }
         result
+    }
+
+    /// The Model Instance whose quota a cache's pages are charged to: the
+    /// owner of a cache bound to a Model Instance, while the quota is enabled.
+    fn kv_quota_owner(&self, cache: &KvCacheId) -> Option<ModelInstanceId> {
+        self.model_instances.memory_quota()?;
+        match &self.kv_caches.cache(cache).ok()?.compatibility.model {
+            GenerationModelReference::ModelInstance(instance) => Some(instance.clone()),
+            _ => None,
+        }
+    }
+
+    /// Refuses a commit of `tokens` that would push the owning Model
+    /// Instance's quota past its limit. Checked before the commit, so a
+    /// refusal changes nothing.
+    fn admit_kv_commit(&self, cache: &KvCacheId, tokens: u32) -> Result<(), KvCacheError> {
+        let Some(owner) = self.kv_quota_owner(cache) else {
+            return Ok(());
+        };
+        let bytes = self.kv_caches.pool_charge_after_commit(cache, tokens)?;
+        self.model_instances
+            .memory_quota()
+            .ok_or(KvCacheError::CacheInternal)?
+            .can_set_charge(&owner, &ModelCharge::KvCache(cache.clone()), bytes)
+            .map_err(|_| KvCacheError::CacheMemoryPressure)
+    }
+
+    /// Sets the quota charge of `cache` to the pages it now holds. Called
+    /// after every change to a cache's pages, so each cache is charged once,
+    /// at its current size. A cache whose owner has already unloaded has no
+    /// account left to charge, and nothing is charged for it.
+    fn sync_kv_quota(&mut self, cache: &KvCacheId) -> Result<(), KvCacheError> {
+        let Some(owner) = self.kv_quota_owner(cache) else {
+            return Ok(());
+        };
+        let bytes = self.kv_caches.pool_charge_bytes(cache)?;
+        let Some(ledger) = self.model_instances.memory_quota_mut() else {
+            return Ok(());
+        };
+        if !ledger.is_registered(&owner) {
+            return Ok(());
+        }
+        ledger
+            .set_charge(&owner, ModelCharge::KvCache(cache.clone()), bytes)
+            .map_err(|_| KvCacheError::CacheMemoryPressure)
     }
     fn release_kv_cache_memory(&mut self, cache: &KvCacheId) -> Result<(), KvCacheError> {
         if let Some(allocation) = self.kv_cache(cache)?.residency.memory_allocation {
