@@ -75,6 +75,7 @@ model_config_capability = "component-engine"
 # call. May use every layer below it, never Runtime orchestration or the
 # Component engine.
 compute_support = "provider-api"
+kv_block_codec = "provider-api"
 execution = "provider-api"
 expert_table = "provider-api"
 layer_placement = "provider-api"

@@ -420,6 +420,26 @@ pub const ATTENTION_TURBOQUANT_KV_FEATURE: &str = "turboquant-kv-read";
 /// (`keep-turboquant-kv-head-exact`).
 pub const KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE: &str = "turboquant-kv-exact-head";
 
+/// The `kv-write` Kernel feature a Provider advertises when it creates and
+/// writes `bf16` KV stores (`quantize-kv-history`).
+pub const KV_WRITE_BF16_FEATURE: &str = "kv-store-bf16";
+/// The `kv-write` feature for `q8_0` KV stores (`quantize-kv-history`).
+pub const KV_WRITE_Q8_0_FEATURE: &str = "kv-store-q8_0";
+/// The `kv-write` feature for `q4_0` KV stores (`quantize-kv-history`).
+pub const KV_WRITE_Q4_0_FEATURE: &str = "kv-store-q4_0";
+/// The `kv-write` feature for `q2_0` KV stores (`quantize-kv-history`).
+pub const KV_WRITE_Q2_0_FEATURE: &str = "kv-store-q2_0";
+
+/// The `attention` Kernel feature a Provider advertises when its attention
+/// reads K and V from `bf16` KV stores (`quantize-kv-history`).
+pub const ATTENTION_BF16_KV_FEATURE: &str = "kv-read-bf16";
+/// The `attention` feature for reading `q8_0` KV stores.
+pub const ATTENTION_Q8_0_KV_FEATURE: &str = "kv-read-q8_0";
+/// The `attention` feature for reading `q4_0` KV stores.
+pub const ATTENTION_Q4_0_KV_FEATURE: &str = "kv-read-q4_0";
+/// The `attention` feature for reading `q2_0` KV stores.
+pub const ATTENTION_Q2_0_KV_FEATURE: &str = "kv-read-q2_0";
+
 /// The Kernel features an `operator` node with these `attributes` and
 /// `input_count` inputs needs beyond the Operator's baseline form: the
 /// optional attributes and operand forms a Kernel could otherwise ignore

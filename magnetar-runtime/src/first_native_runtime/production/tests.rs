@@ -170,6 +170,132 @@ fn turboquant_kv_stores_fall_back_to_f32_for_unsupported_head_widths() {
     assert_eq!(tq_tokens, f32_tokens);
 }
 
+/// Two layers of two KV heads, 32 wide: every block precision's head width
+/// (`quantize-kv-history`), unlike the 2-wide canonical fixture.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn wide_head_fixture_config() -> FirstNativeModelConfig {
+    let architecture = first_native_architecture_metadata(64, 2, 2, 2, 32, 64, 258, 32);
+    let mut config = FirstNativeModelConfig::new(architecture, FirstNativeRopeConfig::standard(32));
+    config.hidden_activation = Some("silu".into());
+    config
+}
+
+/// The bytes a 256-row pooled set of [`wide_head_fixture_config`] takes in
+/// `precision`: 2 layers of K and V, 2 heads of 32 values each per row.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn wide_head_pool_set_bytes(precision: KvStorePrecision) -> u64 {
+    let row = precision.stored_bytes(1, 64, 32).expect("whole heads");
+    2 * 2 * 256 * row
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn load_wide_head_model() -> ProductionLoadedModel {
+    let (fixture, payload_source) = production_shaped_fixture(wide_head_fixture_config());
+    ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads")
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn generate_three_greedy_tokens(
+    model: &mut ProductionLoadedModel,
+    parameters: GenerationParameters,
+) -> Vec<TokenId> {
+    model
+        .generate(
+            ProductionGenerationRequest {
+                prompt: PromptInput::TokenIds(vec![5, 6, 7]),
+                parameters,
+                stop_conditions: StopConditions::default(),
+                max_new_tokens: Some(3),
+                max_generation_millis: None,
+            },
+            None,
+        )
+        .expect("generation succeeds")
+        .result
+        .output
+        .generated_token_ids
+}
+
+/// A request's KV precision override (`quantize-kv-history` 1.1) stores its
+/// K and V at their stored size in every precision the Reference CPU
+/// advertises, and wins over the model's own request.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_request_kv_override_admits_its_stores_at_their_stored_size() {
+    for precision in [
+        KvStorePrecision::F32,
+        KvStorePrecision::Bf16,
+        KvStorePrecision::Q8_0,
+        KvStorePrecision::Q4_0,
+        KvStorePrecision::Q2_0,
+    ] {
+        let mut model = load_wide_head_model();
+        let tokens = generate_three_greedy_tokens(
+            &mut model,
+            GenerationParameters::greedy().with_kv_precisions(KvPrecisions::uniform(precision)),
+        );
+        assert_eq!(tokens.len(), 3, "{}", precision.as_str());
+        assert_eq!(
+            model.kv_pool_bytes(),
+            wide_head_pool_set_bytes(precision),
+            "{}: the pooled set holds its stores at their stored size",
+            precision.as_str()
+        );
+    }
+
+    // The request's override wins over the model's request.
+    let mut model = load_wide_head_model();
+    model.request_kv_precisions(KvPrecisions::uniform(KvStorePrecision::Bf16));
+    let tokens = generate_three_greedy_tokens(
+        &mut model,
+        GenerationParameters::greedy()
+            .with_kv_precisions(KvPrecisions::uniform(KvStorePrecision::Q4_0)),
+    );
+    assert_eq!(tokens.len(), 3);
+    assert_eq!(
+        model.kv_pool_bytes(),
+        wide_head_pool_set_bytes(KvStorePrecision::Q4_0)
+    );
+}
+
+/// A block precision asked for a model whose heads are not whole 32-value
+/// blocks falls back to f32 stores, records why, and admits f32 bytes
+/// (`quantize-kv-history` 1.1).
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn block_kv_precisions_fall_back_to_f32_for_narrow_heads() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let mut model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads");
+    model.request_kv_precisions(KvPrecisions::uniform(KvStorePrecision::Q8_0));
+    generate_three_greedy_tokens(&mut model, GenerationParameters::greedy());
+    let resolution = model
+        .kv_precision_resolution()
+        .expect("the prefill resolved the precisions");
+    assert_eq!(resolution.resolved, KvPrecisions::default());
+    assert_eq!(resolution.fallbacks.len(), 2, "{:?}", resolution.fallbacks);
+    assert!(
+        resolution
+            .fallbacks
+            .iter()
+            .all(|reason| reason.contains("cannot store")),
+        "{:?}",
+        resolution.fallbacks
+    );
+    assert_eq!(model.kv_pool_bytes(), 256 * model.kv_bytes_per_token());
+}
+
 /// A KV budget admits the context its model's stored bytes per token allow
 /// (`quantize-kv-history` 1.4): the budget over one token's K and V bytes at
 /// every layer, `f32` until a prefill resolves another precision.

@@ -1329,7 +1329,15 @@ impl crate::production_model_ingestion::ProductionArtifactPayloadSource
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) fn production_shaped_canonical_fixture()
 -> (E2eFixture, ProductionIntegrationPayloadSource) {
-    let mut config = e2e_fixture_config();
+    production_shaped_fixture(e2e_fixture_config())
+}
+
+/// [`production_shaped_canonical_fixture`] for `config` (an untied
+/// `lm_head`).
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn production_shaped_fixture(
+    mut config: FirstNativeModelConfig,
+) -> (E2eFixture, ProductionIntegrationPayloadSource) {
     config.tied_embeddings = false;
     let weights = e2e_fixture_weights(&config).expect("synthetic weights build");
     let tensors = e2e_fixture_weight_inventory(&config).expect("tensor inventory builds");

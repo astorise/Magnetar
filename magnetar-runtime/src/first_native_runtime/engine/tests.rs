@@ -809,6 +809,40 @@ fn a_kv_history_is_only_continued_in_its_recorded_precisions() {
     }
 }
 
+/// A KV precision asked where no Provider advertises stores in it falls
+/// back to f32 and records why, for the block precisions as for TurboQuant
+/// (`quantize-kv-history` 1.1): the advertisement gate comes before the
+/// head-width check.
+#[test]
+fn kv_precisions_need_a_provider_that_advertises_them() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let runtime = build_runtime_with_model_execution_engine(&fixture);
+    let engine = new_kv_lifecycle_engine(&fixture);
+    for precision in [
+        KvStorePrecision::Bf16,
+        KvStorePrecision::Q8_0,
+        KvStorePrecision::Q4_0,
+        KvStorePrecision::Q2_0,
+        KvStorePrecision::Tq4,
+    ] {
+        let (resolved, fallbacks) = engine.resolve_requested_kv_precisions(
+            &runtime,
+            None,
+            KvPrecisions::uniform(precision),
+        );
+        assert_eq!(resolved, KvPrecisions::default(), "{}", precision.as_str());
+        assert_eq!(fallbacks.len(), 2, "{:?}", fallbacks);
+        assert!(
+            fallbacks.iter().all(|reason| reason.contains(&format!(
+                "does not advertise {} KV stores",
+                precision.as_str()
+            ))),
+            "{:?}",
+            fallbacks
+        );
+    }
+}
+
 #[test]
 fn e2e_generation_step_rechecks_model_instance_readiness() {
     let fixture = e2e_fixture().expect("fixture builds");
