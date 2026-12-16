@@ -9,7 +9,13 @@ use super::*;
 /// The production model the step API is compared against, loaded through
 /// the registered Qwen Component, as the production tests do.
 fn loaded_model() -> ProductionLoadedModel {
-    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    loaded_model_over(production_shaped_canonical_fixture())
+}
+
+/// [`loaded_model`] over `fixture` and its payloads.
+fn loaded_model_over(
+    (fixture, payload_source): (E2eFixture, ProductionIntegrationPayloadSource),
+) -> ProductionLoadedModel {
     let component_trust = ComponentTrustStore::default()
         .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value);
     let digest = register_inference_component_artifact(
@@ -459,4 +465,102 @@ fn history_input_step_session_matches_the_generation_loop_tokens() {
     let logits = model.step_prefill(&mut session).expect("prefill step");
     let stepped = decode_greedily(&mut model, &mut session, logits, 4);
     assert_eq!(stepped, expected);
+}
+
+/// Two layers of two KV heads, 32 wide: the head width every block KV
+/// precision needs (`quantize-kv-history`).
+fn wide_head_config() -> FirstNativeModelConfig {
+    let architecture = first_native_architecture_metadata(64, 2, 2, 2, 32, 64, 258, 32);
+    let mut config = FirstNativeModelConfig::new(architecture, FirstNativeRopeConfig::standard(32));
+    config.hidden_activation = Some("silu".into());
+    config
+}
+
+/// The model with `precision` requested for its KV stores. The 2-wide
+/// canonical heads take bf16 but not a block precision; the 32-wide heads
+/// take both.
+fn kv_precision_model(precision: KvStorePrecision, wide_heads: bool) -> ProductionLoadedModel {
+    let mut model = if wide_heads {
+        loaded_model_over(production_shaped_fixture(wide_head_config()))
+    } else {
+        loaded_model()
+    };
+    model.request_kv_precisions(KvPrecisions::uniform(precision));
+    model
+}
+
+/// The (precision, wide heads) cases the span tests cover: bf16 on the
+/// canonical heads, and q8_0 (a block precision) on 32-wide heads.
+const KV_PRECISION_CASES: [(KvStorePrecision, bool); 2] = [
+    (KvStorePrecision::Bf16, false),
+    (KvStorePrecision::Q8_0, true),
+];
+
+/// Under a non-F32 KV precision, span prefill records the precision its
+/// stores are created in, so the decode steps after it continue that history
+/// and pick the generation loop's tokens under the same precision.
+#[test]
+fn span_prefill_under_a_kv_precision_matches_the_generation_loop() {
+    let prompt = "abcdefgh";
+    for (precision, wide_heads) in KV_PRECISION_CASES {
+        let mut model = kv_precision_model(precision, wide_heads);
+        let expected = loop_tokens(&mut model, prompt, 4);
+        assert_eq!(
+            expected.len(),
+            4,
+            "{}: loop stopped early",
+            precision.as_str()
+        );
+        let spanned = span_tokens(&mut model, PromptInput::PlainText(prompt.into()), 3, 4);
+        assert_eq!(spanned, expected, "{}", precision.as_str());
+        let resolution = model
+            .kv_precision_resolution()
+            .expect("the prefill resolved the precisions");
+        assert_eq!(
+            resolution.resolved,
+            KvPrecisions::uniform(precision),
+            "{}: {:?}",
+            precision.as_str(),
+            resolution.fallbacks
+        );
+    }
+}
+
+/// The continuous serving loop, chunking the prompt under a non-F32 KV
+/// precision, serves the generation loop's tokens for that precision.
+#[test]
+fn serving_loop_under_a_kv_precision_matches_the_generation_loop() {
+    let prompt = "abcdefgh";
+    let max_new = 3;
+    for (precision, wide_heads) in KV_PRECISION_CASES {
+        let mut model = kv_precision_model(precision, wide_heads);
+        let expected = loop_tokens(&mut model, prompt, max_new);
+        let tokens = prompt_tokens(&mut model, prompt);
+        let id = ServingSessionId::new(0);
+        let sessions = [(
+            ServingRequest {
+                id,
+                prompt_tokens: tokens.len(),
+                max_new_tokens: max_new,
+                priority: 0,
+                deadline_step: None,
+                supports_chunked_prefill: true,
+            },
+            tokens,
+        )];
+        let policy = ServingPolicy {
+            max_step_tokens: 8,
+            max_prefill_chunk_tokens: 3,
+            max_active_sessions: 1,
+            kv_capacity_tokens: 1024,
+            stream_capacity: 4,
+            stall_budget_steps: 2,
+            aging_steps_per_level: 4,
+            prefill_time_budget_micros: None,
+            prefill_token_cost_micros: 0,
+        };
+        let served =
+            serve_on_production_model(&mut model, policy, &sessions).expect("serving succeeds");
+        assert_eq!(served[&id], expected, "{}", precision.as_str());
+    }
 }

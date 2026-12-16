@@ -414,8 +414,19 @@ impl ProductionLoadedModel {
             });
         }
         let mut kv = if start == 0 {
-            self.execution_engine
-                .create_prefill_kv_state(&mut self.runtime, &session.request)?
+            let mut kv = self
+                .execution_engine
+                .create_prefill_kv_state(&mut self.runtime, &session.request)?;
+            // Record the precisions the stores were created in, as the
+            // whole-prompt prefill does, so decode continues this history.
+            self.execution_engine.check_kv_history_precisions(
+                &mut self.runtime,
+                &session.request,
+                &mut kv,
+                true,
+                &session.plans.prefill,
+            )?;
+            kv
         } else {
             self.execution_engine
                 .take_pending_kv_state(&session.request)?
