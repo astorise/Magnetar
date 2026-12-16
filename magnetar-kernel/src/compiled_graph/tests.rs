@@ -35,7 +35,12 @@ fn operator(name: &str, fused: bool) -> SegmentOperator {
         version: 1,
         fused,
         attributes: BTreeMap::new(),
+        inputs: Vec::new(),
     }
+}
+
+fn node_port(node: usize, port: usize) -> NodePort {
+    NodePort { node, port }
 }
 
 /// The graph a fixture Provider compiles: `silu(matmul(x))` over `[1, 4]`.
@@ -95,10 +100,21 @@ fn segment_binding() -> CompiledGraphBinding {
     CompiledGraphBinding {
         granularity: CompiledGraphGranularity::Segment,
         segment: Some(SegmentSignature {
+            format_version: SEGMENT_SIGNATURE_FORMAT_VERSION,
             fusion_passes_version: FUSION_PASSES_VERSION,
-            operators: vec![operator("matmul", false), operator("silu", false)],
+            operators: vec![
+                SegmentOperator {
+                    inputs: vec![SegmentSource::Input(0)],
+                    ..operator("matmul", false)
+                },
+                SegmentOperator {
+                    inputs: vec![SegmentSource::Node(node_port(0, 0))],
+                    ..operator("silu", false)
+                },
+            ],
             inputs: vec![boundary(&[1, 4])],
             outputs: vec![boundary(&[1, 4])],
+            output_ports: vec![node_port(1, 0)],
         }),
         model: CompiledGraphModelBinding::Weights(BTreeMap::from([(
             "w.gate".to_string(),
@@ -410,4 +426,255 @@ fn segment_operator_attributes_must_equal_the_node_attributes() {
         ),
         "{outcome:?}"
     );
+}
+
+/// A test graph. Each node is `(id, operator, inputs, outputs)`; every edge is
+/// a `[1, 4]` float32 tensor, produced by the node listing it as an output and
+/// consumed by each node listing it as an input.
+fn graph_of(nodes: &[(&str, &str, &[&str], &[&str])]) -> ExecutionGraph {
+    let mut graph = ExecutionGraph::new(
+        ExecutionGraphId::new("segment"),
+        ExecutionGraphPhase::Decode,
+    );
+    let mut edges: BTreeMap<String, TensorEdge> = BTreeMap::new();
+    for &(id, operator, inputs, outputs) in nodes {
+        let node_id = ExecutionNodeId::new(id);
+        let mut node = ExecutionNode::new(
+            node_id.clone(),
+            OperatorId::magnetar(operator, 1, OperatorFamily::Tensor),
+        );
+        for &edge in inputs {
+            node = node.with_input(TensorEdgeId::new(edge));
+            edge_entry(&mut edges, edge)
+                .consumers
+                .insert(node_id.clone());
+        }
+        for &edge in outputs {
+            node = node.with_output(TensorEdgeId::new(edge));
+            edge_entry(&mut edges, edge).producer = Some(node_id.clone());
+        }
+        graph = graph.with_node(node);
+    }
+    edges
+        .into_values()
+        .fold(graph, |graph, edge| graph.with_edge(edge))
+}
+
+fn edge_entry<'a>(edges: &'a mut BTreeMap<String, TensorEdge>, id: &str) -> &'a mut TensorEdge {
+    edges
+        .entry(id.to_string())
+        .or_insert_with(|| TensorEdge::new(TensorEdgeId::new(id), tensor(&[1, 4])))
+}
+
+fn input(index: usize) -> SegmentSource {
+    SegmentSource::Input(index)
+}
+
+fn from_node(node: usize, port: usize) -> SegmentSource {
+    SegmentSource::Node(node_port(node, port))
+}
+
+fn sub(inputs: Vec<SegmentSource>) -> SegmentOperator {
+    SegmentOperator {
+        inputs,
+        ..operator("sub", false)
+    }
+}
+
+fn signature(
+    operators: Vec<SegmentOperator>,
+    inputs: usize,
+    output_ports: Vec<NodePort>,
+) -> SegmentSignature {
+    SegmentSignature {
+        format_version: SEGMENT_SIGNATURE_FORMAT_VERSION,
+        fusion_passes_version: FUSION_PASSES_VERSION,
+        operators,
+        inputs: vec![boundary(&[1, 4]); inputs],
+        outputs: vec![boundary(&[1, 4]); output_ports.len()],
+        output_ports,
+    }
+}
+
+fn binding_with(segment: SegmentSignature) -> CompiledGraphBinding {
+    CompiledGraphBinding {
+        segment: Some(segment),
+        ..segment_binding()
+    }
+}
+
+fn match_graph(
+    binding: &CompiledGraphBinding,
+    graph: &ExecutionGraph,
+) -> Result<SegmentMatch, CompiledGraphIncompatibility> {
+    match_segment(binding, graph, &instance_for(binding), &report())
+}
+
+/// `h = sub(x, y); out = sub(<second operands>)`.
+fn sub_chain(second: &[&str]) -> ExecutionGraph {
+    graph_of(&[
+        ("s1", "sub", &["x", "y"], &["h"]),
+        ("s2", "sub", second, &["out"]),
+    ])
+}
+
+#[test]
+fn operand_order_of_an_internal_edge_is_part_of_the_signature() {
+    // Same operators, attributes and boundary tensors; only the operand order
+    // of the second node differs: `sub(h, x)` against `sub(x, h)`.
+    let first = binding_with(signature(
+        vec![
+            sub(vec![input(0), input(1)]),
+            sub(vec![from_node(0, 0), input(0)]),
+        ],
+        2,
+        vec![node_port(1, 0)],
+    ));
+    let second = binding_with(signature(
+        vec![
+            sub(vec![input(0), input(1)]),
+            sub(vec![input(0), from_node(0, 0)]),
+        ],
+        2,
+        vec![node_port(1, 0)],
+    ));
+    let h_then_x = sub_chain(&["h", "x"]);
+    let x_then_h = sub_chain(&["x", "h"]);
+    assert!(match_graph(&first, &h_then_x).is_ok());
+    assert!(matches!(
+        match_graph(&first, &x_then_h),
+        Err(CompiledGraphIncompatibility::NoMatchingSegment { .. })
+    ));
+    assert!(match_graph(&second, &x_then_h).is_ok());
+    assert!(matches!(
+        match_graph(&second, &h_then_x),
+        Err(CompiledGraphIncompatibility::NoMatchingSegment { .. })
+    ));
+    assert_ne!(
+        first.to_canonical_value().expect("canonical value"),
+        second.to_canonical_value().expect("canonical value")
+    );
+}
+
+#[test]
+fn node_declaration_order_does_not_change_the_match() {
+    // `z` produces `h` and `a` consumes it, so the topological order is z, a
+    // whatever the order the nodes were declared in.
+    let signature_binding = binding_with(signature(
+        vec![
+            sub(vec![input(0), input(1)]),
+            sub(vec![from_node(0, 0), input(0)]),
+        ],
+        2,
+        vec![node_port(1, 0)],
+    ));
+    let declared = graph_of(&[
+        ("z", "sub", &["x", "y"], &["h"]),
+        ("a", "sub", &["h", "x"], &["out"]),
+    ]);
+    let reversed = graph_of(&[
+        ("a", "sub", &["h", "x"], &["out"]),
+        ("z", "sub", &["x", "y"], &["h"]),
+    ]);
+    for graph in [&declared, &reversed] {
+        let matched = match_graph(&signature_binding, graph).expect("same topology matches");
+        assert_eq!(
+            matched.nodes,
+            vec![ExecutionNodeId::new("z"), ExecutionNodeId::new("a")]
+        );
+    }
+}
+
+#[test]
+fn permuted_input_operands_are_refused() {
+    let graph = graph_of(&[("s", "sub", &["x", "y"], &["out"])]);
+    let straight = binding_with(signature(
+        vec![sub(vec![input(0), input(1)])],
+        2,
+        vec![node_port(0, 0)],
+    ));
+    let permuted = binding_with(signature(
+        vec![sub(vec![input(1), input(0)])],
+        2,
+        vec![node_port(0, 0)],
+    ));
+    assert!(match_graph(&straight, &graph).is_ok());
+    assert!(matches!(
+        match_graph(&permuted, &graph),
+        Err(CompiledGraphIncompatibility::NoMatchingSegment { .. })
+    ));
+}
+
+#[test]
+fn permuted_output_ports_are_refused() {
+    let graph = graph_of(&[("p", "pair", &["x", "y"], &["u", "v"])]);
+    let pair = |ports: Vec<NodePort>| {
+        binding_with(signature(
+            vec![SegmentOperator {
+                inputs: vec![input(0), input(1)],
+                ..operator("pair", false)
+            }],
+            2,
+            ports,
+        ))
+    };
+    let in_order = pair(vec![node_port(0, 0), node_port(0, 1)]);
+    let swapped = pair(vec![node_port(0, 1), node_port(0, 0)]);
+    assert!(match_graph(&in_order, &graph).is_ok());
+    assert!(matches!(
+        match_graph(&swapped, &graph),
+        Err(CompiledGraphIncompatibility::NoMatchingSegment { .. })
+    ));
+}
+
+#[test]
+fn signature_of_another_format_version_is_refused_whole() {
+    let mut binding = segment_binding();
+    if let Some(segment) = binding.segment.as_mut() {
+        segment.format_version = SEGMENT_SIGNATURE_FORMAT_VERSION + 1;
+    }
+    assert_eq!(
+        match_graph(&binding, &matmul_silu_graph()),
+        Err(CompiledGraphIncompatibility::Invalid(
+            CompiledGraphError::SignatureFormat {
+                declared: SEGMENT_SIGNATURE_FORMAT_VERSION + 1,
+                runtime: SEGMENT_SIGNATURE_FORMAT_VERSION,
+            }
+        ))
+    );
+}
+
+#[test]
+fn signature_json_carries_the_internal_wiring() {
+    let binding = binding_with(signature(
+        vec![
+            sub(vec![input(0), input(1)]),
+            sub(vec![from_node(0, 0), input(0)]),
+        ],
+        2,
+        vec![node_port(1, 0)],
+    ));
+    let value = binding.to_canonical_value().expect("canonical value");
+    assert_eq!(
+        CompiledGraphBinding::from_json(&value).expect("parses its own form"),
+        binding
+    );
+    let mut without_operands = value.clone();
+    without_operands["segment"]["operators"][1]
+        .as_object_mut()
+        .expect("object")
+        .remove("inputs");
+    assert!(matches!(
+        CompiledGraphBinding::from_json(&without_operands),
+        Err(CompiledGraphError::Malformed { .. })
+    ));
+    let mut without_format = value;
+    without_format["segment"]
+        .as_object_mut()
+        .expect("object")
+        .remove("format_version");
+    assert!(matches!(
+        CompiledGraphBinding::from_json(&without_format),
+        Err(CompiledGraphError::Malformed { .. })
+    ));
 }

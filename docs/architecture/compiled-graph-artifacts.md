@@ -84,9 +84,13 @@ of it is ineligible for every Model Instance.
 | `accelerator` | `vendor` and `generation`. |
 | `memory` | `device_bytes` and `host_bytes`, admitted before preparation. |
 
-A **segment signature** holds the fusion-pass version, the operators in graph
-order (namespace, name, version, `fused` flag and attributes), and the input and
-output boundary tensors (shape and dtype, contiguous).
+A **segment signature** holds its format version, the fusion-pass version, the
+operators in graph order (namespace, name, version, `fused` flag, attributes
+and ordered operands), and the input and output boundary tensors (shape and
+dtype, contiguous). Each operand is a segment input by index or an output port
+of an earlier node, and the output ports are listed in output order, so the
+internal wiring is part of the match: `sub(h, x)` and `sub(x, h)` differ, and a
+signature of another format version is refused whole.
 
 - **Fusion passes (C6).** The signature records `FUSION_PASSES_VERSION` from
   `magnetar-graph`. A different version makes the graph ineligible. A change to

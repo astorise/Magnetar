@@ -8,7 +8,8 @@
 //! condition, checked here:
 //!
 //! - its [`SegmentSignature`] equals a region of a prepared
-//!   [`ExecutionGraph`] (operators, attributes and boundary tensors), or its
+//!   [`ExecutionGraph`] (operators, attributes, internal wiring and boundary
+//!   tensors, operands and output ports in order), or its
 //!   [`CompiledGraphModelBinding`] equals the Model Instance's identity;
 //! - its fusion-pass version equals the Runtime's
 //!   [`FUSION_PASSES_VERSION`] (C6, `docs/owner-decisions.md`), so a change of
@@ -44,8 +45,31 @@ pub enum CompiledGraphGranularity {
     Instance,
 }
 
+/// Version of the segment signature's own format: which fields it carries and
+/// what they mean. A signature declaring another version is refused whole, so
+/// a change of format never matches a signature written under the old one.
+pub const SEGMENT_SIGNATURE_FORMAT_VERSION: u32 = 2;
+
+/// Output port `port` of the segment node at position `node` in
+/// [`SegmentSignature::operators`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodePort {
+    pub node: usize,
+    pub port: usize,
+}
+
+/// Where one ordered operand of a segment node comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentSource {
+    /// Input port `index` of the segment, that is `inputs[index]`.
+    Input(usize),
+    /// An output port of a node earlier in the segment: an internal edge.
+    Node(NodePort),
+}
+
 /// One operator of a segment signature, in graph order. `fused` marks a node
-/// the Runtime fuses (C10); a fused name must be on the closed list.
+/// the Runtime fuses (C10); a fused name must be on the closed list. `inputs`
+/// are the node's operands, in operand order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SegmentOperator {
     pub namespace: String,
@@ -53,6 +77,7 @@ pub struct SegmentOperator {
     pub version: u32,
     pub fused: bool,
     pub attributes: BTreeMap<String, OperatorAttributeValue>,
+    pub inputs: Vec<SegmentSource>,
 }
 
 impl SegmentOperator {
@@ -81,12 +106,19 @@ impl BoundaryTensor {
 /// The exact shape of a contiguous region of a prepared execution graph
 /// (`prepare-compiled-graph-artifacts` D2). `fusion_passes_version` is the
 /// version of the Runtime's fusion passes the region was built under (C6).
+///
+/// The internal wiring is part of the shape: each operator lists its operands
+/// in order, and `output_ports` lists, in the order of `outputs`, the node port
+/// each boundary output comes from. Input and output indices are numbered by
+/// first occurrence when the region is read in topological order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SegmentSignature {
+    pub format_version: u32,
     pub fusion_passes_version: u32,
     pub operators: Vec<SegmentOperator>,
     pub inputs: Vec<BoundaryTensor>,
     pub outputs: Vec<BoundaryTensor>,
+    pub output_ports: Vec<NodePort>,
 }
 
 /// What the compiled graph was built for: a Model Artifact, or the exact
@@ -154,6 +186,7 @@ pub enum CompiledGraphError {
     GranularityMismatch { reason: &'static str },
     EmptySignature { field: &'static str },
     UnknownFusedNode { name: String },
+    SignatureFormat { declared: u32, runtime: u32 },
 }
 
 /// Why a compiled graph may not be used on a plan, Model Instance or Device.
@@ -441,6 +474,12 @@ impl SegmentSignature {
     /// node is on the closed list (C10). A node on the list must be marked
     /// fused, and a fused node must be on the list.
     pub fn validate(&self) -> Result<(), CompiledGraphError> {
+        if self.format_version != SEGMENT_SIGNATURE_FORMAT_VERSION {
+            return Err(CompiledGraphError::SignatureFormat {
+                declared: self.format_version,
+                runtime: SEGMENT_SIGNATURE_FORMAT_VERSION,
+            });
+        }
         if self.operators.is_empty() {
             return Err(CompiledGraphError::EmptySignature {
                 field: "segment.operators",
@@ -450,6 +489,42 @@ impl SegmentSignature {
             return Err(CompiledGraphError::EmptySignature {
                 field: "segment.outputs",
             });
+        }
+        if self.output_ports.len() != self.outputs.len() {
+            return Err(malformed(
+                "segment.output_ports",
+                "one port is needed per output tensor",
+            ));
+        }
+        for (index, operator) in self.operators.iter().enumerate() {
+            for source in &operator.inputs {
+                match *source {
+                    SegmentSource::Input(input) if input < self.inputs.len() => {}
+                    SegmentSource::Input(_) => {
+                        return Err(malformed(
+                            "segment.operators[].inputs",
+                            "input index is out of range",
+                        ));
+                    }
+                    SegmentSource::Node(port) if port.node < index => {}
+                    SegmentSource::Node(_) => {
+                        return Err(malformed(
+                            "segment.operators[].inputs",
+                            "an operand must come from an earlier node",
+                        ));
+                    }
+                }
+            }
+        }
+        if self
+            .output_ports
+            .iter()
+            .any(|port| port.node >= self.operators.len())
+        {
+            return Err(malformed(
+                "segment.output_ports",
+                "node index is out of range",
+            ));
         }
         for operator in &self.operators {
             let listed = FUSED_NODE_NAMES.contains(&operator.name.as_str());
@@ -473,6 +548,7 @@ impl SegmentSignature {
 
     fn to_canonical_value(&self) -> Result<Value, CompiledGraphError> {
         let mut object = Map::new();
+        object.insert("format_version".into(), Value::from(self.format_version));
         object.insert(
             "fusion_passes_version".into(),
             Value::from(self.fusion_passes_version),
@@ -492,11 +568,19 @@ impl SegmentSignature {
             entry.insert("version".into(), Value::from(operator.version));
             entry.insert("fused".into(), Value::Bool(operator.fused));
             entry.insert("attributes".into(), Value::Object(attributes));
+            entry.insert(
+                "inputs".into(),
+                Value::Array(operator.inputs.iter().map(source_value).collect()),
+            );
             operators.push(Value::Object(entry));
         }
         object.insert("operators".into(), Value::Array(operators));
         object.insert("inputs".into(), boundary_values(&self.inputs));
         object.insert("outputs".into(), boundary_values(&self.outputs));
+        object.insert(
+            "output_ports".into(),
+            Value::Array(self.output_ports.iter().map(port_value).collect()),
+        );
         Ok(Value::Object(object))
     }
 
@@ -505,8 +589,16 @@ impl SegmentSignature {
         known_fields(
             object,
             "binding.segment",
-            &["fusion_passes_version", "operators", "inputs", "outputs"],
+            &[
+                "format_version",
+                "fusion_passes_version",
+                "operators",
+                "inputs",
+                "outputs",
+                "output_ports",
+            ],
         )?;
+        let format_version = u32_of(object, "format_version", "binding.segment")?;
         let fusion_passes_version = u32_of(object, "fusion_passes_version", "binding.segment")?;
         let operators = array_of(
             required(object, "operators", "binding.segment")?,
@@ -517,11 +609,20 @@ impl SegmentSignature {
         .collect::<Result<Vec<_>, _>>()?;
         let inputs = boundary_list(object, "inputs")?;
         let outputs = boundary_list(object, "outputs")?;
+        let output_ports = array_of(
+            required(object, "output_ports", "binding.segment")?,
+            "segment.output_ports",
+        )?
+        .iter()
+        .map(|value| port_from_json(value, "segment.output_ports[]"))
+        .collect::<Result<Vec<_>, _>>()?;
         let signature = Self {
+            format_version,
             fusion_passes_version,
             operators,
             inputs,
             outputs,
+            output_ports,
         };
         signature.validate()?;
         Ok(signature)
@@ -603,8 +704,9 @@ pub fn match_instance(
 /// fusion-pass version (C6), the model, the Provider's toolchain and
 /// accelerator, and then the region itself. The region is searched in the
 /// graph's topological order: its operators and attributes must equal the
-/// signature's in sequence, and its boundary tensors must equal the
-/// signature's inputs and outputs in order.
+/// signature's in sequence, its internal wiring (each node's operands in
+/// order, and the output ports) must equal the signature's, and its boundary
+/// tensors must equal the signature's inputs and outputs in order.
 pub fn match_segment(
     binding: &CompiledGraphBinding,
     graph: &ExecutionGraph,
@@ -656,7 +758,7 @@ fn find_segment(
             if !operators_match {
                 continue;
             }
-            match boundary_mismatch(signature, graph, window) {
+            match topology_mismatch(signature, graph, window) {
                 None => {
                     return Ok(SegmentMatch {
                         nodes: window.to_vec(),
@@ -669,29 +771,53 @@ fn find_segment(
     Err(CompiledGraphIncompatibility::NoMatchingSegment { reason })
 }
 
-/// `None` when the region's boundary tensors equal the signature's inputs and
-/// outputs in order; otherwise the first mismatch.
-fn boundary_mismatch(
-    signature: &SegmentSignature,
-    graph: &ExecutionGraph,
-    window: &[ExecutionNodeId],
-) -> Option<String> {
-    let inside: BTreeSet<&ExecutionNodeId> = window.iter().collect();
-    let mut inputs: Vec<&TensorEdgeId> = Vec::new();
-    let mut outputs: Vec<&TensorEdgeId> = Vec::new();
-    for id in window {
-        let node = &graph.nodes[id];
-        for edge_id in &node.inputs {
-            let produced_inside = graph
-                .edges
-                .get(edge_id)
-                .and_then(|edge| edge.producer.as_ref())
-                .is_some_and(|producer| inside.contains(producer));
-            if !produced_inside && !inputs.contains(&edge_id) {
-                inputs.push(edge_id);
-            }
+/// The wiring of a window of a graph, numbered the way a signature numbers it:
+/// the operands of each node in order, the segment inputs and the output
+/// ports, with their boundary tensors, in order of first occurrence.
+struct WindowWiring<'a> {
+    operands: Vec<Vec<SegmentSource>>,
+    inputs: Vec<&'a TensorEdgeId>,
+    output_ports: Vec<NodePort>,
+    outputs: Vec<&'a TensorEdgeId>,
+}
+
+fn window_wiring<'a>(graph: &'a ExecutionGraph, window: &[ExecutionNodeId]) -> WindowWiring<'a> {
+    // An edge produced by a window node is internal, read from that node's port.
+    let mut internal: BTreeMap<&TensorEdgeId, NodePort> = BTreeMap::new();
+    for (node, id) in window.iter().enumerate() {
+        for (port, edge_id) in graph.nodes[id].outputs.iter().enumerate() {
+            internal.insert(edge_id, NodePort { node, port });
         }
-        for edge_id in &node.outputs {
+    }
+    let inside: BTreeSet<&ExecutionNodeId> = window.iter().collect();
+    let mut wiring = WindowWiring {
+        operands: Vec::with_capacity(window.len()),
+        inputs: Vec::new(),
+        output_ports: Vec::new(),
+        outputs: Vec::new(),
+    };
+    for id in window {
+        let mut operands = Vec::with_capacity(graph.nodes[id].inputs.len());
+        for edge_id in &graph.nodes[id].inputs {
+            let source = match internal.get(edge_id) {
+                Some(port) => SegmentSource::Node(*port),
+                None => {
+                    let index = match wiring.inputs.iter().position(|known| *known == edge_id) {
+                        Some(index) => index,
+                        None => {
+                            wiring.inputs.push(edge_id);
+                            wiring.inputs.len() - 1
+                        }
+                    };
+                    SegmentSource::Input(index)
+                }
+            };
+            operands.push(source);
+        }
+        wiring.operands.push(operands);
+    }
+    for (node, id) in window.iter().enumerate() {
+        for (port, edge_id) in graph.nodes[id].outputs.iter().enumerate() {
             let leaves = graph.edges.get(edge_id).is_none_or(|edge| {
                 edge.consumers.is_empty()
                     || edge
@@ -699,13 +825,37 @@ fn boundary_mismatch(
                         .iter()
                         .any(|consumer| !inside.contains(consumer))
             });
-            if leaves && !outputs.contains(&edge_id) {
-                outputs.push(edge_id);
+            if leaves && !wiring.outputs.contains(&edge_id) {
+                wiring.output_ports.push(NodePort { node, port });
+                wiring.outputs.push(edge_id);
             }
         }
     }
-    boundary_side_mismatch("input", &signature.inputs, &inputs, graph)
-        .or_else(|| boundary_side_mismatch("output", &signature.outputs, &outputs, graph))
+    wiring
+}
+
+/// `None` when the region's internal wiring and boundary tensors equal the
+/// signature's, in order; otherwise the first mismatch. Operands are compared
+/// per node and in operand order, so `sub(h, x)` and `sub(x, h)` differ.
+fn topology_mismatch(
+    signature: &SegmentSignature,
+    graph: &ExecutionGraph,
+    window: &[ExecutionNodeId],
+) -> Option<String> {
+    let wiring = window_wiring(graph, window);
+    for (index, (expected, found)) in signature.operators.iter().zip(&wiring.operands).enumerate() {
+        if expected.inputs != *found {
+            return Some(format!(
+                "node {index} reads different operands, in order, than the signature"
+            ));
+        }
+    }
+    boundary_side_mismatch("input", &signature.inputs, &wiring.inputs, graph)
+        .or_else(|| {
+            (signature.output_ports != wiring.output_ports)
+                .then(|| "the region's output ports differ from the signature's".to_string())
+        })
+        .or_else(|| boundary_side_mismatch("output", &signature.outputs, &wiring.outputs, graph))
 }
 
 fn boundary_side_mismatch(
@@ -998,8 +1148,22 @@ fn segment_operator_from_json(value: &Value) -> Result<SegmentOperator, Compiled
     known_fields(
         object,
         "segment.operators[]",
-        &["namespace", "name", "version", "fused", "attributes"],
+        &[
+            "namespace",
+            "name",
+            "version",
+            "fused",
+            "attributes",
+            "inputs",
+        ],
     )?;
+    let inputs = array_of(
+        required(object, "inputs", "segment.operators[]")?,
+        "segment.operators[].inputs",
+    )?
+    .iter()
+    .map(source_from_json)
+    .collect::<Result<Vec<_>, _>>()?;
     let attributes_object = object_of(
         required(object, "attributes", "segment.operators[]")?,
         "segment.operators[].attributes",
@@ -1017,6 +1181,53 @@ fn segment_operator_from_json(value: &Value) -> Result<SegmentOperator, Compiled
         version: u32_of(object, "version", "segment.operators[]")?,
         fused,
         attributes,
+        inputs,
+    })
+}
+
+/// `{"input": index}` for a segment input, `{"node": n, "port": p}` for an
+/// output port of an earlier node. The two keys are disjoint.
+fn source_value(source: &SegmentSource) -> Value {
+    match *source {
+        SegmentSource::Input(index) => {
+            let mut object = Map::new();
+            object.insert("input".into(), Value::from(index));
+            Value::Object(object)
+        }
+        SegmentSource::Node(port) => port_value(&port),
+    }
+}
+
+fn source_from_json(value: &Value) -> Result<SegmentSource, CompiledGraphError> {
+    let field = "segment.operators[].inputs[]";
+    let object = object_of(value, field)?;
+    if object.contains_key("input") {
+        known_fields(object, field, &["input"])?;
+        let index = usize::try_from(u64_of(object, "input", field)?)
+            .map_err(|_| malformed(field, "input index out of range"))?;
+        Ok(SegmentSource::Input(index))
+    } else {
+        Ok(SegmentSource::Node(port_from_json(value, field)?))
+    }
+}
+
+fn port_value(port: &NodePort) -> Value {
+    let mut object = Map::new();
+    object.insert("node".into(), Value::from(port.node));
+    object.insert("port".into(), Value::from(port.port));
+    Value::Object(object)
+}
+
+fn port_from_json(value: &Value, field: &str) -> Result<NodePort, CompiledGraphError> {
+    let object = object_of(value, field)?;
+    known_fields(object, field, &["node", "port"])?;
+    let index = |key: &str| {
+        usize::try_from(u64_of(object, key, field)?)
+            .map_err(|_| malformed(field, format!("{key} out of range")))
+    };
+    Ok(NodePort {
+        node: index("node")?,
+        port: index("port")?,
     })
 }
 
