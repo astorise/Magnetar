@@ -282,6 +282,43 @@ pub(super) fn release_pending_kv_resource(
     }
 }
 
+/// Releases the graph node outputs (`edge.*`) that a cache's steps admitted
+/// under its session owner. Every step overwrites them and nothing else frees
+/// the last step's, so they outlive the request unless released here.
+///
+/// Only this cache's own admissions are released: an edge another cache last
+/// wrote carries that cache's owner and is left alone, and KV stores, pending
+/// resources and captures are never named `edge.*`.
+pub(super) fn release_step_edge_resources(
+    runtime: &mut Runtime,
+    provider: &Arc<dyn ProviderExecutionApi>,
+    cache: &KvCacheId,
+) {
+    let owner = MemoryAllocationOwner::Session(cache.to_string());
+    let owned: BTreeSet<MemoryAllocationId> = runtime
+        .memory()
+        .allocations()
+        .filter(|allocation| {
+            allocation.state == MemoryAllocationState::Active && allocation.request.owner == owner
+        })
+        .map(|allocation| allocation.id)
+        .collect();
+    let edges: Vec<TensorResourceId> = runtime
+        .memory()
+        .tensor_residencies()
+        .filter(|residency| {
+            residency.tensor.as_str().starts_with("edge.")
+                && residency
+                    .allocation
+                    .is_some_and(|allocation| owned.contains(&allocation))
+        })
+        .map(|residency| residency.tensor.clone())
+        .collect();
+    for edge in &edges {
+        release_pending_kv_resource(runtime, provider, edge);
+    }
+}
+
 pub(super) fn promote_pending_kv_layer_role(
     runtime: &mut Runtime,
     executor: &Arc<dyn ProviderExecutionApi>,

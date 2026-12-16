@@ -3152,6 +3152,13 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
     ) -> Result<(), InferenceApiError> {
         self.validate_kv_request_owner(request)?;
         self.step_replay.release(&Self::kv_state_key(request));
+        // The uncommitted step's cache and Provider, read before its discard
+        // retires the cache: its node outputs are released below.
+        let pending_step = self.pending_kv_states.lock().ok().and_then(|pending| {
+            pending
+                .get(&Self::kv_state_key(request))
+                .map(|state| (state.cache.clone(), state.provider.clone()))
+        });
         self.discard_pending_kv_state(runtime, request)?;
         // A pooled store set outlives its request (`replay-bucketed-prefill`).
         let pooled = self.kv_pool.current(&Self::kv_state_key(request)).is_some();
@@ -3164,6 +3171,23 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
                 reason: "first-native KV state lock poisoned".into(),
             })?
             .remove(&Self::kv_state_key(request));
+        // Every step of this request, committed or not, leaves its node
+        // outputs admitted under its cache (`kv_state::release_step_edge_resources`).
+        let step_caches = pending_step
+            .into_iter()
+            .chain(
+                committed
+                    .as_ref()
+                    .map(|state| (state.cache.clone(), state.provider.clone())),
+            )
+            .collect::<Vec<_>>();
+        for (cache, provider_binding) in step_caches {
+            let provider_binding = provider_binding
+                .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+            if let Ok(provider) = resolve_kernel_execution_provider(runtime, &provider_binding) {
+                release_step_edge_resources(runtime, &provider, &cache);
+            }
+        }
         let Some(committed) = committed else {
             return Ok(());
         };
