@@ -47,6 +47,8 @@ model = "model-data"
 model_identity = "model-data"
 
 # Kernel pipeline. May use core, graph and model data.
+accelerator_package = "kernel"
+compiled_graph = "kernel"
 execution_stream = "kernel"
 kernel = "kernel"
 kernel_artifact = "kernel"

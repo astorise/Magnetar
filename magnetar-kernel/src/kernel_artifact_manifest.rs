@@ -2045,7 +2045,7 @@ fn parse_value(
     }
 }
 
-fn scan_manifest_structure(
+pub(crate) fn scan_manifest_structure(
     text: &str,
     limits: &KernelManifestLimits,
 ) -> Result<(), KernelManifestError> {

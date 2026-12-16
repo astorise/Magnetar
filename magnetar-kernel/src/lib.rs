@@ -22,6 +22,8 @@ pub(crate) use magnetar_graph::*;
 #[allow(unused_imports)]
 pub(crate) use magnetar_model::*;
 
+pub mod accelerator_package;
+pub mod compiled_graph;
 pub mod execution_stream;
 pub mod kernel;
 pub mod kernel_artifact;
@@ -38,6 +40,8 @@ pub mod kernel_qualification;
 pub mod kernel_registry;
 pub mod kernel_selection_policy;
 
+pub use accelerator_package::*;
+pub use compiled_graph::*;
 pub use execution_stream::*;
 pub use kernel::*;
 pub use kernel_artifact::*;
