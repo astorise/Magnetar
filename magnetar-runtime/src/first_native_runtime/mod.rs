@@ -72,6 +72,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(test)]
+mod prefill_admission_tests;
+#[cfg(test)]
 mod tests;
 
 mod chat_session;

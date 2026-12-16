@@ -126,6 +126,10 @@ const SESSION_OBSERVATION_PREALLOCATION_LIMIT: usize = 1024;
 pub struct RuntimeConfig {
     pub resolution_policy: BuiltInResolutionPolicy,
     pub memory: MemoryManagerConfig,
+    /// Typed tuning policy: per-Provider pinned host memory budgets and the
+    /// early prefill refusal (`govern-provider-tuning-and-host-memory`).
+    /// The default changes no value.
+    pub tuning: crate::tuning_policy::TuningPolicy,
     /// Maximum session observations retained before the oldest are evicted.
     ///
     /// Zero retains nothing. Every eviction is counted by
@@ -139,6 +143,7 @@ impl Default for RuntimeConfig {
         Self {
             resolution_policy: BuiltInResolutionPolicy::default(),
             memory: MemoryManagerConfig::default(),
+            tuning: crate::tuning_policy::TuningPolicy::default(),
             session_observation_capacity: DEFAULT_SESSION_OBSERVATION_CAPACITY,
         }
     }
@@ -368,6 +373,10 @@ impl Runtime {
     }
     pub fn kernel_registry_mut(&mut self) -> &mut KernelRegistry {
         &mut self.kernel_registry
+    }
+    /// The configuration this Runtime was built with.
+    pub fn runtime_config(&self) -> &RuntimeConfig {
+        self.context.config()
     }
     pub fn providers(&self) -> &ProviderLoader {
         &self.providers

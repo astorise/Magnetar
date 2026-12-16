@@ -70,6 +70,7 @@ pub mod model_loading;
 pub mod multi_device_placement;
 pub mod observability;
 pub mod overlap_scheduling;
+pub mod prefill_admission;
 pub use magnetar_core::operator;
 pub mod operator_scope;
 pub use magnetar_provider_api::operator_semantics;
@@ -101,6 +102,7 @@ pub use magnetar_provider_api::tensor_parallel;
 pub use magnetar_provider_api::turboquant;
 pub use magnetar_provider_api::{KvStorePrecision, kv_store_round_trip};
 pub mod tokenizer;
+pub mod tuning_policy;
 pub use magnetar_core::trace_id;
 
 pub use adapter::*;
