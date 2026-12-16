@@ -647,17 +647,32 @@ impl Runtime {
         self.inference_session(session)?
             .memory_admission(&self.memory)
     }
+    /// Creates a cache. Its initial pages are charged to the owning Model
+    /// Instance's quota; when that quota refuses them, the cache is removed
+    /// again and the refusal is returned.
     pub fn create_kv_cache(&mut self, cache: KvCache) -> Result<KvCacheId, KvCacheError> {
-        self.kv_caches.create(cache)
+        let id = self.kv_caches.create(cache)?;
+        self.admit_created_kv_cache(id)
     }
     /// Creates a cache owned by `tenant`. Only `tenant`'s tenant-scoped
-    /// methods reach it.
+    /// methods reach it. Quota admission as in [`Self::create_kv_cache`].
     pub fn create_kv_cache_for_tenant(
         &mut self,
         tenant: &KvTenantId,
         cache: KvCache,
     ) -> Result<KvCacheId, KvCacheError> {
-        self.kv_caches.create_for_tenant(tenant, cache)
+        let id = self.kv_caches.create_for_tenant(tenant, cache)?;
+        self.admit_created_kv_cache(id)
+    }
+    /// Charges the pages of a cache just created to its quota. A refusal
+    /// releases and forgets the cache, so no page or charge is left behind.
+    fn admit_created_kv_cache(&mut self, id: KvCacheId) -> Result<KvCacheId, KvCacheError> {
+        if let Err(error) = self.sync_kv_quota(&id) {
+            let _ = self.release_kv_cache(&id);
+            let _ = self.kv_caches.forget_released(&id);
+            return Err(error);
+        }
+        Ok(id)
     }
     /// The cache `id`, when `tenant` owns it. Any other tenant gets
     /// `CacheNotFound`, as does an unknown id.
