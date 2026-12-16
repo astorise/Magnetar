@@ -723,6 +723,25 @@ pub(super) fn rope_banded_scaling_supported(runtime: &Runtime, provider: &Provid
     )
 }
 
+/// The `(kv-write, attention)` features a Provider advertises to create
+/// and read stores in `precision`; `None` for `f32`, which every Provider
+/// stores.
+pub(super) fn kv_precision_features(
+    precision: KvStorePrecision,
+) -> Option<(&'static str, &'static str)> {
+    use crate::operator::*;
+    match precision {
+        KvStorePrecision::F32 => None,
+        KvStorePrecision::Bf16 => Some((KV_WRITE_BF16_FEATURE, ATTENTION_BF16_KV_FEATURE)),
+        KvStorePrecision::Q8_0 => Some((KV_WRITE_Q8_0_FEATURE, ATTENTION_Q8_0_KV_FEATURE)),
+        KvStorePrecision::Q4_0 => Some((KV_WRITE_Q4_0_FEATURE, ATTENTION_Q4_0_KV_FEATURE)),
+        KvStorePrecision::Q2_0 => Some((KV_WRITE_Q2_0_FEATURE, ATTENTION_Q2_0_KV_FEATURE)),
+        KvStorePrecision::Tq4 | KvStorePrecision::Tq3 => {
+            Some((KV_WRITE_TURBOQUANT_FEATURE, ATTENTION_TURBOQUANT_KV_FEATURE))
+        }
+    }
+}
+
 /// Whether `provider` has an active `operator` Kernel and every one of them
 /// advertises `feature`: an attribute only some Kernels honour must not
 /// reach the others.
@@ -1845,7 +1864,11 @@ impl E2eRuntimeModelExecutionEngine {
             .node_bindings
             .first()
             .map(|binding| binding.provider.clone());
-        let precisions = self.resolve_kv_precisions(runtime, provider.as_ref());
+        let (precisions, fallbacks) =
+            self.request_kv_precisions(runtime, request, provider.as_ref());
+        for fallback in &fallbacks {
+            eprintln!("[kv precision] request {}: {fallback}", request.request_id);
+        }
         let (set, capacity, dropped) = match (bucketed, provider) {
             (true, Some(provider)) => {
                 // Never past the model's context, when that holds the request.
@@ -1891,78 +1914,100 @@ impl E2eRuntimeModelExecutionEngine {
         runtime: &Runtime,
         provider: Option<&ProviderBinding>,
     ) -> KvPrecisions {
-        let head_dimensions = self.fixture.config.kv_head_dimensions();
         self.kv_pool.resolve_precisions(|requested| {
-            let mut fallbacks = Vec::new();
-            let mut resolve_role =
-                |role: &str, precision: KvStorePrecision, pick: fn(&(u64, u64)) -> u64| {
-                    if precision == KvStorePrecision::F32 {
-                        return KvStorePrecision::F32;
-                    }
-                    let advertised = provider.is_some_and(|provider| {
-                        provider_kernels_declare(
-                            runtime,
-                            provider,
-                            "kv-write",
-                            crate::operator::KV_WRITE_TURBOQUANT_FEATURE,
-                        ) && provider_kernels_declare(
-                            runtime,
-                            provider,
-                            "attention",
-                            crate::operator::ATTENTION_TURBOQUANT_KV_FEATURE,
-                        )
-                    });
-                    if !advertised {
-                        fallbacks.push(format!(
-                            "{role}: {} requested, but the Provider does not advertise TurboQuant \
-                         KV stores on kv-write and every attention Kernel; f32 stores",
-                            precision.as_str()
-                        ));
-                        return KvStorePrecision::F32;
-                    }
-                    if let Some(width) = head_dimensions
-                        .iter()
-                        .flatten()
-                        .map(pick)
-                        .find(|width| !precision.supports_head_dimension(*width))
-                    {
-                        fallbacks.push(format!(
-                            "{role}: {} requested, but a layer's {role} heads are {width} wide \
-                         (not a power of two of at least 8); f32 stores",
-                            precision.as_str()
-                        ));
-                        return KvStorePrecision::F32;
-                    }
-                    precision
-                };
-            let mut resolved = KvPrecisions {
-                k: resolve_role("K", requested.k, |(key, _)| *key),
-                v: resolve_role("V", requested.v, |(_, value)| *value),
-                exact_rows: 0,
-            };
-            // An exact head (`keep-turboquant-kv-head-exact`) only where a
-            // TurboQuant store is, and the Provider keeps one.
-            if requested.exact_rows > 0 && resolved.quantized() {
-                let advertised = provider.is_some_and(|provider| {
-                    provider_kernels_declare(
-                        runtime,
-                        provider,
-                        "kv-write",
-                        crate::operator::KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE,
-                    )
-                });
-                if advertised {
-                    resolved.exact_rows = requested.exact_rows;
-                } else {
-                    fallbacks.push(format!(
-                        "exact head of {} rows requested, but the Provider does not advertise \
-                         exact heads on kv-write; every row quantized",
-                        requested.exact_rows
-                    ));
-                }
-            }
-            (resolved, fallbacks)
+            self.resolve_requested_kv_precisions(runtime, provider, requested)
         })
+    }
+
+    /// The precisions a request's stores use: its own override
+    /// (`quantize-kv-history` 1.1) resolved against `provider`, or the
+    /// model's. An override is not cached on the model, so it can differ
+    /// from the model's own resolution; its fallbacks are reported.
+    pub(super) fn request_kv_precisions(
+        &self,
+        runtime: &Runtime,
+        request: &GenerationRequest,
+        provider: Option<&ProviderBinding>,
+    ) -> (KvPrecisions, Vec<String>) {
+        match request.parameters.kv_precisions {
+            None => (self.resolve_kv_precisions(runtime, provider), Vec::new()),
+            Some(requested) => self.resolve_requested_kv_precisions(runtime, provider, requested),
+        }
+    }
+
+    /// `requested` resolved against `provider`, with the reasons for each
+    /// role that falls back to f32. Not cached.
+    fn resolve_requested_kv_precisions(
+        &self,
+        runtime: &Runtime,
+        provider: Option<&ProviderBinding>,
+        requested: KvPrecisions,
+    ) -> (KvPrecisions, Vec<String>) {
+        let head_dimensions = self.fixture.config.kv_head_dimensions();
+        let mut fallbacks = Vec::new();
+        let mut resolve_role =
+            |role: &str, precision: KvStorePrecision, pick: fn(&(u64, u64)) -> u64| {
+                if precision == KvStorePrecision::F32 {
+                    return KvStorePrecision::F32;
+                }
+                let advertised = provider.is_some_and(|provider| {
+                    kv_precision_features(precision).is_some_and(|(write, read)| {
+                        provider_kernels_declare(runtime, provider, "kv-write", write)
+                            && provider_kernels_declare(runtime, provider, "attention", read)
+                    })
+                });
+                if !advertised {
+                    fallbacks.push(format!(
+                        "{role}: {} requested, but the Provider does not advertise {} KV \
+                     stores on kv-write and every attention Kernel; f32 stores",
+                        precision.as_str(),
+                        precision.as_str()
+                    ));
+                    return KvStorePrecision::F32;
+                }
+                if let Some(width) = head_dimensions
+                    .iter()
+                    .flatten()
+                    .map(pick)
+                    .find(|width| !precision.supports_head_dimension(*width))
+                {
+                    fallbacks.push(format!(
+                        "{role}: {} requested, but a layer's {role} heads are {width} wide, \
+                     which {} cannot store; f32 stores",
+                        precision.as_str(),
+                        precision.as_str()
+                    ));
+                    return KvStorePrecision::F32;
+                }
+                precision
+            };
+        let mut resolved = KvPrecisions {
+            k: resolve_role("K", requested.k, |(key, _)| *key),
+            v: resolve_role("V", requested.v, |(_, value)| *value),
+            exact_rows: 0,
+        };
+        // An exact head (`keep-turboquant-kv-head-exact`) only where a
+        // TurboQuant store is, and the Provider keeps one.
+        if requested.exact_rows > 0 && resolved.turboquant() {
+            let advertised = provider.is_some_and(|provider| {
+                provider_kernels_declare(
+                    runtime,
+                    provider,
+                    "kv-write",
+                    crate::operator::KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE,
+                )
+            });
+            if advertised {
+                resolved.exact_rows = requested.exact_rows;
+            } else {
+                fallbacks.push(format!(
+                    "exact head of {} rows requested, but the Provider does not advertise \
+                     exact heads on kv-write; every row quantized",
+                    requested.exact_rows
+                ));
+            }
+        }
+        (resolved, fallbacks)
     }
 
     /// A KV history's precisions (`turboquant-kv-history`): a prefill
@@ -1973,6 +2018,7 @@ impl E2eRuntimeModelExecutionEngine {
     fn check_kv_history_precisions(
         &self,
         runtime: &mut Runtime,
+        request: &GenerationRequest,
         kv_state: &mut FirstNativeExecutionKvState,
         prefill: bool,
         execution_plan: &PreparedExecutionPlan,
@@ -1981,7 +2027,9 @@ impl E2eRuntimeModelExecutionEngine {
             .node_bindings
             .first()
             .map(|binding| binding.provider.clone());
-        let mode = kv_quantization_mode(self.resolve_kv_precisions(runtime, provider.as_ref()));
+        // A step's precisions were reported at its prefill.
+        let (precisions, _) = self.request_kv_precisions(runtime, request, provider.as_ref());
+        let mode = kv_quantization_mode(precisions);
         if !prefill {
             let mut requested = kv_state.compatibility.clone();
             requested.quantization_mode = mode;
@@ -2567,6 +2615,7 @@ impl E2eRuntimeModelExecutionEngine {
             if kv_stores.is_some() || history_chunk.is_some() {
                 self.check_kv_history_precisions(
                     runtime,
+                    request,
                     &mut kv_state,
                     generated_tokens.is_empty(),
                     execution_plan,

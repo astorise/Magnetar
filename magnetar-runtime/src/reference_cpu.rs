@@ -1534,6 +1534,15 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         .id
         .features
         .insert(crate::operator::ATTENTION_TURBOQUANT_KV_FEATURE.to_string());
+    // Reads the block and bf16 stores as their round trip (`quantize-kv-history`).
+    for feature in [
+        crate::operator::ATTENTION_BF16_KV_FEATURE,
+        crate::operator::ATTENTION_Q8_0_KV_FEATURE,
+        crate::operator::ATTENTION_Q4_0_KV_FEATURE,
+        crate::operator::ATTENTION_Q2_0_KV_FEATURE,
+    ] {
+        attention.id.features.insert(feature.to_string());
+    }
     let with_features = |operator: &str, family: OperatorFamily, features: &[&str]| {
         let mut advertisement = baseline_advertisement(operator, family);
         advertisement
@@ -1649,13 +1658,18 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         baseline_advertisement("mul", OperatorFamily::Tensor),
         concat,
         // Creates and writes TurboQuant stores (`turboquant-kv-history`),
-        // with an exact head (`keep-turboquant-kv-head-exact`).
+        // with an exact head (`keep-turboquant-kv-head-exact`), and the
+        // bf16 and block stores (`quantize-kv-history`).
         with_features(
             "kv-write",
             OperatorFamily::Tensor,
             &[
                 crate::operator::KV_WRITE_TURBOQUANT_FEATURE,
                 crate::operator::KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE,
+                crate::operator::KV_WRITE_BF16_FEATURE,
+                crate::operator::KV_WRITE_Q8_0_FEATURE,
+                crate::operator::KV_WRITE_Q4_0_FEATURE,
+                crate::operator::KV_WRITE_Q2_0_FEATURE,
             ],
         ),
         baseline_advertisement("residual-add", OperatorFamily::Tensor),

@@ -159,6 +159,9 @@ pub struct GenerationParameters {
     /// Speculative decoding controls (`verify-speculative-and-mtp-generation`).
     /// Disabled by default.
     pub speculation: SpeculationSettings,
+    /// The KV storage precisions this request's stores use, overriding the
+    /// model's (`quantize-kv-history` 1.1). `None` for the model's own.
+    pub kv_precisions: Option<crate::first_native_runtime::KvPrecisions>,
 }
 
 impl Default for GenerationParameters {
@@ -180,6 +183,7 @@ impl Default for GenerationParameters {
             allowed_token_ids: None,
             logits_processors: Vec::new(),
             speculation: SpeculationSettings::default(),
+            kv_precisions: None,
         }
     }
 }
@@ -192,6 +196,16 @@ impl GenerationParameters {
             sampling_enabled: false,
             ..Self::default()
         }
+    }
+
+    /// These parameters with the KV storage precisions this request's
+    /// stores use (`quantize-kv-history` 1.1).
+    pub fn with_kv_precisions(
+        mut self,
+        precisions: crate::first_native_runtime::KvPrecisions,
+    ) -> Self {
+        self.kv_precisions = Some(precisions);
+        self
     }
 
     pub fn validate(&self) -> Result<(), GenerationError> {

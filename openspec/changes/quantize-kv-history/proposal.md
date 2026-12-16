@@ -6,7 +6,8 @@ This is D08 of the roadmap (`quantize-and-tier-kv-storage`, which keeps D09, KV 
 
 ## What Changes
 
-- A **KV storage precision** per Model Instance, chosen by the Runtime from what the selected Provider advertises and the request or instance policy: `f32` (today, the reference), `bf16`, `q8_0`, and later `q4_0`. K and V may differ (for example K `q8_0`, V `q4_0`), as quality studies favor keeping K finer.
+- A **KV storage precision** per Model Instance, chosen by the Runtime from what the selected Provider advertises and the request or instance policy: `f32` (today, the reference), `bf16`, `q8_0`, `q4_0`, and `q2_0`. K and V may differ (for example K `q8_0`, V `q4_0`), as quality studies favor keeping K finer. `q2_0` is lossy (see design, Decision 7): it is opt-in and stays out of any default until qualified on every profile.
+- A **per-request override** of the precisions (`GenerationParameters::with_kv_precisions`), over the instance setting and the environment control.
 - The **KV store resources keep their logical f32 contract**: `kv-write` still takes f32 rows and `attention` still sees f32 values. The Provider stores and reads them in the chosen precision; nothing in the WIT graph contract or the Components changes.
 - **Memory Manager admission at the stored size**: a store's admitted bytes follow its precision (`f32` 4, `bf16` 2, `q8_0` 34/32, `q4_0` 18/32 bytes per value), so the savings become capacity (longer contexts, more sequences), not only unused VRAM.
 - **CUDA kernels**:
@@ -17,7 +18,7 @@ This is D08 of the roadmap (`quantize-and-tier-kv-storage`, which keeps D09, KV 
 - **Controls**: an instance setting and request override, an environment variable mirroring it for CI (`MAGNETAR_KV_PRECISION=f32|bf16|q8_0|...`), `f32` the default until the qualification below promotes `bf16` or `q8_0`.
 - **Qualification**: long-context campaigns (512, 4,096, 16,384 tokens where they fit) on Qwen2.5 and Mistral 7B comparing each precision with `f32`: logit error against the f32 history, greedy token agreement, a perplexity proxy on a fixed corpus, VRAM per token, the longest context that fits, TPOT and TTFT.
 
-Status: **Proposed.** No code changes with this proposal.
+Status: **In progress.** The Reference CPU Provider implements the precisions, codecs, resolution, admission and compatibility; the CUDA Provider kernels (`providers/cuda`) and qualification campaigns are not implemented yet.
 
 ## Capabilities
 
