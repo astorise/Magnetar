@@ -1405,3 +1405,134 @@ fn graph_fingerprints_separate_prompt_lengths() {
     assert_eq!(two.fingerprint, two_again.fingerprint);
     assert_ne!(two.fingerprint, three.fingerprint);
 }
+
+/// A prompt that fills exactly one KV page (`DEFAULT_KV_PAGE_SIZE_TOKENS`),
+/// so the one-token decode after it must open a second page.
+fn kv_quota_prompt() -> Vec<TokenId> {
+    vec![1; crate::kv_cache::DEFAULT_KV_PAGE_SIZE_TOKENS as usize]
+}
+
+/// Runs the prefill and decode commits under a quota with ample headroom and
+/// returns `(residency, prefill_kv_bytes, decode_kv_bytes)`: the quota
+/// charges of the instance after each commit, net of its residency.
+fn probe_kv_quota_charges(fixture: &E2eFixture) -> (u64, u64, u64) {
+    let mut runtime = build_runtime_with_model_execution_engine(fixture);
+    runtime.enable_model_memory_quota(1 << 30).unwrap();
+    let (instance, _) = load_fixture_instance(fixture, &mut runtime).unwrap();
+    runtime
+        .reserve_model_memory_quota(&instance, 1 << 20)
+        .unwrap();
+    let quota = |runtime: &Runtime| {
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap()
+    };
+    let residency = quota(&runtime);
+    let engine = new_copy_based_kv_lifecycle_engine(fixture);
+    let prompt = kv_quota_prompt();
+    let request =
+        kv_lifecycle_test_request(fixture, &runtime, &instance, "quota-probe", None, &prompt)
+            .unwrap();
+    let mut plans =
+        first_native_plans_for_prompt(&runtime, fixture, &instance, prompt.len() as u64).unwrap();
+    let prefill = engine
+        .execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
+        .unwrap();
+    engine
+        .commit_generation_step(&mut runtime, &request, &[], 1, &prefill)
+        .unwrap();
+    let prefill_bytes = quota(&runtime) - residency;
+    let decode = engine
+        .execute_generation_step(&mut runtime, &request, &[1], Some(&mut plans.decode))
+        .unwrap();
+    engine
+        .commit_generation_step(&mut runtime, &request, &[1], 2, &decode)
+        .unwrap();
+    let decode_bytes = quota(&runtime) - residency;
+    (residency, prefill_bytes, decode_bytes)
+}
+
+/// A decode commit that the instance quota refuses must not promote its
+/// pending KV: the pending state stays reachable, the committed bindings and
+/// their bytes are unchanged, and the retry succeeds once the quota grows.
+#[test]
+fn kv_commit_refused_by_model_quota_keeps_pending_state_and_retries_after_reserve() {
+    let fixture = e2e_fixture().unwrap();
+    let (residency, prefill_bytes, decode_bytes) = probe_kv_quota_charges(&fixture);
+    assert!(
+        decode_bytes > prefill_bytes,
+        "the decode must open a second KV page for the quota to refuse it"
+    );
+
+    let mut runtime = build_runtime_with_model_execution_engine(&fixture);
+    runtime.enable_model_memory_quota(1 << 30).unwrap();
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    // Headroom for the prefill's page only.
+    runtime
+        .reserve_model_memory_quota(&instance, prefill_bytes)
+        .unwrap();
+    let quota_charge = |runtime: &Runtime| {
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap()
+    };
+    let engine = new_copy_based_kv_lifecycle_engine(&fixture);
+    let prompt = kv_quota_prompt();
+    let request =
+        kv_lifecycle_test_request(&fixture, &runtime, &instance, "quota-retry", None, &prompt)
+            .unwrap();
+    let mut plans =
+        first_native_plans_for_prompt(&runtime, &fixture, &instance, prompt.len() as u64).unwrap();
+    let prefill = engine
+        .execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
+        .unwrap();
+    engine
+        .commit_generation_step(&mut runtime, &request, &[], 1, &prefill)
+        .unwrap();
+    let cache = prefill_cache_id_from_step(&prefill).unwrap();
+    let committed = runtime.kv_cache(&cache).unwrap().layer_resources.clone();
+    let provider = resolve_kernel_execution_provider(
+        &runtime,
+        &ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+    )
+    .unwrap();
+    let committed_k = provider.read_tensor(&committed[&0].k).unwrap();
+    assert_eq!(quota_charge(&runtime), residency + prefill_bytes);
+
+    let decode = engine
+        .execute_generation_step(&mut runtime, &request, &[1], Some(&mut plans.decode))
+        .unwrap();
+    assert!(
+        engine
+            .commit_generation_step(&mut runtime, &request, &[1], 2, &decode)
+            .is_err(),
+        "the quota refuses the decode's second page"
+    );
+    assert!(
+        engine
+            .pending_kv_states
+            .lock()
+            .unwrap()
+            .contains_key(&E2eRuntimeModelExecutionEngine::kv_state_key(&request)),
+        "a refused commit keeps its pending state for retry"
+    );
+    assert_eq!(runtime.kv_cache(&cache).unwrap().layer_resources, committed);
+    assert_eq!(provider.read_tensor(&committed[&0].k).unwrap(), committed_k);
+    assert_eq!(quota_charge(&runtime), residency + prefill_bytes);
+
+    runtime
+        .reserve_model_memory_quota(&instance, decode_bytes - prefill_bytes)
+        .unwrap();
+    engine
+        .commit_generation_step(&mut runtime, &request, &[1], 2, &decode)
+        .expect("the retry fits once the quota holds the decode's page");
+    assert_eq!(quota_charge(&runtime), residency + decode_bytes);
+    assert_ne!(runtime.kv_cache(&cache).unwrap().layer_resources, committed);
+    engine
+        .release_request_state(&mut runtime, &request)
+        .unwrap();
+}

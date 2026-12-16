@@ -4055,3 +4055,62 @@ fn quota_admission_ignores_a_released_load_reservation_when_the_budget_is_full()
         "only the first instance is charged"
     );
 }
+
+/// The KV commit gate charges the owning Model Instance's quota. With the
+/// quota holding only the instance's residency, one page of KV cannot be
+/// admitted: `kv_cache_can_append` refuses with `CacheMemoryPressure` and
+/// leaves the cache and the quota untouched. Reserving headroom admits it.
+#[test]
+fn kv_cache_can_append_is_refused_by_an_exhausted_model_quota_without_changing_state() {
+    use crate::kv_cache::{
+        KvCache, KvCacheCompatibility, KvCacheError, KvCacheId, KvCacheLayoutMetadata, KvCacheScope,
+    };
+    let manifest = sealed_creation_manifest();
+    let affinity = || ResourceAffinity::new(FallbackClass::Transparent);
+
+    let mut runtime = creation_runtime(None, &manifest);
+    let loaded = load_creation_model(&mut runtime, &manifest);
+    // A generous shared budget: the instance's own quota is what is tight.
+    runtime.enable_model_memory_quota(1 << 30).unwrap();
+    let instance = runtime
+        .create_model_instance(&loaded, sealed_creation_implementation(), affinity())
+        .unwrap();
+    let cache = runtime
+        .create_kv_cache(KvCache::new(
+            KvCacheId::new("quota-gated-cache").unwrap(),
+            KvCacheScope::Session,
+            KvCacheCompatibility::new(
+                GenerationModelReference::ModelInstance(instance.clone()),
+                TokenizerId::new("tokenizer").unwrap(),
+            ),
+            KvCacheLayoutMetadata::contiguous(1, 1, 2, 8, ComputeDType::Float32),
+        ))
+        .unwrap();
+
+    let cache_before = runtime.kv_cache(&cache).unwrap().clone();
+    let quota_before = runtime
+        .model_memory_quota()
+        .unwrap()
+        .charged_of(&instance)
+        .unwrap();
+    assert_eq!(
+        runtime.kv_cache_can_append(&cache, 1),
+        Err(KvCacheError::CacheMemoryPressure),
+        "the instance quota holds only its residency, so a KV page does not fit"
+    );
+    assert_eq!(runtime.kv_cache(&cache).unwrap(), &cache_before);
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        quota_before
+    );
+
+    runtime
+        .reserve_model_memory_quota(&instance, 1 << 20)
+        .unwrap();
+    assert_eq!(runtime.kv_cache_can_append(&cache, 1), Ok(()));
+    assert_eq!(runtime.kv_cache(&cache).unwrap(), &cache_before);
+}

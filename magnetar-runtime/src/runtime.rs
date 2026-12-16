@@ -1153,9 +1153,13 @@ impl Runtime {
             .validate_reuse(cache, compatibility, affinity)
     }
     /// Checks, without changing state, that `tokens` more committed tokens
-    /// are admitted by the KV page ledger for `cache`.
+    /// are admitted by the KV page ledger for `cache` and, when the owning
+    /// model instance has a memory quota, by that quota. Callers that publish
+    /// state before committing use this to refuse early, so a refusal leaves
+    /// their pending step retryable.
     pub fn kv_cache_can_append(&self, cache: &KvCacheId, tokens: u32) -> Result<(), KvCacheError> {
-        self.kv_caches.can_append_tokens(cache, tokens)
+        self.kv_caches.can_append_tokens(cache, tokens)?;
+        self.admit_kv_commit(cache, tokens)
     }
 
     pub fn prefill_kv_cache_completed(
