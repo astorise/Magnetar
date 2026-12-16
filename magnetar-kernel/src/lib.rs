@@ -33,6 +33,7 @@ pub mod kernel_cache;
 pub mod kernel_compilation;
 pub mod kernel_dispatch;
 pub mod kernel_execution_plan;
+pub mod kernel_measured_selection;
 pub mod kernel_performance_model;
 pub mod kernel_qualification;
 pub mod kernel_registry;
