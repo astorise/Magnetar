@@ -3,14 +3,14 @@ use magnetar_runtime::{
     GenerationParameters, GenerationTokenizerReference, KvCache, KvCacheCompatibility,
     KvCacheError, KvCacheId, KvCacheLayoutMetadata, KvCacheLifecycleState, KvCacheObservationKind,
     KvCachePageMetadata, KvCachePolicy, KvCacheResidency, KvCacheRetentionPolicy, KvCacheScope,
-    KvCacheSharingPolicy, MemoryAllocationClass, MemoryAllocationState, MemoryManagerConfig,
-    MemoryPlacement, ModelArtifactId, ModelArtifactKind, ModelDigest, ModelInstanceId, ModelName,
-    ModelRevision, PrefixCacheBackingKvCache, PrefixCacheCompatibility, PrefixCacheEntry,
-    PrefixCacheEntryId, PrefixCacheFingerprint, PrefixCacheLifecycleState, PrefixCachePolicy,
-    PrefixCacheSharingPolicy, PrefixFingerprint, ProviderBinding, ResourceAffinity, Runtime,
-    RuntimeConfig, SessionCreationRequest, SessionMemoryBudget, SessionPolicy, SpecialToken,
-    SpecialTokenKind, TokenIdRange, TokenizerArtifactId, TokenizerFamily, TokenizerId,
-    TokenizerMetadata, TokenizerRevision,
+    KvCacheSharingPolicy, KvTenantId, MemoryAllocationClass, MemoryAllocationState,
+    MemoryManagerConfig, MemoryPlacement, ModelArtifactId, ModelArtifactKind, ModelDigest,
+    ModelInstanceId, ModelName, ModelRevision, PrefixCacheBackingKvCache, PrefixCacheCompatibility,
+    PrefixCacheEntry, PrefixCacheEntryId, PrefixCacheFingerprint, PrefixCacheLifecycleState,
+    PrefixCachePolicy, PrefixCacheSharingPolicy, PrefixFingerprint, ProviderBinding,
+    ResourceAffinity, Runtime, RuntimeConfig, SessionCreationRequest, SessionMemoryBudget,
+    SessionPolicy, SpecialToken, SpecialTokenKind, TokenIdRange, TokenizerArtifactId,
+    TokenizerFamily, TokenizerId, TokenizerMetadata, TokenizerRevision,
 };
 use std::collections::BTreeSet;
 
@@ -395,6 +395,86 @@ fn kv_cache_session_policy_can_release_or_retain_on_close() {
         cache.policy.retention,
         KvCacheRetentionPolicy::ReleaseOnSessionClose
     );
+}
+
+/// A session-scoped source that releases with its session, forked for a
+/// tenant. Returns the source and its fork.
+fn session_source_with_fork(
+    runtime: &mut Runtime,
+    session: &magnetar_runtime::InferenceSessionId,
+) -> (KvCacheId, KvCacheId) {
+    let tenant = KvTenantId::new("tenant-a").unwrap();
+    let mut source = cache(KvCacheScope::Session).with_session(session.clone());
+    source.policy = KvCachePolicy {
+        retention: KvCacheRetentionPolicy::ReleaseOnSessionClose,
+        sharing: KvCacheSharingPolicy::AllowReadOnlySealed,
+        ..KvCachePolicy::default()
+    };
+    let source_id = runtime
+        .kv_caches_mut()
+        .create_for_tenant(&tenant, source)
+        .unwrap();
+    runtime.prefill_kv_cache_completed(&source_id, 3).unwrap();
+    let fork_id = runtime
+        .kv_caches_mut()
+        .fork_prefix(
+            &tenant,
+            &source_id,
+            &compatibility(),
+            magnetar_runtime::kv_page_pool::KvForkScope::SealedPrefix,
+        )
+        .unwrap();
+    (source_id, fork_id)
+}
+
+/// A fork of a session-scoped cache belongs to that session, so closing the
+/// session releases the fork and its shared pages with the source.
+#[test]
+fn closing_the_source_session_releases_its_prefix_fork() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let session = runtime
+        .create_inference_session(session_creation_request())
+        .unwrap();
+    let (source, fork) = session_source_with_fork(&mut runtime, &session);
+    assert_eq!(
+        runtime.kv_cache(&fork).unwrap().session,
+        Some(session.clone())
+    );
+
+    runtime.close_inference_session(&session).unwrap();
+
+    assert_eq!(
+        runtime.kv_cache(&source).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(
+        runtime.kv_cache(&fork).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(runtime.kv_caches().page_pool().stats().live_pages, 0);
+}
+
+/// Expiring the source session releases its fork too.
+#[test]
+fn expiring_the_source_session_releases_its_prefix_fork() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let mut request = session_creation_request();
+    request.policy.total_ttl_millis = Some(100);
+    request.created_at_millis = 1;
+    let session = runtime.create_inference_session(request).unwrap();
+    let (source, fork) = session_source_with_fork(&mut runtime, &session);
+
+    assert_eq!(runtime.expire_inference_sessions(200), vec![session]);
+
+    assert_eq!(
+        runtime.kv_cache(&source).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(
+        runtime.kv_cache(&fork).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(runtime.kv_caches().page_pool().stats().live_pages, 0);
 }
 
 #[test]

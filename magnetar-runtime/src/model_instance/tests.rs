@@ -970,3 +970,124 @@ fn sealed_creation_browser_policy_rejects_native_or_oversized_instance_features(
         Err(ModelInstanceError::ModelInstanceBrowserFeatureUnsupported)
     );
 }
+
+#[test]
+fn memory_quota_is_off_by_default_and_refuses_enabling_after_an_instance_exists() {
+    let definition = sealed_creation_definition();
+    let bytes = definition.usage.residency_bytes;
+    let mut manager = ModelInstanceManager::new();
+    assert!(manager.memory_quota().is_none());
+    manager.create(definition.clone()).unwrap();
+    assert_eq!(
+        manager.enable_memory_quota(bytes),
+        Err(ModelInstanceQuotaError::InstancesPresent { count: 1 })
+    );
+    assert!(manager.memory_quota().is_none());
+}
+
+#[test]
+fn memory_quota_charges_on_create_and_credits_on_unload_and_reload() {
+    let definition = sealed_creation_definition();
+    let bytes = definition.usage.residency_bytes;
+    assert!(bytes > 0, "the fixture must have residency to account");
+
+    // Room for exactly one instance of this size.
+    let mut manager = ModelInstanceManager::new();
+    manager.enable_memory_quota(bytes * 2 - 1).unwrap();
+    let first = manager.create(definition.clone()).unwrap();
+    assert_eq!(
+        manager.memory_quota().unwrap().charged_of(&first).unwrap(),
+        bytes
+    );
+
+    // The second instance does not fit and is refused without touching the first.
+    assert_eq!(
+        manager.create(definition.clone()),
+        Err(ModelInstanceError::ModelInstanceMemoryPressure)
+    );
+    let ledger = manager.memory_quota().unwrap();
+    assert_eq!(ledger.reserved_bytes(), bytes);
+    assert_eq!(ledger.charged_of(&first).unwrap(), bytes);
+
+    // Unload credits the charge and releases the reservation.
+    manager.instance_mut(&first).unwrap().lifecycle = ModelInstanceLifecycleState::Ready;
+    manager
+        .unload(&first, ModelInstanceUnloadPolicy::DrainActiveUse)
+        .unwrap();
+    let ledger = manager.memory_quota().unwrap();
+    assert!(!ledger.is_registered(&first));
+    assert_eq!(ledger.reserved_bytes(), 0);
+
+    // Reload releases the old reservation, then registers the replacement.
+    let second = manager.create(definition.clone()).unwrap();
+    manager.instance_mut(&second).unwrap().lifecycle = ModelInstanceLifecycleState::Ready;
+    let replacement = manager
+        .reload(
+            &second,
+            ModelInstanceReloadRequest {
+                replacement: definition.clone(),
+                migrate_sessions: false,
+                allow_active_semantic_mutation: false,
+            },
+        )
+        .unwrap();
+    let ledger = manager.memory_quota().unwrap();
+    assert!(!ledger.is_registered(&second));
+    assert_eq!(ledger.charged_of(&replacement).unwrap(), bytes);
+    assert_eq!(ledger.reserved_bytes(), bytes);
+}
+
+#[test]
+fn adapter_slot_pool_follows_instance_lifecycle_and_blocks_unload_while_leased() {
+    let mut manager = ModelInstanceManager::new();
+    let id = manager.create(sealed_creation_definition()).unwrap();
+    let adapter = crate::adapter::tests::artifact();
+    let session = InferenceSessionId::new("session-1").unwrap();
+    let config = AdapterSlotPoolConfig {
+        max_slots: 2,
+        adapter_byte_budget: None,
+    };
+    assert!(manager.adapter_slots(&id).is_none());
+    manager
+        .enable_adapter_slots(&id, crate::adapter::tests::base(), config)
+        .unwrap();
+    assert!(
+        manager
+            .enable_adapter_slots(&id, crate::adapter::tests::base(), config)
+            .is_err()
+    );
+
+    // A Loading instance takes no adapters.
+    assert_eq!(
+        manager.attach_adapter(&id, &adapter, 16, &session),
+        Err(AdapterSlotError::ModelNotServing(id.clone()))
+    );
+
+    manager.instance_mut(&id).unwrap().lifecycle = ModelInstanceLifecycleState::Ready;
+    let lease = manager.attach_adapter(&id, &adapter, 16, &session).unwrap();
+    assert_eq!(manager.adapter_slots(&id).unwrap().active_lease_count(), 1);
+
+    // Unload is refused while a lease is held, and the instance stays Ready.
+    assert!(matches!(
+        manager.unload(&id, ModelInstanceUnloadPolicy::DrainActiveUse),
+        Err(ModelInstanceError::ModelInstanceActive)
+    ));
+    assert_eq!(
+        manager.instance(&id).unwrap().lifecycle,
+        ModelInstanceLifecycleState::Ready
+    );
+
+    manager.release_adapter_lease(&id, lease.id).unwrap();
+    manager.retire_adapter(&id, &adapter.id).unwrap();
+    assert!(!manager.adapter_slots(&id).unwrap().is_resident(&adapter.id));
+
+    // Unload drops the pool; a later attach cannot reach an unloaded instance.
+    manager
+        .unload(&id, ModelInstanceUnloadPolicy::DrainActiveUse)
+        .unwrap();
+    assert!(manager.adapter_slots(&id).is_none());
+    assert_eq!(
+        manager.attach_adapter(&id, &adapter, 16, &session),
+        Err(AdapterSlotError::ModelNotServing(id))
+    );
+}

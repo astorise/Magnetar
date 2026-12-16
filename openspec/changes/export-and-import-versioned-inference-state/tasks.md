@@ -28,14 +28,14 @@
 
 ## Implementation notes (this container)
 
-Implemented: `magnetar-runtime/src/inference_state.rs` (codec, capture, admission, store) with 32 unit tests in `inference_state/tests.rs`; layer entry in `quality/layers.toml`.
+Implemented: `magnetar-runtime/src/inference_state.rs` (codec, capture, admission, store, bound restore) with 37 unit tests in `inference_state/tests.rs`; layer entry in `quality/layers.toml`.
 
 Left unchecked, with reasons:
 
 - 1.2: owner decisions and external resources (hardware, checkpoint authorization, thresholds, SLOs, upstream gate A02/D06). Not available in this container.
 - 1.3: no WIT change was made. The envelope is a Runtime-local Rust type, not a Component-facing schema. Whether the cross-node envelope becomes WIT-visible is an owner decision, and that WIT design has not been done.
-- 2.1: live capture is implemented for Float32 contiguous KV on the Reference CPU (`capture_kv_state`). Recurrent state is refused, not captured. Identities are supplied by the caller and are not read from the cache's compatibility record.
-- 2.2: needs a generation path that resumes from restored KV bound to Provider resources, with an RNG continuity check. Restore is host-side only in this change, so this is not implemented.
-- 3.2: `InferenceStateStore::import` validates trust and capacity and publishes atomically. It does not bind fresh Provider resources or MemoryManager allocations, so the "binds fresh local resources" clause is not met.
+- 2.1: live capture is implemented for Float32 contiguous KV on the Reference CPU (`capture_kv_state`). Identities are read from the cache's compatibility record (`identity_from_cache`), not supplied by the caller. Still missing: recurrent state is refused, not captured, and the cache record carries no adapter identity, so `adapter_digest` is always `None`.
+- 2.2: needs a generation path that resumes from restored KV bound to Provider resources, with an RNG continuity check. Restored KV is bound into a fresh cache (3.2) and re-captures bit-exact, but Reference CPU has no per-session step API that continues decoding from an existing cache, so the continuation-token comparison is not implemented.
+- 3.2: `InferenceStateStore::import_bound` validates trust and capacity, creates a fresh KV cache through `KvCacheManager` (committed rows admitted by the page ledger), admits the cache and each K/V store through `MemoryManager` and the Provider, and publishes the session only after binding succeeds. Refusals and failures release everything admitted (`inference_state/tests.rs`). Not ticked: this stops at the store and cache. No Runtime session is created or attached to the restored cache, so the "resumed session" is not exposed through the Runtime.
 - 4.1: `cargo fmt --all --check`, clippy and tests were run for `magnetar-runtime` only. The other workspaces and extension repositories are not present here. The `magnetar-provider-api` `-D warnings` clippy failure is pre-existing and not from this change.
 - 4.2 to 4.7: no WIT, cross-platform, cancellation/lease, real-checkpoint, license/SBOM, disable-control or roadmap-matrix work was done. Hardware and campaign evidence is not available in this container.

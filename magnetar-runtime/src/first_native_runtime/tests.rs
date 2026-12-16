@@ -7370,3 +7370,102 @@ impl ReplayingLifecycle {
         }
     }
 }
+
+/// Loads the copy-history probe Component (the plain or the windowed one) over
+/// a fixture whose attention reads the committed history. Returns the model
+/// with its prefill buckets disabled, and the token-embedding and LM-head
+/// tensors its logits are checked against.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn copy_history_probe_model(
+    windowed: bool,
+) -> (ProductionLoadedModel, Vec<f32>, Vec<f32>) {
+    let bytes: &[u8] = if windowed {
+        include_bytes!("../../fixtures/components/windowed-kv-history-probe.component.wasm")
+    } else {
+        include_bytes!("../../fixtures/components/kv-history-generation-probe.component.wasm")
+    };
+    let digest = ComponentDigest::sha256(bytes);
+    let manifest =
+        include_str!("../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml")
+            .replace(
+                "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+                &digest.value,
+            )
+            .replace("magnetar.qwen.real", "magnetar.history.generation-probe")
+            .replace("1.14.0", if windowed { "1.17.0" } else { "1.16.0" });
+    register_inference_component_artifact(
+        bytes.to_vec(),
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    )
+    .unwrap();
+
+    let (mut fixture, mut payload) = production_shaped_canonical_fixture();
+    let template = fixture.manifest.tensors[0].clone();
+    let mut offset = fixture
+        .manifest
+        .tensors
+        .iter()
+        .filter_map(|tensor| tensor.offset_bytes.zip(tensor.size_bytes))
+        .map(|(start, length)| start + length)
+        .max()
+        .unwrap_or(0);
+    for (name, shape) in [
+        ("probe.q", vec![4, 8]),
+        ("probe.a_key", vec![4, 4]),
+        ("probe.b_key", vec![4, 4]),
+        ("probe.a_value", vec![4, 4]),
+        ("probe.b_value", vec![4, 4]),
+        ("probe.shift_key", vec![4, 2]),
+        ("probe.shift_value", vec![4, 2]),
+        ("probe.lambda", vec![4, 2]),
+        ("probe.q_norm", vec![2]),
+        ("probe.k_norm", vec![2]),
+        ("probe.scaler", vec![4]),
+    ] {
+        let count = shape.iter().product::<u64>() as usize;
+        let values: Vec<f32> = (0..count)
+            .map(|index| {
+                if name.ends_with("_norm") {
+                    1.0
+                } else {
+                    ((index * 3 % 11) as f32 - 5.0) * 0.02
+                }
+            })
+            .collect();
+        let bytes: Vec<_> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let mut tensor = template.clone();
+        tensor.name = name.into();
+        tensor.shape = shape;
+        tensor.offset_bytes = Some(offset);
+        tensor.size_bytes = Some(bytes.len() as u64);
+        tensor.digest = Some(ModelDigest::sha256(&bytes));
+        offset += bytes.len() as u64;
+        fixture.manifest.tensors.push(tensor);
+        payload.bytes_by_name.insert(name.into(), bytes);
+    }
+    let floats = |name: &str| {
+        let (chunks, remainder) = payload.bytes_by_name[name].as_chunks::<4>();
+        assert!(remainder.is_empty());
+        chunks
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .collect::<Vec<_>>()
+    };
+    let embedding = floats("token_embedding");
+    let head = floats("lm_head");
+    let trust = ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone());
+    let mut model = ProductionLoadedModel::load_with_component(
+        fixture,
+        &payload,
+        trust,
+        Arc::new(ReferenceCpuProvider::new()),
+        Some(digest),
+    )
+    .unwrap();
+    model.set_prefill_buckets(Vec::new());
+    (model, embedding, head)
+}

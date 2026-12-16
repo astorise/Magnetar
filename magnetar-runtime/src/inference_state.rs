@@ -27,10 +27,12 @@
 
 use crate::tensor::HostTensor;
 use crate::{
-    ComputeDType, DTypeDescriptor, InferenceSessionId, KvCache, KvCacheLayoutFormat,
-    KvCacheLifecycleState, SamplingRngState, TensorResourceId,
+    ComputeDType, DTypeDescriptor, GenerationModelReference, InferenceSessionId, KvCache,
+    KvCacheError, KvCacheId, KvCacheLayoutFormat, KvCacheLayoutMetadata, KvCacheLifecycleState,
+    KvCacheManager, KvLayerResourceBinding, MemoryAllocationClass, MemoryAllocationId,
+    MemoryAllocationOwner, MemoryManager, SamplingRngState, TensorResourceId,
 };
-use magnetar_provider_api::provider_api::ProviderExecutionApi;
+use magnetar_provider_api::provider_api::{ProviderExecutionApi, TensorValueAdmissionError};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -165,20 +167,42 @@ pub enum InferenceStateError {
     Truncated,
     TrailingBytes,
     BadMagic,
-    UnsupportedFormatVersion { found: u16 },
+    UnsupportedFormatVersion {
+        found: u16,
+    },
     NonZeroReserved,
     IntegrityMismatch,
-    LimitExceeded { field: &'static str },
-    Malformed { field: &'static str },
-    IncompatibleState { field: &'static str },
-    Unauthorized { reason: &'static str },
+    LimitExceeded {
+        field: &'static str,
+    },
+    Malformed {
+        field: &'static str,
+    },
+    IncompatibleState {
+        field: &'static str,
+    },
+    Unauthorized {
+        reason: &'static str,
+    },
     Expired,
     Replayed,
-    QuotaExceeded { field: &'static str },
+    QuotaExceeded {
+        field: &'static str,
+    },
     SessionAlreadyPresent,
-    CaptureUnsupported { reason: &'static str },
-    MissingTensor { layer: u32 },
-    InvalidTensorShape { layer: u32 },
+    CaptureUnsupported {
+        reason: &'static str,
+    },
+    MissingTensor {
+        layer: u32,
+    },
+    InvalidTensorShape {
+        layer: u32,
+    },
+    /// The envelope was admitted, but a local resource could not be bound.
+    Binding {
+        field: &'static str,
+    },
 }
 
 impl fmt::Display for InferenceStateError {
@@ -224,6 +248,9 @@ impl fmt::Display for InferenceStateError {
                     f,
                     "KV tensor for layer {layer} has an unexpected element count"
                 )
+            }
+            Self::Binding { field } => {
+                write!(f, "inference state could not be bound at `{field}`")
             }
         }
     }
@@ -680,38 +707,61 @@ pub fn decode_envelope(
     Ok(envelope)
 }
 
-/// Captures a committed KV cache into an envelope.
+/// Identities the cache's compatibility record proves.
 ///
-/// Refused (never partially captured) unless the cache is at a committed
-/// boundary (`Ready`, `Active` or `Sealed`, with no uncommitted recurrent
-/// state), uses contiguous Float32 storage with uniform per-layer geometry,
-/// has a binding for every layer, the RNG state is exposed, and every K/V
-/// store is readable as `[capacity, row_elements]` with capacity at or above
-/// the committed rows. Only the committed-row prefix is exported.
-pub fn capture_kv_state(
-    provider: &dyn ProviderExecutionApi,
-    cache: &KvCache,
-    identity: StateIdentity,
-    rng: &SamplingRngState,
-    authorization: StateAuthorization,
-    limits: &StateCodecLimits,
-) -> Result<InferenceStateEnvelope, InferenceStateError> {
-    if !matches!(
-        cache.lifecycle,
-        KvCacheLifecycleState::Ready
-            | KvCacheLifecycleState::Active
-            | KvCacheLifecycleState::Sealed
-    ) {
+/// Captured and restored state must carry exactly these identities, so they
+/// are read from the record and never supplied by the caller:
+///
+/// - `model_digest`: the Model Artifact digest (`sha256` only);
+/// - `model_revision`: the artifact revision, which must agree with any
+///   revision the record repeats;
+/// - `tokenizer_id`: the record's tokenizer;
+/// - `component_id`: the record's model architecture.
+///
+/// The record carries no adapter identity, so `adapter_digest` is `None`. An
+/// envelope naming an adapter therefore never matches a cache built from this
+/// record.
+pub fn identity_from_cache(cache: &KvCache) -> Result<StateIdentity, InferenceStateError> {
+    let compatibility = &cache.compatibility;
+    let GenerationModelReference::ModelArtifact(artifact) = &compatibility.model else {
         return Err(InferenceStateError::CaptureUnsupported {
-            reason: "cache is not at a committed boundary",
+            reason: "the cache record does not name a Model Artifact",
+        });
+    };
+    // `ModelDigest::value` already carries the `sha256:` prefix.
+    if artifact.digest.algorithm != "sha256" || !artifact.digest.value.starts_with("sha256:") {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "the model digest is not sha256",
         });
     }
-    if !cache.pending_recurrent_resources.is_empty() || !cache.recurrent_resources.is_empty() {
-        return Err(InferenceStateError::CaptureUnsupported {
-            reason: "recurrent state is outside schema v1",
+    let revision = artifact.revision.as_str();
+    if compatibility
+        .model_revision
+        .as_deref()
+        .is_some_and(|recorded| recorded != revision)
+    {
+        return Err(InferenceStateError::IncompatibleState {
+            field: "model_revision",
         });
     }
-    let layout = &cache.layout;
+    let component_id = compatibility.model_architecture.clone().ok_or(
+        InferenceStateError::CaptureUnsupported {
+            reason: "the cache record does not name a model architecture",
+        },
+    )?;
+    Ok(StateIdentity {
+        model_digest: artifact.digest.value.clone(),
+        model_revision: revision.to_string(),
+        tokenizer_id: compatibility.tokenizer.as_str().to_string(),
+        component_id,
+        adapter_digest: None,
+    })
+}
+
+/// The payload geometry a KV layout produces, or the reason it cannot be
+/// described faithfully. Shared by capture and restore, so both sides refuse
+/// the same layouts.
+pub fn state_layout_of(layout: &KvCacheLayoutMetadata) -> Result<StateLayout, InferenceStateError> {
     if layout.layout != KvCacheLayoutFormat::Contiguous {
         return Err(InferenceStateError::CaptureUnsupported {
             reason: "only contiguous layouts are captured",
@@ -739,6 +789,51 @@ pub fn capture_kv_state(
         .ok_or(InferenceStateError::CaptureUnsupported {
             reason: "row geometry is empty or overflows",
         })?;
+    Ok(StateLayout {
+        dtype: ComputeDType::Float32,
+        layer_count: layout.layer_count,
+        row_elements,
+    })
+}
+
+/// Captures a committed KV cache into an envelope.
+///
+/// The identities come from the cache's own compatibility record
+/// ([`identity_from_cache`]); the caller supplies only the RNG state and the
+/// authorization.
+///
+/// Refused (never partially captured) unless the cache is at a committed
+/// boundary (`Ready`, `Active` or `Sealed`, with no uncommitted recurrent
+/// state), uses contiguous Float32 storage with uniform per-layer geometry,
+/// has a binding for every layer, the RNG state is exposed, and every K/V
+/// store is readable as `[capacity, row_elements]` with capacity at or above
+/// the committed rows. Only the committed-row prefix is exported.
+pub fn capture_kv_state(
+    provider: &dyn ProviderExecutionApi,
+    cache: &KvCache,
+    rng: &SamplingRngState,
+    authorization: StateAuthorization,
+    limits: &StateCodecLimits,
+) -> Result<InferenceStateEnvelope, InferenceStateError> {
+    if !matches!(
+        cache.lifecycle,
+        KvCacheLifecycleState::Ready
+            | KvCacheLifecycleState::Active
+            | KvCacheLifecycleState::Sealed
+    ) {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "cache is not at a committed boundary",
+        });
+    }
+    if !cache.pending_recurrent_resources.is_empty() || !cache.recurrent_resources.is_empty() {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "recurrent state is outside schema v1",
+        });
+    }
+    let identity = identity_from_cache(cache)?;
+    let layout = &cache.layout;
+    let geometry = state_layout_of(layout)?;
+    let row_elements = geometry.row_elements;
     if layout.layer_count == 0
         || cache.layer_resources.len() != layout.layer_count as usize
         || !(0..layout.layer_count).all(|layer| cache.layer_resources.contains_key(&layer))
@@ -786,11 +881,7 @@ pub fn capture_kv_state(
     let envelope = InferenceStateEnvelope {
         schema: KV_DENSE_F32_SCHEMA.into(),
         identity,
-        layout: StateLayout {
-            dtype: ComputeDType::Float32,
-            layer_count: layout.layer_count,
-            row_elements,
-        },
+        layout: geometry,
         position: StatePosition {
             committed_tokens: committed,
             position_start: layout.position_start,
@@ -984,6 +1075,274 @@ impl InferenceStateStore {
 
     pub fn consumed_envelope_count(&self) -> usize {
         self.consumed.len()
+    }
+}
+
+/// Where a restored snapshot is bound: the Runtime's KV cache manager (whose
+/// page ledger is the unified `kv_page_pool` accounting), the MemoryManager
+/// that admits every allocation, and the Provider that holds the tensors.
+pub struct RestoreTarget<'a> {
+    pub kv: &'a mut KvCacheManager,
+    pub memory: &'a mut MemoryManager,
+    pub provider: &'a dyn ProviderExecutionApi,
+}
+
+/// What the destination accepts from an incoming envelope. Identity and
+/// layout are not here: they come from the fresh cache's own record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImportDestination {
+    pub tenant: String,
+    pub local_node: String,
+    pub trusted_sources: BTreeSet<String>,
+    pub now_millis: u64,
+    pub max_committed_tokens: u32,
+    pub max_state_bytes: u64,
+}
+
+impl InferenceStateStore {
+    /// Admits `bytes` against the fresh `template` cache's record, binds the
+    /// state into a new KV cache through `target`, and publishes the session
+    /// only after every step has succeeded. A refused import leaves the store,
+    /// the replay ledger and `target` exactly as they were.
+    ///
+    /// The template supplies the destination's identities and geometry, so the
+    /// caller cannot substitute them. Its `layout.token_capacity` must hold the
+    /// committed rows. Binding goes through `KvCacheManager`: committed rows
+    /// are admitted by the page ledger, the cache by `MemoryManager`, and each
+    /// K and V store by an admitted Provider copy.
+    ///
+    /// Returns the restored cache, which the caller owns. Releasing the
+    /// session's state here does not release that cache.
+    pub fn import_bound(
+        &mut self,
+        session: InferenceSessionId,
+        bytes: &[u8],
+        limits: &StateCodecLimits,
+        destination: &ImportDestination,
+        template: KvCache,
+        target: RestoreTarget<'_>,
+    ) -> Result<KvCacheId, InferenceStateError> {
+        if self.sessions.contains_key(&session) {
+            return Err(InferenceStateError::SessionAlreadyPresent);
+        }
+        let expectation = ImportExpectation {
+            identity: identity_from_cache(&template)?,
+            layout: state_layout_of(&template.layout)?,
+            tenant: destination.tenant.clone(),
+            local_node: destination.local_node.clone(),
+            trusted_sources: destination.trusted_sources.clone(),
+            now_millis: destination.now_millis,
+            max_committed_tokens: destination.max_committed_tokens,
+            max_state_bytes: destination.max_state_bytes,
+        };
+        let envelope = admit_state(bytes, limits, &expectation, &self.consumed)?;
+        let size = envelope.payload_bytes();
+        let reserved = self
+            .reserved_bytes
+            .checked_add(size)
+            .filter(|total| *total <= self.budget_bytes)
+            .ok_or(InferenceStateError::QuotaExceeded {
+                field: "store_budget",
+            })?;
+        if template.layout.token_capacity < envelope.position.committed_tokens {
+            return Err(InferenceStateError::QuotaExceeded {
+                field: "kv_capacity",
+            });
+        }
+        let cache = bind_restored_cache(template, &envelope, target)?;
+        // Commit point: nothing below can fail.
+        if envelope.authorization.single_use {
+            self.consumed
+                .insert(envelope.authorization.envelope_id.clone());
+        }
+        self.reserved_bytes = reserved;
+        self.sessions.insert(session, envelope);
+        Ok(cache)
+    }
+}
+
+/// Creates the fresh cache, admits its pages, memory and K/V stores, and
+/// publishes its committed bindings in one step. Any failure releases every
+/// resource admitted so far.
+fn bind_restored_cache(
+    mut cache: KvCache,
+    envelope: &InferenceStateEnvelope,
+    target: RestoreTarget<'_>,
+) -> Result<KvCacheId, InferenceStateError> {
+    let RestoreTarget {
+        kv,
+        memory,
+        provider,
+    } = target;
+    // No tokens are committed at creation. The committed rows enter through
+    // the page ledger's own commit in `bind_layers`, so pages are not
+    // accounted twice.
+    cache.layout.current_token_length = 0;
+    cache.layout.position_start = envelope.position.position_start;
+    cache.layout.position_end_exclusive = envelope.position.position_start;
+    cache.layer_resources.clear();
+    cache.recurrent_resources.clear();
+    cache.pending_recurrent_resources.clear();
+    let id = kv.create(cache).map_err(cache_admission_error)?;
+    let mut admitted = Vec::new();
+    let bound =
+        bind_layers(kv, memory, provider, &id, envelope, &mut admitted).and_then(|bindings| {
+            // Publish: the committed bindings appear together, or not at all.
+            kv.cache_mut(&id)
+                .map_err(cache_admission_error)?
+                .layer_resources = bindings;
+            Ok(())
+        });
+    match bound {
+        Ok(()) => Ok(id),
+        Err(error) => {
+            for resource in &admitted {
+                let _ = provider.release_admitted_tensor(memory, resource);
+            }
+            if let Ok(cache) = kv.cache(&id)
+                && let Some(allocation) = cache.residency.memory_allocation
+            {
+                let _ = memory.release(allocation);
+            }
+            let _ = kv.release(&id);
+            let _ = kv.forget_released(&id);
+            Err(error)
+        }
+    }
+}
+
+fn bind_layers(
+    kv: &mut KvCacheManager,
+    memory: &mut MemoryManager,
+    provider: &dyn ProviderExecutionApi,
+    id: &KvCacheId,
+    envelope: &InferenceStateEnvelope,
+    admitted: &mut Vec<TensorResourceId>,
+) -> Result<BTreeMap<u32, KvLayerResourceBinding>, InferenceStateError> {
+    kv.allocate_memory(id, memory)
+        .map_err(cache_admission_error)?;
+    kv.prefill_completed(id, envelope.position.committed_tokens)
+        .map_err(cache_admission_error)?;
+    // The cache-wide reservation covers the same K/V bytes that the per-layer
+    // admissions below charge. Transfer the charge to those admissions by
+    // releasing the aggregate first, so the bytes are counted once. A failure
+    // past this point releases the per-layer admissions, and the cache itself
+    // is discarded by the caller's rollback.
+    let aggregate = kv
+        .cache(id)
+        .map_err(cache_admission_error)?
+        .residency
+        .memory_allocation;
+    if let Some(aggregate) = aggregate {
+        memory
+            .release(aggregate)
+            .map_err(|_| InferenceStateError::Binding { field: "kv_cache" })?;
+        kv.cache_mut(id)
+            .map_err(cache_admission_error)?
+            .residency
+            .memory_allocation = None;
+    }
+    let capacity = u64::from(
+        kv.cache(id)
+            .map_err(cache_admission_error)?
+            .layout
+            .token_capacity,
+    );
+    let row = u64::from(envelope.layout.row_elements);
+    let mut bindings = BTreeMap::new();
+    for layer in 0..envelope.layout.layer_count {
+        let key = restored_store(envelope, layer, StateBlobKind::Key, capacity, row)?;
+        let (k, k_allocation) = admit_store(provider, memory, id, layer, "k", key, admitted)?;
+        let value = restored_store(envelope, layer, StateBlobKind::Value, capacity, row)?;
+        let (v, v_allocation) = admit_store(provider, memory, id, layer, "v", value, admitted)?;
+        bindings.insert(
+            layer,
+            KvLayerResourceBinding {
+                k,
+                v,
+                k_allocation,
+                v_allocation,
+            },
+        );
+    }
+    Ok(bindings)
+}
+
+/// One layer's K or V store, `[capacity, row]`: the committed rows from the
+/// envelope, then zero rows up to the cache's token capacity.
+fn restored_store(
+    envelope: &InferenceStateEnvelope,
+    layer: u32,
+    kind: StateBlobKind,
+    capacity: u64,
+    row: u64,
+) -> Result<HostTensor, InferenceStateError> {
+    let index = layer as usize * 2 + usize::from(kind == StateBlobKind::Value);
+    let blob = envelope
+        .blobs
+        .get(index)
+        .ok_or(InferenceStateError::Malformed { field: "blobs" })?;
+    let (chunks, remainder) = blob.bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(InferenceStateError::Malformed { field: "blob_size" });
+    }
+    let mut data: Vec<f32> = chunks
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+    data.resize((capacity * row) as usize, 0.0);
+    Ok(HostTensor {
+        shape: vec![capacity, row],
+        data,
+    })
+}
+
+/// Writes one store through an admitted Provider copy: the tensor is staged
+/// unadmitted, copied under an admitted allocation, and the staging copy
+/// dropped. Returns the new resource and its allocation.
+fn admit_store(
+    provider: &dyn ProviderExecutionApi,
+    memory: &mut MemoryManager,
+    id: &KvCacheId,
+    layer: u32,
+    role: &str,
+    tensor: HostTensor,
+    admitted: &mut Vec<TensorResourceId>,
+) -> Result<(TensorResourceId, MemoryAllocationId), InferenceStateError> {
+    let staging = TensorResourceId::new(format!("kv-restore.{id}.layer{layer}.{role}.staging"));
+    provider
+        .write_tensor(staging.clone(), tensor)
+        .map_err(|_| InferenceStateError::Binding { field: "kv_store" })?;
+    let destination = TensorResourceId::new(format!("kv.{id}.layer{layer}.{role}.restored"));
+    let copied = provider.copy_tensor_admitted(
+        memory,
+        &staging,
+        destination.clone(),
+        MemoryAllocationClass::KvCache,
+        MemoryAllocationOwner::Runtime,
+    );
+    let _ = provider.release_admitted_tensor(memory, &staging);
+    let allocation = copied.map_err(|error| match error {
+        TensorValueAdmissionError::Memory(_) => {
+            InferenceStateError::QuotaExceeded { field: "memory" }
+        }
+        TensorValueAdmissionError::Provider(_) => {
+            InferenceStateError::Binding { field: "kv_store" }
+        }
+    })?;
+    admitted.push(destination.clone());
+    Ok((destination, allocation))
+}
+
+fn cache_admission_error(error: KvCacheError) -> InferenceStateError {
+    match error {
+        KvCacheError::CacheAdmissionDenied
+        | KvCacheError::CacheCapacityExceeded
+        | KvCacheError::CacheMemoryPressure
+        | KvCacheError::CacheAllocationFailed => {
+            InferenceStateError::QuotaExceeded { field: "kv_cache" }
+        }
+        _ => InferenceStateError::Binding { field: "kv_cache" },
     }
 }
 
