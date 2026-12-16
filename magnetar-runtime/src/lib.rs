@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod affinity;
 pub use magnetar_core::artifact_signature;
+pub mod batch_class_replay;
 pub mod batching;
 pub use magnetar_core::binding;
 pub use magnetar_core::capability;
@@ -61,6 +62,7 @@ pub mod model_instance;
 pub mod model_loading;
 pub mod multi_device_placement;
 pub mod observability;
+pub mod overlap_scheduling;
 pub use magnetar_core::operator;
 pub mod operator_scope;
 pub use magnetar_provider_api::operator_semantics;
