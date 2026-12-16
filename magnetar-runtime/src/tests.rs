@@ -4005,3 +4005,53 @@ fn quota_admission_still_refuses_a_model_that_exceeds_the_budget() {
     );
     assert_eq!(too_small.model_memory_quota().unwrap().reserved_bytes(), 0);
 }
+
+/// A reused `LoadedModelContext` still carries the load's allocation snapshot
+/// after its reservation was released by the first instance's creation. That
+/// released reservation must not count as covering the model: with the runtime
+/// budget refilled by other allocations, a second instance has no room and must
+/// be refused, even though the separate model quota still has room for it.
+#[test]
+fn quota_admission_ignores_a_released_load_reservation_when_the_budget_is_full() {
+    let manifest = sealed_creation_manifest();
+    let affinity = || ResourceAffinity::new(FallbackClass::Transparent);
+    let residency = load_creation_model(&mut creation_runtime(None, &manifest), &manifest)
+        .plan()
+        .expected_resident_bytes;
+
+    let mut runtime = creation_runtime(Some(residency), &manifest);
+    let loaded = load_creation_model(&mut runtime, &manifest);
+    // The quota holds two instances, so only the runtime budget can refuse the second.
+    runtime.enable_model_memory_quota(residency * 2).unwrap();
+    runtime
+        .create_model_instance(&loaded, sealed_creation_implementation(), affinity())
+        .expect("the first instance is covered by the load reservation");
+    let released = loaded
+        .allocation
+        .as_ref()
+        .expect("the load took a reservation");
+    assert!(
+        !runtime.memory().is_live_allocation(released.id),
+        "the first creation released the load reservation"
+    );
+
+    // Other allocations take the freed budget, leaving no room for the model.
+    runtime
+        .memory_mut()
+        .allocate(MemoryAllocationRequest::new(
+            MemoryAllocationClass::Tensor,
+            residency,
+            MemoryPlacement::HostOrdinary,
+            MemoryAllocationOwner::InferenceArtifact("test".into()),
+        ))
+        .unwrap();
+    assert_eq!(
+        runtime.create_model_instance(&loaded, sealed_creation_implementation(), affinity()),
+        Err(ModelInstanceError::ModelInstanceMemoryPressure)
+    );
+    assert_eq!(
+        runtime.model_memory_quota().unwrap().reserved_bytes(),
+        residency,
+        "only the first instance is charged"
+    );
+}
