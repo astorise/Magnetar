@@ -1,6 +1,8 @@
 ## 1. Scope and compatibility
 
-- [ ] 1.1 Reconcile D06 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+- [x] 1.1 Reconcile D06 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+  - Reconciled: there is one page pool. The graph-layer `KvPagePool` (lease ledger in `magnetar-graph`) is removed, because `magnetar-graph` ranks below `magnetar-runtime` and cannot adapt the runtime pool. The `device-memory-pool` contract test (`magnetar-runtime/tests/contract_tests/memory_pool.rs`) now exercises `magnetar_runtime::kv_page_pool::KvPagePool`, with the same assertions: a page shared with a prefix is not recycled while a read is open or another owner holds it, and the pool grows.
+  - Initial supported profile: `KvPagePool` in ledger mode (no row storage; Provider-owned K/V tensors are not moved) behind `KvCacheManager`, 16-token pages, default budget 2^20 pages; row mode (F32, Reference CPU) for contract tests. No Provider page operations, no WIT surface, and no fork wired into a production path yet.
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
 - [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
 
@@ -15,6 +17,8 @@
 - [ ] 3.1 Run affected cargo fmt/check/clippy/tests and conformance in both relevant workspaces and affected extension repositories; keep baseline F32 tests passing.
 - [ ] 3.2 Validate any changed WIT and old/new linking, OpenSpec deltas and native/wasm boundaries; test Linux, Windows/macOS and ARM where applicable, with explicit hardware skips.
 - [ ] 3.3 Exercise cancellation, failure, memory pressure, invalid artifact/state reuse and tenant/session isolation; prove lease retirement waits for completion.
+  - Covered: session isolation on release (`releasing_one_session_retires_only_its_pages`), release and eviction retiring pages, bounded-ledger refusal with no partial cache or page change, MemoryManager admission refusal while exhausted (`magnetar-runtime/src/kv_cache/tests.rs`); cancelled reads keeping pages leased (`kv_page_pool/tests.rs`).
+  - Not covered: failure of a production decode step after page admission, invalid reuse across model instances, tenant (as opposed to session) isolation, and retirement waiting on a read fence that production code holds. Left unchecked until those exist and the Provider path is exercised.
 - [ ] 3.4 Execute versioned before/after real-checkpoint campaigns on appropriate real hardware using shared V0 evidence, recording tail latency, total memory, I/O, numeric and downstream quality. Do not mark skipped hardware passed.
 - [ ] 3.5 Check third-party licenses, SBOM, signatures/provenance and artifact reproducibility where native libraries or generated artifacts change.
 - [ ] 3.6 Verify targeted disable, safe fallback/Unsupported, pinned mode and generation rollback; document support limits, public architecture/API migration and measurements.

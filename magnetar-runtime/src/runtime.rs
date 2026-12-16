@@ -918,6 +918,12 @@ impl Runtime {
         self.kv_caches
             .validate_reuse(cache, compatibility, affinity)
     }
+    /// Checks, without changing state, that `tokens` more committed tokens
+    /// are admitted by the KV page ledger for `cache`.
+    pub fn kv_cache_can_append(&self, cache: &KvCacheId, tokens: u32) -> Result<(), KvCacheError> {
+        self.kv_caches.can_append_tokens(cache, tokens)
+    }
+
     pub fn prefill_kv_cache_completed(
         &mut self,
         cache: &KvCacheId,

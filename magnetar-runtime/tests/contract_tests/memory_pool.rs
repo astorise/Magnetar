@@ -1,3 +1,5 @@
+use magnetar_runtime::KvCacheId;
+use magnetar_runtime::kv_page_pool::{KvForkScope, KvPagePool, KvPagePoolConfig};
 use magnetar_runtime::{
     AddressStabilityRequirement, AllocationBlock, AllocationBlockId, AllocationClass,
     AllocationLease, AllocationLeaseId, AllocationLifetimeClass, AllocationMutability,
@@ -8,13 +10,12 @@ use magnetar_runtime::{
     AutotuningMemoryBudget, ClassIsolationPolicy, CompactionCandidate, CompactionDisposition,
     CompletionTokenId, DeviceBinding, DeviceId, DeviceMemoryArena, DeviceMemoryCapacitySnapshot,
     DeviceMemoryPool, DeviceMemoryPoolId, DeviceMemoryPoolState, FallbackClass,
-    FragmentationReport, KernelMemoryEligibility, KvPageOwner, KvPagePool,
-    MemoryAdmissionProjection, MemoryArenaId, MemoryArenaRole, MemoryBoundaryActor,
-    MemoryBoundaryRequest, MemoryDomain, MemoryError, MemoryOomCategory, MemoryPerformanceFeedback,
-    MemoryPoolClass, MemoryPoolConformanceReport, MemoryPoolErrorCode, MemoryPoolObservation,
-    MemoryPoolObservationKind, MemoryPoolReservation, MemoryPoolReservationKind,
-    MemoryPoolReservationScope, MemoryPressureLevel, OomFallbackAction, PoolCapacity,
-    PoolGrowthRequest, PoolOvercommitPolicy, PoolShrinkRequest, PoolWatermarks,
+    FragmentationReport, KernelMemoryEligibility, MemoryAdmissionProjection, MemoryArenaId,
+    MemoryArenaRole, MemoryBoundaryActor, MemoryBoundaryRequest, MemoryDomain, MemoryError,
+    MemoryOomCategory, MemoryPerformanceFeedback, MemoryPoolClass, MemoryPoolConformanceReport,
+    MemoryPoolErrorCode, MemoryPoolObservation, MemoryPoolObservationKind, MemoryPoolReservation,
+    MemoryPoolReservationKind, MemoryPoolReservationScope, MemoryPressureLevel, OomFallbackAction,
+    PoolCapacity, PoolGrowthRequest, PoolOvercommitPolicy, PoolShrinkRequest, PoolWatermarks,
     PreparedPlanMemoryBinding, ProviderBinding, ProviderPoolCapability, ReclaimCandidate,
     ReclaimPriority, RelocationOperation, ResourceAffinity, ResourceLifetimeInterval,
     ResourceMovability, TensorResourceId, WorkspaceRequirement, WorkspaceReuseGroup,
@@ -563,23 +564,37 @@ fn admission_overcommit_kv_pages_batch_isolation_and_borrowing_are_bounded() {
         .permits(1024, 2048)
     );
 
-    let mut kv_pages = KvPagePool::new(pool_id(), 256, 2).unwrap();
-    let first = kv_pages
-        .lease_page(KvPageOwner::Session("session-a".into()))
-        .unwrap();
+    // The KV page pool is the Runtime's single page pool (D06). A sealed page
+    // shared by a prefix cache must not be recycled while a read is open or
+    // while another owner still holds it.
+    let mut kv_pages = KvPagePool::new(KvPagePoolConfig {
+        page_size_tokens: 2,
+        page_count: 2,
+        row_width: 1,
+    })
+    .unwrap();
+    let session = KvCacheId::new("session-a").unwrap();
+    let prefix = KvCacheId::new("prefix-a").unwrap();
+    kv_pages.create_sequence(session.clone()).unwrap();
+    kv_pages.append(&session, &[1.0, 2.0]).unwrap();
     kv_pages
-        .retain_for_prefix(
-            first.page_index,
-            KvPageOwner::PrefixCache("prefix-a".into()),
-        )
+        .fork(&session, prefix.clone(), KvForkScope::SealedPrefix)
         .unwrap();
-    kv_pages
-        .release_page(first.page_index, Some(CompletionTokenId::new(9, 1)))
-        .unwrap();
-    let completed = BTreeSet::from([CompletionTokenId::new(9, 1)]);
-    assert_eq!(kv_pages.recycle_completed(&completed).unwrap(), 0);
+    let fence = kv_pages.begin_read(&session).unwrap();
+    kv_pages.release(&session).unwrap();
+    kv_pages.complete_read(fence).unwrap();
+    let stats = kv_pages.stats();
+    assert_eq!(stats.live_pages, 1, "prefix still leases the shared page");
+    assert_eq!(stats.pending_recycle_pages, 0);
+    assert_eq!(stats.free_pages, 1);
     kv_pages.grow(1).unwrap();
-    assert_eq!(kv_pages.total_pages, 3);
+    assert_eq!(kv_pages.stats().page_count, 3);
+    kv_pages.release(&prefix).unwrap();
+    assert_eq!(
+        kv_pages.stats().free_pages,
+        3,
+        "last owner returns the page"
+    );
 
     let isolation = ClassIsolationPolicy::protects(MemoryPoolClass::KvCache);
     let soft = MemoryPoolReservation::soft(

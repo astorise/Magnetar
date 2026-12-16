@@ -2929,9 +2929,12 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
         let validation = (|| -> Result<(), InferenceApiError> {
             let mut candidate = runtime.kv_cache(&state.cache)?.clone();
             if generated_tokens_before_step.is_empty() {
-                candidate.complete_prefill(request.prompt_token_count as u32)?;
+                let prompt_tokens = request.prompt_token_count as u32;
+                candidate.complete_prefill(prompt_tokens)?;
+                runtime.kv_cache_can_append(&state.cache, prompt_tokens)?;
             } else {
                 candidate.append_tokens(1)?;
+                runtime.kv_cache_can_append(&state.cache, 1)?;
             }
             Ok(())
         })();
