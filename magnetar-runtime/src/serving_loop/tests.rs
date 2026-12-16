@@ -1,0 +1,629 @@
+//! Unit and contract tests for the continuous serving loop core.
+//!
+//! The executor here is a deterministic simulator: a token is a pure function
+//! of (session, absolute position). The tests prove scheduling, accounting,
+//! stream attribution and isolation. They do not prove model numerics.
+
+use super::*;
+
+fn policy() -> ServingPolicy {
+    ServingPolicy {
+        max_step_tokens: 8,
+        max_prefill_chunk_tokens: 4,
+        max_active_sessions: 4,
+        kv_capacity_tokens: 1024,
+        stream_capacity: 4,
+        stall_budget_steps: 2,
+        aging_steps_per_level: 4,
+    }
+}
+
+fn request(id: u64, prompt: usize, max_new: usize) -> ServingRequest {
+    ServingRequest {
+        id: ServingSessionId::new(id),
+        prompt_tokens: prompt,
+        max_new_tokens: max_new,
+        priority: 0,
+        deadline_step: None,
+        supports_chunked_prefill: true,
+    }
+}
+
+fn sid(id: u64) -> ServingSessionId {
+    ServingSessionId::new(id)
+}
+
+fn reference_token(id: ServingSessionId, position: usize) -> u32 {
+    (id.get() as u32)
+        .wrapping_mul(7919)
+        .wrapping_add(position as u32)
+}
+
+/// The per-session reference: what an isolated run of `request` must emit.
+fn expected_trace(request: ServingRequest) -> Vec<StreamToken> {
+    (0..request.max_new_tokens)
+        .map(|index| {
+            let position = request.prompt_tokens + index;
+            StreamToken {
+                index,
+                position,
+                value: reference_token(request.id, position),
+            }
+        })
+        .collect()
+}
+
+/// Drives the loop with a simulated executor and records every token per session.
+struct Harness {
+    lp: ContinuousServingLoop,
+    requests: BTreeMap<ServingSessionId, ServingRequest>,
+    processed: BTreeMap<ServingSessionId, usize>,
+    emitted: BTreeMap<ServingSessionId, usize>,
+    traces: BTreeMap<ServingSessionId, Vec<StreamToken>>,
+    undrained: BTreeSet<ServingSessionId>,
+}
+
+impl Harness {
+    fn new(policy: ServingPolicy) -> Self {
+        Self {
+            lp: ContinuousServingLoop::new(policy).expect("valid policy"),
+            requests: BTreeMap::new(),
+            processed: BTreeMap::new(),
+            emitted: BTreeMap::new(),
+            traces: BTreeMap::new(),
+            undrained: BTreeSet::new(),
+        }
+    }
+
+    fn submit(&mut self, request: ServingRequest) {
+        self.lp.submit(request).expect("submit accepted");
+        self.requests.insert(request.id, request);
+        self.processed.insert(request.id, 0);
+        self.emitted.insert(request.id, 0);
+        self.traces.insert(request.id, Vec::new());
+    }
+
+    /// One plan / execute / complete cycle. `fail` makes that session report
+    /// a failure instead of its token.
+    fn tick(&mut self, fail: Option<ServingSessionId>) -> Option<ServingStep> {
+        let step = self.lp.plan_step().expect("plan")?;
+        let mut outcomes = self.executor_outcomes(&step);
+        if let Some(id) = fail {
+            outcomes.insert(id, StepOutcome::Failed("executor error".into()));
+        }
+        self.complete(&step, &outcomes);
+        Some(step)
+    }
+
+    /// The simulated executor: a decode emits the token at the next position;
+    /// a completing prefill emits the token at the prompt boundary.
+    fn executor_outcomes(&self, step: &ServingStep) -> BTreeMap<ServingSessionId, StepOutcome> {
+        let mut outcomes = BTreeMap::new();
+        for id in &step.decode {
+            let position = self.requests[id].prompt_tokens + self.emitted[id];
+            outcomes.insert(*id, StepOutcome::Token(reference_token(*id, position)));
+        }
+        for chunk in &step.prefill {
+            // Absolute positions: each segment starts exactly where the last ended.
+            assert_eq!(chunk.start_position, self.processed[&chunk.session]);
+            if chunk.completes_prefill {
+                let position = self.requests[&chunk.session].prompt_tokens;
+                outcomes.insert(
+                    chunk.session,
+                    StepOutcome::Token(reference_token(chunk.session, position)),
+                );
+            }
+        }
+        outcomes
+    }
+
+    fn complete(&mut self, step: &ServingStep, outcomes: &BTreeMap<ServingSessionId, StepOutcome>) {
+        let live: BTreeSet<ServingSessionId> = step
+            .decode
+            .iter()
+            .copied()
+            .chain(step.prefill.iter().map(|chunk| chunk.session))
+            .filter(|id| self.lp.phase(*id) != Some(SessionPhase::Finished))
+            .collect();
+        self.lp
+            .complete_step(step.id, outcomes)
+            .expect("complete step");
+        for chunk in &step.prefill {
+            *self.processed.get_mut(&chunk.session).unwrap() += chunk.len;
+        }
+        for id in &live {
+            if matches!(outcomes.get(id), Some(StepOutcome::Token(_))) {
+                *self.emitted.get_mut(id).unwrap() += 1;
+            }
+        }
+        self.drain_all();
+        self.check_invariants();
+    }
+
+    fn drain_all(&mut self) {
+        for id in self.requests.keys().copied().collect::<Vec<_>>() {
+            if self.undrained.contains(&id) {
+                continue;
+            }
+            let tokens = self.lp.drain_stream(id, usize::MAX).expect("drain");
+            self.traces.get_mut(&id).unwrap().extend(tokens);
+        }
+    }
+
+    fn check_invariants(&self) {
+        let capacity = self.lp.policy().stream_capacity;
+        for id in self.requests.keys() {
+            assert!(self.lp.stream_len(*id).unwrap() <= capacity);
+        }
+        let held_total: usize = held_sessions(&self.lp)
+            .iter()
+            .map(|id| {
+                let request = self.requests[id];
+                request.prompt_tokens + request.max_new_tokens
+            })
+            .sum();
+        assert_eq!(self.lp.committed_kv_tokens(), held_total);
+        assert!(self.lp.committed_kv_tokens() <= self.lp.policy().kv_capacity_tokens);
+    }
+
+    fn run_to_idle(&mut self) {
+        for _ in 0..10_000 {
+            if !self.lp.has_unfinished_sessions() {
+                return;
+            }
+            self.tick(None);
+        }
+        panic!("serving loop did not drain");
+    }
+}
+
+#[test]
+fn policy_validation_rejects_invalid_budgets() {
+    let mut zero = policy();
+    zero.stream_capacity = 0;
+    assert!(matches!(
+        ContinuousServingLoop::new(zero),
+        Err(ServingError::InvalidPolicy { .. })
+    ));
+
+    // A chunk may take at most half of a step so decode keeps the other half.
+    let mut oversized_chunk = policy();
+    oversized_chunk.max_prefill_chunk_tokens = 5;
+    assert!(matches!(
+        ContinuousServingLoop::new(oversized_chunk),
+        Err(ServingError::InvalidPolicy { .. })
+    ));
+
+    let mut no_aging = policy();
+    no_aging.aging_steps_per_level = 0;
+    assert!(ContinuousServingLoop::new(no_aging).is_err());
+}
+
+#[test]
+fn submit_rejects_invalid_requests_without_changing_state() {
+    let mut lp = ContinuousServingLoop::new(policy()).unwrap();
+    assert!(matches!(
+        lp.submit(request(1, 0, 1)),
+        Err(ServingError::InvalidRequest { .. })
+    ));
+    lp.submit(request(1, 2, 2)).unwrap();
+    assert_eq!(
+        lp.submit(request(1, 2, 2)),
+        Err(ServingError::DuplicateSession(sid(1)))
+    );
+
+    let mut tight = policy();
+    tight.kv_capacity_tokens = 10;
+    let mut lp = ContinuousServingLoop::new(tight).unwrap();
+    assert_eq!(
+        lp.submit(request(2, 8, 4)),
+        Err(ServingError::RequestExceedsKvCapacity {
+            commit_tokens: 12,
+            capacity_tokens: 10,
+        })
+    );
+    assert_eq!(lp.phase(sid(2)), None);
+
+    // A prompt above the step budget needs chunking; without it, reject explicitly.
+    let mut unchunkable = request(3, 9, 1);
+    unchunkable.supports_chunked_prefill = false;
+    let mut lp = ContinuousServingLoop::new(policy()).unwrap();
+    assert_eq!(
+        lp.submit(unchunkable),
+        Err(ServingError::ChunkingUnsupported {
+            prompt_tokens: 9,
+            max_step_tokens: 8,
+        })
+    );
+    assert_eq!(lp.phase(sid(3)), None);
+    assert_eq!(lp.committed_kv_tokens(), 0);
+}
+
+#[test]
+fn single_session_prefill_is_segmented_with_absolute_positions() {
+    let mut harness = Harness::new(policy());
+    let session = request(1, 10, 3);
+    harness.submit(session);
+
+    let chunks: Vec<(usize, usize, bool)> = (0..3)
+        .map(|_| {
+            let step = harness.tick(None).expect("prefill step");
+            assert!(step.decode.is_empty());
+            let chunk = step.prefill[0];
+            (chunk.start_position, chunk.len, chunk.completes_prefill)
+        })
+        .collect();
+    assert_eq!(chunks, vec![(0, 4, false), (4, 4, false), (8, 2, true)]);
+
+    harness.run_to_idle();
+    assert_eq!(harness.traces[&sid(1)], expected_trace(session));
+    assert_eq!(harness.lp.outcome(sid(1)), Some(&SessionOutcome::Completed));
+    assert_eq!(harness.lp.committed_kv_tokens(), 0);
+}
+
+#[test]
+fn long_prefill_does_not_starve_active_decode() {
+    let mut harness = Harness::new(policy());
+    let decoder = request(1, 2, 60);
+    let long = request(2, 40, 1);
+    harness.submit(decoder);
+    harness.tick(None); // decoder prefills and emits its first token
+    harness.submit(long);
+
+    let mut long_steps = 0;
+    while harness.lp.phase(sid(2)) != Some(SessionPhase::Finished) {
+        let step = harness.tick(None).expect("work remains");
+        if step.prefill.iter().any(|chunk| chunk.session == sid(2)) {
+            long_steps += 1;
+            // While the long prompt is segmented, the decoder still advances every step.
+            assert!(
+                step.decode.contains(&sid(1)),
+                "decode starved at step {}",
+                step.id
+            );
+            for chunk in step.prefill.iter().filter(|c| c.session == sid(2)) {
+                assert!(chunk.len <= policy().max_prefill_chunk_tokens);
+            }
+        }
+    }
+    // 40 prompt tokens at 4 per step (budget 8 minus the decode reservation of 4).
+    assert_eq!(long_steps, 10);
+    assert_eq!(harness.traces[&sid(2)], expected_trace(long));
+}
+
+#[test]
+fn sessions_entering_and_leaving_match_per_session_reference() {
+    let sessions = [
+        request(1, 5, 6),
+        request(2, 9, 2),
+        request(3, 3, 7),
+        request(4, 12, 4),
+    ];
+
+    // Mixed run: sessions enter at different ticks while others are still running.
+    let mut mixed = Harness::new(policy());
+    mixed.submit(sessions[0]);
+    mixed.tick(None);
+    mixed.submit(sessions[1]);
+    mixed.tick(None);
+    mixed.tick(None);
+    mixed.submit(sessions[2]);
+    mixed.tick(None);
+    mixed.submit(sessions[3]);
+    mixed.run_to_idle();
+
+    for session in sessions {
+        // Isolated reference: the same session alone through the same loop.
+        let mut alone = Harness::new(policy());
+        alone.submit(session);
+        alone.run_to_idle();
+        assert_eq!(mixed.traces[&session.id], alone.traces[&session.id]);
+        assert_eq!(mixed.traces[&session.id], expected_trace(session));
+        assert_eq!(
+            mixed.lp.outcome(session.id),
+            Some(&SessionOutcome::Completed)
+        );
+    }
+}
+
+#[test]
+fn released_slot_is_reused_only_after_its_step_completes() {
+    let mut tight = policy();
+    tight.kv_capacity_tokens = 8; // one session (commit 4 + 4) at a time
+    let mut harness = Harness::new(tight);
+    harness.submit(request(1, 4, 4));
+    harness.submit(request(2, 4, 4));
+
+    for _ in 0..3 {
+        harness.tick(None);
+    }
+    // The fourth (final) token of session 1 is in flight.
+    let step = harness.lp.plan_step().unwrap().expect("final token step");
+    assert_eq!(step.decode, vec![sid(1)]);
+    assert_eq!(harness.lp.phase(sid(2)), Some(SessionPhase::Waiting));
+    assert_eq!(harness.lp.committed_kv_tokens(), 8);
+
+    let outcomes = harness.executor_outcomes(&step);
+    harness.complete(&step, &outcomes);
+    assert_eq!(harness.lp.outcome(sid(1)), Some(&SessionOutcome::Completed));
+    assert_eq!(harness.lp.committed_kv_tokens(), 0);
+
+    harness.tick(None);
+    assert_ne!(harness.lp.phase(sid(2)), Some(SessionPhase::Waiting));
+    harness.run_to_idle();
+    assert_eq!(harness.traces[&sid(1)], expected_trace(request(1, 4, 4)));
+    assert_eq!(harness.traces[&sid(2)], expected_trace(request(2, 4, 4)));
+}
+
+#[test]
+fn mid_flight_cancel_stops_future_work_and_keeps_slot_until_completion() {
+    let mut exact = policy();
+    exact.kv_capacity_tokens = 28; // exactly two sessions of commit 14
+    let mut harness = Harness::new(exact);
+    harness.submit(request(1, 4, 10));
+    harness.submit(request(2, 4, 10));
+    harness.tick(None); // both prefill and emit their first token
+    harness.submit(request(3, 4, 10));
+
+    let step = harness.lp.plan_step().unwrap().expect("decode step");
+    assert_eq!(step.decode, vec![sid(1), sid(2)]);
+    let emitted_by_a = harness.traces[&sid(1)].len();
+
+    harness.lp.cancel(sid(1)).unwrap();
+    assert_eq!(harness.lp.phase(sid(1)), Some(SessionPhase::Finished));
+    assert_eq!(
+        harness.lp.outcome(sid(1)),
+        Some(&SessionOutcome::Cancelled {
+            reason: CancelReason::Requested
+        })
+    );
+    // The cancelled session's slot is still held by the in-flight step.
+    assert_eq!(harness.lp.committed_kv_tokens(), 28);
+    assert_eq!(harness.lp.phase(sid(3)), Some(SessionPhase::Waiting));
+
+    // The executor still reports a token for the cancelled session; it must be discarded.
+    let mut outcomes = BTreeMap::new();
+    outcomes.insert(sid(1), StepOutcome::Token(1));
+    outcomes.insert(sid(2), StepOutcome::Token(reference_token(sid(2), 5)));
+    harness.complete(&step, &outcomes);
+    assert_eq!(harness.lp.committed_kv_tokens(), 14);
+    assert_eq!(harness.lp.stream_len(sid(1)), Some(0));
+    assert_eq!(harness.traces[&sid(1)].len(), emitted_by_a);
+
+    // The freed slot admits the waiting session; the cancelled one is never planned again.
+    let next = harness.tick(None).expect("work remains");
+    assert!(!next.decode.contains(&sid(1)));
+    assert!(next.prefill.iter().all(|c| c.session != sid(1)));
+    // A single-chunk prompt completes its prefill in this step and starts decoding.
+    assert_eq!(harness.lp.phase(sid(3)), Some(SessionPhase::Decode));
+    harness.run_to_idle();
+    assert_eq!(harness.traces[&sid(2)], expected_trace(request(2, 4, 10)));
+    assert_eq!(harness.traces[&sid(3)], expected_trace(request(3, 4, 10)));
+}
+
+#[test]
+fn step_failure_is_isolated_to_the_failing_session() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 4, 6));
+    harness.submit(request(2, 4, 6));
+    harness.tick(None);
+    harness.tick(Some(sid(1)));
+
+    assert_eq!(
+        harness.lp.outcome(sid(1)),
+        Some(&SessionOutcome::Failed {
+            reason: "executor error".into()
+        })
+    );
+    harness.run_to_idle();
+    assert_eq!(harness.traces[&sid(2)], expected_trace(request(2, 4, 6)));
+    assert_eq!(harness.lp.committed_kv_tokens(), 0);
+}
+
+#[test]
+fn expired_deadline_cancels_only_that_session() {
+    let mut harness = Harness::new(policy());
+    let mut timed = request(1, 4, 50);
+    timed.deadline_step = Some(3);
+    harness.submit(timed);
+    harness.submit(request(2, 4, 8));
+    harness.run_to_idle();
+
+    assert_eq!(
+        harness.lp.outcome(sid(1)),
+        Some(&SessionOutcome::Cancelled {
+            reason: CancelReason::DeadlineExpired
+        })
+    );
+    // Tokens only up to the deadline tick: prefill token at tick 1, one per tick after.
+    assert_eq!(harness.traces[&sid(1)].len(), 3);
+    assert_eq!(harness.lp.metrics(sid(1)).unwrap().finished_at, Some(4));
+    assert_eq!(harness.traces[&sid(2)], expected_trace(request(2, 4, 8)));
+}
+
+#[test]
+fn slow_consumer_is_backpressured_then_cancelled_within_budget() {
+    let mut slow = policy();
+    slow.stream_capacity = 2;
+    slow.stall_budget_steps = 1;
+    let mut harness = Harness::new(slow);
+    harness.submit(request(1, 4, 10));
+    harness.submit(request(2, 4, 10));
+    harness.undrained.insert(sid(1));
+
+    for _ in 0..20 {
+        if !harness.lp.has_unfinished_sessions() {
+            break;
+        }
+        harness.tick(None);
+    }
+    // The queue filled to capacity (two tokens), then the stall budget ran out.
+    assert_eq!(harness.lp.stream_len(sid(1)), Some(2));
+    assert_eq!(
+        harness.lp.outcome(sid(1)),
+        Some(&SessionOutcome::Cancelled {
+            reason: CancelReason::StreamBudgetExhausted
+        })
+    );
+    assert_eq!(harness.lp.metrics(sid(1)).unwrap().tokens, 2);
+    assert_eq!(harness.traces[&sid(2)], expected_trace(request(2, 4, 10)));
+    assert_eq!(harness.lp.committed_kv_tokens(), 0);
+}
+
+#[test]
+fn drained_consumer_resumes_decoding_after_backpressure() {
+    let mut slow = policy();
+    slow.stream_capacity = 2;
+    slow.stall_budget_steps = 5;
+    let mut harness = Harness::new(slow);
+    harness.submit(request(1, 4, 6));
+    harness.undrained.insert(sid(1));
+
+    harness.tick(None); // prefill token
+    harness.tick(None); // decode token: queue is now full
+    assert_eq!(harness.lp.stream_len(sid(1)), Some(2));
+
+    // Backpressured: no decode is planned while the queue is full.
+    assert!(harness.tick(None).is_none());
+    assert_eq!(harness.lp.phase(sid(1)), Some(SessionPhase::Decode));
+
+    // Draining the queue lets decoding resume.
+    harness.undrained.remove(&sid(1));
+    harness.drain_all();
+    let step = harness.tick(None).expect("resumes after drain");
+    assert_eq!(step.decode, vec![sid(1)]);
+    // The harness drains after each step; the resumed step produced exactly one more token.
+    assert_eq!(harness.traces[&sid(1)].len(), 3);
+}
+
+#[test]
+fn aging_bounds_wait_of_a_low_priority_session_under_high_priority_arrivals() {
+    fn low_priority_admission_tick(aging: u64) -> Option<u64> {
+        let mut p = policy();
+        p.max_active_sessions = 1;
+        p.aging_steps_per_level = aging;
+        let mut harness = Harness::new(p);
+        harness.submit(request(1, 4, 1)); // priority 0
+        for tick in 1..=50u64 {
+            let mut high = request(100 + tick, 4, 1);
+            high.priority = 5;
+            harness.submit(high);
+            harness.tick(None);
+            if let Some(admitted) = harness.lp.metrics(sid(1)).and_then(|m| m.admitted_at) {
+                return Some(admitted);
+            }
+        }
+        None
+    }
+
+    // Without effective aging the low-priority session is starved for the whole run.
+    assert_eq!(low_priority_admission_tick(1_000_000), None);
+    // With one level of aging per step it overtakes the priority-5 arrivals within a few ticks.
+    let admitted = low_priority_admission_tick(1).expect("admitted");
+    assert!(admitted <= 6, "admitted at tick {admitted}");
+}
+
+#[test]
+fn concurrency_levels_complete_with_bounded_tail_and_no_admission_wait() {
+    for concurrency in [1usize, 4, 16, 32] {
+        let mut p = policy();
+        p.max_active_sessions = concurrency;
+        p.kv_capacity_tokens = concurrency * 12;
+        let mut harness = Harness::new(p);
+        let sessions: Vec<ServingRequest> = (0..concurrency as u64)
+            .map(|id| request(id + 1, 8, 4))
+            .collect();
+        for session in &sessions {
+            harness.submit(*session);
+        }
+        harness.run_to_idle();
+
+        let mut ttfts = Vec::new();
+        for session in &sessions {
+            assert_eq!(harness.traces[&session.id], expected_trace(*session));
+            let metrics = harness.lp.metrics(session.id).unwrap();
+            // Every session fits at once, so none waits for admission.
+            assert_eq!(metrics.admitted_at, Some(1));
+            ttfts.push(metrics.first_token_at.unwrap() - metrics.submitted_at);
+        }
+        ttfts.sort_unstable();
+        let p99 = ttfts[(ttfts.len() * 99).div_ceil(100) - 1];
+        // Each step guarantees the head prefill at least one chunk of progress, so all
+        // prompt work (concurrency * 8 tokens) finishes within ceil(work / chunk) steps.
+        let bound = (concurrency * 8).div_ceil(p.max_prefill_chunk_tokens) as u64 + 2;
+        assert!(
+            p99 <= bound,
+            "concurrency {concurrency}: p99 {p99} > {bound}"
+        );
+    }
+}
+
+#[test]
+fn step_protocol_errors_leave_the_in_flight_step_intact() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 4, 2));
+    harness.submit(request(2, 4, 2));
+    let step = harness.lp.plan_step().unwrap().expect("step");
+
+    assert_eq!(
+        harness.lp.plan_step(),
+        Err(ServingError::StepInFlight { step: step.id })
+    );
+    assert_eq!(
+        harness.lp.complete_step(step.id + 1, &BTreeMap::new()),
+        Err(ServingError::StepMismatch {
+            expected: step.id,
+            actual: step.id + 1,
+        })
+    );
+
+    // Session 1 completes its prefill here, so it owes a token; omitting it must not mutate state.
+    let mut partial = BTreeMap::new();
+    partial.insert(sid(2), StepOutcome::Token(7));
+    assert_eq!(
+        harness.lp.complete_step(step.id, &partial),
+        Err(ServingError::MissingStepOutcome(sid(1)))
+    );
+    assert!(harness.lp.in_flight().is_some());
+    assert_eq!(harness.lp.stream_len(sid(2)), Some(0));
+
+    let mut stray = BTreeMap::new();
+    stray.insert(sid(9), StepOutcome::Token(1));
+    assert_eq!(
+        harness.lp.complete_step(step.id, &stray),
+        Err(ServingError::UnexpectedStepOutcome(sid(9)))
+    );
+
+    let outcomes = harness.executor_outcomes(&step);
+    harness.complete(&step, &outcomes);
+    assert!(harness.lp.in_flight().is_none());
+    assert_eq!(
+        harness.lp.complete_step(step.id, &outcomes),
+        Err(ServingError::NoStepInFlight)
+    );
+}
+
+#[test]
+fn cancellation_at_higher_concurrency_frees_only_the_cancelled_commitment() {
+    for concurrency in [1usize, 4, 16, 32] {
+        let mut p = policy();
+        p.max_active_sessions = concurrency;
+        p.kv_capacity_tokens = concurrency * 12;
+        let mut harness = Harness::new(p);
+        for id in 0..concurrency as u64 {
+            harness.submit(request(id + 1, 8, 4));
+        }
+        harness.tick(None);
+        harness.lp.cancel(sid(1)).unwrap();
+        harness.drain_all();
+        assert_eq!(harness.lp.committed_kv_tokens(), (concurrency - 1) * 12);
+        harness.run_to_idle();
+        for id in 2..=concurrency as u64 {
+            assert_eq!(
+                harness.traces[&sid(id)],
+                expected_trace(request(id, 8, 4)),
+                "concurrency {concurrency}, session {id}"
+            );
+        }
+    }
+}

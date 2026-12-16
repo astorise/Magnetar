@@ -83,6 +83,8 @@ pub mod runtime;
 pub use magnetar_provider_api::runtime_event;
 pub mod sampling;
 pub mod scheduler;
+pub mod serving_loop;
+pub mod serving_routing;
 pub mod session;
 pub use magnetar_provider_api::tensor;
 pub use magnetar_provider_api::tensor_parallel;
