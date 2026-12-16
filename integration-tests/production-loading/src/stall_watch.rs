@@ -15,7 +15,9 @@
 //! how many CPU ticks it spent over a short gap (a thread that spins in the
 //! driver burns CPU, one blocked on a lock does not), the container's memory
 //! events and pressure, the GPUs' utilization and, from the CUDA Provider, where each routed
-//! decode server and the executor's node are. It does not name the line of Rust a thread is in.
+//! decode server and the executor's node are, then the stack of every thread that is not an idle
+//! reader of a pool (see `stacks`: the frames are captured without allocating, and are named
+//! by the dynamic symbol they fall in or, for Rust code, by their offset in the module).
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -189,43 +191,168 @@ fn gpu_utilization() -> String {
     }
 }
 
+/// Whether this build can capture thread stacks; the dump says so when it cannot.
+const HAS_STACKS: bool = cfg!(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_env = "gnu"
+));
+
 /// What a thread-stack capture needs from the C library (the harness is a test crate that links
 /// it already): a handler for `SIGUSR2` that records the stack of the thread it interrupts, and
-/// `tgkill` to ask each thread for it. Linux on x86-64 only; elsewhere the dump has no stacks.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// `tgkill` to ask each thread for it. Linux on x86-64 with glibc only; elsewhere the dump has no
+/// stacks.
+///
+/// The handler runs on a thread that may be anywhere, inside the allocator included, so it takes
+/// no lock and allocates nothing: it claims a slot of a table made beforehand and has glibc's
+/// `backtrace` write the return addresses there. That call is not strictly async-signal-safe (the
+/// unwinder reads the loader's list of modules under a lock), so it is warmed up first, outside
+/// any handler, and a thread that never answers costs only its own stack: the collector waits a
+/// bounded time and the dump's abort timer ends the process. The names are made afterwards, by the
+/// thread that formats the dump.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod stacks {
-    use std::backtrace::Backtrace;
-    use std::sync::Mutex;
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    static CAPTURED: Mutex<Vec<(i64, Backtrace)>> = Mutex::new(Vec::new());
+    /// Frames kept per thread, and threads that can answer at once.
+    const FRAMES: usize = 64;
+    const SLOTS: usize = 256;
+    /// The handler's own frame and the signal return stub come first in what `backtrace` gives.
+    const HANDLER_FRAMES: usize = 2;
+
+    /// One thread's answer. `done` is the number of frames plus one, written last: 0 means the
+    /// handler has not finished.
+    struct Slot {
+        tid: AtomicI64,
+        done: AtomicUsize,
+        frames: [AtomicUsize; FRAMES],
+    }
+
+    struct Table {
+        next: AtomicUsize,
+        slots: Box<[Slot]>,
+    }
+
+    impl Table {
+        fn new() -> Self {
+            Self {
+                next: AtomicUsize::new(0),
+                slots: std::iter::repeat_with(|| Slot {
+                    tid: AtomicI64::new(0),
+                    done: AtomicUsize::new(0),
+                    frames: std::array::from_fn(|_| AtomicUsize::new(0)),
+                })
+                .take(SLOTS)
+                .collect(),
+            }
+        }
+
+        fn clear(&self) {
+            self.next.store(0, Ordering::SeqCst);
+            for slot in &self.slots {
+                slot.done.store(0, Ordering::SeqCst);
+            }
+        }
+
+        fn answered(&self) -> usize {
+            let claimed = self.next.load(Ordering::Acquire).min(SLOTS);
+            self.slots[..claimed]
+                .iter()
+                .filter(|slot| slot.done.load(Ordering::Acquire) != 0)
+                .count()
+        }
+    }
+
+    /// Made before the handler is installed: the handler only reads it.
+    static TABLE: OnceLock<Table> = OnceLock::new();
+
+    #[repr(C)]
+    struct DlInfo {
+        file: *const c_char,
+        base: *mut c_void,
+        symbol: *const c_char,
+        address: *mut c_void,
+    }
 
     unsafe extern "C" {
         fn signal(signal: i32, handler: usize) -> usize;
         fn syscall(number: i64, ...) -> i64;
         fn getpid() -> i32;
+        fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
+        fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
     }
     const SIGUSR2: i64 = 12;
     const SYS_GETTID: i64 = 186;
     const SYS_TGKILL: i64 = 234;
 
     extern "C" fn capture(_signal: i32) {
-        // The frames only; the symbols are resolved when the text is formatted, outside.
-        let backtrace = Backtrace::force_capture();
+        let Some(table) = TABLE.get() else { return };
+        let index = table.next.fetch_add(1, Ordering::AcqRel);
+        let Some(slot) = table.slots.get(index) else {
+            return;
+        };
+        let mut buffer = [std::ptr::null_mut::<c_void>(); FRAMES];
+        // SAFETY: `buffer` has room for `FRAMES` pointers, which is the size given.
+        let found = unsafe { backtrace(buffer.as_mut_ptr(), FRAMES as c_int) };
+        let found = usize::try_from(found).unwrap_or(0).min(FRAMES);
+        for (cell, frame) in slot.frames.iter().zip(&buffer[..found]) {
+            cell.store(*frame as usize, Ordering::Relaxed);
+        }
         // SAFETY: `gettid` takes no argument and cannot fail.
-        let tid = unsafe { syscall(SYS_GETTID) };
-        if let Ok(mut captured) = CAPTURED.try_lock() {
-            captured.push((tid, backtrace));
+        slot.tid
+            .store(unsafe { syscall(SYS_GETTID) }, Ordering::Relaxed);
+        slot.done.store(found + 1, Ordering::Release);
+    }
+
+    /// `symbol+0xoffset (module)` for a frame inside a module that exports the symbol (the C
+    /// library, the driver), `module+0xoffset` otherwise (the Rust code of this binary, which
+    /// exports none): the second form resolves with `addr2line -f -C -e <module> 0xoffset`.
+    fn describe(frame: usize) -> String {
+        let mut info = DlInfo {
+            file: std::ptr::null(),
+            base: std::ptr::null_mut(),
+            symbol: std::ptr::null(),
+            address: std::ptr::null_mut(),
+        };
+        // A return address points after the call: look the call up.
+        let call = frame.saturating_sub(1);
+        // SAFETY: `dladdr` fills `info` and gives back 0 when it finds no module; the strings it
+        // points to belong to the loaded module and are read at once.
+        if unsafe { dladdr(call as *const c_void, &mut info) } == 0 {
+            return format!("{frame:#x}");
+        }
+        let text = |pointer: *const c_char| {
+            // SAFETY: not null, and a C string of the module's, which stays loaded.
+            (!pointer.is_null()).then(|| unsafe { CStr::from_ptr(pointer) }.to_string_lossy())
+        };
+        let module = text(info.file).map_or_else(
+            || "?".to_string(),
+            |path| path.rsplit('/').next().unwrap_or("?").to_string(),
+        );
+        match text(info.symbol) {
+            Some(symbol) => format!(
+                "{symbol}+{:#x} ({module})",
+                frame.saturating_sub(info.address as usize)
+            ),
+            None => format!("{module}+{:#x}", frame.saturating_sub(info.base as usize)),
         }
     }
 
     /// Asks each of `tids` for its stack and gives what came back within `wait`, formatted.
     pub(super) fn of_threads(tids: &[i64], wait: Duration) -> Vec<(i64, String)> {
-        // SAFETY: installs a handler with the C signature `signal` expects.
+        let table = TABLE.get_or_init(Table::new);
+        table.clear();
+        // The first call may load the unwinder's library: do it here, not in a handler.
+        let mut warm = [std::ptr::null_mut::<c_void>(); 4];
+        // SAFETY: `warm` has room for the four pointers asked for.
+        unsafe { backtrace(warm.as_mut_ptr(), 4) };
+        // SAFETY: installs a handler with the C signature `signal` expects. It stays installed: a
+        // thread that answers late must not meet the default action of the signal, which ends the
+        // process.
         unsafe { signal(SIGUSR2 as i32, capture as extern "C" fn(i32) as usize) };
-        if let Ok(mut captured) = CAPTURED.lock() {
-            captured.clear();
-        }
         // SAFETY: `getpid` takes no argument and cannot fail.
         let pid = i64::from(unsafe { getpid() });
         for &tid in tids {
@@ -234,25 +361,30 @@ mod stacks {
             unsafe { syscall(SYS_TGKILL, pid, tid, SIGUSR2) };
         }
         let deadline = Instant::now() + wait;
-        loop {
-            let seen = CAPTURED.lock().map_or(0, |captured| captured.len());
-            if seen >= tids.len() || Instant::now() >= deadline {
-                break;
-            }
+        while table.answered() < tids.len() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let captured = CAPTURED
-            .lock()
-            .map(|mut captured| std::mem::take(&mut *captured))
-            .unwrap_or_default();
-        captured
-            .into_iter()
-            .map(|(tid, backtrace)| (tid, format!("{backtrace}")))
+        let claimed = table.next.load(Ordering::Acquire).min(SLOTS);
+        table.slots[..claimed]
+            .iter()
+            .filter_map(|slot| {
+                let done = slot.done.load(Ordering::Acquire);
+                (done != 0).then(|| {
+                    let frames = (0..done - 1)
+                        .map(|index| slot.frames[index].load(Ordering::Relaxed))
+                        .skip(HANDLER_FRAMES)
+                        .enumerate()
+                        .map(|(position, frame)| format!("{position:>4}: {}", describe(frame)))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (slot.tid.load(Ordering::Relaxed), frames)
+                })
+            })
             .collect()
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
 mod stacks {
     use std::time::Duration;
 
@@ -291,6 +423,12 @@ fn is_noise(line: &str) -> bool {
 /// ticks it spent over [`SAMPLE_GAP`], the routed servers' state, the container's memory events,
 /// the GPUs, and the stack of every thread that is not an idle reader of a pool.
 fn stall_report(label: &str, silent: Duration, beats: u64) -> String {
+    stall_report_of(label, silent, beats, None)
+}
+
+/// [`stall_report`], with the stacks asked of the threads whose name starts with `only` when it
+/// is given: a test signals threads it parked itself, not the ones other tests are running.
+fn stall_report_of(label: &str, silent: Duration, beats: u64, only: Option<&str>) -> String {
     let mut text = String::new();
     let mut section = |part: String| {
         eprintln!("{part}");
@@ -386,6 +524,9 @@ fn stall_report(label: &str, silent: Duration, beats: u64) -> String {
     let wanted: Vec<&ThreadRow> = after
         .iter()
         .filter(|row| {
+            if let Some(prefix) = only {
+                return row.name.starts_with(prefix);
+            }
             let pool = ["magnetar-expert", "magnetar-gguf-r", "cuda0000"]
                 .iter()
                 .find(|prefix| row.name.starts_with(**prefix));
@@ -413,9 +554,18 @@ fn stall_report(label: &str, silent: Duration, beats: u64) -> String {
         move || stacks::of_threads(&tids, Duration::from_secs(15)),
     ) {
         Ok(found) if found.is_empty() => {
-            section("stacks: no thread answered the signal".to_string());
+            section(if HAS_STACKS {
+                "stacks: no thread answered the signal".to_string()
+            } else {
+                "stacks: not captured on this platform (Linux, x86-64, glibc only)".to_string()
+            });
         }
         Ok(mut found) => {
+            section(
+                "stacks, innermost frame first: `symbol+offset (module)`, or `module+0xoffset` where \
+                 the module exports no symbol (resolve with `addr2line -f -C -e <module> 0xoffset`)"
+                    .to_string(),
+            );
             found.sort_by_key(|(tid, _)| *tid);
             for (tid, stack) in found {
                 let name = names.get(&tid).map_or("?", String::as_str);
@@ -525,7 +675,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_dump_names_the_generation_every_thread_and_the_container() {
-        let text = stall_report("question 2", Duration::from_secs(7), 3);
+        // No stack is asked of the threads other tests run: the stacks have their own test.
+        let text = stall_report_of(
+            "question 2",
+            Duration::from_secs(7),
+            3,
+            Some("no-such-thread"),
+        );
         println!("{text}");
         assert!(text.contains("STALL: no progress for 7 s while question 2 (3 steps seen)"));
         assert!(
@@ -534,7 +690,6 @@ mod tests {
         assert!(text.contains("memory.events:"));
         assert!(text.contains("GPUs (index, GPU %, memory %, MiB used, SM MHz):"));
         assert!(text.contains("routed servers: none alive"), "{text}");
-        assert!(text.contains("stack of "), "{text}");
         // The test thread running this very function is one of the rows.
         let own = std::thread::current();
         let name = own.name().unwrap_or_default();
@@ -550,5 +705,54 @@ mod tests {
             rows.iter().all(|row| "RSDTtZXIPW".contains(row.state)),
             "{rows:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_stack_of_a_parked_thread_is_captured_or_the_platform_says_it_cannot() {
+        // Threads of this test's own, parked where a signal cannot land in the allocator.
+        let (release, parked) = mpsc::channel::<()>();
+        let parked = Arc::new(std::sync::Mutex::new(parked));
+        let threads: Vec<_> = (0..2)
+            .map(|index| {
+                let parked = Arc::clone(&parked);
+                std::thread::Builder::new()
+                    .name(format!("stall-parked-{index}"))
+                    .spawn(move || {
+                        let _ = parked.lock().expect("the parked lock").recv();
+                    })
+                    .expect("a parked thread")
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let text = stall_report_of(
+            "question 2",
+            Duration::from_secs(7),
+            3,
+            Some("stall-parked"),
+        );
+        println!("{text}");
+        drop(release);
+        for thread in threads {
+            thread.join().expect("the parked thread ends");
+        }
+        if HAS_STACKS {
+            assert!(text.contains("stacks, innermost frame first"), "{text}");
+            assert!(
+                text.contains("(stall-parked-0):") || text.contains("(stall-parked-1):"),
+                "{text}"
+            );
+            // A thread asleep in a lock is in the C library's futex call, which has a name.
+            assert!(
+                text.contains("(libc.so.6)") || text.contains("futex"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("stacks: not captured on this platform"),
+                "{text}"
+            );
+            assert!(!text.contains("stack of "), "{text}");
+        }
     }
 }
