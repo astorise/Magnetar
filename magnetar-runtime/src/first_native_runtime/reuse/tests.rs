@@ -692,6 +692,222 @@ fn speculation_stops_on_eos_and_budget_like_the_loop() {
     assert_eq!(run.finish_reason, FinishReason::MaxNewTokens);
 }
 
+// -- EOS policy and cancellation inside a verified batch ----------------------
+
+/// The request with `eos` as its EOS policy.
+fn request_with_eos(
+    tokens: &[TokenId],
+    parameters: GenerationParameters,
+    eos: EosPolicy,
+    max_new: usize,
+) -> ProductionGenerationRequest {
+    ProductionGenerationRequest {
+        stop_conditions: StopConditions {
+            eos,
+            ..StopConditions::default()
+        },
+        ..request(tokens, parameters, max_new)
+    }
+}
+
+/// Streams `request`: the token ids the consumer received, the finish reason
+/// the stream reported, and the returned `generated_token_ids`.
+fn stream(
+    model: &mut ProductionLoadedModel,
+    request: ProductionGenerationRequest,
+) -> (Vec<TokenId>, Option<FinishReason>, Vec<TokenId>) {
+    let mut streamed = Vec::new();
+    let mut finished = None;
+    let generation = model
+        .generate_streaming(request, None, &mut |event| {
+            match event {
+                GenerationStreamEvent::Token { token_id, .. } => streamed.push(token_id),
+                GenerationStreamEvent::Finished { finish_reason, .. } => {
+                    finished = Some(finish_reason)
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .expect("streaming generation succeeds");
+    (
+        streamed,
+        finished,
+        generation.result.output.generated_token_ids,
+    )
+}
+
+/// Under `eos`, every route must return the generation loop's tokens and finish
+/// reason: the loop itself, prefix reuse, and speculation, each non-streaming
+/// and streaming. Returns the loop's tokens.
+fn assert_eos_policy_matches_the_loop(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+    eos: EosPolicy,
+) -> (Vec<TokenId>, FinishReason) {
+    let reference = generate_with_request(
+        model,
+        request_with_eos(tokens, GenerationParameters::greedy(), eos.clone(), 6),
+    );
+    let (expected, expected_finish) = reference;
+    let routes = [
+        ("loop", GenerationParameters::greedy()),
+        (
+            "prefix reuse",
+            GenerationParameters::greedy().with_prefix_scope(SCOPE),
+        ),
+        (
+            "speculation",
+            GenerationParameters::greedy().with_speculation(speculative(4)),
+        ),
+    ];
+    for (route, parameters) in routes {
+        let (tokens_out, finish) = generate_with_request(
+            model,
+            request_with_eos(tokens, parameters.clone(), eos.clone(), 6),
+        );
+        assert_eq!(tokens_out, expected, "{route}: returned tokens");
+        assert_eq!(finish, expected_finish, "{route}: finish reason");
+        let (streamed, finished, returned) =
+            stream(model, request_with_eos(tokens, parameters, eos.clone(), 6));
+        assert_eq!(streamed, expected, "{route}: streamed tokens");
+        assert_eq!(finished, Some(expected_finish), "{route}: streamed finish");
+        assert_eq!(
+            returned, expected,
+            "{route}: streamed run's returned tokens"
+        );
+    }
+    (expected, expected_finish)
+}
+
+/// Non-streaming generation of `request`: its tokens and finish reason.
+fn generate_with_request(
+    model: &mut ProductionLoadedModel,
+    request: ProductionGenerationRequest,
+) -> (Vec<TokenId>, FinishReason) {
+    let output = model
+        .generate(request, None)
+        .expect("generation succeeds")
+        .result
+        .output;
+    (output.generated_token_ids, output.finish_reason)
+}
+
+#[test]
+fn eos_ignored_by_policy_runs_the_loops_budget_on_every_route() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let loop_tokens = baseline(&mut model, &tokens, 6);
+    let eos = EosPolicy {
+        mode: EosMode::Ignore,
+        output: EosOutputPolicy::Exclude,
+        eos_token_ids: vec![loop_tokens[2]],
+    };
+    let (returned, finish) = assert_eos_policy_matches_the_loop(&mut model, &tokens, eos);
+    assert_eq!(returned, loop_tokens, "EOS ids are ordinary tokens");
+    assert_eq!(finish, FinishReason::MaxNewTokens);
+}
+
+#[test]
+fn eos_stop_returns_the_loops_tokens_on_every_route_with_either_output_policy() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let loop_tokens = baseline(&mut model, &tokens, 6);
+    let eos_id = loop_tokens[2];
+    for output in [EosOutputPolicy::Exclude, EosOutputPolicy::Include] {
+        let eos = EosPolicy {
+            mode: EosMode::Stop,
+            output,
+            eos_token_ids: vec![eos_id],
+        };
+        let (returned, finish) = assert_eos_policy_matches_the_loop(&mut model, &tokens, eos);
+        assert_eq!(returned, loop_tokens[..3], "{output:?}");
+        assert_eq!(finish, FinishReason::EosToken, "{output:?}");
+    }
+}
+
+#[test]
+fn a_consumer_break_inside_a_verified_batch_returns_only_the_delivered_tokens() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &tokens, 6);
+    // Correct drafts: the first verification accepts the whole batch at once.
+    let truth = expected.clone();
+    let prompt_len = tokens.len();
+    let mut correct = |history: &[TokenId], k: usize| {
+        let emitted = history.len() - prompt_len;
+        truth[emitted..].iter().take(k).copied().collect::<Vec<_>>()
+    };
+    // The consumer stops after three tokens: the prefill's token, then the
+    // second and third of a five-token batch.
+    let mut seen = Vec::new();
+    let run = model
+        .generate_tokens_by_steps(
+            &tokens,
+            6,
+            None,
+            &speculative(4),
+            &[],
+            &mut correct,
+            &mut |_| false,
+            &mut |token| {
+                seen.push(token);
+                if seen.len() == 3 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        )
+        .expect("speculative generation runs");
+    assert_eq!(seen, expected[..3]);
+    assert_eq!(run.tokens, seen, "returned tokens are the delivered ones");
+    assert_eq!(run.finish_reason, FinishReason::Cancelled);
+    let stats = run.speculation.expect("stats");
+    assert_eq!(stats.generated_tokens, 3, "{stats:?}");
+    assert!(stats.accepted_tokens >= 2, "{stats:?}");
+}
+
+#[test]
+fn a_streaming_break_at_any_position_returns_exactly_the_streamed_tokens() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abababab");
+    let expected = baseline(&mut model, &tokens, 6);
+    for stop_after in 1..=5 {
+        let mut streamed = Vec::new();
+        let generation = model
+            .generate_streaming(
+                request(
+                    &tokens,
+                    GenerationParameters::greedy().with_speculation(speculative(4)),
+                    6,
+                ),
+                None,
+                &mut |event| {
+                    if let GenerationStreamEvent::Token { token_id, .. } = event {
+                        streamed.push(token_id);
+                        if streamed.len() == stop_after {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .expect("streaming generation succeeds");
+        let output = &generation.result.output;
+        assert_eq!(streamed, expected[..stop_after], "break after {stop_after}");
+        assert_eq!(
+            output.generated_token_ids, streamed,
+            "break after {stop_after}"
+        );
+        assert_eq!(output.finish_reason, FinishReason::Cancelled);
+        let speculation = output.usage.speculation.expect("stats");
+        assert_eq!(
+            speculation.generated_tokens, stop_after as u64,
+            "break after {stop_after}"
+        );
+    }
+}
+
 #[test]
 fn prefilled_target_hands_back_its_first_token_only_for_its_prompt() {
     let mut model = loaded_model();

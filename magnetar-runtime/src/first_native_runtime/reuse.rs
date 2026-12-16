@@ -163,6 +163,30 @@ fn speculation_failed(error: SpeculationError) -> InferenceApiError {
     }
 }
 
+/// Hands `token` to the consumer and records it in `delivered`, the tokens the
+/// run returns. Returns the finish reason when delivery ends the run, checked
+/// in the generation loop's order: the consumer breaks, then the budget is
+/// spent, then `token` is a stop token. `eos` is empty when EOS is ignored.
+fn deliver_token(
+    token: TokenId,
+    delivered: &mut Vec<TokenId>,
+    max_new_tokens: usize,
+    eos: &[TokenId],
+    on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
+) -> Option<FinishReason> {
+    delivered.push(token);
+    if on_token(token).is_break() {
+        return Some(FinishReason::Cancelled);
+    }
+    if delivered.len() >= max_new_tokens {
+        return Some(FinishReason::MaxNewTokens);
+    }
+    if eos.contains(&token) {
+        return Some(FinishReason::EosToken);
+    }
+    None
+}
+
 impl ProductionLoadedModel {
     /// Registers `tokens` as a shareable prefix under `scope` and `adapter_set`
     /// (`reuse-compatible-prefixes-in-batches`). The prefix is prefilled and its
@@ -416,15 +440,10 @@ impl ProductionLoadedModel {
         let mut generated = Vec::new();
         let mut token = first;
         let finish_reason = loop {
-            if eos.contains(&token) {
-                break FinishReason::EosToken;
-            }
-            generated.push(token);
-            if on_token(token).is_break() {
-                break FinishReason::Cancelled;
-            }
-            if generated.len() >= max_new_tokens {
-                break FinishReason::MaxNewTokens;
+            if let Some(reason) =
+                deliver_token(token, &mut generated, max_new_tokens, eos, on_token)
+            {
+                break reason;
             }
             if should_cancel(generated.len()) {
                 break FinishReason::Cancelled;
@@ -457,12 +476,16 @@ impl ProductionLoadedModel {
         on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
     ) -> Result<StepGeneration, InferenceApiError> {
         let greedy = GenerationParameters::greedy();
+        // The session applies no stop condition of its own: it emits every
+        // verified token, and the stop tokens are applied below to the tokens
+        // actually delivered. A verified batch can run past an EOS or a
+        // cancellation, and those tokens are then neither returned nor counted.
         let mut spec = SpeculativeSession::new(
             prompt,
             speculation.clone(),
             &greedy,
             max_new_tokens,
-            eos.to_vec(),
+            Vec::new(),
         )
         .map_err(speculation_failed)?;
         let mut target = PrefilledTarget {
@@ -472,17 +495,18 @@ impl ProductionLoadedModel {
         };
         spec.prefill(&mut target).map_err(speculation_failed)?;
         let mut history = prompt.to_vec();
-        let mut cancelled = false;
+        let mut delivered: Vec<TokenId> = Vec::new();
+        let mut stopped: Option<FinishReason> = None;
         for &token in spec.generated() {
             history.push(token);
-            if on_token(token).is_break() {
-                cancelled = true;
+            stopped = deliver_token(token, &mut delivered, max_new_tokens, eos, on_token);
+            if stopped.is_some() {
                 break;
             }
         }
-        while !cancelled && spec.finish_reason().is_none() {
-            if should_cancel(spec.generated().len()) {
-                cancelled = true;
+        while stopped.is_none() && spec.finish_reason().is_none() {
+            if should_cancel(delivered.len()) {
+                stopped = Some(FinishReason::Cancelled);
                 break;
             }
             let drafts = propose(&history, spec.draft_length());
@@ -491,20 +515,21 @@ impl ProductionLoadedModel {
                 .map_err(speculation_failed)?;
             for token in report.emitted {
                 history.push(token);
-                if on_token(token).is_break() {
-                    cancelled = true;
+                stopped = deliver_token(token, &mut delivered, max_new_tokens, eos, on_token);
+                if stopped.is_some() {
                     break;
                 }
             }
         }
-        let stats = spec.stats();
-        let finish_reason = if cancelled {
-            FinishReason::Cancelled
-        } else {
-            spec.finish_reason().unwrap_or(FinishReason::MaxNewTokens)
-        };
+        let finish_reason = stopped
+            .or(spec.finish_reason())
+            .unwrap_or(FinishReason::MaxNewTokens);
+        // Verification counters stay as the session kept them; the generated
+        // count is the delivered one, so usage matches the returned tokens.
+        let mut stats = spec.stats();
+        stats.generated_tokens = delivered.len() as u64;
         Ok(StepGeneration {
-            tokens: spec.generated().to_vec(),
+            tokens: delivered,
             finish_reason,
             speculation: Some(stats),
         })
@@ -545,11 +570,13 @@ impl ProductionLoadedModel {
         let prepared = self.prepare_generation(request, chat_formatter)?;
         // Borrowed from the prepared request: nothing is copied per request.
         let prompt = &prepared.generation_request.input_token_ids;
-        let eos = &prepared
-            .generation_request
-            .stop_conditions
-            .eos
-            .eos_token_ids;
+        // The generation loop stops on an EOS token only under `EosMode::Stop`;
+        // under `Ignore` the EOS ids are ordinary tokens.
+        let eos_policy = &prepared.generation_request.stop_conditions.eos;
+        let eos: &[TokenId] = match eos_policy.mode {
+            EosMode::Stop => &eos_policy.eos_token_ids,
+            EosMode::Ignore => &[],
+        };
         let max_new_tokens = prepared.generation_request.max_new_tokens;
         let deadline = prepared
             .max_generation_millis
