@@ -1,4 +1,4 @@
-Status: **Proposed (RFC lot 4).** Tasks 1.1, 1.2, 2.1 to 2.3 and 4.3 are implemented and tested (`magnetar-kernel`: `accelerator_package`, `compiled_graph`; `docs/architecture/kernel-artifact-sources.md`), off every execution path. The rest is open, each with its reason below. Requires lots 0 to 2. Each Provider row is gated on its own change.
+Status: **Proposed (RFC lot 4).** Tasks 1.1, 1.2, 2.1 to 2.3 and 4.3 are implemented and tested (`magnetar-kernel`: `accelerator_package`, `compiled_graph`; `docs/architecture/compiled-graph-artifacts.md`), off every execution path. The rest is open, each with its reason below. Requires lots 0 to 2. Each Provider row is gated on its own change.
 
 ## 1. Envelope
 
@@ -38,6 +38,6 @@ Status: **Proposed (RFC lot 4).** Tasks 1.1, 1.2, 2.1 to 2.3 and 4.3 are impleme
   - Open: Linux is covered by this pass (fmt, clippy, layering, wasm32, workspace tests). Windows and macOS need runners this pass does not have.
 - [ ] 4.2 `docs/architecture/accelerator-support-matrix.md`, with every cell at its evidenced status. Updated only with recorded runs.
   - Open: the matrix may only record evidenced runs, and none exists for these Providers yet.
-- [x] 4.3 `docs/architecture/kernel-artifact-sources.md`: envelopes, kinds, compiled graphs, substitution.
+- [x] 4.3 `docs/architecture/compiled-graph-artifacts.md`: envelopes, kinds, compiled graphs, substitution.
 - [ ] 4.4 RFC questions 7 and 8: answer 7 recorded (design D6), 8 referred to G04.
   - Open: outside this pass. The RFC table in `docs/rfcs/README.md` already records answers 7 and 8, referring to design D6 and G04.

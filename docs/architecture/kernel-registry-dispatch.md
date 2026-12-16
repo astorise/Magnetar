@@ -5,6 +5,10 @@ advertisements. Providers may advertise Kernels, and Runtime test fixtures may
 seed Kernels for contract tests. Clients and Components do not register Kernels
 directly.
 
+Kernel bytes reach the registry through Kernel Artifact Sources, trust and
+permission, as described in
+[Kernel Artifact Sources And Execution Trust](kernel-artifact-sources.md).
+
 Kernel Registry is separate from the Kernel Contract. The Kernel Contract
 defines portable metadata, validation, invocation, result, conformance, and
 error structures. Kernel Registry owns admission, indexing, invalidation,

@@ -360,6 +360,12 @@ Comparer **prefill et decode séparément** ; inclure plusieurs tailles de conte
 8. **Intel :** véritable Provider OpenVINO séparé d'un backend Level Zero, ou une stratégie NPU unifiée clairement délimitée ?
 9. **Benchmarks :** charge de référence et seuils de gain pour autoriser automatiquement une promotion ?
 
+### Suivi lot 0 : réponses implémentées
+
+- **Q1 (granularité) :** un bundle par liaison sémantique logique, avec plusieurs variantes compilées. Des sémantiques distinctes donnent des bundles distincts. Voir `docs/architecture/kernel-artifact-sources.md`.
+- **Q3 (association aux Components de modèle) :** aucune association dans le WIT du modèle. Le Runtime résout les bundles depuis un catalogue indépendant, par politique.
+- **Q4 (politique de confiance) :** signature décentralisée, autorisation centralisée des clés publiques par l'opérateur, aucune clé privée dans le Runtime ni dans un Component, aucune confiance conférée par le Component qui sert les bundles, révocation locale partagée avec le fichier de confiance des Components et des Modèles, permission d'exécution par Provider et par format, refusée par défaut.
+
 ## 15. Décision recommandée
 
 **GO pour une preuve de faisabilité progressive**, pas pour l'activation immédiate de code natif arbitraire livré par WASM.

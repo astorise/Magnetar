@@ -1,139 +1,136 @@
-# Kernel Artifact Sources: envelopes, kinds, compiled graphs and substitution
+# Kernel Artifact Sources And Execution Trust
 
-Status: **contract and fixture level.** The types, parsing and matching are
-implemented in `magnetar-kernel` (`accelerator_package`, `compiled_graph`) and
-are off by default. No Provider prepares a compiled graph yet, no plan is
-dispatched to one, and no cell of the support matrix is hardware-qualified by
-this document. Its source change is
-`openspec/changes/prepare-compiled-graph-artifacts`.
+Status: lot 0 of the [accelerator packages RFC](../rfcs/accelerator-packages-2026-11-23.md),
+implemented by
+[`define-kernel-artifact-sources`](../../openspec/changes/define-kernel-artifact-sources/proposal.md).
+The contracts are in `magnetar-kernel`: `kernel_artifact_source`,
+`kernel_execution_trust` and `kernel_delivery_lifecycle`. Nothing loads an
+external kernel yet. That is lot 1.
 
-## 1. Two units of replacement
+## Vocabulary
 
-A Kernel Exchange Bundle (manifest v1) describes one artifact. An **Accelerator
-Package envelope** (`magnetar:accelerator-package@1`) groups the variants of one
-semantic Operator across Providers and kinds. Manifest v1 does not change: an
-envelope only refers to bundles or blobs by digest.
+- **Kernel Exchange Bundle**: a manifest v1 (`kernel.manifest.json`) with its
+  blobs, packed as an archive. Defined by `kernel_artifact_manifest`.
+- **Kernel Artifact Source**: where bundle bytes come from. Four kinds:
+  `ComponentServed`, `LocalPath`, `OciLocator`, `Cache`
+  (`KernelArtifactSourceKind`). A source describes bundles and serves chunked
+  reads. It never grants trust.
+- **`kernel-package` Component role**: a Component that acts only as a Kernel
+  Artifact Source. It exports bytes, imports nothing, selects no Provider or
+  Device, and registers nothing. Its WIT world is lot 2.
+- **Accelerator artifact kinds**: `OperatorKernel`, `FusedKernel` and
+  `CompiledGraph`. Only the names are reserved here. `CompiledGraph` is
+  specified in lot 4.
 
-```json
-{
-  "schema": "magnetar:accelerator-package@1",
-  "name": "optimized-attention",
-  "version": "1.0.0",
-  "semantic_binding": { "operator": "magnetar:operator/attention", "version": 1 },
-  "variants": [
-    { "id": "cpu-avx512", "kind": "operator-kernel", "provider": "cpu-native",
-      "format": "magnetar:cpu-elf@1", "requirements": { "features": ["avx512f"] },
-      "bundle": "sha256:<manifest-digest>" },
-    { "id": "npu-graph", "kind": "compiled-graph", "provider": "intel-npu",
-      "format": "openvino:compiled-model", "blob": "sha256:<blob-digest>",
-      "binding": { "...": "see section 4" } }
-  ]
-}
+## Four identities
+
+| Identity | Definition | Used for |
+| --- | --- | --- |
+| Manifest digest | sha256 of the canonical manifest bytes (`KernelManifestV1::digest`) | the signed value; pins and revocations |
+| Blob digest | sha256 of one blob (`KernelBlobDigest`) | integrity of each blob |
+| Bundle identity | `KernelBundleIdentity`: the manifest digest plus the blob digests it references | trust, cache, registry and audit keys |
+| Transport digest | sha256 of one packaging as transported (`KernelTransportDigest`) | audit only; a pin the deployment may set |
+
+A repacked bundle keeps its identity: the identity is derived from the
+manifest alone. A transport digest never grants trust and never selects a
+cache entry.
+
+## Bounded source reads
+
+The gateway drives the read loop (`read_bounded_bundle`), not the source. The
+policy is `SourceReadLimits`:
+
+- every request is at most `chunk_bytes`, and a chunk longer than requested is
+  rejected before any of its bytes are kept;
+- the cumulative quota `max_total_bytes` is enforced whatever the descriptor
+  declares: after the quota, one probe byte is requested, and any byte fails;
+- `max_chunks` bounds the number of chunks;
+- `deadline_ticks`, measured on a caller-supplied clock, cancels the read;
+- the bytes must total the declared size. The declared size is a claim;
+- the transport digest is computed progressively, and checked against a
+  pinned value when the descriptor carries one.
+
+`stage_bounded_bundle` runs the read on an ingestion transaction (`Created` to
+`Staged`, cancelled on failure). The staged bytes then go to the existing
+ingestion validation, which is unchanged.
+
+`LocalPath` and `OciLocator` sources are reached only if
+`ArtifactSourceAuthority` authorizes their locator (`authorize_source_locator`).
+A `ComponentServed` source needs no locator authority: the deployment loaded the
+Component. A locator a manifest names on its own authority is never followed.
+
+## Trust versus execution permission
+
+These are two decisions.
+
+**Trust** answers whether the bytes were published by someone the operator
+trusts (`KernelTrustStore::evaluate`). It verifies an Ed25519 signature over
+the manifest digest string (`sha256:<hex>`) with the verifier Components and
+Models use (`magnetar_core::artifact_signature`). The outcomes are `Trusted`,
+`Untrusted`, `Revoked` and `Invalid`.
+
+- The key must be in the operator's `trusted_publisher_keys`. A valid signature
+  under any other key is `Untrusted`. A Component's own key gains nothing.
+- A revoked digest or a revoked key is `Revoked`.
+- Envelope metadata (`KernelSignatureEnvelope`) is not an input. Its
+  `signature_material` is a digest-typed field, so it cannot carry a 64-byte
+  Ed25519 signature. A verified signature is carried as a `SignatureRecord`.
+- A pinned manifest digest is `Trusted` without a publisher. It is for
+  development, and it never matches an execution permission.
+- Unsigned bundles are `Untrusted` under the production policy.
+
+**Execution permission** answers whether a Provider may execute a format from a
+publisher on this deployment (`KernelExecutionPolicy`). It is denied by default.
+A permission is one `(provider, artifact format, publisher)` triple. Trust,
+qualification and a Component's signature never add one.
+
+`preparation_eligibility` checks, in order: not revoked or quarantined, trusted,
+permitted, qualified, target compatible. The first failing condition is the
+refusal.
+
+### Trust-store document
+
+Kernels read the same trust-store document as Components and Models
+(`KernelTrustStore::from_trust_store_document`, owner decision C4). They use its
+`trusted_publisher_keys`, `revoked_digests` and `revoked_keys`, and ignore the
+rest. The document keeps its current schema name, `magnetar-component-trust`.
+There is one revocation mechanism.
+
+### Signing and authorization
+
+Signing is decentralized: each publisher signs its bundles with its own key,
+outside the Runtime. Authorization is centralized: the operator lists the public
+keys the Runtime accepts. No private key reaches the Runtime or a Component, and
+no WIT contract carries key material or a signing operation. A test scans the
+Runtime WIT files for these.
+
+## Delivery lifecycle
+
+`KernelDeliveryRecord` moves one bundle, for one Provider, through
+`KernelDeliveryStage`:
+
+```text
+discovered -> staged -> accepted -> qualified -> prepared -> benchmarked
+           -> ready -> active -> draining -> retired
+                                  active -> rolled-back
+           staged -> quarantined | rejected      (terminal)
 ```
 
-Parsing follows manifest v1's order: byte-size limit, then the duplicate-key
-and nesting scan, then the JSON value, then the fields. A duplicate key, an
-unknown field or an unknown kind is refused before any reference is resolved.
-The digest is taken over the canonical bytes (sorted keys, compact form), so
-key order and whitespace do not change it.
+Each transition needs one authority (`required_authority`): the gateway stages;
+the ingestion policy accepts, quarantines or rejects; qualification qualifies;
+the Provider prepares; the benchmark profile benchmarks; the registry makes a
+candidate ready, drains and retires; promotion activates and rolls back.
 
-## 2. Kinds are not interchangeable
+A later stage that skips one on the main path is refused, and the error names
+the missing stage. Staging does not imply preparation, and preparation does not
+imply activation. The record is derived: `stage_from_ingestion` maps ingestion
+state onto it, and the authoritative state stays in ingestion and the registry.
 
-| Kind | Reference | Eligible for |
-| --- | --- | --- |
-| `operator-kernel` | `bundle` (manifest digest) | kernel selection, for one Operator |
-| `fused-kernel` | `bundle` (manifest digest) | kernel selection, for a fused Operator list |
-| `compiled-graph` | `blob` plus `binding` | segment or instance substitution only |
+## Non-goals
 
-- A `compiled-graph` variant is never registered as an operator candidate:
-  resolution refuses it with `NotAnOperatorKernel`.
-- An operator variant is never substituted for a graph segment.
-- A reference that does not match its kind (a `bundle` on a compiled graph, a
-  `blob` or `binding` on an operator) is refused.
-
-## 3. The envelope grants nothing
-
-Each operator variant resolves to its bundle by manifest digest. The bundle must
-already have passed the lot 0 to 2 pipeline. The variant then takes **that
-bundle's own trust decision**, unchanged, under the production policy: trusted
-only when the bundle's own signature verifies. Consequences:
-
-- A verified envelope signature over an unsigned bundle yields an untrusted
-  variant.
-- Other variants of the same envelope are evaluated independently.
-- A variant whose bundle is absent is refused (`BundleNotResolved`), never
-  guessed.
-- A variant whose bundle does not declare the envelope's Operator as its
-  primary Operator is refused (`SemanticBindingMismatch`). A `fused-kernel` must
-  bind more than one Operator; an `operator-kernel` exactly one.
-
-`requirements` and `provider` feed eligibility in the registry. They never
-decide trust, qualification or selection.
-
-## 4. Compiled graph binding
-
-A compiled graph variant declares everything below. A variant missing any part
-of it is ineligible for every Model Instance.
-
-| Field | Meaning |
-| --- | --- |
-| `granularity` | `segment`: replaces a contiguous region of a prepared graph. `instance`: replaces every graph of one Model Instance. |
-| `segment` | Required for `segment` and forbidden for `instance`. See below. |
-| `model` | `artifact` (a Model Artifact digest) or `weights` (digest per tensor name). |
-| `toolchain` | Exact `sdk`, `compiler`, `driver`, `runtime`. Empty values are refused. |
-| `accelerator` | `vendor` and `generation`. |
-| `memory` | `device_bytes` and `host_bytes`, admitted before preparation. |
-
-A **segment signature** holds the fusion-pass version, the operators in graph
-order (namespace, name, version, `fused` flag and attributes), and the input and
-output boundary tensors (shape and dtype, contiguous).
-
-- **Fusion passes (C6).** The signature records `FUSION_PASSES_VERSION` from
-  `magnetar-graph`. A different version makes the graph ineligible. A change to
-  what a fusion pass emits must bump that constant.
-- **Closed fused names (C10).** A fused node name is accepted only from the
-  Runtime's list, `FUSED_NODE_NAMES`. A name on that list must be marked
-  `fused`, and a `fused` name must be on it.
-
-## 5. Substitution is exact
-
-**Segment.** The Runtime walks the prepared graph in topological order. A
-window substitutes only if its operators and attributes equal the signature in
-sequence, and its boundary tensors equal the signature's inputs and outputs in
-order. Model binding is checked against the Model Instance, and the Provider's
-report of toolchain and accelerator must equal the declared values field by
-field.
-
-**Instance.** The Model Artifact digest must equal the instance's, or each bound
-weight digest must equal the instance's weight digest of the same name.
-
-**Memory.** Declared memory is admitted with the Memory Manager before the
-Provider prepares the graph. After preparation the Provider's reported usage is
-reconciled with the declaration. Reporting more than was declared fails the
-preparation, and the plan keeps its operator kernels.
-
-Every mismatch is a structured incompatibility:
-
-| Situation | Result |
-| --- | --- |
-| Weight digest differs | `WeightDigestMismatch`; the plan keeps its operator kernels |
-| Driver or other toolchain field differs | `ToolchainMismatch`; ineligible on that Device |
-| Accelerator generation differs | `AcceleratorMismatch` |
-| Fusion-pass version differs | `FusionPassesVersion` |
-| Region differs in operator, attribute or boundary | `NoMatchingSegment`; never a partial match |
-| Reported memory above declaration | `UnderDeclaredMemory`; preparation fails |
-| Device or host admission fails | `AdmissionRefused` |
-| Unknown fused name, or missing field | refused at parse or validation |
-
-No approximate or fuzzy substitution exists. A compiled graph that does not
-match runs nowhere.
-
-## 6. Still open
-
-- Swap through new instances and plan revisions (tasks 2.4 and the swap part of
-  2.5) is not implemented. It depends on the lot 2 generation leases.
-- Provider preparation of real compiled graphs is gated on each Provider's own
-  change: WGPU, ROCm, Metal, Intel NPU and QNN, and IREE as a producer. See
-  `openspec/changes/prepare-compiled-graph-artifacts/tasks.md`.
-- Cross-platform checks (Windows, macOS) and the evidence-backed support matrix
-  (`docs/architecture/accelerator-support-matrix.md`) need recorded runs.
+- Executing an external kernel (lot 1), the `kernel-package` WIT world and
+  generation hot swap (lot 2), a CPU native ABI (lot 3), compiled graphs
+  (lot 4), publication (lot 5).
+- Online revocation checks, key distribution, or a Tachyon dependency.
+- Treating a digest, a signature or a passing test as proof that native code is
+  harmless. The execution permission is a deployment decision.
