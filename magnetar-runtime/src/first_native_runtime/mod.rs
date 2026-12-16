@@ -103,6 +103,11 @@ mod production_encoder;
 mod recurrent_state;
 mod row_gather;
 mod segments;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+// No production caller yet: the step API and serving executor are reached
+// from the unit tests only, so the non-test build allows dead code here.
+#[allow(dead_code)]
+mod session_steps;
 mod weights;
 
 pub use chat_session::*;
