@@ -933,7 +933,8 @@ fn restore_binds_snapshot_into_a_fresh_cache_and_reads_back_bit_exact() {
     assert_eq!(restored.layout.position_start, 0);
     assert_eq!(restored.layout.position_end_exclusive, 3);
     assert_eq!(restored.layer_resources.len(), 2);
-    assert!(restored.residency.memory_allocation.is_some());
+    // The cache-wide reservation was transferred to the per-layer admissions.
+    assert!(restored.residency.memory_allocation.is_none());
 
     // Committed rows match the source byte for byte; rows past them are zero.
     let source_cache = kv_cache(&source, 1.0);
@@ -1135,4 +1136,105 @@ fn single_use_snapshot_restores_once_and_replay_publishes_nothing() {
     );
     assert_eq!(kv.caches().count(), 1);
     assert_eq!(store.consumed_envelope_count(), 1);
+}
+
+/// Sum of the bytes of every live (active) MemoryManager allocation.
+fn live_bytes(memory: &MemoryManager) -> u64 {
+    memory
+        .allocations()
+        .filter(|allocation| allocation.state == crate::memory::MemoryAllocationState::Active)
+        .map(|allocation| allocation.request.size_bytes)
+        .sum()
+}
+
+#[test]
+fn restore_at_exact_budget_charges_the_kv_size_once() {
+    let source = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let captured = captured_from(&source);
+    let bytes = encode_envelope(&captured, &limits()).unwrap();
+    let side = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let template = fresh_template("tok-1");
+    let kv_bytes = template.layout.estimated_storage_bytes().unwrap();
+
+    // The budget holds the restored KV exactly once, and not twice.
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(crate::MemoryManagerConfig {
+        max_runtime_bytes: Some(kv_bytes),
+        ..crate::MemoryManagerConfig::default()
+    });
+    let mut store = InferenceStateStore::new(1 << 20);
+    let id = store
+        .import_bound(
+            session("exact"),
+            &bytes,
+            &limits(),
+            &destination(0),
+            template,
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &side,
+            },
+        )
+        .expect("a budget that holds the restored KV once must admit the restore");
+
+    // Live usage after success is the KV size, charged once.
+    assert_eq!(live_bytes(&memory), kv_bytes);
+    let restored = kv.cache(&id).unwrap();
+    assert_eq!(restored.layer_resources.len(), 2);
+    for binding in restored.layer_resources.values() {
+        assert!(memory.is_live_allocation(binding.k_allocation));
+        assert!(memory.is_live_allocation(binding.v_allocation));
+    }
+
+    // Releasing the restored cache returns every byte it charged.
+    let layer_allocations: Vec<_> = restored
+        .layer_resources
+        .values()
+        .flat_map(|binding| [binding.k_allocation, binding.v_allocation])
+        .collect();
+    kv.release(&id).unwrap();
+    kv.forget_released(&id).unwrap();
+    for allocation in layer_allocations {
+        memory.release(allocation).unwrap();
+    }
+    assert_eq!(live_bytes(&memory), 0);
+}
+
+#[test]
+fn restore_below_kv_size_is_refused_with_nothing_reserved() {
+    let source = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let captured = captured_from(&source);
+    let bytes = encode_envelope(&captured, &limits()).unwrap();
+    let side = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let template = fresh_template("tok-1");
+    let kv_bytes = template.layout.estimated_storage_bytes().unwrap();
+
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(crate::MemoryManagerConfig {
+        max_runtime_bytes: Some(kv_bytes - 1),
+        ..crate::MemoryManagerConfig::default()
+    });
+    let mut store = InferenceStateStore::new(1 << 20);
+    assert_eq!(
+        store.import_bound(
+            session("short"),
+            &bytes,
+            &limits(),
+            &destination(0),
+            template,
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &side,
+            },
+        ),
+        Err(InferenceStateError::QuotaExceeded { field: "kv_cache" })
+    );
+    assert_eq!(kv.caches().count(), 0);
+    assert_eq!(live_bytes(&memory), 0);
+    assert_eq!(memory.allocations().count(), 0);
+    assert!(store.state(&session("short")).is_none());
+    assert_eq!(store.reserved_bytes(), 0);
+    assert_eq!(store.consumed_envelope_count(), 0);
 }

@@ -1223,6 +1223,25 @@ fn bind_layers(
         .map_err(cache_admission_error)?;
     kv.prefill_completed(id, envelope.position.committed_tokens)
         .map_err(cache_admission_error)?;
+    // The cache-wide reservation covers the same K/V bytes that the per-layer
+    // admissions below charge. Transfer the charge to those admissions by
+    // releasing the aggregate first, so the bytes are counted once. A failure
+    // past this point releases the per-layer admissions, and the cache itself
+    // is discarded by the caller's rollback.
+    let aggregate = kv
+        .cache(id)
+        .map_err(cache_admission_error)?
+        .residency
+        .memory_allocation;
+    if let Some(aggregate) = aggregate {
+        memory
+            .release(aggregate)
+            .map_err(|_| InferenceStateError::Binding { field: "kv_cache" })?;
+        kv.cache_mut(id)
+            .map_err(cache_admission_error)?
+            .residency
+            .memory_allocation = None;
+    }
     let capacity = u64::from(
         kv.cache(id)
             .map_err(cache_admission_error)?
