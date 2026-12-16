@@ -37,8 +37,11 @@
 //! `MAGNETAR_QWEN4EXP_MAX_TOKENS` (default 8) and `MAGNETAR_QWEN4EXP_REPORT`
 //! (a Markdown file the report is written to) tune it, and
 //! `MAGNETAR_QWEN4EXP_SCALING_THREADS` adds the thread-scaling runs.
+//! `MAGNETAR_QWEN4EXP_STALL_SECONDS` ends a generation that makes no progress
+//! for that long, after printing what every thread was doing (`stall_watch.rs`).
 
 use crate::mapped_tables::{MappedTables, TableUse};
+use crate::stall_watch::StallWatch;
 use magnetar_loader_gguf::{GgufIngestor, GgufTokenizer};
 use magnetar_provider_cpu::native::{CpuProfile, NativeCpuExecutor, NativeCpuProvider};
 use magnetar_runtime::model::ModelTrustStore;
@@ -198,6 +201,12 @@ fn generate_with(
         max_new_tokens: Some(max_tokens),
         max_generation_millis: None,
     };
+    // `MAGNETAR_QWEN4EXP_STALL_SECONDS` arms a watch that dumps what the
+    // process is doing, and ends it, when a step's logits do not arrive.
+    let stall_watch = StallWatch::arm(format!(
+        "generating a prompt of {} bytes, up to {max_tokens} tokens",
+        prompt.len()
+    ));
     clock.set(Instant::now());
     let outcome = model
         .generate_streaming_with_logits(
@@ -205,6 +214,9 @@ fn generate_with(
             None,
             &mut |_| ControlFlow::Continue(()),
             &mut |logits| {
+                if let Some(watch) = &stall_watch {
+                    watch.beat();
+                }
                 let seconds = clock.get().elapsed().as_secs_f64();
                 let now = (
                     experts.bytes_read.load(Ordering::Relaxed),
