@@ -262,6 +262,58 @@ impl ProductionLoadedModel {
         self.prefix_store.misses
     }
 
+    /// The boundary of the longest registered prefix of `prompt` under `key`,
+    /// when one is a strict prefix of it. A pure lookup: no KV is touched and no
+    /// counter moves. Serving admission reads it to credit the loop before the
+    /// session is bound (`bind_serving_prefix`).
+    pub(crate) fn serving_prefix_boundary(&self, key: &str, prompt: &[TokenId]) -> Option<usize> {
+        self.prefix_store
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.key == key
+                    && entry.tokens.len() < prompt.len()
+                    && prompt.starts_with(&entry.tokens)
+            })
+            .map(|entry| entry.tokens.len())
+            .max()
+    }
+
+    /// Binds the registered prefix of `prompt` under `key` that ends at
+    /// `boundary` into `session`, for serving admission. `Ok(true)` is a hit:
+    /// the prefix's rows are bound and the session's staged row count is at
+    /// `boundary`. `Ok(false)` is a safe miss, counted, and nothing changed.
+    pub(crate) fn bind_serving_prefix(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        prompt: &[TokenId],
+        key: &str,
+        boundary: usize,
+    ) -> Result<bool, InferenceApiError> {
+        let index = self.prefix_store.entries.iter().position(|entry| {
+            entry.key == key && entry.tokens.len() == boundary && prompt.starts_with(&entry.tokens)
+        });
+        let Some(index) = index else {
+            self.prefix_store.misses += 1;
+            return Ok(false);
+        };
+        // Taken out for the call, as `reuse_registered_prefix` does, and
+        // reinserted at the most recent end whatever the outcome.
+        let entry = self.prefix_store.entries.remove(index);
+        let outcome = self.bind_shared_prefix(session, &entry.session, boundary);
+        self.prefix_store.entries.push(entry);
+        match outcome? {
+            None => {
+                self.prefix_store.hits += 1;
+                Ok(true)
+            }
+            Some(_) => {
+                self.prefix_store.misses += 1;
+                Ok(false)
+            }
+        }
+    }
+
     /// Whether the whole-prompt prefill graphs of a `prompt_len` prompt carry
     /// recurrent state. The whole-prompt prefill caches them under the
     /// bucketed graph length (`prefill_graph_length`), so that is the key read.

@@ -5,6 +5,9 @@
 use super::super::production::*;
 use super::super::tests::*;
 use super::*;
+use crate::generation::EosOutputPolicy;
+use crate::speculative_generation::SpeculationSettings;
+use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, AdapterSetId};
 
 /// The production model the step API is compared against, loaded through
 /// the registered Qwen Component, as the production tests do.
@@ -1021,4 +1024,419 @@ fn partial_commit_of_a_recurrent_verify_pass_is_refused_and_keeps_the_pass() {
         .expect("full commit after the refusal");
     assert_eq!(step.committed_tokens(), expected.as_slice());
     assert_eq!(continue_greedily(&mut model, &mut step, 4), expected);
+}
+
+/// The generation loop's tokens for `prompt` under `parameters` and `stop`:
+/// the reference the serving path must reproduce for the same request.
+fn loop_tokens_under(
+    model: &mut ProductionLoadedModel,
+    prompt: &[TokenId],
+    max_new: usize,
+    parameters: GenerationParameters,
+    stop: StopConditions,
+) -> Vec<TokenId> {
+    model
+        .generate(
+            ProductionGenerationRequest {
+                prompt: PromptInput::TokenIds(prompt.to_vec()),
+                parameters,
+                stop_conditions: stop,
+                max_new_tokens: Some(max_new),
+                max_generation_millis: None,
+            },
+            None,
+        )
+        .expect("generation loop succeeds")
+        .result
+        .output
+        .generated_token_ids
+}
+
+/// The model under `precision` KV stores, with the wide-head fixture for
+/// q8_0 as the reuse tests use it.
+fn serving_kv_model(precision: KvStorePrecision, wide_heads: bool) -> ProductionLoadedModel {
+    let mut model = if wide_heads {
+        loaded_model_over(production_shaped_fixture(serving_wide_head_config()))
+    } else {
+        loaded_model()
+    };
+    model.request_kv_precisions(KvPrecisions::uniform(precision));
+    model
+}
+
+/// The serving policy the prefix tests share: chunked prefill, so the suffix
+/// really runs in several admitted chunks.
+fn prefix_serving_policy() -> ServingPolicy {
+    ServingPolicy {
+        max_step_tokens: 8,
+        max_prefill_chunk_tokens: 2,
+        max_active_sessions: 4,
+        kv_capacity_tokens: 1024,
+        stream_capacity: 8,
+        stall_budget_steps: 2,
+        aging_steps_per_level: 4,
+        prefill_time_budget_micros: None,
+        prefill_token_cost_micros: 0,
+    }
+}
+
+/// A serving spec for a session with `id` over `prompt`, greedy under the
+/// loop's default stop conditions, optionally under `scope`.
+fn spec_for(
+    id: u64,
+    prompt: &[TokenId],
+    max_new: usize,
+    scope: Option<&str>,
+) -> ServingSessionSpec {
+    let mut parameters = GenerationParameters::greedy();
+    if let Some(scope) = scope {
+        parameters = parameters.with_prefix_scope(scope);
+    }
+    ServingSessionSpec {
+        request: ServingRequest {
+            id: ServingSessionId::new(id),
+            prompt_tokens: prompt.len(),
+            max_new_tokens: max_new,
+            priority: 0,
+            deadline_step: None,
+            supports_chunked_prefill: true,
+        },
+        prompt: prompt.to_vec(),
+        parameters,
+        stop: StopConditions::default(),
+    }
+}
+
+/// Each served session stops where the loop stops under its own EOS policy:
+/// the EOS token is excluded, the tokens before it are delivered, and a
+/// session without EOS in its tokens runs its budget. Served next to a
+/// session that has no EOS, the two do not interfere.
+#[test]
+fn serving_sessions_select_and_stop_like_the_loop_under_their_own_settings() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let other = prompt_tokens(&mut model, "hey you");
+    let max_new = 4;
+    let full = loop_tokens_under(
+        &mut model,
+        &prompt,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    assert_eq!(full.len(), max_new, "reference stopped early");
+    let eos = full[1];
+    let mut stop = StopConditions::default();
+    stop.eos.eos_token_ids = vec![eos];
+    let stopped = loop_tokens_under(
+        &mut model,
+        &prompt,
+        max_new,
+        GenerationParameters::greedy(),
+        stop.clone(),
+    );
+    assert!(stopped.len() < full.len(), "the loop must stop at EOS");
+
+    let mut with_eos = spec_for(1, &prompt, max_new, None);
+    with_eos.stop = stop.clone();
+    let without = spec_for(2, &other, max_new, None);
+    let other_expected = loop_tokens_under(
+        &mut model,
+        &other,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    let served =
+        serve_on_production_model_with(&mut model, prefix_serving_policy(), &[with_eos, without])
+            .expect("serving succeeds");
+    assert_eq!(served.tokens[&ServingSessionId::new(1)], stopped);
+    assert_eq!(served.tokens[&ServingSessionId::new(2)], other_expected);
+    assert_eq!(
+        served.outcomes[&ServingSessionId::new(1)],
+        SessionOutcome::Stopped
+    );
+    assert_eq!(
+        served.outcomes[&ServingSessionId::new(2)],
+        SessionOutcome::Completed
+    );
+    assert_eq!(served.prefix, ServingPrefixReport::default());
+}
+
+/// The EOS output policy does not change the loop's tokens (the loop delivers
+/// its EOS token under either policy), so the served tokens do not change
+/// either: an Include session stops with the loop's tokens, EOS included.
+#[test]
+fn serving_eos_output_policy_matches_the_loop_under_either_policy() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let full = loop_tokens_under(
+        &mut model,
+        &prompt,
+        4,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    for output in [EosOutputPolicy::Exclude, EosOutputPolicy::Include] {
+        let mut stop = StopConditions::default();
+        stop.eos.eos_token_ids = vec![full[1]];
+        stop.eos.output = output;
+        let expected = loop_tokens_under(
+            &mut model,
+            &prompt,
+            4,
+            GenerationParameters::greedy(),
+            stop.clone(),
+        );
+        let mut spec = spec_for(1, &prompt, 4, None);
+        spec.stop = stop;
+        let served = serve_on_production_model_with(&mut model, prefix_serving_policy(), &[spec])
+            .expect("serving succeeds");
+        assert_eq!(
+            served.tokens[&ServingSessionId::new(1)],
+            expected,
+            "{output:?}"
+        );
+        assert_eq!(
+            served.outcomes[&ServingSessionId::new(1)],
+            SessionOutcome::Stopped,
+            "{output:?}"
+        );
+    }
+}
+
+/// Settings the serving path does not carry are refused before any session
+/// runs, each naming its setting.
+#[test]
+fn serving_refuses_the_settings_it_does_not_carry() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let policy = prefix_serving_policy();
+    let mut refused = |spec: ServingSessionSpec| {
+        serve_on_production_model_with(&mut model, policy, &[spec])
+            .expect_err("the setting must be refused")
+    };
+
+    let mut sampled = spec_for(1, &prompt, 2, None);
+    sampled.parameters = GenerationParameters::default();
+    assert!(matches!(
+        refused(sampled),
+        ServingError::InvalidRequest { .. }
+    ));
+
+    let mut adapter = spec_for(2, &prompt, 2, Some(SCOPE));
+    adapter.parameters = adapter.parameters.with_adapter_set(serving_adapter());
+    assert!(matches!(
+        refused(adapter),
+        ServingError::InvalidRequest { .. }
+    ));
+
+    let mut stop_token = spec_for(4, &prompt, 2, None);
+    stop_token.stop.stop_token_ids = vec![5];
+    assert!(matches!(
+        refused(stop_token),
+        ServingError::InvalidRequest { .. }
+    ));
+
+    let mut speculative = spec_for(5, &prompt, 2, None);
+    speculative.parameters = speculative
+        .parameters
+        .with_speculation(SpeculationSettings {
+            enabled: true,
+            ..SpeculationSettings::default()
+        });
+    assert!(matches!(
+        refused(speculative),
+        ServingError::InvalidRequest { .. }
+    ));
+}
+
+/// A registered prefix is bound into the batch's sessions, and the served tokens
+/// equal the loop's, with and without reuse. Under f32 the two suffixes bind
+/// the prefix rows and count as hits, with the prefix's rows avoided. Under
+/// bf16 and q8_0 the same lookups are counted safe misses, and the prefix
+/// rows are prefilled instead, with the same tokens.
+#[test]
+fn serving_prefix_reuse_matches_the_loop_and_counts_bound_rows() {
+    for (precision, wide_heads, reuses) in [
+        (KvStorePrecision::F32, false, true),
+        (KvStorePrecision::Bf16, false, false),
+        (KvStorePrecision::Q8_0, true, false),
+    ] {
+        let mut model = serving_kv_model(precision, wide_heads);
+        let full_a = prompt_tokens(&mut model, "abcdefgh");
+        let full_b = prompt_tokens(&mut model, "abcdefgz");
+        let boundary = full_a.len() - 2;
+        assert_eq!(
+            full_a[..boundary],
+            full_b[..boundary],
+            "the prompts share the prefix"
+        );
+        let max_new = 3;
+        let expected_a = uncached_token_ids(&mut model, &full_a, max_new);
+        let expected_b = uncached_token_ids(&mut model, &full_b, max_new);
+        model
+            .register_prefix(SCOPE, None, &full_a[..boundary])
+            .expect("prefix registers");
+
+        let reused = serve_on_production_model_with(
+            &mut model,
+            prefix_serving_policy(),
+            &[
+                spec_for(1, &full_a, max_new, Some(SCOPE)),
+                spec_for(2, &full_b, max_new, Some(SCOPE)),
+            ],
+        )
+        .expect("serving succeeds");
+        assert_eq!(
+            reused.tokens[&ServingSessionId::new(1)],
+            expected_a,
+            "{precision:?}"
+        );
+        assert_eq!(
+            reused.tokens[&ServingSessionId::new(2)],
+            expected_b,
+            "{precision:?}"
+        );
+        assert!(
+            reused
+                .outcomes
+                .values()
+                .all(|outcome| *outcome == SessionOutcome::Completed),
+            "{precision:?}: {:?}",
+            reused.outcomes
+        );
+
+        let plain = serve_on_production_model_with(
+            &mut model,
+            prefix_serving_policy(),
+            &[
+                spec_for(3, &full_a, max_new, None),
+                spec_for(4, &full_b, max_new, None),
+            ],
+        )
+        .expect("serving without scopes succeeds");
+        assert_eq!(
+            plain.tokens[&ServingSessionId::new(3)],
+            expected_a,
+            "{precision:?}"
+        );
+        assert_eq!(
+            plain.prefix,
+            ServingPrefixReport::default(),
+            "{precision:?}"
+        );
+
+        if reuses {
+            assert_eq!(
+                reused.prefix,
+                ServingPrefixReport {
+                    hits: 2,
+                    misses: 0,
+                    prefill_rows_avoided: 2 * boundary as u64,
+                },
+                "f32 reuse binds both sessions"
+            );
+        } else {
+            assert_eq!(
+                reused.prefix,
+                ServingPrefixReport {
+                    hits: 0,
+                    misses: 2,
+                    prefill_rows_avoided: 0,
+                },
+                "{precision:?}: a safe miss binds nothing"
+            );
+        }
+    }
+}
+
+/// Isolation: a session shares a prefix only under the same scope and an
+/// unadapted base model. A different scope, a prompt that does not start with
+/// the prefix, and an adapter set are each no credit and no bound rows, and
+/// the tokens still equal the loop's.
+#[test]
+fn serving_prefix_is_never_shared_across_scopes_prompts_or_adapters() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let unrelated = prompt_tokens(&mut model, "hey you");
+    let boundary = full.len() - 2;
+    let max_new = 2;
+    let expected_full = uncached_token_ids(&mut model, &full, max_new);
+    let expected_other = uncached_token_ids(&mut model, &unrelated, max_new);
+    model
+        .register_prefix(SCOPE, None, &full[..boundary])
+        .expect("prefix registers");
+
+    let other_scope = serve_on_production_model_with(
+        &mut model,
+        prefix_serving_policy(),
+        &[spec_for(1, &full, max_new, Some("tenant-b"))],
+    )
+    .expect("serving succeeds");
+    assert_eq!(other_scope.tokens[&ServingSessionId::new(1)], expected_full);
+    assert_eq!(other_scope.prefix, ServingPrefixReport::default());
+
+    let no_prefix = serve_on_production_model_with(
+        &mut model,
+        prefix_serving_policy(),
+        &[spec_for(2, &unrelated, max_new, Some(SCOPE))],
+    )
+    .expect("serving succeeds");
+    assert_eq!(no_prefix.tokens[&ServingSessionId::new(2)], expected_other);
+    assert_eq!(no_prefix.prefix, ServingPrefixReport::default());
+
+    let mut adapted = spec_for(3, &full, max_new, Some(SCOPE));
+    adapted.parameters = adapted.parameters.with_adapter_set(serving_adapter());
+    let error = serve_on_production_model_with(&mut model, prefix_serving_policy(), &[adapted])
+        .expect_err("adapter sessions are refused on the serving path");
+    assert!(matches!(error, ServingError::InvalidRequest { .. }));
+}
+
+/// The serving loop's admission credit and the executor's bound rows agree:
+/// a session's first chunk starts at the prefix boundary, so a hit prefills
+/// only the suffix. The loop reports the session's processed rows, and the
+/// tokens are the same.
+#[test]
+fn a_bound_prefix_credits_the_loop_with_exactly_its_rows() {
+    let mut loop_state = ContinuousServingLoop::new(prefix_serving_policy()).expect("policy");
+    let request = spec_for(7, &[1, 2, 3, 4, 5], 2, None).request;
+    loop_state
+        .submit_with_prefilled_prefix(request, 3)
+        .expect("a strict prefix is accepted");
+    let step = loop_state
+        .plan_step()
+        .expect("plans")
+        .expect("a prefill step");
+    let chunk = step.prefill.first().expect("one chunk");
+    assert_eq!(chunk.start_position, 3);
+    assert_eq!(chunk.len, 2);
+    assert!(chunk.completes_prefill);
+    assert!(
+        loop_state
+            .submit_with_prefilled_prefix(spec_for(8, &[1, 2], 1, None).request, 2)
+            .is_err(),
+        "a prefix that is the whole prompt is refused"
+    );
+}
+
+/// The wide-head configuration the q8_0 serving test runs on, as the reuse
+/// tests build it.
+fn serving_wide_head_config() -> FirstNativeModelConfig {
+    let architecture = first_native_architecture_metadata(64, 2, 2, 2, 32, 64, 258, 32);
+    let mut config = FirstNativeModelConfig::new(architecture, FirstNativeRopeConfig::standard(32));
+    config.hidden_activation = Some("silu".into());
+    config
+}
+
+/// An adapter set no session of these tests is computed under except the
+/// refused ones: the serving path must reject it, not share under it.
+fn serving_adapter() -> AdapterSetId {
+    let digest =
+        AdapterDigest::parse(format!("sha256:{}", "a".repeat(64))).expect("digest is valid");
+    AdapterSetId::from_adapters([AdapterArtifactId::new(
+        AdapterName::new("lora-a").expect("name is valid"),
+        AdapterRevision::new("r1").expect("revision is valid"),
+        digest,
+    )])
 }
