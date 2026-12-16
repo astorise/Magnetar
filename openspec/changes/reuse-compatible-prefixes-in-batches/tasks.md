@@ -7,7 +7,7 @@
 ## 2. D07 Operational compatible prefix cache
 
 - [ ] 2.1 Implement D07: Prefix reuse SHALL use versioned tokenized fingerprints including model, tokenizer, template, adapter, position, attention configuration, dtype/layout and sharing scope; Radix/Trie choices SHALL be benchmarked.
-- [ ] 2.2 Add the positive conformance case: when compatible authorized sessions reuse a sealed prefix, verify prefill work is skipped only for the validated prefix and retained KV pages remain owned.
+- [x] 2.2 Add the positive conformance case: when compatible authorized sessions reuse a sealed prefix, verify prefill work is skipped only for the validated prefix and retained KV pages remain owned.
 - [x] 2.3 Add the failure/isolation case: when tokens match but adapter, tenant scope or model identity differs, verify the lookup is a safe miss and no cross-session state is exposed.
 
 ## 3. E07 Measured prefix savings in batches
@@ -30,11 +30,12 @@
 
 Ticked: 1.3 (no WIT or portable schema change was made; none is needed by this slice), 2.3 (adapter and tenant mismatch are safe misses with no entry identity returned; covered by `prefix_cache_adapter_mismatch_is_a_safe_miss` and `prefix_cache_tenant_scope_mismatch_is_a_safe_miss_without_entry_identity`), 3.1 (avoided prefill tokens are reported per step and in a ledger separate from lookups; time is not measured, and there is no prefetch concept in this runtime), 3.3 (High or Saturated memory pressure and invalid boundaries are safe misses; covered by `prefix_reuse_under_pressure_or_invalid_boundary_is_a_safe_miss`; pressure is injected, not produced by sharing).
 
+Ticked in this pass: 2.2 (`lookup_validated_prefix_skips_only_that_prefix_and_keeps_backing_kv_owned`, batching contract test). The boundary comes from a real `Runtime::lookup_prefix_cache` over a sealed, Runtime-owned backing cache; only the validated 3-token prefix is skipped (1 token computed), the backing cache stays sealed and owned, the slot references the entry, and a miss skips nothing. Scope: scheduler and cache level. Lease retirement while the slot is in flight is not covered (4.3).
+
 Not ticked, with reasons:
 - 1.1: the initial supported profile is not recorded; it depends on the 1.2 owner decisions.
 - 1.2: needs owner decisions and access: upstream exit gates, hardware, checkpoint authorization, numeric and SLO thresholds.
 - 2.1: versioned fingerprints are not added (the existing fingerprint plus compatibility check is used), and the Radix/Trie benchmark is not done.
-- 2.2: the skip is verified at scheduler level with a hand-built validated hit. The lookup-to-batch path and KV page ownership through a sealed prefix are not exercised end to end.
 - 3.2: no end-to-end comparison against uncached generation. The generation loop in `inference_api` runs its own whole-prompt prefill and does not consume batch prefill steps, so the scheduler's skip is not on the executed path.
 - 4.1: not run across both workspaces and extension repositories. Run here: `magnetar-runtime` contract tests (211 pass), clippy on `magnetar-runtime`, layering check, rustfmt. The full `cargo test -p magnetar-runtime` could not complete because the container disk filled.
 - 4.2: no WIT change was made, and the Linux, Windows, macOS and ARM matrix was not run.

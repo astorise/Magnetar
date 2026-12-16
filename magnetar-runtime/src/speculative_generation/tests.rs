@@ -542,3 +542,73 @@ fn stochastic_first_token_follows_target_distribution() {
         );
     }
 }
+
+#[test]
+fn speculative_usage_reports_drafted_and_accepted_counts() {
+    // The copy target accepts drafts, so the counts are non-trivial.
+    let prompt = [1, 2, 3, 1, 2, 3];
+    let output = run(copy_next, &prompt, 4, 32, Vec::new());
+    let usage = output.usage(prompt.len());
+    assert_eq!(usage.prompt_tokens, prompt.len());
+    assert_eq!(usage.generated_tokens, output.generated_token_ids.len());
+    assert_eq!(usage.finish_reason, output.finish_reason);
+    assert_eq!(usage.speculation, Some(output.stats));
+    let stats = usage.speculation.unwrap();
+    assert!(stats.drafted_tokens > 0);
+    assert!(stats.accepted_tokens > 0);
+    assert!(stats.accepted_tokens <= stats.drafted_tokens);
+    // Timing is not measured here and stays unset.
+    assert_eq!(usage.prefill_duration_millis, None);
+    assert_eq!(usage.decode_duration_millis, None);
+}
+
+#[test]
+fn ordinary_usage_carries_no_speculation_stats() {
+    let usage = GenerationUsage::new(6, 4, FinishReason::MaxNewTokens);
+    assert_eq!(usage.speculation, None);
+}
+
+#[test]
+fn environment_disable_switch_turns_speculation_off_for_any_settings() {
+    let enabled = SpeculationSettings {
+        enabled: true,
+        ..SpeculationSettings::default()
+    };
+    for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+        assert!(
+            !enabled.clone().with_disable_override(Some(truthy)).enabled,
+            "{truthy:?} should disable speculation"
+        );
+    }
+    for other in ["0", "false", "", "maybe"] {
+        assert!(
+            enabled.clone().with_disable_override(Some(other)).enabled,
+            "{other:?} should leave speculation as configured"
+        );
+    }
+    assert!(enabled.clone().with_disable_override(None).enabled);
+    // A disabled configuration stays disabled whatever the switch says.
+    assert!(
+        !SpeculationSettings::default()
+            .with_disable_override(Some("0"))
+            .enabled
+    );
+}
+
+#[test]
+fn disabled_session_reports_target_only_stats_with_usage() {
+    let prompt = [1, 2, 3, 1, 2, 3];
+    let mut target = ToyTarget::new(copy_next);
+    let drafter = NgramDraftSource::new(3).unwrap();
+    let output = session(&prompt, 4, false, 16, Vec::new())
+        .run(&mut target, &drafter)
+        .unwrap();
+    assert_eq!(output.stats.drafted_tokens, 0);
+    assert_eq!(output.stats.accepted_tokens, 0);
+    assert_eq!(output.stats.target_only_steps, output.stats.steps);
+    assert_eq!(
+        output.generated_token_ids,
+        reference(copy_next, &prompt, 16, &[])
+    );
+    assert_eq!(output.usage(prompt.len()).speculation, Some(output.stats));
+}

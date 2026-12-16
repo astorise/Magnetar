@@ -17,7 +17,7 @@
 //! per-row probability vectors, but [`SpeculativeSession`] only speculates
 //! greedy requests.
 
-use crate::{FinishReason, GenerationParameters, TokenId};
+use crate::{FinishReason, GenerationParameters, GenerationUsage, TokenId};
 use std::{error::Error, fmt};
 
 /// Largest draft length accepted by validation. A verification step carries
@@ -36,6 +36,11 @@ pub enum DraftSourceKind {
     /// Suffix match over the request's prompt and generated tokens.
     NGram { max_ngram: usize },
 }
+
+/// Environment variable that mirrors the speculation disable control for CI.
+/// Any of `1`, `true`, `yes` or `on` (case-insensitive) turns speculation off
+/// for every session created in the process, whatever its settings say.
+pub const SPECULATION_DISABLE_ENV: &str = "MAGNETAR_DISABLE_SPECULATION";
 
 /// Speculation controls. Disabled by default; a Model Instance or request
 /// enables it with a maximum draft length.
@@ -63,6 +68,22 @@ impl Default for SpeculationSettings {
 }
 
 impl SpeculationSettings {
+    /// Applies the environment disable switch. `value` is the raw content of
+    /// [`SPECULATION_DISABLE_ENV`]; a truthy value turns speculation off and
+    /// any other value (or none) leaves the settings unchanged.
+    pub fn with_disable_override(mut self, value: Option<&str>) -> Self {
+        let disabled = value.is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        if disabled {
+            self.enabled = false;
+        }
+        self
+    }
+
     pub fn validate(&self) -> Result<(), SpeculationError> {
         if !self.enabled {
             return Ok(());
@@ -340,6 +361,21 @@ pub struct SpeculativeOutput {
     pub stats: SpeculationStats,
 }
 
+impl SpeculativeOutput {
+    /// Usage for this generation, with the drafted/accepted counts in
+    /// [`GenerationUsage::speculation`]. Timing fields are left unset: this
+    /// module does not measure them.
+    pub fn usage(&self, prompt_tokens: usize) -> GenerationUsage {
+        let mut usage = GenerationUsage::new(
+            prompt_tokens,
+            self.generated_token_ids.len(),
+            self.finish_reason,
+        );
+        usage.speculation = Some(self.stats);
+        usage
+    }
+}
+
 /// One greedy generation of one request with speculation.
 ///
 /// The session owns the request's history, committed row count and pending
@@ -370,6 +406,8 @@ impl SpeculativeSession {
         max_new_tokens: usize,
         eos_token_ids: Vec<TokenId>,
     ) -> Result<Self, SpeculationError> {
+        let settings =
+            settings.with_disable_override(std::env::var(SPECULATION_DISABLE_ENV).ok().as_deref());
         settings.validate()?;
         if prompt.is_empty() {
             return Err(SpeculationError::SettingsInvalid {
