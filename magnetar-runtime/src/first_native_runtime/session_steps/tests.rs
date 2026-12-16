@@ -971,15 +971,6 @@ fn verification_under_bf16_kv_is_unsupported_and_changes_nothing() {
     model.step_cancel(&mut step).expect("cancel");
 }
 
-/// Recurrent graphs take no prefix reuse: the copy would leave the suffix's
-/// recurrent state at zero, so the refusal names the reason and binds nothing.
-#[test]
-fn recurrent_graphs_refuse_prefix_reuse_before_binding() {
-    let reason = recurrent_prefix_miss(true).expect("recurrent graphs are refused");
-    assert!(reason.contains("recurrent state"), "{reason}");
-    assert_eq!(recurrent_prefix_miss(false), None);
-}
-
 /// A recurrent pass commits only as a whole. A partial adoption is refused by
 /// the engine before any promotion, and the pending pass stays committable:
 /// the full acceptance then commits and the generation continues exactly.

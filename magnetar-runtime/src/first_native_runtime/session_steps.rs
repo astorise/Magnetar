@@ -17,6 +17,7 @@
 //! session holds.
 
 use super::prefill_buckets::{LOGITS_ROW_INPUT, pad_prompt_ids};
+use super::recurrent_state::{recurrent_bindings, recurrent_frontier_miss};
 use super::*;
 use crate::serving_loop::{
     ContinuousServingLoop, PrefillChunk, ServingError, ServingPolicy, ServingRequest,
@@ -95,8 +96,8 @@ struct VerifyPass {
     start: u64,
     /// The drafts the pass ran over, after the pending token.
     drafts: Vec<TokenId>,
-    /// Whether the pass's graphs carry recurrent state: such a pass commits
-    /// only as a whole (`refuse_partial_recurrent_commit`).
+    /// Whether the pass's graphs carry recurrent state: a partial commit then
+    /// replays the pass to the accepted frontier first (`replay_verify_prefix`).
     recurrent: bool,
 }
 
@@ -675,9 +676,11 @@ impl ProductionLoadedModel {
     /// rows the prefix session still owns. The suffix then runs as ordinary
     /// span prefill from `boundary`. Invalid boundaries, a prefix that is not
     /// a committed prefill of exactly the boundary, a different scope or model,
-    /// non-f32 stores and recurrent graphs (whose state the copy does not
-    /// carry) are safe misses: nothing changes and the caller prefills the
-    /// whole prompt.
+    /// and non-f32 stores are safe misses. So are recurrent graphs whose prefix
+    /// has no committed state at the boundary, or whose spans do not divide the
+    /// suffix (`recurrent_frontier_miss`). Otherwise the prefix's committed
+    /// recurrent state is forked into the session. A miss changes nothing, and
+    /// the caller prefills the whole prompt.
     pub fn step_prefill_from_prefix(
         &mut self,
         session: &mut FirstNativeStepSession,
@@ -725,17 +728,38 @@ impl ProductionLoadedModel {
         }
         let prompt = session.prompt_token_count();
         let span_len = session.span_length.unwrap_or(prompt - boundary as u64);
-        // Checked before anything is bound: the copy carries KV rows only.
-        let recurrent = self.prompt_graphs(span_len)?.recurrent;
-        if let Some(reason) = recurrent_prefix_miss(recurrent) {
-            return Ok(FirstNativePrefixPrefill::Miss { reason });
-        }
+        // Checked before anything is bound. Recurrent state is forked from the
+        // prefix's committed frontier state, which is exact only when every
+        // span is full: a padded row would advance the state past the suffix.
+        let graphs = self.prompt_graphs(span_len)?;
+        let bindings = if graphs.recurrent {
+            if !(prompt - boundary as u64).is_multiple_of(span_len) {
+                return Ok(FirstNativePrefixPrefill::Miss {
+                    reason: "recurrent prefix reuse needs spans that divide the suffix",
+                });
+            }
+            let bindings = recurrent_bindings(&graphs.prefill)?;
+            if let Some(reason) =
+                recurrent_frontier_miss(&self.runtime, &prefix_kv.cache, &bindings)
+            {
+                return Ok(FirstNativePrefixPrefill::Miss { reason });
+            }
+            bindings
+        } else {
+            Vec::new()
+        };
         self.begin_span_prefill(session, span_len)?;
         let capacity = session
             .staged
             .as_ref()
             .map_or(0, |staged| staged.kv_stores.capacity);
-        let kv = match self.bind_prefix_rows(session, &prefix_kv, boundary as u64, capacity) {
+        let kv = match self.bind_prefix_rows(
+            session,
+            &prefix_kv,
+            boundary as u64,
+            capacity,
+            &bindings,
+        ) {
             Ok(kv) => kv,
             Err(error) => {
                 // Nothing was published: the session is back to Open.
@@ -769,6 +793,7 @@ impl ProductionLoadedModel {
         prefix_kv: &FirstNativeExecutionKvState,
         boundary: u64,
         capacity: u64,
+        recurrent: &[GraphRecurrentStateBinding],
     ) -> Result<FirstNativeExecutionKvState, InferenceApiError> {
         let mut kv = self
             .execution_engine
@@ -840,7 +865,16 @@ impl ProductionLoadedModel {
             }
             Ok(())
         })();
-        if let Err(error) = copied {
+        let forked = copied.and_then(|()| {
+            super::recurrent_state::fork_recurrent_state(
+                &mut self.runtime,
+                &executor,
+                &prefix_kv.cache,
+                &kv.cache,
+                recurrent,
+            )
+        });
+        if let Err(error) = forked {
             for id in &admitted {
                 release_pending_kv_resource(&mut self.runtime, &executor, id);
             }
@@ -937,11 +971,38 @@ impl ProductionLoadedModel {
                 .ok_or_else(|| InferenceApiError::GenerationFailed {
                     reason: "a verification pass needs a pending token".into(),
                 })?;
-        let length = drafts.len() as u64 + 1;
         let start = session.committed_rows();
         let committed = self
             .execution_engine
             .decode_kv_state(&mut self.runtime, &session.request)?;
+        let mut tokens = Vec::with_capacity(drafts.len() + 1);
+        tokens.push(pending);
+        tokens.extend_from_slice(drafts);
+        let (pending_state, rows, recurrent) = self.run_verify_pass(session, committed, &tokens)?;
+        self.execution_engine
+            .store_pending_kv_state(&session.request, pending_state)?;
+        session.verify = Some(VerifyPass {
+            start,
+            drafts: drafts.to_vec(),
+            recurrent,
+        });
+        session.phase = FirstNativeStepPhase::VerifyPending;
+        Ok(rows)
+    }
+
+    /// Runs one pass over `tokens` (the pending token and drafts, one row
+    /// each) at the committed rows of `committed`, writing its rows in place
+    /// beyond them. Returns the pass's pending KV state, every row's logits
+    /// and whether the graphs carry recurrent state. Nothing is committed and
+    /// no session phase changes.
+    fn run_verify_pass(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        committed: FirstNativeExecutionKvState,
+        tokens: &[TokenId],
+    ) -> Result<(FirstNativeExecutionKvState, Vec<Vec<f32>>, bool), InferenceApiError> {
+        let length = tokens.len() as u64;
+        let start = session.committed_rows();
         if committed.compatibility.quantization_mode.is_some() {
             return Err(InferenceApiError::Unsupported {
                 reason: "verification over non-f32 KV stores is not implemented".into(),
@@ -969,12 +1030,9 @@ impl ProductionLoadedModel {
                 .prefill;
             entry.insert(plan);
         }
-        let mut tokens = Vec::with_capacity(length as usize);
-        tokens.push(pending);
-        tokens.extend_from_slice(drafts);
         let inputs = BTreeMap::from([(
             TensorEdgeId::new("input.token_ids"),
-            HostTensor::new([length], pad_prompt_ids(&tokens, length as usize))
+            HostTensor::new([length], pad_prompt_ids(tokens, length as usize))
                 .map_err(runtime_generation_failed)?,
         )]);
         let history = Some(committed.layer_kv.clone());
@@ -1035,15 +1093,43 @@ impl ProductionLoadedModel {
         let mut pending_state = committed;
         pending_state.layer_kv = layer_kv;
         pending_state.provider = Some(provider);
-        self.execution_engine
-            .store_pending_kv_state(&session.request, pending_state)?;
-        session.verify = Some(VerifyPass {
-            start,
-            drafts: drafts.to_vec(),
-            recurrent: graphs.recurrent,
-        });
-        session.phase = FirstNativeStepPhase::VerifyPending;
-        Ok(rows)
+        Ok((pending_state, rows, graphs.recurrent))
+    }
+
+    /// Replays the verification pass over the pending token and the first
+    /// `accepted` drafts, so its recurrent state is the state at the accepted
+    /// frontier. The pass publishes only its final recurrent state, so a
+    /// partial acceptance cannot adopt the state of its last row. The replay
+    /// discards the pass's pending KV and recurrent state and runs the shorter
+    /// pass over the committed state. On failure the session returns to
+    /// Committed at its committed rows, whose state is the pre-pass state.
+    fn replay_verify_prefix(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        tokens: &[TokenId],
+    ) -> Result<(), InferenceApiError> {
+        let committed = self
+            .execution_engine
+            .decode_kv_state(&mut self.runtime, &session.request)?;
+        // Discarding the pending state also releases the pass's pending
+        // recurrent state, so the replay reads the committed state.
+        let replayed = match self
+            .execution_engine
+            .discard_pending_kv_state(&mut self.runtime, &session.request)
+        {
+            Ok(()) => self.run_verify_pass(session, committed, tokens),
+            Err(error) => Err(error),
+        };
+        match replayed {
+            Ok((pending_state, _rows, _recurrent)) => self
+                .execution_engine
+                .store_pending_kv_state(&session.request, pending_state),
+            Err(error) => {
+                session.verify = None;
+                session.phase = FirstNativeStepPhase::Committed;
+                Err(error)
+            }
+        }
     }
 
     /// Commits the verification pass that ran: the pending token's row and the
@@ -1077,8 +1163,20 @@ impl ProductionLoadedModel {
         }
         let start = pass.start;
         let recurrent = pass.recurrent;
-        let processed = pass.drafts.len() as u32 + 1;
+        let mut processed = pass.drafts.len() as u32 + 1;
         let mut new_tokens = pass.drafts[..accepted].to_vec();
+        if recurrent && (accepted as u32 + 1) < processed {
+            let mut replay = Vec::with_capacity(accepted + 1);
+            replay.push(
+                *session
+                    .committed
+                    .last()
+                    .expect("a verify pass has a pending token"),
+            );
+            replay.extend_from_slice(&new_tokens);
+            self.replay_verify_prefix(session, &replay)?;
+            processed = accepted as u32 + 1;
+        }
         new_tokens.push(next);
         self.execution_engine.commit_verified_rows(
             &mut self.runtime,
@@ -1198,14 +1296,6 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
             .step_commit_verified(self.session, accepted.len(), next)
             .map_err(|error| error.to_string())
     }
-}
-
-/// Why prefix reuse is a safe miss for graphs that carry recurrent state: the
-/// copy covers KV rows only, and the suffix would restart the recurrent state
-/// at zero, changing its logits.
-pub(super) fn recurrent_prefix_miss(recurrent: bool) -> Option<&'static str> {
-    recurrent
-        .then_some("prefix reuse does not copy recurrent state; this model carries recurrent state")
 }
 
 /// Why `prefix` cannot serve `session` up to `boundary`, if it cannot.

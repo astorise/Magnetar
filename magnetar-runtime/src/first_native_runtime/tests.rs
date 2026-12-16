@@ -7369,6 +7369,84 @@ impl ReplayingLifecycle {
             request.generated.push(token);
         }
     }
+
+    /// One more decode step of `request`, run but never committed: what a
+    /// request cancelled mid-decode leaves behind. Returns the step's error.
+    pub(super) fn decode_uncommitted(
+        &mut self,
+        request: &mut ReplayingRequest,
+    ) -> Result<(), InferenceApiError> {
+        self.engine
+            .execute_generation_step(
+                &mut self.runtime,
+                &request.request,
+                &request.generated,
+                Some(&mut request.plans.decode),
+            )
+            .map(|_| ())
+    }
+
+    /// The prefill of a new request over the prompt `[1, 2]`, run but never
+    /// committed. Returns the request with the step's outcome.
+    pub(super) fn prefill_uncommitted(
+        &mut self,
+        id: &str,
+        session: Option<InferenceSessionId>,
+    ) -> (GenerationRequest, Result<(), InferenceApiError>) {
+        let tokenized = tokenize_prompt_input(
+            &self.fixture.tokenizer,
+            TokenizationRequest::new(PromptInput::TokenIds(vec![1, 2])),
+            None,
+        )
+        .unwrap();
+        let request = prepare_generation(
+            &self.runtime,
+            build_generation_request(
+                GenerationRequestId::new(id).unwrap(),
+                session,
+                GenerationModelReference::ModelInstance(self.instance.clone()),
+                generation_tokenizer_reference(&self.fixture),
+                tokenized,
+                16,
+                GenerationParameters::greedy(),
+                StopConditions::default(),
+                StreamingMode::Disabled,
+            ),
+        )
+        .unwrap();
+        let mut plans = first_native_plans_for_prompt(
+            &self.runtime,
+            &self.fixture,
+            &self.instance,
+            request.input_token_ids.len() as u64,
+        )
+        .unwrap();
+        let outcome = self
+            .engine
+            .execute_generation_step(&mut self.runtime, &request, &[], Some(&mut plans.prefill))
+            .map(|_| ());
+        (request, outcome)
+    }
+
+    /// Makes the next decode step of any request fail: the weight of its
+    /// second layer's MLP is released from the Provider.
+    pub(super) fn break_a_decode_weight(&mut self) {
+        let weight = self
+            .runtime
+            .model_instances()
+            .instance(&self.instance)
+            .unwrap()
+            .definition()
+            .resource_bindings
+            .weights["layers.0.mlp.down_proj"]
+            .clone();
+        let provider = resolve_kernel_execution_provider(
+            &self.runtime,
+            &ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+        )
+        .unwrap();
+        assert!(provider.release_tensor(&weight).unwrap());
+    }
 }
 
 /// Loads the copy-history probe Component (the plain or the windowed one) over

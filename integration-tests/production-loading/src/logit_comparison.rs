@@ -487,7 +487,7 @@ pub(crate) fn generate_logits(
 /// Loads `fixtures/{family_directory}/{variant}` on `provider` with the
 /// Model Component its family selects, after checking that family, and
 /// returns it with its reference.
-fn load_checkpoint(
+pub(crate) fn load_checkpoint(
     provider: Arc<dyn Provider>,
     family_directory: &str,
     variant: &str,

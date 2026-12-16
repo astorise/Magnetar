@@ -55,3 +55,15 @@ Not ticked, with reasons:
 - 2.5: the Reference CPU identity, all-accepted, all-rejected and protocol tests exist. Missing: the real-checkpoint CUDA identity test, a test that committed KV is unchanged while a live session holds a pending pass (cancel closes the session), and a test that drafts never see another request's history.
 - 1.3: speculation is not reported Unsupported for Components without the export (the step API has no export check).
 - 2.6, 3.x, 4.x, 5.x: not started or need hardware and checkpoints.
+
+## Implementation status (production path slice: settings and identity on the real generation call)
+
+Wired: `GenerationParameters::speculation` now drives the production generation path. A request with speculation enabled runs through the step API (`magnetar-runtime/src/first_native_runtime/reuse.rs`): the first token comes from the step prefill, then `SpeculativeSession` verifies n-gram drafts through `ProductionVerifyTarget`. Usage reports the drafted and accepted counts (`GenerationUsage.speculation`). Refused, not run: stochastic selection (`GenerationParameters::validate`), and recurrent models (`prompt_graphs_recurrent`). Quantized KV stores (bf16, q8_0) keep the plain target-only loop on the step path, because verification is f32-only; no drafts are proposed there and the stats are absent. The env disable (`MAGNETAR_DISABLE_SPECULATION`) is honored. Verified on Reference CPU, real Qwen Component fixture: `greedy_tokens_are_identical_with_and_without_reuse_and_speculation_on_f32` (k = 1, 2, 4), `greedy_tokens_are_identical_under_bf16_and_q8_0_kv`, `speculation_accepts_correct_drafts_and_rejects_wrong_ones`, `streaming_with_reuse_and_speculation_delivers_the_loop_tokens`, `speculation_is_refused_for_stochastic_selection`. Mutation checks: each of drafts dropped, quantized guard removed, and stochastic refusal removed is caught by a failing test.
+
+Ticked in this pass: none. Not ticked, with reasons:
+- 2.1: the verify step runs on the production path, but over the history-prefill graph, not an extend graph export (1.1 is open).
+- 2.3: the `GenerationParameters` settings, the disable control and usage counts exist; the per-Model-Instance default does not.
+- 2.4: no captured verify lengths and no adaptive length on the production path; the fallback is per-model (quantized stores), not per-request.
+- 2.5: missing the real-checkpoint CUDA identity test, a cancellation-during-verification test (cancellation is checked between steps only), and a test that drafts never see another request's history (the history is built per request, not tested).
+- 1.3: no export check; speculation is not reported Unsupported for Components without the export.
+- 2.6, 3.x, 4.x, 5.x: not started, or need hardware and checkpoints.

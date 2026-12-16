@@ -1508,6 +1508,9 @@ pub struct ProductionLoadedModel {
     /// beside it so the step API (`session_steps`) can reach the engine's
     /// own KV state. Shares every map with the registered executor.
     pub(super) execution_engine: E2eRuntimeModelExecutionEngine,
+    /// Prefixes registered for reuse under a sharing scope
+    /// (`reuse-compatible-prefixes-in-batches`), with the reuse counters.
+    pub(super) prefix_store: PrefixStore,
 }
 
 /// `enforce-local-multigpu-and-expert-placement` tensor parallelism: with
@@ -1850,6 +1853,7 @@ impl ProductionLoadedModel {
             kv_pool,
             expert_ranking,
             execution_engine,
+            prefix_store: PrefixStore::default(),
         })
     }
 
@@ -2027,6 +2031,11 @@ impl ProductionLoadedModel {
         request: ProductionGenerationRequest,
         chat_formatter: Option<&dyn ChatTemplateFormatter>,
     ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
+        if request.parameters.uses_step_path() {
+            return self.generate_by_steps(request, chat_formatter, &mut |_| {
+                std::ops::ControlFlow::Continue(())
+            });
+        }
         let mut prepared = self.prepare_generation(request, chat_formatter)?;
         let mut execution_plans = RuntimeGenerationExecutionPlans {
             prefill: &mut prepared.prepared_plans.prefill,
@@ -2098,6 +2107,16 @@ impl ProductionLoadedModel {
         on_event: &mut dyn FnMut(GenerationStreamEvent) -> std::ops::ControlFlow<()>,
         on_logits: Option<LogitsObserver<'_>>,
     ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
+        if request.parameters.uses_step_path() {
+            if on_logits.is_some() {
+                return Err(InferenceApiError::Unsupported {
+                    reason: "per-step logits are not observable on the prefix-reuse and \
+                             speculation path"
+                        .into(),
+                });
+            }
+            return self.generate_streaming_by_steps(request, chat_formatter, on_event);
+        }
         let mut prepared = self.prepare_generation(request, chat_formatter)?;
         let prepared_tokenizer = self.fixture.tokenizer.clone();
         let mut generated_so_far: Vec<TokenId> = Vec::new();
@@ -2184,6 +2203,7 @@ impl ProductionLoadedModel {
     }
 
     pub fn unload(mut self) -> Result<(), InferenceApiError> {
+        self.clear_registered_prefixes()?;
         unload_model_instance(
             &mut self.runtime,
             &self.instance,
@@ -2415,7 +2435,7 @@ impl ProductionLoadedModel {
 
     /// Retire request-owned state even when the generation loop returns early.
     /// Preserve the original error unless cleanup itself also fails.
-    fn cleanup_failed_request(
+    pub(super) fn cleanup_failed_request(
         &mut self,
         session: &InferenceSessionId,
         request: Option<&GenerationRequest>,
