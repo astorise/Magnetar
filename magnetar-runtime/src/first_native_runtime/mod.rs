@@ -108,6 +108,8 @@ mod segments;
 // from the unit tests only, so the non-test build allows dead code here.
 #[allow(dead_code)]
 mod session_steps;
+// The step API's types, nameable by callers that match its outcomes.
+pub use session_steps::{FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession};
 mod weights;
 
 pub use chat_session::*;
