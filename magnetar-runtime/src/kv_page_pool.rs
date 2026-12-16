@@ -30,14 +30,18 @@
 //!   leased until every fence taken before the cancellation completes.
 //!
 //! Cost model: taking a free page is O(1) (fresh pages are handed out in index
-//! order, then recycled pages in the order they became free). Pending-recycle
-//! and free counts are maintained incrementally, so admission and pressure
-//! checks do not scan the page table. The page table grows lazily, so a
-//! large budget costs memory only for pages that have been used. Append
-//! performs no heap allocation beyond amortized growth of the page table
-//! vector. Opening a read fence copies the sequence's page list, and
-//! [`KvPagePool::stats`] scans used pages; neither is on the decode step's
-//! append path.
+//! order, then recycled pages in the order they became free). Free, pending-
+//! recycle, live, shared, sealed, occupied and fragmented counts are maintained
+//! incrementally on every page-state change, so [`KvPagePool::stats`],
+//! [`KvPagePool::pressure`] and admission checks do not scan the page table.
+//! The page table grows lazily, so a large budget costs memory only for pages
+//! that have been used. A sequence's page list is shared by reference count:
+//! opening a read fence or forking a whole sequence clones a handle, not the
+//! list, and the list is copied only when an owner changes it while a fence or
+//! fork still holds the previous version. Append performs no heap allocation
+//! beyond amortized growth of the page table vector. Fence pins and fork owner
+//! references still touch each page once, so they cost O(pages) counter
+//! updates, not a page-list copy.
 //!
 //! Accounting keeps two conditions apart. Internal fragmentation is unused
 //! token slots in partially filled live pages. True exhaustion is the state in
@@ -54,6 +58,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     error::Error,
     fmt,
+    sync::Arc,
 };
 
 /// Index of one fixed-size physical page inside a [`KvPagePool`].
@@ -115,6 +120,14 @@ pub enum KvPoolPressure {
     /// No page is free and none is pending recycle. Only owners releasing
     /// their pages can make room.
     Exhausted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KvTruncateOutcome {
+    pub token_count: u32,
+    /// Page-table entries the sequence dropped.
+    pub pages_released: u32,
+    pub copy_on_write_copies: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,22 +197,77 @@ impl PageSlot {
     }
 }
 
+/// What one page contributes to the pool-wide counters. A page with no owner
+/// contributes nothing: pending-recycle pages are counted separately.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PageTally {
+    live: u32,
+    shared: u32,
+    sealed: u32,
+    occupied: u64,
+    fragmented: u64,
+}
+
+impl PageTally {
+    fn of(slot: PageSlot, page_size: u32) -> Self {
+        if slot.owners == 0 {
+            return Self::default();
+        }
+        Self {
+            live: 1,
+            shared: u32::from(slot.owners > 1),
+            sealed: u32::from(slot.occupied == page_size),
+            occupied: u64::from(slot.occupied),
+            fragmented: u64::from(page_size - slot.occupied),
+        }
+    }
+
+    /// Replaces a page's old contribution `before` with `after`. The pool's
+    /// totals always include `before`, so subtracting it first cannot wrap.
+    fn replace(&mut self, before: Self, after: Self) {
+        self.live = self.live - before.live + after.live;
+        self.shared = self.shared - before.shared + after.shared;
+        self.sealed = self.sealed - before.sealed + after.sealed;
+        self.occupied = self.occupied - before.occupied + after.occupied;
+        self.fragmented = self.fragmented - before.fragmented + after.fragmented;
+    }
+}
+
 /// Free-page bookkeeping. Pages `0..slots.len()` have been handed out at
 /// least once and have a slot; pages past that are fresh and free. Recycled
-/// pages wait in `recycled` in the order they became free.
+/// pages wait in `recycled` in the order they became free. Every change to a
+/// slot goes through [`PageAllocator::edit`], which keeps `tally` current.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct PageAllocator {
+    page_size: u32,
     slots: Vec<PageSlot>,
     recycled: VecDeque<KvPhysicalPage>,
     /// Pages with no owner that at least one fence still pins.
     pending_recycle: u32,
     reclaimed: u64,
+    tally: PageTally,
 }
 
 impl PageAllocator {
+    fn new(page_size: u32) -> Self {
+        Self {
+            page_size,
+            ..Self::default()
+        }
+    }
+
     fn free_count(&self, page_count: u32) -> u32 {
         let fresh = page_count - self.slots.len() as u32;
         fresh + self.recycled.len() as u32
+    }
+
+    /// Applies `change` to one slot and updates the counters it affects.
+    fn edit(&mut self, page: KvPhysicalPage, change: impl FnOnce(&mut PageSlot)) {
+        let index = page.0 as usize;
+        let before = PageTally::of(self.slots[index], self.page_size);
+        change(&mut self.slots[index]);
+        let after = PageTally::of(self.slots[index], self.page_size);
+        self.tally.replace(before, after);
     }
 
     /// Takes one free page. The caller has already checked admission.
@@ -212,8 +280,22 @@ impl PageAllocator {
         self.recycled.pop_front().ok_or(KvPagePoolError::Internal)
     }
 
+    /// Drops one owner reference. A page left with no owner either waits for
+    /// its fences (pending recycle) or returns to the free list.
+    fn drop_owner(&mut self, page: KvPhysicalPage) {
+        self.edit(page, |slot| slot.owners -= 1);
+        if self.slots[page.0 as usize].owners == 0 {
+            if self.slots[page.0 as usize].fences > 0 {
+                self.pending_recycle += 1;
+            } else {
+                self.reclaim(page);
+            }
+        }
+    }
+
     /// Returns a page with no owner and no fence to the free list.
     fn reclaim(&mut self, page: KvPhysicalPage) {
+        // An unowned page contributes nothing to the tally, so no edit.
         self.slots[page.0 as usize].occupied = 0;
         self.recycled.push_back(page);
         self.reclaimed += 1;
@@ -223,7 +305,9 @@ impl PageAllocator {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PoolSequence {
     state: KvSequenceState,
-    pages: Vec<KvPhysicalPage>,
+    /// Shared with any fence or fork that snapshotted it; copied on the first
+    /// change made while such a holder still exists.
+    pages: Arc<Vec<KvPhysicalPage>>,
     token_count: u32,
 }
 
@@ -252,7 +336,7 @@ pub struct KvPagePool {
     /// for a ledger pool.
     data: Vec<f32>,
     sequences: BTreeMap<KvCacheId, PoolSequence>,
-    fences: BTreeMap<CompletionTokenId, Vec<KvPhysicalPage>>,
+    fences: BTreeMap<CompletionTokenId, Arc<Vec<KvPhysicalPage>>>,
     next_fence: u64,
     copy_on_write_copies: u64,
 }
@@ -285,7 +369,7 @@ impl KvPagePool {
         Self {
             config,
             has_rows,
-            alloc: PageAllocator::default(),
+            alloc: PageAllocator::new(config.page_size_tokens),
             data,
             sequences: BTreeMap::new(),
             fences: BTreeMap::new(),
@@ -313,33 +397,19 @@ impl KvPagePool {
         }
     }
 
+    /// Pool counters. Every field is read from maintained counters, so this
+    /// is O(1) regardless of how many pages are in use.
     pub fn stats(&self) -> KvPoolStats {
-        let page_size = self.config.page_size_tokens;
-        let mut live = 0u32;
-        let mut shared = 0u32;
-        let mut sealed = 0u32;
-        let mut occupied_total = 0u64;
-        let mut fragmented = 0u64;
-        for slot in self.alloc.slots.iter().filter(|slot| slot.owners > 0) {
-            live += 1;
-            if slot.owners > 1 {
-                shared += 1;
-            }
-            if slot.occupied == page_size {
-                sealed += 1;
-            }
-            occupied_total += u64::from(slot.occupied);
-            fragmented += u64::from(page_size - slot.occupied);
-        }
+        let tally = self.alloc.tally;
         KvPoolStats {
             page_count: self.config.page_count,
             free_pages: self.alloc.free_count(self.config.page_count),
-            live_pages: live,
+            live_pages: tally.live,
             pending_recycle_pages: self.alloc.pending_recycle,
-            shared_pages: shared,
-            sealed_pages: sealed,
-            occupied_token_slots: occupied_total,
-            internal_fragmentation_slots: fragmented,
+            shared_pages: tally.shared,
+            sealed_pages: tally.sealed,
+            occupied_token_slots: tally.occupied,
+            internal_fragmentation_slots: tally.fragmented,
             pressure: self.pressure(),
             reclaimed_pages: self.alloc.reclaimed,
             copy_on_write_copies: self.copy_on_write_copies,
@@ -355,7 +425,7 @@ impl KvPagePool {
     }
 
     pub fn pages_of(&self, id: &KvCacheId) -> Result<&[KvPhysicalPage], KvPagePoolError> {
-        Ok(&self.sequence(id)?.pages)
+        Ok(self.sequence(id)?.pages.as_slice())
     }
 
     /// Reports the sequence in the existing [`KvCachePageMetadata`] shape:
@@ -391,7 +461,7 @@ impl KvPagePool {
             id,
             PoolSequence {
                 state: KvSequenceState::Active,
-                pages: Vec::new(),
+                pages: Arc::new(Vec::new()),
                 token_count: 0,
             },
         );
@@ -476,14 +546,19 @@ impl KvPagePool {
         let parent = self.active_sequence(source)?;
         let page_size = self.config.page_size_tokens;
         let (pages, token_count) = match scope {
-            KvForkScope::Full => (parent.pages.clone(), parent.token_count),
+            // Shares the parent's page list; the first change either side
+            // makes copies it, so the child's list is its own from then on.
+            KvForkScope::Full => (Arc::clone(&parent.pages), parent.token_count),
             KvForkScope::SealedPrefix => {
                 let full = (parent.token_count / page_size) as usize;
-                (parent.pages[..full].to_vec(), full as u32 * page_size)
+                (
+                    Arc::new(parent.pages[..full].to_vec()),
+                    full as u32 * page_size,
+                )
             }
         };
-        for page in &pages {
-            self.alloc.slots[page.0 as usize].owners += 1;
+        for page in pages.iter() {
+            self.alloc.edit(*page, |slot| slot.owners += 1);
         }
         self.sequences.insert(
             target,
@@ -500,6 +575,11 @@ impl KvPagePool {
     /// still pinned by a fence stay leased until that fence completes.
     pub fn cancel(&mut self, id: &KvCacheId) -> Result<(), KvPagePoolError> {
         self.retire(id, KvSequenceState::Cancelled)
+    }
+
+    /// Number of read fences that are open, for accounting and tests.
+    pub fn open_fences(&self) -> usize {
+        self.fences.len()
     }
 
     /// Releases `id` as a normal owner. Pages with no other owner or fence
@@ -538,18 +618,17 @@ impl KvPagePool {
     }
 
     /// Pins the sequence's current pages for an in-flight read. Future appends
-    /// to the sequence do not affect this fence's rows.
+    /// to the sequence do not affect this fence's rows. A ledger pool can pin
+    /// too, so retirement still waits for an in-flight read; only
+    /// [`Self::read_row`] needs row storage.
     pub fn begin_read(&mut self, id: &KvCacheId) -> Result<KvReadFence, KvPagePoolError> {
-        if !self.has_rows {
-            return Err(KvPagePoolError::NoRowStorage);
-        }
         let sequence = self.active_sequence(id)?;
-        let pages = sequence.pages.clone();
+        let pages = Arc::clone(&sequence.pages);
         let token_count = sequence.token_count;
         let token = CompletionTokenId::new(self.next_fence, 0);
         self.next_fence += 1;
-        for page in &pages {
-            self.alloc.slots[page.0 as usize].fences += 1;
+        for page in pages.iter() {
+            self.alloc.edit(*page, |slot| slot.fences += 1);
         }
         self.fences.insert(token, pages);
         Ok(KvReadFence {
@@ -584,15 +663,93 @@ impl KvPagePool {
             .fences
             .remove(&fence.token)
             .ok_or(KvPagePoolError::FenceNotFound)?;
-        for page in pages {
-            let slot = &mut self.alloc.slots[page.0 as usize];
-            slot.fences -= 1;
-            if !slot.is_allocated() {
+        for page in pages.iter() {
+            self.alloc.edit(*page, |slot| slot.fences -= 1);
+            if !self.alloc.slots[page.0 as usize].is_allocated() {
                 self.alloc.pending_recycle -= 1;
-                self.alloc.reclaim(page);
+                self.alloc.reclaim(*page);
             }
         }
         Ok(())
+    }
+
+    /// Drops the last `rows` tokens of `id`, for speculative-decoding rollback.
+    /// Pages that no longer hold a token drop their owner reference: they
+    /// return to the free list, or wait for a fence that still pins them.
+    /// A partially kept tail that another owner or a fence also holds is
+    /// copied first, so no other holder's rows or counts change. Admission for
+    /// that one copy is checked before any state changes.
+    pub fn truncate(
+        &mut self,
+        id: &KvCacheId,
+        rows: u32,
+    ) -> Result<KvTruncateOutcome, KvPagePoolError> {
+        let sequence = self.active_sequence(id)?;
+        let token_count = sequence.token_count;
+        if rows > token_count {
+            return Err(KvPagePoolError::TruncateOutOfRange);
+        }
+        let unchanged = KvTruncateOutcome {
+            token_count,
+            pages_released: 0,
+            copy_on_write_copies: 0,
+        };
+        if rows == 0 {
+            return Ok(unchanged);
+        }
+        let new_count = token_count - rows;
+        let page_size = self.config.page_size_tokens;
+        let keep = new_count.div_ceil(page_size) as usize;
+        let fill = (new_count % page_size) as usize;
+        let copy_tail = fill > 0 && {
+            let tail = sequence.pages[keep - 1];
+            let slot = self.alloc.slots[tail.0 as usize];
+            slot.owners > 1 || slot.fences > 0
+        };
+        self.admit(usize::from(copy_tail))?;
+
+        let page_count = self.config.page_count;
+        let config = self.config;
+        let has_rows = self.has_rows;
+        let width = config.row_width as usize;
+        let sequence = self
+            .sequences
+            .get_mut(id)
+            .ok_or(KvPagePoolError::SequenceNotFound)?;
+        let pages = Arc::make_mut(&mut sequence.pages);
+        let dropped = pages.split_off(keep);
+        let released = dropped.len() as u32;
+        for page in dropped {
+            self.alloc.drop_owner(page);
+        }
+        if copy_tail {
+            let old = *pages.last().ok_or(KvPagePoolError::Internal)?;
+            let fresh = self.alloc.take(page_count)?;
+            if has_rows {
+                let src = offset(config, old, 0);
+                let dst = offset(config, fresh, 0);
+                self.data.copy_within(src..src + fill * width, dst);
+            }
+            self.alloc.edit(fresh, |slot| {
+                *slot = PageSlot {
+                    owners: 1,
+                    fences: 0,
+                    occupied: fill as u32,
+                }
+            });
+            self.alloc.drop_owner(old);
+            *pages.last_mut().ok_or(KvPagePoolError::Internal)? = fresh;
+            self.copy_on_write_copies += 1;
+        } else if fill > 0 {
+            let tail = *pages.last().ok_or(KvPagePoolError::Internal)?;
+            self.alloc.edit(tail, |slot| slot.occupied = fill as u32);
+        }
+        sequence.token_count = new_count;
+        Ok(KvTruncateOutcome {
+            token_count: new_count,
+            pages_released: released,
+            copy_on_write_copies: u32::from(copy_tail),
+        })
     }
 
     /// Shared by [`Self::append`] and [`Self::append_tokens`]. `rows` is `None`
@@ -635,14 +792,18 @@ impl KvPagePool {
                 self.data
                     .copy_within(src..src + plan.tail_fill * width, dst);
             }
-            self.alloc.slots[fresh.0 as usize] = PageSlot {
-                owners: 1,
-                fences: 0,
-                occupied: plan.tail_fill as u32,
-            };
+            self.alloc.edit(fresh, |slot| {
+                *slot = PageSlot {
+                    owners: 1,
+                    fences: 0,
+                    occupied: plan.tail_fill as u32,
+                }
+            });
             // The old tail had more than one owner, so it stays allocated.
-            self.alloc.slots[old.0 as usize].owners -= 1;
-            let last = sequence.pages.last_mut().ok_or(KvPagePoolError::Internal)?;
+            self.alloc.drop_owner(old);
+            let last = Arc::make_mut(&mut sequence.pages)
+                .last_mut()
+                .ok_or(KvPagePoolError::Internal)?;
             *last = fresh;
             self.copy_on_write_copies += 1;
         }
@@ -661,7 +822,7 @@ impl KvPagePool {
                     &rows[..take * width],
                 );
             }
-            self.alloc.slots[page.0 as usize].occupied += take as u32;
+            self.alloc.edit(page, |slot| slot.occupied += take as u32);
             row = take;
         }
 
@@ -669,11 +830,13 @@ impl KvPagePool {
         while row < total_rows {
             let page = self.alloc.take(page_count)?;
             let take = page_size.min(total_rows - row);
-            self.alloc.slots[page.0 as usize] = PageSlot {
-                owners: 1,
-                fences: 0,
-                occupied: take as u32,
-            };
+            self.alloc.edit(page, |slot| {
+                *slot = PageSlot {
+                    owners: 1,
+                    fences: 0,
+                    occupied: take as u32,
+                }
+            });
             if let Some(rows) = rows {
                 write_rows(
                     config,
@@ -683,7 +846,7 @@ impl KvPagePool {
                     &rows[row * width..(row + take) * width],
                 );
             }
-            sequence.pages.push(page);
+            Arc::make_mut(&mut sequence.pages).push(page);
             pages_allocated += 1;
             row += take;
         }
@@ -741,16 +904,8 @@ impl KvPagePool {
             sequence.state = state;
             std::mem::take(&mut sequence.pages)
         };
-        for page in pages {
-            let slot = &mut self.alloc.slots[page.0 as usize];
-            slot.owners -= 1;
-            if slot.owners == 0 {
-                if slot.fences > 0 {
-                    self.alloc.pending_recycle += 1;
-                } else {
-                    self.alloc.reclaim(page);
-                }
-            }
+        for page in pages.iter() {
+            self.alloc.drop_owner(*page);
         }
         Ok(())
     }
@@ -843,6 +998,8 @@ pub enum KvPagePoolError {
     },
     FenceNotFound,
     PositionOutOfRange,
+    /// A truncate asked to drop more tokens than the sequence holds.
+    TruncateOutOfRange,
     TokenCountOverflow,
     Internal,
 }
@@ -886,6 +1043,9 @@ impl fmt::Display for KvPagePoolError {
             ),
             Self::FenceNotFound => f.write_str("kv page pool read fence not found"),
             Self::PositionOutOfRange => f.write_str("kv page pool position out of range"),
+            Self::TruncateOutOfRange => {
+                f.write_str("kv page pool truncate drops more tokens than the sequence holds")
+            }
             Self::TokenCountOverflow => f.write_str("kv page pool token count overflow"),
             Self::Internal => f.write_str("kv page pool internal error"),
         }

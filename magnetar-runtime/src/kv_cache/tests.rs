@@ -1,4 +1,5 @@
 use super::*;
+use crate::MemoryManagerConfig;
 use crate::kv_page_pool::KvPagePool;
 
 /// Creates a contiguous F32 cache of `capacity` tokens, optionally bound to
@@ -141,5 +142,365 @@ fn eviction_returns_pages_and_a_later_release_is_harmless() {
     assert_eq!(
         manager.page_pool().sequence_state(&id),
         Ok(KvSequenceState::Released)
+    );
+}
+
+fn tenant(value: &str) -> KvTenantId {
+    KvTenantId::new(value).expect("tenant id is valid")
+}
+
+fn compatibility(model: GenerationModelReference) -> KvCacheCompatibility {
+    KvCacheCompatibility::new(
+        model,
+        TokenizerId::new("ledger-tokenizer").expect("tokenizer id is valid"),
+    )
+}
+
+/// A policy that allows prefix sharing; the default refuses it.
+fn sharing_policy() -> KvCachePolicy {
+    KvCachePolicy {
+        sharing: KvCacheSharingPolicy::AllowWithinSession,
+        ..KvCachePolicy::default()
+    }
+}
+
+fn tenant_cache(
+    manager: &mut KvCacheManager,
+    owner: &KvTenantId,
+    model: GenerationModelReference,
+    policy: KvCachePolicy,
+) -> KvCacheId {
+    let layout = KvCacheLayoutMetadata::contiguous(1, 1, 1, 64, ComputeDType::Float32);
+    let cache = KvCache::new(
+        KvCacheId::new("unissued").expect("placeholder id is valid"),
+        KvCacheScope::Session,
+        compatibility(model),
+        layout,
+    )
+    .with_policy(policy);
+    manager
+        .create_for_tenant(owner, cache)
+        .expect("tenant cache is admitted")
+}
+
+fn instance_model(name: &str) -> GenerationModelReference {
+    GenerationModelReference::ModelInstance(ModelInstanceId::new(name).expect("instance id"))
+}
+
+#[test]
+fn sealed_prefix_fork_shares_pages_and_release_of_the_source_keeps_them() {
+    let mut manager = bounded(2, 8);
+    let owner = tenant("tenant-a");
+    let model = instance_model("kv-model-a");
+    let source = tenant_cache(&mut manager, &owner, model.clone(), sharing_policy());
+    manager.prefill_completed(&source, 5).unwrap();
+    assert_eq!(manager.page_pool().stats().live_pages, 3);
+
+    let child = manager
+        .fork_prefix(
+            &owner,
+            &source,
+            &compatibility(model),
+            KvForkScope::SealedPrefix,
+        )
+        .unwrap();
+    assert_eq!(
+        manager.cache(&child).unwrap().layout.current_token_length,
+        4
+    );
+    assert_eq!(
+        manager.page_metadata(&child).unwrap().prefix_shared_pages,
+        2
+    );
+    assert_eq!(manager.owner_of(&child), Some(&owner));
+
+    // The source goes away; the child's shared prefix pages stay leased.
+    manager.release_for_tenant(&owner, &source).unwrap();
+    let stats = manager.page_pool().stats();
+    assert_eq!(stats.live_pages, 2);
+    assert_eq!(stats.free_pages, 6);
+
+    // The child's next token is in a page of its own.
+    manager.decode_append(&child, 1).unwrap();
+    assert_eq!(manager.page_pool().stats().live_pages, 3);
+    assert_eq!(manager.page_pool().stats().free_pages, 5);
+
+    manager.evict_for_tenant(&owner, &child).unwrap();
+    assert_eq!(manager.page_pool().stats().free_pages, 8);
+}
+
+#[test]
+fn full_fork_copies_the_shared_tail_on_truncate_and_rolls_back_the_fork_only() {
+    let mut manager = bounded(2, 8);
+    let owner = tenant("tenant-a");
+    let model = instance_model("kv-model-a");
+    let source = tenant_cache(&mut manager, &owner, model.clone(), sharing_policy());
+    manager.prefill_completed(&source, 5).unwrap();
+    let child = manager
+        .fork_prefix(&owner, &source, &compatibility(model), KvForkScope::Full)
+        .unwrap();
+    assert_eq!(
+        manager.cache(&child).unwrap().layout.current_token_length,
+        5
+    );
+
+    // Speculative rollback of the fork: 5 -> 3 tokens ends mid shared page.
+    manager.truncate(&owner, &child, 2).unwrap();
+    assert_eq!(
+        manager.cache(&child).unwrap().layout.current_token_length,
+        3
+    );
+    assert_eq!(
+        manager.cache(&child).unwrap().layout.position_end_exclusive,
+        3
+    );
+    assert_eq!(manager.page_pool().token_count(&child), Ok(3));
+    assert_eq!(manager.page_pool().stats().copy_on_write_copies, 1);
+    // The source keeps its five committed tokens.
+    assert_eq!(
+        manager.cache(&source).unwrap().layout.current_token_length,
+        5
+    );
+    assert_eq!(manager.page_pool().token_count(&source), Ok(5));
+
+    // Rolling back more than the cache holds is refused and changes nothing.
+    assert_eq!(
+        manager.truncate(&owner, &child, 4),
+        Err(KvCacheError::CacheCapacityExceeded)
+    );
+    assert_eq!(manager.page_pool().token_count(&child), Ok(3));
+}
+
+#[test]
+fn sealed_cache_refuses_truncate_and_full_fork_but_sealed_prefix_fork_is_allowed() {
+    let mut manager = bounded(2, 8);
+    let owner = tenant("tenant-a");
+    let model = instance_model("kv-model-a");
+    let source = tenant_cache(&mut manager, &owner, model.clone(), sharing_policy());
+    manager.prefill_completed(&source, 4).unwrap();
+    manager.seal(&source).unwrap();
+
+    assert_eq!(
+        manager.truncate(&owner, &source, 1),
+        Err(KvCacheError::CacheSealed)
+    );
+    assert_eq!(
+        manager.fork_prefix(
+            &owner,
+            &source,
+            &compatibility(model.clone()),
+            KvForkScope::Full
+        ),
+        Err(KvCacheError::CacheSealed)
+    );
+    let child = manager
+        .fork_prefix(
+            &owner,
+            &source,
+            &compatibility(model),
+            KvForkScope::SealedPrefix,
+        )
+        .unwrap();
+    assert_eq!(
+        manager.cache(&child).unwrap().layout.current_token_length,
+        4
+    );
+}
+
+#[test]
+fn fork_is_refused_without_a_sharing_policy_and_leaves_no_record() {
+    let mut manager = bounded(2, 8);
+    let owner = tenant("tenant-a");
+    let model = instance_model("kv-model-a");
+    let source = tenant_cache(
+        &mut manager,
+        &owner,
+        model.clone(),
+        KvCachePolicy::default(),
+    );
+    manager.prefill_completed(&source, 4).unwrap();
+    let caches_before = manager.caches().count();
+
+    assert_eq!(
+        manager.fork_prefix(
+            &owner,
+            &source,
+            &compatibility(model),
+            KvForkScope::SealedPrefix
+        ),
+        Err(KvCacheError::CacheSharingDenied)
+    );
+    assert_eq!(manager.caches().count(), caches_before);
+    assert_eq!(manager.page_pool().stats().live_pages, 2);
+}
+
+#[test]
+fn one_tenant_cannot_fork_read_release_or_evict_another_tenants_cache() {
+    let mut manager = bounded(2, 16);
+    let a = tenant("tenant-a");
+    let b = tenant("tenant-b");
+    let model = instance_model("kv-model-a");
+    let shared = tenant_cache(&mut manager, &a, model.clone(), sharing_policy());
+    manager.prefill_completed(&shared, 4).unwrap();
+    let compat = compatibility(model);
+
+    // Fork of a shared prefix by the other tenant is refused as unknown.
+    assert_eq!(
+        manager.fork_prefix(&b, &shared, &compat, KvForkScope::SealedPrefix),
+        Err(KvCacheError::CacheNotFound)
+    );
+    assert_eq!(manager.owner_of(&shared), Some(&a));
+
+    // Reads: the other tenant cannot pin the rows, and cannot complete a fence
+    // the owner took.
+    let fence = manager.begin_read(&a, &shared).unwrap();
+    assert_eq!(
+        manager.begin_read(&b, &shared).map(|_| ()),
+        Err(KvCacheError::CacheNotFound)
+    );
+    assert_eq!(
+        manager.complete_read(&b, fence.clone()),
+        Err(KvCacheError::CacheNotFound)
+    );
+    assert_eq!(manager.page_pool().open_fences(), 1);
+
+    // Release and eviction by the other tenant are refused and change nothing.
+    assert_eq!(
+        manager.release_for_tenant(&b, &shared),
+        Err(KvCacheError::CacheNotFound)
+    );
+    assert_eq!(
+        manager.evict_for_tenant(&b, &shared),
+        Err(KvCacheError::CacheNotFound)
+    );
+    assert_eq!(
+        manager.cache(&shared).unwrap().lifecycle,
+        KvCacheLifecycleState::Ready
+    );
+    assert_eq!(manager.page_pool().stats().live_pages, 2);
+
+    // The other tenant's own fork of its own prefix does not reach `shared`.
+    let own = tenant_cache(
+        &mut manager,
+        &b,
+        instance_model("kv-model-a"),
+        sharing_policy(),
+    );
+    manager.prefill_completed(&own, 2).unwrap();
+    assert_eq!(
+        manager.fork_prefix(&b, &shared, &compat_for_b(), KvForkScope::SealedPrefix),
+        Err(KvCacheError::CacheNotFound)
+    );
+    assert_eq!(
+        manager.truncate(&b, &shared, 1),
+        Err(KvCacheError::CacheNotFound)
+    );
+
+    // The owner completes its own read and may evict its cache.
+    manager.complete_read(&a, fence).unwrap();
+    assert_eq!(manager.page_pool().open_fences(), 0);
+    manager.evict_for_tenant(&a, &shared).unwrap();
+    assert_eq!(manager.page_pool().stats().live_pages, 1);
+}
+
+/// The compatibility of a tenant-b requester in the test above: same model
+/// name, so only the tenant check is what refuses it.
+fn compat_for_b() -> KvCacheCompatibility {
+    compatibility(instance_model("kv-model-a"))
+}
+
+#[test]
+fn a_fence_completes_for_its_tenant_after_the_cache_is_forgotten() {
+    let mut manager = bounded(2, 4);
+    let a = tenant("tenant-a");
+    let b = tenant("tenant-b");
+    let cache = tenant_cache(
+        &mut manager,
+        &a,
+        instance_model("kv-model-a"),
+        sharing_policy(),
+    );
+    manager.prefill_completed(&cache, 4).unwrap();
+    let fence = manager.begin_read(&a, &cache).unwrap();
+
+    manager.release_for_tenant(&a, &cache).unwrap();
+    manager.forget_released(&cache).unwrap();
+    assert_eq!(manager.owner_of(&cache), None);
+    // Pages stay pending until the read completes, even though the record is gone.
+    assert_eq!(manager.page_pool().stats().pending_recycle_pages, 2);
+
+    assert_eq!(
+        manager.complete_read(&b, fence.clone()),
+        Err(KvCacheError::CacheNotFound)
+    );
+    manager.complete_read(&a, fence).unwrap();
+    let stats = manager.page_pool().stats();
+    assert_eq!(stats.pending_recycle_pages, 0);
+    assert_eq!(stats.free_pages, 4);
+}
+
+#[test]
+fn reuse_across_model_instances_is_refused_before_any_pages_are_shared() {
+    let mut manager = bounded(2, 8);
+    let owner = tenant("tenant-a");
+    let source = tenant_cache(
+        &mut manager,
+        &owner,
+        instance_model("kv-model-a"),
+        sharing_policy(),
+    );
+    manager.prefill_completed(&source, 4).unwrap();
+    let caches_before = manager.caches().count();
+    let live_before = manager.page_pool().stats().live_pages;
+
+    let other_instance = compatibility(instance_model("kv-model-b"));
+    assert_eq!(
+        manager.fork_prefix(&owner, &source, &other_instance, KvForkScope::SealedPrefix),
+        Err(KvCacheError::CacheModelMismatch)
+    );
+    assert_eq!(manager.caches().count(), caches_before);
+    assert_eq!(manager.page_pool().stats().live_pages, live_before);
+    assert_eq!(manager.page_pool().stats().shared_pages, 0);
+}
+
+#[test]
+fn tenant_ids_are_validated() {
+    assert!(KvTenantId::new("tenant-a.1_x").is_ok());
+    assert_eq!(KvTenantId::new(""), Err(KvCacheError::CacheAdmissionDenied));
+    assert_eq!(
+        KvTenantId::new("tenant/a"),
+        Err(KvCacheError::CacheAdmissionDenied)
+    );
+}
+
+#[test]
+fn page_budget_is_derived_from_the_memory_manager_byte_budget() {
+    // 2 layers, 1 KV head each side, head dimension 4, F32: 64 bytes a token,
+    // so a 16-token page is 1024 bytes.
+    let layout = KvCacheLayoutMetadata::contiguous(2, 1, 4, 64, ComputeDType::Float32);
+    let memory = MemoryManager::new(MemoryManagerConfig {
+        max_runtime_bytes: Some(10 * 1024 + 1000),
+        ..MemoryManagerConfig::default()
+    });
+    let manager = KvCacheManager::with_memory_budget(&memory, &layout).unwrap();
+    assert_eq!(manager.page_pool().config().page_count, 10);
+    assert_eq!(manager.page_pool().config().page_size_tokens, 16);
+
+    // No byte budget: nothing to derive from, so the fixed default remains.
+    let unbounded = MemoryManager::new(MemoryManagerConfig::default());
+    let manager = KvCacheManager::with_memory_budget(&unbounded, &layout).unwrap();
+    assert_eq!(
+        manager.page_pool().config().page_count,
+        DEFAULT_KV_PAGE_COUNT
+    );
+
+    // A budget that cannot hold one page is refused.
+    let tiny = MemoryManager::new(MemoryManagerConfig {
+        max_runtime_bytes: Some(1023),
+        ..MemoryManagerConfig::default()
+    });
+    assert_eq!(
+        KvCacheManager::with_memory_budget(&tiny, &layout).map(|_| ()),
+        Err(KvCacheError::CacheAdmissionDenied)
     );
 }

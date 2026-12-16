@@ -6,7 +6,9 @@
 //! compatibility, memory accounting, policy, affinity, and redacted
 //! observability for this state.
 
-use crate::kv_page_pool::{KvPagePool, KvPagePoolError, KvPoolPressure, KvSequenceState};
+use crate::kv_page_pool::{
+    KvForkScope, KvPagePool, KvPagePoolError, KvPoolPressure, KvReadFence, KvSequenceState,
+};
 use crate::model_instance::ModelInstanceId;
 use crate::{
     ComputeDType, DTypeDescriptor, DeviceBinding, FallbackClass, GenerationModelReference,
@@ -14,8 +16,36 @@ use crate::{
     MemoryAllocationOwner, MemoryAllocationRequest, MemoryDTypeRelation, MemoryManager,
     MemoryPlacement, ProviderBinding, ResourceAffinity, TensorResourceId, TokenId, TokenizerId,
 };
+use magnetar_core::CompletionTokenId;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, error::Error, fmt};
+
+/// The tenant that owns caches in a [`KvCacheManager`]. Caches created with
+/// [`KvCacheManager::create_for_tenant`] belong to one tenant, and the
+/// tenant-scoped operations reach them through that tenant only. A foreign
+/// tenant gets the same `CacheNotFound` an unknown id gets, so the existence of
+/// another tenant's cache is not disclosed.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct KvTenantId(String);
+
+impl KvTenantId {
+    pub fn new(value: impl Into<String>) -> Result<Self, KvCacheError> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > 128
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return Err(KvCacheError::CacheAdmissionDenied);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct KvCacheId(String);
@@ -686,6 +716,8 @@ pub enum KvCacheObservationKind {
     MemoryPressure,
     MovementRequired,
     SharingDenied,
+    Forked,
+    Truncated,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -732,6 +764,13 @@ pub struct KvCacheManager {
     /// ledger holds the pages its committed tokens occupy. The Provider-owned
     /// K/V tensors are not moved; see [`KvPagePool::new_ledger`].
     pages: KvPagePool,
+    /// Tenant owning each cache created by [`Self::create_for_tenant`] or
+    /// forked by [`Self::fork_prefix`]. A cache without an entry belongs to
+    /// the Runtime, and no tenant-scoped operation reaches it.
+    owners: BTreeMap<KvCacheId, KvTenantId>,
+    /// Tenant that began each open read fence, so a fence is completed only by
+    /// the tenant that took it, even after its cache is forgotten.
+    fence_owners: BTreeMap<CompletionTokenId, KvTenantId>,
 }
 
 impl Default for KvCacheManager {
@@ -741,10 +780,44 @@ impl Default for KvCacheManager {
 }
 
 impl KvCacheManager {
+    /// A manager with the fixed default page budget. Use
+    /// [`Self::with_memory_budget`] when a `MemoryManager` budget is known.
     pub fn new() -> Self {
         let pages = KvPagePool::new_ledger(DEFAULT_KV_PAGE_SIZE_TOKENS, DEFAULT_KV_PAGE_COUNT)
             .expect("default KV page budget is non-zero");
         Self::with_page_pool(pages)
+    }
+
+    /// A manager whose page budget is derived from the `MemoryManager`'s
+    /// runtime byte budget (`max_runtime_bytes`): as many
+    /// [`DEFAULT_KV_PAGE_SIZE_TOKENS`]-token pages as fit, where a token costs
+    /// what `layout` stores per token. The runtime budget is shared by every
+    /// allocation class, so this is an upper bound on KV pages: `allocate_memory`
+    /// still asks the `MemoryManager` for each allocation. Without a byte
+    /// budget there is nothing to derive from, and the fixed default is used.
+    /// Fails if one page does not fit the budget.
+    pub fn with_memory_budget(
+        memory: &MemoryManager,
+        layout: &KvCacheLayoutMetadata,
+    ) -> Result<Self, KvCacheError> {
+        let Some(budget) = memory.config().max_runtime_bytes else {
+            return Ok(Self::new());
+        };
+        let mut per_token = layout.clone();
+        per_token.token_capacity = 1;
+        per_token.current_token_length = 0;
+        let page_bytes = per_token
+            .estimated_storage_bytes()?
+            .checked_mul(u64::from(DEFAULT_KV_PAGE_SIZE_TOKENS))
+            .filter(|bytes| *bytes > 0)
+            .ok_or(KvCacheError::CacheAdmissionDenied)?;
+        let pages = u32::try_from(budget / page_bytes).unwrap_or(u32::MAX);
+        if pages == 0 {
+            return Err(KvCacheError::CacheAdmissionDenied);
+        }
+        let pool =
+            KvPagePool::new_ledger(DEFAULT_KV_PAGE_SIZE_TOKENS, pages).map_err(pool_error)?;
+        Ok(Self::with_page_pool(pool))
     }
 
     /// A manager whose page ledger is `pages`, for a bounded page budget.
@@ -754,6 +827,8 @@ impl KvCacheManager {
             caches: BTreeMap::new(),
             observations: Vec::new(),
             pages,
+            owners: BTreeMap::new(),
+            fence_owners: BTreeMap::new(),
         }
     }
 
@@ -960,6 +1035,7 @@ impl KvCacheManager {
         // The page record of a released cache is already retired by
         // `release`; dropping it here only frees the bookkeeping.
         let _ = self.pages.forget(id);
+        self.owners.remove(id);
         self.caches.remove(id).ok_or(KvCacheError::CacheNotFound)
     }
 
@@ -994,6 +1070,199 @@ impl KvCacheManager {
             self.release(id)?;
         }
         Ok(ids)
+    }
+
+    /// Creates a cache owned by `tenant`. Its tenant-scoped operations are
+    /// reachable through `tenant` only.
+    pub fn create_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        cache: KvCache,
+    ) -> Result<KvCacheId, KvCacheError> {
+        let id = self.create(cache)?;
+        self.owners.insert(id.clone(), tenant.clone());
+        Ok(id)
+    }
+
+    /// The tenant that owns `id`, if it was created or forked for a tenant.
+    pub fn owner_of(&self, id: &KvCacheId) -> Option<&KvTenantId> {
+        self.owners.get(id)
+    }
+
+    /// Releases a cache owned by `tenant`; see [`Self::release`].
+    pub fn release_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        id: &KvCacheId,
+    ) -> Result<(), KvCacheError> {
+        self.authorize(tenant, id)?;
+        self.release(id)
+    }
+
+    /// Evicts a cache owned by `tenant`; see [`Self::evict`].
+    pub fn evict_for_tenant(
+        &mut self,
+        tenant: &KvTenantId,
+        id: &KvCacheId,
+    ) -> Result<(), KvCacheError> {
+        self.authorize(tenant, id)?;
+        self.evict(id)
+    }
+
+    /// Forks `source` into a new cache owned by `tenant`, sharing its pages
+    /// copy-on-write (prefix sharing). `SealedPrefix` shares the full pages
+    /// only; `Full` also shares a partial tail, which the first owner to
+    /// append copies. No page is admitted, so a fork never fails for memory.
+    /// `source` must be owned by `tenant`, must allow sharing, and must be
+    /// compatible with `requested` (same model instance, tokenizer and prompt
+    /// fingerprint). A `Full` fork of a sealed cache is refused. The fork holds
+    /// its own page references, so `source` may be released or evicted while
+    /// the fork lives, and the shared pages are retired only after both.
+    ///
+    /// Ledger accounting only: Provider-owned K/V tensors are not copied, and
+    /// the fork carries no `MemoryManager` allocation of its own.
+    pub fn fork_prefix(
+        &mut self,
+        tenant: &KvTenantId,
+        source: &KvCacheId,
+        requested: &KvCacheCompatibility,
+        scope: KvForkScope,
+    ) -> Result<KvCacheId, KvCacheError> {
+        self.authorize(tenant, source)?;
+        let parent = self.cache(source)?;
+        if parent.policy.sharing == KvCacheSharingPolicy::Deny {
+            return Err(KvCacheError::CacheSharingDenied);
+        }
+        if scope == KvForkScope::Full && parent.lifecycle == KvCacheLifecycleState::Sealed {
+            return Err(KvCacheError::CacheSealed);
+        }
+        self.validate_reuse(source, requested, None)?;
+
+        let parent = self.cache(source)?;
+        let (scope_kind, compatibility, policy, residency) = (
+            parent.scope,
+            parent.compatibility.clone(),
+            parent.policy.clone(),
+            parent.residency.clone(),
+        );
+        let mut layout = parent.layout.clone();
+        let id = KvCacheId::runtime_issued(self.next_id);
+        self.pages
+            .fork(source, id.clone(), scope)
+            .map_err(pool_error)?;
+        let tokens = self.pages.token_count(&id).map_err(pool_error)?;
+
+        layout.current_token_length = tokens;
+        layout.position_end_exclusive = layout.position_start.saturating_add(u64::from(tokens));
+        let mut cache = KvCache::new(id.clone(), scope_kind, compatibility, layout)
+            .with_policy(policy)
+            .with_residency(residency);
+        cache.residency.memory_allocation = None;
+        cache.lifecycle = if tokens == 0 {
+            KvCacheLifecycleState::Empty
+        } else {
+            KvCacheLifecycleState::Ready
+        };
+        self.next_id = self.next_id.saturating_add(1);
+        self.caches.insert(id.clone(), cache);
+        self.owners.insert(id.clone(), tenant.clone());
+        self.observe(
+            KvCacheObservationKind::Forked,
+            Some(id.clone()),
+            "kv cache prefix forked",
+        );
+        Ok(id)
+    }
+
+    /// Drops the last `rows` committed tokens of a cache owned by `tenant`, for
+    /// speculative-decoding rollback. Pages left without a token are released
+    /// at once, or wait for a read fence that still pins them. A partial tail
+    /// shared with a fork or pinned by a read is copied first, so other holders
+    /// keep their rows. A sealed cache is refused.
+    pub fn truncate(
+        &mut self,
+        tenant: &KvTenantId,
+        id: &KvCacheId,
+        rows: u32,
+    ) -> Result<(), KvCacheError> {
+        self.authorize(tenant, id)?;
+        let cache = self.cache(id)?;
+        match cache.lifecycle {
+            KvCacheLifecycleState::Ready | KvCacheLifecycleState::Active => {}
+            KvCacheLifecycleState::Sealed => return Err(KvCacheError::CacheSealed),
+            KvCacheLifecycleState::Evicted => return Err(KvCacheError::CacheEvicted),
+            KvCacheLifecycleState::Released => return Err(KvCacheError::CacheReleased),
+            KvCacheLifecycleState::Invalid | KvCacheLifecycleState::Failed => {
+                return Err(KvCacheError::CacheInvalid);
+            }
+            _ => return Err(KvCacheError::CacheIncompatible),
+        }
+        let next_length = cache
+            .layout
+            .current_token_length
+            .checked_sub(rows)
+            .ok_or(KvCacheError::CacheCapacityExceeded)?;
+        self.pages.truncate(id, rows).map_err(pool_error)?;
+        let cache = self.cache_mut(id)?;
+        cache.layout.current_token_length = next_length;
+        cache.layout.position_end_exclusive = cache
+            .layout
+            .position_start
+            .saturating_add(u64::from(next_length));
+        self.observe(
+            KvCacheObservationKind::Truncated,
+            Some(id.clone()),
+            "kv cache truncated",
+        );
+        Ok(())
+    }
+
+    /// Pins the committed rows of a cache owned by `tenant` for an in-flight
+    /// read. Complete it with [`Self::complete_read`] by the same tenant.
+    pub fn begin_read(
+        &mut self,
+        tenant: &KvTenantId,
+        id: &KvCacheId,
+    ) -> Result<KvReadFence, KvCacheError> {
+        self.authorize(tenant, id)?;
+        let fence = self.pages.begin_read(id).map_err(pool_error)?;
+        self.fence_owners
+            .insert(fence.completion_token(), tenant.clone());
+        Ok(fence)
+    }
+
+    /// Ends a read taken by `tenant`. Pages it was the last holder of return
+    /// to the free list, unless a release is still waiting on them.
+    pub fn complete_read(
+        &mut self,
+        tenant: &KvTenantId,
+        fence: KvReadFence,
+    ) -> Result<(), KvCacheError> {
+        self.authorize_fence(tenant, &fence)?;
+        let token = fence.completion_token();
+        self.pages.complete_read(fence).map_err(pool_error)?;
+        self.fence_owners.remove(&token);
+        Ok(())
+    }
+
+    fn authorize(&self, tenant: &KvTenantId, id: &KvCacheId) -> Result<(), KvCacheError> {
+        match self.owners.get(id) {
+            Some(owner) if owner == tenant => Ok(()),
+            _ => Err(KvCacheError::CacheNotFound),
+        }
+    }
+
+    /// A fence is checked against the tenant that began it, not against its
+    /// cache, so the fence still completes after its cache is forgotten.
+    fn authorize_fence(
+        &self,
+        tenant: &KvTenantId,
+        fence: &KvReadFence,
+    ) -> Result<(), KvCacheError> {
+        match self.fence_owners.get(&fence.completion_token()) {
+            Some(owner) if owner == tenant => Ok(()),
+            _ => Err(KvCacheError::CacheNotFound),
+        }
     }
 
     /// Validates the cache transition on a copy, then commits `tokens` to the
