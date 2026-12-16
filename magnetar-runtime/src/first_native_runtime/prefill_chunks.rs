@@ -303,7 +303,7 @@ where
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-fn release_staged_history(
+pub(super) fn release_staged_history(
     runtime: &mut Runtime,
     executor: &Arc<dyn ProviderExecutionApi>,
     history: &LayerKvMap,

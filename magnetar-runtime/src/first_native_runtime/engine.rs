@@ -1851,7 +1851,7 @@ impl E2eRuntimeModelExecutionEngine {
     /// capacity bucket for a bucketed prefill (`replay-bucketed-prefill`),
     /// stores of exactly `rows_needed` rows owned by the request otherwise,
     /// or when the pool cannot hold the set.
-    fn prefill_kv_stores(
+    pub(super) fn prefill_kv_stores(
         &self,
         runtime: &mut Runtime,
         request: &GenerationRequest,
@@ -2015,7 +2015,7 @@ impl E2eRuntimeModelExecutionEngine {
     /// compatibility and KV layout metadata; a later step only continues a
     /// history whose recorded precisions are those this model's stores now
     /// resolve to, and refuses any other as incompatible.
-    fn check_kv_history_precisions(
+    pub(super) fn check_kv_history_precisions(
         &self,
         runtime: &mut Runtime,
         request: &GenerationRequest,
