@@ -1099,7 +1099,6 @@ dependencies = [
 name = "magnetar-kernel"
 version = "1.0.0"
 dependencies = [
- "ed25519-dalek",
  "flate2",
  "magnetar-core",
  "magnetar-graph",
