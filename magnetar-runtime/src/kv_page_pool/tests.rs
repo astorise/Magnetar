@@ -358,13 +358,13 @@ fn assert_invariants(pool: &KvPagePool) {
         if sequence.state != KvSequenceState::Active {
             assert!(sequence.pages.is_empty(), "retired sequence keeps pages");
         }
-        for page in &sequence.pages {
+        for page in sequence.pages.iter() {
             owners[page.0 as usize] += 1;
         }
     }
     let mut fences = vec![0u32; page_count];
     for pages in pool.fences.values() {
-        for page in pages {
+        for page in pages.iter() {
             fences[page.0 as usize] += 1;
         }
     }
@@ -404,6 +404,186 @@ fn assert_invariants(pool: &KvPagePool) {
         stats.free_pages + stats.live_pages + stats.pending_recycle_pages,
         stats.page_count
     );
+    assert_counters_match_scan(pool);
+}
+
+/// The incrementally kept counters must equal a full scan of the page table,
+/// which is the definition they replace.
+fn assert_counters_match_scan(pool: &KvPagePool) {
+    let page_size = pool.config.page_size_tokens;
+    let (mut live, mut shared, mut sealed, mut occupied, mut fragmented) =
+        (0u32, 0u32, 0u32, 0u64, 0u64);
+    for slot in pool.alloc.slots.iter().filter(|slot| slot.owners > 0) {
+        live += 1;
+        shared += u32::from(slot.owners > 1);
+        sealed += u32::from(slot.occupied == page_size);
+        occupied += u64::from(slot.occupied);
+        fragmented += u64::from(page_size - slot.occupied);
+    }
+    let stats = pool.stats();
+    assert_eq!(stats.live_pages, live, "live counter drifted");
+    assert_eq!(stats.shared_pages, shared, "shared counter drifted");
+    assert_eq!(stats.sealed_pages, sealed, "sealed counter drifted");
+    assert_eq!(
+        stats.occupied_token_slots, occupied,
+        "occupied counter drifted"
+    );
+    assert_eq!(
+        stats.internal_fragmentation_slots, fragmented,
+        "fragmentation counter drifted"
+    );
+}
+
+#[test]
+fn truncate_releases_pages_that_lose_their_last_token() {
+    let mut pool = pool(8, 2, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 5, 1)).unwrap();
+    assert_eq!(pool.stats().free_pages, 5);
+
+    // 5 -> 4 keeps the partial tail's page and drops nothing.
+    let outcome = pool.truncate(&id("a"), 1).unwrap();
+    assert_eq!(outcome.token_count, 4);
+    assert_eq!(outcome.pages_released, 1);
+    assert_eq!(outcome.copy_on_write_copies, 0);
+    assert_eq!(pool.stats().free_pages, 6);
+    assert_eq!(pool.stats().occupied_token_slots, 4);
+    assert_counters_match_scan(&pool);
+
+    // Dropping to a partial page keeps it and shrinks its occupancy.
+    let outcome = pool.truncate(&id("a"), 1).unwrap();
+    assert_eq!(outcome.pages_released, 0);
+    assert_eq!(pool.token_count(&id("a")), Ok(3));
+    assert_eq!(pool.stats().occupied_token_slots, 3);
+    assert_eq!(pool.stats().internal_fragmentation_slots, 1);
+
+    // Appending after a rollback reuses the freed slots and rewrites the rows.
+    pool.append(&id("a"), &rows(90.0, 1, 1)).unwrap();
+    let fence = pool.begin_read(&id("a")).unwrap();
+    assert_eq!(row(&pool, &fence, 2), vec![2.0]);
+    assert_eq!(row(&pool, &fence, 3), vec![90.0]);
+    pool.complete_read(fence).unwrap();
+    assert_invariants(&pool);
+}
+
+#[test]
+fn truncate_refuses_more_than_held_and_zero_is_a_no_op() {
+    let mut pool = pool(4, 2, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 3, 1)).unwrap();
+    let before = pool.stats();
+    assert_eq!(
+        pool.truncate(&id("a"), 4),
+        Err(KvPagePoolError::TruncateOutOfRange)
+    );
+    assert_eq!(pool.token_count(&id("a")), Ok(3));
+    assert_eq!(pool.truncate(&id("a"), 0).unwrap().pages_released, 0);
+    assert_eq!(pool.stats(), before);
+    assert_invariants(&pool);
+}
+
+#[test]
+fn truncate_of_a_shared_tail_copies_it_and_leaves_the_fork_intact() {
+    let mut pool = pool(8, 2, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 5, 1)).unwrap();
+    pool.fork(&id("a"), id("b"), KvForkScope::Full).unwrap();
+    let shared_mid = pool.pages_of(&id("a")).unwrap()[1];
+
+    // New length 3 ends mid-page in the shared page 1, so it is copied; page 2
+    // loses its only token and is released by `a` alone.
+    let outcome = pool.truncate(&id("a"), 2).unwrap();
+    assert_eq!(outcome.token_count, 3);
+    assert_eq!(outcome.copy_on_write_copies, 1);
+    assert_eq!(outcome.pages_released, 1);
+    assert_ne!(pool.pages_of(&id("a")).unwrap()[1], shared_mid);
+    assert_eq!(pool.pages_of(&id("b")).unwrap()[1], shared_mid);
+    assert_eq!(pool.token_count(&id("b")), Ok(5));
+    assert_eq!(pool.stats().shared_pages, 1);
+
+    // The fork still reads all five rows; the rolled-back owner has three.
+    let b_fence = pool.begin_read(&id("b")).unwrap();
+    assert_eq!(row(&pool, &b_fence, 4), vec![4.0]);
+    pool.complete_read(b_fence).unwrap();
+    assert_invariants(&pool);
+}
+
+#[test]
+fn truncate_of_a_fenced_tail_keeps_pinned_rows_and_defers_recycle() {
+    let mut pool = pool(4, 2, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 4, 1)).unwrap();
+    let fence = pool.begin_read(&id("a")).unwrap();
+    let pinned_tail = pool.pages_of(&id("a")).unwrap()[1];
+
+    // New length 3 ends mid-page in a page that a read pins: the tail is
+    // copied, so the pinned page keeps its rows for the fence and the owner
+    // drops it, which leaves it pending recycle.
+    let outcome = pool.truncate(&id("a"), 1).unwrap();
+    assert_eq!(outcome.copy_on_write_copies, 1);
+    assert_eq!(outcome.pages_released, 0);
+    assert_ne!(pool.pages_of(&id("a")).unwrap()[1], pinned_tail);
+    assert_eq!(row(&pool, &fence, 2), vec![2.0]);
+    assert_eq!(row(&pool, &fence, 3), vec![3.0]);
+    assert_eq!(pool.stats().pending_recycle_pages, 1);
+    assert_invariants(&pool);
+
+    // Dropping to length 1 needs a copy of page 0, which the fence also pins,
+    // and releases page 2 at once. Both pinned pages wait for the fence.
+    let outcome = pool.truncate(&id("a"), 2).unwrap();
+    assert_eq!(outcome.copy_on_write_copies, 1);
+    assert_eq!(outcome.pages_released, 1);
+    let stats = pool.stats();
+    assert_eq!(stats.pending_recycle_pages, 2);
+    assert_eq!(stats.free_pages, 1);
+    assert_eq!(row(&pool, &fence, 0), vec![0.0]);
+    assert_invariants(&pool);
+
+    pool.complete_read(fence).unwrap();
+    let stats = pool.stats();
+    assert_eq!(stats.pending_recycle_pages, 0);
+    assert_eq!(stats.live_pages, 1);
+    assert_eq!(stats.free_pages, 3);
+    assert_invariants(&pool);
+}
+
+#[test]
+fn fence_snapshot_is_not_disturbed_by_later_appends_or_truncation() {
+    let mut pool = pool(8, 2, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 4, 1)).unwrap();
+    let fence = pool.begin_read(&id("a")).unwrap();
+    // Opening the read shares the page list; the owner's next page is not
+    // visible through the fence and the fence's rows do not move.
+    pool.append(&id("a"), &rows(40.0, 3, 1)).unwrap();
+    pool.truncate(&id("a"), 5).unwrap();
+    assert_eq!(fence.token_count(), 4);
+    assert_eq!(row(&pool, &fence, 0), vec![0.0]);
+    assert_eq!(row(&pool, &fence, 3), vec![3.0]);
+    assert_invariants(&pool);
+    pool.complete_read(fence).unwrap();
+    assert_invariants(&pool);
+}
+
+#[test]
+fn ledger_truncate_and_fork_track_tokens_without_rows() {
+    let mut pool = KvPagePool::new_ledger(4, 4).unwrap();
+    pool.create_sequence_with_tokens(id("a"), 10).unwrap();
+    assert_eq!(pool.stats().free_pages, 1);
+    pool.fork(&id("a"), id("b"), KvForkScope::SealedPrefix)
+        .unwrap();
+    assert_eq!(pool.token_count(&id("b")), Ok(8));
+    // New length 7 ends mid-page in page 1, which `b` shares, so it is copied
+    // using the one free page; page 2 is released.
+    let outcome = pool.truncate(&id("a"), 3).unwrap();
+    assert_eq!(pool.token_count(&id("a")), Ok(7));
+    assert_eq!(outcome.copy_on_write_copies, 1);
+    assert_eq!(pool.stats().free_pages, 1);
+    pool.release(&id("a")).unwrap();
+    assert_eq!(pool.stats().free_pages, 2);
+    pool.release(&id("b")).unwrap();
+    assert_eq!(pool.stats().free_pages, 4);
+    assert_invariants(&pool);
 }
 
 #[test]
@@ -565,4 +745,87 @@ fn invariants_hold_under_a_deterministic_mixed_workload() {
     let stats = pool.stats();
     assert_eq!(stats.free_pages, stats.page_count);
     assert_eq!(stats.pressure, KvPoolPressure::Available);
+}
+
+/// Three four-token pages, all in use: a ten-token sequence whose sealed
+/// prefix (pages 0 and 1) is forked. Truncating by three tokens keeps pages 0
+/// and 1 and must copy page 1, which the fork shares, for the seven-token
+/// tail. Page 2 is exclusively owned and loses its last owner, so it returns
+/// to the free list at once and can supply that copy.
+#[test]
+fn truncate_admits_its_tail_copy_on_pages_it_drops() {
+    let mut pool = pool(3, 4, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 10, 1)).unwrap();
+    pool.fork(&id("a"), id("b"), KvForkScope::SealedPrefix)
+        .unwrap();
+    assert_eq!(pool.stats().free_pages, 0);
+
+    let outcome = pool.truncate(&id("a"), 3).unwrap();
+    assert_eq!(outcome.token_count, 7);
+    assert_eq!(outcome.pages_released, 1);
+    assert_eq!(outcome.copy_on_write_copies, 1);
+    assert_eq!(pool.stats().free_pages, 0);
+    assert_eq!(pool.stats().pending_recycle_pages, 0);
+    assert_eq!(pool.token_count(&id("b")), Ok(8));
+
+    let a_fence = pool.begin_read(&id("a")).unwrap();
+    assert_eq!(row(&pool, &a_fence, 6), vec![6.0]);
+    pool.complete_read(a_fence).unwrap();
+    let b_fence = pool.begin_read(&id("b")).unwrap();
+    assert_eq!(row(&pool, &b_fence, 7), vec![7.0]);
+    pool.complete_read(b_fence).unwrap();
+    assert_invariants(&pool);
+    assert_counters_match_scan(&pool);
+}
+
+/// The same pool, but the fork shares the whole sequence, so the dropped page
+/// is still held by the fork and frees nothing. The tail copy has no page, so
+/// the truncate is refused, and the refusal changes nothing.
+#[test]
+fn truncate_refuses_a_tail_copy_that_no_freed_page_can_supply() {
+    let mut pool = pool(3, 4, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 10, 1)).unwrap();
+    pool.fork(&id("a"), id("b"), KvForkScope::Full).unwrap();
+    let before = pool.stats();
+    let pages_before = pool.pages_of(&id("a")).unwrap().to_vec();
+    assert_eq!(
+        pool.truncate(&id("a"), 3),
+        Err(KvPagePoolError::PoolExhausted {
+            needed: 1,
+            free: 0,
+            pending_recycle: 0,
+        })
+    );
+    assert_eq!(pool.token_count(&id("a")), Ok(10));
+    assert_eq!(pool.pages_of(&id("a")).unwrap(), pages_before.as_slice());
+    assert_eq!(pool.stats(), before);
+    assert_invariants(&pool);
+}
+
+/// A read fence pinning the dropped page does not make it free: the page only
+/// goes pending recycle when `a` drops it, so the tail copy is still refused
+/// until the fence completes.
+#[test]
+fn truncate_does_not_count_a_fenced_dropped_page_as_free() {
+    let mut pool = pool(3, 4, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 10, 1)).unwrap();
+    pool.fork(&id("a"), id("b"), KvForkScope::SealedPrefix)
+        .unwrap();
+    let fence = pool.begin_read(&id("a")).unwrap();
+    let before = pool.stats();
+    assert_eq!(
+        pool.truncate(&id("a"), 3),
+        Err(KvPagePoolError::PoolExhausted {
+            needed: 1,
+            free: 0,
+            pending_recycle: 0,
+        })
+    );
+    assert_eq!(pool.token_count(&id("a")), Ok(10));
+    assert_eq!(pool.stats(), before);
+    assert_invariants(&pool);
+    pool.complete_read(fence).unwrap();
 }

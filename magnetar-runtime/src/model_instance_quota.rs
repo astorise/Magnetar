@@ -40,6 +40,11 @@ pub enum ModelInstanceQuotaError {
         model: ModelInstanceId,
         charged: u64,
     },
+    /// The quota ledger can only be enabled before any Model Instance exists,
+    /// so every live instance is accounted for from its creation.
+    InstancesPresent {
+        count: usize,
+    },
 }
 
 impl fmt::Display for ModelInstanceQuotaError {
@@ -75,6 +80,10 @@ impl fmt::Display for ModelInstanceQuotaError {
             Self::ModelHasCharges { model, charged } => write!(
                 f,
                 "model {model:?} still has {charged} bytes charged and cannot be unregistered"
+            ),
+            Self::InstancesPresent { count } => write!(
+                f,
+                "the model memory quota must be enabled before instances exist ({count} present)"
             ),
         }
     }
@@ -116,13 +125,7 @@ impl ModelInstanceQuotaLedger {
         if self.accounts.contains_key(&model) {
             return Err(ModelInstanceQuotaError::AlreadyRegistered(model));
         }
-        let unreserved = self.budget_bytes - self.reserved_bytes();
-        if quota_bytes > unreserved {
-            return Err(ModelInstanceQuotaError::ReservationExceedsBudget {
-                requested: quota_bytes,
-                unreserved,
-            });
-        }
+        self.can_reserve(quota_bytes)?;
         self.accounts.insert(
             model,
             ModelAccount {
@@ -131,6 +134,27 @@ impl ModelInstanceQuotaLedger {
             },
         );
         Ok(())
+    }
+
+    /// Checks, without changing state, that a quota of `quota_bytes` fits in
+    /// the budget left after the existing reservations. Zero is refused.
+    pub fn can_reserve(&self, quota_bytes: u64) -> Result<(), ModelInstanceQuotaError> {
+        if quota_bytes == 0 {
+            return Err(ModelInstanceQuotaError::ZeroQuota);
+        }
+        let unreserved = self.budget_bytes - self.reserved_bytes();
+        if quota_bytes > unreserved {
+            return Err(ModelInstanceQuotaError::ReservationExceedsBudget {
+                requested: quota_bytes,
+                unreserved,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether `model` holds a reservation in this ledger.
+    pub fn is_registered(&self, model: &ModelInstanceId) -> bool {
+        self.accounts.contains_key(model)
     }
 
     /// Charges `bytes` against `model`'s own quota. Other models' accounts
