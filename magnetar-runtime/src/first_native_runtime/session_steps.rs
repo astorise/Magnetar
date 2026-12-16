@@ -733,7 +733,7 @@ impl ProductionLoadedModel {
         // span is full: a padded row would advance the state past the suffix.
         let graphs = self.prompt_graphs(span_len)?;
         let bindings = if graphs.recurrent {
-            if (prompt - boundary as u64) % span_len != 0 {
+            if !(prompt - boundary as u64).is_multiple_of(span_len) {
                 return Ok(FirstNativePrefixPrefill::Miss {
                     reason: "recurrent prefix reuse needs spans that divide the suffix",
                 });
