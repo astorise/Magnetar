@@ -352,7 +352,8 @@ fn forget_only_removes_inactive_sequences() {
 /// Checks the bookkeeping that every operation must keep true.
 fn assert_invariants(pool: &KvPagePool) {
     let page_size = pool.config.page_size_tokens;
-    let mut owners = vec![0u32; pool.slots.len()];
+    let page_count = pool.config.page_count as usize;
+    let mut owners = vec![0u32; page_count];
     for sequence in pool.sequences.values() {
         if sequence.state != KvSequenceState::Active {
             assert!(sequence.pages.is_empty(), "retired sequence keeps pages");
@@ -361,35 +362,119 @@ fn assert_invariants(pool: &KvPagePool) {
             owners[page.0 as usize] += 1;
         }
     }
-    let mut fences = vec![0u32; pool.slots.len()];
+    let mut fences = vec![0u32; page_count];
     for pages in pool.fences.values() {
         for page in pages {
             fences[page.0 as usize] += 1;
         }
     }
-    let mut on_free_list = vec![false; pool.slots.len()];
-    for page in &pool.free {
+    let used = pool.alloc.slots.len();
+    assert!(used <= page_count, "page table exceeds page count");
+    let mut on_free_list = vec![false; page_count];
+    for page in &pool.alloc.recycled {
         assert!(!on_free_list[page.0 as usize], "page listed free twice");
         on_free_list[page.0 as usize] = true;
     }
-    for (index, slot) in pool.slots.iter().enumerate() {
+    let mut pending = 0u32;
+    for index in 0..page_count {
+        // Pages past the used table are fresh and free.
+        let slot = pool.alloc.slots.get(index).copied().unwrap_or_default();
         assert_eq!(slot.owners, owners[index], "owner count of page {index}");
         assert_eq!(slot.fences, fences[index], "fence count of page {index}");
+        let free = index >= used || on_free_list[index];
         assert_eq!(
-            on_free_list[index],
+            free,
             !slot.is_allocated(),
             "free list disagrees with refcounts for page {index}"
         );
+        if slot.owners == 0 && slot.fences > 0 {
+            pending += 1;
+        }
         assert!(slot.occupied <= page_size);
         if slot.is_allocated() {
             assert!(slot.occupied > 0, "allocated page {index} holds no tokens");
         }
     }
+    assert_eq!(
+        pending, pool.alloc.pending_recycle,
+        "pending-recycle counter drifted"
+    );
     let stats = pool.stats();
     assert_eq!(
         stats.free_pages + stats.live_pages + stats.pending_recycle_pages,
         stats.page_count
     );
+}
+
+#[test]
+fn ledger_pool_accounts_pages_and_sharing_without_rows() {
+    let mut pool = KvPagePool::new_ledger(2, 4).unwrap();
+    assert!(!pool.stores_rows());
+    pool.create_sequence(id("parent")).unwrap();
+    let outcome = pool.append_tokens(&id("parent"), 3).unwrap();
+    assert_eq!(outcome.token_count, 3);
+    assert_eq!(outcome.pages_allocated, 2);
+    assert_eq!(
+        pool.append(&id("parent"), &[0.0]),
+        Err(KvPagePoolError::NoRowStorage)
+    );
+
+    pool.fork(&id("parent"), id("child"), KvForkScope::Full)
+        .unwrap();
+    let child = pool.append_tokens(&id("child"), 1).unwrap();
+    assert_eq!(child.copy_on_write_copies, 1);
+    assert_eq!(child.token_count, 4);
+    assert_eq!(pool.token_count(&id("parent")), Ok(3), "parent unaffected");
+    assert_invariants(&pool);
+
+    pool.release(&id("parent")).unwrap();
+    pool.cancel(&id("child")).unwrap();
+    assert_invariants(&pool);
+    let stats = pool.stats();
+    assert_eq!(stats.free_pages, 4, "all ledger pages return on retirement");
+    assert_eq!(stats.pending_recycle_pages, 0);
+}
+
+#[test]
+fn row_pool_refuses_token_only_appends() {
+    let mut pool = pool(2, 2, 2);
+    pool.create_sequence(id("seq-a")).unwrap();
+    assert_eq!(
+        pool.append_tokens(&id("seq-a"), 1),
+        Err(KvPagePoolError::RowStorageRequired)
+    );
+}
+
+#[test]
+fn grow_adds_free_pages_and_keeps_existing_leases() {
+    let mut pool = pool(1, 2, 1);
+    pool.create_sequence(id("seq-a")).unwrap();
+    pool.append(&id("seq-a"), &rows(7.0, 2, 1)).unwrap();
+    pool.grow(2).unwrap();
+    assert_eq!(pool.stats().page_count, 3);
+    assert_eq!(pool.stats().free_pages, 2);
+    pool.create_sequence(id("seq-b")).unwrap();
+    pool.append(&id("seq-b"), &rows(1.0, 4, 1)).unwrap();
+    let fence = pool.begin_read(&id("seq-a")).unwrap();
+    assert_eq!(row(&pool, &fence, 1), vec![8.0]);
+    pool.complete_read(fence).unwrap();
+    assert_invariants(&pool);
+}
+
+#[test]
+fn large_budget_is_lazy_and_admission_is_incremental() {
+    const PAGES: u32 = 1 << 20;
+    let mut pool = KvPagePool::new_ledger(16, PAGES).unwrap();
+    assert_eq!(pool.stats().free_pages, PAGES);
+    pool.create_sequence(id("seq-a")).unwrap();
+    // 33 tokens at 16 per page take three pages.
+    pool.append_tokens(&id("seq-a"), 33).unwrap();
+    assert_eq!(pool.alloc.slots.len(), 3, "only used pages have a slot");
+    let stats = pool.stats();
+    assert_eq!(stats.live_pages, 3);
+    assert_eq!(stats.free_pages, PAGES - 3);
+    assert_eq!(pool.check_append(&id("seq-a"), 1), Ok(()));
+    assert_invariants(&pool);
 }
 
 #[test]
