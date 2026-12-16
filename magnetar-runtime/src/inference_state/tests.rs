@@ -609,7 +609,8 @@ fn kv_cache_with_capacity(
         ModelRevision::new("rev-1").unwrap(),
         ModelDigest::parse(DIGEST_A).unwrap(),
     ));
-    let compatibility = KvCacheCompatibility::new(model, TokenizerId::new("tok-1").unwrap());
+    let mut compatibility = KvCacheCompatibility::new(model, TokenizerId::new("tok-1").unwrap());
+    compatibility.model_architecture = Some("component-1".into());
     let mut layout = KvCacheLayoutMetadata::contiguous(2, 1, 2, 8, ComputeDType::Float32);
     layout.storage_dtype = DTypeDescriptor::portable(ComputeDType::Float32);
     layout.current_token_length = 3;
@@ -671,15 +672,8 @@ fn capture_from_reference_cpu_reads_committed_kv_into_a_portable_envelope() {
     let provider = crate::reference_cpu::ReferenceCpuExecutor::new();
     let cache = kv_cache(&provider, 1.0);
     let rng = SamplingRngState::inspectable(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    let captured = capture_kv_state(
-        &provider,
-        &cache,
-        identity(),
-        &rng,
-        capture_authorization(),
-        &limits(),
-    )
-    .unwrap();
+    let captured =
+        capture_kv_state(&provider, &cache, &rng, capture_authorization(), &limits()).unwrap();
 
     assert_eq!(
         captured.position,
@@ -711,15 +705,8 @@ fn capture_exports_only_the_committed_prefix_of_a_store_with_spare_capacity() {
     // Capacity 5 with 3 committed rows: the first-native in-place layout.
     let cache = kv_cache_with_capacity(&provider, 1.0, 5);
     let rng = SamplingRngState::inspectable(vec![1; 8]);
-    let captured = capture_kv_state(
-        &provider,
-        &cache,
-        identity(),
-        &rng,
-        capture_authorization(),
-        &limits(),
-    )
-    .expect("spare capacity beyond the committed rows is valid");
+    let captured = capture_kv_state(&provider, &cache, &rng, capture_authorization(), &limits())
+        .expect("spare capacity beyond the committed rows is valid");
 
     assert_eq!(captured.position.committed_tokens, 3);
     assert_eq!(captured.blobs.len(), 4);
@@ -736,14 +723,7 @@ fn capture_exports_only_the_committed_prefix_of_a_store_with_spare_capacity() {
     // Capacity below the committed rows is still refused.
     let short = kv_cache_with_capacity(&provider, 1.0, 2);
     assert!(matches!(
-        capture_kv_state(
-            &provider,
-            &short,
-            identity(),
-            &rng,
-            capture_authorization(),
-            &limits(),
-        ),
+        capture_kv_state(&provider, &short, &rng, capture_authorization(), &limits(),),
         Err(InferenceStateError::InvalidTensorShape { layer: 0 })
     ));
 }
@@ -753,14 +733,7 @@ fn capture_refuses_states_it_cannot_describe_faithfully() {
     let provider = crate::reference_cpu::ReferenceCpuExecutor::new();
     let rng = SamplingRngState::inspectable(vec![1; 8]);
     let capture = |cache: &KvCache, rng: &SamplingRngState| {
-        capture_kv_state(
-            &provider,
-            cache,
-            identity(),
-            rng,
-            capture_authorization(),
-            &limits(),
-        )
+        capture_kv_state(&provider, cache, rng, capture_authorization(), &limits())
     };
 
     let cache = kv_cache(&provider, 1.0);
@@ -833,7 +806,6 @@ fn captured_state_is_admitted_on_a_compatible_destination() {
     let mut captured = capture_kv_state(
         &provider,
         &cache,
-        identity(),
         &rng,
         authorization("export-9"),
         &limits(),
@@ -862,4 +834,305 @@ fn error_display_is_redacted() {
             .to_string()
             .contains("sha256")
     );
+}
+
+/// A fresh destination cache: the same model, architecture and geometry as the
+/// capture fixture, with nothing committed and no bindings.
+fn fresh_template(tokenizer: &str) -> KvCache {
+    let model = GenerationModelReference::ModelArtifact(ModelArtifactId::new(
+        ModelArtifactKind::ModelBundle,
+        ModelName::new("state-model").unwrap(),
+        ModelRevision::new("rev-1").unwrap(),
+        ModelDigest::parse(DIGEST_A).unwrap(),
+    ));
+    let mut compatibility = KvCacheCompatibility::new(model, TokenizerId::new(tokenizer).unwrap());
+    compatibility.model_architecture = Some("component-1".into());
+    let mut layout = KvCacheLayoutMetadata::contiguous(2, 1, 2, 8, ComputeDType::Float32);
+    layout.storage_dtype = DTypeDescriptor::portable(ComputeDType::Float32);
+    KvCache::new(
+        KvCacheId::new("restore-template").unwrap(),
+        KvCacheScope::Session,
+        compatibility,
+        layout,
+    )
+}
+
+fn destination(now_millis: u64) -> ImportDestination {
+    ImportDestination {
+        tenant: "tenant-a".into(),
+        local_node: "node-b".into(),
+        trusted_sources: BTreeSet::from(["node-a".to_string()]),
+        now_millis,
+        max_committed_tokens: 1024,
+        max_state_bytes: 1 << 20,
+    }
+}
+
+fn captured_from(source: &crate::reference_cpu::ReferenceCpuExecutor) -> InferenceStateEnvelope {
+    let cache = kv_cache(source, 1.0);
+    let rng = SamplingRngState::inspectable(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    capture_kv_state(source, &cache, &rng, capture_authorization(), &limits()).unwrap()
+}
+
+#[test]
+fn captured_identity_is_read_from_the_cache_record_not_the_caller() {
+    let source = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let cache = kv_cache(&source, 1.0);
+    assert_eq!(identity_from_cache(&cache).unwrap(), identity());
+
+    let mut retokenized = kv_cache(&source, 1.0);
+    retokenized.compatibility.tokenizer = TokenizerId::new("tok-9").unwrap();
+    let rng = SamplingRngState::inspectable(vec![1; 8]);
+    let captured = capture_kv_state(
+        &source,
+        &retokenized,
+        &rng,
+        capture_authorization(),
+        &limits(),
+    )
+    .unwrap();
+    assert_eq!(captured.identity.tokenizer_id, "tok-9");
+
+    let mut unnamed = kv_cache(&source, 1.0);
+    unnamed.compatibility.model_architecture = None;
+    assert!(matches!(
+        identity_from_cache(&unnamed),
+        Err(InferenceStateError::CaptureUnsupported { .. })
+    ));
+}
+
+#[test]
+fn restore_binds_snapshot_into_a_fresh_cache_and_reads_back_bit_exact() {
+    let source = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let captured = captured_from(&source);
+    let bytes = encode_envelope(&captured, &limits()).unwrap();
+
+    let restored_side = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(crate::MemoryManagerConfig::default());
+    let mut store = InferenceStateStore::new(1 << 20);
+    let restored_session = session("restored");
+    let id = store
+        .import_bound(
+            restored_session.clone(),
+            &bytes,
+            &limits(),
+            &destination(0),
+            fresh_template("tok-1"),
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &restored_side,
+            },
+        )
+        .unwrap();
+
+    let restored = kv.cache(&id).unwrap();
+    assert_eq!(restored.lifecycle, KvCacheLifecycleState::Ready);
+    assert_eq!(restored.layout.current_token_length, 3);
+    assert_eq!(restored.layout.position_start, 0);
+    assert_eq!(restored.layout.position_end_exclusive, 3);
+    assert_eq!(restored.layer_resources.len(), 2);
+    assert!(restored.residency.memory_allocation.is_some());
+
+    // Committed rows match the source byte for byte; rows past them are zero.
+    let source_cache = kv_cache(&source, 1.0);
+    for (layer, binding) in &restored.layer_resources {
+        assert!(memory.is_live_allocation(binding.k_allocation));
+        assert!(memory.is_live_allocation(binding.v_allocation));
+        let source_binding = &source_cache.layer_resources[layer];
+        for (bound, original) in [
+            (&binding.k, &source_binding.k),
+            (&binding.v, &source_binding.v),
+        ] {
+            let bound_tensor = restored_side.read_tensor(bound).unwrap();
+            let original_tensor = source.read_tensor(original).unwrap();
+            assert_eq!(bound_tensor.shape, vec![8, 2]);
+            assert_eq!(&bound_tensor.data[..6], &original_tensor.data[..6]);
+            assert!(bound_tensor.data[6..].iter().all(|value| *value == 0.0));
+        }
+    }
+
+    // Capturing the restored cache reproduces the admitted state exactly.
+    let rng = SamplingRngState::inspectable(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    let recaptured = capture_kv_state(
+        &restored_side,
+        kv.cache(&id).unwrap(),
+        &rng,
+        capture_authorization(),
+        &limits(),
+    )
+    .unwrap();
+    assert_eq!(recaptured, captured);
+
+    let state = store.state(&restored_session).unwrap();
+    assert_eq!(state.identity, captured.identity);
+    assert_eq!(store.reserved_bytes(), captured.payload_bytes());
+}
+
+#[test]
+fn refused_restores_publish_no_cache_allocation_or_state() {
+    let source = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let captured = captured_from(&source);
+    let bytes = encode_envelope(&captured, &limits()).unwrap();
+    let side = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let refused_session = session("refused");
+
+    // Store budget: refused before any binding.
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(crate::MemoryManagerConfig::default());
+    let mut tiny_store = InferenceStateStore::new(1);
+    assert_eq!(
+        tiny_store.import_bound(
+            refused_session.clone(),
+            &bytes,
+            &limits(),
+            &destination(0),
+            fresh_template("tok-1"),
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &side,
+            },
+        ),
+        Err(InferenceStateError::QuotaExceeded {
+            field: "store_budget"
+        })
+    );
+    assert_eq!(kv.caches().count(), 0);
+
+    let mut store = InferenceStateStore::new(1 << 20);
+
+    // Identity: a destination record with another tokenizer is refused.
+    assert_eq!(
+        store.import_bound(
+            refused_session.clone(),
+            &bytes,
+            &limits(),
+            &destination(0),
+            fresh_template("tok-2"),
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &side,
+            },
+        ),
+        Err(InferenceStateError::IncompatibleState {
+            field: "tokenizer_id"
+        })
+    );
+    assert_eq!(kv.caches().count(), 0);
+
+    // Capacity: a template too small for the committed rows.
+    let mut small = fresh_template("tok-1");
+    small.layout.token_capacity = 2;
+    assert_eq!(
+        store.import_bound(
+            refused_session.clone(),
+            &bytes,
+            &limits(),
+            &destination(0),
+            small,
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &side,
+            },
+        ),
+        Err(InferenceStateError::QuotaExceeded {
+            field: "kv_capacity"
+        })
+    );
+    assert_eq!(kv.caches().count(), 0);
+
+    // MemoryManager: the cache's allocation is refused, so the cache created
+    // for it is released again and nothing stays allocated.
+    let mut tight = MemoryManager::new(crate::MemoryManagerConfig {
+        max_runtime_bytes: Some(1),
+        ..crate::MemoryManagerConfig::default()
+    });
+    assert_eq!(
+        store.import_bound(
+            refused_session.clone(),
+            &bytes,
+            &limits(),
+            &destination(0),
+            fresh_template("tok-1"),
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut tight,
+                provider: &side,
+            },
+        ),
+        Err(InferenceStateError::QuotaExceeded { field: "kv_cache" })
+    );
+    assert_eq!(kv.caches().count(), 0);
+    assert_eq!(tight.allocations().count(), 0);
+
+    assert!(store.state(&refused_session).is_none());
+    assert_eq!(store.reserved_bytes(), 0);
+    assert_eq!(store.consumed_envelope_count(), 0);
+
+    // The store is unaffected and the same envelope still restores afterward.
+    store
+        .import_bound(
+            refused_session.clone(),
+            &bytes,
+            &limits(),
+            &destination(0),
+            fresh_template("tok-1"),
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &side,
+            },
+        )
+        .unwrap();
+    assert_eq!(kv.caches().count(), 1);
+}
+
+#[test]
+fn single_use_snapshot_restores_once_and_replay_publishes_nothing() {
+    let source = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let cache = kv_cache(&source, 1.0);
+    let rng = SamplingRngState::inspectable(vec![1; 8]);
+    let captured =
+        capture_kv_state(&source, &cache, &rng, authorization("export-1"), &limits()).unwrap();
+    let bytes = encode_envelope(&captured, &limits()).unwrap();
+
+    let side = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(crate::MemoryManagerConfig::default());
+    let mut store = InferenceStateStore::new(1 << 20);
+    store
+        .import_bound(
+            session("first"),
+            &bytes,
+            &limits(),
+            &destination(0),
+            fresh_template("tok-1"),
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &side,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.import_bound(
+            session("second"),
+            &bytes,
+            &limits(),
+            &destination(0),
+            fresh_template("tok-1"),
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &side,
+            },
+        ),
+        Err(InferenceStateError::Replayed)
+    );
+    assert_eq!(kv.caches().count(), 1);
+    assert_eq!(store.consumed_envelope_count(), 1);
 }

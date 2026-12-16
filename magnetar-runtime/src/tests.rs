@@ -3875,3 +3875,47 @@ pub(crate) fn tensor(name: &str, shape: Vec<u64>) -> ModelTensorMetadata {
         digest: None,
     }
 }
+
+#[test]
+fn runtime_memory_quota_gates_instance_creation_and_is_off_by_default() {
+    let manifest = sealed_creation_manifest();
+    let architecture = sealed_creation_implementation;
+    let mut coordinator = ModelLoadingCoordinator::new();
+    coordinator.register_architecture(architecture());
+    let mut runtime = Runtime::builder()
+        .register_provider(std::sync::Arc::new(ReferenceCpuProvider::new()))
+        .trust_store(ModelTrustStore::default().trust_digest(manifest.id.digest.value.clone()))
+        .build()
+        .unwrap();
+    let core = ModelLoadingRequest::new(ModelLoadingRequestId::new("load-1"), manifest.id.clone());
+    let loaded = load_model(
+        &mut coordinator,
+        &mut runtime,
+        ModelLoadingApiRequest::new(core),
+        &manifest,
+    )
+    .unwrap();
+    let affinity = || ResourceAffinity::new(FallbackClass::Transparent);
+    let residency = loaded.plan().expected_resident_bytes;
+    assert!(residency > 1, "the fixture must have residency to account");
+
+    // Off by default: no ledger, so nothing is gated.
+    assert!(runtime.model_memory_quota().is_none());
+
+    // A budget below the residency refuses creation and leaves nothing charged.
+    runtime.enable_model_memory_quota(residency - 1).unwrap();
+    assert_eq!(
+        runtime.create_model_instance(&loaded, architecture(), affinity()),
+        Err(ModelInstanceError::ModelInstanceMemoryPressure)
+    );
+    assert_eq!(runtime.model_memory_quota().unwrap().reserved_bytes(), 0);
+
+    // A budget that fits admits the instance and charges its residency.
+    runtime.enable_model_memory_quota(residency).unwrap();
+    let instance = runtime
+        .create_model_instance(&loaded, architecture(), affinity())
+        .unwrap();
+    let quota = runtime.model_memory_quota().unwrap();
+    assert_eq!(quota.charged_of(&instance).unwrap(), residency);
+    assert_eq!(quota.reserved_bytes(), residency);
+}
