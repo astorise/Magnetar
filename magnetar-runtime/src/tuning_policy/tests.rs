@@ -1,4 +1,3 @@
-
 use super::*;
 
 fn gpus(count: usize) -> Vec<DeviceId> {

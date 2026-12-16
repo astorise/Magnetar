@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::kernel_artifact_manifest::KernelManifestV1;
 use crate::kernel_registry::KernelRegistrationAuthority;
