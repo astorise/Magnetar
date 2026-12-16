@@ -91,6 +91,10 @@ mod graph_execution;
 mod history_decode_planning;
 mod kv_history_inputs;
 mod kv_pool;
+// The KV qualification bench (`quantize-kv-history` task group 4) drives the
+// step API, so it has the same cfg as the step-path users.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub mod kv_qualification;
 mod kv_state;
 mod prefill_buckets;
 mod prefill_chunks;
