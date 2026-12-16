@@ -7,11 +7,17 @@
 //! weights, native handles, Device handles, Provider handles, memory pointers,
 //! prompts, and cache contents stay behind Runtime-owned boundaries.
 
+use crate::adapter::{AdapterArtifact, AdapterArtifactId, AdapterBaseModelCompatibility};
+use crate::adapter_slots::{
+    AdapterLeaseId, AdapterSetInvalidation, AdapterSlotError, AdapterSlotLease, AdapterSlotPool,
+    AdapterSlotPoolConfig,
+};
 pub use crate::kernel_selection_policy::{KernelSelectionPolicy, PinnedKernelSelection};
 pub use crate::model_identity::{
     ModelInstanceError, ModelInstanceId, ModelInstanceLifecycleState, ModelInstanceWarmupPlan,
     ModelInstanceWarmupPolicy, ModelInstanceWarmupStep,
 };
+use crate::model_instance_quota::{ModelInstanceQuotaError, ModelInstanceQuotaLedger};
 use crate::{
     AdapterSetId, CorrelationId, DeviceBinding, GenerationModelReference, InferenceSessionId,
     KernelAutotuningPolicy, KernelPerformanceFeedbackMode, KvCacheId, LoadedModelContext,
@@ -1166,6 +1172,15 @@ pub struct ModelInstanceManager {
     instances: BTreeMap<ModelInstanceId, ModelInstance>,
     observations: Vec<ModelInstanceObservation>,
     materialization_evidence: BTreeMap<ModelInstanceId, MaterializationEvidence>,
+    /// Off unless enabled with [`Self::enable_memory_quota`]. When on, each
+    /// created instance reserves and charges its residency bytes, and unload
+    /// credits them back, so `reload` (unload then create) re-admits through
+    /// the same ledger.
+    memory_quota: Option<ModelInstanceQuotaLedger>,
+    /// One bounded adapter slot pool per Model Instance that has enabled
+    /// adapter slots. Dropped on unload; unload is refused while leases are
+    /// held.
+    adapter_pools: BTreeMap<ModelInstanceId, AdapterSlotPool>,
 }
 
 impl ModelInstanceManager {
@@ -1175,7 +1190,141 @@ impl ModelInstanceManager {
             instances: BTreeMap::new(),
             observations: Vec::new(),
             materialization_evidence: BTreeMap::new(),
+            memory_quota: None,
+            adapter_pools: BTreeMap::new(),
         }
+    }
+
+    /// Enables per-model memory quotas with a shared `budget_bytes`. Must be
+    /// called before any instance is created, so every live instance is
+    /// accounted from its creation.
+    pub fn enable_memory_quota(
+        &mut self,
+        budget_bytes: u64,
+    ) -> Result<(), ModelInstanceQuotaError> {
+        if !self.instances.is_empty() {
+            return Err(ModelInstanceQuotaError::InstancesPresent {
+                count: self.instances.len(),
+            });
+        }
+        self.memory_quota = Some(ModelInstanceQuotaLedger::new(budget_bytes)?);
+        Ok(())
+    }
+
+    /// The quota ledger, when enabled.
+    pub fn memory_quota(&self) -> Option<&ModelInstanceQuotaLedger> {
+        self.memory_quota.as_ref()
+    }
+
+    /// Enables a bounded adapter slot pool for `id`. `base` must describe the
+    /// base model this instance runs.
+    pub fn enable_adapter_slots(
+        &mut self,
+        id: &ModelInstanceId,
+        base: AdapterBaseModelCompatibility,
+        config: AdapterSlotPoolConfig,
+    ) -> Result<(), AdapterSlotError> {
+        self.instance(id)
+            .map_err(|_| AdapterSlotError::UnknownModel(id.clone()))?;
+        if self.adapter_pools.contains_key(id) {
+            return Err(AdapterSlotError::InvalidConfig {
+                reason: "adapter slots are already enabled for this model".into(),
+            });
+        }
+        let pool = AdapterSlotPool::new(
+            GenerationModelReference::ModelInstance(id.clone()),
+            base,
+            config,
+        )?;
+        self.adapter_pools.insert(id.clone(), pool);
+        Ok(())
+    }
+
+    /// The adapter slot pool of `id`, when enabled.
+    pub fn adapter_slots(&self, id: &ModelInstanceId) -> Option<&AdapterSlotPool> {
+        self.adapter_pools.get(id)
+    }
+
+    /// Attaches an adapter for `session` on `id`'s pool. Only a Ready or Idle
+    /// instance takes adapters.
+    pub fn attach_adapter(
+        &mut self,
+        id: &ModelInstanceId,
+        artifact: &AdapterArtifact,
+        estimated_bytes: u64,
+        session: &InferenceSessionId,
+    ) -> Result<AdapterSlotLease, AdapterSlotError> {
+        let lifecycle = self
+            .instance(id)
+            .map_err(|_| AdapterSlotError::UnknownModel(id.clone()))?
+            .lifecycle;
+        if !matches!(
+            lifecycle,
+            ModelInstanceLifecycleState::Ready | ModelInstanceLifecycleState::Idle
+        ) {
+            return Err(AdapterSlotError::ModelNotServing(id.clone()));
+        }
+        self.adapter_pools
+            .get_mut(id)
+            .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?
+            .attach(artifact, estimated_bytes, session)
+    }
+
+    /// Releases a lease previously returned by [`Self::attach_adapter`].
+    pub fn release_adapter_lease(
+        &mut self,
+        id: &ModelInstanceId,
+        lease: AdapterLeaseId,
+    ) -> Result<(), AdapterSlotError> {
+        self.adapter_pools
+            .get_mut(id)
+            .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?
+            .release(lease)
+    }
+
+    /// Retires an idle adapter from `id`'s pool and returns the adapter set
+    /// whose dependent caches the caller must invalidate.
+    pub fn retire_adapter(
+        &mut self,
+        id: &ModelInstanceId,
+        adapter: &AdapterArtifactId,
+    ) -> Result<AdapterSetInvalidation, AdapterSlotError> {
+        self.adapter_pools
+            .get_mut(id)
+            .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?
+            .retire(adapter)
+    }
+
+    /// Charges a newly created instance's residency bytes to its quota and
+    /// reserves that quota. Zero residency is not accounted.
+    fn charge_new_instance(
+        &mut self,
+        id: &ModelInstanceId,
+        residency_bytes: u64,
+    ) -> Result<(), ModelInstanceError> {
+        let Some(ledger) = self.memory_quota.as_mut() else {
+            return Ok(());
+        };
+        if residency_bytes == 0 {
+            return Ok(());
+        }
+        ledger
+            .can_reserve(residency_bytes)
+            .and_then(|()| ledger.register(id.clone(), residency_bytes))
+            .and_then(|()| ledger.charge(id, residency_bytes))
+            .map_err(|_| ModelInstanceError::ModelInstanceMemoryPressure)
+    }
+
+    /// Credits back everything `id` holds in the quota ledger and drops its
+    /// adapter pool. Only called once the instance has reached Unloaded.
+    fn release_instance_accounting(&mut self, id: &ModelInstanceId) {
+        if let Some(ledger) = self.memory_quota.as_mut()
+            && let Ok(charged) = ledger.charged_of(id)
+        {
+            let _ = ledger.credit(id, charged);
+            let _ = ledger.unregister(id);
+        }
+        self.adapter_pools.remove(id);
     }
 
     /// Mints (or replaces) `instance`'s materialization evidence. Called
@@ -1274,6 +1423,8 @@ impl ModelInstanceManager {
         );
         let mut instance = ModelInstance::new(id.clone(), definition);
         instance.transition_to(ModelInstanceLifecycleState::Loading)?;
+        let residency_bytes = instance.definition.usage.residency_bytes;
+        self.charge_new_instance(&id, residency_bytes)?;
         self.instances.insert(id.clone(), instance);
         self.observe(
             ModelInstanceObservationKind::Created,
@@ -1405,6 +1556,13 @@ impl ModelInstanceManager {
         if !self.instance(id)?.can_unload(policy) {
             return Err(ModelInstanceError::ModelInstanceActive);
         }
+        if self
+            .adapter_pools
+            .get(id)
+            .is_some_and(|pool| pool.active_lease_count() > 0)
+        {
+            return Err(ModelInstanceError::ModelInstanceActive);
+        }
         let report = self.prepare_unload_report(id)?;
         let instance = self.instance_mut(id)?;
         if matches!(
@@ -1423,6 +1581,7 @@ impl ModelInstanceManager {
             }
             instance.transition_to(ModelInstanceLifecycleState::Unloading)?;
             instance.transition_to(ModelInstanceLifecycleState::Unloaded)?;
+            self.release_instance_accounting(id);
             self.observe(
                 ModelInstanceObservationKind::Unloaded,
                 Some(id.clone()),

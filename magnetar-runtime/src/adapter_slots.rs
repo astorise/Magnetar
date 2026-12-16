@@ -24,7 +24,9 @@ use crate::adapter::{
     AdapterArtifact, AdapterArtifactId, AdapterBaseModelCompatibility, AdapterCacheCompatibility,
     AdapterMergePolicy, validate_adapter_compatibility,
 };
-use crate::{AdapterError, AdapterSetId, GenerationModelReference, InferenceSessionId};
+use crate::{
+    AdapterError, AdapterSetId, GenerationModelReference, InferenceSessionId, ModelInstanceId,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -67,6 +69,10 @@ pub enum AdapterSlotError {
     },
     UnknownLease(AdapterLeaseId),
     NotResident(AdapterArtifactId),
+    /// No adapter slot pool is enabled for this Model Instance.
+    UnknownModel(ModelInstanceId),
+    /// The Model Instance is not Ready or Idle, so it cannot take adapters.
+    ModelNotServing(ModelInstanceId),
 }
 
 impl From<AdapterError> for AdapterSlotError {
@@ -98,6 +104,12 @@ impl fmt::Display for AdapterSlotError {
             Self::UnknownLease(lease) => write!(f, "unknown or already released lease {lease}"),
             Self::NotResident(adapter) => {
                 write!(f, "adapter {} is not resident", adapter.name.as_str())
+            }
+            Self::UnknownModel(model) => {
+                write!(f, "no adapter slot pool is enabled for model {model:?}")
+            }
+            Self::ModelNotServing(model) => {
+                write!(f, "model {model:?} is not ready to serve adapters")
             }
         }
     }
@@ -136,7 +148,7 @@ struct LeaseRecord {
     slot: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdapterSlotPool {
     base_model: GenerationModelReference,
     base: AdapterBaseModelCompatibility,
