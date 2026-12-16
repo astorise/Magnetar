@@ -486,6 +486,35 @@ fn stale_and_mismatched_evidence_is_journaled_and_not_ranked() {
 }
 
 #[test]
+fn provider_version_change_makes_evidence_unusable() {
+    let key = context(GenerationPhase::Decode, 1, 512);
+    let upgraded = identity("provider-a", "upgraded");
+    let safe = identity("provider-a", "safe");
+    let store = store_with(&[
+        MeasurementRecord {
+            provenance: MeasurementProvenance {
+                provider_version: "provider-0.9".to_string(),
+                ..provenance()
+            },
+            ..record(&upgraded, &key, 0.5)
+        },
+        record(&safe, &key, 9.0),
+    ]);
+    let selection = selected(select_measured_kernel(
+        &store,
+        &key,
+        &provenance(),
+        &[candidate(&upgraded, false), candidate(&safe, false)],
+        &enabled(),
+    ));
+    assert_eq!(selection.chosen, safe);
+    assert_eq!(
+        verdict_of(&selection, &upgraded),
+        CandidateVerdict::EvidenceRejected(MeasuredSelectionRefusal::ProvenanceMismatch)
+    );
+}
+
+#[test]
 fn too_few_samples_at_selection_time_is_journaled() {
     let key = context(GenerationPhase::Decode, 1, 512);
     let thin = identity("provider-a", "thin");
@@ -607,6 +636,28 @@ fn context_outside_measured_support_uses_conservative_and_marks_extrapolation() 
         selection.chosen, safe,
         "extrapolated evidence is never ranked"
     );
+    assert_eq!(selection.basis, SelectionBasis::ConservativeFallback);
+    assert_eq!(
+        verdict_of(&selection, &fast),
+        CandidateVerdict::NoExactEvidence {
+            extrapolated_from: Some(measured)
+        }
+    );
+}
+
+#[test]
+fn batch_width_is_part_of_the_key() {
+    let fast = identity("provider-a", "fast");
+    let measured = context(GenerationPhase::Decode, 1, 512);
+    let wide = context(GenerationPhase::Decode, 16, 512);
+    let store = store_with(&[record(&fast, &measured, 1.0)]);
+    let selection = selected(select_measured_kernel(
+        &store,
+        &wide,
+        &provenance(),
+        &[candidate(&fast, true)],
+        &enabled(),
+    ));
     assert_eq!(selection.basis, SelectionBasis::ConservativeFallback);
     assert_eq!(
         verdict_of(&selection, &fast),
