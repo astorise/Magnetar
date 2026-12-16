@@ -686,7 +686,8 @@ pub fn decode_envelope(
 /// boundary (`Ready`, `Active` or `Sealed`, with no uncommitted recurrent
 /// state), uses contiguous Float32 storage with uniform per-layer geometry,
 /// has a binding for every layer, the RNG state is exposed, and every K/V
-/// tensor is readable with the expected element count.
+/// store is readable as `[capacity, row_elements]` with capacity at or above
+/// the committed rows. Only the committed-row prefix is exported.
 pub fn capture_kv_state(
     provider: &dyn ProviderExecutionApi,
     cache: &KvCache,
@@ -752,7 +753,7 @@ pub fn capture_kv_state(
         });
     };
     let committed = layout.current_token_length;
-    let expected_elements = u64::from(committed) * u64::from(row_elements);
+    let committed_elements = u64::from(committed) * u64::from(row_elements);
 
     let mut blobs = Vec::with_capacity(layout.layer_count as usize * 2);
     for layer in 0..layout.layer_count {
@@ -762,11 +763,20 @@ pub fn capture_kv_state(
             (StateBlobKind::Value, &binding.v),
         ] {
             let tensor = read_layer_tensor(provider, resource, layer)?;
-            if tensor.data.len() as u64 != expected_elements {
+            // A store is `[capacity, row_elements]` with capacity at or above
+            // the committed rows: in-place KV keeps spare rows for drafts and
+            // future appends. Only the committed prefix is part of the state.
+            let capacity_ok = matches!(
+                tensor.shape.as_slice(),
+                [capacity, width]
+                    if *width == u64::from(row_elements) && *capacity >= u64::from(committed)
+            );
+            if !capacity_ok || (tensor.data.len() as u64) < committed_elements {
                 return Err(InferenceStateError::InvalidTensorShape { layer });
             }
-            let mut bytes = Vec::with_capacity(tensor.data.len() * 4);
-            for value in &tensor.data {
+            let committed_data = &tensor.data[..committed_elements as usize];
+            let mut bytes = Vec::with_capacity(committed_data.len() * 4);
+            for value in committed_data {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
             blobs.push(StateBlob { layer, kind, bytes });

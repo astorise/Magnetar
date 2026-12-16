@@ -14,8 +14,8 @@
 //! This module is hardware-agnostic. The target is a [`VerifyTarget`]; the
 //! extend-graph execution that backs it on a Component is not part of this
 //! module. Stochastic acceptance is provided as a host-side primitive over
-//! per-row probability vectors, but [`SpeculativeSession`] only speculates
-//! greedy requests.
+//! per-row probability vectors. [`SpeculativeSession`] accepts only greedy
+//! requests and refuses stochastic ones.
 
 use crate::{FinishReason, GenerationParameters, GenerationUsage, TokenId};
 use std::{error::Error, fmt};
@@ -113,8 +113,8 @@ impl SpeculationSettings {
         Ok(())
     }
 
-    /// Speculation applies only to greedy selection; stochastic requests run
-    /// target-only until on-device per-row distributions exist.
+    /// Speculation applies only to greedy selection. [`SpeculativeSession`]
+    /// refuses stochastic requests rather than running them target-only.
     pub fn applies_to(&self, parameters: &GenerationParameters) -> bool {
         let greedy = parameters.greedy || !parameters.sampling_enabled;
         self.enabled && greedy
@@ -397,8 +397,11 @@ pub struct SpeculativeSession {
 }
 
 impl SpeculativeSession {
-    /// Starts a session. If `parameters` do not allow speculation, every step
-    /// is target-only.
+    /// Starts a session. Greedy requests run speculatively when enabled, and
+    /// every step is target-only otherwise. A stochastic request (sampling
+    /// enabled and not greedy) is refused: this session verifies greedily and
+    /// does not carry sampling parameters, so it would silently emit greedy
+    /// output.
     pub fn new(
         prompt: &[TokenId],
         settings: SpeculationSettings,
@@ -417,6 +420,13 @@ impl SpeculativeSession {
         if max_new_tokens == 0 {
             return Err(SpeculationError::SettingsInvalid {
                 message: "max new tokens must be greater than zero".into(),
+            });
+        }
+        if parameters.sampling_enabled && !parameters.greedy {
+            return Err(SpeculationError::Unsupported {
+                message: "stochastic sampling is not supported by greedy speculative sessions; \
+                          use greedy selection or the target-only sampling path"
+                    .into(),
             });
         }
         let draft_length = if settings.applies_to(parameters) {

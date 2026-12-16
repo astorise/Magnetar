@@ -877,6 +877,12 @@ pub fn drive_to_completion(
         sessions.iter().map(|id| (*id, Vec::new())).collect();
     while loop_state.has_unfinished_sessions() {
         let Some(step) = loop_state.plan_step()? else {
+            // Planning expires deadlines and applies cancellation, so the last
+            // unfinished session may reach a terminal outcome during planning.
+            // That is normal termination, not lack of progress.
+            if !loop_state.has_unfinished_sessions() {
+                break;
+            }
             return Err(ServingError::InvalidRequest {
                 reason: "serving loop made no progress with unfinished sessions",
             });

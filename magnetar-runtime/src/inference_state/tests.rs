@@ -593,6 +593,16 @@ fn local_snapshot_may_be_restored_more_than_once() {
 }
 
 fn kv_cache(provider: &dyn ProviderExecutionApi, fill: f32) -> KvCache {
+    kv_cache_with_capacity(provider, fill, 3)
+}
+
+/// A cache whose stores are `[capacity, 2]` with 3 committed rows. Rows past
+/// the committed count hold sentinel values that must never be exported.
+fn kv_cache_with_capacity(
+    provider: &dyn ProviderExecutionApi,
+    fill: f32,
+    capacity: u64,
+) -> KvCache {
     let model = GenerationModelReference::ModelArtifact(ModelArtifactId::new(
         ModelArtifactKind::ModelBundle,
         ModelName::new("state-model").unwrap(),
@@ -618,11 +628,23 @@ fn kv_cache(provider: &dyn ProviderExecutionApi, fill: f32) -> KvCache {
         let base = fill + layer as f32 * 100.0;
         let k_data: Vec<f32> = (0..6).map(|i| base + i as f32).collect();
         let v_data: Vec<f32> = (0..6).map(|i| -(base + i as f32)).collect();
+        let spare = (capacity.saturating_sub(3) * 2) as usize;
+        let kept = (capacity.min(3) * 2) as usize;
+        let mut k_store = k_data[..kept].to_vec();
+        k_store.extend(std::iter::repeat_n(999.0, spare));
+        let mut v_store = v_data[..kept].to_vec();
+        v_store.extend(std::iter::repeat_n(-999.0, spare));
         provider
-            .write_tensor(k.clone(), HostTensor::new(vec![3, 2], k_data).unwrap())
+            .write_tensor(
+                k.clone(),
+                HostTensor::new(vec![capacity, 2], k_store).unwrap(),
+            )
             .unwrap();
         provider
-            .write_tensor(v.clone(), HostTensor::new(vec![3, 2], v_data).unwrap())
+            .write_tensor(
+                v.clone(),
+                HostTensor::new(vec![capacity, 2], v_store).unwrap(),
+            )
             .unwrap();
         cache.layer_resources.insert(
             layer,
@@ -681,6 +703,49 @@ fn capture_from_reference_cpu_reads_committed_kv_into_a_portable_envelope() {
 
     let bytes = encode_envelope(&captured, &limits()).unwrap();
     assert_eq!(decode_envelope(&bytes, &limits()).unwrap(), captured);
+}
+
+#[test]
+fn capture_exports_only_the_committed_prefix_of_a_store_with_spare_capacity() {
+    let provider = crate::reference_cpu::ReferenceCpuExecutor::new();
+    // Capacity 5 with 3 committed rows: the first-native in-place layout.
+    let cache = kv_cache_with_capacity(&provider, 1.0, 5);
+    let rng = SamplingRngState::inspectable(vec![1; 8]);
+    let captured = capture_kv_state(
+        &provider,
+        &cache,
+        identity(),
+        &rng,
+        capture_authorization(),
+        &limits(),
+    )
+    .expect("spare capacity beyond the committed rows is valid");
+
+    assert_eq!(captured.position.committed_tokens, 3);
+    assert_eq!(captured.blobs.len(), 4);
+    let k0: Vec<u8> = (0..6)
+        .flat_map(|i| (1.0f32 + i as f32).to_le_bytes())
+        .collect();
+    assert_eq!(captured.blobs[0].bytes, k0);
+    let v1: Vec<u8> = (0..6)
+        .flat_map(|i| (-(101.0f32 + i as f32)).to_le_bytes())
+        .collect();
+    assert_eq!(captured.blobs[3].bytes, v1);
+    assert!(captured.blobs.iter().all(|blob| blob.bytes.len() == 6 * 4));
+
+    // Capacity below the committed rows is still refused.
+    let short = kv_cache_with_capacity(&provider, 1.0, 2);
+    assert!(matches!(
+        capture_kv_state(
+            &provider,
+            &short,
+            identity(),
+            &rng,
+            capture_authorization(),
+            &limits(),
+        ),
+        Err(InferenceStateError::InvalidTensorShape { layer: 0 })
+    ));
 }
 
 #[test]
@@ -750,11 +815,12 @@ fn capture_refuses_states_it_cannot_describe_faithfully() {
         Err(InferenceStateError::MissingTensor { layer: 1 })
     );
 
-    let mut short = kv_cache(&provider, 1.0);
-    short.layout.current_token_length = 2;
-    short.layout.position_end_exclusive = 2;
+    // Committed rows beyond the store's capacity cannot be exported.
+    let mut overcommitted = kv_cache(&provider, 1.0);
+    overcommitted.layout.current_token_length = 4;
+    overcommitted.layout.position_end_exclusive = 4;
     assert_eq!(
-        capture(&short, &rng),
+        capture(&overcommitted, &rng),
         Err(InferenceStateError::InvalidTensorShape { layer: 0 })
     );
 }

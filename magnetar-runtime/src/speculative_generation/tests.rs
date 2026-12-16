@@ -315,7 +315,7 @@ fn disabled_speculation_is_target_only_with_identical_output() {
 }
 
 #[test]
-fn stochastic_requests_are_not_speculated() {
+fn stochastic_sessions_are_refused_explicitly() {
     let settings = SpeculationSettings {
         enabled: true,
         ..SpeculationSettings::default()
@@ -327,8 +327,37 @@ fn stochastic_requests_are_not_speculated() {
         ..GenerationParameters::default()
     };
     assert!(!settings.applies_to(&parameters));
-    let session = SpeculativeSession::new(&[1, 2], settings, &parameters, 8, Vec::new()).unwrap();
-    assert_eq!(session.draft_length(), 0);
+    let error = SpeculativeSession::new(&[1, 2], settings, &parameters, 8, Vec::new())
+        .expect_err("stochastic request must not silently run greedy");
+    assert!(
+        matches!(&error, SpeculationError::Unsupported { message } if message.contains("stochastic")),
+        "unexpected error: {error}"
+    );
+    // Greedy requests and disabled speculation keep their behaviour.
+    let greedy = SpeculativeSession::new(
+        &[1, 2],
+        SpeculationSettings {
+            enabled: true,
+            ..SpeculationSettings::default()
+        },
+        &GenerationParameters::greedy(),
+        8,
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        greedy.draft_length(),
+        SpeculationSettings::default().max_draft_tokens
+    );
+    let disabled = SpeculativeSession::new(
+        &[1, 2],
+        SpeculationSettings::default(),
+        &GenerationParameters::greedy(),
+        8,
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(disabled.draft_length(), 0);
     assert!(
         SpeculationSettings {
             enabled: true,

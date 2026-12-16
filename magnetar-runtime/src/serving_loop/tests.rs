@@ -706,6 +706,16 @@ fn serving_entry_delivers_precomputed_tokens_unchanged_with_and_without_loop() {
 }
 
 #[test]
+fn serving_loop_completes_when_the_last_session_expires_during_planning() {
+    let mut timed = request(1, 3, 4);
+    timed.deadline_step = Some(0);
+    let sessions = vec![(timed, vec![5, 6, 7, 8])];
+    let served = serve_precomputed(ServingEntry::ContinuousLoop(policy()), &sessions)
+        .expect("expiry during planning is normal termination");
+    assert_eq!(served[&sid(1)], Vec::<u32>::new());
+}
+
+#[test]
 fn serving_entry_rejects_length_mismatch() {
     let sessions = vec![(request(1, 3, 4), vec![5, 6])];
     assert!(matches!(
