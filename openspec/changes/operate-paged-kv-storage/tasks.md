@@ -2,13 +2,13 @@
 
 - [ ] 1.1 Reconcile D06 with the existing contracts linked in proposal.md and record the exact initial supported profile.
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
 
 ## 2. D06 Operational paged KV pool
 
-- [ ] 2.1 Implement D06: KV storage SHALL implement page leases, reference counts, copy-on-write, fragmentation accounting and garbage collection, recycling pages only after all CompletionTokens and owners release them.
-- [ ] 2.2 Add the positive conformance case: when two sequences share sealed pages and one appends, verify copy-on-write isolates mutations and only unreferenced completed pages return to the pool.
-- [ ] 2.3 Add the failure/isolation case: when a sequence is cancelled while attention still reads its pages, verify future work stops but pages remain leased until completion; pool exhaustion returns a structured admission result.
+- [x] 2.1 Implement D06: KV storage SHALL implement page leases, reference counts, copy-on-write, fragmentation accounting and garbage collection, recycling pages only after all CompletionTokens and owners release them.
+- [x] 2.2 Add the positive conformance case: when two sequences share sealed pages and one appends, verify copy-on-write isolates mutations and only unreferenced completed pages return to the pool.
+- [x] 2.3 Add the failure/isolation case: when a sequence is cancelled while attention still reads its pages, verify future work stops but pages remain leased until completion; pool exhaustion returns a structured admission result.
 
 ## 3. Qualification, rollout and documentation
 

@@ -53,6 +53,7 @@ pub use magnetar_kernel::kernel_qualification;
 pub use magnetar_kernel::kernel_registry;
 pub use magnetar_kernel::kernel_selection_policy;
 pub mod kv_cache;
+pub mod kv_page_pool;
 pub use magnetar_engine::model_component;
 pub use magnetar_engine::model_config_capability;
 pub use magnetar_graph::memory;
