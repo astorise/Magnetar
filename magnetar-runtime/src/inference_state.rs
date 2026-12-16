@@ -1,0 +1,991 @@
+//! Runtime-owned versioned inference state snapshot and portable export/import.
+//!
+//! This is the Runtime local state codec and admission for `D10` (versioned
+//! state snapshot) and `G07` (authorized portable state export/import) of
+//! `openspec/changes/export-and-import-versioned-inference-state`.
+//!
+//! Supported profile (initial, explicit):
+//!
+//! - Envelope format version [`STATE_FORMAT_VERSION`] (1). Readers accept only
+//!   the versions in [`SUPPORTED_STATE_FORMAT_VERSIONS`]; anything else is
+//!   rejected with [`InferenceStateError::UnsupportedFormatVersion`].
+//! - Schema [`KV_DENSE_F32_SCHEMA`]: dense, contiguous, Float32 K and V blobs
+//!   for every layer of one KV cache, the committed token count and position
+//!   range, and the sampling RNG state when the source exposes it.
+//! - Capture ([`capture_kv_state`]) reads the live K/V tensors through
+//!   `Provider::read_tensor`. Restore admits the payload host-side
+//!   ([`InferenceStateStore::import`]). Binding admitted state into fresh
+//!   Provider resources and `MemoryManager` allocations is not implemented
+//!   here.
+//!
+//! An envelope holds only plain data: no native handles, no Provider or Device
+//! bindings, no credentials. The SHA-256 checksum proves integrity only; it
+//! grants no trust. Trust comes from the explicit authorization context
+//! (tenant, trusted sources, destination set, single-use nonce, expiry) and
+//! from the identity and layout checks. Authentication and encryption in
+//! transit belong to the transport adapter, outside this module.
+
+use crate::tensor::HostTensor;
+use crate::{
+    ComputeDType, DTypeDescriptor, InferenceSessionId, KvCache, KvCacheLayoutFormat,
+    KvCacheLifecycleState, SamplingRngState, TensorResourceId,
+};
+use magnetar_provider_api::provider_api::ProviderExecutionApi;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+    ops::RangeInclusive,
+};
+
+/// Eight-byte envelope magic: `MGSTATE` plus a format-family byte.
+pub const STATE_ENVELOPE_MAGIC: [u8; 8] = *b"MGSTATE\x01";
+/// The format version this build writes.
+pub const STATE_FORMAT_VERSION: u16 = 1;
+/// The format versions this build can read. Widening this range is a public
+/// compatibility change and needs its own migration note.
+pub const SUPPORTED_STATE_FORMAT_VERSIONS: RangeInclusive<u16> = 1..=1;
+/// Schema identifier of the dense Float32 KV payload.
+pub const KV_DENSE_F32_SCHEMA: &str = "kv-dense-f32/1";
+
+const HEADER_BYTES: usize = 8 + 2 + 2 + 8;
+const CHECKSUM_BYTES: usize = 32;
+const DTYPE_TAG_FLOAT32: u8 = 1;
+const MAX_DESTINATIONS: u32 = 1024;
+
+/// Bounds applied while parsing and validating an envelope. Every declared
+/// length is checked against these before any allocation is sized from it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StateCodecLimits {
+    pub max_envelope_bytes: u64,
+    pub max_blob_bytes: u64,
+    pub max_blobs: u32,
+    pub max_layers: u32,
+    pub max_committed_tokens: u32,
+    pub max_rng_bytes: u32,
+    pub max_text_bytes: u16,
+}
+
+impl Default for StateCodecLimits {
+    fn default() -> Self {
+        Self {
+            max_envelope_bytes: 512 * 1024 * 1024,
+            max_blob_bytes: 256 * 1024 * 1024,
+            max_blobs: 4096,
+            max_layers: 512,
+            max_committed_tokens: 262_144,
+            max_rng_bytes: 256,
+            max_text_bytes: 256,
+        }
+    }
+}
+
+/// Model, tokenizer, component and adapter identities the state was produced
+/// under. Digests use the `sha256:<64 lowercase hex>` form.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StateIdentity {
+    pub model_digest: String,
+    pub model_revision: String,
+    pub tokenizer_id: String,
+    pub component_id: String,
+    pub adapter_digest: Option<String>,
+}
+
+/// Geometry of the payload. Version 1 requires uniform per-layer rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StateLayout {
+    pub dtype: ComputeDType,
+    pub layer_count: u32,
+    /// Float32 elements per committed token, per layer, for K and for V.
+    pub row_elements: u32,
+}
+
+/// The committed token boundary the payload represents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatePosition {
+    pub committed_tokens: u32,
+    pub position_start: u64,
+    pub position_end_exclusive: u64,
+}
+
+/// Explicit authorization context. Carried in the envelope, so it is
+/// tamper-evident, but it is only as trustworthy as the transport that
+/// delivered it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StateAuthorization {
+    pub tenant: String,
+    pub source_node: String,
+    pub destination_nodes: BTreeSet<String>,
+    /// Unique per export. Single-use envelopes are rejected once admitted.
+    pub envelope_id: String,
+    /// `true` for exports, `false` for local snapshots that may be restored
+    /// more than once.
+    pub single_use: bool,
+    pub expires_at_millis: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StateBlobKind {
+    Key,
+    Value,
+}
+
+/// One layer's K or V payload as little-endian Float32 bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StateBlob {
+    pub layer: u32,
+    pub kind: StateBlobKind,
+    pub bytes: Vec<u8>,
+}
+
+/// A decoded, structurally validated state envelope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InferenceStateEnvelope {
+    pub schema: String,
+    pub identity: StateIdentity,
+    pub layout: StateLayout,
+    pub position: StatePosition,
+    pub rng_state: Vec<u8>,
+    pub authorization: StateAuthorization,
+    pub blobs: Vec<StateBlob>,
+}
+
+impl InferenceStateEnvelope {
+    /// Total payload bytes (K and V blobs only).
+    pub fn payload_bytes(&self) -> u64 {
+        self.blobs.iter().map(|blob| blob.bytes.len() as u64).sum()
+    }
+}
+
+/// Fail-closed errors. `Display` names categories, fields and numbers only; it
+/// never prints identities, digests, nonces or payload bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InferenceStateError {
+    Truncated,
+    TrailingBytes,
+    BadMagic,
+    UnsupportedFormatVersion { found: u16 },
+    NonZeroReserved,
+    IntegrityMismatch,
+    LimitExceeded { field: &'static str },
+    Malformed { field: &'static str },
+    IncompatibleState { field: &'static str },
+    Unauthorized { reason: &'static str },
+    Expired,
+    Replayed,
+    QuotaExceeded { field: &'static str },
+    SessionAlreadyPresent,
+    CaptureUnsupported { reason: &'static str },
+    MissingTensor { layer: u32 },
+    InvalidTensorShape { layer: u32 },
+}
+
+impl fmt::Display for InferenceStateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("inference state envelope is truncated"),
+            Self::TrailingBytes => f.write_str("inference state envelope has trailing bytes"),
+            Self::BadMagic => f.write_str("inference state envelope magic mismatch"),
+            Self::UnsupportedFormatVersion { found } => {
+                write!(f, "inference state format version {found} is not supported")
+            }
+            Self::NonZeroReserved => f.write_str("inference state reserved header bits are set"),
+            Self::IntegrityMismatch => f.write_str("inference state checksum mismatch"),
+            Self::LimitExceeded { field } => {
+                write!(f, "inference state field `{field}` exceeds its limit")
+            }
+            Self::Malformed { field } => write!(f, "inference state field `{field}` is malformed"),
+            Self::IncompatibleState { field } => {
+                write!(f, "inference state is incompatible at `{field}`")
+            }
+            Self::Unauthorized { reason } => {
+                write!(f, "inference state is not authorized: {reason}")
+            }
+            Self::Expired => f.write_str("inference state authorization has expired"),
+            Self::Replayed => f.write_str("inference state envelope was already consumed"),
+            Self::QuotaExceeded { field } => {
+                write!(f, "inference state exceeds destination quota `{field}`")
+            }
+            Self::SessionAlreadyPresent => {
+                f.write_str("session already holds inference state; import refused")
+            }
+            Self::CaptureUnsupported { reason } => {
+                write!(f, "inference state capture unsupported: {reason}")
+            }
+            Self::MissingTensor { layer } => {
+                write!(
+                    f,
+                    "KV tensor for layer {layer} is not readable from the Provider"
+                )
+            }
+            Self::InvalidTensorShape { layer } => {
+                write!(
+                    f,
+                    "KV tensor for layer {layer} has an unexpected element count"
+                )
+            }
+        }
+    }
+}
+
+impl Error for InferenceStateError {}
+
+fn text_ok(
+    value: &str,
+    field: &'static str,
+    limits: &StateCodecLimits,
+) -> Result<(), InferenceStateError> {
+    if value.is_empty() {
+        return Err(InferenceStateError::Malformed { field });
+    }
+    if value.len() > usize::from(limits.max_text_bytes) {
+        return Err(InferenceStateError::LimitExceeded { field });
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'_' | b'-' | b':' | b'/' | b'@' | b'+')
+    }) {
+        return Err(InferenceStateError::Malformed { field });
+    }
+    Ok(())
+}
+
+fn digest_ok(value: &str, field: &'static str) -> Result<(), InferenceStateError> {
+    let Some(hex) = value.strip_prefix("sha256:") else {
+        return Err(InferenceStateError::Malformed { field });
+    };
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(InferenceStateError::Malformed { field });
+    }
+    Ok(())
+}
+
+impl InferenceStateEnvelope {
+    /// Structural and semantic validation shared by encode and decode.
+    pub fn validate(&self, limits: &StateCodecLimits) -> Result<(), InferenceStateError> {
+        if self.schema != KV_DENSE_F32_SCHEMA {
+            return Err(InferenceStateError::IncompatibleState { field: "schema" });
+        }
+        digest_ok(&self.identity.model_digest, "model_digest")?;
+        text_ok(&self.identity.model_revision, "model_revision", limits)?;
+        text_ok(&self.identity.tokenizer_id, "tokenizer_id", limits)?;
+        text_ok(&self.identity.component_id, "component_id", limits)?;
+        if let Some(adapter) = &self.identity.adapter_digest {
+            digest_ok(adapter, "adapter_digest")?;
+        }
+
+        if self.layout.dtype != ComputeDType::Float32 {
+            return Err(InferenceStateError::IncompatibleState { field: "dtype" });
+        }
+        if self.layout.layer_count == 0 {
+            return Err(InferenceStateError::Malformed {
+                field: "layer_count",
+            });
+        }
+        if self.layout.layer_count > limits.max_layers {
+            return Err(InferenceStateError::LimitExceeded {
+                field: "layer_count",
+            });
+        }
+        if self.layout.row_elements == 0 {
+            return Err(InferenceStateError::Malformed {
+                field: "row_elements",
+            });
+        }
+
+        if self.position.committed_tokens > limits.max_committed_tokens {
+            return Err(InferenceStateError::LimitExceeded {
+                field: "committed_tokens",
+            });
+        }
+        if self
+            .position
+            .position_end_exclusive
+            .checked_sub(self.position.position_start)
+            != Some(u64::from(self.position.committed_tokens))
+        {
+            return Err(InferenceStateError::Malformed { field: "position" });
+        }
+
+        if self.rng_state.len() > limits.max_rng_bytes as usize {
+            return Err(InferenceStateError::LimitExceeded { field: "rng_state" });
+        }
+
+        text_ok(&self.authorization.tenant, "tenant", limits)?;
+        text_ok(&self.authorization.source_node, "source_node", limits)?;
+        text_ok(&self.authorization.envelope_id, "envelope_id", limits)?;
+        if self.authorization.destination_nodes.is_empty() {
+            return Err(InferenceStateError::Malformed {
+                field: "destination_nodes",
+            });
+        }
+        for destination in &self.authorization.destination_nodes {
+            text_ok(destination, "destination_nodes", limits)?;
+        }
+
+        let expected_blobs = u64::from(self.layout.layer_count) * 2;
+        if expected_blobs > u64::from(limits.max_blobs) {
+            return Err(InferenceStateError::LimitExceeded { field: "blobs" });
+        }
+        if self.blobs.len() as u64 != expected_blobs {
+            return Err(InferenceStateError::Malformed { field: "blobs" });
+        }
+        let expected_bytes = u64::from(self.position.committed_tokens)
+            .checked_mul(u64::from(self.layout.row_elements))
+            .and_then(|elements| elements.checked_mul(ComputeDType::Float32.size_bytes()))
+            .ok_or(InferenceStateError::LimitExceeded { field: "blob" })?;
+        if expected_bytes > limits.max_blob_bytes {
+            return Err(InferenceStateError::LimitExceeded { field: "blob" });
+        }
+        for (index, blob) in self.blobs.iter().enumerate() {
+            let layer = (index / 2) as u32;
+            let kind = if index % 2 == 0 {
+                StateBlobKind::Key
+            } else {
+                StateBlobKind::Value
+            };
+            if blob.layer != layer || blob.kind != kind {
+                return Err(InferenceStateError::Malformed {
+                    field: "blob_order",
+                });
+            }
+            if blob.bytes.len() as u64 != expected_bytes {
+                return Err(InferenceStateError::Malformed { field: "blob_size" });
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Writer {
+    bytes: Vec<u8>,
+}
+
+impl Writer {
+    fn u8(&mut self, value: u8) {
+        self.bytes.push(value);
+    }
+    fn u16(&mut self, value: u16) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    fn u32(&mut self, value: u32) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    fn u64(&mut self, value: u64) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    fn text(&mut self, value: &str) {
+        self.u16(value.len() as u16);
+        self.bytes.extend_from_slice(value.as_bytes());
+    }
+    fn blob(&mut self, value: &[u8]) {
+        self.u64(value.len() as u64);
+        self.bytes.extend_from_slice(value);
+    }
+    fn optional_text(&mut self, value: Option<&str>) {
+        match value {
+            Some(text) => {
+                self.u8(1);
+                self.text(text);
+            }
+            None => self.u8(0),
+        }
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, count: usize, field: &'static str) -> Result<&'a [u8], InferenceStateError> {
+        let end = self
+            .position
+            .checked_add(count)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or(InferenceStateError::Malformed { field })?;
+        let slice = &self.bytes[self.position..end];
+        self.position = end;
+        Ok(slice)
+    }
+    fn u8(&mut self, field: &'static str) -> Result<u8, InferenceStateError> {
+        Ok(self.take(1, field)?[0])
+    }
+    fn u16(&mut self, field: &'static str) -> Result<u16, InferenceStateError> {
+        let raw = self.take(2, field)?;
+        Ok(u16::from_le_bytes([raw[0], raw[1]]))
+    }
+    fn u32(&mut self, field: &'static str) -> Result<u32, InferenceStateError> {
+        let raw = self.take(4, field)?;
+        Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    }
+    fn u64(&mut self, field: &'static str) -> Result<u64, InferenceStateError> {
+        let raw = self.take(8, field)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(raw);
+        Ok(u64::from_le_bytes(array))
+    }
+    fn flag(&mut self, field: &'static str) -> Result<bool, InferenceStateError> {
+        match self.u8(field)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(InferenceStateError::Malformed { field }),
+        }
+    }
+    fn text(
+        &mut self,
+        field: &'static str,
+        limits: &StateCodecLimits,
+    ) -> Result<String, InferenceStateError> {
+        let length = usize::from(self.u16(field)?);
+        if length > usize::from(limits.max_text_bytes) {
+            return Err(InferenceStateError::LimitExceeded { field });
+        }
+        let raw = self.take(length, field)?;
+        String::from_utf8(raw.to_vec()).map_err(|_| InferenceStateError::Malformed { field })
+    }
+    fn blob(&mut self, field: &'static str, max: u64) -> Result<Vec<u8>, InferenceStateError> {
+        let length = self.u64(field)?;
+        if length > max {
+            return Err(InferenceStateError::LimitExceeded { field });
+        }
+        let length =
+            usize::try_from(length).map_err(|_| InferenceStateError::LimitExceeded { field })?;
+        Ok(self.take(length, field)?.to_vec())
+    }
+    fn optional_text(
+        &mut self,
+        field: &'static str,
+        limits: &StateCodecLimits,
+    ) -> Result<Option<String>, InferenceStateError> {
+        if self.flag(field)? {
+            Ok(Some(self.text(field, limits)?))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn checksum(bytes: &[u8]) -> [u8; CHECKSUM_BYTES] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+/// Serializes and validates an envelope. Refuses anything [`decode_envelope`]
+/// would refuse.
+pub fn encode_envelope(
+    envelope: &InferenceStateEnvelope,
+    limits: &StateCodecLimits,
+) -> Result<Vec<u8>, InferenceStateError> {
+    envelope.validate(limits)?;
+
+    let mut body = Writer { bytes: Vec::new() };
+    body.text(&envelope.schema);
+    body.text(&envelope.identity.model_digest);
+    body.text(&envelope.identity.model_revision);
+    body.text(&envelope.identity.tokenizer_id);
+    body.text(&envelope.identity.component_id);
+    body.optional_text(envelope.identity.adapter_digest.as_deref());
+    body.u8(DTYPE_TAG_FLOAT32);
+    body.u32(envelope.layout.layer_count);
+    body.u32(envelope.layout.row_elements);
+    body.u32(envelope.position.committed_tokens);
+    body.u64(envelope.position.position_start);
+    body.u64(envelope.position.position_end_exclusive);
+    body.blob(&envelope.rng_state);
+    body.text(&envelope.authorization.tenant);
+    body.text(&envelope.authorization.source_node);
+    body.u32(envelope.authorization.destination_nodes.len() as u32);
+    for destination in &envelope.authorization.destination_nodes {
+        body.text(destination);
+    }
+    body.text(&envelope.authorization.envelope_id);
+    body.u8(u8::from(envelope.authorization.single_use));
+    match envelope.authorization.expires_at_millis {
+        Some(expiry) => {
+            body.u8(1);
+            body.u64(expiry);
+        }
+        None => body.u8(0),
+    }
+    body.u32(envelope.blobs.len() as u32);
+    for blob in &envelope.blobs {
+        body.u32(blob.layer);
+        body.u8(match blob.kind {
+            StateBlobKind::Key => 0,
+            StateBlobKind::Value => 1,
+        });
+        body.blob(&blob.bytes);
+    }
+
+    let total = (HEADER_BYTES as u64)
+        .checked_add(body.bytes.len() as u64)
+        .and_then(|value| value.checked_add(CHECKSUM_BYTES as u64))
+        .ok_or(InferenceStateError::LimitExceeded { field: "envelope" })?;
+    if total > limits.max_envelope_bytes {
+        return Err(InferenceStateError::LimitExceeded { field: "envelope" });
+    }
+
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&STATE_ENVELOPE_MAGIC);
+    out.extend_from_slice(&STATE_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(body.bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&body.bytes);
+    let digest = checksum(&out);
+    out.extend_from_slice(&digest);
+    Ok(out)
+}
+
+/// Parses untrusted bytes. Order: size bound, framing, magic, format version,
+/// reserved bits, length consistency, checksum, then bounded field parsing and
+/// semantic validation. No field is allocated from a declared length before
+/// that length is checked against `limits` and the remaining input.
+pub fn decode_envelope(
+    bytes: &[u8],
+    limits: &StateCodecLimits,
+) -> Result<InferenceStateEnvelope, InferenceStateError> {
+    if bytes.len() as u64 > limits.max_envelope_bytes {
+        return Err(InferenceStateError::LimitExceeded { field: "envelope" });
+    }
+    if bytes.len() < HEADER_BYTES + CHECKSUM_BYTES {
+        return Err(InferenceStateError::Truncated);
+    }
+    if bytes[..8] != STATE_ENVELOPE_MAGIC {
+        return Err(InferenceStateError::BadMagic);
+    }
+    let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if !SUPPORTED_STATE_FORMAT_VERSIONS.contains(&version) {
+        return Err(InferenceStateError::UnsupportedFormatVersion { found: version });
+    }
+    if bytes[10] != 0 || bytes[11] != 0 {
+        return Err(InferenceStateError::NonZeroReserved);
+    }
+    let mut length_raw = [0u8; 8];
+    length_raw.copy_from_slice(&bytes[12..20]);
+    let body_length = u64::from_le_bytes(length_raw);
+    if body_length > limits.max_envelope_bytes {
+        return Err(InferenceStateError::LimitExceeded { field: "body" });
+    }
+    let expected_total = (HEADER_BYTES as u64)
+        .checked_add(body_length)
+        .and_then(|value| value.checked_add(CHECKSUM_BYTES as u64))
+        .ok_or(InferenceStateError::LimitExceeded { field: "body" })?;
+    match (bytes.len() as u64).cmp(&expected_total) {
+        std::cmp::Ordering::Less => return Err(InferenceStateError::Truncated),
+        std::cmp::Ordering::Greater => return Err(InferenceStateError::TrailingBytes),
+        std::cmp::Ordering::Equal => {}
+    }
+
+    let split = bytes.len() - CHECKSUM_BYTES;
+    if checksum(&bytes[..split]) != bytes[split..] {
+        return Err(InferenceStateError::IntegrityMismatch);
+    }
+
+    let mut reader = Reader {
+        bytes: &bytes[HEADER_BYTES..split],
+        position: 0,
+    };
+    let schema = reader.text("schema", limits)?;
+    let model_digest = reader.text("model_digest", limits)?;
+    let model_revision = reader.text("model_revision", limits)?;
+    let tokenizer_id = reader.text("tokenizer_id", limits)?;
+    let component_id = reader.text("component_id", limits)?;
+    let adapter_digest = reader.optional_text("adapter_digest", limits)?;
+    if reader.u8("dtype")? != DTYPE_TAG_FLOAT32 {
+        return Err(InferenceStateError::Malformed { field: "dtype" });
+    }
+    let layer_count = reader.u32("layer_count")?;
+    let row_elements = reader.u32("row_elements")?;
+    let committed_tokens = reader.u32("committed_tokens")?;
+    let position_start = reader.u64("position")?;
+    let position_end_exclusive = reader.u64("position")?;
+    let rng_state = reader.blob("rng_state", u64::from(limits.max_rng_bytes))?;
+    let tenant = reader.text("tenant", limits)?;
+    let source_node = reader.text("source_node", limits)?;
+    let destination_count = reader.u32("destination_nodes")?;
+    if destination_count > MAX_DESTINATIONS {
+        return Err(InferenceStateError::LimitExceeded {
+            field: "destination_nodes",
+        });
+    }
+    let mut destination_nodes = BTreeSet::new();
+    for _ in 0..destination_count {
+        destination_nodes.insert(reader.text("destination_nodes", limits)?);
+    }
+    let envelope_id = reader.text("envelope_id", limits)?;
+    let single_use = reader.flag("single_use")?;
+    let expires_at_millis = if reader.flag("expires_at")? {
+        Some(reader.u64("expires_at")?)
+    } else {
+        None
+    };
+    let blob_count = reader.u32("blobs")?;
+    if blob_count > limits.max_blobs {
+        return Err(InferenceStateError::LimitExceeded { field: "blobs" });
+    }
+    let mut blobs = Vec::new();
+    for _ in 0..blob_count {
+        let layer = reader.u32("blob_layer")?;
+        let kind = match reader.u8("blob_kind")? {
+            0 => StateBlobKind::Key,
+            1 => StateBlobKind::Value,
+            _ => return Err(InferenceStateError::Malformed { field: "blob_kind" }),
+        };
+        let bytes = reader.blob("blob", limits.max_blob_bytes)?;
+        blobs.push(StateBlob { layer, kind, bytes });
+    }
+    if reader.position != reader.bytes.len() {
+        return Err(InferenceStateError::Malformed { field: "body" });
+    }
+
+    let envelope = InferenceStateEnvelope {
+        schema,
+        identity: StateIdentity {
+            model_digest,
+            model_revision,
+            tokenizer_id,
+            component_id,
+            adapter_digest,
+        },
+        layout: StateLayout {
+            dtype: ComputeDType::Float32,
+            layer_count,
+            row_elements,
+        },
+        position: StatePosition {
+            committed_tokens,
+            position_start,
+            position_end_exclusive,
+        },
+        rng_state,
+        authorization: StateAuthorization {
+            tenant,
+            source_node,
+            destination_nodes,
+            envelope_id,
+            single_use,
+            expires_at_millis,
+        },
+        blobs,
+    };
+    envelope.validate(limits)?;
+    Ok(envelope)
+}
+
+/// Captures a committed KV cache into an envelope.
+///
+/// Refused (never partially captured) unless the cache is at a committed
+/// boundary (`Ready`, `Active` or `Sealed`, with no uncommitted recurrent
+/// state), uses contiguous Float32 storage with uniform per-layer geometry,
+/// has a binding for every layer, the RNG state is exposed, and every K/V
+/// store is readable as `[capacity, row_elements]` with capacity at or above
+/// the committed rows. Only the committed-row prefix is exported.
+pub fn capture_kv_state(
+    provider: &dyn ProviderExecutionApi,
+    cache: &KvCache,
+    identity: StateIdentity,
+    rng: &SamplingRngState,
+    authorization: StateAuthorization,
+    limits: &StateCodecLimits,
+) -> Result<InferenceStateEnvelope, InferenceStateError> {
+    if !matches!(
+        cache.lifecycle,
+        KvCacheLifecycleState::Ready
+            | KvCacheLifecycleState::Active
+            | KvCacheLifecycleState::Sealed
+    ) {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "cache is not at a committed boundary",
+        });
+    }
+    if !cache.pending_recurrent_resources.is_empty() || !cache.recurrent_resources.is_empty() {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "recurrent state is outside schema v1",
+        });
+    }
+    let layout = &cache.layout;
+    if layout.layout != KvCacheLayoutFormat::Contiguous {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "only contiguous layouts are captured",
+        });
+    }
+    if layout.storage_dtype != DTypeDescriptor::Portable(ComputeDType::Float32) {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "only Float32 storage is captured",
+        });
+    }
+    if layout.layer_row_widths.is_some() || layout.layer_value_row_widths.is_some() {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "per-layer geometry is outside schema v1",
+        });
+    }
+    if layout.key_head_count != layout.value_head_count {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "asymmetric K and V head counts are outside schema v1",
+        });
+    }
+    let row_elements = u64::from(layout.key_head_count)
+        .checked_mul(u64::from(layout.head_dimension))
+        .filter(|value| *value > 0)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or(InferenceStateError::CaptureUnsupported {
+            reason: "row geometry is empty or overflows",
+        })?;
+    if layout.layer_count == 0
+        || cache.layer_resources.len() != layout.layer_count as usize
+        || !(0..layout.layer_count).all(|layer| cache.layer_resources.contains_key(&layer))
+    {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "layer bindings do not cover every layer",
+        });
+    }
+    let Some(rng_bytes) = rng.expose() else {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "RNG state is opaque",
+        });
+    };
+    let committed = layout.current_token_length;
+    let committed_elements = u64::from(committed) * u64::from(row_elements);
+
+    let mut blobs = Vec::with_capacity(layout.layer_count as usize * 2);
+    for layer in 0..layout.layer_count {
+        let binding = &cache.layer_resources[&layer];
+        for (kind, resource) in [
+            (StateBlobKind::Key, &binding.k),
+            (StateBlobKind::Value, &binding.v),
+        ] {
+            let tensor = read_layer_tensor(provider, resource, layer)?;
+            // A store is `[capacity, row_elements]` with capacity at or above
+            // the committed rows: in-place KV keeps spare rows for drafts and
+            // future appends. Only the committed prefix is part of the state.
+            let capacity_ok = matches!(
+                tensor.shape.as_slice(),
+                [capacity, width]
+                    if *width == u64::from(row_elements) && *capacity >= u64::from(committed)
+            );
+            if !capacity_ok || (tensor.data.len() as u64) < committed_elements {
+                return Err(InferenceStateError::InvalidTensorShape { layer });
+            }
+            let committed_data = &tensor.data[..committed_elements as usize];
+            let mut bytes = Vec::with_capacity(committed_data.len() * 4);
+            for value in committed_data {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            blobs.push(StateBlob { layer, kind, bytes });
+        }
+    }
+
+    let envelope = InferenceStateEnvelope {
+        schema: KV_DENSE_F32_SCHEMA.into(),
+        identity,
+        layout: StateLayout {
+            dtype: ComputeDType::Float32,
+            layer_count: layout.layer_count,
+            row_elements,
+        },
+        position: StatePosition {
+            committed_tokens: committed,
+            position_start: layout.position_start,
+            position_end_exclusive: layout.position_end_exclusive,
+        },
+        rng_state: rng_bytes.to_vec(),
+        authorization,
+        blobs,
+    };
+    envelope.validate(limits)?;
+    Ok(envelope)
+}
+
+fn read_layer_tensor(
+    provider: &dyn ProviderExecutionApi,
+    resource: &TensorResourceId,
+    layer: u32,
+) -> Result<HostTensor, InferenceStateError> {
+    provider
+        .read_tensor(resource)
+        .ok_or(InferenceStateError::MissingTensor { layer })
+}
+
+/// What a destination requires of an incoming envelope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImportExpectation {
+    pub identity: StateIdentity,
+    pub layout: StateLayout,
+    pub tenant: String,
+    pub local_node: String,
+    pub trusted_sources: BTreeSet<String>,
+    pub now_millis: u64,
+    pub max_committed_tokens: u32,
+    pub max_state_bytes: u64,
+}
+
+/// Decodes and checks an envelope against a destination without publishing
+/// anything. Checks run in this order: structure and checksum, then
+/// authorization (tenant, source, destination, expiry, replay), then identity
+/// and layout compatibility, then quotas.
+pub fn admit_state(
+    bytes: &[u8],
+    limits: &StateCodecLimits,
+    expectation: &ImportExpectation,
+    consumed: &BTreeSet<String>,
+) -> Result<InferenceStateEnvelope, InferenceStateError> {
+    let envelope = decode_envelope(bytes, limits)?;
+    let auth = &envelope.authorization;
+
+    if auth.tenant != expectation.tenant {
+        return Err(InferenceStateError::Unauthorized {
+            reason: "tenant mismatch",
+        });
+    }
+    if !expectation.trusted_sources.contains(&auth.source_node) {
+        return Err(InferenceStateError::Unauthorized {
+            reason: "untrusted source",
+        });
+    }
+    if !auth.destination_nodes.contains(&expectation.local_node) {
+        return Err(InferenceStateError::Unauthorized {
+            reason: "destination not authorized",
+        });
+    }
+    if auth
+        .expires_at_millis
+        .is_some_and(|expiry| expectation.now_millis > expiry)
+    {
+        return Err(InferenceStateError::Expired);
+    }
+    if auth.single_use && consumed.contains(&auth.envelope_id) {
+        return Err(InferenceStateError::Replayed);
+    }
+
+    let identity = &expectation.identity;
+    let have = &envelope.identity;
+    if have.model_digest != identity.model_digest {
+        return Err(InferenceStateError::IncompatibleState {
+            field: "model_digest",
+        });
+    }
+    if have.model_revision != identity.model_revision {
+        return Err(InferenceStateError::IncompatibleState {
+            field: "model_revision",
+        });
+    }
+    if have.tokenizer_id != identity.tokenizer_id {
+        return Err(InferenceStateError::IncompatibleState {
+            field: "tokenizer_id",
+        });
+    }
+    if have.component_id != identity.component_id {
+        return Err(InferenceStateError::IncompatibleState {
+            field: "component_id",
+        });
+    }
+    if have.adapter_digest != identity.adapter_digest {
+        return Err(InferenceStateError::IncompatibleState {
+            field: "adapter_digest",
+        });
+    }
+    if envelope.layout != expectation.layout {
+        return Err(InferenceStateError::IncompatibleState { field: "layout" });
+    }
+
+    if envelope.position.committed_tokens > expectation.max_committed_tokens {
+        return Err(InferenceStateError::QuotaExceeded {
+            field: "committed_tokens",
+        });
+    }
+    if envelope.payload_bytes() > expectation.max_state_bytes {
+        return Err(InferenceStateError::QuotaExceeded {
+            field: "state_bytes",
+        });
+    }
+    Ok(envelope)
+}
+
+/// Sessions that hold admitted state on this node, plus the replay ledger and
+/// the byte budget. A session's state is published only after every check
+/// has passed; a failed import leaves the store exactly as it was.
+#[derive(Debug)]
+pub struct InferenceStateStore {
+    budget_bytes: u64,
+    reserved_bytes: u64,
+    consumed: BTreeSet<String>,
+    sessions: BTreeMap<InferenceSessionId, InferenceStateEnvelope>,
+}
+
+impl InferenceStateStore {
+    pub fn new(budget_bytes: u64) -> Self {
+        Self {
+            budget_bytes,
+            reserved_bytes: 0,
+            consumed: BTreeSet::new(),
+            sessions: BTreeMap::new(),
+        }
+    }
+
+    /// Admits `bytes` and, only if admission succeeds, publishes the state for
+    /// `session`.
+    pub fn import(
+        &mut self,
+        session: InferenceSessionId,
+        bytes: &[u8],
+        limits: &StateCodecLimits,
+        expectation: &ImportExpectation,
+    ) -> Result<(), InferenceStateError> {
+        if self.sessions.contains_key(&session) {
+            return Err(InferenceStateError::SessionAlreadyPresent);
+        }
+        let envelope = admit_state(bytes, limits, expectation, &self.consumed)?;
+        let size = envelope.payload_bytes();
+        let reserved = self
+            .reserved_bytes
+            .checked_add(size)
+            .filter(|total| *total <= self.budget_bytes)
+            .ok_or(InferenceStateError::QuotaExceeded {
+                field: "store_budget",
+            })?;
+
+        // Commit point: nothing below can fail.
+        if envelope.authorization.single_use {
+            self.consumed
+                .insert(envelope.authorization.envelope_id.clone());
+        }
+        self.reserved_bytes = reserved;
+        self.sessions.insert(session, envelope);
+        Ok(())
+    }
+
+    /// The state published for `session`, if any.
+    pub fn state(&self, session: &InferenceSessionId) -> Option<&InferenceStateEnvelope> {
+        self.sessions.get(session)
+    }
+
+    /// Releases a session's state and returns its bytes to the budget.
+    pub fn release(&mut self, session: &InferenceSessionId) -> bool {
+        match self.sessions.remove(session) {
+            Some(envelope) => {
+                self.reserved_bytes -= envelope.payload_bytes();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    pub fn consumed_envelope_count(&self) -> usize {
+        self.consumed.len()
+    }
+}
+
+#[cfg(test)]
+mod tests;

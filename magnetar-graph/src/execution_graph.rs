@@ -1157,7 +1157,9 @@ fn derive_edge_consumers(
     consumers
 }
 
-fn topological_order(graph: &ExecutionGraph) -> Result<Vec<ExecutionNodeId>, GraphError> {
+pub(crate) fn topological_order(
+    graph: &ExecutionGraph,
+) -> Result<Vec<ExecutionNodeId>, GraphError> {
     let edge_producers = derive_edge_producers(graph)?;
     let mut remaining = graph.nodes.keys().cloned().collect::<BTreeSet<_>>();
     let mut order = Vec::with_capacity(remaining.len());

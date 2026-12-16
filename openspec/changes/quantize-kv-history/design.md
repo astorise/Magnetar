@@ -33,7 +33,9 @@ Alternative rejected: a new graph-visible dtype on the KV resources, which would
 
 ### 2. Block layout
 
-`q8_0` / `q4_0` blocks of 32 values along a row, never crossing a head (`head_dim` is a multiple of 32 for every supported model), each block a signed 8-bit or 4-bit payload and one f16 scale, rows contiguous so `row_offset` and `key_count` keep their meaning. The scales live in a separate array aligned for vector loads (as for packed weights on CUDA), so a K chunk loads as one payload span and one scale span. `bf16` stores rounded halves.
+`q8_0` / `q4_0` / `q2_0` blocks of 32 values along a row, never crossing a head (`head_dim` is a multiple of 32 for every supported model), each block one f16 scale and a payload of 8-bit, 4-bit or 2-bit codes, rows contiguous so `row_offset` and `key_count` keep their meaning. The scales live in a separate array aligned for vector loads (as for packed weights on CUDA), so a K chunk loads as one payload span and one scale span. `bf16` stores rounded halves.
+
+The byte layouts are in `magnetar-provider-api/src/kv_block_codec.rs`, the Reference CPU codecs: `q8_0` is GGUF `block_q8_0` (34 bytes, `d * q`, `d = max|x| / 127`) and `q4_0` is GGUF `block_q4_0` (18 bytes, `d * (q - 8)`, `d = max / -8`), both byte-compatible with the existing GGUF dequantizers. `q2_0` is 10 bytes per 32 values (Decision 7).
 
 ### 3. Writing
 
@@ -61,6 +63,17 @@ Campaigns at 512, 4,096 and 16,384 tokens (where they fit) for Qwen2.5-0.5B, Qwe
 ## Migration Plan
 
 `f32` stays the default. `bf16` and `q8_0` land behind the control, are qualified, then a default may be promoted per Provider. Rollback is the control set to `f32`; persisted KV snapshots (D09) carry their precision and are re-prefilled when incompatible.
+
+### 7. q2_0 is lossy and stays opt-in
+
+`q2_0` is 2.5 bits per value (12.8x smaller than f32). Its levels are `d * (c - 1)`, `c` in `0..=3`, the level set of the repository's `Q2_0` weight format, over 32-value blocks; the encoder picks `d` from `max|x| * {0.5, 0.625, ..., 1.0}` by least squared error per block, because no single fixed scale suits both bulk values and outliers. Measured on this repository's reference codecs (relative RMS error of the round trip, `kv_block_codec` tests):
+
+| Sample | bf16 | q8_0 | q4_0 | q2_0 |
+|---|---|---|---|---|
+| Gaussian-like | 0.0017 | 0.0035 | 0.057 | 0.287 |
+| With outlier channels (every 16th value x12) | 0.0016 | 0.010 | 0.196 | 0.367 |
+
+These are reconstruction errors on synthetic data, not model quality. Even so, `q2_0` loses roughly a third of the signal's RMS, so it must not be a default for any Provider or profile. It is selectable per request, instance or environment (`MAGNETAR_KV_PRECISION=q2_0`) only, and each profile needs the campaigns of task group 4 (logit error, greedy agreement, perplexity proxy against f32) to pass before it is reported as validated.
 
 ## Open Questions
 

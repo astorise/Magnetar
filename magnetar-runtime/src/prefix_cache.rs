@@ -8,10 +8,11 @@
 //! default.
 
 use crate::{
-    DeviceBinding, FallbackClass, GenerationModelReference, InferenceSessionId, KvCache, KvCacheId,
-    KvCacheLifecycleState, MemoryAllocationClass, MemoryAllocationId, MemoryAllocationLifetime,
-    MemoryAllocationOwner, MemoryAllocationRequest, MemoryDTypeRelation, MemoryManager,
-    MemoryPlacement, PrefixFingerprint, ProviderBinding, ResourceAffinity, TokenId, TokenizerId,
+    AdapterSetId, DeviceBinding, FallbackClass, GenerationModelReference, InferenceSessionId,
+    KvCache, KvCacheId, KvCacheLifecycleState, MemoryAllocationClass, MemoryAllocationId,
+    MemoryAllocationLifetime, MemoryAllocationOwner, MemoryAllocationRequest, MemoryDTypeRelation,
+    MemoryManager, MemoryPlacement, PrefixFingerprint, ProviderBinding, ResourceAffinity, TokenId,
+    TokenizerId,
 };
 use std::{collections::BTreeMap, error::Error, fmt};
 
@@ -198,6 +199,13 @@ pub struct PrefixCacheCompatibility {
     pub template: Option<String>,
     pub position_encoding: Option<String>,
     pub attention_implementation: Option<String>,
+    /// The KV precision of the history the prefix was written in, named as
+    /// `KvCacheCompatibility::quantization_mode` names it
+    /// (`quantize-kv-history` 1.3); `None` for f32 history.
+    pub quantization_mode: Option<String>,
+    /// The active adapter set the prefix history was computed under. An
+    /// absent set and the empty set are the same: no adapter contributes.
+    pub adapter: Option<AdapterSetId>,
 }
 
 impl PrefixCacheCompatibility {
@@ -210,7 +218,15 @@ impl PrefixCacheCompatibility {
             template: None,
             position_encoding: None,
             attention_implementation: None,
+            quantization_mode: None,
+            adapter: None,
         }
+    }
+
+    fn effective_adapter(&self) -> Option<&AdapterSetId> {
+        self.adapter
+            .as_ref()
+            .filter(|adapter| **adapter != AdapterSetId::empty())
     }
 
     pub fn validate_reuse(&self, requested: &Self) -> Result<(), PrefixCacheError> {
@@ -230,6 +246,12 @@ impl PrefixCacheCompatibility {
         }
         if self.attention_implementation != requested.attention_implementation {
             return Err(PrefixCacheError::PrefixEntryIncompatible);
+        }
+        if self.quantization_mode != requested.quantization_mode {
+            return Err(PrefixCacheError::PrefixKvPrecisionMismatch);
+        }
+        if self.effective_adapter() != requested.effective_adapter() {
+            return Err(PrefixCacheError::PrefixAdapterMismatch);
         }
         Ok(())
     }
@@ -761,11 +783,15 @@ impl PrefixCacheManager {
             );
         }
         if !sharing_allowed(entry, request) {
-            return non_reusable(
-                id,
-                PrefixCacheMatchKind::PolicyDeniedHit,
-                PrefixCacheError::PrefixSharingDenied,
-            );
+            // A denied entry is not named back to the requester: the result
+            // carries no entry identity, so a foreign tenant or owner learns
+            // nothing about another scope's cache contents.
+            return PrefixCacheLookupResult {
+                kind: PrefixCacheMatchKind::PolicyDeniedHit,
+                entry: None,
+                reusable_prefix_token_length: 0,
+                error: Some(PrefixCacheError::PrefixSharingDenied),
+            };
         }
         let kind = if entry.prefix_token_length == request.requested_prefix_token_length {
             PrefixCacheMatchKind::ExactPrefixHit
@@ -835,6 +861,8 @@ pub enum PrefixCacheError {
     PrefixTokenizerMismatch,
     PrefixTemplateMismatch,
     PrefixPositionMismatch,
+    PrefixKvPrecisionMismatch,
+    PrefixAdapterMismatch,
     PrefixPolicyDenied,
     PrefixSharingDenied,
     PrefixPrivacyDenied,
@@ -864,6 +892,8 @@ impl fmt::Display for PrefixCacheError {
             Self::PrefixTokenizerMismatch => "prefix tokenizer mismatch",
             Self::PrefixTemplateMismatch => "prefix template mismatch",
             Self::PrefixPositionMismatch => "prefix position mismatch",
+            Self::PrefixKvPrecisionMismatch => "prefix KV precision mismatch",
+            Self::PrefixAdapterMismatch => "prefix adapter mismatch",
             Self::PrefixPolicyDenied => "prefix policy denied",
             Self::PrefixSharingDenied => "prefix sharing denied",
             Self::PrefixPrivacyDenied => "prefix privacy denied",

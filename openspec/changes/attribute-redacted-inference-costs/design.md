@@ -14,13 +14,19 @@ Correlate phases with opaque local identifiers and explicit clock domains. Separ
 
 ### Initial implemented profile (A06)
 
-The first increment attributes generation-step host time; D01 is not started.
+The first increment attributes generation-step host time. D01 has an offline profile in `tools/cache-policy-sim` (`magnetar-cache-policy-sim`), described under "Offline cache profile (D01)" below.
 
 - `magnetar-runtime::phase_attribution` owns a Runtime-held `PhaseLedger`, disabled by default (`ProductionLoadedModel::enable_phase_attribution` / `disable_phase_attribution` / `take_phase_attribution`). Disabled, each leaf costs one branch and records nothing.
 - The generation loop opens one record per prefill or decode step and closes it before the streaming consumer runs, so consumer time is never attributed to the Runtime. Leaves are timed on the host monotonic clock and never nest: graph build through the model Component, Model Instance check, KV state preparation, graph input upload, per-node input resolution, per-node Kernel dispatch by operator, KV append, pending KV write, explicit edge write, output materialization, logits extraction, pending KV store, logits observation, sampling and commit. Wall time no leaf covers is reported as `unattributed`, so the leaves plus `unattributed` equal the step's wall time exactly, with no double counting.
 - Device time and host/Device overlap are reported as `unavailable`: no Provider exposes Device timestamps yet, and host time of a leaf that waits on the Device includes that wait.
 - Records carry a closed vocabulary only: phase names, operator labels from a fixed list (any other operator name becomes `other`), counts, durations and a ledger-local ordinal. No request, session, cache, resource or node identifier, token, tensor value, prompt text or path can reach a record. The ledger keeps at most 4096 steps and counts the ones it drops.
 - The diagnostic `real_checkpoint_decode_cost_profile` enables the ledger after warmup and reports host time per decode step by phase, locally and in GPU CI.
+
+### Offline cache profile (D01)
+
+`magnetar-cache-policy-sim` is a workspace tool with no Runtime dependency. `trace` redacts a raw access trace: identities become opaque item indices numbered by first appearance, and only the sequence, the sizes and a format version are exported. A label that looks sensitive (path, `@`, `=`, whitespace, a secret or weight-file marker) still maps to an opaque index, but it marks the oracle unavailable, as does a trace that does not declare complete future access. `sim` replays a redacted trace under LRU, LFU, SLRU (80% protected), weighted-cost (GreedyDual-Size-Frequency with the miss-stall model as cost) and the offline optimum (furthest next use with bypass). Each run reports hits, misses, bypasses, prefetch hits and wasted prefetches, demand and prefetched bytes, and stall time. `ladder` runs every policy under identical budgets, so the oracle's hits sit beside each online policy's.
+
+The offline optimum is exact (miss-minimal) only for items of one size; `uniform_sizes` reports which case applies. Prefetch is an idealized lookahead into free space only: it needs complete future access, never evicts, and its benefit is an upper bound. The Runtime does not yet emit opt-in access traces; the simulator consumes any trace in the format, and tests use synthetic traces only. Stall and budget values are inputs of the analysis, not measurements.
 
 ### First finding: per-node plan revalidation
 
