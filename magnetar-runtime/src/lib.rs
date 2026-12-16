@@ -180,3 +180,4 @@ mod kernel_registry_runtime_tests;
 mod qwen4_exp_semantics_tests;
 #[cfg(test)]
 mod tests;
+pub mod weight_residency;
