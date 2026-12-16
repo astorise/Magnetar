@@ -7,6 +7,9 @@
 //! raw KV cache contents, Provider handles, Device handles, raw logits, or
 //! token selection semantics.
 
+use crate::batch_class_replay::{
+    BatchShape, LeaseSnapshot, ReplayDecision, ReplayPolicy, ReplayRegistry, UncapturedReason,
+};
 use crate::{
     AdapterSetId, ComputeDType, DTypeDescriptor, DeviceBinding, GenerationModelReference,
     GenerationPriority, GenerationRequest, GenerationRequestId, InferenceSessionId, KvCacheId,
@@ -591,6 +594,7 @@ pub struct ContinuousBatchingManager {
     batches: BTreeMap<BatchId, ContinuousBatch>,
     observations: Vec<BatchObservation>,
     prefix_reuse: PrefixReuseLedger,
+    replay: Option<ReplayRegistry>,
 }
 
 impl Default for ContinuousBatchingManager {
@@ -607,6 +611,46 @@ impl ContinuousBatchingManager {
             batches: BTreeMap::new(),
             observations: Vec::new(),
             prefix_reuse: PrefixReuseLedger::default(),
+            replay: None,
+        }
+    }
+
+    /// Enables batch-class graph replay selection (E04). Off by default: with
+    /// it off, [`Self::select_decode_replay`] returns `None` and decode steps
+    /// run exactly as before.
+    pub fn enable_batch_class_replay(&mut self, policy: ReplayPolicy) {
+        self.replay = Some(ReplayRegistry::new(policy));
+    }
+
+    pub fn batch_class_replay(&self) -> Option<&ReplayRegistry> {
+        self.replay.as_ref()
+    }
+
+    pub fn batch_class_replay_mut(&mut self) -> Option<&mut ReplayRegistry> {
+        self.replay.as_mut()
+    }
+
+    /// Chooses how a scheduled decode step runs when batch-class replay is
+    /// enabled. `row_tokens` holds the token count of each slot of `step`, in
+    /// slot order. A mismatched or empty shape falls back to uncaptured
+    /// execution rather than binding a replay class to the wrong shape.
+    pub fn select_decode_replay(
+        &mut self,
+        step: &BatchExecutionStep,
+        row_tokens: &[u32],
+        leases: LeaseSnapshot,
+    ) -> Option<ReplayDecision> {
+        let registry = self.replay.as_mut()?;
+        if step.phase != BatchPhase::Decode || row_tokens.len() != step.slots.len() {
+            return Some(ReplayDecision::Uncaptured {
+                reason: UncapturedReason::NoFittingClass,
+            });
+        }
+        match BatchShape::new(row_tokens.to_vec()) {
+            Ok(shape) => Some(registry.select(&shape, leases)),
+            Err(_) => Some(ReplayDecision::Uncaptured {
+                reason: UncapturedReason::NoFittingClass,
+            }),
         }
     }
 
@@ -1181,3 +1225,6 @@ fn validate_batch_identity(value: &str, label: &str) -> Result<(), BatchingError
 pub fn portable_batch_dtype(dtype: ComputeDType) -> DTypeDescriptor {
     DTypeDescriptor::portable(dtype)
 }
+
+#[cfg(test)]
+mod tests;

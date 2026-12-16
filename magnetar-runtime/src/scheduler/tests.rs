@@ -275,3 +275,169 @@ fn provider_status_observations_cover_all_status_dimensions() {
     assert!(kinds.contains(&RuntimeEventKind::DeviceStatusChanged));
     assert!(kinds.contains(&RuntimeEventKind::CapabilityStatusChanged));
 }
+
+fn overlap_runtime() -> Runtime {
+    let mut provider = provider_with_capabilities("portable-compute", [compute_capability()]);
+    provider.metadata.compute_operation_support.insert(
+        ComputeOperationFamily::Elementwise,
+        ComputeOperationSupport::new()
+            .with_dtypes([ComputeDType::Float32])
+            .with_layouts([ComputeLayout::Dense]),
+    );
+    Runtime::builder()
+        .register_provider(Arc::new(provider))
+        .build()
+        .unwrap()
+}
+
+fn elementwise_plan(runtime: &Runtime, name: &str) -> ComputeExecutionPlan {
+    let descriptor = TensorDescriptor::materialized(
+        ShapeDescriptor::new([2, 2]),
+        DTypeDescriptor::portable(ComputeDType::Float32),
+    );
+    let graph = ComputeGraph::new(ComputeGraphId::new(name))
+        .with_node(
+            ComputeNode::new(
+                ComputeNodeId::new("node"),
+                ComputeOperationDescriptor::new(ComputeOperationFamily::Elementwise)
+                    .with_dtype(ComputeDType::Float32)
+                    .with_layout(ComputeLayout::Dense),
+            )
+            .with_output(ComputeNodeOutput::new(
+                ComputeOutputId::new("out"),
+                descriptor,
+            )),
+        )
+        .with_output(ComputeOutput::new(
+            ComputeOutputId::new("result"),
+            ComputeValueRef::NodeOutput {
+                node: ComputeNodeId::new("node"),
+                output: ComputeOutputId::new("out"),
+            },
+        ));
+    runtime.plan_compute_execution(&graph).unwrap()
+}
+
+#[test]
+fn overlap_scheduling_is_off_by_default() {
+    let runtime = overlap_runtime();
+    let mut scheduler = runtime.scheduler(4);
+    let a = scheduler
+        .schedule(&runtime, elementwise_plan(&runtime, "a"))
+        .unwrap();
+    let b = scheduler
+        .schedule(&runtime, elementwise_plan(&runtime, "b"))
+        .unwrap();
+
+    assert!(!scheduler.overlap_scheduling_enabled());
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), Some(a));
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), Some(b));
+    assert!(scheduler.overlap_events().is_none());
+    assert!(!scheduler.overlap_observed());
+}
+
+#[test]
+fn overlap_gates_successor_until_completion_barrier_and_prepares_during_flight() {
+    let runtime = overlap_runtime();
+    let mut scheduler = runtime.scheduler(4).with_overlap_scheduling();
+    let a = scheduler
+        .schedule(&runtime, elementwise_plan(&runtime, "a"))
+        .unwrap();
+    let b = scheduler
+        .schedule(&runtime, elementwise_plan(&runtime, "b"))
+        .unwrap();
+
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), Some(a));
+    // Successor is prepared but withheld until `a` reaches its barrier.
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), None);
+    scheduler.complete(a).unwrap();
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), Some(b));
+    scheduler.complete(b).unwrap();
+
+    assert!(scheduler.overlap_observed());
+    assert_eq!(
+        scheduler.result(b).unwrap().state,
+        SchedulingState::Completed
+    );
+}
+
+#[test]
+fn overlap_scheduling_preserves_results_of_direct_submission() {
+    let run = |overlap: bool| {
+        let runtime = overlap_runtime();
+        let mut scheduler = if overlap {
+            runtime.scheduler(4).with_overlap_scheduling()
+        } else {
+            runtime.scheduler(4)
+        };
+        let ids: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| {
+                scheduler
+                    .schedule(&runtime, elementwise_plan(&runtime, name))
+                    .unwrap()
+            })
+            .collect();
+        let mut results = Vec::new();
+        for _ in &ids {
+            let id = scheduler
+                .submit_next(&runtime)
+                .unwrap()
+                .expect("operation is submitted");
+            scheduler.complete(id).unwrap();
+            let result = scheduler.result(id).unwrap();
+            // Execution context ids come from a process-wide counter, so the
+            // comparison keys on output identity and descriptor only.
+            let outputs: Vec<_> = result
+                .outputs
+                .iter()
+                .map(|output| (output.id.clone(), output.descriptor.clone()))
+                .collect();
+            results.push((result.state, outputs, result.error.clone()));
+        }
+        results
+    };
+
+    let direct = run(false);
+    assert_eq!(direct.len(), 3);
+    assert_eq!(run(true), direct);
+}
+
+#[test]
+fn overlap_failure_fences_successor_until_resolved() {
+    let runtime = overlap_runtime();
+    let mut scheduler = runtime.scheduler(4).with_overlap_scheduling();
+    let a = scheduler
+        .schedule(&runtime, elementwise_plan(&runtime, "a"))
+        .unwrap();
+    let b = scheduler
+        .schedule(&runtime, elementwise_plan(&runtime, "b"))
+        .unwrap();
+
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), Some(a));
+    scheduler.fail(a, "device fault").unwrap();
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), None);
+    assert!(scheduler.resolve_overlap_failure());
+    assert!(!scheduler.resolve_overlap_failure());
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), Some(b));
+}
+
+#[test]
+fn overlap_cancelled_prepared_successor_is_never_submitted() {
+    let runtime = overlap_runtime();
+    let mut scheduler = runtime.scheduler(4).with_overlap_scheduling();
+    let a = scheduler
+        .schedule(&runtime, elementwise_plan(&runtime, "a"))
+        .unwrap();
+    let b = scheduler
+        .schedule(&runtime, elementwise_plan(&runtime, "b"))
+        .unwrap();
+    let c = scheduler
+        .schedule(&runtime, elementwise_plan(&runtime, "c"))
+        .unwrap();
+
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), Some(a));
+    scheduler.cancel(b).unwrap();
+    scheduler.complete(a).unwrap();
+    assert_eq!(scheduler.submit_next(&runtime).unwrap(), Some(c));
+}

@@ -28,10 +28,10 @@
 
 ## Implementation status (runtime-side contract, Reference CPU)
 
-Implemented in `magnetar-runtime`: `overlap_scheduling` (E03 pipeline state machine, trace evidence, fences, lease retention) and `batch_class_replay` (E04 admitted classes, capture and padding accounting, lease-bound selection, invalidation, uncaptured fallback). Both are unit/contract tested and are not yet wired into `Scheduler::submit_next` or CUDA Provider replay.
+Implemented in `magnetar-runtime`: `overlap_scheduling` (E03 pipeline state machine, trace evidence, fences, lease retention) and `batch_class_replay` (E04 admitted classes, capture and padding accounting, lease-bound selection, invalidation, uncaptured fallback). Both are unit/contract tested. Wiring: `Scheduler::with_overlap_scheduling` drives the overlap pipeline from `submit_next`, `complete`, `fail` and `cancel` (off by default; with it off, scheduling is unchanged), and `ContinuousBatchingManager::enable_batch_class_replay` with `select_decode_replay` (off by default). Neither is called from the Reference CPU generation path, and neither is bound to CUDA Provider replay.
 
 - 2.3 and 3.3 are ticked: the failure, cancellation, lease-loss and stale-binding cases are verified against the runtime-side contract.
-- 2.1 and 3.1 stay open: the contract is not wired into the Scheduler or the CUDA Provider path.
+- 2.1 and 3.1 stay open: the overlap contract is wired into the Scheduler behind a flag, but no device work overlaps and CUDA replay binding does not exist; the replay selection has no capture to bind to.
 - 2.2 stays open: overlap is evidenced in the trace of the contract, not against device work.
 - 3.2 stays open: padding and capture accounting are tested, but replay benefit needs CUDA hardware.
 - 1.1 to 1.3, 4.1 to 4.7 stay open: owner decisions, real hardware and checkpoints, qualification campaigns, and the full multi-workspace gate are not available in this container.

@@ -201,7 +201,7 @@ enum ClassState {
     Invalid(InvalidationReason),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Entry {
     class: BatchClass,
     state: ClassState,
@@ -240,7 +240,7 @@ impl fmt::Display for ReplayError {
 impl std::error::Error for ReplayError {}
 
 /// Registry of admitted batch classes with capture-memory and padding bounds.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplayRegistry {
     policy: ReplayPolicy,
     classes: BTreeMap<String, Entry>,
