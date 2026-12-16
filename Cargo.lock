@@ -729,9 +729,7 @@ dependencies = [
  "magnetar-core",
  "magnetar-graph",
  "magnetar-model",
- "serde",
  "serde_json",
- "serde_norway",
  "sha2 0.11.3",
  "tar",
 ]

@@ -367,3 +367,12 @@ fn unqualified_or_incompatible_or_quarantined_bundles_are_refused_in_order() {
         Err(PreparationRefusal::RevokedOrQuarantined)
     );
 }
+
+#[test]
+fn trust_store_document_with_a_repeated_key_is_malformed() {
+    let document = "schema: magnetar-component-trust\nschema_version: 1\nrevoked_keys:\n  - 00000000000000000000000000000000\nschema_version: 2\n";
+    assert!(matches!(
+        KernelTrustStore::from_trust_store_document(document),
+        Err(KernelTrustStoreError::Malformed { .. })
+    ));
+}

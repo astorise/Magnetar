@@ -45,6 +45,7 @@ memory = "graph"
 # Model data: manifests, identities and their errors. May use core and graph.
 model = "model-data"
 model_identity = "model-data"
+yaml_value = "model-data"
 
 # Kernel pipeline. May use core, graph and model data.
 accelerator_package = "kernel"

@@ -18,7 +18,8 @@ use magnetar_core::artifact_signature::{
     PublisherIdentity, SignatureRecord, SignatureVerification, VerifyingKeyBytes, decode_hex,
     key_id_for, verify_signature,
 };
-use serde::Deserialize;
+use magnetar_model::yaml_value::parse_yaml_value;
+use serde_json::{Map, Value};
 
 use crate::kernel_artifact_manifest::KernelBlobDigest;
 use crate::kernel_artifact_source::signed_digest_string;
@@ -112,10 +113,10 @@ impl KernelTrustStore {
     /// which apply to kernels too. Its `trusted_publisher_keys` must name
     /// each key by its id.
     pub fn from_trust_store_document(text: &str) -> Result<Self, KernelTrustStoreError> {
-        let raw: TrustStoreDocument =
-            serde_norway::from_str(text).map_err(|source| KernelTrustStoreError::Malformed {
-                reason: source.to_string(),
-            })?;
+        let tree =
+            parse_yaml_value(text).map_err(|reason| KernelTrustStoreError::Malformed { reason })?;
+        let raw = TrustStoreDocument::from_value(&tree)
+            .map_err(|reason| KernelTrustStoreError::Malformed { reason })?;
         if raw.schema != TRUST_STORE_DOCUMENT_SCHEMA {
             return Err(KernelTrustStoreError::UnsupportedSchema);
         }
@@ -376,27 +377,98 @@ impl fmt::Display for KernelTrustStoreError {
 
 impl Error for KernelTrustStoreError {}
 
-#[derive(Deserialize)]
+/// The fields of the trust-store document that kernels read. Filled from the
+/// YAML tree by hand: unknown fields are ignored, the three optional sets
+/// default to empty, and a field of the wrong type is a malformed document.
 struct TrustStoreDocument {
     schema: String,
     schema_version: u64,
-    #[serde(default)]
     revoked_digests: BTreeSet<String>,
-    #[serde(default)]
     trusted_publisher_keys: BTreeMap<String, TrustedPublisherKeyEntry>,
-    #[serde(default)]
     revoked_keys: BTreeSet<String>,
 }
 
-#[derive(Deserialize)]
 struct TrustedPublisherKeyEntry {
     public_key: String,
     publisher: TrustedPublisherName,
 }
 
-#[derive(Deserialize)]
 struct TrustedPublisherName {
     name: String,
+}
+
+impl TrustStoreDocument {
+    fn from_value(tree: &Value) -> Result<Self, String> {
+        let root = expect_mapping(tree, "trust store")?;
+        Ok(Self {
+            schema: expect_string(required(root, "schema")?, "schema")?,
+            schema_version: required(root, "schema_version")?
+                .as_u64()
+                .ok_or_else(|| invalid_type("schema_version", "an unsigned integer"))?,
+            revoked_digests: optional_string_set(root, "revoked_digests")?,
+            trusted_publisher_keys: optional_publisher_keys(root)?,
+            revoked_keys: optional_string_set(root, "revoked_keys")?,
+        })
+    }
+}
+
+impl TrustedPublisherKeyEntry {
+    fn from_value(tree: &Value) -> Result<Self, String> {
+        let entry = expect_mapping(tree, "trusted_publisher_keys entry")?;
+        let publisher = expect_mapping(required(entry, "publisher")?, "publisher")?;
+        Ok(Self {
+            public_key: expect_string(required(entry, "public_key")?, "public_key")?,
+            publisher: TrustedPublisherName {
+                name: expect_string(required(publisher, "name")?, "name")?,
+            },
+        })
+    }
+}
+
+fn required<'a>(map: &'a Map<String, Value>, field: &str) -> Result<&'a Value, String> {
+    map.get(field)
+        .ok_or_else(|| format!("missing field `{field}`"))
+}
+
+fn expect_mapping<'a>(tree: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
+    tree.as_object()
+        .ok_or_else(|| invalid_type(what, "a mapping"))
+}
+
+fn expect_string(tree: &Value, field: &str) -> Result<String, String> {
+    tree.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_type(field, "a string"))
+}
+
+fn optional_string_set(map: &Map<String, Value>, field: &str) -> Result<BTreeSet<String>, String> {
+    match map.get(field) {
+        None => Ok(BTreeSet::new()),
+        Some(tree) => tree
+            .as_array()
+            .ok_or_else(|| invalid_type(field, "a sequence"))?
+            .iter()
+            .map(|item| expect_string(item, field))
+            .collect(),
+    }
+}
+
+fn optional_publisher_keys(
+    map: &Map<String, Value>,
+) -> Result<BTreeMap<String, TrustedPublisherKeyEntry>, String> {
+    match map.get("trusted_publisher_keys") {
+        None => Ok(BTreeMap::new()),
+        Some(tree) => expect_mapping(tree, "trusted_publisher_keys")?
+            .iter()
+            .map(|(key_id, entry)| {
+                Ok((key_id.clone(), TrustedPublisherKeyEntry::from_value(entry)?))
+            })
+            .collect(),
+    }
+}
+
+fn invalid_type(field: &str, expected: &str) -> String {
+    format!("invalid type for `{field}`: expected {expected}")
 }
 
 fn is_sha256_digest(value: &str) -> bool {
