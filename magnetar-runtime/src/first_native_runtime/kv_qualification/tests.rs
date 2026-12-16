@@ -3,10 +3,14 @@
 //! synthetic Qwen fixture over Reference CPU. Nothing here is a real checkpoint.
 
 use super::super::production::*;
+use super::super::session_steps::greedy_token_from_logits;
 use super::super::tests::*;
 use super::*;
 use crate::qwen_model_component::first_native_architecture_metadata;
 use crate::{FirstNativeModelConfig, FirstNativeRopeConfig};
+
+/// The Qwen fixture's beginning-of-sequence token.
+const BOS_TOKEN: TokenId = 257;
 
 fn loaded_over(
     (fixture, payload_source): (E2eFixture, ProductionIntegrationPayloadSource),
@@ -583,4 +587,151 @@ fn report_serializes_skipped_and_failed_verdicts_with_their_reason() {
     assert!(json.contains("\"status\": \"failed\""));
     let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
     assert_eq!(value["formats"][0]["k"], "q8_0");
+}
+
+/// The generation loop's tokens for `prompt`, under the production request.
+fn loop_tokens(
+    model: &mut ProductionLoadedModel,
+    prompt: &[TokenId],
+    tokens: usize,
+) -> Vec<TokenId> {
+    model
+        .generate(
+            ProductionGenerationRequest {
+                prompt: PromptInput::TokenIds(prompt.to_vec()),
+                parameters: GenerationParameters::greedy(),
+                stop_conditions: StopConditions::default(),
+                max_new_tokens: Some(tokens),
+                max_generation_millis: None,
+            },
+            None,
+        )
+        .expect("generation loop succeeds")
+        .result
+        .output
+        .generated_token_ids
+}
+
+/// The raw argmax of every step's logits, the choice the bench made before it
+/// went through the generation loop's selection.
+fn raw_argmax_tokens(
+    model: &mut ProductionLoadedModel,
+    prompt: &[TokenId],
+    tokens: usize,
+) -> Vec<TokenId> {
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(prompt.to_vec()), tokens)
+        .expect("session begins");
+    let mut logits = model.step_prefill(&mut session).expect("prefill");
+    let mut chosen = Vec::new();
+    for step in 0..tokens {
+        let token = greedy_token_from_logits(&logits).expect("a logits row");
+        chosen.push(token);
+        model.step_commit(&mut session, token).expect("commit");
+        if step + 1 < tokens {
+            logits = model.step_decode(&mut session).expect("decode");
+        }
+    }
+    model.step_finish(&mut session).expect("finish");
+    chosen
+}
+
+#[test]
+fn greedy_bench_follows_the_generation_loop_when_a_special_token_leads() {
+    // On the Qwen fixture the raw argmax of these prompts at a later step is
+    // the BOS token (257), which the loop never selects after the first step.
+    let mut model = wide_model();
+    for prompt in [vec![1, 23], vec![3, 10], vec![4, 15]] {
+        let expected = loop_tokens(&mut model, &prompt, 8);
+        let raw = raw_argmax_tokens(&mut model, &prompt, 8);
+        assert_ne!(
+            raw, expected,
+            "the raw argmax must lead to a special token: {prompt:?}"
+        );
+        assert!(
+            !expected.contains(&BOS_TOKEN),
+            "the loop never selects BOS after the first step: {expected:?}"
+        );
+        let bench = greedy_run(&mut model, &prompt, 8).expect("bench run");
+        assert_eq!(
+            bench, expected,
+            "the bench must follow the loop for {prompt:?}"
+        );
+    }
+}
+
+#[test]
+fn a_speed_regression_that_is_not_finite_never_passes() {
+    let reference = reference_measurement();
+    let candidate = synthetic(
+        "q8_0",
+        "q8_0",
+        &[full_greedy(0)],
+        reference.teacher_logits.clone(),
+    );
+    let thresholds = QualificationThresholds::for_tier(Tier::Default).with_logit_limits(0.1, 0.1);
+    let invalid = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    let mut cases = Vec::new();
+    for value in invalid {
+        // One invalid field among valid ones, at each of the four positions.
+        cases.push(SpeedEvidence {
+            tpot_regression_p50: value,
+            ..passing_speed()
+        });
+        cases.push(SpeedEvidence {
+            tpot_regression_p95: value,
+            ..passing_speed()
+        });
+        cases.push(SpeedEvidence {
+            ttft_regression_p50: value,
+            ..passing_speed()
+        });
+        cases.push(SpeedEvidence {
+            ttft_regression_p95: value,
+            ..passing_speed()
+        });
+    }
+    cases.push(SpeedEvidence {
+        tpot_regression_p50: f64::NAN,
+        tpot_regression_p95: f64::NAN,
+        ttft_regression_p50: f64::NAN,
+        ttft_regression_p95: f64::NAN,
+        ..passing_speed()
+    });
+    for speed in cases {
+        let format = qualify_format(&reference, &candidate, &thresholds, Some(&speed));
+        assert!(
+            matches!(format.verdict, Verdict::Failed { .. }),
+            "{speed:?} must fail, got {:?}",
+            format.verdict
+        );
+    }
+}
+
+#[test]
+fn finite_speed_regressions_are_gated_by_value_alone() {
+    let reference = reference_measurement();
+    let candidate = synthetic(
+        "q8_0",
+        "q8_0",
+        &[full_greedy(0)],
+        reference.teacher_logits.clone(),
+    );
+    let thresholds = QualificationThresholds::for_tier(Tier::Default).with_logit_limits(0.1, 0.1);
+    // Gains, and a regression exactly at the bound, pass.
+    let gain = SpeedEvidence {
+        runs: MIN_SPEED_RUNS,
+        tpot_regression_p50: -0.3,
+        tpot_regression_p95: -0.2,
+        ttft_regression_p50: -0.1,
+        ttft_regression_p95: -0.05,
+    };
+    let at_bound = SpeedEvidence {
+        tpot_regression_p95: MAX_SPEED_REGRESSION,
+        ..passing_speed()
+    };
+    for speed in [gain, at_bound] {
+        let format = qualify_format(&reference, &candidate, &thresholds, Some(&speed));
+        assert_eq!(format.verdict, Verdict::Passed, "{speed:?}");
+    }
 }

@@ -21,7 +21,6 @@
 //! The synthetic Qwen fixture checks the mechanism only. No output of this
 //! module is a measurement of a real checkpoint.
 
-use super::session_steps::greedy_token_from_logits;
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -218,6 +217,10 @@ fn greedy_run(
         ));
     }
     let mut session = model.begin_step_session(PromptInput::TokenIds(prompt.to_vec()), tokens)?;
+    // The bench measures the production greedy path: every token is selected
+    // by the generation loop's own selection (exclusions included), not by a
+    // raw argmax over the logits.
+    session.set_selection(&GenerationParameters::greedy());
     let outcome = greedy_steps(model, &mut session, tokens);
     close_session(model, &mut session, outcome)
 }
@@ -230,8 +233,7 @@ fn greedy_steps(
     let mut logits = model.step_prefill(session)?;
     let mut chosen = Vec::with_capacity(tokens);
     for step in 0..tokens {
-        let token = greedy_token_from_logits(&logits)
-            .ok_or_else(|| unsupported("kv qualification: empty logits row"))?;
+        let token = session.select_token(std::mem::take(&mut logits))?;
         chosen.push(token);
         model.step_commit(session, token)?;
         if step + 1 < tokens {
@@ -649,20 +651,27 @@ pub fn qualify_format(
             reason: format!("{} hot runs, {MIN_SPEED_RUNS} required", evidence.runs),
         },
         Some(evidence) => {
-            let worst = [
+            let regressions = [
                 evidence.tpot_regression_p50,
                 evidence.tpot_regression_p95,
                 evidence.ttft_regression_p50,
                 evidence.ttft_regression_p95,
-            ]
-            .into_iter()
-            .fold(f64::NEG_INFINITY, f64::max);
-            if worst.is_nan() || worst > MAX_SPEED_REGRESSION {
+            ];
+            // Validated before the reduction: `f64::max` ignores a NaN, so a
+            // missing or invalid measurement must be refused here, not reduced.
+            if let Some(invalid) = regressions.iter().find(|value| !value.is_finite()) {
                 Verdict::Failed {
-                    reason: format!("worst regression {worst} above {MAX_SPEED_REGRESSION}"),
+                    reason: format!("a speed regression is not finite: {invalid}"),
                 }
             } else {
-                Verdict::Passed
+                let worst = regressions.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                if worst > MAX_SPEED_REGRESSION {
+                    Verdict::Failed {
+                        reason: format!("worst regression {worst} above {MAX_SPEED_REGRESSION}"),
+                    }
+                } else {
+                    Verdict::Passed
+                }
             }
         }
     };
