@@ -16,6 +16,7 @@
 //! The check is pure. The caller supplies the free-memory answers, so the same
 //! code runs on the Reference CPU, on a test Provider and on a Device.
 
+use crate::kernel_execution_plan::PreparedExecutionPlan;
 use crate::runtime::Runtime;
 use crate::tuning_policy::PREFILL_FREE_MEMORY_BUDGET_PERCENT;
 use magnetar_core::DeviceId;
@@ -117,32 +118,40 @@ pub fn admit_prefill(
     Ok(())
 }
 
-/// The check the prefill path runs before its first layer: it gathers the free
-/// memory every registered Provider reports for its Devices, bounds a pass of
-/// `rows` rows of `hidden_size` from below, and admits or refuses.
+/// The check the prefill path runs before its first layer: it bounds a pass of
+/// `rows` rows of `hidden_size` from below, asks the Provider that executes
+/// `plan` for the free memory of the Devices the plan's nodes name, and admits
+/// or refuses.
 ///
 /// With the policy off (the default) it returns at once and queries nothing.
-/// Several Providers are consulted, since the step does not yet carry the
-/// placement; a Device that reports no free memory is skipped, so a Provider
-/// that does not implement the query can never cause a refusal.
+/// The executing Provider is the one the plan binds, as the execution path
+/// resolves it (its first node binding); only the Devices of the plan are
+/// consulted, so a Device the plan does not use cannot refuse the pass. A Device
+/// that reports no free memory, or a plan that names no Device, is skipped: a
+/// refusal never rests on an unknown answer.
 pub(crate) fn admit_runtime_prefill(
     runtime: &Runtime,
+    plan: &PreparedExecutionPlan,
     rows: u64,
     hidden_size: u64,
 ) -> Result<(), PrefillRefusal> {
     if !runtime.runtime_config().tuning.early_prefill_refusal {
         return Ok(());
     }
+    let Some(executing) = plan.node_bindings.first() else {
+        return Ok(());
+    };
+    let Some(provider) = runtime.providers().provider(executing.provider.as_str()) else {
+        return Ok(());
+    };
     let mut free: BTreeMap<DeviceId, u64> = BTreeMap::new();
-    for name in runtime.providers().provider_names() {
-        let Some(provider) = runtime.providers().provider(name) else {
+    for binding in &plan.node_bindings {
+        let Some(device) = binding.device.as_ref() else {
             continue;
         };
-        for device in provider.devices() {
-            let id = device.id().clone();
-            if let Some(bytes) = provider.free_memory_bytes(&id) {
-                free.insert(id, bytes);
-            }
+        let id = device.id().clone();
+        if let Some(bytes) = provider.free_memory_bytes(&id) {
+            free.insert(id, bytes);
         }
     }
     let lower_bound_bytes = residual_stream_lower_bound(rows, hidden_size);

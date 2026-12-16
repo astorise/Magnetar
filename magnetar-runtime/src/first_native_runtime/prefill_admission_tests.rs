@@ -5,17 +5,22 @@
 use super::tests::*;
 use super::*;
 use crate::affinity::{ProviderHealth, ProviderStatusSnapshot};
-use crate::device::{Device, DeviceId};
+use crate::device::{Device, DeviceDescriptor, DeviceId, DeviceMetadata, DeviceType};
 use crate::kernel::KernelAdvertisement;
 use crate::tuning_policy::TuningPolicy;
 use crate::{Provider, ProviderError, ProviderExecutionApi, ProviderMetadata, ProviderRegistry};
 use std::sync::Arc;
 
+/// A Device the prefill plan never names, listed by the same Provider.
+const UNRELATED_DEVICE_ID: &str = "unrelated-accelerator:0";
+
 /// A Reference CPU Provider whose Devices report `free` bytes of free memory
-/// (`None` = unknown). Every other method is the Reference CPU's own.
+/// (`None` = unknown). `unrelated` adds one Device the plan does not use, with
+/// that many free bytes. Every other method is the Reference CPU's own.
 struct FreeMemoryProvider {
     inner: ReferenceCpuProvider,
     free: Option<u64>,
+    unrelated: Option<u64>,
 }
 
 impl Provider for FreeMemoryProvider {
@@ -36,7 +41,17 @@ impl Provider for FreeMemoryProvider {
     }
 
     fn devices(&self) -> Vec<Arc<dyn Device>> {
-        self.inner.devices()
+        let mut devices = self.inner.devices();
+        if self.unrelated.is_some() {
+            let metadata = DeviceMetadata::new(
+                DeviceId::new(UNRELATED_DEVICE_ID),
+                "Unrelated accelerator",
+                DeviceType::Gpu,
+                REFERENCE_CPU_PROVIDER_NAME,
+            );
+            devices.push(Arc::new(DeviceDescriptor::new(metadata)));
+        }
+        devices
     }
 
     fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
@@ -55,12 +70,21 @@ impl Provider for FreeMemoryProvider {
         self.inner.execution_api()
     }
 
-    fn free_memory_bytes(&self, _device: &DeviceId) -> Option<u64> {
-        self.free
+    fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
+        if device.as_str() == UNRELATED_DEVICE_ID {
+            self.unrelated
+        } else {
+            self.free
+        }
     }
 }
 
-fn runtime_with(fixture: &E2eFixture, tuning: TuningPolicy, free: Option<u64>) -> Runtime {
+fn runtime_with(
+    fixture: &E2eFixture,
+    tuning: TuningPolicy,
+    free: Option<u64>,
+    unrelated: Option<u64>,
+) -> Runtime {
     let config = RuntimeConfig {
         tuning,
         ..RuntimeConfig::default()
@@ -70,6 +94,7 @@ fn runtime_with(fixture: &E2eFixture, tuning: TuningPolicy, free: Option<u64>) -
         .register_provider(Arc::new(FreeMemoryProvider {
             inner: ReferenceCpuProvider::new(),
             free,
+            unrelated,
         }))
         .model_execution_engine(Arc::new(E2eRuntimeModelExecutionEngine {
             fixture: fixture.clone(),
@@ -108,8 +133,22 @@ fn first_step(
     String,
     String,
 ) {
+    first_step_with_unrelated(free, None, tuning)
+}
+
+/// [`first_step`], with an extra Device of `unrelated` free bytes that the
+/// prefill plan does not use.
+fn first_step_with_unrelated(
+    free: Option<u64>,
+    unrelated: Option<u64>,
+    tuning: TuningPolicy,
+) -> (
+    Result<RuntimeModelExecutionStep, InferenceApiError>,
+    String,
+    String,
+) {
     let fixture = e2e_fixture().expect("fixture builds");
-    let mut runtime = runtime_with(&fixture, tuning, free);
+    let mut runtime = runtime_with(&fixture, tuning, free, unrelated);
     let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
     let observations = |runtime: &Runtime| {
         let provider = runtime
@@ -183,4 +222,46 @@ fn with_the_policy_off_a_small_device_is_not_refused_and_nothing_is_queried() {
         result.is_ok(),
         "the default policy keeps the prefill path unchanged: {result:?}"
     );
+}
+
+#[test]
+fn the_prefill_plan_names_the_reference_cpu_device() {
+    // Precondition of the tests below: the plan binds its nodes to the
+    // Reference CPU Device, so the free memory of that Device is what counts.
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = runtime_with(&fixture, early_refusal(), Some(1 << 30), Some(1));
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let plans = first_native_plans_for_prompt(&runtime, &fixture, &instance, 2).unwrap();
+    let named = plans.prefill.node_bindings.iter().any(|binding| {
+        binding.device.as_ref().is_some_and(|device| {
+            device.id().as_str() == crate::reference_cpu::REFERENCE_CPU_DEVICE_ID
+        })
+    });
+    assert!(named, "the prefill plan must name the Reference CPU Device");
+}
+
+#[test]
+fn a_device_the_plan_does_not_use_never_refuses_a_prefill() {
+    // The plan's Device has room. The other Device of the same Provider has
+    // one byte free, but no node of the plan runs on it: it must not refuse.
+    let (result, before, after) =
+        first_step_with_unrelated(Some(1 << 30), Some(1), early_refusal());
+    assert!(
+        result.is_ok(),
+        "an unused Device must not refuse the prefill: {result:?}"
+    );
+    assert_ne!(before, after, "an admitted prefill runs its kernels");
+}
+
+#[test]
+fn the_plan_device_is_still_checked_when_an_unused_device_has_room() {
+    // The converse: the plan's Device is short, the unused one has room.
+    // Room elsewhere must not admit a prefill that cannot fit on its own Device.
+    let (result, before, after) =
+        first_step_with_unrelated(Some(1), Some(1 << 30), early_refusal());
+    assert!(
+        matches!(result, Err(InferenceApiError::MemoryAdmissionFailed { .. })),
+        "the plan's own Device must still refuse: {result:?}"
+    );
+    assert_eq!(before, after, "a refused prefill submits no kernel");
 }

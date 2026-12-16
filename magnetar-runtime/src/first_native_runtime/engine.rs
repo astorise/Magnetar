@@ -2648,6 +2648,7 @@ impl E2eRuntimeModelExecutionEngine {
                 let pass_rows = history_chunk.unwrap_or(graph_length);
                 super::super::prefill_admission::admit_runtime_prefill(
                     runtime,
+                    execution_plan,
                     pass_rows,
                     self.fixture.config.architecture.hidden_size,
                 )
