@@ -147,6 +147,16 @@ pub trait Provider: Send + Sync {
     fn supports_multi_step_decode(&self) -> bool {
         true
     }
+
+    /// Free memory of one of this Provider's Devices, in bytes, when the
+    /// Provider can report it (`govern-provider-tuning-and-host-memory`,
+    /// H1). `None` means unknown: an early prefill refusal must then not
+    /// refuse on that Device. The default reports nothing, so a Provider
+    /// that does not implement it keeps its behavior.
+    fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
+        let _ = device;
+        None
+    }
 }
 
 /// A Provider-agnostic tensor value (`define-provider-prepared-kernel-execution-contract`):
@@ -726,6 +736,20 @@ pub trait ProviderExecutionApi: Send + Sync {
             None,
             "this Provider does not place layers across Devices",
         ))
+    }
+
+    /// Takes the Runtime's pinned host memory quota for this Provider
+    /// (`govern-provider-tuning-and-host-memory`, F8), before the Provider
+    /// page-locks anything. A Provider that pins nothing ignores the quota,
+    /// which is the default. A Provider that pins memory overrides this and
+    /// draws every page-locked allocation from a [`crate::HostMemoryLedger`]
+    /// built on the quota, checking each request before it allocates.
+    fn apply_host_memory_quota(
+        &self,
+        quota: &crate::host_memory::HostMemoryQuota,
+    ) -> Result<(), ProviderExecutionError> {
+        let _ = quota;
+        Ok(())
     }
 
     /// Takes the Runtime's tensor-parallel plan (which weights are split
