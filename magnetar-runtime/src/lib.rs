@@ -5,6 +5,7 @@
 //! added through dedicated contracts instead of expanding this file again.
 
 pub mod adapter;
+pub mod adapter_slots;
 pub mod affinity;
 pub use magnetar_core::artifact_signature;
 pub mod batch_class_replay;
@@ -60,6 +61,7 @@ pub use magnetar_provider_api::layer_placement;
 pub mod model_format_roadmap;
 pub use magnetar_model::model_identity;
 pub mod model_instance;
+pub mod model_instance_quota;
 pub mod model_loading;
 pub mod multi_device_placement;
 pub mod observability;
@@ -97,6 +99,7 @@ pub mod tokenizer;
 pub use magnetar_core::trace_id;
 
 pub use adapter::*;
+pub use adapter_slots::*;
 pub use affinity::*;
 pub use batching::*;
 pub use capability::*;
@@ -142,6 +145,7 @@ pub use model_component::*;
 pub use model_config_capability::*;
 pub use model_identity::*;
 pub use model_instance::*;
+pub use model_instance_quota::*;
 pub use model_loading::*;
 pub use multi_device_placement::*;
 pub use observability::*;
