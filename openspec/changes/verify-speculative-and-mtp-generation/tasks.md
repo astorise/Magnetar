@@ -41,3 +41,17 @@ Not ticked, with reasons:
 - 2.3: the per-Model-Instance default is not added; no real generation path consumes it yet.
 - 2.4, 2.5, 2.6: no adaptive captured lengths, no real-Component identity tests, no campaign.
 - 3.x, 4.x, 5.x: not started.
+
+## Implementation status (engine slice 2: variable commit and multi-row verify, Reference CPU)
+
+Implemented on the step API, not on the generation loop: `step_verify` runs the Component's history-prefill graph over the pending token and drafts at length `k+1`, without the last-row logits gather, and returns every row's logits; `step_commit_verified` adopts the pending row and the accepted drafts' rows only (`j+1`), and the correction becomes the pending token; `ProductionVerifyTarget` drives `SpeculativeSession` through these passes. The design is recorded in design.md ("Engine design"). The `build-extend-graph` export (1.1) is out of scope for this slice, so the verify pass uses the existing history-prefill graph.
+
+Verified on Reference CPU (real Qwen Component fixture): greedy identity with non-speculative generation for k in {1, 2, 4} on three prompts, one of them repetitive so the n-gram source drafts (`speculative_greedy_matches_generation_for_k_1_2_4`); scripted all-accepted and all-rejected verification steps for k in {1, 2, 4} (`scripted_all_accepted_and_all_rejected_verify_steps_match_generation`); verification protocol refusals (`verify_pass_commits_as_a_whole_and_refuses_out_of_order_calls`); cancellation of a pending pass (`cancelled_verify_pass_leaves_no_state_for_the_next_session`); bf16 stores are Unsupported (`verification_under_bf16_kv_is_unsupported_and_changes_nothing`); the commit contract on the toy target (`commit_receives_exactly_the_accepted_drafts_and_the_correction`).
+
+Not ticked, with reasons:
+- 2.1: the verify step exists, but it uses the history-prefill graph, not an extend graph export (1.1, out of scope here), and the real generation loop does not run it.
+- 2.3: no `GenerationParameters` speculation setting and no per-instance default; no usage counts reach `GenerationUsage` from the production path.
+- 2.4: no captured verify lengths and no adaptive length on the production path.
+- 2.5: the Reference CPU identity, all-accepted, all-rejected and protocol tests exist. Missing: the real-checkpoint CUDA identity test, a test that committed KV is unchanged while a live session holds a pending pass (cancel closes the session), and a test that drafts never see another request's history.
+- 1.3: speculation is not reported Unsupported for Components without the export (the step API has no export check).
+- 2.6, 3.x, 4.x, 5.x: not started or need hardware and checkpoints.

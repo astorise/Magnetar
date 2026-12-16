@@ -9,7 +9,7 @@
 //! model's charges untouched. The ledger holds accounting only; it does not
 //! allocate memory (admission still goes through `MemoryManager`).
 
-use crate::ModelInstanceId;
+use crate::{KvCacheId, ModelInstanceId};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -40,6 +40,8 @@ pub enum ModelInstanceQuotaError {
         model: ModelInstanceId,
         charged: u64,
     },
+    /// The model memory quota is not enabled, so there is no ledger to grow.
+    QuotaDisabled,
     /// The quota ledger can only be enabled before any Model Instance exists,
     /// so every live instance is accounted for from its creation.
     InstancesPresent {
@@ -81,6 +83,7 @@ impl fmt::Display for ModelInstanceQuotaError {
                 f,
                 "model {model:?} still has {charged} bytes charged and cannot be unregistered"
             ),
+            Self::QuotaDisabled => write!(f, "the model memory quota is not enabled"),
             Self::InstancesPresent { count } => write!(
                 f,
                 "the model memory quota must be enabled before instances exist ({count} present)"
@@ -89,10 +92,35 @@ impl fmt::Display for ModelInstanceQuotaError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// A keyed charge: bytes the ledger holds for one owned resource of a Model
+/// Instance. A keyed charge is replaced, never added to, when its resource's
+/// footprint changes, so the same resource cannot be charged twice.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ModelCharge {
+    /// The page bytes one KV cache holds in the unified page pool.
+    KvCache(KvCacheId),
+    /// The summed estimated bytes of the instance's resident adapters.
+    AdapterPool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct ModelAccount {
     quota_bytes: u64,
+    /// Unkeyed bytes, moved by [`ModelInstanceQuotaLedger::charge`] and
+    /// [`ModelInstanceQuotaLedger::credit`] (the residency charge).
     charged_bytes: u64,
+    /// Keyed bytes, each set by [`ModelInstanceQuotaLedger::set_charge`].
+    keyed: BTreeMap<ModelCharge, u64>,
+}
+
+impl ModelAccount {
+    fn keyed_bytes(&self) -> u64 {
+        self.keyed.values().sum()
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.charged_bytes + self.keyed_bytes()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -130,9 +158,23 @@ impl ModelInstanceQuotaLedger {
             model,
             ModelAccount {
                 quota_bytes,
-                charged_bytes: 0,
+                ..ModelAccount::default()
             },
         );
+        Ok(())
+    }
+
+    /// Grows `model`'s reservation by `extra_bytes` out of the unreserved
+    /// budget. The headroom is what keyed charges (KV pages, adapters) draw on
+    /// beyond the residency the instance was created with.
+    pub fn reserve_more(
+        &mut self,
+        model: &ModelInstanceId,
+        extra_bytes: u64,
+    ) -> Result<(), ModelInstanceQuotaError> {
+        self.can_reserve(extra_bytes)?;
+        let account = self.account_mut(model)?;
+        account.quota_bytes += extra_bytes;
         Ok(())
     }
 
@@ -165,7 +207,7 @@ impl ModelInstanceQuotaLedger {
         bytes: u64,
     ) -> Result<(), ModelInstanceQuotaError> {
         let account = self.account_mut(model)?;
-        let remaining = account.quota_bytes - account.charged_bytes;
+        let remaining = account.quota_bytes - account.total_bytes();
         if bytes > remaining {
             return Err(ModelInstanceQuotaError::QuotaExceeded {
                 model: model.clone(),
@@ -177,6 +219,7 @@ impl ModelInstanceQuotaLedger {
         Ok(())
     }
 
+    /// Credits back unkeyed bytes previously moved by [`Self::charge`].
     pub fn credit(
         &mut self,
         model: &ModelInstanceId,
@@ -194,10 +237,64 @@ impl ModelInstanceQuotaLedger {
         Ok(())
     }
 
+    /// Sets the keyed charge `key` of `model` to `bytes`, replacing its
+    /// previous value. A decrease always succeeds. An increase is refused,
+    /// with nothing changed, when the instance's total would exceed its quota.
+    pub fn set_charge(
+        &mut self,
+        model: &ModelInstanceId,
+        key: ModelCharge,
+        bytes: u64,
+    ) -> Result<(), ModelInstanceQuotaError> {
+        self.can_set_charge(model, &key, bytes)?;
+        let account = self.account_mut(model)?;
+        if bytes == 0 {
+            account.keyed.remove(&key);
+        } else {
+            account.keyed.insert(key, bytes);
+        }
+        Ok(())
+    }
+
+    /// Checks, without changing state, that [`Self::set_charge`] would accept
+    /// `bytes` for `key`. Lets a caller refuse an admission before it commits
+    /// the change the charge describes.
+    pub fn can_set_charge(
+        &self,
+        model: &ModelInstanceId,
+        key: &ModelCharge,
+        bytes: u64,
+    ) -> Result<(), ModelInstanceQuotaError> {
+        let account = self.account(model)?;
+        let previous = account.keyed.get(key).copied().unwrap_or(0);
+        let others = account.total_bytes() - previous;
+        let remaining = account.quota_bytes - others;
+        if bytes > remaining {
+            return Err(ModelInstanceQuotaError::QuotaExceeded {
+                model: model.clone(),
+                requested: bytes,
+                remaining,
+            });
+        }
+        Ok(())
+    }
+
+    /// Releases every byte `model` holds and its reservation, whatever it
+    /// holds. Returns the bytes that were held. Used when an instance unloads:
+    /// its owned resources are gone with it.
+    pub fn unregister_releasing(
+        &mut self,
+        model: &ModelInstanceId,
+    ) -> Result<u64, ModelInstanceQuotaError> {
+        let held = self.account(model)?.total_bytes();
+        self.accounts.remove(model);
+        Ok(held)
+    }
+
     /// Releases `model`'s reservation. Only allowed once its charges are zero,
     /// so an unload cannot leave bytes accounted to nothing.
     pub fn unregister(&mut self, model: &ModelInstanceId) -> Result<(), ModelInstanceQuotaError> {
-        let charged = self.account(model)?.charged_bytes;
+        let charged = self.account(model)?.total_bytes();
         if charged > 0 {
             return Err(ModelInstanceQuotaError::ModelHasCharges {
                 model: model.clone(),
@@ -223,8 +320,18 @@ impl ModelInstanceQuotaLedger {
         Ok(self.account(model)?.quota_bytes)
     }
 
+    /// Every byte `model` holds: unkeyed charges plus all keyed charges.
     pub fn charged_of(&self, model: &ModelInstanceId) -> Result<u64, ModelInstanceQuotaError> {
-        Ok(self.account(model)?.charged_bytes)
+        Ok(self.account(model)?.total_bytes())
+    }
+
+    /// The keyed charge `key` of `model`, zero when none is held.
+    pub fn keyed_charge_of(
+        &self,
+        model: &ModelInstanceId,
+        key: &ModelCharge,
+    ) -> Result<u64, ModelInstanceQuotaError> {
+        Ok(self.account(model)?.keyed.get(key).copied().unwrap_or(0))
     }
 
     fn account(&self, model: &ModelInstanceId) -> Result<&ModelAccount, ModelInstanceQuotaError> {

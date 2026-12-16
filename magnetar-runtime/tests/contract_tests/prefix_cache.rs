@@ -1,14 +1,14 @@
 use magnetar_runtime::PrefixCachePrivacyPolicy;
 use magnetar_runtime::{
     AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, AdapterSetId, ComputeDType,
-    FallbackClass, GenerationModelReference, KvCache, KvCacheId, KvCacheLayoutMetadata,
-    KvCachePolicy, KvCacheResidency, KvCacheScope, KvCacheSharingPolicy, MemoryAllocationClass,
-    MemoryAllocationState, MemoryManagerConfig, ModelArtifactId, ModelArtifactKind, ModelDigest,
-    ModelName, ModelRevision, PrefixCacheBackingKvCache, PrefixCacheCompatibility,
-    PrefixCacheEntry, PrefixCacheEntryId, PrefixCacheError, PrefixCacheFingerprint,
-    PrefixCacheLifecycleState, PrefixCacheLookupRequest, PrefixCacheMatchKind,
-    PrefixCacheObservationKind, PrefixCachePolicy, PrefixCacheSharingPolicy, PrefixFingerprint,
-    ProviderBinding, ResourceAffinity, Runtime, RuntimeConfig, TokenizerId,
+    FallbackClass, GenerationModelReference, KvCache, KvCacheCompatibility, KvCacheId,
+    KvCacheLayoutMetadata, KvCachePolicy, KvCacheResidency, KvCacheScope, KvCacheSharingPolicy,
+    MemoryAllocationClass, MemoryAllocationState, MemoryManagerConfig, ModelArtifactId,
+    ModelArtifactKind, ModelDigest, ModelName, ModelRevision, PrefixCacheBackingKvCache,
+    PrefixCacheCompatibility, PrefixCacheEntry, PrefixCacheEntryId, PrefixCacheError,
+    PrefixCacheFingerprint, PrefixCacheLifecycleState, PrefixCacheLookupRequest,
+    PrefixCacheMatchKind, PrefixCacheObservationKind, PrefixCachePolicy, PrefixCacheSharingPolicy,
+    PrefixFingerprint, ProviderBinding, ResourceAffinity, Runtime, RuntimeConfig, TokenizerId,
 };
 
 fn model_reference(name: &str) -> GenerationModelReference {
@@ -418,4 +418,56 @@ fn prefix_cache_tenant_scope_mismatch_is_a_safe_miss_without_entry_identity() {
     assert_eq!(refused.error, Some(PrefixCacheError::PrefixSharingDenied));
     assert_eq!(refused.entry, None);
     assert_eq!(refused.reusable_prefix_token_length, 0);
+}
+
+/// The KV cache and the prefix cache decide adapter reuse by the same scope:
+/// an absent adapter set and the empty set are one scope, and every other
+/// distinct set is its own. For every written/requested pair, both
+/// compatibility checks accept exactly when the scopes agree.
+#[test]
+fn kv_and_prefix_compatibility_share_one_adapter_scope() {
+    let adapter = |nibble: char| {
+        let digest =
+            AdapterDigest::parse(format!("sha256:{}", nibble.to_string().repeat(64))).unwrap();
+        Some(AdapterSetId::from_adapters([AdapterArtifactId::new(
+            AdapterName::new("lora-a").unwrap(),
+            AdapterRevision::new("r1").unwrap(),
+            digest,
+        )]))
+    };
+    let scopes = [
+        None,
+        Some(AdapterSetId::empty()),
+        adapter('a'),
+        adapter('b'),
+    ];
+    let scope =
+        |set: &Option<AdapterSetId>| set.clone().filter(|set| *set != AdapterSetId::empty());
+    let kv = |set: &Option<AdapterSetId>| {
+        let mut compat = KvCacheCompatibility::new(
+            model_reference("prefix-model"),
+            TokenizerId::new("prefix-tokenizer").unwrap(),
+        );
+        compat.adapter = set.clone();
+        compat
+    };
+    for written in &scopes {
+        for requested in &scopes {
+            let mut prefix_written = compatibility();
+            prefix_written.adapter = written.clone();
+            let mut prefix_requested = compatibility();
+            prefix_requested.adapter = requested.clone();
+            let prefix_ok = prefix_written.validate_reuse(&prefix_requested).is_ok();
+            let kv_ok = kv(written).validate_reuse(&kv(requested)).is_ok();
+            let expected = scope(written) == scope(requested);
+            assert_eq!(
+                prefix_ok, expected,
+                "prefix: written {written:?}, requested {requested:?}"
+            );
+            assert_eq!(
+                kv_ok, expected,
+                "kv: written {written:?}, requested {requested:?}"
+            );
+        }
+    }
 }

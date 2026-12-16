@@ -73,6 +73,13 @@ pub enum AdapterSlotError {
     UnknownModel(ModelInstanceId),
     /// The Model Instance is not Ready or Idle, so it cannot take adapters.
     ModelNotServing(ModelInstanceId),
+    /// The adapters resident on the Model Instance would exceed its memory
+    /// quota. Nothing was attached or evicted.
+    ModelQuotaExceeded {
+        model: ModelInstanceId,
+        required: u64,
+        remaining: u64,
+    },
 }
 
 impl From<AdapterError> for AdapterSlotError {
@@ -111,6 +118,14 @@ impl fmt::Display for AdapterSlotError {
             Self::ModelNotServing(model) => {
                 write!(f, "model {model:?} is not ready to serve adapters")
             }
+            Self::ModelQuotaExceeded {
+                model,
+                required,
+                remaining,
+            } => write!(
+                f,
+                "model {model:?} needs {required} adapter bytes but has {remaining} left in its quota"
+            ),
         }
     }
 }

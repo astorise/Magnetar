@@ -17,7 +17,7 @@ pub use crate::model_identity::{
     ModelInstanceError, ModelInstanceId, ModelInstanceLifecycleState, ModelInstanceWarmupPlan,
     ModelInstanceWarmupPolicy, ModelInstanceWarmupStep,
 };
-use crate::model_instance_quota::{ModelInstanceQuotaError, ModelInstanceQuotaLedger};
+use crate::model_instance_quota::{ModelCharge, ModelInstanceQuotaError, ModelInstanceQuotaLedger};
 use crate::{
     AdapterSetId, CorrelationId, DeviceBinding, GenerationModelReference, InferenceSessionId,
     KernelAutotuningPolicy, KernelPerformanceFeedbackMode, KvCacheId, LoadedModelContext,
@@ -1216,6 +1216,13 @@ impl ModelInstanceManager {
         self.memory_quota.as_ref()
     }
 
+    /// The quota ledger for keyed charges (KV pages, adapters). Crate-private
+    /// so that only Runtime paths that reconcile a charge with the resource
+    /// it describes can change it.
+    pub(crate) fn memory_quota_mut(&mut self) -> Option<&mut ModelInstanceQuotaLedger> {
+        self.memory_quota.as_mut()
+    }
+
     /// Enables a bounded adapter slot pool for `id`. `base` must describe the
     /// base model this instance runs.
     pub fn enable_adapter_slots(
@@ -1246,7 +1253,9 @@ impl ModelInstanceManager {
     }
 
     /// Attaches an adapter for `session` on `id`'s pool. Only a Ready or Idle
-    /// instance takes adapters.
+    /// instance takes adapters. When the instance is quota-accounted, the
+    /// pool's resident bytes (the adapter charge) must fit its quota after the
+    /// attach, which may evict idle adapters; a refused attach changes nothing.
     pub fn attach_adapter(
         &mut self,
         id: &ModelInstanceId,
@@ -1264,10 +1273,37 @@ impl ModelInstanceManager {
         ) {
             return Err(AdapterSlotError::ModelNotServing(id.clone()));
         }
-        self.adapter_pools
-            .get_mut(id)
-            .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?
-            .attach(artifact, estimated_bytes, session)
+        let pool = self
+            .adapter_pools
+            .get(id)
+            .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?;
+        // Attach on a copy, so a quota refusal leaves the pool untouched.
+        let mut next = pool.clone();
+        let lease = next.attach(artifact, estimated_bytes, session)?;
+        let adapter_bytes = next.resident_bytes();
+        if let Some(ledger) = self.memory_quota.as_mut() {
+            ledger
+                .set_charge(id, ModelCharge::AdapterPool, adapter_bytes)
+                .map_err(|error| {
+                    // An instance without a reservation (zero residency) has no
+                    // headroom at all, so its adapters are refused.
+                    let (required, remaining) = match error {
+                        ModelInstanceQuotaError::QuotaExceeded {
+                            requested,
+                            remaining,
+                            ..
+                        } => (requested, remaining),
+                        _ => (adapter_bytes, 0),
+                    };
+                    AdapterSlotError::ModelQuotaExceeded {
+                        model: id.clone(),
+                        required,
+                        remaining,
+                    }
+                })?;
+        }
+        self.adapter_pools.insert(id.clone(), next);
+        Ok(lease)
     }
 
     /// Releases a lease previously returned by [`Self::attach_adapter`].
@@ -1279,7 +1315,9 @@ impl ModelInstanceManager {
         self.adapter_pools
             .get_mut(id)
             .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?
-            .release(lease)
+            .release(lease)?;
+        self.sync_adapter_charge(id);
+        Ok(())
     }
 
     /// Retires an idle adapter from `id`'s pool and returns the adapter set
@@ -1289,10 +1327,24 @@ impl ModelInstanceManager {
         id: &ModelInstanceId,
         adapter: &AdapterArtifactId,
     ) -> Result<AdapterSetInvalidation, AdapterSlotError> {
-        self.adapter_pools
+        let invalidation = self
+            .adapter_pools
             .get_mut(id)
             .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?
-            .retire(adapter)
+            .retire(adapter)?;
+        self.sync_adapter_charge(id);
+        Ok(invalidation)
+    }
+
+    /// Sets the adapter charge of `id` to its pool's resident bytes. A
+    /// decrease cannot be refused, so this is safe after a release or retire.
+    fn sync_adapter_charge(&mut self, id: &ModelInstanceId) {
+        let Some(bytes) = self.adapter_pools.get(id).map(|pool| pool.resident_bytes()) else {
+            return;
+        };
+        if let Some(ledger) = self.memory_quota.as_mut() {
+            let _ = ledger.set_charge(id, ModelCharge::AdapterPool, bytes);
+        }
     }
 
     /// Charges a newly created instance's residency bytes to its quota and
@@ -1315,16 +1367,27 @@ impl ModelInstanceManager {
             .map_err(|_| ModelInstanceError::ModelInstanceMemoryPressure)
     }
 
-    /// Credits back everything `id` holds in the quota ledger and drops its
-    /// adapter pool. Only called once the instance has reached Unloaded.
+    /// Releases everything `id` holds in the quota ledger (residency, KV page
+    /// and adapter charges) with its reservation, and drops its adapter pool.
+    /// Only called once the instance has reached Unloaded.
     fn release_instance_accounting(&mut self, id: &ModelInstanceId) {
-        if let Some(ledger) = self.memory_quota.as_mut()
-            && let Ok(charged) = ledger.charged_of(id)
-        {
-            let _ = ledger.credit(id, charged);
-            let _ = ledger.unregister(id);
+        if let Some(ledger) = self.memory_quota.as_mut() {
+            let _ = ledger.unregister_releasing(id);
         }
         self.adapter_pools.remove(id);
+    }
+
+    /// Grows `id`'s quota by `bytes` out of the unreserved budget, for the
+    /// KV pages and adapters the instance will hold beyond its residency.
+    pub fn reserve_model_quota(
+        &mut self,
+        id: &ModelInstanceId,
+        bytes: u64,
+    ) -> Result<(), ModelInstanceQuotaError> {
+        match self.memory_quota.as_mut() {
+            Some(ledger) => ledger.reserve_more(id, bytes),
+            None => Err(ModelInstanceQuotaError::QuotaDisabled),
+        }
     }
 
     /// Mints (or replaces) `instance`'s materialization evidence. Called

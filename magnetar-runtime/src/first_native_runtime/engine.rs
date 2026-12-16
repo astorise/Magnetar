@@ -73,6 +73,14 @@ pub(crate) struct ComponentGraphCache {
 /// One graph length's graphs.
 pub(super) type CachedComponentGraphs = (u64, Arc<CachedGraphs>);
 
+/// The cache key of an all-rows graph of `length` rows: the top bit set, so
+/// it never equals a prompt length.
+const ALL_ROWS_KEY_BIT: u64 = 1 << 63;
+
+fn all_rows_cache_key(length: u64) -> u64 {
+    length | ALL_ROWS_KEY_BIT
+}
+
 /// Integer attributes that advance by one from one decode step to the next
 /// (`capture-and-replay-cuda-graphs`): the RoPE position, the attention key
 /// count and the in-place KV write offset.
@@ -1034,6 +1042,16 @@ impl ComponentGraphCache {
         Some(graphs)
     }
 
+    /// The all-rows verification graphs of `length` rows, cached beside the
+    /// prompt graphs under a key no prompt length can take.
+    pub(crate) fn get_all_rows(&self, length: u64) -> Option<Arc<CachedGraphs>> {
+        self.get(all_rows_cache_key(length))
+    }
+
+    pub(crate) fn insert_all_rows(&self, length: u64, graphs: Arc<CachedGraphs>) {
+        self.insert(all_rows_cache_key(length), graphs);
+    }
+
     pub(crate) fn insert(&self, prompt_token_count: u64, graphs: Arc<CachedGraphs>) {
         let mut entries = self.entries.lock().unwrap();
         entries.retain(|(count, _)| *count != prompt_token_count);
@@ -1156,8 +1174,30 @@ impl ComponentGraphCache {
         graphs: FirstNativeComponentGraphs,
         graph_length: u64,
     ) -> CachedGraphs {
+        self.prepare_with_gather(runtime, graphs, graph_length, true)
+    }
+
+    /// As [`Self::prepare`], but the prefill keeps every row's logits: a
+    /// verification pass selects a choice per drafted row, so no row is
+    /// left to the logits gather.
+    pub(crate) fn prepare_all_rows(
+        &self,
+        runtime: &Runtime,
+        graphs: FirstNativeComponentGraphs,
+        graph_length: u64,
+    ) -> CachedGraphs {
+        self.prepare_with_gather(runtime, graphs, graph_length, false)
+    }
+
+    fn prepare_with_gather(
+        &self,
+        runtime: &Runtime,
+        graphs: FirstNativeComponentGraphs,
+        graph_length: u64,
+        gather_logits_row: bool,
+    ) -> CachedGraphs {
         let mut graphs = self.optimize(runtime, graphs);
-        let gathered = (!self.tensor_parallel())
+        let gathered = (gather_logits_row && !self.tensor_parallel())
             .then(|| {
                 crate::first_native_runtime::prefill_buckets::insert_logits_row_gather(
                     &graphs.prefill,
@@ -2913,6 +2953,95 @@ pub(super) fn materialize_last_rows(
         materialized.insert(edge_id.clone(), tensor);
     }
     Ok(materialized)
+}
+
+/// Refuses a verified commit that adopts `rows` of the `processed` rows its
+/// pass ran, when the graphs carry recurrent state. The pass publishes one
+/// final recurrent state for all its rows, rejected ones included, so a
+/// partial adoption would keep a state no accepted sequence reached. Only a
+/// commit of the whole pass is supported for such graphs.
+pub(super) fn refuse_partial_recurrent_commit(
+    recurrent: bool,
+    processed: u32,
+    rows: u32,
+) -> Result<(), InferenceApiError> {
+    if recurrent && rows < processed {
+        return Err(InferenceApiError::KvCacheUnavailable {
+            reason: format!(
+                "partial verified commit of recurrent state ({rows} of {processed} rows) is not supported"
+            ),
+        });
+    }
+    Ok(())
+}
+
+impl E2eRuntimeModelExecutionEngine {
+    /// Commits the first `rows` rows of a verification pass's pending state
+    /// and the tokens they accept (`accepted`, ending with the correction).
+    /// The pass wrote `start + k + 1` rows in place; only the pending token's
+    /// row and the accepted drafts' rows are adopted, so the valid row count
+    /// becomes `start + rows` and the cache count advances by `rows`. Rows
+    /// the pass wrote beyond that are never adopted and never counted.
+    ///
+    /// `generated_before` must equal the committed tokens before the pass,
+    /// as for [`RuntimeModelExecutionEngine::commit_generation_step`]. On
+    /// failure the pending state is kept for retry or discard.
+    ///
+    /// `recurrent` and `processed` (the pass's row count) guard a partial
+    /// adoption: see [`refuse_partial_recurrent_commit`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_verified_rows(
+        &self,
+        runtime: &mut Runtime,
+        request: &GenerationRequest,
+        generated_before: &[TokenId],
+        accepted: &[TokenId],
+        start: u64,
+        rows: u32,
+        recurrent: bool,
+        processed: u32,
+    ) -> Result<(), InferenceApiError> {
+        self.validate_kv_request_owner(request)?;
+        let mut state = self.take_pending_kv_state(request)?;
+        if state.generated.0.as_slice() != generated_before {
+            self.store_pending_kv_state(request, state)?;
+            return Err(InferenceApiError::KvCacheUnavailable {
+                reason: "verified commit history does not match the pending generation".into(),
+            });
+        }
+        let validation = (|| -> Result<(), InferenceApiError> {
+            // Refused before any promotion, with the pending state kept.
+            refuse_partial_recurrent_commit(recurrent, processed, rows)?;
+            if state.layer_kv.is_empty()
+                || state.layer_kv.values().any(|layer| layer.rows.is_none())
+            {
+                return Err(InferenceApiError::KvCacheUnavailable {
+                    reason: "a verification pass commits only in-place KV rows".into(),
+                });
+            }
+            runtime.kv_cache_can_append(&state.cache, rows)?;
+            Ok(())
+        })();
+        if let Err(error) = validation {
+            self.store_pending_kv_state(request, state)?;
+            return Err(error);
+        }
+        for layer in state.layer_kv.values_mut() {
+            layer.rows = Some(start + u64::from(rows));
+        }
+        state.layer_kv = match self.promote_pending_kv_resources(runtime, &state) {
+            Ok(layers) => layers,
+            Err(error) => {
+                self.store_pending_kv_state(request, state)?;
+                return Err(error);
+            }
+        };
+        runtime.append_decode_kv_cache(&state.cache, rows)?;
+        let mut next_generated = state.generated.clone();
+        Arc::make_mut(&mut next_generated.0).extend_from_slice(accepted);
+        state.generated = next_generated;
+        self.store_kv_state(request, state)
+    }
 }
 
 impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {

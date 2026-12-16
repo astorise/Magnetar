@@ -2,7 +2,8 @@ use super::*;
 use crate::KvCacheLayoutMetadata;
 use crate::tensor::HostTensor;
 use crate::{
-    GenerationModelReference, KvCacheCompatibility, KvCacheId, KvCacheScope,
+    AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, AdapterSetId, ComputeDType,
+    DTypeDescriptor, GenerationModelReference, KvCacheCompatibility, KvCacheId, KvCacheScope,
     KvLayerResourceBinding, MemoryAllocationId, ModelArtifactId, ModelArtifactKind, ModelDigest,
     ModelName, ModelRevision, RecurrentStateResourceBinding, TokenizerId,
 };
@@ -1237,4 +1238,430 @@ fn restore_below_kv_size_is_refused_with_nothing_reserved() {
     assert!(store.state(&session("short")).is_none());
     assert_eq!(store.reserved_bytes(), 0);
     assert_eq!(store.consumed_envelope_count(), 0);
+}
+
+fn adapter_set_for(nibble: char) -> AdapterSetId {
+    let digest = AdapterDigest::parse(format!("sha256:{}", nibble.to_string().repeat(64)))
+        .expect("digest is valid");
+    AdapterSetId::from_adapters([AdapterArtifactId::new(
+        AdapterName::new("lora-a").expect("name is valid"),
+        AdapterRevision::new("r1").expect("revision is valid"),
+        digest,
+    )])
+}
+
+#[test]
+fn restore_carries_the_adapter_set_and_refuses_any_other_scope() {
+    let source = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let mut scoped = kv_cache(&source, 1.0);
+    scoped.compatibility.adapter = Some(adapter_set_for('a'));
+    let rng = SamplingRngState::inspectable(vec![1; 8]);
+    let captured =
+        capture_kv_state(&source, &scoped, &rng, capture_authorization(), &limits()).unwrap();
+    let digest = captured.identity.adapter_digest.clone();
+    assert!(
+        digest
+            .as_deref()
+            .is_some_and(|value| value.starts_with("sha256:"))
+    );
+    assert_ne!(digest, captured_from(&source).identity.adapter_digest);
+    let bytes = encode_envelope(&captured, &limits()).unwrap();
+
+    let restore = |adapter: Option<AdapterSetId>| {
+        let side = crate::reference_cpu::ReferenceCpuExecutor::new();
+        let mut kv = KvCacheManager::new();
+        let mut memory = MemoryManager::new(crate::MemoryManagerConfig::default());
+        let mut store = InferenceStateStore::new(1 << 20);
+        let mut template = fresh_template("tok-1");
+        template.compatibility.adapter = adapter;
+        let result = store.import_bound(
+            session("adapter-scope"),
+            &bytes,
+            &limits(),
+            &destination(0),
+            template,
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &side,
+            },
+        );
+        (
+            result.map(|_| ()),
+            kv.caches().count(),
+            store.reserved_bytes(),
+        )
+    };
+
+    // The same adapter set restores; anything else is refused with nothing
+    // admitted or published.
+    assert_eq!(
+        restore(Some(adapter_set_for('a'))),
+        (Ok(()), 1, captured.payload_bytes())
+    );
+    for other in [
+        None,
+        Some(AdapterSetId::empty()),
+        Some(adapter_set_for('b')),
+    ] {
+        assert_eq!(
+            restore(other),
+            (
+                Err(InferenceStateError::IncompatibleState {
+                    field: "adapter_digest"
+                }),
+                0,
+                0
+            )
+        );
+    }
+
+    // And the reverse: a snapshot taken under no adapter does not restore into
+    // a destination computed under one.
+    let plain = captured_from(&source);
+    let plain_bytes = encode_envelope(&plain, &limits()).unwrap();
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(crate::MemoryManagerConfig::default());
+    let mut store = InferenceStateStore::new(1 << 20);
+    let mut template = fresh_template("tok-1");
+    template.compatibility.adapter = Some(adapter_set_for('a'));
+    assert_eq!(
+        store.import_bound(
+            session("plain"),
+            &plain_bytes,
+            &limits(),
+            &destination(0),
+            template,
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &crate::reference_cpu::ReferenceCpuExecutor::new(),
+            },
+        ),
+        Err(InferenceStateError::IncompatibleState {
+            field: "adapter_digest"
+        })
+    );
+    assert_eq!(kv.caches().count(), 0);
+}
+
+/// Restore admits f32 K/V only: the aggregate is sized from the destination
+/// layout, and the per-layer copies charge f32 bytes. A destination with any
+/// other storage dtype would be sized and charged inconsistently, so it is
+/// refused before any admission.
+#[test]
+fn restore_refuses_a_non_f32_destination_before_admitting_anything() {
+    let source = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let captured = captured_from(&source);
+    let bytes = encode_envelope(&captured, &limits()).unwrap();
+    let side = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(crate::MemoryManagerConfig::default());
+    let mut store = InferenceStateStore::new(1 << 20);
+
+    let mut template = fresh_template("tok-1");
+    template.layout.storage_dtype = DTypeDescriptor::portable(ComputeDType::Float16);
+    let refused = store.import_bound(
+        session("f16"),
+        &bytes,
+        &limits(),
+        &destination(0),
+        template,
+        RestoreTarget {
+            kv: &mut kv,
+            memory: &mut memory,
+            provider: &side,
+        },
+    );
+    assert!(matches!(
+        refused,
+        Err(InferenceStateError::CaptureUnsupported { .. })
+    ));
+    assert_eq!(kv.caches().count(), 0);
+    assert_eq!(memory.allocations().count(), 0);
+    assert_eq!(live_bytes(&memory), 0);
+    assert!(store.state(&session("f16")).is_none());
+    assert_eq!(store.reserved_bytes(), 0);
+    assert_eq!(store.consumed_envelope_count(), 0);
+}
+
+/// A Reference CPU Provider whose `copy_tensor_admitted` fails for one chosen
+/// call (1-based), and otherwise behaves exactly like the Reference CPU.
+struct CopyFailingProvider {
+    inner: crate::reference_cpu::ReferenceCpuExecutor,
+    fail_on_copy: usize,
+    copies: std::sync::atomic::AtomicUsize,
+}
+
+impl CopyFailingProvider {
+    fn failing_on(fail_on_copy: usize) -> Self {
+        Self {
+            inner: crate::reference_cpu::ReferenceCpuExecutor::new(),
+            fail_on_copy,
+            copies: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ProviderExecutionApi for CopyFailingProvider {
+    fn submit(
+        &self,
+        request: crate::scheduler::ProviderExecutionRequest,
+    ) -> Result<crate::scheduler::ProviderExecutionHandle, crate::scheduler::ProviderExecutionError>
+    {
+        self.inner.submit(request)
+    }
+    fn status(
+        &self,
+        handle: &crate::scheduler::ProviderExecutionHandle,
+    ) -> Result<crate::scheduler::ProviderExecutionStatus, crate::scheduler::ProviderExecutionError>
+    {
+        self.inner.status(handle)
+    }
+    fn cancel(
+        &self,
+        handle: &crate::scheduler::ProviderExecutionHandle,
+    ) -> Result<
+        crate::scheduler::ProviderCancellationOutcome,
+        crate::scheduler::ProviderExecutionError,
+    > {
+        self.inner.cancel(handle)
+    }
+    fn complete(
+        &self,
+        handle: &crate::scheduler::ProviderExecutionHandle,
+    ) -> Result<crate::scheduler::ProviderExecutionResult, crate::scheduler::ProviderExecutionError>
+    {
+        self.inner.complete(handle)
+    }
+    fn release(
+        &self,
+        handle: crate::scheduler::ProviderExecutionHandle,
+    ) -> Result<(), crate::scheduler::ProviderExecutionError> {
+        self.inner.release(handle)
+    }
+    fn submit_kernel(
+        &self,
+        advertisement: &crate::kernel::KernelAdvertisement,
+        operator: &crate::operator::OperatorSpec,
+        invocation: &crate::kernel::KernelInvocation,
+        memory: &mut MemoryManager,
+    ) -> Result<crate::scheduler::ProviderExecutionHandle, crate::scheduler::ProviderExecutionError>
+    {
+        self.inner
+            .submit_kernel(advertisement, operator, invocation, memory)
+    }
+    fn complete_kernel(
+        &self,
+        handle: &crate::scheduler::ProviderExecutionHandle,
+    ) -> Result<crate::kernel::KernelResult, crate::scheduler::ProviderExecutionError> {
+        self.inner.complete_kernel(handle)
+    }
+    fn write_tensor(
+        &self,
+        id: TensorResourceId,
+        tensor: HostTensor,
+    ) -> Result<(), crate::scheduler::ProviderExecutionError> {
+        ProviderExecutionApi::write_tensor(&self.inner, id, tensor)
+    }
+    fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
+        ProviderExecutionApi::read_tensor(&self.inner, id)
+    }
+    fn release_tensor(
+        &self,
+        id: &TensorResourceId,
+    ) -> Result<bool, crate::scheduler::ProviderExecutionError> {
+        ProviderExecutionApi::release_tensor(&self.inner, id)
+    }
+    fn release_admitted_tensor(
+        &self,
+        memory: &mut MemoryManager,
+        id: &TensorResourceId,
+    ) -> Result<bool, crate::scheduler::ProviderExecutionError> {
+        ProviderExecutionApi::release_admitted_tensor(&self.inner, memory, id)
+    }
+    fn read_tensor_value(&self, id: &TensorResourceId) -> Option<crate::TensorValue> {
+        ProviderExecutionApi::read_tensor_value(&self.inner, id)
+    }
+    fn resident_shape(&self, id: &TensorResourceId) -> Option<Vec<u64>> {
+        ProviderExecutionApi::resident_shape(&self.inner, id)
+    }
+    fn write_tensor_value(
+        &self,
+        id: TensorResourceId,
+        value: crate::TensorValue,
+    ) -> Result<(), crate::scheduler::ProviderExecutionError> {
+        ProviderExecutionApi::write_tensor_value(&self.inner, id, value)
+    }
+    fn write_zeroed_tensor(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+    ) -> Result<bool, crate::scheduler::ProviderExecutionError> {
+        ProviderExecutionApi::write_zeroed_tensor(&self.inner, id, shape)
+    }
+    fn write_zeroed_kv_store(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: crate::KvStorePrecision,
+        head_dimension: u64,
+    ) -> Result<bool, crate::scheduler::ProviderExecutionError> {
+        ProviderExecutionApi::write_zeroed_kv_store(
+            &self.inner,
+            id,
+            shape,
+            precision,
+            head_dimension,
+        )
+    }
+    fn write_zeroed_kv_store_with_exact_head(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: crate::KvStorePrecision,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Result<bool, crate::scheduler::ProviderExecutionError> {
+        ProviderExecutionApi::write_zeroed_kv_store_with_exact_head(
+            &self.inner,
+            id,
+            shape,
+            precision,
+            head_dimension,
+            exact_rows,
+        )
+    }
+    fn kv_store_stored_bytes(
+        &self,
+        precision: crate::KvStorePrecision,
+        capacity: u64,
+        width: u64,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Option<u64> {
+        ProviderExecutionApi::kv_store_stored_bytes(
+            &self.inner,
+            precision,
+            capacity,
+            width,
+            head_dimension,
+            exact_rows,
+        )
+    }
+    fn copy_tensor_admitted(
+        &self,
+        memory: &mut MemoryManager,
+        from: &TensorResourceId,
+        to: TensorResourceId,
+        class: MemoryAllocationClass,
+        owner: MemoryAllocationOwner,
+    ) -> Result<MemoryAllocationId, TensorValueAdmissionError> {
+        let call = self
+            .copies
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if call == self.fail_on_copy {
+            return Err(TensorValueAdmissionError::Provider(
+                crate::scheduler::ProviderExecutionError::new(
+                    crate::scheduler::ProviderExecutionErrorCode::MaterializationFailed,
+                    crate::scheduler::ProviderExecutionPhase::Prepare,
+                    crate::ProviderBinding::new(crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME),
+                    None,
+                    "simulated copy failure injected by CopyFailingProvider",
+                ),
+            ));
+        }
+        self.inner
+            .copy_tensor_admitted(memory, from, to, class, owner)
+    }
+}
+
+/// A copy refused on the second layer's K store, after layer 0's K and V were
+/// admitted, releases both and publishes nothing. The same envelope then
+/// restores once the Provider works again: no residue from the failed attempt.
+#[test]
+fn partial_per_layer_admission_is_rolled_back_completely() {
+    let source = crate::reference_cpu::ReferenceCpuExecutor::new();
+    let captured = captured_from(&source);
+    let bytes = encode_envelope(&captured, &limits()).unwrap();
+    let template = fresh_template("tok-1");
+    let kv_bytes = template.layout.estimated_storage_bytes().unwrap();
+
+    // Copies run K0, V0, K1, V1. The third one (layer 1's K) fails.
+    let failing = CopyFailingProvider::failing_on(3);
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(crate::MemoryManagerConfig::default());
+    let mut store = InferenceStateStore::new(1 << 20);
+    let partial = session("partial");
+    assert_eq!(
+        store.import_bound(
+            partial.clone(),
+            &bytes,
+            &limits(),
+            &destination(0),
+            template,
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &failing,
+            },
+        ),
+        Err(InferenceStateError::Binding { field: "kv_store" })
+    );
+    assert_eq!(failing.copies.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // Nothing is published or reserved.
+    assert_eq!(kv.caches().count(), 0);
+    assert!(store.state(&partial).is_none());
+    assert_eq!(store.reserved_bytes(), 0);
+    assert_eq!(store.consumed_envelope_count(), 0);
+
+    // Every admitted byte is released, and no staged or restored store is
+    // left in the Provider.
+    assert_eq!(live_bytes(&memory), 0);
+    assert!(
+        memory
+            .allocations()
+            .all(|allocation| { allocation.state != crate::memory::MemoryAllocationState::Active })
+    );
+    let cache_id = "kv-cache-1";
+    for layer in 0..2 {
+        for role in ["k", "v"] {
+            assert!(
+                failing
+                    .read_tensor(&TensorResourceId::new(format!(
+                        "kv.{cache_id}.layer{layer}.{role}.restored"
+                    )))
+                    .is_none(),
+                "layer {layer} {role} was left behind"
+            );
+        }
+    }
+    assert!(
+        failing
+            .read_tensor(&TensorResourceId::new(format!(
+                "kv-restore.{cache_id}.layer0.k.staging"
+            )))
+            .is_none()
+    );
+
+    // The same envelope restores afterwards, charging the KV size once.
+    let healthy = crate::reference_cpu::ReferenceCpuExecutor::new();
+    store
+        .import_bound(
+            partial.clone(),
+            &bytes,
+            &limits(),
+            &destination(0),
+            fresh_template("tok-1"),
+            RestoreTarget {
+                kv: &mut kv,
+                memory: &mut memory,
+                provider: &healthy,
+            },
+        )
+        .expect("the envelope restores once the Provider copies");
+    assert_eq!(live_bytes(&memory), kv_bytes);
+    assert_eq!(kv.caches().count(), 1);
 }

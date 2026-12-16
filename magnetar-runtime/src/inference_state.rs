@@ -27,10 +27,10 @@
 
 use crate::tensor::HostTensor;
 use crate::{
-    ComputeDType, DTypeDescriptor, GenerationModelReference, InferenceSessionId, KvCache,
-    KvCacheError, KvCacheId, KvCacheLayoutFormat, KvCacheLayoutMetadata, KvCacheLifecycleState,
-    KvCacheManager, KvLayerResourceBinding, MemoryAllocationClass, MemoryAllocationId,
-    MemoryAllocationOwner, MemoryManager, SamplingRngState, TensorResourceId,
+    AdapterSetId, ComputeDType, DTypeDescriptor, GenerationModelReference, InferenceSessionId,
+    KvCache, KvCacheError, KvCacheId, KvCacheLayoutFormat, KvCacheLayoutMetadata,
+    KvCacheLifecycleState, KvCacheManager, KvLayerResourceBinding, MemoryAllocationClass,
+    MemoryAllocationId, MemoryAllocationOwner, MemoryManager, SamplingRngState, TensorResourceId,
 };
 use magnetar_provider_api::provider_api::{ProviderExecutionApi, TensorValueAdmissionError};
 use sha2::{Digest, Sha256};
@@ -718,9 +718,10 @@ pub fn decode_envelope(
 /// - `tokenizer_id`: the record's tokenizer;
 /// - `component_id`: the record's model architecture.
 ///
-/// The record carries no adapter identity, so `adapter_digest` is `None`. An
-/// envelope naming an adapter therefore never matches a cache built from this
-/// record.
+/// The adapter identity is the cache record's active adapter set. A cache
+/// without one (or with the empty set) carries `adapter_digest` `None`, so an
+/// envelope captured under an adapter set matches only a destination record
+/// computed under that same set.
 pub fn identity_from_cache(cache: &KvCache) -> Result<StateIdentity, InferenceStateError> {
     let compatibility = &cache.compatibility;
     let GenerationModelReference::ModelArtifact(artifact) = &compatibility.model else {
@@ -754,8 +755,23 @@ pub fn identity_from_cache(cache: &KvCache) -> Result<StateIdentity, InferenceSt
         model_revision: revision.to_string(),
         tokenizer_id: compatibility.tokenizer.as_str().to_string(),
         component_id,
-        adapter_digest: None,
+        adapter_digest: AdapterSetId::effective(compatibility.adapter.as_ref())
+            .map(adapter_set_digest),
     })
+}
+
+/// The envelope's adapter identity: a `sha256:` digest of the adapter set, as
+/// the codec requires of every digest field. Equal sets give equal digests.
+fn adapter_set_digest(adapter: &AdapterSetId) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"magnetar-adapter-set-v1");
+    hasher.update(adapter.as_str().as_bytes());
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("sha256:{hex}")
 }
 
 /// The payload geometry a KV layout produces, or the reason it cannot be

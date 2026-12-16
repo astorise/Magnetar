@@ -223,12 +223,6 @@ impl PrefixCacheCompatibility {
         }
     }
 
-    fn effective_adapter(&self) -> Option<&AdapterSetId> {
-        self.adapter
-            .as_ref()
-            .filter(|adapter| **adapter != AdapterSetId::empty())
-    }
-
     pub fn validate_reuse(&self, requested: &Self) -> Result<(), PrefixCacheError> {
         if self.model != requested.model || self.model_revision != requested.model_revision {
             return Err(PrefixCacheError::PrefixModelMismatch);
@@ -250,7 +244,9 @@ impl PrefixCacheCompatibility {
         if self.quantization_mode != requested.quantization_mode {
             return Err(PrefixCacheError::PrefixKvPrecisionMismatch);
         }
-        if self.effective_adapter() != requested.effective_adapter() {
+        if AdapterSetId::effective(self.adapter.as_ref())
+            != AdapterSetId::effective(requested.adapter.as_ref())
+        {
             return Err(PrefixCacheError::PrefixAdapterMismatch);
         }
         Ok(())

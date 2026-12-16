@@ -368,8 +368,7 @@ fn kv_cache_policy_redacts_observability_and_denies_sharing_by_default() {
     ));
     assert!(
         runtime
-            .kv_caches()
-            .observations()
+            .kv_cache_observations()
             .iter()
             .all(|event| !event.raw_prompt_available
                 && !event.raw_cache_available
@@ -377,8 +376,7 @@ fn kv_cache_policy_redacts_observability_and_denies_sharing_by_default() {
     );
     assert!(
         runtime
-            .kv_caches()
-            .observations()
+            .kv_cache_observations()
             .iter()
             .any(|event| event.kind == KvCacheObservationKind::SharingDenied)
     );
@@ -410,14 +408,10 @@ fn session_source_with_fork(
         sharing: KvCacheSharingPolicy::AllowReadOnlySealed,
         ..KvCachePolicy::default()
     };
-    let source_id = runtime
-        .kv_caches_mut()
-        .create_for_tenant(&tenant, source)
-        .unwrap();
+    let source_id = runtime.create_kv_cache_for_tenant(&tenant, source).unwrap();
     runtime.prefill_kv_cache_completed(&source_id, 3).unwrap();
     let fork_id = runtime
-        .kv_caches_mut()
-        .fork_prefix(
+        .fork_kv_prefix_for_tenant(
             &tenant,
             &source_id,
             &compatibility(),
@@ -451,7 +445,7 @@ fn closing_the_source_session_releases_its_prefix_fork() {
         runtime.kv_cache(&fork).unwrap().lifecycle,
         KvCacheLifecycleState::Released
     );
-    assert_eq!(runtime.kv_caches().page_pool().stats().live_pages, 0);
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 0);
 }
 
 /// Expiring the source session releases its fork too.
@@ -474,7 +468,7 @@ fn expiring_the_source_session_releases_its_prefix_fork() {
         runtime.kv_cache(&fork).unwrap().lifecycle,
         KvCacheLifecycleState::Released
     );
-    assert_eq!(runtime.kv_caches().page_pool().stats().live_pages, 0);
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 0);
 }
 
 #[test]
@@ -577,10 +571,7 @@ fn kv_cache_releases_model_instance_state_on_unload() {
     let cache_id = runtime.create_kv_cache(model_cache).unwrap();
     runtime.prefill_kv_cache_completed(&cache_id, 1).unwrap();
 
-    runtime
-        .kv_caches_mut()
-        .release_model_instance_caches(&instance)
-        .unwrap();
+    runtime.release_model_instance_kv_caches(&instance).unwrap();
 
     assert_eq!(
         runtime.kv_cache(&cache_id).unwrap().lifecycle,
@@ -712,4 +703,72 @@ fn kv_cache_reuse_rejects_a_different_kv_precision() {
             .validate_kv_cache_reuse(&id, &f32_history, None)
             .is_err()
     );
+}
+
+/// Tenant A's cache is reachable only through the tenant-scoped Runtime
+/// methods, and tenant B gets the same `CacheNotFound` an unknown id gets for
+/// every one of them. B's refused calls change nothing, and A still works.
+#[test]
+fn runtime_tenant_methods_refuse_another_tenants_kv_cache() {
+    use magnetar_runtime::kv_page_pool::KvForkScope;
+
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let owner = KvTenantId::new("tenant-a").unwrap();
+    let other = KvTenantId::new("tenant-b").unwrap();
+    let mut source = cache(KvCacheScope::RuntimeCache);
+    source.policy = KvCachePolicy {
+        sharing: KvCacheSharingPolicy::AllowWithinSession,
+        ..KvCachePolicy::default()
+    };
+    let id = runtime.create_kv_cache_for_tenant(&owner, source).unwrap();
+    runtime.prefill_kv_cache_completed(&id, 3).unwrap();
+
+    let refused = Err(KvCacheError::CacheNotFound);
+    assert_eq!(
+        runtime.kv_cache_for_tenant(&other, &id).map(|_| ()),
+        refused
+    );
+    assert_eq!(
+        runtime
+            .kv_cache_page_metadata_for_tenant(&other, &id)
+            .map(|_| ()),
+        refused
+    );
+    assert_eq!(
+        runtime.validate_kv_cache_reuse_for_tenant(&other, &id, &compatibility(), None),
+        refused
+    );
+    assert_eq!(
+        runtime
+            .fork_kv_prefix_for_tenant(&other, &id, &compatibility(), KvForkScope::SealedPrefix)
+            .map(|_| ()),
+        refused
+    );
+    assert_eq!(
+        runtime.truncate_kv_cache_for_tenant(&other, &id, 1),
+        refused
+    );
+    assert_eq!(runtime.release_kv_cache_for_tenant(&other, &id), refused);
+    assert_eq!(runtime.evict_kv_cache_for_tenant(&other, &id), refused);
+
+    // Nothing B attempted changed A's cache or its pages.
+    let kept = runtime.kv_cache_for_tenant(&owner, &id).unwrap();
+    assert_eq!(kept.lifecycle, KvCacheLifecycleState::Ready);
+    assert_eq!(kept.layout.current_token_length, 3);
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 1);
+    assert_eq!(runtime.kv_page_pool_stats().shared_pages, 0);
+
+    // The owner's own operations still work.
+    runtime
+        .truncate_kv_cache_for_tenant(&owner, &id, 1)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .kv_cache_page_metadata_for_tenant(&owner, &id)
+            .unwrap()
+            .page_count,
+        1
+    );
+    runtime.release_kv_cache_for_tenant(&owner, &id).unwrap();
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 0);
 }
