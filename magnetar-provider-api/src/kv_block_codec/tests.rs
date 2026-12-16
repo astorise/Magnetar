@@ -100,7 +100,12 @@ fn q8_0_is_the_gguf_block_and_reads_back_within_half_a_step() {
     let back = decode_kv_row(&bytes, KvStorePrecision::Q8_0).unwrap();
     // The GGUF dequantizer reads the same bytes the same way.
     assert_eq!(dequantize_q8_0(&bytes), back);
-    for (block, read) in row.chunks_exact(32).zip(back.chunks_exact(32)) {
+    for (block, read) in row
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(back.as_chunks::<32>().0.iter())
+    {
         // Half a step of amax / 127, and the f16 scale's own rounding.
         let bound = block_amax(block) / 200.0;
         for (value, read) in block.iter().zip(read) {
@@ -115,7 +120,12 @@ fn q4_0_is_the_gguf_block_and_reads_back_within_one_step() {
     let bytes = encode_kv_row(&row, KvStorePrecision::Q4_0).unwrap();
     let back = decode_kv_row(&bytes, KvStorePrecision::Q4_0).unwrap();
     assert_eq!(dequantize_q4_0(&bytes), back);
-    for (block, read) in row.chunks_exact(32).zip(back.chunks_exact(32)) {
+    for (block, read) in row
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(back.as_chunks::<32>().0.iter())
+    {
         // Half a step of |d| = amax / 8 inside the range; the code of the
         // largest value clips at +7 d, a full step short of 8 d.
         let bound = block_amax(block) / 8.0 * 1.001;
@@ -131,7 +141,12 @@ fn q2_0_reads_back_within_half_the_block_maximum() {
     let bytes = encode_kv_row(&row, KvStorePrecision::Q2_0).unwrap();
     assert_eq!(bytes.len(), 10 * 64);
     let back = decode_kv_row(&bytes, KvStorePrecision::Q2_0).unwrap();
-    for (block, read) in row.chunks_exact(32).zip(back.chunks_exact(32)) {
+    for (block, read) in row
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(back.as_chunks::<32>().0.iter())
+    {
         // The scale is searched within [amax / 2, amax]: every value is
         // within amax / 2 of a level of {-d, 0, d, 2d}.
         let bound = block_amax(block) / 2.0 * 1.001;
