@@ -93,7 +93,8 @@ pub fn encode_kv_row(row: &[f32], precision: KvStorePrecision) -> Option<Vec<u8>
             }
             let mut out =
                 Vec::with_capacity(row.len() / KV_BLOCK_ELEMENTS * block_bytes(precision)?);
-            for block in row.chunks_exact(KV_BLOCK_ELEMENTS) {
+            let (blocks, _) = row.as_chunks::<KV_BLOCK_ELEMENTS>();
+            for block in blocks {
                 match precision {
                     KvStorePrecision::Q8_0 => encode_q8_0_block(block, &mut out),
                     KvStorePrecision::Q4_0 => encode_q4_0_block(block, &mut out),
@@ -117,8 +118,10 @@ pub fn decode_kv_row(bytes: &[u8], precision: KvStorePrecision) -> Option<Vec<f3
             }
             Some(
                 bytes
-                    .chunks_exact(2)
-                    .map(|pair| bf16_to_f32(u16::from_le_bytes([pair[0], pair[1]])))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| bf16_to_f32(u16::from_le_bytes(*pair)))
                     .collect(),
             )
         }
