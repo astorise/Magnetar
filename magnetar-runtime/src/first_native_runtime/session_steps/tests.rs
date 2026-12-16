@@ -970,3 +970,64 @@ fn verification_under_bf16_kv_is_unsupported_and_changes_nothing() {
     assert_eq!(step.phase(), FirstNativeStepPhase::Committed);
     model.step_cancel(&mut step).expect("cancel");
 }
+
+/// Recurrent graphs take no prefix reuse: the copy would leave the suffix's
+/// recurrent state at zero, so the refusal names the reason and binds nothing.
+#[test]
+fn recurrent_graphs_refuse_prefix_reuse_before_binding() {
+    let reason = recurrent_prefix_miss(true).expect("recurrent graphs are refused");
+    assert!(reason.contains("recurrent state"), "{reason}");
+    assert_eq!(recurrent_prefix_miss(false), None);
+}
+
+/// A recurrent pass commits only as a whole. A partial adoption is refused by
+/// the engine before any promotion, and the pending pass stays committable:
+/// the full acceptance then commits and the generation continues exactly.
+#[test]
+fn partial_commit_of_a_recurrent_verify_pass_is_refused_and_keeps_the_pass() {
+    use super::super::engine::refuse_partial_recurrent_commit;
+    assert!(refuse_partial_recurrent_commit(true, 3, 1).is_err());
+    assert!(refuse_partial_recurrent_commit(true, 3, 2).is_err());
+    assert!(refuse_partial_recurrent_commit(true, 3, 3).is_ok());
+    assert!(refuse_partial_recurrent_commit(false, 3, 1).is_ok());
+
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let expected = uncached_token_ids(&mut model, &tokens, 4);
+    let mut step = model
+        .begin_step_session(PromptInput::TokenIds(tokens.clone()), 4)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut step).expect("prefill");
+    model
+        .step_commit(&mut step, greedy_token_from_logits(&logits).unwrap())
+        .expect("commit");
+    let start = step.committed_rows();
+    let drafts = expected[1..3].to_vec();
+    let rows = model.step_verify(&mut step, &drafts).expect("verify");
+    let next = greedy_token_from_logits(&rows[2]).unwrap();
+
+    // Adopting only the pending row of a recurrent pass of three rows.
+    let refused = model.execution_engine.commit_verified_rows(
+        &mut model.runtime,
+        &step.request,
+        &step.committed,
+        &[drafts[0]],
+        start,
+        1,
+        true,
+        3,
+    );
+    assert!(
+        matches!(&refused, Err(InferenceApiError::KvCacheUnavailable { reason }) if reason.contains("recurrent")),
+        "{refused:?}"
+    );
+    assert_eq!(step.phase(), FirstNativeStepPhase::VerifyPending);
+    assert_eq!(step.committed_rows(), start, "nothing was adopted");
+
+    // The pass is still pending and commits as a whole.
+    model
+        .step_commit_verified(&mut step, 2, next)
+        .expect("full commit after the refusal");
+    assert_eq!(step.committed_tokens(), expected.as_slice());
+    assert_eq!(continue_greedily(&mut model, &mut step, 4), expected);
+}

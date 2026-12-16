@@ -2955,6 +2955,26 @@ pub(super) fn materialize_last_rows(
     Ok(materialized)
 }
 
+/// Refuses a verified commit that adopts `rows` of the `processed` rows its
+/// pass ran, when the graphs carry recurrent state. The pass publishes one
+/// final recurrent state for all its rows, rejected ones included, so a
+/// partial adoption would keep a state no accepted sequence reached. Only a
+/// commit of the whole pass is supported for such graphs.
+pub(super) fn refuse_partial_recurrent_commit(
+    recurrent: bool,
+    processed: u32,
+    rows: u32,
+) -> Result<(), InferenceApiError> {
+    if recurrent && rows < processed {
+        return Err(InferenceApiError::KvCacheUnavailable {
+            reason: format!(
+                "partial verified commit of recurrent state ({rows} of {processed} rows) is not supported"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl E2eRuntimeModelExecutionEngine {
     /// Commits the first `rows` rows of a verification pass's pending state
     /// and the tokens they accept (`accepted`, ending with the correction).
@@ -2966,6 +2986,10 @@ impl E2eRuntimeModelExecutionEngine {
     /// `generated_before` must equal the committed tokens before the pass,
     /// as for [`RuntimeModelExecutionEngine::commit_generation_step`]. On
     /// failure the pending state is kept for retry or discard.
+    ///
+    /// `recurrent` and `processed` (the pass's row count) guard a partial
+    /// adoption: see [`refuse_partial_recurrent_commit`].
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_verified_rows(
         &self,
         runtime: &mut Runtime,
@@ -2974,6 +2998,8 @@ impl E2eRuntimeModelExecutionEngine {
         accepted: &[TokenId],
         start: u64,
         rows: u32,
+        recurrent: bool,
+        processed: u32,
     ) -> Result<(), InferenceApiError> {
         self.validate_kv_request_owner(request)?;
         let mut state = self.take_pending_kv_state(request)?;
@@ -2984,6 +3010,8 @@ impl E2eRuntimeModelExecutionEngine {
             });
         }
         let validation = (|| -> Result<(), InferenceApiError> {
+            // Refused before any promotion, with the pending state kept.
+            refuse_partial_recurrent_commit(recurrent, processed, rows)?;
             if state.layer_kv.is_empty()
                 || state.layer_kv.values().any(|layer| layer.rows.is_none())
             {

@@ -95,6 +95,9 @@ struct VerifyPass {
     start: u64,
     /// The drafts the pass ran over, after the pending token.
     drafts: Vec<TokenId>,
+    /// Whether the pass's graphs carry recurrent state: such a pass commits
+    /// only as a whole (`refuse_partial_recurrent_commit`).
+    recurrent: bool,
 }
 
 /// A span-prefilled session's state between spans. The staged KV itself is
@@ -672,8 +675,9 @@ impl ProductionLoadedModel {
     /// rows the prefix session still owns. The suffix then runs as ordinary
     /// span prefill from `boundary`. Invalid boundaries, a prefix that is not
     /// a committed prefill of exactly the boundary, a different scope or model,
-    /// and non-f32 stores are safe misses: nothing changes and the caller
-    /// prefills the whole prompt.
+    /// non-f32 stores and recurrent graphs (whose state the copy does not
+    /// carry) are safe misses: nothing changes and the caller prefills the
+    /// whole prompt.
     pub fn step_prefill_from_prefix(
         &mut self,
         session: &mut FirstNativeStepSession,
@@ -721,6 +725,11 @@ impl ProductionLoadedModel {
         }
         let prompt = session.prompt_token_count();
         let span_len = session.span_length.unwrap_or(prompt - boundary as u64);
+        // Checked before anything is bound: the copy carries KV rows only.
+        let recurrent = self.prompt_graphs(span_len)?.recurrent;
+        if let Some(reason) = recurrent_prefix_miss(recurrent) {
+            return Ok(FirstNativePrefixPrefill::Miss { reason });
+        }
         self.begin_span_prefill(session, span_len)?;
         let capacity = session
             .staged
@@ -1031,6 +1040,7 @@ impl ProductionLoadedModel {
         session.verify = Some(VerifyPass {
             start,
             drafts: drafts.to_vec(),
+            recurrent: graphs.recurrent,
         });
         session.phase = FirstNativeStepPhase::VerifyPending;
         Ok(rows)
@@ -1066,6 +1076,8 @@ impl ProductionLoadedModel {
             });
         }
         let start = pass.start;
+        let recurrent = pass.recurrent;
+        let processed = pass.drafts.len() as u32 + 1;
         let mut new_tokens = pass.drafts[..accepted].to_vec();
         new_tokens.push(next);
         self.execution_engine.commit_verified_rows(
@@ -1075,6 +1087,8 @@ impl ProductionLoadedModel {
             &new_tokens,
             start,
             accepted as u32 + 1,
+            recurrent,
+            processed,
         )?;
         session.committed.extend_from_slice(&new_tokens);
         session.verify = None;
@@ -1184,6 +1198,14 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
             .step_commit_verified(self.session, accepted.len(), next)
             .map_err(|error| error.to_string())
     }
+}
+
+/// Why prefix reuse is a safe miss for graphs that carry recurrent state: the
+/// copy covers KV rows only, and the suffix would restart the recurrent state
+/// at zero, changing its logits.
+pub(super) fn recurrent_prefix_miss(recurrent: bool) -> Option<&'static str> {
+    recurrent
+        .then_some("prefix reuse does not copy recurrent state; this model carries recurrent state")
 }
 
 /// Why `prefix` cannot serve `session` up to `boundary`, if it cannot.

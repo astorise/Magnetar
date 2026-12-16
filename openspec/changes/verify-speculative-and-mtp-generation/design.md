@@ -88,6 +88,8 @@ Rejected rows need no rollback. Attention is causal over absolute positions, and
 
 **(C) Host-side multi-row verify (Reference CPU).** The verify pass runs the history-prefill graph at length `k+1`, built without the last-row logits gather (`prepare` adds the gather, so verify uses a separate prepare path), and materializes the whole `logits` tensor on the host; each row's greedy choice is the row's argmax. Prepared plans are keyed by pass length, never reused across lengths (stale-plan rule). The in-place capacity check uses the store's physical rows, and the precision check requires f32 stores.
 
+**Limite recurrente.** Pour un modèle à état récurrent (`graphs.recurrent`), le prefix reuse est un `Miss` sûr (l'état récurrent n'est pas copié) et un commit vérifié partiel est refusé avant toute promotion, l'état restant en attente; seul le commit de la passe entière est supporté, car l'état récurrent publié couvre toutes les lignes de la passe.
+
 **Trait change.** `VerifyTarget` gains `prefill_greedy` (commits prompt rows, returns the first pending token) and `commit_verified(accepted, next)`; `verify_greedy` stays non-committing. The speculative session commits through `commit_verified` after acceptance, so a failed verification changes no state.
 
 **Tests.** Uncached equality for (A) on the real Qwen Component (Reference CPU); speculative greedy identity against the non-speculative generation for `k` in {1, 2, 4}; all-rejected and all-accepted steps with a scripted draft source; bf16 and non-f32 prefix requests give a safe miss.
