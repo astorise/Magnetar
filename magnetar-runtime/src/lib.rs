@@ -89,6 +89,7 @@ pub mod scheduler;
 pub mod serving_loop;
 pub mod serving_routing;
 pub mod session;
+pub mod speculative_generation;
 pub use magnetar_provider_api::tensor;
 pub use magnetar_provider_api::tensor_parallel;
 pub use magnetar_provider_api::turboquant;
