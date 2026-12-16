@@ -4,6 +4,7 @@
 //! token IDs. It does not own tokenization, chat rendering, Provider or Device
 //! selection, sampling implementation, or KV cache internals.
 
+use crate::speculative_generation::{SpeculationSettings, SpeculationStats};
 use crate::{
     CorrelationId, InferenceSessionId, MemoryAdmissionDecision, MemoryAdmissionRequest,
     MemoryAllocationClass, MemoryAllocationOwner, MemoryAllocationRequest, MemoryManager,
@@ -155,6 +156,9 @@ pub struct GenerationParameters {
     pub banned_token_ids: Vec<TokenId>,
     pub allowed_token_ids: Option<Vec<TokenId>>,
     pub logits_processors: Vec<LogitsProcessorReference>,
+    /// Speculative decoding controls (`verify-speculative-and-mtp-generation`).
+    /// Disabled by default.
+    pub speculation: SpeculationSettings,
 }
 
 impl Default for GenerationParameters {
@@ -175,6 +179,7 @@ impl Default for GenerationParameters {
             banned_token_ids: Vec::new(),
             allowed_token_ids: None,
             logits_processors: Vec::new(),
+            speculation: SpeculationSettings::default(),
         }
     }
 }
@@ -235,6 +240,12 @@ impl GenerationParameters {
                 message: "greedy mode cannot also enable sampling".into(),
             });
         }
+        self.speculation
+            .validate()
+            .map_err(|error| GenerationError::ParameterInvalid {
+                parameter: "speculation",
+                message: error.to_string(),
+            })?;
         Ok(())
     }
 }
@@ -488,6 +499,8 @@ pub struct GenerationUsage {
     pub decode_duration_millis: Option<u64>,
     pub tokens_per_second: Option<u64>,
     pub finish_reason: FinishReason,
+    /// Drafted/accepted counts when the request ran speculatively.
+    pub speculation: Option<SpeculationStats>,
 }
 
 impl GenerationUsage {
@@ -500,6 +513,7 @@ impl GenerationUsage {
             decode_duration_millis: None,
             tokens_per_second: None,
             finish_reason,
+            speculation: None,
         }
     }
 }

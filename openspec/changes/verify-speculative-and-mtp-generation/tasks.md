@@ -7,7 +7,7 @@
 ## 2. Verification and n-gram drafts (stage 1)
 
 - [ ] 2.1 Implement the verify step: extend graph over the last committed token plus `k` drafts, greedy acceptance, the target's correction, KV commit of accepted rows only.
-- [ ] 2.2 Implement the n-gram draft source over the request's prompt and generated tokens.
+- [x] 2.2 Implement the n-gram draft source over the request's prompt and generated tokens.
 - [ ] 2.3 Add `GenerationParameters` speculation settings, the instance default, the disable control and drafted/accepted usage counts.
 - [ ] 2.4 Capture and replay verify steps for a small set of draft lengths; adaptive length within the bound; per-request fallback to target-only steps.
 - [ ] 2.5 Tests: greedy identity with target-only generation (tiny bundle on Reference CPU, real checkpoint on CUDA); all-rejected and all-accepted steps; cancellation during verification leaves committed KV unchanged; no cross-request draft input.
