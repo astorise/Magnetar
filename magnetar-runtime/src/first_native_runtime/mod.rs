@@ -101,6 +101,8 @@ mod production;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 mod production_encoder;
 mod recurrent_state;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod reuse;
 mod row_gather;
 mod segments;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -128,6 +130,10 @@ pub use prepared_plans::*;
 pub use production::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub use production_encoder::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use reuse::MAX_REGISTERED_PREFIXES;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use reuse::PrefixStore;
 pub use segments::*;
 pub use weights::*;
 

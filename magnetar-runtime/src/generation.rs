@@ -6,9 +6,9 @@
 
 use crate::speculative_generation::{SpeculationSettings, SpeculationStats};
 use crate::{
-    CorrelationId, InferenceSessionId, MemoryAdmissionDecision, MemoryAdmissionRequest,
-    MemoryAllocationClass, MemoryAllocationOwner, MemoryAllocationRequest, MemoryManager,
-    MemoryPlacement, ModelArtifactId, ModelInstanceId, ProviderExecutionErrorCode,
+    AdapterSetId, CorrelationId, InferenceSessionId, MemoryAdmissionDecision,
+    MemoryAdmissionRequest, MemoryAllocationClass, MemoryAllocationOwner, MemoryAllocationRequest,
+    MemoryManager, MemoryPlacement, ModelArtifactId, ModelInstanceId, ProviderExecutionErrorCode,
     RuntimeTokenizer, SamplingPolicy, SamplingRequest, SamplingRequestId, SamplingResult,
     SamplingRngState, SamplingStopMetadata, StreamingDecodeState, TokenId, TokenStopPattern,
     Tokenizer, TokenizerError, TokenizerId, TokenizerMetadata, TraceId,
@@ -139,6 +139,9 @@ impl GenerationRequest {
     }
 }
 
+/// Longest prefix sharing scope key accepted by validation.
+pub const MAX_PREFIX_SCOPE_BYTES: usize = 128;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GenerationParameters {
     pub temperature: f32,
@@ -162,6 +165,15 @@ pub struct GenerationParameters {
     /// The KV storage precisions this request's stores use, overriding the
     /// model's (`quantize-kv-history` 1.1). `None` for the model's own.
     pub kv_precisions: Option<crate::first_native_runtime::KvPrecisions>,
+    /// Opt-in prefix reuse (`reuse-compatible-prefixes-in-batches`): the
+    /// sharing scope key under which this request may reuse a prefix the
+    /// model registered under the same key. `None` (the default) never
+    /// shares. The adapter set is part of the lookup key too.
+    pub prefix_scope: Option<String>,
+    /// The active adapter set the request's K/V are computed under
+    /// (`KvCacheCompatibility.adapter`). `None` is the base model, the same
+    /// scope as the empty set.
+    pub adapter_set: Option<AdapterSetId>,
 }
 
 impl Default for GenerationParameters {
@@ -184,6 +196,8 @@ impl Default for GenerationParameters {
             logits_processors: Vec::new(),
             speculation: SpeculationSettings::default(),
             kv_precisions: None,
+            prefix_scope: None,
+            adapter_set: None,
         }
     }
 }
@@ -196,6 +210,31 @@ impl GenerationParameters {
             sampling_enabled: false,
             ..Self::default()
         }
+    }
+
+    /// These parameters with speculative decoding enabled under `settings`
+    /// (`verify-speculative-and-mtp-generation`). Greedy requests only.
+    pub fn with_speculation(mut self, settings: SpeculationSettings) -> Self {
+        self.speculation = settings;
+        self
+    }
+
+    /// These parameters with prefix reuse under the sharing scope `scope`.
+    pub fn with_prefix_scope(mut self, scope: impl Into<String>) -> Self {
+        self.prefix_scope = Some(scope.into());
+        self
+    }
+
+    /// These parameters computed under the adapter set `adapter`.
+    pub fn with_adapter_set(mut self, adapter: AdapterSetId) -> Self {
+        self.adapter_set = Some(adapter);
+        self
+    }
+
+    /// Whether these parameters need the per-session step path (prefix reuse
+    /// or speculation) rather than the plain generation loop.
+    pub fn uses_step_path(&self) -> bool {
+        self.prefix_scope.is_some() || self.speculation.enabled
     }
 
     /// These parameters with the KV storage precisions this request's
@@ -260,6 +299,29 @@ impl GenerationParameters {
                 parameter: "speculation",
                 message: error.to_string(),
             })?;
+        // Speculative verification is exact only for greedy selection: a
+        // stochastic request would be verified against the greedy choice and
+        // emit different tokens than its own sampling. Refused, not run
+        // target-only, so the caller learns the setting does not apply.
+        let greedy = self.greedy || !self.sampling_enabled;
+        if self.speculation.enabled && !greedy {
+            return Err(GenerationError::ParameterInvalid {
+                parameter: "speculation",
+                message: "speculative decoding requires greedy selection; stochastic sampling \
+                          is not supported with speculation enabled"
+                    .into(),
+            });
+        }
+        if let Some(scope) = &self.prefix_scope
+            && (scope.is_empty() || scope.len() > MAX_PREFIX_SCOPE_BYTES)
+        {
+            return Err(GenerationError::ParameterInvalid {
+                parameter: "prefix scope",
+                message: format!(
+                    "prefix scope must be between 1 and {MAX_PREFIX_SCOPE_BYTES} bytes"
+                ),
+            });
+        }
         Ok(())
     }
 }

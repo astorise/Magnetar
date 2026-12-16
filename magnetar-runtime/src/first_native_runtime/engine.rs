@@ -1636,6 +1636,11 @@ impl E2eRuntimeModelExecutionEngine {
             self.fixture.identity.id, self.fixture.identity.version.0, digest
         ));
         compatibility.tokenizer_vocabulary_size = request.tokenizer.metadata.vocabulary_size;
+        // The adapter set the request's K/V are computed under. An absent set is
+        // the base model, the same scope as the empty set (`KvCacheCompatibility::adapter`).
+        if let Some(adapter) = request.parameters.adapter_set.clone() {
+            compatibility = compatibility.with_adapter_set(adapter);
+        }
         compatibility
     }
 }
