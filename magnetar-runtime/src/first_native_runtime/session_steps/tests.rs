@@ -564,3 +564,409 @@ fn serving_loop_under_a_kv_precision_matches_the_generation_loop() {
         assert_eq!(served[&id], expected, "{}", precision.as_str());
     }
 }
+
+/// The sharing scope the prefix tests open their sessions under.
+const SCOPE: &str = "tenant-a";
+
+/// Greedy tokens of `tokens` decoded without any prefix: the uncached
+/// reference a prefix-reuse session must equal.
+fn uncached_token_ids(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+    max_new: usize,
+) -> Vec<TokenId> {
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(tokens.to_vec()), max_new)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut session).expect("prefill");
+    decode_greedily(model, &mut session, logits, max_new)
+}
+
+/// A prefix session over `tokens[..boundary]`, prefilled and with its first
+/// token committed: the shape a prefix must have to serve a boundary.
+fn committed_prefix(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+    boundary: usize,
+    max_new: usize,
+) -> FirstNativeStepSession {
+    let mut prefix = model
+        .begin_step_session_in_scope(
+            PromptInput::TokenIds(tokens[..boundary].to_vec()),
+            max_new,
+            Some(SCOPE),
+        )
+        .expect("prefix begins");
+    let logits = model.step_prefill(&mut prefix).expect("prefix prefill");
+    let first = greedy_token_from_logits(&logits).expect("a token");
+    model
+        .step_commit(&mut prefix, first)
+        .expect("prefix commit");
+    prefix
+}
+
+/// Decodes greedily from a committed session's last token until `max_new`
+/// tokens are committed in total, then finishes it.
+fn continue_greedily(
+    model: &mut ProductionLoadedModel,
+    session: &mut FirstNativeStepSession,
+    max_new: usize,
+) -> Vec<TokenId> {
+    while session.committed_tokens().len() < max_new {
+        let logits = model.step_decode(session).expect("decode step");
+        let token = greedy_token_from_logits(&logits).expect("a token");
+        model.step_commit(session, token).expect("commit");
+    }
+    let tokens = session.committed_tokens().to_vec();
+    model.step_finish(session).expect("finish");
+    tokens
+}
+
+/// A suffix prefilled over a validated prefix boundary, copy-bound from the
+/// prefix's rows, decodes the uncached generation's tokens, for several
+/// boundaries and suffix span lengths.
+#[test]
+fn prefix_reuse_matches_uncached_generation() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let expected = uncached_token_ids(&mut model, &full, 4);
+    for (boundary, span) in [
+        (full.len() - 3, None),
+        (full.len() - 3, Some(2)),
+        (2, Some(1)),
+    ] {
+        let mut prefix = committed_prefix(&mut model, &full, boundary, 4);
+        let mut session = model
+            .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 4, Some(SCOPE))
+            .expect("session begins");
+        if let Some(span) = span {
+            session.set_span_length(span).expect("span length");
+        }
+        let logits = match model
+            .step_prefill_from_prefix(&mut session, &prefix, boundary)
+            .expect("reuse does not fail")
+        {
+            FirstNativePrefixPrefill::Reused { logits } => logits,
+            miss @ FirstNativePrefixPrefill::Miss { .. } => panic!("boundary {boundary}: {miss:?}"),
+        };
+        assert_eq!(session.phase(), FirstNativeStepPhase::PrefillPending);
+        let reused = decode_greedily(&mut model, &mut session, logits, 4);
+        assert_eq!(reused, expected, "boundary {boundary}, span {span:?}");
+
+        // The prefix's own rows were not written by the reusing session: the
+        // prefix still continues exactly as its uncached run does.
+        let prefix_expected = uncached_token_ids(&mut model, &full[..boundary], 4);
+        let prefix_tokens = continue_greedily(&mut model, &mut prefix, 4);
+        assert_eq!(
+            prefix_tokens, prefix_expected,
+            "prefix after reuse, boundary {boundary}"
+        );
+    }
+}
+
+/// Under a bf16 KV precision the reuse is a safe miss: the copy covers f32
+/// rows only, so nothing changes and the whole prompt still prefills to the
+/// generation loop's tokens.
+#[test]
+fn prefix_reuse_under_bf16_kv_is_a_safe_miss() {
+    let mut model = kv_precision_model(KvStorePrecision::Bf16, false);
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let expected = uncached_token_ids(&mut model, &full, 3);
+    let boundary = full.len() - 2;
+    let prefix = committed_prefix(&mut model, &full, boundary, 3);
+    let mut session = model
+        .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 3, Some(SCOPE))
+        .expect("session begins");
+    let outcome = model
+        .step_prefill_from_prefix(&mut session, &prefix, boundary)
+        .expect("a miss is not an error");
+    assert!(
+        matches!(outcome, FirstNativePrefixPrefill::Miss { reason } if reason.contains("f32")),
+        "{outcome:?}"
+    );
+    assert_eq!(session.phase(), FirstNativeStepPhase::Open);
+    let logits = model
+        .step_prefill(&mut session)
+        .expect("whole prompt after miss");
+    assert_eq!(
+        decode_greedily(&mut model, &mut session, logits, 3),
+        expected
+    );
+}
+
+/// Prefix rows are shared only between sessions begun under the same scope
+/// key: a different key, or no key on either side, is a safe miss, and the
+/// refused session still prefills the whole prompt.
+#[test]
+fn prefix_reuse_is_refused_across_scopes() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let boundary = full.len() - 2;
+    let mut prefix = committed_prefix(&mut model, &full, boundary, 2);
+    for scope in [Some("tenant-b"), None] {
+        let mut session = model
+            .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 2, scope)
+            .expect("session begins");
+        let outcome = model
+            .step_prefill_from_prefix(&mut session, &prefix, boundary)
+            .expect("a miss is not an error");
+        assert!(
+            matches!(outcome, FirstNativePrefixPrefill::Miss { reason } if reason.contains("scope")),
+            "{scope:?}: {outcome:?}"
+        );
+        model.step_cancel(&mut session).expect("cancel");
+    }
+    model.step_cancel(&mut prefix).expect("cancel prefix");
+}
+
+/// The bound prefix stores are admitted while the reusing session runs and
+/// released when it finishes. Counted by their resource names, since other
+/// per-step allocations are not released by the step close path.
+#[test]
+fn bound_prefix_stores_are_released_when_the_reusing_session_finishes() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let boundary = full.len() - 2;
+    let mut prefix = committed_prefix(&mut model, &full, boundary, 2);
+    let bound = |model: &ProductionLoadedModel| {
+        model
+            .runtime
+            .memory()
+            .tensor_residencies()
+            .filter(|residency| residency.tensor.as_str().contains(".bound"))
+            .count()
+    };
+    assert_eq!(bound(&model), 0);
+    let mut session = model
+        .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 2, Some(SCOPE))
+        .expect("session begins");
+    let logits = match model
+        .step_prefill_from_prefix(&mut session, &prefix, boundary)
+        .expect("reuse")
+    {
+        FirstNativePrefixPrefill::Reused { logits } => logits,
+        miss => panic!("{miss:?}"),
+    };
+    // One layer's K and V, each a bound store.
+    assert_eq!(bound(&model), 2, "bound stores admitted");
+    decode_greedily(&mut model, &mut session, logits, 2);
+    assert_eq!(bound(&model), 0, "bound stores released on finish");
+    model.step_cancel(&mut prefix).expect("cancel prefix");
+}
+
+/// Speculative greedy generation of `tokens` through the production verify
+/// target, with n-gram drafts of up to `k` tokens.
+fn speculative_tokens(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+    k: usize,
+    max_new: usize,
+) -> (
+    Vec<TokenId>,
+    crate::speculative_generation::SpeculationStats,
+) {
+    use crate::speculative_generation::{
+        NgramDraftSource, SpeculationSettings, SpeculativeSession,
+    };
+    let mut step = model
+        .begin_step_session(PromptInput::TokenIds(tokens.to_vec()), max_new)
+        .expect("session begins");
+    let settings = SpeculationSettings {
+        enabled: true,
+        max_draft_tokens: k,
+        ..SpeculationSettings::default()
+    };
+    let session = SpeculativeSession::new(
+        tokens,
+        settings,
+        &GenerationParameters::greedy(),
+        max_new,
+        Vec::new(),
+    )
+    .expect("speculation starts");
+    let drafter = NgramDraftSource::new(3).expect("n-gram source");
+    let output = {
+        let mut target = ProductionVerifyTarget::new(&mut *model, &mut step);
+        session
+            .run(&mut target, &drafter)
+            .expect("speculative generation")
+    };
+    model.step_finish(&mut step).expect("finish");
+    (output.generated_token_ids, output.stats)
+}
+
+/// Greedy speculative generation over the Component's own verification
+/// passes equals the non-speculative generation, for several draft lengths.
+#[test]
+fn speculative_greedy_matches_generation_for_k_1_2_4() {
+    let mut model = loaded_model();
+    for prompt in ["abcdefgh", "hey you", "abababab"] {
+        let tokens = prompt_tokens(&mut model, prompt);
+        let expected = uncached_token_ids(&mut model, &tokens, 6);
+        assert_eq!(expected.len(), 6, "{prompt}: reference stopped early");
+        for k in [1, 2, 4] {
+            let (speculated, stats) = speculative_tokens(&mut model, &tokens, k, 6);
+            assert_eq!(speculated, expected, "{prompt}: k={k}");
+            assert_eq!(stats.generated_tokens, 6, "{prompt}: k={k}");
+            // The repeating prompt gives the n-gram source drafts, so the
+            // identity covers accepted and rejected rows, not only one-row passes.
+            if prompt == "abababab" {
+                assert!(stats.drafted_tokens > 0, "k={k}: no drafts were proposed");
+            }
+        }
+    }
+}
+
+/// Verification steps whose drafts are all accepted, and steps whose drafts
+/// are all rejected, each commit what the greedy generation would, for k in
+/// {1, 2, 4}: accepted rows are adopted, rejected rows are overwritten.
+#[test]
+fn scripted_all_accepted_and_all_rejected_verify_steps_match_generation() {
+    use crate::speculative_generation::{SpeculationSettings, SpeculativeSession};
+    #[derive(Clone, Copy)]
+    enum Drafts {
+        AllAccepted,
+        AllRejected,
+    }
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let max_new = 6;
+    let expected = uncached_token_ids(&mut model, &tokens, max_new);
+    for drafts in [Drafts::AllAccepted, Drafts::AllRejected] {
+        for k in [1, 2, 4] {
+            let mut step = model
+                .begin_step_session(PromptInput::TokenIds(tokens.clone()), max_new)
+                .expect("session begins");
+            let settings = SpeculationSettings {
+                enabled: true,
+                max_draft_tokens: k,
+                ..SpeculationSettings::default()
+            };
+            let mut speculative = SpeculativeSession::new(
+                &tokens,
+                settings,
+                &GenerationParameters::greedy(),
+                max_new,
+                Vec::new(),
+            )
+            .expect("speculation starts");
+            {
+                let mut target = ProductionVerifyTarget::new(&mut model, &mut step);
+                speculative.prefill(&mut target).expect("prefill");
+                while speculative.finish_reason().is_none() {
+                    let generated = speculative.generated().len();
+                    let want = k.min(max_new - generated - 1);
+                    let wrong = |token: TokenId| if token == 0 { 1 } else { 0 };
+                    let proposed: Vec<TokenId> = match drafts {
+                        Drafts::AllAccepted => expected[generated..generated + want].to_vec(),
+                        Drafts::AllRejected => vec![wrong(expected[generated]); want],
+                    };
+                    let report = speculative
+                        .step_with_drafts(&mut target, proposed)
+                        .expect("verification step");
+                    assert_eq!(report.drafted, want, "k={k}");
+                    match drafts {
+                        Drafts::AllAccepted => assert_eq!(report.accepted, want, "k={k}"),
+                        Drafts::AllRejected => assert_eq!(report.accepted, 0, "k={k}"),
+                    }
+                }
+            }
+            assert_eq!(speculative.generated(), expected.as_slice(), "k={k}");
+            assert_eq!(
+                step.committed_tokens(),
+                expected.as_slice(),
+                "the target's committed tokens, k={k}"
+            );
+            model.step_finish(&mut step).expect("finish");
+        }
+    }
+}
+
+/// A verification pass is only ever committed as a whole: the phases refuse
+/// any other step until it is, an over-long acceptance is refused and keeps
+/// the pass pending, and a valid commit continues the generation exactly.
+#[test]
+fn verify_pass_commits_as_a_whole_and_refuses_out_of_order_calls() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let expected = uncached_token_ids(&mut model, &tokens, 4);
+    let mut step = model
+        .begin_step_session(PromptInput::TokenIds(tokens.clone()), 4)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut step).expect("prefill");
+    model
+        .step_commit(&mut step, greedy_token_from_logits(&logits).unwrap())
+        .expect("commit");
+    let start = step.committed_rows();
+    let rows = model.step_verify(&mut step, &[1, 2]).expect("verify");
+    assert_eq!(rows.len(), 3, "one logits row per input");
+    assert_eq!(step.phase(), FirstNativeStepPhase::VerifyPending);
+    assert!(
+        model.step_decode(&mut step).is_err(),
+        "decode waits for the commit"
+    );
+    assert!(model.step_verify(&mut step, &[]).is_err(), "no second pass");
+    assert!(
+        model.step_commit_verified(&mut step, 3, 0).is_err(),
+        "more drafts than the pass ran"
+    );
+    assert_eq!(step.phase(), FirstNativeStepPhase::VerifyPending);
+    // Nothing is accepted: the target's choice after the pending token is
+    // the next token, and only the pending row is adopted.
+    let next = greedy_token_from_logits(&rows[0]).unwrap();
+    model
+        .step_commit_verified(&mut step, 0, next)
+        .expect("commit with no accepted drafts");
+    assert_eq!(step.phase(), FirstNativeStepPhase::Committed);
+    assert_eq!(step.committed_rows(), start + 1, "the pending row only");
+    assert_eq!(step.committed_tokens(), &expected[..2]);
+    let rest = continue_greedily(&mut model, &mut step, 4);
+    assert_eq!(rest, expected);
+}
+
+/// A cancelled verification pass leaves no state a later session can read:
+/// the next session's tokens are the uncached generation's.
+#[test]
+fn cancelled_verify_pass_leaves_no_state_for_the_next_session() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let expected = uncached_token_ids(&mut model, &tokens, 3);
+    let mut step = model
+        .begin_step_session(PromptInput::TokenIds(tokens.clone()), 3)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut step).expect("prefill");
+    model
+        .step_commit(&mut step, greedy_token_from_logits(&logits).unwrap())
+        .expect("commit");
+    model.step_verify(&mut step, &[1, 2]).expect("verify");
+    model
+        .step_cancel(&mut step)
+        .expect("cancel while verifying");
+    let mut next = model
+        .begin_step_session(PromptInput::TokenIds(tokens), 3)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut next).expect("prefill");
+    assert_eq!(decode_greedily(&mut model, &mut next, logits, 3), expected);
+}
+
+/// Verification over bf16 stores is Unsupported and changes nothing: the
+/// session stays committed and its tokens are unaffected.
+#[test]
+fn verification_under_bf16_kv_is_unsupported_and_changes_nothing() {
+    let mut model = kv_precision_model(KvStorePrecision::Bf16, false);
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let mut step = model
+        .begin_step_session(PromptInput::TokenIds(tokens), 2)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut step).expect("prefill");
+    model
+        .step_commit(&mut step, greedy_token_from_logits(&logits).unwrap())
+        .expect("commit");
+    let outcome = model.step_verify(&mut step, &[1]);
+    assert!(
+        matches!(outcome, Err(InferenceApiError::Unsupported { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(step.phase(), FirstNativeStepPhase::Committed);
+    model.step_cancel(&mut step).expect("cancel");
+}

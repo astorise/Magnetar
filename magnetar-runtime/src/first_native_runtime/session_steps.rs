@@ -22,6 +22,7 @@ use crate::serving_loop::{
     ContinuousServingLoop, PrefillChunk, ServingError, ServingPolicy, ServingRequest,
     ServingSessionId, ServingStep, ServingStepExecutor, StepOutcome, drive_to_completion,
 };
+use crate::speculative_generation::VerifyTarget;
 
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,9 @@ pub enum FirstNativeStepPhase {
     Committed,
     /// A decode step ran; its token commit is pending.
     DecodePending,
+    /// A verification pass ran over the pending token and drafts; its
+    /// accepted rows and correction are committed by `step_commit_verified`.
+    VerifyPending,
     /// Finished or cancelled; no further step is accepted.
     Closed,
 }
@@ -75,6 +79,22 @@ pub struct FirstNativeStepSession {
     span_length: Option<u64>,
     /// The step that ran and awaits its token commit.
     pending: Option<RuntimeModelExecutionStep>,
+    /// The verification pass that ran and awaits its commit.
+    verify: Option<VerifyPass>,
+    /// Prepared prefill plans of the verification passes, by pass length:
+    /// a plan is only ever run at the length it was prepared for.
+    verify_plans: BTreeMap<u64, PreparedExecutionPlan>,
+    /// The caller's sharing scope. Only sessions begun under the same scope
+    /// key may reuse each other's prefix rows; `None` never shares.
+    scope: Option<String>,
+}
+
+/// A verification pass between its run and its commit.
+struct VerifyPass {
+    /// The row the pass started at: the pending token's row.
+    start: u64,
+    /// The drafts the pass ran over, after the pending token.
+    drafts: Vec<TokenId>,
 }
 
 /// A span-prefilled session's state between spans. The staged KV itself is
@@ -176,6 +196,18 @@ impl ProductionLoadedModel {
         prompt: PromptInput,
         max_new_tokens: usize,
     ) -> Result<FirstNativeStepSession, InferenceApiError> {
+        self.begin_step_session_in_scope(prompt, max_new_tokens, None)
+    }
+
+    /// [`Self::begin_step_session`] under a sharing scope: sessions begun with
+    /// the same `scope` key may reuse each other's prefix rows
+    /// (`step_prefill_from_prefix`); any other pairing is a safe miss.
+    pub fn begin_step_session_in_scope(
+        &mut self,
+        prompt: PromptInput,
+        max_new_tokens: usize,
+        scope: Option<&str>,
+    ) -> Result<FirstNativeStepSession, InferenceApiError> {
         let prepared = self.prepare_generation(
             ProductionGenerationRequest {
                 prompt,
@@ -198,6 +230,9 @@ impl ProductionLoadedModel {
             staged: None,
             span_length: None,
             pending: None,
+            verify: None,
+            verify_plans: BTreeMap::new(),
+            scope: scope.map(str::to_owned),
         })
     }
 
@@ -292,10 +327,12 @@ impl ProductionLoadedModel {
                 FirstNativeStepPhase::PrefillPending,
                 FirstNativeStepPhase::Committed,
                 FirstNativeStepPhase::DecodePending,
+                FirstNativeStepPhase::VerifyPending,
             ],
             "cancel",
         )?;
         session.pending = None;
+        session.verify = None;
         session.staged = None;
         self.close_step_session(session)
     }
@@ -582,7 +619,19 @@ impl ProductionLoadedModel {
         if let Some(graphs) = self.graph_cache.get(length) {
             return Ok(graphs);
         }
-        let graphs = match &self.component_digest {
+        let graphs = self.component_prefill_graphs(length)?;
+        let graphs = Arc::new(self.graph_cache.prepare(&self.runtime, graphs, length));
+        self.graph_cache.insert(length, Arc::clone(&graphs));
+        Ok(graphs)
+    }
+
+    /// The prefill graphs at `length` as the Component builds them, before
+    /// preparation.
+    fn component_prefill_graphs(
+        &mut self,
+        length: u64,
+    ) -> Result<FirstNativeComponentGraphs, InferenceApiError> {
+        match &self.component_digest {
             Some(digest) => build_first_native_graphs_from_named_component_for_artifact(
                 digest,
                 &architecture_config_from_first_native_model_config(&self.fixture.config),
@@ -596,15 +645,35 @@ impl ProductionLoadedModel {
         }
         .map_err(|error| InferenceApiError::GraphPlanningFailed {
             reason: error.to_string(),
-        })?;
-        let graphs = Arc::new(self.graph_cache.prepare(&self.runtime, graphs, length));
-        self.graph_cache.insert(length, Arc::clone(&graphs));
+        })
+    }
+
+    /// The prefill graphs at `length` with every row's logits, for a
+    /// verification pass; cached apart from the prompt graphs.
+    fn verify_graphs(&mut self, length: u64) -> Result<Arc<CachedGraphs>, InferenceApiError> {
+        if let Some(graphs) = self.graph_cache.get_all_rows(length) {
+            return Ok(graphs);
+        }
+        let graphs = self.component_prefill_graphs(length)?;
+        let graphs = Arc::new(
+            self.graph_cache
+                .prepare_all_rows(&self.runtime, graphs, length),
+        );
+        self.graph_cache
+            .insert_all_rows(length, Arc::clone(&graphs));
         Ok(graphs)
     }
 
-    /// Validates a prefix boundary, then reports Unsupported: the prefix's
-    /// in-place rows cannot be bound without copying them into this session's
-    /// stores, which is not built yet. Invalid boundaries are safe misses.
+    /// Prefills the prompt's suffix after `boundary` over a prefix session's
+    /// committed KV rows (copy-on-bind, see the verify-speculative design).
+    ///
+    /// The prefix's first `boundary` rows are copied per layer and role into
+    /// stores this session admits, so the suffix's in-place writes never touch
+    /// rows the prefix session still owns. The suffix then runs as ordinary
+    /// span prefill from `boundary`. Invalid boundaries, a prefix that is not
+    /// a committed prefill of exactly the boundary, a different scope or model,
+    /// and non-f32 stores are safe misses: nothing changes and the caller
+    /// prefills the whole prompt.
     pub fn step_prefill_from_prefix(
         &mut self,
         session: &mut FirstNativeStepSession,
@@ -619,9 +688,501 @@ impl ProductionLoadedModel {
         if let Some(reason) = prefix_miss_reason(session, prefix, boundary) {
             return Ok(FirstNativePrefixPrefill::Miss { reason });
         }
-        Err(InferenceApiError::Unsupported {
-            reason: "prefix reuse over in-place KV is not implemented".into(),
+        let prefix_kv = match self
+            .execution_engine
+            .decode_kv_state(&mut self.runtime, &prefix.request)
+        {
+            Ok(state) => state,
+            Err(_) => {
+                return Ok(FirstNativePrefixPrefill::Miss {
+                    reason: "prefix has no committed KV state",
+                });
+            }
+        };
+        // Resolved against the Provider the prefill plan runs on, as the
+        // stores themselves are: an unresolved Provider would fall back to f32.
+        let provider = session
+            .plans
+            .prefill
+            .node_bindings
+            .first()
+            .map(|binding| binding.provider.clone());
+        let (precisions, _) = self.execution_engine.request_kv_precisions(
+            &self.runtime,
+            &session.request,
+            provider.as_ref(),
+        );
+        if kv_quantization_mode(precisions).is_some()
+            || prefix_kv.compatibility.quantization_mode.is_some()
+        {
+            return Ok(FirstNativePrefixPrefill::Miss {
+                reason: "prefix reuse copies f32 KV rows only; this store is not f32",
+            });
+        }
+        let prompt = session.prompt_token_count();
+        let span_len = session.span_length.unwrap_or(prompt - boundary as u64);
+        self.begin_span_prefill(session, span_len)?;
+        let capacity = session
+            .staged
+            .as_ref()
+            .map_or(0, |staged| staged.kv_stores.capacity);
+        let kv = match self.bind_prefix_rows(session, &prefix_kv, boundary as u64, capacity) {
+            Ok(kv) => kv,
+            Err(error) => {
+                // Nothing was published: the session is back to Open.
+                session.staged = None;
+                session.phase = FirstNativeStepPhase::Open;
+                return Err(error);
+            }
+        };
+        self.execution_engine
+            .store_pending_kv_state(&session.request, kv)?;
+        session
+            .staged
+            .as_mut()
+            .expect("span prefill was begun")
+            .rows = boundary as u64;
+        let mut done = boundary as u64;
+        loop {
+            let rows = span_len.min(prompt - done);
+            match self.step_prefill_span(session, rows)? {
+                Some(logits) => return Ok(FirstNativePrefixPrefill::Reused { logits }),
+                None => done += rows,
+            }
+        }
+    }
+
+    /// Admits this session's KV state with the prefix's first `boundary` rows
+    /// copied into stores of `capacity` rows, and the rest zero.
+    fn bind_prefix_rows(
+        &mut self,
+        session: &FirstNativeStepSession,
+        prefix_kv: &FirstNativeExecutionKvState,
+        boundary: u64,
+        capacity: u64,
+    ) -> Result<FirstNativeExecutionKvState, InferenceApiError> {
+        let mut kv = self
+            .execution_engine
+            .create_prefill_kv_state(&mut self.runtime, &session.request)?;
+        self.execution_engine.check_kv_history_precisions(
+            &mut self.runtime,
+            &session.request,
+            &mut kv,
+            true,
+            &session.plans.prefill,
+        )?;
+        let provider_binding = prefix_kv
+            .provider
+            .clone()
+            .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+        let executor = resolve_kernel_execution_provider(&self.runtime, &provider_binding)?;
+        let owner = MemoryAllocationOwner::Session(kv.cache.to_string());
+        let mut admitted: Vec<TensorResourceId> = Vec::new();
+        let mut layers = LayerKvMap::new();
+        let copied = (|| -> Result<(), InferenceApiError> {
+            for (&layer, source) in &prefix_kv.layer_kv {
+                let (Some(source_rows), true) = (source.rows, source.history_schema.is_none())
+                else {
+                    return Err(InferenceApiError::KvCacheUnavailable {
+                        reason: format!("prefix layer {layer} is not an in-place KV store"),
+                    });
+                };
+                if source_rows < boundary {
+                    return Err(InferenceApiError::KvCacheUnavailable {
+                        reason: format!(
+                            "prefix layer {layer} holds {source_rows} rows, short of the boundary {boundary}"
+                        ),
+                    });
+                }
+                let mut copy_role =
+                    |source: &TensorResourceId,
+                     role: &str|
+                     -> Result<TensorResourceId, InferenceApiError> {
+                        let target = TensorResourceId::new(format!(
+                            "kv.{}.layer{layer}.{role}.bound{}",
+                            kv.cache,
+                            next_kv_commit_generation()
+                        ));
+                        copy_prefix_store(
+                            &mut self.runtime,
+                            &executor,
+                            source,
+                            &target,
+                            capacity,
+                            boundary,
+                            &owner,
+                        )?;
+                        admitted.push(target.clone());
+                        Ok(target)
+                    };
+                let k = copy_role(&source.k, "k")?;
+                let v = copy_role(&source.v, "v")?;
+                layers.insert(
+                    layer,
+                    FirstNativeLayerKvState {
+                        k,
+                        v,
+                        rows: Some(boundary),
+                        history_schema: None,
+                        history_owner: None,
+                        history_position: None,
+                    },
+                );
+            }
+            Ok(())
+        })();
+        if let Err(error) = copied {
+            for id in &admitted {
+                release_pending_kv_resource(&mut self.runtime, &executor, id);
+            }
+            release_bound_cache(&mut self.runtime, &kv.cache);
+            return Err(error);
+        }
+        kv.layer_kv = layers;
+        kv.provider = Some(provider_binding);
+        Ok(kv)
+    }
+}
+
+/// Retires a cache created for a prefix binding that did not complete.
+fn release_bound_cache(runtime: &mut Runtime, cache: &KvCacheId) {
+    if runtime.kv_cache(cache).is_ok() {
+        let _ = runtime.release_kv_cache(cache);
+        let _ = runtime.kv_caches_mut().forget_released(cache);
+    }
+}
+
+/// Copies the first `rows` rows of a two-dimensional f32 store into a new
+/// store of `capacity` rows admitted to `owner`; rows past `rows` are zero.
+fn copy_prefix_store(
+    runtime: &mut Runtime,
+    executor: &Arc<dyn ProviderExecutionApi>,
+    source: &TensorResourceId,
+    target: &TensorResourceId,
+    capacity: u64,
+    rows: u64,
+    owner: &MemoryAllocationOwner,
+) -> Result<(), InferenceApiError> {
+    let shape = executor
+        .resident_shape(source)
+        .filter(|shape| shape.len() == 2)
+        .ok_or_else(|| InferenceApiError::KvCacheUnavailable {
+            reason: format!("KV store '{source}' is not a two-dimensional store"),
+        })?;
+    let (source_capacity, width) = (shape[0], shape[1]);
+    if rows > source_capacity || rows > capacity {
+        return Err(InferenceApiError::KvCacheUnavailable {
+            reason: format!("KV store '{source}' cannot hold {rows} copied rows"),
+        });
+    }
+    let value = executor
+        .read_tensor_value(source)
+        .ok_or_else(|| InferenceApiError::KvCacheUnavailable {
+            reason: format!("KV store '{source}' has no value to copy"),
+        })?
+        .into_host(source)
+        .map_err(runtime_generation_failed)?;
+    let copied_len = (rows * width) as usize;
+    let mut data = vec![0.0_f32; (capacity * width) as usize];
+    data[..copied_len].copy_from_slice(&value.data[..copied_len]);
+    let bound = HostTensor::new([capacity, width], data).map_err(runtime_generation_failed)?;
+    executor
+        .write_tensor_value_admitted(
+            runtime.memory_mut(),
+            target.clone(),
+            TensorValue::Host(bound),
+            MemoryAllocationClass::Tensor,
+            owner.clone(),
+        )
+        .map_err(|error| match error {
+            TensorValueAdmissionError::Memory(error) => InferenceApiError::MemoryAdmissionFailed {
+                reason: format!("failed to admit a bound KV store: {error:?}"),
+            },
+            TensorValueAdmissionError::Provider(error) => {
+                InferenceApiError::ProviderTensorWriteFailed {
+                    reason: error.to_string(),
+                }
+            }
         })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl ProductionLoadedModel {
+    /// Runs one verification pass for `session`: its pending token followed by
+    /// `drafts`, as one multi-row pass over the committed rows. Returns the
+    /// logits of every row, row `i` being the choice after input `i`.
+    ///
+    /// Nothing is committed. The pass writes its rows in place beyond the
+    /// committed count, and `step_commit_verified` adopts the accepted ones.
+    /// Non-f32 KV stores are Unsupported.
+    pub fn step_verify(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        drafts: &[TokenId],
+    ) -> Result<Vec<Vec<f32>>, InferenceApiError> {
+        require_phase(session, &[FirstNativeStepPhase::Committed], "verify")?;
+        let pending =
+            *session
+                .committed
+                .last()
+                .ok_or_else(|| InferenceApiError::GenerationFailed {
+                    reason: "a verification pass needs a pending token".into(),
+                })?;
+        let length = drafts.len() as u64 + 1;
+        let start = session.committed_rows();
+        let committed = self
+            .execution_engine
+            .decode_kv_state(&mut self.runtime, &session.request)?;
+        if committed.compatibility.quantization_mode.is_some() {
+            return Err(InferenceApiError::Unsupported {
+                reason: "verification over non-f32 KV stores is not implemented".into(),
+            });
+        }
+        // The committed rows bound what the pass may write: admission is
+        // checked once for the most it can commit, its drafted rows.
+        self.runtime
+            .kv_cache_can_append(&committed.cache, length as u32)?;
+        let capacity = committed_store_capacity(&self.runtime, &committed)?;
+        let graphs = self.verify_graphs(length)?;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            session.verify_plans.entry(length)
+        {
+            let plan = graphs
+                .prepared_plans(
+                    &self.runtime,
+                    &self.instance,
+                    length,
+                    &self.provider_binding,
+                )
+                .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                })?
+                .prefill;
+            entry.insert(plan);
+        }
+        let mut tokens = Vec::with_capacity(length as usize);
+        tokens.push(pending);
+        tokens.extend_from_slice(drafts);
+        let inputs = BTreeMap::from([(
+            TensorEdgeId::new("input.token_ids"),
+            HostTensor::new([length], pad_prompt_ids(&tokens, length as usize))
+                .map_err(runtime_generation_failed)?,
+        )]);
+        let history = Some(committed.layer_kv.clone());
+        let kv_stores = KvStoreSpec {
+            capacity,
+            pool_set: None,
+            precisions: KvPrecisions::default(),
+        };
+        let plan = session
+            .verify_plans
+            .get_mut(&length)
+            .expect("the plan for this pass length was prepared above");
+        let mut events = Vec::new();
+        let (_dispatch, mut bindings, mut layer_kv, provider) =
+            execute_first_native_graph_namespaced(
+                &mut self.runtime,
+                &self.fixture,
+                &self.instance,
+                &committed.cache,
+                &graphs.prefill,
+                plan,
+                inputs,
+                history.as_ref(),
+                Some(start),
+                &mut events,
+                MaterializedEdges::Only(&["logits"]),
+                Some(&graphs.prefill_memo),
+                Some(kv_stores),
+                None,
+                true,
+            )?;
+        for layer in layer_kv.values_mut() {
+            if layer.rows.is_some() {
+                layer.rows = Some(start + length);
+            }
+        }
+        if layer_kv.is_empty() || layer_kv.values().any(|layer| layer.rows.is_none()) {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: "verification pass produced no in-place KV rows".into(),
+            });
+        }
+        let vocab = self.fixture.config.architecture.vocabulary_size as usize;
+        let logits_tensor = bindings
+            .remove(&TensorEdgeId::new("logits"))
+            .ok_or_else(|| InferenceApiError::GenerationFailed {
+                reason: "first-native graph produced no logits output".into(),
+            })?;
+        if vocab == 0 || logits_tensor.data.len() != vocab * length as usize {
+            return Err(InferenceApiError::GenerationFailed {
+                reason: "verification pass did not produce one logits row per input".into(),
+            });
+        }
+        let rows = logits_tensor
+            .data
+            .chunks_exact(vocab)
+            .map(<[f32]>::to_vec)
+            .collect();
+        let mut pending_state = committed;
+        pending_state.layer_kv = layer_kv;
+        pending_state.provider = Some(provider);
+        self.execution_engine
+            .store_pending_kv_state(&session.request, pending_state)?;
+        session.verify = Some(VerifyPass {
+            start,
+            drafts: drafts.to_vec(),
+        });
+        session.phase = FirstNativeStepPhase::VerifyPending;
+        Ok(rows)
+    }
+
+    /// Commits the verification pass that ran: the pending token's row and the
+    /// first `accepted` drafts' rows are adopted, and `next` (the target's
+    /// correction) becomes the new pending token, whose row the next pass
+    /// writes. Rejected rows are dropped, never adopted or counted.
+    pub fn step_commit_verified(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        accepted: usize,
+        next: TokenId,
+    ) -> Result<(), InferenceApiError> {
+        require_phase(
+            session,
+            &[FirstNativeStepPhase::VerifyPending],
+            "commit verified",
+        )?;
+        let pass = session
+            .verify
+            .as_ref()
+            .ok_or_else(|| InferenceApiError::GenerationFailed {
+                reason: "commit has no verification pass".into(),
+            })?;
+        if accepted > pass.drafts.len() {
+            return Err(InferenceApiError::GenerationFailed {
+                reason: format!(
+                    "{accepted} drafts accepted of {} drafted",
+                    pass.drafts.len()
+                ),
+            });
+        }
+        let start = pass.start;
+        let mut new_tokens = pass.drafts[..accepted].to_vec();
+        new_tokens.push(next);
+        self.execution_engine.commit_verified_rows(
+            &mut self.runtime,
+            &session.request,
+            &session.committed,
+            &new_tokens,
+            start,
+            accepted as u32 + 1,
+        )?;
+        session.committed.extend_from_slice(&new_tokens);
+        session.verify = None;
+        session.phase = FirstNativeStepPhase::Committed;
+        Ok(())
+    }
+}
+
+/// The rows of the smallest in-place store of `committed`: the one capacity
+/// every verification pass checks its writes against.
+fn committed_store_capacity(
+    runtime: &Runtime,
+    committed: &FirstNativeExecutionKvState,
+) -> Result<u64, InferenceApiError> {
+    let binding = committed
+        .provider
+        .clone()
+        .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+    let executor = resolve_kernel_execution_provider(runtime, &binding)?;
+    committed
+        .layer_kv
+        .values()
+        .map(|layer| {
+            executor
+                .resident_shape(&layer.k)
+                .and_then(|shape| shape.first().copied())
+                .ok_or_else(|| InferenceApiError::KvCacheUnavailable {
+                    reason: format!("KV store '{}' has no resident shape", layer.k),
+                })
+        })
+        .try_fold(u64::MAX, |smallest, rows| {
+            rows.map(|rows| smallest.min(rows))
+        })
+}
+
+impl FirstNativeStepSession {
+    /// The rows committed so far: the prompt's, and each committed token's
+    /// row but the last one's (the pending token has no row yet).
+    pub fn committed_rows(&self) -> u64 {
+        self.prompt_token_count() + self.committed.len().saturating_sub(1) as u64
+    }
+}
+
+/// The production model's verification target over one step session. The
+/// speculative loop runs its prefill, verification and commits through the
+/// Component's own passes, with the greedy choice on each row's logits.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub struct ProductionVerifyTarget<'a> {
+    model: &'a mut ProductionLoadedModel,
+    session: &'a mut FirstNativeStepSession,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl<'a> ProductionVerifyTarget<'a> {
+    pub fn new(
+        model: &'a mut ProductionLoadedModel,
+        session: &'a mut FirstNativeStepSession,
+    ) -> Self {
+        Self { model, session }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl VerifyTarget for ProductionVerifyTarget<'_> {
+    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+        if self.session.request.input_token_ids.as_slice() != prompt {
+            return Err("the prompt differs from the step session's prompt".into());
+        }
+        let logits = self
+            .model
+            .step_prefill(self.session)
+            .map_err(|error| error.to_string())?;
+        let token = greedy_token_from_logits(&logits).ok_or("the prefill produced no logits")?;
+        self.model
+            .step_commit(self.session, token)
+            .map_err(|error| error.to_string())?;
+        Ok(token)
+    }
+
+    fn verify_greedy(
+        &mut self,
+        committed_rows: usize,
+        tokens: &[TokenId],
+    ) -> Result<Vec<TokenId>, String> {
+        if committed_rows as u64 != self.session.committed_rows() {
+            return Err(format!(
+                "verification starts at row {committed_rows}, the session's committed rows are {}",
+                self.session.committed_rows()
+            ));
+        }
+        if tokens.first() != self.session.committed.last() {
+            return Err("verification must start at the session's pending token".into());
+        }
+        let rows = self
+            .model
+            .step_verify(self.session, &tokens[1..])
+            .map_err(|error| error.to_string())?;
+        rows.iter()
+            .map(|row| {
+                greedy_token_from_logits(row).ok_or_else(|| "an empty logits row".to_string())
+            })
+            .collect()
+    }
+
+    fn commit_verified(&mut self, accepted: &[TokenId], next: TokenId) -> Result<(), String> {
+        self.model
+            .step_commit_verified(self.session, accepted.len(), next)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -643,11 +1204,15 @@ fn prefix_miss_reason(
     if prefix.request.input_token_ids[..] != session.request.input_token_ids[..boundary] {
         return Some("prefix tokens differ from the prompt's first tokens");
     }
-    if prefix.request.session != session.request.session
-        || prefix.request.model != session.request.model
+    // Each step session is its own inference session, so the sharing scope is
+    // the caller's explicit key: no key on either side means no sharing.
+    if session.scope.is_none() || session.scope != prefix.scope {
+        return Some("prefix belongs to a different scope");
+    }
+    if prefix.request.model != session.request.model
         || prefix.request.tokenizer != session.request.tokenizer
     {
-        return Some("prefix belongs to a different scope or model");
+        return Some("prefix belongs to a different model");
     }
     None
 }

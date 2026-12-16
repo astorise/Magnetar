@@ -333,6 +333,10 @@ fn sample_from(weights: &[f32], uniform: f64) -> TokenId {
 
 /// The target side of a verification step.
 pub trait VerifyTarget {
+    /// Runs the whole prompt, commits its rows, and returns the target's greedy
+    /// choice after its last row: the session's first pending token.
+    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String>;
+
     /// Runs the target over `tokens`, whose positions start at
     /// `committed_rows`. The rows are written in place beyond the committed
     /// count and are not committed by this call. Returns the target's greedy
@@ -342,6 +346,12 @@ pub trait VerifyTarget {
         committed_rows: usize,
         tokens: &[TokenId],
     ) -> Result<Vec<TokenId>, String>;
+
+    /// Commits the verification that just ran: the pending token's row and the
+    /// first `accepted.len()` drafts' rows are kept, and `next` (the target's
+    /// correction) becomes the pending token, whose row the next verification
+    /// writes. Called once per successful verification, after acceptance.
+    fn commit_verified(&mut self, accepted: &[TokenId], next: TokenId) -> Result<(), String>;
 }
 
 /// What one speculative step did.
@@ -483,18 +493,9 @@ impl SpeculativeSession {
             });
         }
         let prompt_len = self.history.len();
-        let selections = target
-            .verify_greedy(0, &self.history)
+        let first = target
+            .prefill_greedy(&self.history)
             .map_err(|message| SpeculationError::Target { message })?;
-        if selections.len() != prompt_len {
-            return Err(SpeculationError::ShapeMismatch {
-                message: format!(
-                    "prefill returned {} selections for {prompt_len} prompt tokens",
-                    selections.len()
-                ),
-            });
-        }
-        let first = selections[prompt_len - 1];
         self.prefilled = true;
         self.committed_rows = prompt_len;
         self.emit(first);
@@ -515,6 +516,37 @@ impl SpeculativeSession {
                 message: "step called before prefill".into(),
             });
         }
+        let remaining = self.max_new_tokens - self.generated.len();
+        let drafts = drafter.propose(
+            &self.history,
+            self.draft_length.min(remaining.saturating_sub(1)),
+        );
+        self.verify_drafts(target, drafts)
+    }
+
+    /// One verification step over drafts the caller gives, as [`Self::step`]
+    /// does with its n-gram drafts. Drafts past the remaining budget are
+    /// dropped, so the step never commits more than the budget allows.
+    pub fn step_with_drafts(
+        &mut self,
+        target: &mut impl VerifyTarget,
+        mut drafts: Vec<TokenId>,
+    ) -> Result<SpeculativeStepReport, SpeculationError> {
+        if !self.prefilled {
+            return Err(SpeculationError::Unsupported {
+                message: "step called before prefill".into(),
+            });
+        }
+        let remaining = self.max_new_tokens - self.generated.len();
+        drafts.truncate(remaining.saturating_sub(1));
+        self.verify_drafts(target, drafts)
+    }
+
+    fn verify_drafts(
+        &mut self,
+        target: &mut impl VerifyTarget,
+        drafts: Vec<TokenId>,
+    ) -> Result<SpeculativeStepReport, SpeculationError> {
         let Some(pending) = self.pending else {
             return Ok(SpeculativeStepReport {
                 drafted: 0,
@@ -523,19 +555,26 @@ impl SpeculativeSession {
                 finish_reason: self.finish_reason,
             });
         };
-        let remaining = self.max_new_tokens - self.generated.len();
-        let drafts = drafter.propose(
-            &self.history,
-            self.draft_length.min(remaining.saturating_sub(1)),
-        );
         let mut input = Vec::with_capacity(drafts.len() + 1);
         input.push(pending);
         input.extend_from_slice(&drafts);
         let selections = target
             .verify_greedy(self.committed_rows, &input)
             .map_err(|message| SpeculationError::Target { message })?;
-        // Verification succeeded: only from here does session state change.
         let acceptance = accept_greedy(&drafts, &selections)?;
+        // The target commits the accepted rows and takes the correction as
+        // its pending token. If it refuses, this session changes nothing.
+        let correction =
+            *acceptance
+                .emitted
+                .last()
+                .ok_or_else(|| SpeculationError::ShapeMismatch {
+                    message: "acceptance emitted no selection".into(),
+                })?;
+        target
+            .commit_verified(&drafts[..acceptance.accepted_drafts], correction)
+            .map_err(|message| SpeculationError::Target { message })?;
+        // Verification and commit succeeded: only from here does session state change.
         self.committed_rows += acceptance.accepted_drafts + 1;
 
         let generated_before = self.generated.len();

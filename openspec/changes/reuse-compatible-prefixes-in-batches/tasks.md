@@ -44,3 +44,14 @@ Not ticked, with reasons:
 - 4.5: license, SBOM and provenance gates not run; no native library or generated artifact changed.
 - 4.6: targeted disable and rollback were not verified for this change.
 - 4.7: depends on the gates above passing; not updated.
+
+## Implementation status (engine slice: copy-on-bind prefix prefill, Reference CPU)
+
+Engine-level prefix reuse is implemented on the step API (`step_prefill_from_prefix`, `first_native_runtime/session_steps.rs`): the prefix's committed f32 rows are copied into stores the reusing session admits, and only the suffix runs (span prefill from the boundary). Sharing is opt-in by an explicit scope key (`begin_step_session_in_scope`); sessions without the same key never share. Tests on the real Qwen Component, Reference CPU: `prefix_reuse_matches_uncached_generation` (three boundary and span-length combinations, equal to the uncached tokens, and the prefix still equals its own uncached run afterwards), `prefix_reuse_is_refused_across_scopes`, `prefix_reuse_under_bf16_kv_is_a_safe_miss`, `bound_prefix_stores_are_released_when_the_reusing_session_finishes`.
+
+Not ticked, with reasons:
+- 3.2: the engine-level comparison is done, but the batch scheduler does not apply it. The serving loop still runs whole-prompt prefill for prefix-sharing requests, and no saved-prefill figure is reported from this path, so the "useful saved-prefill work is reported" half is not met.
+- 2.1, 2.3: unchanged. The prefix index does not yet produce scoped keys for the batch path.
+- 4.3: lease retirement while a slot is in flight is not covered by this slice.
+
+Pre-existing, found while testing and not changed here: after a session finishes, its graph intermediates (`edge.*`, `layerN.*` outputs) stay admitted under the session's KV-cache owner, so a finished session leaves about 60 live allocations on the tiny fixture, with or without prefix reuse. The bound prefix stores themselves are released.
