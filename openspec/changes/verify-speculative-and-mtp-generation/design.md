@@ -21,10 +21,13 @@ committed: t0 .. tn          drafts d1..dk (from a draft source)
 verify graph: tokens [tn, d1, ..., dk] at positions n .. n+k   (extend graph, k+1 rows)
 target selections:  s1 .. s(k+1)   (s_i = target's choice after position n+i-1)
 accept d1..dj while d_i == s_i; generated = d1..dj, s(j+1)
-commit KV rows n .. n+j (tn's row was already committed; rows for d1..dj)
+commit KV rows n .. n+j (the pending token tn and d1..dj: j + 1 rows)
+s(j+1) is the new pending token; its row is written and committed by the next step
 ```
 
-The extend graph writes KV for all `k + 1` positions in place; committing `j + 1` advances the committed count past `tn` and the accepted drafts only, so rows of rejected drafts are overwritten by the next step, never read (attention reads committed plus current rows). No copy or rollback is needed.
+The extend graph writes KV for all `k + 1` positions in place; committing `j + 1` advances the committed count past the pending token and the accepted drafts only, so rows of rejected drafts are overwritten by the next step, never read (attention reads committed plus current rows). The correction `s(j+1)` has no KV row yet: it was never fed through the model, so it cannot be committed in the step that selects it. No copy or rollback is needed.
+
+Commit rule (decided): the pending-token rule above is kept. The alternative, committing the correction in the step that produces it, is not realizable without an extra one-row pass per step, and it would commit a row the model has not computed, which breaks greedy identity. Measured on the toy target in `speculative_generation/tests.rs` (64 generated tokens, prompt of 6, `k` from 1 to 7): verify passes per generated token range from 0.266 to 0.531 depending on acceptance and draft length; the commit rule does not change the pass count, since each step is one pass whatever the committed bookkeeping.
 
 Greedy acceptance compares token ids. Stochastic acceptance uses the standard rejection rule (accept `d_i` with probability `min(1, p_target(d_i) / p_draft(d_i))`, otherwise sample from the normalized `max(0, p_target - p_draft)`); an n-gram draft is treated as a deterministic draft (`p_draft = 1` on its token). Stochastic acceptance needs the target's distribution per row on the Device; until `keep-sampling-on-device` provides it, stochastic requests run target-only.
 

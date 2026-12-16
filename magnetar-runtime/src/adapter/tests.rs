@@ -6,11 +6,11 @@
 use super::*;
 use crate::MemoryManagerConfig;
 
-fn digest() -> AdapterDigest {
+pub(crate) fn digest() -> AdapterDigest {
     AdapterDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap()
 }
 
-fn base() -> AdapterBaseModelCompatibility {
+pub(crate) fn base() -> AdapterBaseModelCompatibility {
     AdapterBaseModelCompatibility {
         model_name: ModelName::new("qwen").unwrap(),
         model_revision: ModelRevision::new("v1").unwrap(),
@@ -30,7 +30,7 @@ fn base() -> AdapterBaseModelCompatibility {
     }
 }
 
-fn artifact() -> AdapterArtifact {
+pub(crate) fn artifact() -> AdapterArtifact {
     AdapterArtifact {
         id: AdapterArtifactId::new(
             AdapterName::new("support-lora").unwrap(),

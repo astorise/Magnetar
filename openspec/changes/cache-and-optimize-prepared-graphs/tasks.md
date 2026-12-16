@@ -8,13 +8,13 @@
 
 - [ ] 2.1 Implement C02: Prepared plans SHALL be cached with graph, shape, dtype, layout, model, Provider, Device and version fingerprints, bounded storage and validation at every reuse.
 - [ ] 2.2 Add the positive conformance case: when a compatible request reuses a cached plan, verify the plan is reused only after its resources, trust generation and capacity assumptions are checked.
-- [ ] 2.3 Add the failure/isolation case: when a model, driver, allocation generation or resource lifetime changes, verify the entry is invalidated and preparation or a validated fallback occurs before submission.
+- [x] 2.3 Add the failure/isolation case: when a model, driver, allocation generation or resource lifetime changes, verify the entry is invalidated and preparation or a validated fallback occurs before submission.
 
 ## 3. C03 Validated graph optimization passes
 
 - [ ] 3.1 Implement C03: The graph pipeline SHALL type/layout-check propagation, constant folding, dead computation removal and qualified pattern fusion while preserving outputs, side effects, KV writes and portable Component authority.
 - [x] 3.2 Add the positive conformance case: when an optimized graph passes semantic validation, verify it produces equivalent logits and lifecycle effects through the existing PreparedExecutionPlan path.
-- [ ] 3.3 Add the failure/isolation case: when a pass removes a required KV write or changes aliasing, verify validation rejects the candidate and publishes no partial optimized graph.
+- [x] 3.3 Add the failure/isolation case: when a pass removes a required KV write or changes aliasing, verify validation rejects the candidate and publishes no partial optimized graph.
 
 ## 4. Qualification, rollout and documentation
 
@@ -25,3 +25,13 @@
 - [ ] 4.5 Check third-party licenses, SBOM, signatures/provenance and artifact reproducibility where native libraries or generated artifacts change.
 - [ ] 4.6 Verify targeted disable, safe fallback/Unsupported, pinned mode and generation rollback; document support limits, public architecture/API migration and measurements.
 - [ ] 4.7 Update the roadmap coverage/support matrix with evidence and actual maturity only after implementation gates pass; archive only completed scope.
+
+## Implementation status (this container)
+
+Ticked tasks (2.3, 3.2, 3.3) are implemented and verified by unit tests in `magnetar-graph` and `magnetar-runtime`. 2.3 is exercised with simulated model, registry, binding-generation and lifetime changes, not real Device or driver events. Still open, with reasons:
+
+- 1.1, 1.2, 1.3: reconciliation, owner-side thresholds and WIT review. No WIT change was made; the profile is the one recorded in design.md.
+- 2.1: the key covers the graph content (operators, attributes, descriptors: shape, dtype, layout), prompt length, Model Instance and mutation version, Provider and registry revision. Device is checked per binding on reuse but is not part of the key.
+- 2.2: reuse is checked against the registry bindings (Prepared Kernel, generation, Provider, Device). Trust generation and capacity (MemoryManager admission) are not re-checked on reuse.
+- 3.1: constant folding and dead computation removal exist as validated passes, but the production pipeline runs only the fusion passes. Component graphs have no constant-producing Operator, and dead removal needs roots the production path does not supply. Constant folding is not wired in.
+- 4.1 to 4.7: need the affected extension repositories, the other workspaces, the conformance harness, license/SBOM review, multi-platform runs and real-checkpoint campaigns on real hardware. None was available here.

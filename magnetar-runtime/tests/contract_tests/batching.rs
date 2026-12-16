@@ -1,13 +1,17 @@
 use magnetar_runtime::{
     BatchId, BatchMemoryEstimate, BatchObservationKind, BatchPhase, BatchSchedulingMode,
     BatchSlotId, BatchedOperationState, BatchingError, BatchingErrorCode, BatchingPolicy,
-    CancellationMetadata, GenerationMemoryEstimate, GenerationModelReference, GenerationParameters,
-    GenerationPriority, GenerationRequest, GenerationRequestId, GenerationTokenizerReference,
-    KvCacheId, MemoryAdmissionDecision, MemoryAllocationClass, MemoryManagerConfig,
-    MemoryPlacement, ModelArtifactId, ModelArtifactKind, ModelDigest, ModelName, ModelRevision,
-    Runtime, RuntimeConfig, SpecialToken, SpecialTokenKind, StopConditions, StreamingMode,
-    TokenIdRange, TokenizerArtifactId, TokenizerFamily, TokenizerId, TokenizerMetadata,
-    TokenizerRevision,
+    CancellationMetadata, ComputeDType, GenerationMemoryEstimate, GenerationModelReference,
+    GenerationParameters, GenerationPriority, GenerationRequest, GenerationRequestId,
+    GenerationTokenizerReference, KvCache, KvCacheCompatibility, KvCacheId, KvCacheLayoutMetadata,
+    KvCacheLifecycleState, KvCachePolicy, KvCacheScope, KvCacheSharingPolicy,
+    MemoryAdmissionDecision, MemoryAllocationClass, MemoryManagerConfig, MemoryPlacement,
+    MemoryPressureLevel, ModelArtifactId, ModelArtifactKind, ModelDigest, ModelName, ModelRevision,
+    PrefixCacheBackingKvCache, PrefixCacheCompatibility, PrefixCacheEntry, PrefixCacheEntryId,
+    PrefixCacheFingerprint, PrefixCacheLifecycleState, PrefixCacheLookupRequest,
+    PrefixCacheMatchKind, PrefixCachePolicy, PrefixCacheSharingPolicy, PrefixFingerprint, Runtime,
+    RuntimeConfig, SpecialToken, SpecialTokenKind, StopConditions, StreamingMode, TokenIdRange,
+    TokenizerArtifactId, TokenizerFamily, TokenizerId, TokenizerMetadata, TokenizerRevision,
 };
 
 fn model_reference(name: &str) -> GenerationModelReference {
@@ -299,4 +303,243 @@ fn scheduling_policy_limits_queue_and_reports_stable_errors() {
         .unwrap_err();
 
     assert_eq!(error.code(), BatchingErrorCode::QueueFull);
+}
+
+/// E07 positive case: a slot whose leading tokens are a validated Prefix Cache
+/// hit computes only the suffix in its prefill step. The avoided tokens are
+/// credited to the reuse ledger when that step is scheduled, and not again on
+/// later decode steps.
+#[test]
+fn prefix_reuse_prefill_computes_only_the_validated_suffix_and_reports_avoided_tokens() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let batch = runtime.create_continuous_batch(BatchingPolicy::default());
+    let request = generation_request("prefix-op-a", "batch-model", "batch-tokenizer");
+    let slot = runtime.admit_generation_to_batch(&batch, &request).unwrap();
+    let prompt_len = runtime
+        .batching()
+        .slot(&slot)
+        .unwrap()
+        .current_sequence_length;
+    assert_eq!(prompt_len, 3);
+
+    runtime
+        .batching_mut()
+        .apply_prefix_cache_hit(&slot, PrefixCacheEntryId::new("prefix-cache-7").unwrap(), 2)
+        .unwrap();
+
+    let prefill = runtime.schedule_batch_prefill(&batch, 8).unwrap();
+    assert_eq!(prefill.total_sequence_tokens, 1);
+    assert_eq!(prefill.avoided_prefill_tokens, 2);
+    assert_eq!(runtime.batching().prefix_reuse().hits_applied(), 1);
+    assert_eq!(
+        runtime.batching().prefix_reuse().avoided_prefill_tokens(),
+        2
+    );
+    assert_eq!(runtime.batching().prefix_reuse().denied_hits(), 0);
+
+    runtime
+        .batching_mut()
+        .transition_slot(&slot, BatchedOperationState::DecodePending)
+        .unwrap();
+    let decode = runtime.schedule_batch_decode(&batch, 8).unwrap();
+    assert_eq!(decode.total_sequence_tokens, 3);
+    assert_eq!(decode.avoided_prefill_tokens, 0);
+    assert_eq!(
+        runtime.batching().prefix_reuse().avoided_prefill_tokens(),
+        2
+    );
+}
+
+/// Without a hit, the prefill step computes the whole prompt and the savings
+/// ledger stays at zero.
+#[test]
+fn prefix_reuse_without_a_hit_schedules_full_prefill_and_no_savings() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let batch = runtime.create_continuous_batch(BatchingPolicy::default());
+    let request = generation_request("prefix-op-b", "batch-model", "batch-tokenizer");
+    let _slot = runtime.admit_generation_to_batch(&batch, &request).unwrap();
+
+    let prefill = runtime.schedule_batch_prefill(&batch, 8).unwrap();
+    assert_eq!(prefill.total_sequence_tokens, 3);
+    assert_eq!(prefill.avoided_prefill_tokens, 0);
+    assert_eq!(runtime.batching().prefix_reuse().hits_applied(), 0);
+    assert_eq!(
+        runtime.batching().prefix_reuse().avoided_prefill_tokens(),
+        0
+    );
+}
+
+/// Failure case: a hit whose boundary is empty or beyond the prompt, or that
+/// arrives under High memory pressure, is refused as a safe miss. The slot
+/// keeps no reuse state, the step runs a full prefill, and nothing is counted
+/// as saved.
+#[test]
+fn prefix_reuse_under_pressure_or_invalid_boundary_is_a_safe_miss() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let batch = runtime.create_continuous_batch(BatchingPolicy::default());
+    let request = generation_request("prefix-op-c", "batch-model", "batch-tokenizer");
+    let slot = runtime.admit_generation_to_batch(&batch, &request).unwrap();
+
+    let entry = || PrefixCacheEntryId::new("prefix-cache-8").unwrap();
+    assert_eq!(
+        runtime
+            .batching_mut()
+            .apply_prefix_cache_hit(&slot, entry(), 0),
+        Err(BatchingError::PrefixCacheReuseDenied)
+    );
+    assert_eq!(
+        runtime
+            .batching_mut()
+            .apply_prefix_cache_hit(&slot, entry(), 4),
+        Err(BatchingError::PrefixCacheReuseDenied)
+    );
+
+    runtime
+        .batching_mut()
+        .batch_mut(&batch)
+        .unwrap()
+        .memory_pressure = Some(MemoryPressureLevel::High);
+    assert_eq!(
+        runtime
+            .batching_mut()
+            .apply_prefix_cache_hit(&slot, entry(), 2),
+        Err(BatchingError::PrefixCacheReuseDenied)
+    );
+    assert_eq!(
+        runtime
+            .batching()
+            .slot(&slot)
+            .unwrap()
+            .prefix_reuse_boundary_tokens,
+        None
+    );
+
+    let prefill = runtime.schedule_batch_prefill(&batch, 8).unwrap();
+    assert_eq!(prefill.total_sequence_tokens, 3);
+    assert_eq!(prefill.avoided_prefill_tokens, 0);
+    let ledger = runtime.batching().prefix_reuse();
+    assert_eq!(ledger.denied_hits(), 3);
+    assert_eq!(ledger.hits_applied(), 0);
+    assert_eq!(ledger.avoided_prefill_tokens(), 0);
+}
+
+/// A sealed, Runtime-owned backing cache holding a three-token prefix, the
+/// shape `PrefixCacheManager::lookup` validates against.
+fn sealed_prefix_backing(runtime: &mut Runtime) -> KvCacheId {
+    let tokenizer = TokenizerId::new("batch-prefix-tokenizer").unwrap();
+    let mut cache = KvCache::new(
+        KvCacheId::new("temporary-cache-id").unwrap(),
+        KvCacheScope::RuntimeCache,
+        KvCacheCompatibility::new(model_reference("batch-prefix-model"), tokenizer.clone())
+            .with_prefix_fingerprint(PrefixFingerprint::from_tokens(
+                &[1, 2, 3],
+                "batch-prefix-model-r1",
+                &tokenizer,
+            )),
+        KvCacheLayoutMetadata::contiguous(2, 4, 8, 16, ComputeDType::Float16),
+    );
+    cache.policy = KvCachePolicy {
+        sharing: KvCacheSharingPolicy::AllowReadOnlySealed,
+        ..KvCachePolicy::default()
+    };
+    let id = runtime.create_kv_cache(cache).unwrap();
+    runtime.prefill_kv_cache_completed(&id, 3).unwrap();
+    runtime.seal_kv_cache(&id).unwrap();
+    id
+}
+
+fn batch_prefix_compatibility() -> PrefixCacheCompatibility {
+    PrefixCacheCompatibility::new(
+        model_reference("batch-prefix-model"),
+        TokenizerId::new("batch-prefix-tokenizer").unwrap(),
+    )
+}
+
+fn batch_prefix_lookup(tokens: &[u32]) -> PrefixCacheLookupRequest {
+    PrefixCacheLookupRequest {
+        fingerprint: PrefixCacheFingerprint::from_validated_tokens(
+            tokens,
+            "batch-prefix-model-r1",
+            &TokenizerId::new("batch-prefix-tokenizer").unwrap(),
+        ),
+        compatibility: batch_prefix_compatibility(),
+        requested_prefix_token_length: tokens.len() as u32,
+        session: None,
+        owner: Some("owner-a".into()),
+        tenant: None,
+        affinity: None,
+        allow_partial: false,
+    }
+}
+
+/// `2.2` lookup-to-batch conformance: the boundary the batch skips comes from
+/// a real `Runtime::lookup_prefix_cache` over a sealed, Runtime-owned backing
+/// cache, not from a hand-built id. Only that validated prefix is skipped, the
+/// backing cache stays owned and sealed, and a lookup miss skips nothing.
+#[test]
+fn lookup_validated_prefix_skips_only_that_prefix_and_keeps_backing_kv_owned() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let backing = sealed_prefix_backing(&mut runtime);
+    let entry_id = {
+        let mut entry = PrefixCacheEntry::new(
+            PrefixCacheEntryId::new("placeholder").unwrap(),
+            batch_prefix_lookup(&[1, 2, 3]).fingerprint,
+            batch_prefix_compatibility(),
+            PrefixCacheBackingKvCache::from_kv_cache(runtime.kv_cache(&backing).unwrap()),
+        );
+        entry.owner = Some("owner-a".into());
+        entry.sharing = PrefixCacheSharingPolicy::PrivateOnly;
+        entry.position_end_exclusive = 3;
+        runtime
+            .create_prefix_cache_entry(entry, &PrefixCachePolicy::default())
+            .unwrap()
+    };
+
+    // The request's prompt is [1, 2, 3, 4]: the first three tokens are the
+    // validated prefix and the fourth is the only token to compute.
+    let mut request = generation_request("prefix-lookup-op", "batch-model", "batch-tokenizer");
+    request.input_token_ids = vec![1, 2, 3, 4];
+    request.prompt_token_count = 4;
+    let batch = runtime.create_continuous_batch(BatchingPolicy::default());
+    let slot = runtime.admit_generation_to_batch(&batch, &request).unwrap();
+
+    // A miss for a different prefix must not skip any prefill.
+    let miss = runtime.lookup_prefix_cache(&batch_prefix_lookup(&[1, 2, 9]));
+    assert_eq!(miss.kind, PrefixCacheMatchKind::Miss);
+    assert!(miss.entry.is_none());
+
+    let hit = runtime.lookup_prefix_cache(&batch_prefix_lookup(&[1, 2, 3]));
+    assert_eq!(hit.kind, PrefixCacheMatchKind::ExactPrefixHit);
+    assert_eq!(hit.entry.as_ref(), Some(&entry_id));
+    let boundary = hit.reusable_prefix_token_length as usize;
+    assert_eq!(boundary, 3);
+    runtime
+        .batching_mut()
+        .apply_prefix_cache_hit(&slot, entry_id.clone(), boundary)
+        .unwrap();
+
+    let prefill = runtime.schedule_batch_prefill(&batch, 8).unwrap();
+    assert_eq!(prefill.total_sequence_tokens, 1);
+    assert_eq!(prefill.avoided_prefill_tokens, 3);
+    assert_eq!(runtime.batching().prefix_reuse().hits_applied(), 1);
+    assert_eq!(runtime.batching().prefix_reuse().denied_hits(), 0);
+    assert_eq!(
+        runtime.batching().prefix_reuse().avoided_prefill_tokens(),
+        3
+    );
+
+    // Ownership: the slot references the entry, the backing cache is still
+    // Runtime-owned and sealed, and the entry is still reusable.
+    assert_eq!(
+        runtime.batching().slot(&slot).unwrap().prefix_cache_entry,
+        Some(entry_id.clone())
+    );
+    assert_eq!(
+        runtime.kv_cache(&backing).unwrap().lifecycle,
+        KvCacheLifecycleState::Sealed
+    );
+    assert_eq!(
+        runtime.prefix_cache_entry(&entry_id).unwrap().lifecycle,
+        PrefixCacheLifecycleState::Ready
+    );
 }
