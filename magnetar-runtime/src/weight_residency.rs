@@ -410,17 +410,22 @@ enum Slot {
         fence: CompletionTokenId,
         io: Option<bool>,
     },
+    /// `fences` are the consumer fences of every lease released so far for
+    /// this generation; they carry through to RECLAIM.
     Ready {
         generation: u64,
+        fences: BTreeSet<CompletionTokenId>,
     },
     Leased {
         generation: u64,
         leases: BTreeSet<u64>,
         retiring: bool,
+        fences: BTreeSet<CompletionTokenId>,
     },
-    /// Quarantined or retired. Memory is reusable only once `fence` completed.
+    /// Quarantined or retired. Memory is reusable only once every fence in
+    /// `fences` has completed.
     Reclaim {
-        fence: Option<CompletionTokenId>,
+        fences: BTreeSet<CompletionTokenId>,
     },
 }
 
@@ -530,7 +535,7 @@ impl StagedBuffer {
     pub fn generation(&self) -> Option<u64> {
         match self.slot {
             Slot::Inflight { generation, .. }
-            | Slot::Ready { generation }
+            | Slot::Ready { generation, .. }
             | Slot::Leased { generation, .. } => Some(generation),
             Slot::Empty | Slot::Reclaim { .. } => None,
         }
@@ -615,13 +620,18 @@ impl StagedBuffer {
         let fence_done = completed.contains(&fence);
         match io {
             Some(true) if fence_done => {
-                self.slot = Slot::Ready { generation };
+                self.slot = Slot::Ready {
+                    generation,
+                    fences: BTreeSet::new(),
+                };
             }
             Some(false) if fence_done => {
                 self.slot = Slot::Empty;
             }
             Some(false) => {
-                self.slot = Slot::Reclaim { fence: Some(fence) };
+                self.slot = Slot::Reclaim {
+                    fences: BTreeSet::from([fence]),
+                };
             }
             _ => {}
         }
@@ -633,6 +643,7 @@ impl StagedBuffer {
         match &mut self.slot {
             Slot::Ready {
                 generation: current,
+                fences,
             } => {
                 if *current != generation {
                     return Err(BufferError::StaleGeneration {
@@ -640,6 +651,7 @@ impl StagedBuffer {
                         current: *current,
                     });
                 }
+                let fences = std::mem::take(fences);
                 self.next_serial += 1;
                 let serial = self.next_serial;
                 let mut leases = BTreeSet::new();
@@ -648,6 +660,7 @@ impl StagedBuffer {
                     generation,
                     leases,
                     retiring: false,
+                    fences,
                 };
                 Ok(BufferLease {
                     buffer: self.id,
@@ -659,6 +672,7 @@ impl StagedBuffer {
                 generation: current,
                 leases,
                 retiring,
+                ..
             } => {
                 if *current != generation {
                     return Err(BufferError::StaleGeneration {
@@ -682,8 +696,10 @@ impl StagedBuffer {
         }
     }
 
-    /// Releases a lease. When the last lease of a retiring generation goes,
-    /// the buffer waits on `consumer_fence` before it can be reclaimed.
+    /// Releases a lease. `consumer_fence`, when given, is retained with every
+    /// other consumer fence of this generation: the buffer cannot be reclaimed
+    /// until all of them have completed, whether or not the generation is
+    /// retiring and whether the buffer returns to READY or not.
     pub fn release(
         &mut self,
         lease: BufferLease,
@@ -696,6 +712,7 @@ impl StagedBuffer {
             generation,
             leases,
             retiring,
+            fences,
         } = &mut self.slot
         else {
             return Err(BufferError::UnknownLease);
@@ -703,14 +720,17 @@ impl StagedBuffer {
         if *generation != lease.generation || !leases.remove(&lease.serial) {
             return Err(BufferError::UnknownLease);
         }
+        if let Some(fence) = consumer_fence {
+            fences.insert(fence);
+        }
         if leases.is_empty() {
+            let fences = std::mem::take(fences);
             self.slot = if *retiring {
-                Slot::Reclaim {
-                    fence: consumer_fence,
-                }
+                Slot::Reclaim { fences }
             } else {
                 Slot::Ready {
                     generation: lease.generation,
+                    fences,
                 }
             };
         }
@@ -722,8 +742,9 @@ impl StagedBuffer {
     pub fn retire(&mut self) -> Result<BufferState, BufferError> {
         let from = self.state();
         match &mut self.slot {
-            Slot::Ready { .. } => {
-                self.slot = Slot::Reclaim { fence: None };
+            Slot::Ready { fences, .. } => {
+                let fences = std::mem::take(fences);
+                self.slot = Slot::Reclaim { fences };
             }
             Slot::Leased { retiring, .. } => *retiring = true,
             _ => {
@@ -736,18 +757,17 @@ impl StagedBuffer {
         Ok(self.state())
     }
 
-    /// Returns the buffer to EMPTY once any quarantine fence has completed.
+    /// Returns the buffer to EMPTY once every quarantine fence has completed.
     pub fn try_reclaim(
         &mut self,
         completed: &BTreeSet<CompletionTokenId>,
     ) -> Result<BufferState, BufferError> {
         let from = self.state();
-        match self.slot {
-            Slot::Reclaim { fence: None } => self.slot = Slot::Empty,
-            Slot::Reclaim { fence: Some(fence) } if completed.contains(&fence) => {
+        match &self.slot {
+            Slot::Reclaim { fences } if fences.is_subset(completed) => {
                 self.slot = Slot::Empty;
             }
-            Slot::Reclaim { fence: Some(_) } => {}
+            Slot::Reclaim { .. } => {}
             _ => {
                 return Err(BufferError::InvalidTransition {
                     from,

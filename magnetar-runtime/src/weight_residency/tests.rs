@@ -592,8 +592,13 @@ fn buffer_walks_empty_inflight_ready_leased_reclaim() {
         BufferState::Ready
     );
 
+    // The consumer fence of the released lease still gates reclaim.
     assert_eq!(buffer.retire().unwrap(), BufferState::Reclaim);
-    assert_eq!(buffer.try_reclaim(&done(&[])).unwrap(), BufferState::Empty);
+    assert_eq!(
+        buffer.try_reclaim(&done(&[])).unwrap(),
+        BufferState::Reclaim
+    );
+    assert_eq!(buffer.try_reclaim(&done(&[2])).unwrap(), BufferState::Empty);
 }
 
 #[test]
@@ -1123,4 +1128,111 @@ fn plan_generations_advance_and_disabled_plans_are_not_produced() {
         [(ResidencyTier::Ram, 1)],
     );
     assert_eq!(disabled.plan(), Err(ResidencyError::Disabled));
+}
+
+// ---------------------------------------------------------------------------
+// D05: every consumer fence gates reclaim, not only the last release's
+// ---------------------------------------------------------------------------
+
+/// Brings a buffer to READY for generation 1 and returns it.
+fn ready_buffer(id: u64) -> StagedBuffer {
+    let mut buffer = StagedBuffer::new(id, 64).unwrap();
+    buffer.begin_load(1, tok(1)).unwrap();
+    buffer
+        .complete_io(LoadOutcome::Finished { validated: true })
+        .unwrap();
+    buffer.settle(&done(&[1]));
+    buffer
+}
+
+#[test]
+fn reclaim_needs_every_consumer_fence_of_two_leases() {
+    let mut buffer = ready_buffer(1);
+    let first = buffer.lease(1).unwrap();
+    let second = buffer.lease(1).unwrap();
+    assert_eq!(buffer.retire().unwrap(), BufferState::Leased);
+    assert_eq!(
+        buffer.release(first, Some(tok(10))).unwrap(),
+        BufferState::Leased
+    );
+    assert_eq!(
+        buffer.release(second, Some(tok(11))).unwrap(),
+        BufferState::Reclaim
+    );
+
+    // Only B completed: A still reads the buffer, so the slot stays quarantined.
+    assert_eq!(
+        buffer.try_reclaim(&done(&[11])).unwrap(),
+        BufferState::Reclaim
+    );
+    assert!(buffer.begin_load(2, tok(50)).is_err());
+    // A completing as well releases the slot for the next generation.
+    assert_eq!(
+        buffer.try_reclaim(&done(&[10, 11])).unwrap(),
+        BufferState::Empty
+    );
+    assert_eq!(buffer.begin_load(2, tok(50)), Ok(()));
+}
+
+#[test]
+fn a_fenceless_last_release_does_not_drop_an_earlier_consumer_fence() {
+    let mut buffer = ready_buffer(1);
+    let first = buffer.lease(1).unwrap();
+    let second = buffer.lease(1).unwrap();
+    buffer.retire().unwrap();
+    buffer.release(first, Some(tok(20))).unwrap();
+    assert_eq!(buffer.release(second, None).unwrap(), BufferState::Reclaim);
+
+    assert_eq!(
+        buffer.try_reclaim(&done(&[])).unwrap(),
+        BufferState::Reclaim
+    );
+    assert_eq!(
+        buffer.try_reclaim(&done(&[20])).unwrap(),
+        BufferState::Empty
+    );
+}
+
+#[test]
+fn release_to_ready_keeps_the_consumer_fence_through_retirement() {
+    let mut buffer = ready_buffer(1);
+    let lease = buffer.lease(1).unwrap();
+    assert_eq!(
+        buffer.release(lease, Some(tok(30))).unwrap(),
+        BufferState::Ready
+    );
+
+    assert_eq!(buffer.retire().unwrap(), BufferState::Reclaim);
+    assert_eq!(
+        buffer.try_reclaim(&done(&[])).unwrap(),
+        BufferState::Reclaim
+    );
+    assert_eq!(
+        buffer.try_reclaim(&done(&[30])).unwrap(),
+        BufferState::Empty
+    );
+}
+
+#[test]
+fn fences_from_a_ready_round_trip_gate_the_retiring_lease_too() {
+    let mut buffer = ready_buffer(1);
+    let first = buffer.lease(1).unwrap();
+    buffer.release(first, Some(tok(40))).unwrap();
+    assert_eq!(buffer.state(), BufferState::Ready);
+
+    let second = buffer.lease(1).unwrap();
+    buffer.retire().unwrap();
+    assert_eq!(
+        buffer.release(second, Some(tok(41))).unwrap(),
+        BufferState::Reclaim
+    );
+
+    assert_eq!(
+        buffer.try_reclaim(&done(&[41])).unwrap(),
+        BufferState::Reclaim
+    );
+    assert_eq!(
+        buffer.try_reclaim(&done(&[40, 41])).unwrap(),
+        BufferState::Empty
+    );
 }
