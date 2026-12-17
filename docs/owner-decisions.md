@@ -305,6 +305,20 @@ signature. An Ed25519 signature (64 bytes) lives in that blob and is verified by
 the field as the signature itself. Consequence: the verifier must resolve the blob by digest
 and refuse when it is missing, wrong-sized or fails verification (fail closed, D1).
 
+**I4 QoS profiles (serve-continuous-batches-with-qos 5.1).** Two profiles, expressed in
+planning steps first and in wall-clock time only once measured on real hardware:
+- `interactive` (default for sessions that stream): highest priority class, prefill split
+  into chunks so that a decoding session emits one token per step beside a long prefill,
+  and a time-to-first-token target counted in steps (`ceil(prompt / chunk)` plus queueing).
+- `batch` (sessions that do not stream): lower priority class, larger chunks, may be
+  deferred under memory pressure, and never starves: priority aging raises it after a
+  bounded number of steps.
+Both profiles share the same admission rule: a session is admitted only if its full KV fits
+the budget (no partial KV is published), and an unsegmentable prompt is never prefilled in
+part. Wall-clock TTFT/TPOT targets are not set here: they need a measured campaign
+(task 6.4) and stay a qualification criterion, not a number. The default profile is
+`interactive`, so existing behaviour does not change.
+
 ## What this unblocks
 
 - Ready to implement in this repository: B1/B2 qualification harness, H1, the Track A
