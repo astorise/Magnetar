@@ -471,3 +471,45 @@ fn kv_and_prefix_compatibility_share_one_adapter_scope() {
         }
     }
 }
+
+#[test]
+fn bounded_prefix_index_evicts_the_lru_entry_and_releases_its_memory() {
+    let mut runtime = Runtime::initialize(RuntimeConfig {
+        memory: MemoryManagerConfig {
+            max_runtime_bytes: Some(4096),
+            ..MemoryManagerConfig::default()
+        },
+        ..RuntimeConfig::default()
+    });
+    runtime.set_prefix_cache_max_entries(Some(std::num::NonZeroUsize::new(1).unwrap()));
+    let kv = create_backing(&mut runtime);
+    let mut first = prefix_entry(&runtime, &kv);
+    first.last_used_at_millis = 1;
+    let first_id = runtime
+        .create_prefix_cache_entry(first, &PrefixCachePolicy::default())
+        .unwrap();
+    let first_allocation = runtime.allocate_prefix_cache_memory(&first_id).unwrap();
+
+    let mut second = prefix_entry(&runtime, &kv);
+    second.fingerprint = fingerprint(&[1, 2]);
+    second.prefix_token_length = 2;
+    second.last_used_at_millis = 2;
+    let second_id = runtime
+        .create_prefix_cache_entry(second, &PrefixCachePolicy::default())
+        .unwrap();
+
+    assert_eq!(
+        runtime.prefix_cache_entry(&first_id).unwrap().lifecycle,
+        PrefixCacheLifecycleState::Evicted
+    );
+    assert_eq!(
+        runtime.prefix_cache_entry(&second_id).unwrap().lifecycle,
+        PrefixCacheLifecycleState::Ready
+    );
+    let released = runtime
+        .memory()
+        .allocations()
+        .find(|item| item.id == first_allocation)
+        .unwrap();
+    assert_eq!(released.state, MemoryAllocationState::Released);
+}

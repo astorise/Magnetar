@@ -1,6 +1,7 @@
 //! Prefix cache entries and their memory on the Runtime.
 
 use super::*;
+use std::num::NonZeroUsize;
 
 impl Runtime {
     pub fn create_prefix_cache_entry(
@@ -8,7 +9,19 @@ impl Runtime {
         entry: PrefixCacheEntry,
         policy: &PrefixCachePolicy,
     ) -> Result<PrefixCacheEntryId, PrefixCacheError> {
-        self.prefix_caches.create(entry, policy)
+        let (id, evicted) = self.prefix_caches.create_with_evictions(entry, policy)?;
+        // Entries evicted to stay within the index bound give back their memory.
+        for victim in &evicted {
+            self.release_prefix_cache_memory(victim)?;
+        }
+        Ok(id)
+    }
+
+    /// Bounds the Runtime's prefix index to `max_entries` live entries; past
+    /// the bound, the least recently used reusable entry is evicted and its
+    /// memory released (see [`PrefixCacheManager::create_with_evictions`]).
+    pub fn set_prefix_cache_max_entries(&mut self, max_entries: Option<NonZeroUsize>) {
+        self.prefix_caches.set_max_entries(max_entries);
     }
 
     pub fn allocate_prefix_cache_memory(

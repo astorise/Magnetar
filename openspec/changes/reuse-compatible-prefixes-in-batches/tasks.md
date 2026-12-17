@@ -78,3 +78,24 @@ Not done, with reasons:
 - `batching.rs` is not changed. The serving loop (`serving_loop.rs`) is the batch path here; the batch contract types are not consumed.
 - `first_native_runtime/reuse.rs` gained two `pub(crate)` methods (`serving_prefix_boundary`, `bind_serving_prefix`), because the prefix registry is private to that module. `recurrent_state.rs` is unchanged.
 - 4.x: no qualification across workspaces, no real-checkpoint or hardware campaign, and lease retirement under cancellation is not exercised on this path.
+
+## Implementation status (versioned compatibility fingerprint and bounded index, Reference CPU, Rust only)
+
+Scope: the Runtime prefix index (`prefix_cache.rs`, `runtime/prefix.rs`, tests in `prefix_cache/tests.rs` and `tests/contract_tests/prefix_cache.rs`). No new dependency, no WIT change, no change to the production reuse path.
+
+Added:
+- Versioned compatibility fingerprint (D07). `PrefixCacheFingerprint::from_compatibility` hashes the tokens with a canonical, length-prefixed header: fingerprint version (2), model, model revision, tokenizer, tokenizer revision, template, position encoding, attention implementation, KV dtype (absent means `f32`), adapter set (absent means empty), and the sharing scope. The legacy token-only fingerprint keeps version 1. Fingerprints of different versions never match, on lookup or on an explicit identity (`PrefixFingerprintMismatch`).
+- Fail-closed declaration: `PrefixFingerprintIncomplete` when the model, tokenizer or template revision, the template, position, or attention field is absent or empty, or the scope is empty. Absent adapter and absent `f32` are declared defaults, as in `validate_reuse`.
+- Explicit identity reuse (`validate_reuse`) must carry the same fingerprint unless partial reuse was requested, so tokens cannot be swapped under an identity.
+- Sharing is closed for anonymous identities: an absent owner, tenant or session never matches another absent one. Before this change, two anonymous requests shared a `PrivateOnly` entry.
+- Lookup counters (`PrefixCacheStats`): lookups, exact hits, partial hits, misses, safe misses, capacity evictions. Counters move on `lookup` only, not on `validate_reuse`. They count lookups, not prefill savings.
+- Bounded index: `with_max_entries` / `set_max_entries` (`NonZeroUsize`) and `Runtime::set_prefix_cache_max_entries`. Creating past the bound drops terminal entries, then evicts the least recently used `Ready`, `Sealed` or `Stale` entry. `Active` entries are never evicted; when none is evictable, creation fails with `PrefixMemoryPressure`. The runtime releases the memory of entries evicted this way.
+- A lookup returns the first usable entry with the same fingerprint, not the first refused one.
+
+Verified: 15 unit tests in `prefix_cache/tests.rs`, 1 runtime contract test (`bounded_prefix_index_evicts_the_lru_entry_and_releases_its_memory`), all passing. Twelve mutations (dtype, scope, empty scope, anonymous owner, explicit version and fingerprint check, exact-hit counter, bound ignored, eviction memory release, usable preference, LRU order, template required, version constant) each made a targeted test fail; each source file was restored and verified with `cmp`. The existing Qwen greedy identity tests (`greedy_tokens_are_identical_with_and_without_reuse_and_speculation_on_f32`, `greedy_tokens_are_identical_under_bf16_and_q8_0_kv`, `prefix_reuse_matches_uncached_generation`) are unchanged and pass.
+
+Not ticked, with reasons:
+- 2.1: the versioned fingerprint and its fail-closed checks exist in the Runtime index, but two parts are open. (a) The production reuse path (`first_native_runtime/reuse.rs`, `sharing_key`) still keys on the scope and the adapter text plus an exact token prefix, not on this fingerprint. The model and tokenizer identity there is implicit, one store per loaded model. (b) The Radix/Trie benchmark is not done: the index is a `BTreeMap` scanned by fingerprint, and no alternative was measured.
+- The index `PrefixCachePolicy::default` keeps `enabled: true`, but nothing in the production path creates index entries. The production gate is `GenerationParameters::prefix_scope`, which defaults to `None`, so reuse stays off by default.
+- Time is not measured anywhere in this slice. Avoided prefill is counted in rows by the batch path (3.1), not here.
+- 4.x: no real-checkpoint or hardware campaign; no cross-workspace qualification beyond `cargo test --workspace` on this worktree; lease retirement under cancellation not exercised.
