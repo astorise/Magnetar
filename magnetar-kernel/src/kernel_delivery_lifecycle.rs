@@ -10,6 +10,10 @@ use std::{error::Error, fmt};
 
 use crate::kernel_artifact_ingestion::{IngestionDecisionKind, IngestionState};
 use crate::kernel_artifact_source::KernelBundleIdentity;
+use crate::kernel_execution_trust::{
+    KernelExecutionPolicy, KernelTrustDecision, PreparationRefusal, PreparationRequest,
+    preparation_eligibility,
+};
 
 /// Stages in delivery order. The three ingestion outcomes are distinct stages,
 /// and `Quarantined` and `Rejected` are terminal.
@@ -155,6 +159,13 @@ pub enum KernelLifecycleError {
         from: KernelDeliveryStage,
         to: KernelDeliveryStage,
     },
+    /// `Prepared` is reached only through [`KernelDeliveryRecord::advance_prepared`],
+    /// which checks trust, permission, qualification and target first.
+    PreparationNotChecked,
+    /// Preparation was checked and refused. The stage did not move.
+    PreparationRefused(PreparationRefusal),
+    /// The request names another Provider than the one this record tracks.
+    ProviderMismatch { record: String, request: String },
 }
 
 impl fmt::Display for KernelLifecycleError {
@@ -177,6 +188,17 @@ impl fmt::Display for KernelLifecycleError {
                 "kernel delivery cannot move from {} to {}",
                 from.id(),
                 to.id()
+            ),
+            Self::PreparationNotChecked => write!(
+                f,
+                "kernel delivery reaches prepared only after trust and permission checks"
+            ),
+            Self::PreparationRefused(refusal) => {
+                write!(f, "kernel delivery refused preparation: {refusal}")
+            }
+            Self::ProviderMismatch { record, request } => write!(
+                f,
+                "kernel delivery for provider {record} cannot be prepared by {request}"
             ),
         }
     }
@@ -227,8 +249,48 @@ impl KernelDeliveryRecord {
 
     /// Moves to `to` when `authority` owns that transition. A later stage
     /// that skips one on the main path is refused, and the error names the
-    /// missing stage.
+    /// missing stage. `Prepared` is refused here: it needs
+    /// [`Self::advance_prepared`].
     pub fn advance(
+        &mut self,
+        to: KernelDeliveryStage,
+        authority: KernelStageAuthority,
+    ) -> Result<(), KernelLifecycleError> {
+        if to == KernelDeliveryStage::Prepared && required_authority(self.stage, to).is_some() {
+            return Err(KernelLifecycleError::PreparationNotChecked);
+        }
+        self.move_to(to, authority)
+    }
+
+    /// Moves a qualified bundle to `Prepared` under the Provider's authority,
+    /// only when [`preparation_eligibility`] passes: trusted, permitted for
+    /// this Provider and format, qualified, target compatible, not revoked.
+    /// A refusal leaves the stage unchanged.
+    pub fn advance_prepared(
+        &mut self,
+        trust: &KernelTrustDecision,
+        policy: &KernelExecutionPolicy,
+        request: &PreparationRequest<'_>,
+    ) -> Result<(), KernelLifecycleError> {
+        if request.provider != self.provider {
+            return Err(KernelLifecycleError::ProviderMismatch {
+                record: self.provider.clone(),
+                request: request.provider.to_owned(),
+            });
+        }
+        let from = self.stage;
+        if required_authority(from, KernelDeliveryStage::Prepared).is_none() {
+            return Err(refusal_for(from, KernelDeliveryStage::Prepared));
+        }
+        preparation_eligibility(trust, policy, request)
+            .map_err(KernelLifecycleError::PreparationRefused)?;
+        self.move_to(
+            KernelDeliveryStage::Prepared,
+            KernelStageAuthority::Provider,
+        )
+    }
+
+    fn move_to(
         &mut self,
         to: KernelDeliveryStage,
         authority: KernelStageAuthority,
