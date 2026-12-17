@@ -1,5 +1,5 @@
 use super::*;
-use crate::kv_page_pool::{KvForkScope, KvPagePool};
+use crate::kv_page_pool::{KvForkScope, KvPagePool, KvPoolPressure};
 use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, MemoryManagerConfig};
 
 /// Creates a contiguous F32 cache of `capacity` tokens, optionally bound to
@@ -654,4 +654,306 @@ fn adapter_identity_scopes_kv_reuse_to_its_adapter_set() {
     assert_eq!(manager.caches().count(), caches_before);
     assert_eq!(manager.page_pool_stats().live_pages, live_before);
     assert_eq!(manager.page_pool_stats().shared_pages, 0);
+}
+
+/// Creates a session-bound cache owned by `owner`, sharing allowed.
+fn session_cache(manager: &mut KvCacheManager, owner: &KvTenantId, session: &str) -> KvCacheId {
+    let layout = KvCacheLayoutMetadata::contiguous(1, 1, 1, 64, ComputeDType::Float32);
+    let cache = KvCache::new(
+        KvCacheId::new("unissued").expect("placeholder id is valid"),
+        KvCacheScope::Session,
+        compatibility(instance_model("kv-model-a")),
+        layout,
+    )
+    .with_policy(sharing_policy())
+    .with_session(InferenceSessionId::new(session).expect("session id is valid"));
+    manager
+        .create_for_tenant(owner, cache)
+        .expect("session cache is admitted")
+}
+
+#[test]
+fn refused_append_then_release_behind_an_open_read_leaks_no_page() {
+    let mut manager = bounded(2, 4);
+    let owner = tenant("tenant-a");
+    let model = instance_model("kv-model-a");
+    let source = tenant_cache(&mut manager, &owner, model.clone(), sharing_policy());
+    manager.prefill_completed(&source, 3).unwrap();
+    let child = manager
+        .fork_prefix(&owner, &source, &compatibility(model), KvForkScope::Full)
+        .unwrap();
+
+    // Two pages are free. Four more tokens need a copy of the shared tail
+    // and two new pages, so the commit is refused and changes nothing.
+    let before = manager.page_pool_stats();
+    let child_before = manager.cache(&child).unwrap().clone();
+    assert_eq!(
+        manager.decode_append(&child, 4),
+        Err(KvCacheError::CacheMemoryPressure)
+    );
+    assert_eq!(manager.page_pool_stats(), before);
+    assert_eq!(manager.cache(&child).unwrap(), &child_before);
+
+    // An attention read pins both pages, then both caches are released.
+    let fence = manager.begin_read(&owner, &source).unwrap();
+    manager.release_for_tenant(&owner, &source).unwrap();
+    manager.release_for_tenant(&owner, &child).unwrap();
+    let stats = manager.page_pool_stats();
+    assert_eq!(stats.live_pages, 0);
+    assert_eq!(stats.pending_recycle_pages, 2);
+    assert_eq!(stats.free_pages, 2);
+
+    // A new cache needs three pages: two free, two pending recycle. It waits.
+    let waiting = tenant_cache(
+        &mut manager,
+        &owner,
+        instance_model("kv-model-b"),
+        KvCachePolicy::default(),
+    );
+    assert_eq!(
+        manager.prefill_completed(&waiting, 5),
+        Err(KvCacheError::CacheMemoryPressure)
+    );
+    assert_eq!(
+        manager.cache(&waiting).unwrap().lifecycle,
+        KvCacheLifecycleState::Empty
+    );
+    assert_eq!(manager.page_metadata(&waiting).unwrap().page_count, 0);
+    assert_eq!(manager.page_pool_stats().pending_recycle_pages, 2);
+
+    // Completing the read returns both pinned pages; nothing is left behind.
+    manager.complete_read(&owner, fence).unwrap();
+    let stats = manager.page_pool_stats();
+    assert_eq!(stats.free_pages, 4);
+    assert_eq!(stats.pending_recycle_pages, 0);
+    manager.prefill_completed(&waiting, 5).unwrap();
+    manager.release_for_tenant(&owner, &waiting).unwrap();
+    manager.forget_released(&source).unwrap();
+    manager.forget_released(&child).unwrap();
+    manager.forget_released(&waiting).unwrap();
+    let stats = manager.page_pool_stats();
+    assert_eq!(stats.free_pages, 4);
+    assert_eq!(stats.live_pages, 0);
+    assert_eq!(stats.pending_recycle_pages, 0);
+}
+
+#[test]
+fn exhausted_ledger_still_forks_but_refuses_a_truncate_that_needs_a_copy() {
+    let mut manager = bounded(2, 2);
+    let owner = tenant("tenant-a");
+    let model = instance_model("kv-model-a");
+    let source = tenant_cache(&mut manager, &owner, model.clone(), sharing_policy());
+    manager.prefill_completed(&source, 3).unwrap();
+    assert_eq!(
+        manager.page_pool_stats().pressure,
+        KvPoolPressure::Exhausted
+    );
+
+    // A fork admits no page, so it succeeds on an exhausted ledger.
+    let child = manager
+        .fork_prefix(&owner, &source, &compatibility(model), KvForkScope::Full)
+        .unwrap();
+    let before = manager.page_pool_stats();
+    // Keeping one token leaves a shared partial tail, which needs a copy page.
+    assert_eq!(
+        manager.truncate(&owner, &child, 2),
+        Err(KvCacheError::CacheMemoryPressure)
+    );
+    assert_eq!(manager.page_pool_stats(), before);
+    assert_eq!(
+        manager.cache(&child).unwrap().layout.current_token_length,
+        3
+    );
+    assert_eq!(manager.page_metadata(&child).unwrap().page_count, 2);
+
+    // Once the source is released the tail is no longer shared and the
+    // truncate needs no copy.
+    manager.release_for_tenant(&owner, &source).unwrap();
+    manager.truncate(&owner, &child, 2).unwrap();
+    assert_eq!(
+        manager.cache(&child).unwrap().layout.current_token_length,
+        1
+    );
+    assert_eq!(manager.page_metadata(&child).unwrap().page_count, 1);
+}
+
+#[test]
+fn terminal_caches_refuse_fork_truncate_commit_and_reads_without_state_change() {
+    let mut manager = bounded(2, 16);
+    let owner = tenant("tenant-a");
+    let model = instance_model("kv-model-a");
+    let compat = compatibility(model.clone());
+    let released = tenant_cache(&mut manager, &owner, model.clone(), sharing_policy());
+    manager.prefill_completed(&released, 4).unwrap();
+    manager.release(&released).unwrap();
+    let evicted = tenant_cache(&mut manager, &owner, model.clone(), sharing_policy());
+    manager.prefill_completed(&evicted, 4).unwrap();
+    manager.evict(&evicted).unwrap();
+    let invalid = tenant_cache(&mut manager, &owner, model, sharing_policy());
+    manager.prefill_completed(&invalid, 4).unwrap();
+    manager.invalidate(&invalid).unwrap();
+
+    let stats = manager.page_pool_stats();
+    let records = manager.caches().count();
+    for (id, error) in [
+        (&released, KvCacheError::CacheReleased),
+        (&evicted, KvCacheError::CacheEvicted),
+        (&invalid, KvCacheError::CacheInvalid),
+    ] {
+        assert_eq!(
+            manager.validate_reuse_for_tenant(&owner, id, &compat, None),
+            Err(error.clone())
+        );
+        assert_eq!(
+            manager.fork_prefix(&owner, id, &compat, KvForkScope::SealedPrefix),
+            Err(error.clone())
+        );
+        assert_eq!(manager.truncate(&owner, id, 1), Err(error));
+        assert!(manager.decode_append(id, 1).is_err());
+        assert!(manager.begin_read(&owner, id).is_err());
+    }
+    assert_eq!(manager.page_pool_stats(), stats);
+    assert_eq!(manager.caches().count(), records);
+    assert_eq!(manager.page_pool().open_fences(), 0);
+}
+
+#[test]
+fn invalidate_cannot_rewrite_a_released_cache_and_its_record_can_still_be_forgotten() {
+    let mut manager = bounded(2, 8);
+    let owner = tenant("tenant-a");
+    let id = tenant_cache(
+        &mut manager,
+        &owner,
+        instance_model("kv-model-a"),
+        KvCachePolicy::default(),
+    );
+    manager.prefill_completed(&id, 2).unwrap();
+    manager.release(&id).unwrap();
+
+    assert_eq!(manager.invalidate(&id), Err(KvCacheError::CacheInvalid));
+    assert_eq!(
+        manager.cache(&id).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    manager.forget_released(&id).unwrap();
+    assert_eq!(manager.caches().count(), 0);
+}
+
+#[test]
+fn a_completed_or_foreign_read_fence_cannot_be_completed_again() {
+    let mut first = bounded(2, 8);
+    let owner = tenant("tenant-a");
+    let model = instance_model("kv-model-a");
+    let id = tenant_cache(&mut first, &owner, model.clone(), KvCachePolicy::default());
+    first.prefill_completed(&id, 2).unwrap();
+    let fence = first.begin_read(&owner, &id).unwrap();
+    let stale = fence.clone();
+    first.complete_read(&owner, fence).unwrap();
+    let before = first.page_pool_stats();
+    assert_eq!(
+        first.complete_read(&owner, stale),
+        Err(KvCacheError::CacheNotFound)
+    );
+    assert_eq!(first.page_pool_stats(), before);
+
+    // A fence taken on another manager is refused here, even when its token
+    // equals an open fence of this manager: both number their fences alike.
+    let open = first.begin_read(&owner, &id).unwrap();
+    let mut other = bounded(2, 8);
+    let other_id = tenant_cache(&mut other, &owner, model, KvCachePolicy::default());
+    other.prefill_completed(&other_id, 2).unwrap();
+    // Warm up one fence on `other` so its next fence has the token `open` holds.
+    let warm = other.begin_read(&owner, &other_id).unwrap();
+    other.complete_read(&owner, warm).unwrap();
+    let foreign = other.begin_read(&owner, &other_id).unwrap();
+    assert_eq!(foreign.completion_token(), open.completion_token());
+    let before = first.page_pool_stats();
+    assert!(first.complete_read(&owner, foreign).is_err());
+    assert_eq!(first.page_pool_stats(), before);
+    assert_eq!(first.page_pool().open_fences(), 1);
+    first.complete_read(&owner, open).unwrap();
+    assert_eq!(first.page_pool().open_fences(), 0);
+}
+
+#[test]
+fn another_tenants_fork_is_invisible_and_leaves_the_owners_pages_alone() {
+    let mut manager = bounded(2, 16);
+    let a = tenant("tenant-a");
+    let b = tenant("tenant-b");
+    let model = instance_model("kv-model-a");
+    let source = tenant_cache(&mut manager, &a, model.clone(), sharing_policy());
+    manager.prefill_completed(&source, 4).unwrap();
+    let child = manager
+        .fork_prefix(
+            &a,
+            &source,
+            &compatibility(model.clone()),
+            KvForkScope::Full,
+        )
+        .unwrap();
+    let stats = manager.page_pool_stats();
+    assert_eq!(stats.shared_pages, 2);
+
+    assert_eq!(manager.caches_for_tenant(&b).count(), 0);
+    assert_eq!(manager.caches_for_tenant(&a).count(), 2);
+    assert_eq!(
+        manager.page_metadata_for_tenant(&b, &child),
+        Err(KvCacheError::CacheNotFound)
+    );
+    assert_eq!(
+        manager.fork_prefix(&b, &source, &compatibility(model), KvForkScope::Full),
+        Err(KvCacheError::CacheNotFound)
+    );
+    // The refused fork took no reference on the shared pages.
+    assert_eq!(manager.page_pool_stats(), stats);
+
+    // Tenant b's own cache starts with no pages and sees none of a's.
+    let own = tenant_cache(
+        &mut manager,
+        &b,
+        instance_model("kv-model-a"),
+        KvCachePolicy::default(),
+    );
+    assert_eq!(
+        manager
+            .page_metadata_for_tenant(&b, &own)
+            .unwrap()
+            .page_count,
+        0
+    );
+    assert_eq!(manager.caches_for_tenant(&b).count(), 1);
+    assert_eq!(manager.page_pool_stats(), stats);
+}
+
+#[test]
+fn releasing_a_session_releases_its_forks_and_nothing_of_another_session() {
+    let mut manager = bounded(2, 16);
+    let owner = tenant("tenant-a");
+    let first = session_cache(&mut manager, &owner, "session-a");
+    manager.prefill_completed(&first, 3).unwrap();
+    let fork = manager
+        .fork_prefix(
+            &owner,
+            &first,
+            &compatibility(instance_model("kv-model-a")),
+            KvForkScope::Full,
+        )
+        .unwrap();
+    let other = session_cache(&mut manager, &owner, "session-b");
+    manager.prefill_completed(&other, 2).unwrap();
+    assert_eq!(manager.page_pool_stats().live_pages, 3);
+
+    let mut released = manager
+        .release_session_caches(&InferenceSessionId::new("session-a").unwrap())
+        .unwrap();
+    released.sort();
+    let mut expected = vec![first.clone(), fork.clone()];
+    expected.sort();
+    assert_eq!(released, expected);
+    assert_eq!(manager.page_pool_stats().live_pages, 1);
+    assert_eq!(manager.page_metadata(&other).unwrap().page_count, 1);
+    assert_eq!(
+        manager.cache(&other).unwrap().lifecycle,
+        KvCacheLifecycleState::Ready
+    );
 }

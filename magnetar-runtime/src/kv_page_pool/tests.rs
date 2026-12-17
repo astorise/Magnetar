@@ -829,3 +829,126 @@ fn truncate_does_not_count_a_fenced_dropped_page_as_free() {
     assert_invariants(&pool);
     pool.complete_read(fence).unwrap();
 }
+
+#[test]
+fn cancel_around_a_refused_shared_tail_append_leaks_no_page() {
+    let mut pool = pool(3, 2, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 3, 1)).unwrap();
+    pool.fork(&id("a"), id("b"), KvForkScope::Full).unwrap();
+    let fence = pool.begin_read(&id("a")).unwrap();
+
+    // The append needs a tail copy and a new page, and one page is free.
+    assert!(pool.append(&id("a"), &rows(3.0, 3, 1)).is_err());
+    pool.cancel(&id("a")).unwrap();
+    pool.cancel(&id("b")).unwrap();
+
+    // Both owners are gone, but the open read pins both pages.
+    let stats = pool.stats();
+    assert_eq!(stats.live_pages, 0);
+    assert_eq!(stats.pending_recycle_pages, 2);
+    assert_eq!(stats.free_pages, 1);
+    assert_eq!(row(&pool, &fence, 2), vec![2.0]);
+
+    pool.complete_read(fence).unwrap();
+    let stats = pool.stats();
+    assert_eq!(stats.live_pages, 0);
+    assert_eq!(stats.pending_recycle_pages, 0);
+    assert_eq!(stats.free_pages, 3, "every page is back in the free list");
+    assert_invariants(&pool);
+}
+
+#[test]
+fn awaiting_recycle_refuses_admission_without_state_change_and_recovers() {
+    let mut pool = pool(2, 2, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 4, 1)).unwrap();
+    let fence = pool.begin_read(&id("a")).unwrap();
+    pool.cancel(&id("a")).unwrap();
+    pool.create_sequence(id("b")).unwrap();
+    let before = pool.stats();
+    let refusal = KvPagePoolError::AwaitingRecycle {
+        needed: 1,
+        free: 0,
+        pending_recycle: 2,
+    };
+
+    assert_eq!(pool.pressure(), KvPoolPressure::AwaitingRecycle);
+    assert_eq!(
+        pool.append(&id("b"), &rows(0.0, 1, 1)),
+        Err(refusal.clone())
+    );
+    assert_eq!(pool.check_append(&id("b"), 1), Err(refusal));
+    assert_eq!(
+        pool.create_sequence_with_tokens(id("c"), 1),
+        Err(KvPagePoolError::AwaitingRecycle {
+            needed: 1,
+            free: 0,
+            pending_recycle: 2,
+        })
+    );
+    assert_eq!(pool.token_count(&id("b")), Ok(0));
+    assert_eq!(
+        pool.token_count(&id("c")),
+        Err(KvPagePoolError::SequenceNotFound)
+    );
+    assert_eq!(pool.stats(), before);
+    assert_eq!(row(&pool, &fence, 3), vec![3.0]);
+
+    pool.complete_read(fence).unwrap();
+    pool.append(&id("b"), &rows(0.0, 1, 1)).unwrap();
+    assert_eq!(pool.token_count(&id("b")), Ok(1));
+    assert_invariants(&pool);
+}
+
+#[test]
+fn stale_and_foreign_fences_are_refused_without_state_change() {
+    let mut pool = pool(4, 2, 1);
+    pool.create_sequence(id("a")).unwrap();
+    pool.append(&id("a"), &rows(0.0, 3, 1)).unwrap();
+    let done = pool.begin_read(&id("a")).unwrap();
+    let stale = done.clone();
+    pool.complete_read(done).unwrap();
+    let before = pool.stats();
+
+    // A completed fence cannot be read or completed again.
+    assert_eq!(
+        pool.read_row(&stale, 0),
+        Err(KvPagePoolError::FenceNotFound)
+    );
+    assert_eq!(
+        pool.complete_read(stale),
+        Err(KvPagePoolError::FenceNotFound)
+    );
+    assert_eq!(pool.stats(), before);
+
+    // A fence from another pool is refused even when its token matches an
+    // open fence of this pool: both pools number their fences from one.
+    let mut other = KvPagePool::new(KvPagePoolConfig {
+        page_size_tokens: 2,
+        page_count: 4,
+        row_width: 1,
+    })
+    .unwrap();
+    other.create_sequence(id("a")).unwrap();
+    other.append(&id("a"), &rows(0.0, 3, 1)).unwrap();
+    let open = pool.begin_read(&id("a")).unwrap();
+    let warm = other.begin_read(&id("a")).unwrap();
+    other.complete_read(warm).unwrap();
+    let foreign = other.begin_read(&id("a")).unwrap();
+    assert_eq!(foreign.completion_token(), open.completion_token());
+    let before = pool.stats();
+    assert_eq!(
+        pool.read_row(&foreign, 0),
+        Err(KvPagePoolError::FenceNotFound)
+    );
+    assert_eq!(
+        pool.complete_read(foreign),
+        Err(KvPagePoolError::FenceNotFound)
+    );
+    assert_eq!(pool.stats(), before);
+    assert_eq!(pool.open_fences(), 1);
+    assert_eq!(row(&pool, &open, 2), vec![2.0]);
+    pool.complete_read(open).unwrap();
+    assert_invariants(&pool);
+}
