@@ -513,3 +513,55 @@ fn bounded_prefix_index_evicts_the_lru_entry_and_releases_its_memory() {
         .unwrap();
     assert_eq!(released.state, MemoryAllocationState::Released);
 }
+
+#[test]
+fn refused_prefix_admission_keeps_the_victim_and_its_memory_reachable() {
+    let mut runtime = Runtime::initialize(RuntimeConfig {
+        memory: MemoryManagerConfig {
+            max_runtime_bytes: Some(4096),
+            ..MemoryManagerConfig::default()
+        },
+        ..RuntimeConfig::default()
+    });
+    let kv = create_backing(&mut runtime);
+    let ready_id = runtime
+        .create_prefix_cache_entry(prefix_entry(&runtime, &kv), &PrefixCachePolicy::default())
+        .unwrap();
+    let ready_allocation = runtime.allocate_prefix_cache_memory(&ready_id).unwrap();
+    let mut invalid = prefix_entry(&runtime, &kv);
+    invalid.fingerprint = fingerprint(&[1, 2]);
+    invalid.prefix_token_length = 2;
+    let invalid_id = runtime
+        .create_prefix_cache_entry(invalid, &PrefixCachePolicy::default())
+        .unwrap();
+    runtime.invalidate_prefix_cache_entry(&invalid_id).unwrap();
+
+    runtime.set_prefix_cache_max_entries(Some(std::num::NonZeroUsize::new(1).unwrap()));
+    let mut overflow = prefix_entry(&runtime, &kv);
+    overflow.fingerprint = fingerprint(&[4, 5]);
+    overflow.prefix_token_length = 2;
+    assert_eq!(
+        runtime.create_prefix_cache_entry(overflow, &PrefixCachePolicy::default()),
+        Err(PrefixCacheError::PrefixMemoryPressure)
+    );
+
+    assert_eq!(
+        runtime.prefix_cache_entry(&ready_id).unwrap().lifecycle,
+        PrefixCacheLifecycleState::Ready
+    );
+    let allocation = runtime
+        .memory()
+        .allocations()
+        .find(|item| item.id == ready_allocation)
+        .unwrap();
+    assert_eq!(allocation.state, MemoryAllocationState::Active);
+    // The handle still works: releasing the entry frees its memory.
+    runtime.set_prefix_cache_max_entries(None);
+    runtime.evict_prefix_cache_entry(&ready_id).unwrap();
+    let allocation = runtime
+        .memory()
+        .allocations()
+        .find(|item| item.id == ready_allocation)
+        .unwrap();
+    assert_eq!(allocation.state, MemoryAllocationState::Released);
+}

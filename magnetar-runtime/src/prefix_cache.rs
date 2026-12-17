@@ -612,6 +612,9 @@ pub struct PrefixCacheManager {
     observations: Vec<PrefixCacheObservation>,
     max_entries: Option<NonZeroUsize>,
     stats: PrefixCacheStats,
+    /// Logical use clock: the manager has no time source, so a successful reuse
+    /// stamps the entry with a value past every stamp seen so far.
+    access_clock: u64,
 }
 
 impl Default for PrefixCacheManager {
@@ -628,6 +631,7 @@ impl PrefixCacheManager {
             observations: Vec::new(),
             max_entries: None,
             stats: PrefixCacheStats::default(),
+            access_clock: 0,
         }
     }
 
@@ -754,33 +758,56 @@ impl PrefixCacheManager {
         let Some(max_entries) = self.max_entries else {
             return Ok(Vec::new());
         };
+        // Choose every victim before mutating anything: when the bound cannot be
+        // met, the refusal leaves the index exactly as it was.
+        let needed = (self.live_entry_count() + 1).saturating_sub(max_entries.get());
+        let mut candidates = self
+            .entries
+            .values()
+            .filter(|entry| {
+                matches!(
+                    entry.lifecycle,
+                    PrefixCacheLifecycleState::Ready
+                        | PrefixCacheLifecycleState::Sealed
+                        | PrefixCacheLifecycleState::Stale
+                )
+            })
+            .collect::<Vec<_>>();
+        if candidates.len() < needed {
+            return Err(PrefixCacheError::PrefixMemoryPressure);
+        }
+        // A stable sort keeps identity order among equal stamps.
+        candidates.sort_by_key(|entry| (entry.last_used_at_millis, entry.hit_count));
+        let victims = candidates
+            .into_iter()
+            .take(needed)
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>();
         self.entries.retain(|_, entry| {
             !matches!(
                 entry.lifecycle,
                 PrefixCacheLifecycleState::Evicted | PrefixCacheLifecycleState::Released
             )
         });
-        let mut evicted = Vec::new();
-        while self.live_entry_count() >= max_entries.get() {
-            let victim = self
-                .entries
-                .values()
-                .filter(|entry| {
-                    matches!(
-                        entry.lifecycle,
-                        PrefixCacheLifecycleState::Ready
-                            | PrefixCacheLifecycleState::Sealed
-                            | PrefixCacheLifecycleState::Stale
-                    )
-                })
-                .min_by_key(|entry| (entry.last_used_at_millis, entry.hit_count))
-                .map(|entry| entry.id.clone())
-                .ok_or(PrefixCacheError::PrefixMemoryPressure)?;
-            self.evict(&victim)?;
+        // Every victim was chosen in a reusable state, which may move to Evicting.
+        for victim in &victims {
+            self.evict(victim)?;
             self.stats.capacity_evictions += 1;
-            evicted.push(victim);
         }
-        Ok(evicted)
+        Ok(victims)
+    }
+
+    /// Records a successful reuse of `id`: its stamp moves past every stamp so
+    /// far and its hit count grows, so the LRU policy keeps hot prefixes.
+    fn touch(&mut self, id: &PrefixCacheEntryId) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            self.access_clock = self
+                .access_clock
+                .max(entry.last_used_at_millis)
+                .saturating_add(1);
+            entry.last_used_at_millis = self.access_clock;
+            entry.hit_count = entry.hit_count.saturating_add(1);
+        }
     }
 
     pub fn allocate_memory(
@@ -852,6 +879,15 @@ impl PrefixCacheManager {
             (PrefixCacheMatchKind::Miss, _) => self.stats.misses += 1,
             _ => self.stats.safe_misses += 1,
         }
+        if result.error.is_none()
+            && matches!(
+                result.kind,
+                PrefixCacheMatchKind::ExactPrefixHit | PrefixCacheMatchKind::PartialPrefixHit
+            )
+            && let Some(id) = result.entry.clone()
+        {
+            self.touch(&id);
+        }
         self.observe_lookup_result(&result);
         result
     }
@@ -865,7 +901,10 @@ impl PrefixCacheManager {
         self.observe_lookup_result(&result);
         match result.error {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => {
+                self.touch(id);
+                Ok(())
+            }
         }
     }
 

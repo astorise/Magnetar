@@ -439,3 +439,122 @@ fn lookup_prefers_a_usable_entry_over_a_refused_one_with_the_same_fingerprint() 
     assert_eq!(result.kind, PrefixCacheMatchKind::ExactPrefixHit);
     assert_eq!(result.entry, Some(usable));
 }
+
+#[test]
+fn bounded_index_keeps_reused_entries_warm() {
+    let mut manager = PrefixCacheManager::new().with_max_entries(NonZeroUsize::new(2).unwrap());
+    let policy = PrefixCachePolicy::default();
+    // The hot entry is created first, so the identity order alone would evict it.
+    let hot = create(
+        &mut manager,
+        entry_with(v2(&declared(), "scope-a"), Some("owner-a")),
+    );
+    let cold = create(
+        &mut manager,
+        entry_with(
+            PrefixCacheFingerprint::from_compatibility(&[1], &declared(), "scope-a").unwrap(),
+            Some("owner-a"),
+        ),
+    );
+    // A refused lookup touches nothing.
+    assert_eq!(
+        manager
+            .lookup(&request_with(
+                v2(&declared(), "scope-a"),
+                declared(),
+                Some("owner-b")
+            ))
+            .kind,
+        PrefixCacheMatchKind::PolicyDeniedHit
+    );
+    assert_eq!(manager.entry(&hot).unwrap().hit_count, 0);
+    assert_eq!(manager.entry(&hot).unwrap().last_used_at_millis, 0);
+
+    // Two successful lookups and one explicit reuse keep the hot entry warm.
+    let hot_request = request_with(v2(&declared(), "scope-a"), declared(), Some("owner-a"));
+    assert_eq!(manager.lookup(&hot_request).entry, Some(hot.clone()));
+    assert_eq!(manager.lookup(&hot_request).entry, Some(hot.clone()));
+    manager.validate_reuse(&hot, &hot_request).unwrap();
+    let hot_entry = manager.entry(&hot).unwrap();
+    assert_eq!(hot_entry.hit_count, 3);
+    assert!(hot_entry.last_used_at_millis > manager.entry(&cold).unwrap().last_used_at_millis);
+
+    let (_third, evicted) = manager
+        .create_with_evictions(
+            entry_with(
+                PrefixCacheFingerprint::from_compatibility(&[2], &declared(), "scope-a").unwrap(),
+                Some("owner-a"),
+            ),
+            &policy,
+        )
+        .unwrap();
+    assert_eq!(evicted, vec![cold]);
+    assert_eq!(
+        manager.entry(&hot).unwrap().lifecycle,
+        PrefixCacheLifecycleState::Ready
+    );
+}
+
+#[test]
+fn refused_admission_changes_no_observable_state() {
+    let mut manager = PrefixCacheManager::new();
+    let policy = PrefixCachePolicy::default();
+    let ready = create(
+        &mut manager,
+        entry_with(v2(&declared(), "scope-a"), Some("owner-a")),
+    );
+    let invalid = create(
+        &mut manager,
+        entry_with(
+            PrefixCacheFingerprint::from_compatibility(&[1], &declared(), "scope-a").unwrap(),
+            Some("owner-a"),
+        ),
+    );
+    manager.invalidate(&invalid).unwrap();
+    manager.set_max_entries(Some(NonZeroUsize::new(1).unwrap()));
+    let before = manager.clone();
+
+    // The only reusable entry would be evicted, but the Invalid one stays live
+    // and blocks admission: the whole create is refused before any eviction.
+    let overflow = manager.create(
+        entry_with(
+            PrefixCacheFingerprint::from_compatibility(&[2], &declared(), "scope-a").unwrap(),
+            Some("owner-a"),
+        ),
+        &policy,
+    );
+    assert_eq!(overflow, Err(PrefixCacheError::PrefixMemoryPressure));
+    assert_eq!(manager, before);
+    assert_eq!(
+        manager.entry(&ready).unwrap().lifecycle,
+        PrefixCacheLifecycleState::Ready
+    );
+}
+
+#[test]
+fn bounded_index_evicts_every_victim_an_admission_needs_in_lru_order() {
+    let mut manager = PrefixCacheManager::new();
+    let policy = PrefixCachePolicy::default();
+    let mut recent = entry_with(v2(&declared(), "scope-a"), Some("owner-a"));
+    recent.last_used_at_millis = 5;
+    let recent = create(&mut manager, recent);
+    let mut older = entry_with(
+        PrefixCacheFingerprint::from_compatibility(&[1], &declared(), "scope-a").unwrap(),
+        Some("owner-a"),
+    );
+    older.last_used_at_millis = 3;
+    let older = create(&mut manager, older);
+    manager.set_max_entries(Some(NonZeroUsize::new(1).unwrap()));
+
+    let (_id, evicted) = manager
+        .create_with_evictions(
+            entry_with(
+                PrefixCacheFingerprint::from_compatibility(&[2], &declared(), "scope-a").unwrap(),
+                Some("owner-a"),
+            ),
+            &policy,
+        )
+        .unwrap();
+    assert_eq!(evicted, vec![older, recent]);
+    assert_eq!(manager.stats().capacity_evictions, 2);
+}
