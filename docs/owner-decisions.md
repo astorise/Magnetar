@@ -67,6 +67,68 @@ away.
 tolerance is 2 % by default and the minimum run count is 5; both are policy parameters a
 deployment may tighten, never loosen below these values.
 
+### A4 detail: logit limits per KV format (qualification thresholds)
+
+**Status: thresholds to confirm on a real checkpoint, not results.** The numbers below are
+measured by the qualification bench (`magnetar-runtime/src/first_native_runtime/kv_qualification.rs`)
+on the synthetic Qwen fixture, not on a real checkpoint. They are the limits the logit gate
+compares against. Confirming them is task 4.1 of `quantize-kv-history`, and each limit is
+re-derived there before any promotion.
+
+*Setup of the measurement.* The `wide_model` fixture of the bench tests: 2 layers, 2 KV heads
+of 32 values, a 32-position context, Reference CPU. Reference is the f32 history on the same
+text. Two fixed texts (21 and 24 tokens, BOS included), teacher-forced, K and V in the same
+precision. The reference logits reach 8.1 to 8.5 in absolute value. Each column shows the
+worst of the two texts, taken per column (the largest max, the largest mean, the largest
+perplexity change), so the table is conservative.
+
+*Limit rule.* Limit = worst measured value x 2, rounded up to a round value of one or two
+significant digits. The
+factor 2 covers rounding differences between runs and platforms, not a codec regression.
+
+| Precision (K = V) | Max abs logit error | Mean abs logit error | **Limit max** | **Limit mean** | Pinned-perplexity change | Greedy, 8 tokens |
+| --- | --- | --- | --- | --- | --- | --- |
+| f32 (reference) | 0 | 0 | 0 | 0 | 0 | identical |
+| bf16 | 0.086 | 0.0092 | **0.18** | **0.02** | 0.37 % | 8 of 8 |
+| q8_0 | 0.39 | 0.035 | **0.8** | **0.07** | 1.34 % | 5 of 8 |
+| q4_0 | 5.3 | 0.63 | **11** | **1.3** | 49.7 % | 2 of 8 |
+| q2_0 | 12.2 | 1.69 | **25** | **3.4** | 40.9 % | 0 of 8 |
+| tq4 | 4.6 | 0.76 | **10** | **1.6** | 17.3 % | 2 of 8 |
+| tq3 | 8.1 | 1.07 | **17** | **2.2** | 28.1 % | 1 of 8 |
+
+Mixed pair K `q8_0`, V `q4_0` (informational, not a separate limit): max 4.2, mean 0.37,
+pinned-perplexity change 12.5 %, greedy 2 of 8. A pair is held to the looser of its two
+roles' limits (`logit_limit_for_pair`), so this pair uses the `q4_0` limit. Its measured
+values are inside that limit, but it is not a promoted pair.
+
+*What the numbers say against the thresholds already written above.*
+
+- Default tier (greedy identical on 128 tokens, perplexity change at most 0.5 %): only `bf16`
+  meets the perplexity bound on this fixture (0.37 %). `q8_0` gives 1.34 %, above 0.5 % and
+  inside the 2 % opt-in bound. Its greedy output differs from f32 on 3 of 8 tokens.
+- **Finding against B1.** B1 states that `q8_0` keeps greedy output on the synthetic
+  fixtures. On this fixture it does not (5 of 8 tokens agree). B1 stays as written until a
+  checkpoint run decides it; this measurement is the reason to check it there first.
+- `q4_0`, `q2_0`, `tq4` and `tq3` exceed the 2 % opt-in perplexity bound by an order of
+  magnitude on this fixture. They are not candidates for any tier here. `q2_0` remains
+  never a default (B1).
+- `q4_0` for K is never proposed as a default (B2). Its limit is listed only so that the gate
+  can report it.
+
+*Scope of the measurement, and what is still open.*
+
+- The fixture is synthetic, with a 32-position context. The bench refuses longer teacher-forced
+  texts, so error growth with context (512 to 16,384 tokens) is not measured.
+- Greedy agreement is measured over 8 tokens, not the 128 the default rule requires.
+- The logit limits gate only the logit comparison. Greedy, perplexity and speed gates are
+  unchanged.
+- No promotion follows from these numbers. The default stays `f32`.
+
+**Selection option (B1).** `select_kv_default` takes a `KvDefaultSelection` read from
+`MAGNETAR_KV_DEFAULT_SELECTION` (`disabled` or `opt_in`). Unset means `disabled`, so the
+effective default stays `f32` unless an operator opts in. No production path reads it yet;
+it is consumed by the qualification bench only.
+
 ## B. Quantization and KV formats
 
 **B1 KV default.** `f32` stays the default until a real-checkpoint campaign passes. The
