@@ -54,20 +54,40 @@ pub(super) fn first_native_plan_context(
     context
 }
 
+/// The Devices the nodes of `plan` are bound to, in ID order, without
+/// duplicates. A node bound to no Device names none.
+pub(super) fn plan_device_ids(plan: &PreparedExecutionPlan) -> Vec<DeviceId> {
+    let mut devices: Vec<DeviceId> = plan
+        .node_bindings
+        .iter()
+        .filter_map(|binding| binding.device.as_ref().map(|device| device.id().clone()))
+        .collect();
+    devices.sort();
+    devices.dedup();
+    devices
+}
+
 /// [`first_native_plan_context`] with readiness and memory feasibility read
-/// from the runtime now, not assumed: the Devices of `provider` must accept
-/// new work and the runtime's memory must not be saturated. Checked when a
-/// plan is prepared and again on every reuse of a cached plan.
+/// from the runtime now, not assumed: the `devices` a plan is bound to (see
+/// [`plan_device_ids`]) must belong to `provider` and accept new work, and the
+/// runtime's memory must not be saturated. A Device the plan does not use
+/// cannot refuse it, and a plan naming no Device has no availability to
+/// check. A named Device the runtime does not know is not ready. Checked when
+/// a plan is prepared and again on every reuse of a cached plan.
 pub(super) fn live_first_native_plan_context(
     runtime: &Runtime,
     provider: &ProviderBinding,
+    devices: &[DeviceId],
     phase: PreparedExecutionPhase,
     token_count: u64,
 ) -> PlanGuardContext {
     let mut context = first_native_plan_context(phase, token_count);
-    let ready = provider_device_states(runtime, provider)
-        .iter()
-        .all(|(_, availability)| availability.accepts_new_work_by_default());
+    let ready = devices.iter().all(|id| {
+        runtime.device(id).is_some_and(|device| {
+            device.metadata().provider == provider.as_str()
+                && device.availability().accepts_new_work_by_default()
+        })
+    });
     context.provider_ready = ready;
     context.device_ready = ready;
     context.memory_feasible =
@@ -244,7 +264,8 @@ pub(super) fn prepare_first_native_plan_serving(
     plan.mark_ready_atomically()?;
 
     let mut plan_for_validation = plan.clone();
-    let context = live_first_native_plan_context(runtime, provider, phase, token_count);
+    let devices = plan_device_ids(&plan_for_validation);
+    let context = live_first_native_plan_context(runtime, provider, &devices, phase, token_count);
     require_compatible_first_native_plan(Some(&mut plan_for_validation), &context)?;
     Ok(plan)
 }

@@ -209,7 +209,10 @@ pub(crate) struct FirstNativePlanCacheKey {
     pub(in crate::first_native_runtime) provider: ProviderBinding,
     /// The Devices of `provider` and their availability when the plans were
     /// prepared (`provider_device_states`): a plan bound to a Device is not
-    /// reused once that Device's state changed.
+    /// reused once that Device's state changed. Every Device of the Provider
+    /// is keyed, not only the ones a plan uses: a change of an unused Device
+    /// prepares the plans again (they are then accepted), which keeps the key
+    /// simple and conservative.
     pub(in crate::first_native_runtime) devices: Vec<(DeviceId, DeviceAvailability)>,
     pub(in crate::first_native_runtime) registry_revision: u64,
     /// `CachedGraphs::fingerprint`: the graphs the plans were prepared for.
@@ -235,8 +238,8 @@ pub(crate) fn provider_device_states(
 
 /// Whether every plan of `plans` still passes its guards against the live
 /// state of the runtime (`live_first_native_plan_context`): readiness of the
-/// Provider and its Devices, and memory feasibility. Checked on a copy, so
-/// the cached plans record nothing.
+/// Devices each plan is bound to, and memory feasibility. Checked on a copy,
+/// so the cached plans record nothing.
 fn plans_pass_live_guards(
     runtime: &Runtime,
     provider: &ProviderBinding,
@@ -245,10 +248,13 @@ fn plans_pass_live_guards(
 ) -> bool {
     let mut prefill = plans.prefill.clone();
     let mut decode = plans.decode.clone();
+    let prefill_devices = plan_device_ids(&plans.prefill);
+    let decode_devices = plan_device_ids(&plans.decode);
     prefill
         .execute_ready_path(&live_first_native_plan_context(
             runtime,
             provider,
+            &prefill_devices,
             PreparedExecutionPhase::Prefill,
             prompt_token_count,
         ))
@@ -257,6 +263,7 @@ fn plans_pass_live_guards(
             .execute_ready_path(&live_first_native_plan_context(
                 runtime,
                 provider,
+                &decode_devices,
                 PreparedExecutionPhase::Decode,
                 1,
             ))
