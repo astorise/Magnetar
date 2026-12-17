@@ -1,0 +1,382 @@
+//! Verification passes of a speculative step session, and their verify target.
+
+use super::*;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl ProductionLoadedModel {
+    /// The prefill graphs at `length` with every row's logits, for a
+    /// verification pass; cached apart from the prompt graphs.
+    pub(super) fn verify_graphs(
+        &mut self,
+        length: u64,
+    ) -> Result<Arc<CachedGraphs>, InferenceApiError> {
+        if let Some(graphs) = self.graph_cache.get_all_rows(length) {
+            return Ok(graphs);
+        }
+        let graphs = self.component_prefill_graphs(length)?;
+        let graphs = Arc::new(
+            self.graph_cache
+                .prepare_all_rows(&self.runtime, graphs, length),
+        );
+        self.graph_cache
+            .insert_all_rows(length, Arc::clone(&graphs));
+        Ok(graphs)
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl ProductionLoadedModel {
+    /// Runs one verification pass for `session`: its pending token followed by
+    /// `drafts`, as one multi-row pass over the committed rows. Returns the
+    /// logits of every row, row `i` being the choice after input `i`.
+    ///
+    /// Nothing is committed. The pass writes its rows in place beyond the
+    /// committed count, and `step_commit_verified` adopts the accepted ones.
+    /// Non-f32 KV stores are Unsupported.
+    pub fn step_verify(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        drafts: &[TokenId],
+    ) -> Result<Vec<Vec<f32>>, InferenceApiError> {
+        require_phase(session, &[FirstNativeStepPhase::Committed], "verify")?;
+        let pending =
+            *session
+                .committed
+                .last()
+                .ok_or_else(|| InferenceApiError::GenerationFailed {
+                    reason: "a verification pass needs a pending token".into(),
+                })?;
+        let start = session.committed_rows();
+        let committed = self
+            .execution_engine
+            .decode_kv_state(&mut self.runtime, &session.request)?;
+        let mut tokens = Vec::with_capacity(drafts.len() + 1);
+        tokens.push(pending);
+        tokens.extend_from_slice(drafts);
+        let (pending_state, rows, recurrent) = self.run_verify_pass(session, committed, &tokens)?;
+        self.execution_engine
+            .store_pending_kv_state(&session.request, pending_state)?;
+        session.verify = Some(VerifyPass {
+            start,
+            drafts: drafts.to_vec(),
+            recurrent,
+        });
+        session.phase = FirstNativeStepPhase::VerifyPending;
+        Ok(rows)
+    }
+
+    /// Runs one pass over `tokens` (the pending token and drafts, one row
+    /// each) at the committed rows of `committed`, writing its rows in place
+    /// beyond them. Returns the pass's pending KV state, every row's logits
+    /// and whether the graphs carry recurrent state. Nothing is committed and
+    /// no session phase changes.
+    pub(super) fn run_verify_pass(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        committed: FirstNativeExecutionKvState,
+        tokens: &[TokenId],
+    ) -> Result<(FirstNativeExecutionKvState, Vec<Vec<f32>>, bool), InferenceApiError> {
+        let length = tokens.len() as u64;
+        let start = session.committed_rows();
+        if committed.compatibility.quantization_mode.is_some() {
+            return Err(InferenceApiError::Unsupported {
+                reason: "verification over non-f32 KV stores is not implemented".into(),
+            });
+        }
+        // The committed rows bound what the pass may write: admission is
+        // checked once for the most it can commit, its drafted rows.
+        self.runtime
+            .kv_cache_can_append(&committed.cache, length as u32)?;
+        let capacity = committed_store_capacity(&self.runtime, &committed)?;
+        let graphs = self.verify_graphs(length)?;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            session.verify_plans.entry(length)
+        {
+            let plan = graphs
+                .prepared_plans(
+                    &self.runtime,
+                    &self.instance,
+                    length,
+                    &self.provider_binding,
+                )
+                .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                })?
+                .prefill;
+            entry.insert(plan);
+        }
+        let inputs = BTreeMap::from([(
+            TensorEdgeId::new("input.token_ids"),
+            HostTensor::new([length], pad_prompt_ids(tokens, length as usize))
+                .map_err(runtime_generation_failed)?,
+        )]);
+        let history = Some(committed.layer_kv.clone());
+        let kv_stores = KvStoreSpec {
+            capacity,
+            pool_set: None,
+            precisions: KvPrecisions::default(),
+        };
+        let plan = session
+            .verify_plans
+            .get_mut(&length)
+            .expect("the plan for this pass length was prepared above");
+        let mut events = Vec::new();
+        let (_dispatch, mut bindings, mut layer_kv, provider) =
+            execute_first_native_graph_namespaced(
+                &mut self.runtime,
+                &self.fixture,
+                &self.instance,
+                &committed.cache,
+                &graphs.prefill,
+                plan,
+                inputs,
+                history.as_ref(),
+                Some(start),
+                &mut events,
+                MaterializedEdges::Only(&["logits"]),
+                Some(&graphs.prefill_memo),
+                Some(kv_stores),
+                None,
+                true,
+            )?;
+        for layer in layer_kv.values_mut() {
+            if layer.rows.is_some() {
+                layer.rows = Some(start + length);
+            }
+        }
+        if layer_kv.is_empty() || layer_kv.values().any(|layer| layer.rows.is_none()) {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: "verification pass produced no in-place KV rows".into(),
+            });
+        }
+        let vocab = self.fixture.config.architecture.vocabulary_size as usize;
+        let logits_tensor = bindings
+            .remove(&TensorEdgeId::new("logits"))
+            .ok_or_else(|| InferenceApiError::GenerationFailed {
+                reason: "first-native graph produced no logits output".into(),
+            })?;
+        if vocab == 0 || logits_tensor.data.len() != vocab * length as usize {
+            return Err(InferenceApiError::GenerationFailed {
+                reason: "verification pass did not produce one logits row per input".into(),
+            });
+        }
+        let rows = logits_tensor
+            .data
+            .chunks_exact(vocab)
+            .map(<[f32]>::to_vec)
+            .collect();
+        let mut pending_state = committed;
+        pending_state.layer_kv = layer_kv;
+        pending_state.provider = Some(provider);
+        Ok((pending_state, rows, graphs.recurrent))
+    }
+
+    /// Replays the verification pass over the pending token and the first
+    /// `accepted` drafts, so its recurrent state is the state at the accepted
+    /// frontier. The pass publishes only its final recurrent state, so a
+    /// partial acceptance cannot adopt the state of its last row. The replay
+    /// discards the pass's pending KV and recurrent state and runs the shorter
+    /// pass over the committed state. On failure the session returns to
+    /// Committed at its committed rows, whose state is the pre-pass state.
+    pub(super) fn replay_verify_prefix(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        tokens: &[TokenId],
+    ) -> Result<(), InferenceApiError> {
+        let committed = self
+            .execution_engine
+            .decode_kv_state(&mut self.runtime, &session.request)?;
+        // Discarding the pending state also releases the pass's pending
+        // recurrent state, so the replay reads the committed state.
+        let replayed = match self
+            .execution_engine
+            .discard_pending_kv_state(&mut self.runtime, &session.request)
+        {
+            Ok(()) => self.run_verify_pass(session, committed, tokens),
+            Err(error) => Err(error),
+        };
+        match replayed {
+            Ok((pending_state, _rows, _recurrent)) => self
+                .execution_engine
+                .store_pending_kv_state(&session.request, pending_state),
+            Err(error) => {
+                session.verify = None;
+                session.phase = FirstNativeStepPhase::Committed;
+                Err(error)
+            }
+        }
+    }
+
+    /// Commits the verification pass that ran: the pending token's row and the
+    /// first `accepted` drafts' rows are adopted, and `next` (the target's
+    /// correction) becomes the new pending token, whose row the next pass
+    /// writes. Rejected rows are dropped, never adopted or counted.
+    pub fn step_commit_verified(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        accepted: usize,
+        next: TokenId,
+    ) -> Result<(), InferenceApiError> {
+        require_phase(
+            session,
+            &[FirstNativeStepPhase::VerifyPending],
+            "commit verified",
+        )?;
+        let pass = session
+            .verify
+            .as_ref()
+            .ok_or_else(|| InferenceApiError::GenerationFailed {
+                reason: "commit has no verification pass".into(),
+            })?;
+        if accepted > pass.drafts.len() {
+            return Err(InferenceApiError::GenerationFailed {
+                reason: format!(
+                    "{accepted} drafts accepted of {} drafted",
+                    pass.drafts.len()
+                ),
+            });
+        }
+        let start = pass.start;
+        let recurrent = pass.recurrent;
+        let mut processed = pass.drafts.len() as u32 + 1;
+        let mut new_tokens = pass.drafts[..accepted].to_vec();
+        if recurrent && (accepted as u32 + 1) < processed {
+            let mut replay = Vec::with_capacity(accepted + 1);
+            replay.push(
+                *session
+                    .committed
+                    .last()
+                    .expect("a verify pass has a pending token"),
+            );
+            replay.extend_from_slice(&new_tokens);
+            self.replay_verify_prefix(session, &replay)?;
+            processed = accepted as u32 + 1;
+        }
+        new_tokens.push(next);
+        self.execution_engine.commit_verified_rows(
+            &mut self.runtime,
+            &session.request,
+            &session.committed,
+            &new_tokens,
+            start,
+            accepted as u32 + 1,
+            recurrent,
+            processed,
+        )?;
+        session.committed.extend_from_slice(&new_tokens);
+        session.verify = None;
+        session.phase = FirstNativeStepPhase::Committed;
+        Ok(())
+    }
+}
+
+/// The rows of the smallest in-place store of `committed`: the one capacity
+/// every verification pass checks its writes against.
+pub(super) fn committed_store_capacity(
+    runtime: &Runtime,
+    committed: &FirstNativeExecutionKvState,
+) -> Result<u64, InferenceApiError> {
+    let binding = committed
+        .provider
+        .clone()
+        .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+    let executor = resolve_kernel_execution_provider(runtime, &binding)?;
+    committed
+        .layer_kv
+        .values()
+        .map(|layer| {
+            executor
+                .resident_shape(&layer.k)
+                .and_then(|shape| shape.first().copied())
+                .ok_or_else(|| InferenceApiError::KvCacheUnavailable {
+                    reason: format!("KV store '{}' has no resident shape", layer.k),
+                })
+        })
+        .try_fold(u64::MAX, |smallest, rows| {
+            rows.map(|rows| smallest.min(rows))
+        })
+}
+
+impl FirstNativeStepSession {
+    /// The rows committed so far: the prompt's, and each committed token's
+    /// row but the last one's (the pending token has no row yet).
+    pub fn committed_rows(&self) -> u64 {
+        self.prompt_token_count() + self.committed.len().saturating_sub(1) as u64
+    }
+}
+
+/// The production model's verification target over one step session. The
+/// speculative loop runs its prefill, verification and commits through the
+/// Component's own passes, with the greedy choice on each row's logits.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub struct ProductionVerifyTarget<'a> {
+    model: &'a mut ProductionLoadedModel,
+    session: &'a mut FirstNativeStepSession,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl<'a> ProductionVerifyTarget<'a> {
+    pub fn new(
+        model: &'a mut ProductionLoadedModel,
+        session: &'a mut FirstNativeStepSession,
+    ) -> Self {
+        Self { model, session }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl VerifyTarget for ProductionVerifyTarget<'_> {
+    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+        if self.session.request.input_token_ids.as_slice() != prompt {
+            return Err("the prompt differs from the step session's prompt".into());
+        }
+        let logits = self
+            .model
+            .step_prefill(self.session)
+            .map_err(|error| error.to_string())?;
+        let token = self
+            .session
+            .select_token(logits)
+            .map_err(|error| error.to_string())?;
+        self.model
+            .step_commit(self.session, token)
+            .map_err(|error| error.to_string())?;
+        Ok(token)
+    }
+
+    fn verify_greedy(
+        &mut self,
+        committed_rows: usize,
+        tokens: &[TokenId],
+    ) -> Result<Vec<TokenId>, String> {
+        if committed_rows as u64 != self.session.committed_rows() {
+            return Err(format!(
+                "verification starts at row {committed_rows}, the session's committed rows are {}",
+                self.session.committed_rows()
+            ));
+        }
+        if tokens.first() != self.session.committed.last() {
+            return Err("verification must start at the session's pending token".into());
+        }
+        let rows = self
+            .model
+            .step_verify(self.session, &tokens[1..])
+            .map_err(|error| error.to_string())?;
+        // Row `i` is the choice after input `i`: after the committed tokens
+        // and the first `i` drafts. Nothing was committed by the pass.
+        rows.into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                self.session
+                    .select_token_after(&tokens[1..index + 1], row)
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    }
+
+    fn commit_verified(&mut self, accepted: &[TokenId], next: TokenId) -> Result<(), String> {
+        self.model
+            .step_commit_verified(self.session, accepted.len(), next)
+            .map_err(|error| error.to_string())
+    }
+}
