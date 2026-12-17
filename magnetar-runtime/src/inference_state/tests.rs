@@ -1796,7 +1796,7 @@ fn runtime_transfer_is_off_by_default_and_refuses_export_and_import() {
 #[test]
 fn export_refuses_a_session_without_exactly_one_live_cache() {
     let mut runtime = reference_runtime();
-    runtime.enable_inference_state_transfer(1 << 20);
+    runtime.enable_inference_state_transfer(1 << 20).unwrap();
     let session = runtime
         .create_inference_session(crate::tests::session_creation_request())
         .unwrap();
@@ -1811,13 +1811,13 @@ fn export_refuses_a_session_without_exactly_one_live_cache() {
 #[test]
 fn runtime_round_trip_restores_committed_state_into_a_fresh_session() {
     let mut source = reference_runtime();
-    source.enable_inference_state_transfer(1 << 20);
+    source.enable_inference_state_transfer(1 << 20).unwrap();
     let (session, _) = committed_session(&mut source);
     let bytes = export_of(&source, &session, "export-rt").unwrap();
     let original = decode_envelope(&bytes, &limits()).unwrap();
 
     let mut target = reference_runtime();
-    target.enable_inference_state_transfer(1 << 20);
+    target.enable_inference_state_transfer(1 << 20).unwrap();
     let (restored_session, restored_cache) =
         import_into(&mut target, &bytes, template("kv-restored-rt")).unwrap();
 
@@ -1855,12 +1855,12 @@ fn runtime_round_trip_restores_committed_state_into_a_fresh_session() {
 #[test]
 fn runtime_import_refuses_incompatible_destinations_without_publishing() {
     let mut source = reference_runtime();
-    source.enable_inference_state_transfer(1 << 20);
+    source.enable_inference_state_transfer(1 << 20).unwrap();
     let (session, _) = committed_session(&mut source);
     let bytes = export_of(&source, &session, "export-refuse").unwrap();
 
     let mut target = reference_runtime();
-    target.enable_inference_state_transfer(1 << 20);
+    target.enable_inference_state_transfer(1 << 20).unwrap();
 
     let mut other_component = template("kv-restored-a");
     other_component.compatibility.model_architecture = Some("component-2".into());
@@ -1898,12 +1898,12 @@ fn runtime_import_refuses_incompatible_destinations_without_publishing() {
 #[test]
 fn runtime_import_refuses_tampered_foreign_and_replayed_envelopes() {
     let mut source = reference_runtime();
-    source.enable_inference_state_transfer(1 << 20);
+    source.enable_inference_state_transfer(1 << 20).unwrap();
     let (session, _) = committed_session(&mut source);
     let bytes = export_of(&source, &session, "export-tamper").unwrap();
 
     let mut target = reference_runtime();
-    target.enable_inference_state_transfer(1 << 20);
+    target.enable_inference_state_transfer(1 << 20).unwrap();
 
     let mut tampered = bytes.clone();
     let middle = tampered.len() / 2;
@@ -1936,4 +1936,169 @@ fn runtime_import_refuses_tampered_foreign_and_replayed_envelopes() {
         Err(InferenceStateError::Replayed)
     );
     assert_eq!(target.sessions().count(), 1);
+}
+
+// ---------------------------------------------------------------------
+// Review fixes: lifetime of admitted state, Provider binding of a restored
+// cache, and re-activation of the transfer store.
+
+const REFERENCE_PROVIDER: &str = crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME;
+
+/// A creation request whose session expires once it has been idle, so the
+/// expiry path can be exercised.
+fn idle_expiring_request() -> crate::SessionCreationRequest {
+    let mut request = crate::tests::session_creation_request();
+    request.policy.idle_ttl_millis = Some(1);
+    request
+}
+
+fn import_with_request(
+    runtime: &mut crate::Runtime,
+    request: crate::SessionCreationRequest,
+    bytes: &[u8],
+    template: KvCache,
+) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
+    runtime.import_session_state(
+        REFERENCE_PROVIDER,
+        request,
+        bytes,
+        &limits(),
+        &runtime_destination(),
+        template,
+    )
+}
+
+/// Ends a restored session the way the runtime's lifecycle paths do.
+fn end_restored_session(runtime: &mut crate::Runtime, session: &InferenceSessionId, ending: &str) {
+    match ending {
+        "close" => runtime.close_inference_session(session).unwrap(),
+        "cancel" => runtime.cancel_inference_session(session).unwrap(),
+        "expire" => assert!(
+            runtime
+                .expire_inference_sessions(u64::MAX)
+                .contains(session)
+        ),
+        "forget" => {
+            runtime.close_inference_session(session).unwrap();
+            runtime.forget_closed_inference_session(session).unwrap();
+        }
+        other => panic!("unknown ending `{other}`"),
+    }
+}
+
+#[test]
+fn ending_a_restored_session_releases_its_admitted_state_and_keeps_the_replay_ledger() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20).unwrap();
+    let (session, _) = committed_session(&mut source);
+    let first = export_of(&source, &session, "export-f1-first").unwrap();
+    let second = export_of(&source, &session, "export-f1-second").unwrap();
+    // The destination's budget holds exactly one admitted envelope.
+    let payload = decode_envelope(&first, &limits()).unwrap().payload_bytes();
+
+    for ending in ["close", "cancel", "expire", "forget"] {
+        let mut target = reference_runtime();
+        target.enable_inference_state_transfer(payload).unwrap();
+        let (restored, _) = import_with_request(
+            &mut target,
+            idle_expiring_request(),
+            &first,
+            template(&format!("f1-{ending}-a")),
+        )
+        .unwrap();
+        end_restored_session(&mut target, &restored, ending);
+
+        import_with_request(
+            &mut target,
+            idle_expiring_request(),
+            &second,
+            template(&format!("f1-{ending}-b")),
+        )
+        .unwrap_or_else(|error| panic!("after `{ending}` the budget was not released: {error}"));
+        assert_eq!(
+            import_with_request(
+                &mut target,
+                idle_expiring_request(),
+                &first,
+                template(&format!("f1-{ending}-c")),
+            ),
+            Err(InferenceStateError::Replayed),
+            "after `{ending}` the replay ledger was lost"
+        );
+    }
+}
+
+#[test]
+fn restored_cache_is_bound_to_the_destination_provider_so_it_exports_again() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20).unwrap();
+    let (session, _) = committed_session(&mut source);
+    let bytes = export_of(&source, &session, "export-f2").unwrap();
+
+    let mut target = reference_runtime();
+    target.enable_inference_state_transfer(1 << 20).unwrap();
+    let (restored, cache) = import_into(&mut target, &bytes, template("f2-a")).unwrap();
+    assert_eq!(
+        target.kv_cache(&cache).unwrap().residency.provider,
+        Some(crate::ProviderBinding::new(REFERENCE_PROVIDER))
+    );
+
+    let again = export_of(&target, &restored, "export-f2-again").unwrap();
+    assert_eq!(
+        decode_envelope(&again, &limits()).unwrap().blobs,
+        decode_envelope(&bytes, &limits()).unwrap().blobs
+    );
+}
+
+#[test]
+fn restore_refuses_a_template_bound_to_another_provider_without_publishing() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20).unwrap();
+    let (session, _) = committed_session(&mut source);
+    let bytes = export_of(&source, &session, "export-f2-refuse").unwrap();
+    let payload = decode_envelope(&bytes, &limits()).unwrap().payload_bytes();
+
+    let mut target = reference_runtime();
+    target.enable_inference_state_transfer(payload).unwrap();
+    let mut foreign = template("f2-b");
+    foreign.residency.provider = Some(crate::ProviderBinding::new("other-provider"));
+    assert_eq!(
+        import_into(&mut target, &bytes, foreign),
+        Err(InferenceStateError::Binding { field: "provider" })
+    );
+    assert_eq!(target.sessions().count(), 0);
+
+    // Nothing was reserved or consumed, so the exact budget still admits it.
+    import_into(&mut target, &bytes, template("f2-c")).unwrap();
+}
+
+#[test]
+fn re_enabling_transfer_keeps_the_replay_ledger_and_the_admitted_state() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20).unwrap();
+    let (session, _) = committed_session(&mut source);
+    let first = export_of(&source, &session, "export-f3-first").unwrap();
+    let second = export_of(&source, &session, "export-f3-second").unwrap();
+    let payload = decode_envelope(&first, &limits()).unwrap().payload_bytes();
+
+    let mut target = reference_runtime();
+    target.enable_inference_state_transfer(payload).unwrap();
+    let (restored, _) = import_into(&mut target, &first, template("f3-a")).unwrap();
+
+    assert_eq!(
+        target.enable_inference_state_transfer(payload),
+        Err(InferenceStateError::TransferAlreadyEnabled)
+    );
+    assert_eq!(
+        import_into(&mut target, &first, template("f3-b")),
+        Err(InferenceStateError::Replayed)
+    );
+    // The admitted bytes still count against the budget.
+    assert_eq!(
+        import_into(&mut target, &second, template("f3-c")),
+        Err(InferenceStateError::QuotaExceeded {
+            field: "store_budget",
+        })
+    );
+    assert!(target.inference_session(&restored).is_ok());
 }

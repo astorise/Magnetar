@@ -127,6 +127,7 @@ impl Runtime {
         session: &InferenceSessionId,
     ) -> Result<(), SessionError> {
         self.inference_session_mut(session)?.cancel()?;
+        self.release_inference_state(session);
         let cache_ids = self.releasable_session_kv_cache_ids(session);
         for cache in &cache_ids {
             self.release_kv_cache(cache)
@@ -162,6 +163,7 @@ impl Runtime {
         session: &InferenceSessionId,
     ) -> Result<(), SessionError> {
         self.inference_session_mut(session)?.close()?;
+        self.release_inference_state(session);
         let cache_ids = self.releasable_session_kv_cache_ids(session);
         for cache in &cache_ids {
             self.release_kv_cache(cache)
@@ -214,6 +216,7 @@ impl Runtime {
         for cache in &forgettable {
             let _ = self.kv_caches.forget_released(cache);
         }
+        self.release_inference_state(session);
         self.sessions.remove(session);
         Ok(())
     }
@@ -225,6 +228,7 @@ impl Runtime {
             .filter_map(|(id, session)| session.expire_if_needed(now_millis).then_some(id.clone()))
             .collect::<Vec<_>>();
         for session in &expired {
+            self.release_inference_state(session);
             for cache in self.releasable_session_kv_cache_ids(session) {
                 let _ = self.release_kv_cache(&cache);
             }
@@ -274,8 +278,27 @@ impl Runtime {
     /// default: while off, [`Self::export_session_state`] and
     /// [`Self::import_session_state`] are refused and nothing is captured or
     /// published.
-    pub fn enable_inference_state_transfer(&mut self, budget_bytes: u64) {
+    ///
+    /// Enabling is once per Runtime. A second call is refused with
+    /// [`InferenceStateError::TransferAlreadyEnabled`] and changes nothing, so
+    /// the replay ledger and the admitted state survive it.
+    pub fn enable_inference_state_transfer(
+        &mut self,
+        budget_bytes: u64,
+    ) -> Result<(), InferenceStateError> {
+        if self.inference_states.is_some() {
+            return Err(InferenceStateError::TransferAlreadyEnabled);
+        }
         self.inference_states = Some(InferenceStateStore::new(budget_bytes));
+        Ok(())
+    }
+
+    /// Releases the state admitted for `session`, if any. The replay ledger is
+    /// kept, so a single-use envelope stays consumed after its session ends.
+    fn release_inference_state(&mut self, session: &InferenceSessionId) {
+        if let Some(store) = self.inference_states.as_mut() {
+            store.release(session);
+        }
     }
 
     /// Encodes the committed state of `session` into a portable envelope.
@@ -345,7 +368,7 @@ impl Runtime {
         bytes: &[u8],
         limits: &StateCodecLimits,
         destination: &ImportDestination,
-        template: KvCache,
+        mut template: KvCache,
     ) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
         if self.inference_states.is_none() {
             return Err(InferenceStateError::TransferDisabled);
@@ -355,6 +378,7 @@ impl Runtime {
             .provider(provider_name)
             .and_then(|provider| provider.execution_api())
             .ok_or(InferenceStateError::Binding { field: "provider" })?;
+        bind_template_residency(&mut template, provider_name)?;
         let session = self
             .create_inference_session(request)
             .map_err(|_| InferenceStateError::Binding { field: "session" })?;
@@ -436,5 +460,25 @@ impl Runtime {
             message: message.into(),
             correlation_id,
         });
+    }
+}
+
+/// Binds the template's residency to the Provider that will hold the restored
+/// tensors. A template already bound to another Provider, or one whose
+/// residency is not the plain host residency, is refused: the tensors would
+/// otherwise be written to one Provider and exported through another.
+fn bind_template_residency(
+    template: &mut KvCache,
+    provider_name: &str,
+) -> Result<(), InferenceStateError> {
+    match template.residency.provider.as_ref() {
+        Some(bound) if bound.as_str() == provider_name => Ok(()),
+        Some(_) => Err(InferenceStateError::Binding { field: "provider" }),
+        None if template.residency == crate::KvCacheResidency::host() => {
+            template.residency =
+                crate::KvCacheResidency::provider_owned(crate::ProviderBinding::new(provider_name));
+            Ok(())
+        }
+        None => Err(InferenceStateError::Binding { field: "provider" }),
     }
 }

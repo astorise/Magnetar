@@ -210,6 +210,9 @@ pub enum InferenceStateError {
     /// Portable state transfer is off on this Runtime (the default). Nothing
     /// is captured, admitted or published.
     TransferDisabled,
+    /// Portable state transfer was already enabled on this Runtime. The
+    /// existing store, its replay ledger and its admitted state are kept.
+    TransferAlreadyEnabled,
 }
 
 impl fmt::Display for InferenceStateError {
@@ -261,6 +264,9 @@ impl fmt::Display for InferenceStateError {
             }
             Self::TransferDisabled => {
                 write!(f, "portable inference state transfer is not enabled")
+            }
+            Self::TransferAlreadyEnabled => {
+                f.write_str("portable inference state transfer is already enabled")
             }
         }
     }
