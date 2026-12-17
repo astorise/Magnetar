@@ -253,7 +253,7 @@ impl Runtime {
     /// after every change to a cache's pages, so each cache is charged once,
     /// at its current size. A cache whose owner has already unloaded has no
     /// account left to charge, and nothing is charged for it.
-    fn sync_kv_quota(&mut self, cache: &KvCacheId) -> Result<(), KvCacheError> {
+    pub(super) fn sync_kv_quota(&mut self, cache: &KvCacheId) -> Result<(), KvCacheError> {
         let Some(owner) = self.kv_quota_owner(cache) else {
             return Ok(());
         };

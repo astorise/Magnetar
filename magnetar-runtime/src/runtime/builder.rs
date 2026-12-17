@@ -100,6 +100,7 @@ impl RuntimeBuilder {
             initialized: true,
             trust: self.trust,
             phases: PhaseLedger::default(),
+            inference_states: None,
         }
     }
 }

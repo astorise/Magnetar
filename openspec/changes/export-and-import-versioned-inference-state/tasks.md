@@ -1,6 +1,6 @@
 ## 1. Scope and compatibility
 
-- [x] 1.1 Reconcile D10, G07 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+- [ ] 1.1 Reconcile D10, G07 with the existing contracts linked in proposal.md and record the exact initial supported profile.
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
 - [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
 
@@ -13,7 +13,7 @@
 ## 3. G07 Authorized portable state export import
 
 - [x] 3.1 Implement G07: InferenceStateExport/Import SHALL define a versioned bounded envelope with model digests, dtype/layout, positions, component/adapter/tokenizer and state identities, integrity and explicit source/destination authorization; native handles SHALL NOT cross nodes.
-- [ ] 3.2 Add the positive conformance case: when an authorized destination imports a compatible snapshot, verify it validates trust and capacity and binds fresh local resources before atomically exposing the resumed session.
+- [x] 3.2 Add the positive conformance case: when an authorized destination imports a compatible snapshot, verify it validates trust and capacity and binds fresh local resources before atomically exposing the resumed session.
 - [x] 3.3 Add the failure/isolation case: when the envelope is replayed outside its authorization, corrupted or incompatible, verify import rejects it without state publication and reports a redacted compatibility reason.
 
 ## 4. Qualification, rollout and documentation
@@ -28,14 +28,16 @@
 
 ## Implementation notes (this container)
 
-Implemented: `magnetar-runtime/src/inference_state.rs` (codec, capture, admission, store, bound restore) with 37 unit tests in `inference_state/tests.rs`; layer entry in `quality/layers.toml`.
+Implemented: `magnetar-runtime/src/inference_state.rs` (codec, capture, admission, store, bound restore) with unit tests in `inference_state/tests.rs`; layer entry in `quality/layers.toml`.
+
+Runtime entry points, off by default: `Runtime::enable_inference_state_transfer(budget)` turns them on. `Runtime::export_session_state` captures the session's single live KV cache into an encoded envelope. `Runtime::import_session_state` creates a new session, admits the envelope against the destination template (model, revision, tokenizer, component, adapter, layout, tenant, destination, expiry, replay), binds it into fresh Provider resources and MemoryManager allocations, and attaches the restored cache to the new session. Any refusal removes the new session and releases what was admitted. Runtime tests (in `inference_state/tests.rs`) cover the round trip, a refusal per field with no session published and the envelope left unconsumed, tampering, tenant mismatch, replay, and the disabled default. Mutations that drop the cache attachment, or keep the session after a failed import, make them fail.
 
 Left unchecked, with reasons:
 
-- 1.2: owner decisions and external resources (hardware, checkpoint authorization, thresholds, SLOs, upstream gate A02/D06). Not available in this container.
+- 1.1: the module doc records the supported profile, but there is no test for it. It is a design record, not an implemented and verified item.
+- 1.2: owner decisions and external resources (hardware, checkpoint authorization, thresholds, SLOs, upstream gates A02/D06). Not available in this container.
 - 1.3: no WIT change was made. The envelope is a Runtime-local Rust type, not a Component-facing schema. Whether the cross-node envelope becomes WIT-visible is an owner decision, and that WIT design has not been done.
-- 2.1: live capture is implemented for Float32 contiguous KV on the Reference CPU (`capture_kv_state`). Identities are read from the cache's compatibility record (`identity_from_cache`), not supplied by the caller. Still missing: recurrent state is refused, not captured, and the cache record carries no adapter identity, so `adapter_digest` is always `None`.
-- 2.2: needs a generation path that resumes from restored KV bound to Provider resources, with an RNG continuity check. Restored KV is bound into a fresh cache (3.2) and re-captures bit-exact, but Reference CPU has no per-session step API that continues decoding from an existing cache, so the continuation-token comparison is not implemented.
-- 3.2: `InferenceStateStore::import_bound` validates trust and capacity, creates a fresh KV cache through `KvCacheManager` (committed rows admitted by the page ledger), admits the cache and each K/V store through `MemoryManager` and the Provider, and publishes the session only after binding succeeds. Refusals and failures release everything admitted (`inference_state/tests.rs`). Not ticked: this stops at the store and cache. No Runtime session is created or attached to the restored cache, so the "resumed session" is not exposed through the Runtime.
-- 4.1: `cargo fmt --all --check`, clippy and tests were run for `magnetar-runtime` only. The other workspaces and extension repositories are not present here. The `magnetar-provider-api` `-D warnings` clippy failure is pre-existing and not from this change.
-- 4.2 to 4.7: no WIT, cross-platform, cancellation/lease, real-checkpoint, license/SBOM, disable-control or roadmap-matrix work was done. Hardware and campaign evidence is not available in this container.
+- 2.1: live capture is implemented for Float32 contiguous KV on the Reference CPU (`capture_kv_state`). Identities come from the cache's compatibility record, including the adapter set digest. Still missing: recurrent state is refused, not captured.
+- 2.2: needs a generation path that continues decoding from restored KV, with an RNG continuity check. Restored KV re-captures bit-exact, but the Reference CPU has no per-session step API that continues from an existing cache, so the continuation comparison is not implemented.
+- 4.1 to 4.7: the other workspaces and extension repositories are not present here. No cross-platform, cancellation/lease, real-checkpoint, license/SBOM, disable-control or roadmap-matrix work was done. Hardware and campaign evidence is not available in this container.
+- Limit: a quota refusal after admission (the restored pages do not fit the owning Model Instance's quota) has already consumed a single-use envelope, so it must be exported again.

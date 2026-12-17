@@ -1665,3 +1665,275 @@ fn partial_per_layer_admission_is_rolled_back_completely() {
     assert_eq!(live_bytes(&memory), kv_bytes);
     assert_eq!(kv.caches().count(), 1);
 }
+
+// ---------------------------------------------------------------------
+// Runtime entry points: export of a session's committed state and restore
+// into a fresh session.
+
+fn reference_runtime() -> crate::Runtime {
+    crate::Runtime::builder()
+        .register_provider(std::sync::Arc::new(
+            crate::reference_cpu::ReferenceCpuProvider::new(),
+        ))
+        .build()
+        .unwrap()
+}
+
+fn provider_api(runtime: &crate::Runtime) -> std::sync::Arc<dyn ProviderExecutionApi> {
+    runtime
+        .providers()
+        .provider(crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME)
+        .and_then(|provider| provider.execution_api())
+        .unwrap()
+}
+
+fn adapter_id() -> AdapterArtifactId {
+    AdapterArtifactId::new(
+        AdapterName::new("lora-a").unwrap(),
+        AdapterRevision::new("r1").unwrap(),
+        AdapterDigest::parse(format!("sha256:{}", "c".repeat(64))).unwrap(),
+    )
+}
+
+/// The destination's expectation: the identities and geometry of the model it
+/// runs. Carries no tensors, so nothing is written to the Provider.
+fn template(id: &str) -> KvCache {
+    let model = GenerationModelReference::ModelArtifact(ModelArtifactId::new(
+        ModelArtifactKind::ModelBundle,
+        ModelName::new("state-model").unwrap(),
+        ModelRevision::new("rev-1").unwrap(),
+        ModelDigest::parse(DIGEST_A).unwrap(),
+    ));
+    let mut compatibility = KvCacheCompatibility::new(model, TokenizerId::new("tok-1").unwrap());
+    compatibility.model_architecture = Some("component-1".into());
+    let mut layout = KvCacheLayoutMetadata::contiguous(2, 1, 2, 8, ComputeDType::Float32);
+    layout.storage_dtype = DTypeDescriptor::portable(ComputeDType::Float32);
+    KvCache::new(
+        KvCacheId::new(id).unwrap(),
+        KvCacheScope::Session,
+        compatibility,
+        layout,
+    )
+}
+
+/// A session on `runtime` holding one committed cache of 3 rows, bound to the
+/// reference CPU Provider.
+fn committed_session(runtime: &mut crate::Runtime) -> (InferenceSessionId, KvCacheId) {
+    let session = runtime
+        .create_inference_session(crate::tests::session_creation_request())
+        .unwrap();
+    let provider = provider_api(runtime);
+    let mut cache = kv_cache(provider.as_ref(), 1.0);
+    cache.session = Some(session.clone());
+    cache.residency.provider = Some(crate::ProviderBinding::new(
+        crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME,
+    ));
+    let id = runtime.kv_caches_mut().create(cache).unwrap();
+    runtime.kv_caches_mut().cache_mut(&id).unwrap().lifecycle = KvCacheLifecycleState::Ready;
+    runtime
+        .inference_session_mut(&session)
+        .unwrap()
+        .resources
+        .kv_cache = Some(id.clone());
+    (session, id)
+}
+
+fn runtime_destination() -> ImportDestination {
+    ImportDestination {
+        tenant: "tenant-a".into(),
+        local_node: "node-b".into(),
+        trusted_sources: BTreeSet::from(["node-a".to_string()]),
+        now_millis: 0,
+        max_committed_tokens: 8,
+        max_state_bytes: 1 << 20,
+    }
+}
+
+fn rng() -> SamplingRngState {
+    SamplingRngState::inspectable(vec![1, 2, 3, 4, 5, 6, 7, 8])
+}
+
+fn export_of(
+    runtime: &crate::Runtime,
+    session: &InferenceSessionId,
+    envelope_id: &str,
+) -> Result<Vec<u8>, InferenceStateError> {
+    runtime.export_session_state(session, &rng(), authorization(envelope_id), &limits())
+}
+
+fn import_into(
+    runtime: &mut crate::Runtime,
+    bytes: &[u8],
+    template: KvCache,
+) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
+    runtime.import_session_state(
+        crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME,
+        crate::tests::session_creation_request(),
+        bytes,
+        &limits(),
+        &runtime_destination(),
+        template,
+    )
+}
+
+#[test]
+fn runtime_transfer_is_off_by_default_and_refuses_export_and_import() {
+    let mut source = reference_runtime();
+    let (session, _) = committed_session(&mut source);
+    assert_eq!(
+        export_of(&source, &session, "export-off"),
+        Err(InferenceStateError::TransferDisabled)
+    );
+
+    let mut target = reference_runtime();
+    assert_eq!(
+        import_into(&mut target, &encoded(), template("kv-restored-off")),
+        Err(InferenceStateError::TransferDisabled)
+    );
+    assert_eq!(target.sessions().count(), 0);
+}
+
+#[test]
+fn export_refuses_a_session_without_exactly_one_live_cache() {
+    let mut runtime = reference_runtime();
+    runtime.enable_inference_state_transfer(1 << 20);
+    let session = runtime
+        .create_inference_session(crate::tests::session_creation_request())
+        .unwrap();
+    assert_eq!(
+        export_of(&runtime, &session, "export-none"),
+        Err(InferenceStateError::CaptureUnsupported {
+            reason: "session does not hold exactly one live KV cache",
+        })
+    );
+}
+
+#[test]
+fn runtime_round_trip_restores_committed_state_into_a_fresh_session() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20);
+    let (session, _) = committed_session(&mut source);
+    let bytes = export_of(&source, &session, "export-rt").unwrap();
+    let original = decode_envelope(&bytes, &limits()).unwrap();
+
+    let mut target = reference_runtime();
+    target.enable_inference_state_transfer(1 << 20);
+    let (restored_session, restored_cache) =
+        import_into(&mut target, &bytes, template("kv-restored-rt")).unwrap();
+
+    // The resumed session is published, owns the restored cache, and is the
+    // only session the target holds.
+    assert_eq!(target.sessions().count(), 1);
+    assert_eq!(
+        target
+            .inference_session(&restored_session)
+            .unwrap()
+            .resources
+            .kv_cache
+            .as_ref(),
+        Some(&restored_cache)
+    );
+    let cache = target.kv_cache(&restored_cache).unwrap();
+    assert_eq!(cache.session.as_ref(), Some(&restored_session));
+    assert_eq!(cache.layout.current_token_length, 3);
+
+    // The restored K/V bytes, read back from the target's Provider, are the
+    // bytes that were exported.
+    let recaptured = capture_kv_state(
+        provider_api(&target).as_ref(),
+        cache,
+        &rng(),
+        capture_authorization(),
+        &limits(),
+    )
+    .unwrap();
+    assert_eq!(recaptured.blobs, original.blobs);
+    assert_eq!(recaptured.identity, original.identity);
+    assert_eq!(recaptured.position, original.position);
+}
+
+#[test]
+fn runtime_import_refuses_incompatible_destinations_without_publishing() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20);
+    let (session, _) = committed_session(&mut source);
+    let bytes = export_of(&source, &session, "export-refuse").unwrap();
+
+    let mut target = reference_runtime();
+    target.enable_inference_state_transfer(1 << 20);
+
+    let mut other_component = template("kv-restored-a");
+    other_component.compatibility.model_architecture = Some("component-2".into());
+    assert_eq!(
+        import_into(&mut target, &bytes, other_component),
+        Err(InferenceStateError::IncompatibleState {
+            field: "component_id",
+        })
+    );
+
+    let mut other_adapter = template("kv-restored-b");
+    other_adapter.compatibility.adapter = Some(AdapterSetId::from_adapters([adapter_id()]));
+    assert_eq!(
+        import_into(&mut target, &bytes, other_adapter),
+        Err(InferenceStateError::IncompatibleState {
+            field: "adapter_digest",
+        })
+    );
+
+    let mut other_geometry = template("kv-restored-c");
+    other_geometry.layout = KvCacheLayoutMetadata::contiguous(2, 1, 4, 8, ComputeDType::Float32);
+    other_geometry.layout.storage_dtype = DTypeDescriptor::portable(ComputeDType::Float32);
+    assert_eq!(
+        import_into(&mut target, &bytes, other_geometry),
+        Err(InferenceStateError::IncompatibleState { field: "layout" })
+    );
+
+    // Every refusal left the target without a session, and the envelope was
+    // not consumed by any of them.
+    assert_eq!(target.sessions().count(), 0);
+    let (resumed, _) = import_into(&mut target, &bytes, template("kv-restored-d")).unwrap();
+    assert!(target.inference_session(&resumed).is_ok());
+}
+
+#[test]
+fn runtime_import_refuses_tampered_foreign_and_replayed_envelopes() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20);
+    let (session, _) = committed_session(&mut source);
+    let bytes = export_of(&source, &session, "export-tamper").unwrap();
+
+    let mut target = reference_runtime();
+    target.enable_inference_state_transfer(1 << 20);
+
+    let mut tampered = bytes.clone();
+    let middle = tampered.len() / 2;
+    tampered[middle] ^= 0x01;
+    assert_eq!(
+        import_into(&mut target, &tampered, template("kv-restored-t")),
+        Err(InferenceStateError::IntegrityMismatch)
+    );
+
+    let mut other_tenant = runtime_destination();
+    other_tenant.tenant = "tenant-b".into();
+    assert_eq!(
+        target.import_session_state(
+            crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME,
+            crate::tests::session_creation_request(),
+            &bytes,
+            &limits(),
+            &other_tenant,
+            template("kv-restored-u"),
+        ),
+        Err(InferenceStateError::Unauthorized {
+            reason: "tenant mismatch",
+        })
+    );
+    assert_eq!(target.sessions().count(), 0);
+
+    import_into(&mut target, &bytes, template("kv-restored-v")).unwrap();
+    assert_eq!(
+        import_into(&mut target, &bytes, template("kv-restored-w")),
+        Err(InferenceStateError::Replayed)
+    );
+    assert_eq!(target.sessions().count(), 1);
+}

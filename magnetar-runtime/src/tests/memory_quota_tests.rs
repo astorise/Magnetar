@@ -522,3 +522,156 @@ fn quota_admission_ignores_a_released_load_reservation_when_the_budget_is_full()
         "only the first instance is charged"
     );
 }
+
+/// An adapter whose identity differs by `name`: adapter set identity is
+/// digest-based, so each name gets its own digest.
+fn quota_adapter(name: &str) -> crate::adapter::AdapterArtifact {
+    let hash = name.bytes().fold(0u64, |acc, byte| {
+        acc.wrapping_mul(131).wrapping_add(u64::from(byte))
+    });
+    let mut adapter = crate::adapter::tests::artifact();
+    adapter.id = crate::adapter::AdapterArtifactId::new(
+        crate::adapter::AdapterName::new(name).unwrap(),
+        crate::adapter::AdapterRevision::new("r1").unwrap(),
+        crate::adapter::AdapterDigest::parse(format!("sha256:{hash:064x}")).unwrap(),
+    );
+    adapter
+}
+
+/// A Ready Model Instance on a quota-enabled Runtime, with `headroom` bytes of
+/// quota beyond its residency for adapters and caches.
+fn ready_instance_with_headroom(headroom: u64) -> (Runtime, ModelInstanceId, u64) {
+    let manifest = sealed_creation_manifest();
+    let residency = load_creation_model(&mut creation_runtime(None, &manifest), &manifest)
+        .plan()
+        .expected_resident_bytes;
+    let mut runtime = creation_runtime(None, &manifest);
+    let loaded = load_creation_model(&mut runtime, &manifest);
+    runtime
+        .enable_model_memory_quota(residency + headroom)
+        .unwrap();
+    let instance = runtime
+        .create_model_instance(
+            &loaded,
+            sealed_creation_implementation(),
+            ResourceAffinity::new(FallbackClass::Transparent),
+        )
+        .unwrap();
+    runtime
+        .reserve_model_memory_quota(&instance, headroom)
+        .unwrap();
+    runtime.model_instances_mut().mark_ready(&instance).unwrap();
+    (runtime, instance, residency)
+}
+
+/// F06/F08 on the Runtime: adapter bytes count against the owning Model
+/// Instance's quota, an eviction frees them, and release or retire credits
+/// them back. Off by default: with no pool enabled, nothing is attached.
+#[test]
+fn runtime_adapter_slots_charge_the_model_quota_and_eviction_releases_it() {
+    let (mut runtime, instance, residency) = ready_instance_with_headroom(100);
+    let session = InferenceSessionId::new("adapter-session").unwrap();
+    let first = quota_adapter("lora-first");
+    let second = quota_adapter("lora-second");
+
+    // Off by default.
+    assert_eq!(
+        runtime.attach_model_adapter(&instance, &first, 40, &session),
+        Err(crate::adapter_slots::AdapterSlotError::UnknownModel(
+            instance.clone()
+        ))
+    );
+
+    runtime
+        .enable_model_adapter_slots(
+            &instance,
+            crate::adapter::tests::base(),
+            crate::adapter_slots::AdapterSlotPoolConfig {
+                max_slots: 1,
+                adapter_byte_budget: None,
+            },
+        )
+        .unwrap();
+
+    // Activation counts in the quota.
+    let lease = runtime
+        .attach_model_adapter(&instance, &first, 40, &session)
+        .unwrap();
+    let quota = runtime.model_memory_quota().unwrap();
+    assert_eq!(
+        quota
+            .keyed_charge_of(
+                &instance,
+                &crate::model_instance_quota::ModelCharge::AdapterPool
+            )
+            .unwrap(),
+        40
+    );
+    assert_eq!(quota.charged_of(&instance).unwrap(), residency + 40);
+
+    // An idle adapter stays resident and charged after its lease is released.
+    runtime
+        .release_model_adapter_lease(&instance, lease.id)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency + 40
+    );
+
+    // Evicting it for a second adapter frees its bytes: the charge is the
+    // resident set, not the sum of every adapter ever attached.
+    let second_lease = runtime
+        .attach_model_adapter(&instance, &second, 60, &session)
+        .unwrap();
+    let pool = runtime.model_adapter_slots(&instance).unwrap();
+    assert!(!pool.is_resident(&first.id));
+    assert!(pool.is_resident(&second.id));
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency + 60
+    );
+
+    // A refused attach changes nothing: the second adapter stays resident and
+    // charged, and the pool is untouched.
+    let oversized = quota_adapter("lora-oversized");
+    runtime
+        .release_model_adapter_lease(&instance, second_lease.id)
+        .unwrap();
+    assert!(matches!(
+        runtime.attach_model_adapter(&instance, &oversized, 500, &session),
+        Err(crate::adapter_slots::AdapterSlotError::ModelQuotaExceeded { .. })
+    ));
+    assert!(
+        runtime
+            .model_adapter_slots(&instance)
+            .unwrap()
+            .is_resident(&second.id)
+    );
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency + 60
+    );
+
+    // Retiring the idle adapter credits its bytes back.
+    runtime.retire_model_adapter(&instance, &second.id).unwrap();
+    assert_eq!(
+        runtime
+            .model_memory_quota()
+            .unwrap()
+            .charged_of(&instance)
+            .unwrap(),
+        residency
+    );
+}

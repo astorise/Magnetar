@@ -188,6 +188,9 @@ pub struct Runtime {
     trust: ModelTrustStore,
     /// Per-step phase attribution (A06); disabled unless a caller enables it.
     phases: PhaseLedger,
+    /// Portable inference state transfer (D10/G07). `None` unless a caller
+    /// enables it with `enable_inference_state_transfer`.
+    inference_states: Option<crate::inference_state::InferenceStateStore>,
 }
 impl Runtime {
     pub fn builder() -> RuntimeBuilder {
