@@ -26,8 +26,8 @@ use crate::generation::{
 };
 use crate::serving_loop::{
     ContinuousServingLoop, PrefillChunk, ServingError, ServingPolicy, ServingRequest,
-    ServingSessionId, ServingStep, ServingStepExecutor, SessionOutcome, StepOutcome,
-    drive_to_completion,
+    ServingSessionId, ServingStep, ServingStepExecutor, SessionMetrics, SessionOutcome,
+    StepOutcome, drive_to_completion,
 };
 use crate::speculative_generation::VerifyTarget;
 

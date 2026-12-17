@@ -41,6 +41,9 @@ pub struct ServedOnModel {
     pub tokens: BTreeMap<ServingSessionId, Vec<u32>>,
     /// How each session ended: completed its budget, stopped at EOS, or failed.
     pub outcomes: BTreeMap<ServingSessionId, SessionOutcome>,
+    /// Each session's step-count metrics (plan ticks, not wall-clock time):
+    /// admission, first token, and finish. TTFT and TPOT fairness read these.
+    pub metrics: BTreeMap<ServingSessionId, SessionMetrics>,
     pub prefix: ServingPrefixReport,
 }
 
@@ -204,10 +207,10 @@ impl<'a> StepServingExecutor<'a> {
         // The loop's own stop check, over the history including this token.
         let reason = stop_reason_for(session.step.generation_request(), &session.generated);
         match reason {
-            // The loop delivers its EOS token and then stops, whatever the
-            // output policy (its tokens include EOS). The session's KV is
+            // The loop delivers its EOS or stop token and then stops, whatever
+            // the output policy (its tokens include it). The session's KV is
             // released now: nothing more runs for it.
-            Some(FinishReason::EosToken) => {
+            Some(FinishReason::EosToken | FinishReason::StopToken) => {
                 if let Some(mut ended) = self.active.remove(&id) {
                     let _ = self.model.step_cancel(&mut ended.step);
                 }
@@ -339,12 +342,11 @@ pub(super) fn validate_serving_spec(spec: &ServingSessionSpec) -> Result<(), Ser
     if !spec.parameters.logits_processors.is_empty() {
         return refuse("serving sessions do not run logits processors");
     }
-    if !spec.stop.stop_token_ids.is_empty()
-        || !spec.stop.stop_token_patterns.is_empty()
+    if !spec.stop.stop_token_patterns.is_empty()
         || !spec.stop.stop_text_sequences.is_empty()
         || !spec.stop.prepared_stop_sequences.is_empty()
     {
-        return refuse("serving honors the EOS stop condition only");
+        return refuse("serving honors the EOS and stop-token conditions only");
     }
     Ok(())
 }
@@ -391,9 +393,14 @@ pub fn serve_on_production_model_with(
                 .map(|outcome| (*id, outcome.clone()))
         })
         .collect();
+    let metrics: BTreeMap<ServingSessionId, SessionMetrics> = ids
+        .iter()
+        .filter_map(|id| loop_state.metrics(*id).map(|metrics| (*id, metrics)))
+        .collect();
     served.map(|tokens| ServedOnModel {
         tokens,
         outcomes,
+        metrics,
         prefix,
     })
 }

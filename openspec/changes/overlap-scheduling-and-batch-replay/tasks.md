@@ -35,3 +35,7 @@ Implemented in `magnetar-runtime`: `overlap_scheduling` (E03 pipeline state mach
 - 2.2 stays open: overlap is evidenced in the trace of the contract, not against device work.
 - 3.2 stays open: padding and capture accounting are tested, but replay benefit needs CUDA hardware.
 - 1.1 to 1.3, 4.1 to 4.7 stay open: owner decisions, real hardware and checkpoints, qualification campaigns, and the full multi-workspace gate are not available in this container.
+
+### Why 2.1 is not reachable on the Reference CPU with the current serving loop
+
+`serve-continuous-batches-with-qos` (`serving_loop`) keeps one step in flight: `plan_step` returns `StepInFlight` until `complete_step` runs, and the production executor (`StepServingExecutor`) runs each step synchronously. Preparing the schedule of N+1 while N executes is therefore not possible on that path without changing the loop's one-in-flight contract, which is a design decision not yet taken. Overlap would also need a second execution context (a thread or device queue) that the Reference CPU path does not have. Until that decision, 2.1 and 2.2 stay open. Nothing here changes the default: overlap remains behind `Scheduler::with_overlap_scheduling`, which is off by default.

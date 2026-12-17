@@ -757,3 +757,54 @@ fn serving_loop_on_reference_cpu_generation_is_token_identical() {
     assert_eq!(looped, direct);
     assert_eq!(timed, direct);
 }
+
+/// Admission defers what does not fit and never publishes partial KV. A session
+/// whose commitment would exceed the KV budget waits with nothing committed,
+/// and a prompt that cannot be segmented runs whole in one chunk or not at all.
+#[test]
+fn admission_defers_without_partial_kv_for_memory_and_unsegmentable_prompts() {
+    let mut tight = policy();
+    tight.kv_capacity_tokens = 12;
+    let mut harness = Harness::new(tight);
+    let first = request(1, 4, 4); // commits 8 of 12
+    let second = request(2, 4, 4); // would commit 16 in total: must wait
+    harness.submit(first);
+    harness.submit(second);
+
+    let step = harness.tick(None).expect("first session runs");
+    assert!(
+        step.prefill.iter().all(|chunk| chunk.session != sid(2)),
+        "a session over the KV budget is never planned"
+    );
+    assert_eq!(harness.lp.phase(sid(2)), Some(SessionPhase::Waiting));
+    assert_eq!(harness.lp.committed_kv_tokens(), 8);
+    harness.run_to_idle();
+    assert_eq!(harness.traces[&sid(1)], expected_trace(first));
+    assert_eq!(harness.traces[&sid(2)], expected_trace(second));
+    assert_eq!(harness.lp.outcome(sid(2)), Some(&SessionOutcome::Completed));
+    harness.check_invariants();
+
+    // An unsegmentable 8-token prompt (the whole step budget) beside a decoder:
+    // every chunk it is planned with covers its whole prompt, never a part.
+    let mut harness = Harness::new(policy());
+    let decoder = request(1, 2, 12);
+    let mut unsegmentable = request(3, 8, 2);
+    unsegmentable.supports_chunked_prefill = false;
+    harness.submit(decoder);
+    harness.submit(unsegmentable);
+    while harness.lp.has_unfinished_sessions() {
+        let Some(step) = harness.tick(None) else {
+            break;
+        };
+        for chunk in step.prefill.iter().filter(|c| c.session == sid(3)) {
+            assert_eq!(
+                (chunk.start_position, chunk.len, chunk.completes_prefill),
+                (0, 8, true),
+                "an unsegmentable prompt is never prefilled in part"
+            );
+        }
+    }
+    assert_eq!(harness.traces[&sid(1)], expected_trace(decoder));
+    assert_eq!(harness.traces[&sid(3)], expected_trace(unsegmentable));
+    assert_eq!(harness.lp.committed_kv_tokens(), 0);
+}
