@@ -18,7 +18,6 @@
 
 use super::session_steps::{
     FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, ProductionVerifyTarget,
-    greedy_token_from_logits,
 };
 use super::*;
 use crate::speculative_generation::{
@@ -151,12 +150,6 @@ impl VerifyTarget for PrefilledTarget<'_> {
     }
 }
 
-fn greedy_or_fail(logits: &[f32]) -> Result<TokenId, InferenceApiError> {
-    greedy_token_from_logits(logits).ok_or_else(|| InferenceApiError::GenerationFailed {
-        reason: "the step produced no logits".into(),
-    })
-}
-
 fn speculation_failed(error: SpeculationError) -> InferenceApiError {
     InferenceApiError::GenerationFailed {
         reason: error.to_string(),
@@ -216,7 +209,7 @@ impl ProductionLoadedModel {
         // Prefilled and its first token committed: the shape a prefix must
         // have to serve a boundary (`prefix_miss_reason`).
         let prefilled = self.step_prefill(&mut session).and_then(|logits| {
-            let token = greedy_or_fail(&logits)?;
+            let token = session.select_token(logits)?;
             self.step_commit(&mut session, token)
         });
         if let Err(error) = prefilled {
@@ -267,6 +260,58 @@ impl ProductionLoadedModel {
     /// Lookups that prefilled the whole prompt (no match, or a safe miss).
     pub fn prefix_reuse_misses(&self) -> u64 {
         self.prefix_store.misses
+    }
+
+    /// The boundary of the longest registered prefix of `prompt` under `key`,
+    /// when one is a strict prefix of it. A pure lookup: no KV is touched and no
+    /// counter moves. Serving admission reads it to credit the loop before the
+    /// session is bound (`bind_serving_prefix`).
+    pub(crate) fn serving_prefix_boundary(&self, key: &str, prompt: &[TokenId]) -> Option<usize> {
+        self.prefix_store
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.key == key
+                    && entry.tokens.len() < prompt.len()
+                    && prompt.starts_with(&entry.tokens)
+            })
+            .map(|entry| entry.tokens.len())
+            .max()
+    }
+
+    /// Binds the registered prefix of `prompt` under `key` that ends at
+    /// `boundary` into `session`, for serving admission. `Ok(true)` is a hit:
+    /// the prefix's rows are bound and the session's staged row count is at
+    /// `boundary`. `Ok(false)` is a safe miss, counted, and nothing changed.
+    pub(crate) fn bind_serving_prefix(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        prompt: &[TokenId],
+        key: &str,
+        boundary: usize,
+    ) -> Result<bool, InferenceApiError> {
+        let index = self.prefix_store.entries.iter().position(|entry| {
+            entry.key == key && entry.tokens.len() == boundary && prompt.starts_with(&entry.tokens)
+        });
+        let Some(index) = index else {
+            self.prefix_store.misses += 1;
+            return Ok(false);
+        };
+        // Taken out for the call, as `reuse_registered_prefix` does, and
+        // reinserted at the most recent end whatever the outcome.
+        let entry = self.prefix_store.entries.remove(index);
+        let outcome = self.bind_shared_prefix(session, &entry.session, boundary);
+        self.prefix_store.entries.push(entry);
+        match outcome? {
+            None => {
+                self.prefix_store.hits += 1;
+                Ok(true)
+            }
+            Some(_) => {
+                self.prefix_store.misses += 1;
+                Ok(false)
+            }
+        }
     }
 
     /// Whether the whole-prompt prefill graphs of a `prompt_len` prompt carry
@@ -333,14 +378,16 @@ impl ProductionLoadedModel {
         }
     }
 
-    /// Generates greedily through one step session: prefix reuse when `key`
-    /// names a scope with a matching registration, then either speculative
-    /// verification or plain decode. `on_token` sees each token as it is
+    /// Generates through one step session under `parameters`: prefix reuse
+    /// when `key` names a scope with a matching registration, then either
+    /// speculative verification or plain decode. Each token is the generation
+    /// loop's selection for the request. `on_token` sees each token as it is
     /// emitted; breaking stops the run as a cancellation.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn generate_tokens_by_steps(
         &mut self,
         prompt: &[TokenId],
+        parameters: &GenerationParameters,
         max_new_tokens: usize,
         key: Option<&str>,
         speculation: &SpeculationSettings,
@@ -349,11 +396,21 @@ impl ProductionLoadedModel {
         should_cancel: &mut dyn FnMut(usize) -> bool,
         on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
     ) -> Result<StepGeneration, InferenceApiError> {
+        // The loop checks cancellation before its first step, so an expired
+        // deadline ends the run before any model work and delivers nothing.
+        if should_cancel(0) {
+            return Ok(StepGeneration {
+                tokens: Vec::new(),
+                finish_reason: FinishReason::Cancelled,
+                speculation: None,
+            });
+        }
         let mut session = self.begin_step_session_in_scope(
             PromptInput::TokenIds(prompt.to_vec()),
             max_new_tokens,
             key,
         )?;
+        session.set_selection(parameters);
         let outcome = self.run_session_steps(
             &mut session,
             prompt,
@@ -399,7 +456,7 @@ impl ProductionLoadedModel {
             Some(logits) => logits,
             None => self.step_prefill(session)?,
         };
-        let first = greedy_or_fail(&logits)?;
+        let first = session.select_token(logits)?;
         self.step_commit(session, first)?;
 
         let speculate = speculation.enabled;
@@ -449,7 +506,7 @@ impl ProductionLoadedModel {
                 break FinishReason::Cancelled;
             }
             let logits = self.step_decode(session)?;
-            token = greedy_or_fail(&logits)?;
+            token = session.select_token(logits)?;
             self.step_commit(session, token)?;
         };
         Ok(StepGeneration {
@@ -590,6 +647,7 @@ impl ProductionLoadedModel {
         };
         let outcome = self.generate_tokens_by_steps(
             prompt,
+            &prepared.generation_request.parameters,
             max_new_tokens,
             key.as_deref(),
             &speculation,

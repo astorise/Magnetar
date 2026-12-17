@@ -130,6 +130,12 @@ pub enum ObservedIngestionSource {
     DeploymentPackage,
     Ci,
     ExternalArtifactSource,
+    /// Bytes served by a `kernel-package` Component. Like every observed
+    /// source it grants no trust: the Component's own signature never
+    /// extends to the bundles it serves.
+    ComponentServed {
+        component_digest: String,
+    },
     OptimizationCampaign,
     TachyonDistributed,
     VendorPackage,
@@ -144,6 +150,9 @@ impl ObservedIngestionSource {
             Self::DeploymentPackage => "deployment-package".into(),
             Self::Ci => "ci".into(),
             Self::ExternalArtifactSource => "external-artifact-source".into(),
+            Self::ComponentServed { component_digest } => {
+                format!("component-served:{component_digest}")
+            }
             Self::OptimizationCampaign => "optimization-campaign".into(),
             Self::TachyonDistributed => "tachyon-distributed".into(),
             Self::VendorPackage => "vendor-package".into(),

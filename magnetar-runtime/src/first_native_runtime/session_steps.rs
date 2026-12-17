@@ -18,10 +18,16 @@
 
 use super::prefill_buckets::{LOGITS_ROW_INPUT, pad_prompt_ids};
 use super::recurrent_state::{recurrent_bindings, recurrent_frontier_miss};
+use super::reuse::sharing_key;
 use super::*;
+use crate::FinishReason;
+use crate::generation::{
+    GenerationParameters, StopConditions, loop_selected_token, stop_reason_for,
+};
 use crate::serving_loop::{
     ContinuousServingLoop, PrefillChunk, ServingError, ServingPolicy, ServingRequest,
-    ServingSessionId, ServingStep, ServingStepExecutor, StepOutcome, drive_to_completion,
+    ServingSessionId, ServingStep, ServingStepExecutor, SessionOutcome, StepOutcome,
+    drive_to_completion,
 };
 use crate::speculative_generation::VerifyTarget;
 
@@ -88,6 +94,10 @@ pub struct FirstNativeStepSession {
     /// The caller's sharing scope. Only sessions begun under the same scope
     /// key may reuse each other's prefix rows; `None` never shares.
     scope: Option<String>,
+    /// The parameters the session's tokens are selected under: the serving
+    /// request's, so every selection is the generation loop's for that
+    /// request (`GenerationParameters::greedy` until the caller sets them).
+    selection: GenerationParameters,
 }
 
 /// A verification pass between its run and its commit.
@@ -120,6 +130,44 @@ impl FirstNativeStepSession {
     /// The tokens this session committed, in generation order.
     pub fn committed_tokens(&self) -> &[TokenId] {
         &self.committed
+    }
+
+    /// Sets the parameters this session's tokens are selected under: those of
+    /// the request it serves.
+    pub(crate) fn set_selection(&mut self, parameters: &GenerationParameters) {
+        self.selection = parameters.clone();
+    }
+
+    /// Sets the stop conditions the session's tokens are checked against. The
+    /// generation loop's own `stop_reason_for` reads them, so the serving path
+    /// stops exactly where the loop stops. Set before the first step.
+    pub(crate) fn set_stop_conditions(&mut self, stop: &StopConditions) {
+        self.request.stop_conditions = stop.clone();
+    }
+
+    /// The request the session runs, with its prompt, budgets and stop
+    /// conditions as the generation loop reads them.
+    pub(crate) fn generation_request(&self) -> &GenerationRequest {
+        &self.request
+    }
+
+    /// The token the generation loop selects for `logits` after the committed
+    /// tokens: the loop's own selection under this session's parameters.
+    pub(crate) fn select_token(&self, logits: Vec<f32>) -> Result<TokenId, InferenceApiError> {
+        self.select_token_after(&[], logits)
+    }
+
+    /// The token the generation loop selects for `logits` after the committed
+    /// tokens followed by `drafts`. Verification uses it for each row, so a
+    /// row's choice is the loop's choice at that position.
+    pub(crate) fn select_token_after(
+        &self,
+        drafts: &[TokenId],
+        logits: Vec<f32>,
+    ) -> Result<TokenId, InferenceApiError> {
+        let history: Vec<TokenId> = self.committed.iter().chain(drafts).copied().collect();
+        loop_selected_token(&self.request, &self.selection, &history, logits)
+            .map_err(InferenceApiError::from)
     }
 
     pub fn prompt_token_count(&self) -> u64 {
@@ -225,6 +273,7 @@ impl ProductionLoadedModel {
         let sequence = STEP_SESSION_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut request = prepared.generation_request;
         request.request_id = GenerationRequestId::new(format!("step-session-{sequence}"))?;
+        let selection = request.parameters.clone();
         Ok(FirstNativeStepSession {
             session: prepared.session,
             request,
@@ -237,6 +286,7 @@ impl ProductionLoadedModel {
             verify: None,
             verify_plans: BTreeMap::new(),
             scope: scope.map(str::to_owned),
+            selection,
         })
     }
 
@@ -687,24 +737,47 @@ impl ProductionLoadedModel {
         prefix: &FirstNativeStepSession,
         boundary: usize,
     ) -> Result<FirstNativePrefixPrefill, InferenceApiError> {
+        if let Some(reason) = self.bind_shared_prefix(session, prefix, boundary)? {
+            return Ok(FirstNativePrefixPrefill::Miss { reason });
+        }
+        let prompt = session.prompt_token_count();
+        let span_len = session.staged.as_ref().map_or(0, |staged| staged.span_len);
+        let mut done = boundary as u64;
+        loop {
+            let rows = span_len.min(prompt - done);
+            match self.step_prefill_span(session, rows)? {
+                Some(logits) => return Ok(FirstNativePrefixPrefill::Reused { logits }),
+                None => done += rows,
+            }
+        }
+    }
+
+    /// Binds the prefix's first `boundary` committed rows into `session`, as
+    /// the first half of [`Self::step_prefill_from_prefix`]. On success the
+    /// session is prefilling with its staged row count at `boundary`, so the
+    /// suffix runs through [`Self::step_prefill_span`] from there, in any span
+    /// split the caller plans. Returns the reason on a safe miss, which changes
+    /// nothing; the caller then prefills the prefix rows itself.
+    pub(crate) fn bind_shared_prefix(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+        prefix: &FirstNativeStepSession,
+        boundary: usize,
+    ) -> Result<Option<&'static str>, InferenceApiError> {
         require_phase(
             session,
             &[FirstNativeStepPhase::Open],
             "prefill from prefix",
         )?;
         if let Some(reason) = prefix_miss_reason(session, prefix, boundary) {
-            return Ok(FirstNativePrefixPrefill::Miss { reason });
+            return Ok(Some(reason));
         }
         let prefix_kv = match self
             .execution_engine
             .decode_kv_state(&mut self.runtime, &prefix.request)
         {
             Ok(state) => state,
-            Err(_) => {
-                return Ok(FirstNativePrefixPrefill::Miss {
-                    reason: "prefix has no committed KV state",
-                });
-            }
+            Err(_) => return Ok(Some("prefix has no committed KV state")),
         };
         // Resolved against the Provider the prefill plan runs on, as the
         // stores themselves are: an unresolved Provider would fall back to f32.
@@ -722,9 +795,9 @@ impl ProductionLoadedModel {
         if kv_quantization_mode(precisions).is_some()
             || prefix_kv.compatibility.quantization_mode.is_some()
         {
-            return Ok(FirstNativePrefixPrefill::Miss {
-                reason: "prefix reuse copies f32 KV rows only; this store is not f32",
-            });
+            return Ok(Some(
+                "prefix reuse copies f32 KV rows only; this store is not f32",
+            ));
         }
         let prompt = session.prompt_token_count();
         let span_len = session.span_length.unwrap_or(prompt - boundary as u64);
@@ -734,15 +807,15 @@ impl ProductionLoadedModel {
         let graphs = self.prompt_graphs(span_len)?;
         let bindings = if graphs.recurrent {
             if !(prompt - boundary as u64).is_multiple_of(span_len) {
-                return Ok(FirstNativePrefixPrefill::Miss {
-                    reason: "recurrent prefix reuse needs spans that divide the suffix",
-                });
+                return Ok(Some(
+                    "recurrent prefix reuse needs spans that divide the suffix",
+                ));
             }
             let bindings = recurrent_bindings(&graphs.prefill)?;
             if let Some(reason) =
                 recurrent_frontier_miss(&self.runtime, &prefix_kv.cache, &bindings)
             {
-                return Ok(FirstNativePrefixPrefill::Miss { reason });
+                return Ok(Some(reason));
             }
             bindings
         } else {
@@ -775,14 +848,7 @@ impl ProductionLoadedModel {
             .as_mut()
             .expect("span prefill was begun")
             .rows = boundary as u64;
-        let mut done = boundary as u64;
-        loop {
-            let rows = span_len.min(prompt - done);
-            match self.step_prefill_span(session, rows)? {
-                Some(logits) => return Ok(FirstNativePrefixPrefill::Reused { logits }),
-                None => done += rows,
-            }
-        }
+        Ok(None)
     }
 
     /// Admits this session's KV state with the prefix's first `boundary` rows
@@ -1259,7 +1325,10 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
             .model
             .step_prefill(self.session)
             .map_err(|error| error.to_string())?;
-        let token = greedy_token_from_logits(&logits).ok_or("the prefill produced no logits")?;
+        let token = self
+            .session
+            .select_token(logits)
+            .map_err(|error| error.to_string())?;
         self.model
             .step_commit(self.session, token)
             .map_err(|error| error.to_string())?;
@@ -1284,9 +1353,14 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
             .model
             .step_verify(self.session, &tokens[1..])
             .map_err(|error| error.to_string())?;
-        rows.iter()
-            .map(|row| {
-                greedy_token_from_logits(row).ok_or_else(|| "an empty logits row".to_string())
+        // Row `i` is the choice after input `i`: after the committed tokens
+        // and the first `i` drafts. Nothing was committed by the pass.
+        rows.into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                self.session
+                    .select_token_after(&tokens[1..index + 1], row)
+                    .map_err(|error| error.to_string())
             })
             .collect()
     }
@@ -1334,60 +1408,185 @@ fn prefix_miss_reason(
 /// cancellation, deadlines), and this executor runs it. Each token is the
 /// greedy choice of its step's logits, so a session's tokens equal the
 /// generation loop's tokens for the same prompt.
+/// One session served on a production model: its loop request, its prompt, and
+/// the settings its tokens are selected and stopped under. Selection is the
+/// generation loop's (`loop_selected_token` under `parameters`), and stopping
+/// is the loop's `stop_reason_for` under `stop`, so the served tokens are the
+/// tokens the loop returns for the same request.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[derive(Clone, Debug)]
+pub struct ServingSessionSpec {
+    pub request: ServingRequest,
+    pub prompt: Vec<TokenId>,
+    pub parameters: GenerationParameters,
+    pub stop: StopConditions,
+}
+
+/// What a served batch did with shared prefixes
+/// (`reuse-compatible-prefixes-in-batches`). A hit bound a registered
+/// prefix's rows; a miss was a safe miss, and the prefix rows were prefilled
+/// instead. Only `prefill_rows_avoided` is saved work; lookups are not.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServingPrefixReport {
+    pub hits: u64,
+    pub misses: u64,
+    pub prefill_rows_avoided: u64,
+}
+
+/// A served batch: the tokens each session delivered, in order, and the
+/// shared-prefix report.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[derive(Clone, Debug)]
+pub struct ServedOnModel {
+    pub tokens: BTreeMap<ServingSessionId, Vec<u32>>,
+    /// How each session ended: completed its budget, stopped at EOS, or failed.
+    pub outcomes: BTreeMap<ServingSessionId, SessionOutcome>,
+    pub prefix: ServingPrefixReport,
+}
+
+/// A session not yet begun: its spec, its sharing key, and the boundary the
+/// loop was credited with when it was submitted.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+struct WaitingSession {
+    spec: ServingSessionSpec,
+    key: Option<String>,
+    boundary: Option<usize>,
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub struct StepServingExecutor<'a> {
     model: &'a mut ProductionLoadedModel,
     span_length: u64,
-    /// Sessions not yet begun, by prompt and generation budget.
-    waiting: BTreeMap<ServingSessionId, (Vec<TokenId>, usize)>,
+    /// Sessions not yet begun.
+    waiting: BTreeMap<ServingSessionId, WaitingSession>,
     active: BTreeMap<ServingSessionId, ServingStepSession>,
+    report: ServingPrefixReport,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 struct ServingStepSession {
     step: FirstNativeStepSession,
     max_new_tokens: usize,
-    emitted: usize,
+    /// The tokens selected so far, the history the loop's stop check reads.
+    generated: Vec<TokenId>,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 impl<'a> StepServingExecutor<'a> {
     /// `span_length` is the pass length every chunked prefill runs; a serving
-    /// policy's largest prefill chunk is the natural choice.
+    /// policy's largest prefill chunk is the natural choice. `boundary` is the
+    /// prefix the loop was credited with for a session, if any.
     pub fn new(
         model: &'a mut ProductionLoadedModel,
         span_length: u64,
-        sessions: impl IntoIterator<Item = (ServingSessionId, Vec<TokenId>, usize)>,
+        sessions: impl IntoIterator<Item = (ServingSessionSpec, Option<usize>)>,
     ) -> Self {
         Self {
             model,
             span_length,
             waiting: sessions
                 .into_iter()
-                .map(|(id, prompt, max_new)| (id, (prompt, max_new)))
+                .map(|(spec, boundary)| {
+                    let key = spec
+                        .parameters
+                        .prefix_scope
+                        .as_deref()
+                        .map(|scope| sharing_key(scope, None));
+                    (
+                        spec.request.id,
+                        WaitingSession {
+                            spec,
+                            key,
+                            boundary,
+                        },
+                    )
+                })
                 .collect(),
             active: BTreeMap::new(),
+            report: ServingPrefixReport::default(),
         }
     }
 
-    /// Begins a waiting session, at its first chunk.
+    /// The shared-prefix report so far.
+    pub fn prefix_report(&self) -> ServingPrefixReport {
+        self.report.clone()
+    }
+
+    /// Prefills the first `boundary` prompt rows of `step` in spans, for a
+    /// session whose prefix could not be bound: the same rows a whole-prompt
+    /// chunked prefill commits, so the decode that follows is unchanged.
+    fn prefill_prefix_rows(
+        &mut self,
+        step: &mut FirstNativeStepSession,
+        boundary: usize,
+    ) -> Result<(), String> {
+        let mut done = 0u64;
+        while done < boundary as u64 {
+            let rows = self.span_length.min(boundary as u64 - done);
+            match self
+                .model
+                .step_prefill_span(step, rows)
+                .map_err(|error| error.to_string())?
+            {
+                None => done += rows,
+                Some(_) => {
+                    return Err("the prefix rows completed the prompt before its suffix".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Begins a waiting session, at its first chunk. A session credited with a
+    /// registered prefix binds that prefix's rows here, when the loop admits
+    /// it; a safe miss prefills them instead, so the credit never changes the
+    /// session's rows.
     fn begin(&mut self, id: ServingSessionId) -> Result<(), String> {
-        let (prompt, max_new_tokens) = self
+        let waiting = self
             .waiting
             .remove(&id)
             .ok_or_else(|| format!("session {id} has no prompt"))?;
+        let spec = &waiting.spec;
+        let max_new_tokens = spec.request.max_new_tokens;
         let mut step = self
             .model
-            .begin_step_session(PromptInput::TokenIds(prompt), max_new_tokens)
+            .begin_step_session_in_scope(
+                PromptInput::TokenIds(spec.prompt.clone()),
+                max_new_tokens,
+                waiting.key.as_deref(),
+            )
             .map_err(|error| error.to_string())?;
-        step.set_span_length(self.span_length)
-            .map_err(|error| error.to_string())?;
+        let configured = (|| -> Result<(), String> {
+            step.set_span_length(self.span_length)
+                .map_err(|error| error.to_string())?;
+            step.set_selection(&spec.parameters);
+            step.set_stop_conditions(&spec.stop);
+            if let (Some(key), Some(boundary)) = (waiting.key.as_deref(), waiting.boundary) {
+                let bound = self
+                    .model
+                    .bind_serving_prefix(&mut step, &spec.prompt, key, boundary)
+                    .map_err(|error| error.to_string())?;
+                if bound {
+                    self.report.hits += 1;
+                    self.report.prefill_rows_avoided += boundary as u64;
+                } else {
+                    self.report.misses += 1;
+                    self.prefill_prefix_rows(&mut step, boundary)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(reason) = configured {
+            let _ = self.model.step_cancel(&mut step);
+            return Err(reason);
+        }
         self.active.insert(
             id,
             ServingStepSession {
                 step,
                 max_new_tokens,
-                emitted: 0,
+                generated: Vec::new(),
             },
         );
         Ok(())
@@ -1395,22 +1594,43 @@ impl<'a> StepServingExecutor<'a> {
 
     /// Commits the greedy token of `logits` for `id` and reports it.
     fn emit(&mut self, id: ServingSessionId, logits: &[f32]) -> StepOutcome {
-        let Some(token) = greedy_token_from_logits(logits) else {
-            return StepOutcome::Failed("step produced no logits".into());
-        };
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} is not open"));
         };
-        if let Err(error) = self.model.step_commit(&mut session.step, token) {
-            return StepOutcome::Failed(error.to_string());
+        let token = match session.step.select_token(logits.to_vec()) {
+            Ok(token) => token,
+            Err(error) => return StepOutcome::Failed(error.to_string()),
+        };
+        session.generated.push(token);
+        // The loop's own stop check, over the history including this token.
+        let reason = stop_reason_for(session.step.generation_request(), &session.generated);
+        match reason {
+            // The loop delivers its EOS token and then stops, whatever the
+            // output policy (its tokens include EOS). The session's KV is
+            // released now: nothing more runs for it.
+            Some(FinishReason::EosToken) => {
+                if let Some(mut ended) = self.active.remove(&id) {
+                    let _ = self.model.step_cancel(&mut ended.step);
+                }
+                StepOutcome::StopAfter(token)
+            }
+            None | Some(FinishReason::MaxNewTokens | FinishReason::MaxTotalTokens) => {
+                if let Err(error) = self.model.step_commit(&mut session.step, token) {
+                    return StepOutcome::Failed(error.to_string());
+                }
+                if reason.is_some()
+                    && let Err(error) = self.model.step_finish(&mut session.step)
+                {
+                    return StepOutcome::Failed(error.to_string());
+                }
+                StepOutcome::Token(token)
+            }
+            // Validation refuses stop tokens, stop sequences and cancellation
+            // for serving, so the loop cannot stop here for another reason.
+            Some(other) => {
+                StepOutcome::Failed(format!("the serving path does not stop on {other:?}"))
+            }
         }
-        session.emitted += 1;
-        if session.emitted == session.max_new_tokens
-            && let Err(error) = self.model.step_finish(&mut session.step)
-        {
-            return StepOutcome::Failed(error.to_string());
-        }
-        StepOutcome::Token(token)
     }
 
     fn prefill(&mut self, chunk: &PrefillChunk) -> Option<StepOutcome> {
@@ -1481,24 +1701,100 @@ pub fn serve_on_production_model(
     policy: ServingPolicy,
     sessions: &[(ServingRequest, Vec<TokenId>)],
 ) -> Result<BTreeMap<ServingSessionId, Vec<u32>>, ServingError> {
-    let mut loop_state = ContinuousServingLoop::new(policy)?;
-    for (request, prompt) in sessions {
-        if request.prompt_tokens != prompt.len() {
-            return Err(ServingError::InvalidRequest {
-                reason: "a request's prompt_tokens must equal its prompt length",
-            });
-        }
-        loop_state.submit(*request)?;
+    let specs: Vec<ServingSessionSpec> = sessions
+        .iter()
+        .map(|(request, prompt)| ServingSessionSpec {
+            request: *request,
+            prompt: prompt.clone(),
+            parameters: GenerationParameters::greedy(),
+            stop: StopConditions::default(),
+        })
+        .collect();
+    serve_on_production_model_with(model, policy, &specs).map(|served| served.tokens)
+}
+
+/// Refuses a session setting the serving path does not carry. Every refusal
+/// names the setting, so no session runs with tokens the loop would not
+/// produce for its request.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn validate_serving_spec(spec: &ServingSessionSpec) -> Result<(), ServingError> {
+    let refuse = |reason: &'static str| Err(ServingError::InvalidRequest { reason });
+    if spec.request.prompt_tokens != spec.prompt.len() {
+        return refuse("a request's prompt_tokens must equal its prompt length");
     }
-    let ids: Vec<ServingSessionId> = sessions.iter().map(|(request, _)| request.id).collect();
-    let mut executor = StepServingExecutor::new(
-        model,
-        policy.max_prefill_chunk_tokens as u64,
-        sessions
-            .iter()
-            .map(|(request, prompt)| (request.id, prompt.clone(), request.max_new_tokens)),
-    );
+    if spec.parameters.validate().is_err() {
+        return refuse("a session's generation parameters are invalid");
+    }
+    if !(spec.parameters.greedy || !spec.parameters.sampling_enabled) {
+        return refuse("serving selects greedily only");
+    }
+    if spec.parameters.speculation.enabled {
+        return refuse("serving does not run speculative decoding");
+    }
+    if spec.parameters.adapter_set.is_some() {
+        return refuse("serving sessions do not carry an adapter set");
+    }
+    if spec.parameters.kv_precisions.is_some() {
+        return refuse("serving sessions do not carry a request-level KV precision");
+    }
+    if !spec.parameters.logits_processors.is_empty() {
+        return refuse("serving sessions do not run logits processors");
+    }
+    if !spec.stop.stop_token_ids.is_empty()
+        || !spec.stop.stop_token_patterns.is_empty()
+        || !spec.stop.stop_text_sequences.is_empty()
+        || !spec.stop.prepared_stop_sequences.is_empty()
+    {
+        return refuse("serving honors the EOS stop condition only");
+    }
+    Ok(())
+}
+
+/// Serves `sessions` through the continuous serving loop on `model`, each
+/// under its own generation parameters and stop conditions. Shared prefixes
+/// are used where a session's scope has a registered prefix of its prompt:
+/// the loop is credited with the prefix, and the executor binds its rows when
+/// the loop admits the session.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn serve_on_production_model_with(
+    model: &mut ProductionLoadedModel,
+    policy: ServingPolicy,
+    sessions: &[ServingSessionSpec],
+) -> Result<ServedOnModel, ServingError> {
+    let mut loop_state = ContinuousServingLoop::new(policy)?;
+    let mut credited = Vec::with_capacity(sessions.len());
+    for spec in sessions {
+        validate_serving_spec(spec)?;
+        // Only the request's own scope is looked up: adapters are refused above.
+        let boundary = spec
+            .parameters
+            .prefix_scope
+            .as_deref()
+            .map(|scope| sharing_key(scope, None))
+            .and_then(|key| model.serving_prefix_boundary(&key, &spec.prompt));
+        match boundary {
+            Some(boundary) => loop_state.submit_with_prefilled_prefix(spec.request, boundary)?,
+            None => loop_state.submit(spec.request)?,
+        }
+        credited.push((spec.clone(), boundary));
+    }
+    let ids: Vec<ServingSessionId> = sessions.iter().map(|spec| spec.request.id).collect();
+    let mut executor =
+        StepServingExecutor::new(model, policy.max_prefill_chunk_tokens as u64, credited);
     let served = drive_to_completion(&mut loop_state, &mut executor, &ids);
+    let prefix = executor.prefix_report();
     executor.close();
-    served
+    let outcomes: BTreeMap<ServingSessionId, SessionOutcome> = ids
+        .iter()
+        .filter_map(|id| {
+            loop_state
+                .outcome(*id)
+                .map(|outcome| (*id, outcome.clone()))
+        })
+        .collect();
+    served.map(|tokens| ServedOnModel {
+        tokens,
+        outcomes,
+        prefix,
+    })
 }

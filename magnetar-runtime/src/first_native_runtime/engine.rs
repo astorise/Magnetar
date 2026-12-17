@@ -2639,6 +2639,23 @@ impl E2eRuntimeModelExecutionEngine {
                     graph_length
                 })
                 .max(1);
+            // H1 (`govern-provider-tuning-and-host-memory`): a request that
+            // starts a generation is refused here, before its first layer, if
+            // its first pass cannot fit the free memory of a Device. The pass
+            // is one history chunk when there is one, else the graph's rows.
+            // With the policy off this queries nothing.
+            if generated_tokens.is_empty() {
+                let pass_rows = history_chunk.unwrap_or(graph_length);
+                super::super::prefill_admission::admit_runtime_prefill(
+                    runtime,
+                    execution_plan,
+                    pass_rows,
+                    self.fixture.config.architecture.hidden_size,
+                )
+                .map_err(|refusal| InferenceApiError::MemoryAdmissionFailed {
+                    reason: refusal.to_string(),
+                })?;
+            }
             let kv_stores = if self.copy_based_kv || history_chunk.is_some() {
                 None
             } else if generated_tokens.is_empty() {

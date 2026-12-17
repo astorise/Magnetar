@@ -43,6 +43,23 @@ pub const SILU_MUL_OPERATOR: &str = "silu-mul";
 /// `silu(matmul(a, gate)) * matmul(a, up)`, inputs `[a, gate, up]`.
 pub const GATED_MATMUL_OPERATOR: &str = "gated-matmul";
 
+/// The version of the Runtime's fusion passes (`prepare-compiled-graph-artifacts`
+/// C6, `docs/owner-decisions.md`). A compiled graph's segment signature
+/// records it, so a change to the fusion passes makes every compiled graph
+/// built for the previous passes ineligible: the match fails closed.
+/// Bump it with any change to what a fusion pass emits.
+pub const FUSION_PASSES_VERSION: u32 = 1;
+
+/// The closed list of fused node names the Runtime emits (C10,
+/// `docs/owner-decisions.md`). A Provider or a compiled graph may not announce
+/// a fused node name outside this list: a name that is not here is refused.
+pub const FUSED_NODE_NAMES: [&str; 4] = [
+    MATMUL_BIAS_OPERATOR,
+    MATMUL_RESIDUAL_OPERATOR,
+    SILU_MUL_OPERATOR,
+    GATED_MATMUL_OPERATOR,
+];
+
 /// The `matmul-bias` Operator id.
 pub fn matmul_bias_operator() -> OperatorId {
     OperatorId::magnetar(MATMUL_BIAS_OPERATOR, 1, OperatorFamily::LinearAlgebra)

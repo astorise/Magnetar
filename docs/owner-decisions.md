@@ -1,0 +1,223 @@
+# Owner decisions (December 2026)
+
+The owner delegated the open OpenSpec decisions to the engineering assistant, with one
+goal: the most performant inference possible on constrained infrastructure, inside a
+modular architecture. This file records each decision with its reason. It is the
+authority for the open questions in `openspec/changes/*/design.md` until a later decision
+replaces it. Decisions are reversible unless marked otherwise: a change of mind is a new
+entry here, not an edit of history.
+
+Decision IDs (A1, B1, ...) match the extraction of open questions made from the
+`design.md` and `tasks.md` files.
+
+## Principles that settle ties
+
+1. **Throughput under a memory budget first.** Capacity (KV bytes per token, resident
+   weights) and decode bandwidth decide a default before peak benchmark speed does.
+2. **Quality is a hard gate, not a trade.** A default must not change greedy output on the
+   qualification set. Anything that does is opt-in and labelled.
+3. **Modularity.** The Runtime owns policy, budgets and trust. Providers, Components and
+   Loaders own mechanism. No decision couples the Runtime Core to another repository.
+4. **Fail closed.** An unsupported or unverified target is `skipped` or refused, never
+   `passed`.
+5. **Measured, not assumed.** A number that no run has produced is a criterion to
+   qualify, not a result.
+
+## A. Hardware profile, access and thresholds
+
+**A1 Initial supported profile.** Two profiles, in this order:
+
+1. Reference CPU, f32: the conformance baseline. It never gets removed or slowed.
+2. One consumer CUDA GPU (the 12 GB class of the `arc-gpu-magnetar` runner) with the
+   Qwen component, dense and Qwen1.5-MoE checkpoints, bf16 weights, KV in f32, bf16 or
+   q8_0.
+
+Every other backend (ROCm, Metal, WGPU, OpenVINO, QNN, TPU) stays `skipped` until its own
+repository qualifies against the same suites. *Why:* one profile that can really be
+measured beats five that cannot.
+
+**A2 Access and authorizations.** The CI GPU runner is the only qualification hardware.
+Checkpoints are limited to those whose licence allows publishing derived measurements.
+Upstream gates (A02/D06 style) are recorded as dependencies in the change, and their
+absence leaves the dependent task open instead of weakening it.
+
+**A3 Quality, performance and resource thresholds.**
+
+| Gate | Default rule |
+| --- | --- |
+| Default format or kernel | Greedy tokens identical on the whole qualification set (128 new tokens, every prompt), and pinned-perplexity delta at most 0.5 % relative |
+| Opt-in format | Perplexity delta at most 2 % relative, documented as a quality cost |
+| Speed regression | Promotion blocked on more than 5 % TPOT or TTFT regression at p50 and p95 against the baseline |
+| Speed gain | A candidate is promoted only when it gains at least 10 % on the targeted metric, as in the lot 2 bands |
+| Memory | A model plus KV plus workspace may take at most 90 % of the free device memory at load; the other 10 % stays reserved |
+| Runs | 5 hot runs; 1, 4, 16 and 32 sessions; 512, 4096 and 16384 tokens, inside each model's limits |
+
+Token identity alone never qualifies a numeric change; logits are compared per dtype too.
+
+**A4 KV promotion thresholds.** The A3 rule for a default format, applied per Provider
+and per profile, plus: maximum and mean logit error against f32, greedy agreement over
+128 tokens, VRAM per token, and the maximum context that fits.
+
+**A5 Numeric quality measure.** Pinned perplexity on a fixed, licence-safe text slice is
+the gate. Task and conformance datasets are reported next to it and do not gate. *Why:* a
+single scalar with a fixed corpus is reproducible on every runner and cannot be argued
+away.
+
+**A6 Deployment tolerance.** Keep the 10 % and 5 % promotion bands. The guarded-metric
+tolerance is 2 % by default and the minimum run count is 5; both are policy parameters a
+deployment may tighten, never loosen below these values.
+
+## B. Quantization and KV formats
+
+**B1 KV default.** `f32` stays the default until a real-checkpoint campaign passes. The
+first format promoted is **`q8_0` for K and V** (3.8 times the capacity of f32, with the
+smallest measured error among the compressed formats). `bf16` is the fallback on any
+profile where `q8_0` fails the gates. `q2_0` is never a default. *Why:* on constrained
+memory the capacity gain is what raises batch size and context, and `q8_0` keeps greedy
+output on the synthetic fixtures.
+
+**B2 K and V defaults.** Independent. K and V both start at `q8_0`. `q4_0` for V is the
+first opt-in extension, because V tolerates more error than K. `q4_0` for K is never
+proposed as a default.
+
+**B3 q4_0 scheme.** Symmetric blocks, which match the GGUF block layout and keep one
+codec. An asymmetric per-channel K scheme is an optional later experiment.
+
+## C. Contracts, WIT and ABI
+
+**C1 WIT rule.** Reuse the current WIT first. Anything new is an additive, versioned
+extension with negotiation, an `Unsupported` path and a migration test, written before
+implementation. Native types never cross the boundary.
+
+**C2 Cross-node state envelope.** It stays a local Rust type of the Runtime and is not
+visible in WIT until the Tachyon integration has passed its independent audit (C5).
+
+**C3 Placement and kernel contract migration.** Replace the "plan does not gate
+execution" requirement only for the qualified profile and only as an opt-in. Keep the f32
+single-device baseline untouched and test both the old and the new requirement.
+
+**C4 Kernel revocations.** One revocation mechanism: kernels share the file and format
+used for Components and Models. *Why:* one verifier, one audit surface.
+
+**C5 Tachyon.** No inter-repository Tachyon API until the independent repository audit and
+an explicit owner agreement. Magnetar stays fully autonomous without it.
+
+**C6 Compiled-graph signatures.** A segment signature includes the version of the
+Runtime's fusion passes. A pass change then invalidates compiled graphs, which fails
+closed instead of running a graph built for another fusion.
+
+**C7 Kernel package discovery.** Explicit configuration, as for Model Artifacts. No
+directory scanning.
+
+**C8 Expert popularity hint.** An optional Provider capability with a no-op default, not
+part of the core Provider API. A ranking is bounded to 24 576 pairs (98 304 bytes as u32).
+
+**C9 Ranking weights.** Rank only, as Strata stores it. The file format reserves a field
+for a per-pair weight.
+
+**C10 Fused node names.** A closed list owned by the Runtime. A Provider-announced pattern
+would couple Components to Providers.
+
+## D. Security and trust
+
+**D1 Trust model for delivered programs.** Safe by construction: every delivered program
+goes through a mandatory verifier that fails closed and is fuzzed. A Component signed by
+its owner is **not** trusted to deliver native CUDA C on its own. Owner-signed CUDA C is
+deferred until the verifier has a track record.
+
+**D2 Accelerator library repository.** Yes in principle, but last: lot 5 starts only after
+lots 0 to 4 land. The repository itself is created by the owner, since this assistant does
+not create repositories on its own.
+
+## E. CI hardware
+
+**E1 Peer-to-peer on the shared runner.** Stay on host-memory reductions. The firmware and
+kernel-module changes it would take (Resizable BAR, patched modules, `iommu=pt`) reduce
+DMA isolation on a shared runner and NVIDIA does not support them. Revisit on a dedicated
+machine.
+
+**E2 gpu-unlock on CI.** No on the shared runner. It does not give peer access and
+decoding is bandwidth bound.
+
+## F. Execution and fallback policy
+
+**F1 Draft model stream.** The draft shares the target's Provider stream, the simplest
+design. A parallel Device is a later experiment with its own memory measurement.
+
+**F2 MTP family.** The first qualification uses the Qwen-Next family, for which a
+Component repository exists.
+
+**F3 Speculation defaults.** k = 4 and n-gram length 3 until the first campaign, with a
+hard cap of k = 7. A profile may lower k, never raise it past the cap.
+
+**F4 Decode program shape.** One program per model when the shape attributes are equal,
+otherwise one per prompt length. Two executables per state-touching segment first, with no
+new Device selector semantics; revisit with capture-memory and replay-time measurements.
+
+**F5 Barrier and segment boundary.** Barrier launches stay on the CUDA Provider's roadmap
+so that repository owns its mechanism. A program is cut at a Device segment boundary and
+that boundary is a barrier.
+
+**F6 Checkpoint and resume ownership.** Magnetar owns resume authority and the fencing of
+the previous producer. A Tachyon adapter can request, not decide. After an uncertain
+state the Runtime resumes from a verified boundary or fails explicitly. By default already
+emitted output is never replayed.
+
+**F7 Pooling experiment.** Off by default. A go decision needs a measured topology, bounded
+quotas and a transfer faster than the simpler re-prefill.
+
+**F8 Pinned host memory.** The Provider allocates, applies and reports pinning; the
+Runtime owns the budget.
+
+**F9 Policy configuration.** A typed `RuntimeConfig` field. A Component manifest may carry
+a default that the field overrides.
+
+**F10 `MAGNETAR_*` variables.** Variables that set a memory or performance budget become
+policy fields. Diagnostics stay environment variables. The variable-by-variable table is
+done in task 1.3 with this rule.
+
+**F11 Expert tier quota.** The existing shared prefetch quota (D11). No new quota class.
+
+**F12 Policy optimizer.** Its own change, outside `run-bounded-external-autotuning`, and
+no language model in it.
+
+**F13 CPU accumulation.** A fixed accumulation order by default, for determinism. A
+tolerance mode is opt-in.
+
+**F14 Cache policy.** Native to the Runtime. A Component may declare hints only, so it
+never carries native code behind the cache.
+
+**F15 Track B.** Not justified now. Track A (policy object, per-Provider host-memory quota,
+bound on the sum of Devices) goes first. Track B reopens only if spikes S1 and S2 show a
+portability or performance gap that Track A cannot close.
+
+**F16 Track A.** Start it independently of the gate.
+
+## G. Target components
+
+**G1 Initial vision profile.** A small Qwen vision-language model, as a Qwen Component
+exists. Preprocessing stays on the host and is declared separately from compute.
+
+**G2 Expert rankings.** Magnetar builds them from its own routing traces over a fixed
+prompt set, and the Component's repository owner declares the ranking representative.
+
+**G3 Expert placement and interconnect.** No placement or duplication work until the
+interconnect capacity is measured. Per-Device budgets use the 90 % rule of A3.
+
+## H. Miscellaneous
+
+**H1 Early prefill refusal.** Yes. Query free memory per Device and estimate the peak per
+segment before the first prefill, so that a request is refused before the first layer.
+This is a Magnetar-only task and it matters most on constrained memory.
+
+**H2 Coverage index.** Not a decision. It follows the implementation gates.
+
+## What this unblocks
+
+- Ready to implement in this repository: B1/B2 qualification harness, H1, the Track A
+  policy object (F9, F16), C4 and C7 in `define-kernel-artifact-sources` and
+  `serve-kernel-bundles-and-swap-generations`, C6 in `prepare-compiled-graph-artifacts`,
+  F3, F4 and F8 once their changes start.
+- Still waiting on a measurement or another repository: every threshold in A3 needs a
+  real-checkpoint run, and the CUDA kernels of the new KV formats live in the CUDA
+  Provider repository.

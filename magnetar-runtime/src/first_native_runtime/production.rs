@@ -1608,6 +1608,42 @@ pub(super) fn layer_placement_bytes(
     bytes
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+/// Hands `provider` its pinned host memory quota, computed by the Runtime's
+/// tuning policy from the node bound and the Provider's Devices. With the
+/// default policy the quota is unbounded and a Provider that pins nothing
+/// ignores it.
+pub(super) fn apply_production_host_memory_quota(
+    runtime: &Runtime,
+    provider: &dyn Provider,
+) -> Result<(), InferenceApiError> {
+    let config = runtime.runtime_config();
+    let metadata = provider.metadata();
+    let devices: Vec<_> = provider
+        .devices()
+        .iter()
+        .map(|device| device.id().clone())
+        .collect();
+    let quota = config
+        .tuning
+        .host_memory_quota(
+            &metadata.name,
+            config.memory.max_pinned_host_bytes,
+            &devices,
+        )
+        .map_err(|error| InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        })?;
+    let Some(execution) = provider.execution_api() else {
+        return Ok(());
+    };
+    execution.apply_host_memory_quota(&quota).map_err(|error| {
+        InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        }
+    })
+}
+
 /// `enforce-local-multigpu-and-expert-placement` G05: when `provider`
 /// exposes several Devices, the Runtime places the Model Instance's decoder
 /// layers across them ([`crate::layer_placement::LayerPlacement::plan`],
@@ -1801,6 +1837,9 @@ impl ProductionLoadedModel {
         })?;
         let tensor_parallel =
             apply_production_tensor_parallel(&*provider, &fixture, component_digest.as_ref())?;
+        // The pinned host memory quota is handed over before any placement
+        // or allocation (`govern-provider-tuning-and-host-memory`, F8).
+        apply_production_host_memory_quota(&runtime, &*provider)?;
         if !tensor_parallel {
             apply_production_layer_placement(&*provider, &fixture.manifest)?;
         }

@@ -27,6 +27,8 @@ pub use magnetar_core::device;
 #[allow(dead_code)]
 mod e2e_conformance;
 pub use magnetar_graph::execution_graph;
+pub use magnetar_kernel::accelerator_package;
+pub use magnetar_kernel::compiled_graph;
 pub use magnetar_kernel::execution_stream;
 pub use magnetar_provider_api::execution;
 pub mod first_native_implementation_cut;
@@ -47,6 +49,7 @@ pub use magnetar_kernel::kernel_cache;
 pub use magnetar_kernel::kernel_compilation;
 pub use magnetar_kernel::kernel_dispatch;
 pub use magnetar_kernel::kernel_execution_plan;
+pub use magnetar_kernel::kernel_measured_selection;
 pub mod kernel_optimization_orchestration;
 pub use magnetar_kernel::kernel_performance_model;
 pub use magnetar_kernel::kernel_qualification;
@@ -67,6 +70,7 @@ pub mod model_loading;
 pub mod multi_device_placement;
 pub mod observability;
 pub mod overlap_scheduling;
+pub mod prefill_admission;
 pub use magnetar_core::operator;
 pub mod operator_scope;
 pub use magnetar_provider_api::operator_semantics;
@@ -98,6 +102,7 @@ pub use magnetar_provider_api::tensor_parallel;
 pub use magnetar_provider_api::turboquant;
 pub use magnetar_provider_api::{KvStorePrecision, kv_store_round_trip};
 pub mod tokenizer;
+pub mod tuning_policy;
 pub use magnetar_core::trace_id;
 
 pub use adapter::*;
@@ -175,3 +180,4 @@ mod kernel_registry_runtime_tests;
 mod qwen4_exp_semantics_tests;
 #[cfg(test)]
 mod tests;
+pub mod weight_residency;
