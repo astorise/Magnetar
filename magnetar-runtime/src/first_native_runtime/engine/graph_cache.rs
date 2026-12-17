@@ -31,6 +31,33 @@ pub(crate) struct ComponentGraphCache {
     /// A validated 1.19 Component on the qualified Reference CPU path.
     pub(in crate::first_native_runtime) history_prefill_contract:
         Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the validated graph passes (`graph_passes::optimize_graph`)
+    /// run on every built graph. Off by default; `MAGNETAR_GRAPH_PASSES=1`
+    /// turns them on as well.
+    pub(in crate::first_native_runtime) graph_passes: Arc<std::sync::atomic::AtomicBool>,
+    /// How many candidate rewrites the graph gate rejected. A rejected
+    /// rewrite leaves its graph unoptimized; this counter is the only
+    /// trace of it.
+    pub(in crate::first_native_runtime) rejected_rewrites: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Publishes `candidate`, the output of one rewrite of `graph`, only if the
+/// graph gate accepts it. A rejected candidate keeps `graph` (and counts
+/// as no fusion) and is counted in `rejected`.
+pub(crate) fn publish_or_keep(
+    graph: &ExecutionGraph,
+    candidate: ExecutionGraph,
+    fused: usize,
+    catalog: &OperatorCatalog,
+    rejected: &std::sync::atomic::AtomicU64,
+) -> (ExecutionGraph, usize) {
+    match crate::graph_passes::publish_rewrite(graph, candidate, catalog) {
+        Ok(published) => (published, fused),
+        Err(_) => {
+            rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (graph.clone(), 0)
+        }
+    }
 }
 
 /// One graph length's graphs.
@@ -180,11 +207,60 @@ pub(crate) struct FirstNativePlanCacheKey {
     pub(in crate::first_native_runtime) instance: ModelInstanceId,
     pub(in crate::first_native_runtime) mutation_version: u64,
     pub(in crate::first_native_runtime) provider: ProviderBinding,
+    /// The Devices of `provider` and their availability when the plans were
+    /// prepared (`provider_device_states`): a plan bound to a Device is not
+    /// reused once that Device's state changed.
+    pub(in crate::first_native_runtime) devices: Vec<(DeviceId, DeviceAvailability)>,
     pub(in crate::first_native_runtime) registry_revision: u64,
     /// `CachedGraphs::fingerprint`: the graphs the plans were prepared for.
     pub(in crate::first_native_runtime) graph_fingerprint: u64,
     /// The prompt length the plans were prepared for.
     pub(in crate::first_native_runtime) prompt_token_count: u64,
+}
+
+/// The Devices `provider` exposes and their availability now, in Device ID
+/// order.
+pub(crate) fn provider_device_states(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+) -> Vec<(DeviceId, DeviceAvailability)> {
+    let mut states: Vec<_> = runtime
+        .devices()
+        .filter(|device| device.metadata().provider == provider.as_str())
+        .map(|device| (device.id().clone(), device.availability()))
+        .collect();
+    states.sort();
+    states
+}
+
+/// Whether every plan of `plans` still passes its guards against the live
+/// state of the runtime (`live_first_native_plan_context`): readiness of the
+/// Provider and its Devices, and memory feasibility. Checked on a copy, so
+/// the cached plans record nothing.
+fn plans_pass_live_guards(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+    plans: &FirstNativePreparedPlans,
+    prompt_token_count: u64,
+) -> bool {
+    let mut prefill = plans.prefill.clone();
+    let mut decode = plans.decode.clone();
+    prefill
+        .execute_ready_path(&live_first_native_plan_context(
+            runtime,
+            provider,
+            PreparedExecutionPhase::Prefill,
+            prompt_token_count,
+        ))
+        .is_ok()
+        && decode
+            .execute_ready_path(&live_first_native_plan_context(
+                runtime,
+                provider,
+                PreparedExecutionPhase::Decode,
+                1,
+            ))
+            .is_ok()
 }
 
 impl CachedGraphs {
@@ -226,21 +302,25 @@ impl CachedGraphs {
             instance: instance.clone(),
             mutation_version: status.status().mutation_version,
             provider: provider.clone(),
+            devices: provider_device_states(runtime, provider),
             registry_revision: runtime.kernel_registry().revision(),
             graph_fingerprint: self.fingerprint,
             prompt_token_count,
         };
-        // Validated on every reuse: the key must match, and each cached
-        // binding must still name the active Prepared Kernel at its
-        // generation and Device. A generation that fails either check is
-        // dropped before anything is submitted, and the plans are prepared
-        // again below.
+        // Validated on every reuse: the key must match, each cached binding
+        // must still name the active Prepared Kernel at its generation and
+        // Device, and the plans' guards must still pass against the live
+        // Provider, Device and memory state. A generation that fails a check
+        // is dropped before anything is submitted, and the plans are prepared
+        // again below, where a state that is still not ready or feasible
+        // fails the request instead of being cached.
         {
             let mut slot = self.plans.lock().unwrap();
             match slot.as_ref() {
                 Some((cached_key, plans))
                     if *cached_key == key
-                        && plan_bindings_current(runtime.kernel_registry(), plans) =>
+                        && plan_bindings_current(runtime.kernel_registry(), plans)
+                        && plans_pass_live_guards(runtime, provider, plans, prompt_token_count) =>
                 {
                     return Ok(plans.clone());
                 }
@@ -501,9 +581,87 @@ impl ComponentGraphCache {
         runtime: &Runtime,
         mut graphs: FirstNativeComponentGraphs,
     ) -> FirstNativeComponentGraphs {
-        let Some(provider) = self.fusion.lock().unwrap().clone() else {
-            return graphs;
-        };
+        if let Some(provider) = self.fusion.lock().unwrap().clone() {
+            graphs = self.fuse(runtime, &provider, graphs);
+        }
+        if self.graph_passes_enabled() {
+            let (prefill, removed) = self.run_graph_passes(&graphs.prefill);
+            graphs.prefill = prefill;
+            graphs.prefill_node_count -= removed;
+            let (decode, removed) = self.run_graph_passes(&graphs.decode);
+            graphs.decode = decode;
+            graphs.decode_node_count -= removed;
+        }
+        graphs
+    }
+
+    /// Whether the validated graph passes run on built graphs.
+    pub(crate) fn graph_passes_enabled(&self) -> bool {
+        self.graph_passes.load(std::sync::atomic::Ordering::Relaxed)
+            || std::env::var("MAGNETAR_GRAPH_PASSES").as_deref() == Ok("1")
+    }
+
+    /// Turns the validated graph passes on or off for graphs built from now
+    /// on. Forgets every cached graph, like [`Self::set_fusion_provider`].
+    #[cfg(test)]
+    pub(crate) fn set_graph_passes(&self, enabled: bool) {
+        self.graph_passes
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.entries.lock().unwrap().clear();
+    }
+
+    /// How many candidate rewrites the graph gate has rejected.
+    #[cfg(test)]
+    pub(crate) fn rejected_rewrites(&self) -> u64 {
+        self.rejected_rewrites
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Runs constant folding and dead computation removal on `graph`
+    /// (`graph_passes::optimize_graph`). The graph declares no outputs, so
+    /// the roots are every edge no node reads: a node whose output nobody
+    /// reads is kept, so this rule removes nothing from a Component graph
+    /// unless the graph declares its outputs. A rejected result keeps
+    /// `graph` whole: nothing partial is published. Returns the graph and
+    /// how many nodes it removed or folded.
+    pub(crate) fn run_graph_passes(&self, graph: &ExecutionGraph) -> (ExecutionGraph, usize) {
+        let read: std::collections::BTreeSet<&TensorEdgeId> =
+            graph.nodes.values().flat_map(|node| &node.inputs).collect();
+        let roots: std::collections::BTreeSet<TensorEdgeId> = graph
+            .nodes
+            .values()
+            .flat_map(|node| &node.outputs)
+            .filter(|edge| !read.contains(edge))
+            .cloned()
+            .collect();
+        let no_evaluator = |_: &ExecutionNode, _: &[&crate::graph_passes::ConstantValue]| None;
+        let evaluate: &crate::graph_passes::ConstantEvaluator<'_> = &no_evaluator;
+        match crate::graph_passes::optimize_graph(
+            graph,
+            &std::collections::BTreeMap::new(),
+            &roots,
+            evaluate,
+            shared_initial_operator_catalog(),
+        ) {
+            Ok(optimized) => (
+                optimized.graph,
+                optimized.folded_nodes + optimized.removed_nodes,
+            ),
+            Err(_) => {
+                self.rejected_rewrites
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (graph.clone(), 0)
+            }
+        }
+    }
+
+    /// Applies the fusions `provider` advertises to `graphs`.
+    fn fuse(
+        &self,
+        runtime: &Runtime,
+        provider: &ProviderBinding,
+        mut graphs: FirstNativeComponentGraphs,
+    ) -> FirstNativeComponentGraphs {
         let is_weight = |edge: &TensorEdgeId| weight_tensor_name_from_edge(edge.as_str()).is_some();
         let tensor_parallel = self
             .tensor_parallel
@@ -547,13 +705,10 @@ impl ComponentGraphCache {
         let catalog = shared_initial_operator_catalog();
         let gated = |graph: &ExecutionGraph, pass: &Pass<'_>| {
             let (candidate, fused) = pass(graph);
-            match crate::graph_passes::publish_rewrite(graph, candidate, catalog) {
-                Ok(published) => (published, fused),
-                Err(_) => (graph.clone(), 0),
-            }
+            publish_or_keep(graph, candidate, fused, catalog, &self.rejected_rewrites)
         };
         for (operator, pass) in passes {
-            if !provider_advertises_operator(runtime, &provider, operator) {
+            if !provider_advertises_operator(runtime, provider, operator) {
                 continue;
             }
             let (prefill, prefill_fused) = gated(&graphs.prefill, &pass);
