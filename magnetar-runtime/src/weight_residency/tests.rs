@@ -1236,3 +1236,97 @@ fn fences_from_a_ready_round_trip_gate_the_retiring_lease_too() {
         BufferState::Empty
     );
 }
+
+#[test]
+fn placement_outlook_awaits_recycling_only_when_deferred_bytes_cover_the_shortfall() {
+    // Generous class quota, so only the RAM tier (1000 bytes) binds.
+    let mut planner = WeightResidencyPlanner::new(
+        WeightResidencyOptions::enabled(10),
+        ClassQuotas::new(2_000, [(ResidencyClass::Weights, 2_000)]).unwrap(),
+        [(ResidencyTier::Ram, 1_000)],
+    );
+    planner.register_shard(shard(1), 300).unwrap();
+    planner.register_shard(shard(2), 800).unwrap();
+    planner.register_shard(shard(3), 50).unwrap();
+    planner.register_shard(shard(4), 900).unwrap();
+    planner.place(shard(1), ResidencyTier::Ram).unwrap();
+    planner.place(shard(3), ResidencyTier::Ram).unwrap();
+    // Nothing is deferred: 650 bytes remain on RAM, so 800 is exhausted.
+    assert_eq!(
+        planner.placement_outlook(shard(2), ResidencyTier::Ram),
+        Ok(PlacementOutlook::Exhausted(ResidencyError::Tier(
+            TierRefusal {
+                tier: ResidencyTier::Ram,
+                requested: 800,
+                remaining: 650,
+            }
+        )))
+    );
+
+    let lease = planner
+        .lease_shard(shard(1), &consumer(&[ResidencyTier::Ram]))
+        .unwrap();
+    assert_eq!(planner.request_evict(shard(1)), Ok(EvictOutcome::Deferred));
+    // The deferred 300 bytes cover the 250-byte shortfall of a 900-byte shard.
+    assert_eq!(
+        planner.placement_outlook(shard(4), ResidencyTier::Ram),
+        Ok(PlacementOutlook::AwaitingRecycle {
+            requested: 900,
+            shortfall: 250,
+            recyclable: 300,
+        })
+    );
+    // The outlook changes nothing.
+    assert_eq!(planner.tier_reserved(ResidencyTier::Ram), 350);
+    assert_eq!(planner.budget().used(ResidencyClass::Weights), 350);
+
+    planner.release_shard(lease).unwrap();
+    assert_eq!(
+        planner.placement_outlook(shard(4), ResidencyTier::Ram),
+        Ok(PlacementOutlook::Fits)
+    );
+}
+
+#[test]
+fn a_plan_is_stale_after_any_later_mutation() {
+    let mut planner = enabled_planner();
+    planner.register_shard(shard(1), 100).unwrap();
+    planner.place(shard(1), ResidencyTier::Ram).unwrap();
+    let plan = planner.plan().unwrap();
+    planner
+        .validate_plan(&plan, &consumer(&[ResidencyTier::Ram]))
+        .unwrap();
+
+    planner.pin(shard(1)).unwrap();
+    assert_eq!(
+        planner.validate_plan(&plan, &consumer(&[ResidencyTier::Ram])),
+        Err(ResidencyError::StalePlan {
+            plan_epoch: plan.epoch,
+            current_epoch: plan.epoch + 1,
+        })
+    );
+}
+
+#[test]
+fn a_deferred_eviction_runs_when_the_last_inflight_load_settles() {
+    let mut planner = enabled_planner();
+    planner.register_shard(shard(1), 100).unwrap();
+    planner.place(shard(1), ResidencyTier::Ram).unwrap();
+    let mut buffer = StagedBuffer::new(1, 100).unwrap();
+    planner
+        .begin_load(shard(1), &mut buffer, 1, tok(7))
+        .unwrap();
+    assert_eq!(planner.request_evict(shard(1)), Ok(EvictOutcome::Deferred));
+
+    planner
+        .finish_load(
+            shard(1),
+            &mut buffer,
+            LoadOutcome::Finished { validated: true },
+            &done(&[7]),
+        )
+        .unwrap();
+    assert!(planner.resident_shards().is_empty());
+    assert_eq!(planner.budget().used(ResidencyClass::Weights), 0);
+    assert_eq!(planner.tier_reserved(ResidencyTier::Ram), 0);
+}

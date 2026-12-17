@@ -170,6 +170,8 @@ pub struct RuntimeBuilder {
 pub struct Runtime {
     context: ExecutionContext,
     memory: MemoryManager,
+    /// Opt-in weight residency bound to `memory`; `None` unless enabled.
+    weight_residency: Option<memory_planning::WeightResidencyBinding>,
     batching: ContinuousBatchingManager,
     model_instances: ModelInstanceManager,
     kv_caches: KvCacheManager,

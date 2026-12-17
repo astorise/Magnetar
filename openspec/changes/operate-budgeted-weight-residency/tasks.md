@@ -6,7 +6,7 @@
 
 ## 2. D02 Explicit weight residency planning
 
-- [ ] 2.1 Implement D02: WeightResidencyPlan SHALL extend existing MemoryManager pools and ResourceAffinity with bounded resident, pinned, streamed, prefetch and evict decisions, generation identities and explicit movement.
+- [x] 2.1 Implement D02: WeightResidencyPlan SHALL extend existing MemoryManager pools and ResourceAffinity with bounded resident, pinned, streamed, prefetch and evict decisions, generation identities and explicit movement.
 - [x] 2.2 Add the positive conformance case: when a model plan assigns weights to SSD, RAM and VRAM tiers, verify each replica or transfer has an accounted lease and affinity-compatible consumer.
 - [x] 2.3 Add the failure/isolation case: when an eviction targets an in-flight or pinned weight, verify the transition waits or is rejected without invalidating active execution.
 
@@ -46,14 +46,15 @@
 
 ## Implementation status
 
-Checked tasks are implemented in `magnetar-runtime/src/weight_residency.rs` (disabled by default) and each has a test that fails under the matching mutation. The planner is a logical ledger: it does not allocate through `MemoryManager` and does not talk to a Provider.
+The planner is in `magnetar-runtime/src/weight_residency.rs`. It is off by default. Residency is switched on per Runtime with `Runtime::enable_weight_residency` (`magnetar-runtime/src/runtime/memory_planning.rs`); a Runtime without it keeps no residency state. Every checked task has at least one test that fails under its mutation.
+
+Wiring (2.1): RAM and VRAM replicas each hold one live `MemoryManager` allocation (class `ModelArtifact`, the replica's ResourceAffinity attached) of the same size as the planner's booking. SSD replicas hold none. The shared admission (`feasibility`, `memory_admission_for_plan`) therefore sees resident weights, and nothing is counted twice. A release happens only after the planner has evicted the replica, so consumer leases and pins keep their bytes. Refusals are structured: `Exhausted` (budget, tier, runtime limit or pressure) is separated from `AwaitingRecycle` (deferred evictions will free enough). Plans carry a planner epoch, so a plan taken before any later change is refused as stale. Enabling is refused when a RAM or VRAM tier is larger than the runtime memory limit.
 
 Open tasks and why:
 
 - 1.1, 1.2: owner decisions (exact initial profile, hardware access, checkpoint authorization, quality and SLO thresholds).
 - 1.3: no new portable operator, state or result was introduced, so no WIT extension was needed; the owner still has to confirm that record.
-- 2.1: `MemoryManager` pools and `ResourceAffinity` are not extended; the planner keeps its own tier ledger.
-- 4.1: host-side validated bounded range reads exist (`read_verified_range`); asynchronous prefetch and Provider device movement do not.
+- 4.1: host-side validated bounded range reads exist (`read_verified_range`) and the planner loads through them; the Runtime does not yet expose that load path, because a staged buffer's MemoryManager bytes must stay charged until its fence completes and the buffer's owner is not defined at Runtime level. Asynchronous prefetch and Provider device movement do not exist: no Provider here offers them.
 - 4.2: needs real hardware with a device smaller than the model, and a real checkpoint.
 - 7.1: fmt, clippy, layering, wasm32 check and the root workspace tests pass; `submodule-workspace` and the extension repositories were not run.
 - 7.2: no WIT change; Windows, macOS and ARM are not available here.

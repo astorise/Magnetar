@@ -1,8 +1,457 @@
 //! Compute memory planning and memory validation on the Runtime.
 
 use super::*;
+use crate::memory::{
+    MemoryAllocationId, MemoryAllocationOwner, MemoryError, MemoryPlacement, MemoryPressureLevel,
+};
+use crate::weight_residency::{
+    ClassQuotas, ConsumerAffinity, EvictOutcome, PlacementOutlook, ResidencyError, ResidencyTier,
+    ShardLease, WeightResidencyOptions, WeightResidencyPlan, WeightResidencyPlanner, WeightShardId,
+};
+use std::collections::BTreeSet;
+
+/// Opt-in weight residency for one Runtime. Without one, the Runtime keeps
+/// no residency state and changes nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WeightResidencyRuntimeConfig {
+    options: WeightResidencyOptions,
+    quotas: ClassQuotas,
+    tier_capacity: Vec<(ResidencyTier, u64)>,
+    vram_provider: Option<ProviderBinding>,
+}
+
+impl WeightResidencyRuntimeConfig {
+    pub fn new(
+        options: WeightResidencyOptions,
+        quotas: ClassQuotas,
+        tier_capacity: impl IntoIterator<Item = (ResidencyTier, u64)>,
+    ) -> Self {
+        Self {
+            options,
+            quotas,
+            tier_capacity: tier_capacity.into_iter().collect(),
+            vram_provider: None,
+        }
+    }
+
+    /// Provider that owns the VRAM replicas. Required when VRAM is a tier.
+    pub fn with_vram_provider(mut self, provider: ProviderBinding) -> Self {
+        self.vram_provider = Some(provider);
+        self
+    }
+}
+
+/// Residency planner bound to the Runtime's MemoryManager. Every RAM and VRAM
+/// replica holds exactly one live MemoryManager allocation of the same size;
+/// SSD replicas are artifact storage and hold none.
+pub(super) struct WeightResidencyBinding {
+    planner: WeightResidencyPlanner,
+    allocations: BTreeMap<(WeightShardId, ResidencyTier), MemoryAllocationId>,
+    vram_provider: Option<ProviderBinding>,
+}
+
+impl WeightResidencyBinding {
+    /// Bytes of runtime-backed replicas that deferred evictions will release.
+    fn recyclable_runtime_bytes(&self) -> u64 {
+        self.planner
+            .recyclable_bytes(Some(ResidencyTier::Ram))
+            .saturating_add(self.planner.recyclable_bytes(Some(ResidencyTier::Vram)))
+    }
+}
+
+/// Why a residency operation on the Runtime was refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WeightPlacementRefusal {
+    /// The Runtime has no weight residency configured.
+    Disabled,
+    /// No recycling in flight can free enough bytes. Retrying will not help
+    /// until the caller frees memory or lowers the request.
+    Exhausted(WeightExhaustion),
+    /// The request fits once deferred evictions release their bytes. Retry
+    /// after the consumers holding the leases finish.
+    AwaitingRecycle {
+        requested: u64,
+        shortfall: u64,
+        recyclable: u64,
+    },
+    /// The tensor's byte size cannot be determined from its descriptor.
+    UnknownSize(String),
+    /// Residency rule refused the operation (pinned, unknown shard, ...).
+    Planner(ResidencyError),
+    /// MemoryManager refused the allocation for a reason other than the
+    /// runtime limit or pressure.
+    RuntimeAllocation(MemoryError),
+}
+
+/// Which limit an exhausted placement hit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WeightExhaustion {
+    /// The weights class quota or the total residency budget.
+    Budget(crate::weight_residency::BudgetRefusal),
+    /// The physical tier capacity.
+    Tier(crate::weight_residency::TierRefusal),
+    /// The Runtime's MemoryManager limit, shared with every other allocation.
+    RuntimeMemory {
+        requested: u64,
+        used: u64,
+        limit: u64,
+    },
+    /// The Runtime memory pressure is saturated.
+    RuntimePressure,
+}
+
+/// Consumer reachability derived from a ResourceAffinity. Host tiers are
+/// always reachable; VRAM needs a Provider or Device binding on the consumer.
+pub fn consumer_affinity_for(affinity: &ResourceAffinity) -> ConsumerAffinity {
+    let mut reachable = BTreeSet::from([ResidencyTier::Ssd, ResidencyTier::Ram]);
+    if affinity.provider().is_some() || affinity.device().is_some() {
+        reachable.insert(ResidencyTier::Vram);
+    }
+    ConsumerAffinity { reachable }
+}
 
 impl Runtime {
+    /// Turns weight residency on for this Runtime. Refused when already on, when
+    /// the options are disabled, or when a host-backed tier is larger than the
+    /// Runtime memory limit, since those replicas are charged to that limit.
+    pub fn enable_weight_residency(
+        &mut self,
+        config: WeightResidencyRuntimeConfig,
+    ) -> Result<(), ResidencyError> {
+        if self.weight_residency.is_some() {
+            return Err(ResidencyError::AlreadyEnabled);
+        }
+        if !config.options.is_enabled() {
+            return Err(ResidencyError::Disabled);
+        }
+        if let Some(limit) = self.memory.config().max_runtime_bytes {
+            for (tier, capacity) in &config.tier_capacity {
+                if *tier != ResidencyTier::Ssd && *capacity > limit {
+                    return Err(ResidencyError::InvalidQuota(
+                        "runtime-backed tier capacity exceeds the runtime memory limit",
+                    ));
+                }
+            }
+        }
+        let planner =
+            WeightResidencyPlanner::new(config.options, config.quotas, config.tier_capacity);
+        self.weight_residency = Some(WeightResidencyBinding {
+            planner,
+            allocations: BTreeMap::new(),
+            vram_provider: config.vram_provider,
+        });
+        Ok(())
+    }
+
+    /// Read-only view of the planner; `None` when residency is off.
+    pub fn weight_residency(&self) -> Option<&WeightResidencyPlanner> {
+        self.weight_residency
+            .as_ref()
+            .map(|binding| &binding.planner)
+    }
+
+    /// Registers a weight shard. Its size is the descriptor's byte size, so the
+    /// element type and layout decide the reservation; an undeterminable size is refused.
+    pub fn register_weight_shard(
+        &mut self,
+        shard: WeightShardId,
+        descriptor: &TensorDescriptor,
+    ) -> Result<(), WeightPlacementRefusal> {
+        let bytes = descriptor
+            .byte_size()
+            .map_err(|error| WeightPlacementRefusal::UnknownSize(error.to_string()))?;
+        let binding = self
+            .weight_residency
+            .as_mut()
+            .ok_or(WeightPlacementRefusal::Disabled)?;
+        binding
+            .planner
+            .register_shard(shard, bytes)
+            .map_err(WeightPlacementRefusal::Planner)
+    }
+
+    /// Places a replica of `shard` on `tier`. RAM and VRAM replicas are admitted
+    /// by the MemoryManager like any other allocation; the planner then books
+    /// the same bytes. A refusal changes nothing.
+    pub fn place_weight_replica(
+        &mut self,
+        shard: WeightShardId,
+        tier: ResidencyTier,
+    ) -> Result<(), WeightPlacementRefusal> {
+        let allocation = self.admit_weight_replica(shard, tier)?;
+        let Runtime {
+            memory,
+            weight_residency,
+            ..
+        } = self;
+        let binding = weight_residency
+            .as_mut()
+            .ok_or(WeightPlacementRefusal::Disabled)?;
+        match binding.planner.place(shard, tier) {
+            Ok(()) => {
+                if let Some(id) = allocation {
+                    binding.allocations.insert((shard, tier), id);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(id) = allocation {
+                    let _ = memory.release(id);
+                }
+                Err(WeightPlacementRefusal::Planner(error))
+            }
+        }
+    }
+
+    /// Requests eviction of every replica of `shard`. A pinned shard is
+    /// refused; a shard with active leases or loads is deferred. MemoryManager
+    /// bytes are released only once the planner has evicted the replicas.
+    pub fn request_weight_eviction(
+        &mut self,
+        shard: WeightShardId,
+    ) -> Result<EvictOutcome, WeightPlacementRefusal> {
+        let binding = self
+            .weight_residency
+            .as_mut()
+            .ok_or(WeightPlacementRefusal::Disabled)?;
+        let outcome = binding
+            .planner
+            .request_evict(shard)
+            .map_err(WeightPlacementRefusal::Planner)?;
+        self.reconcile_weight_replicas()?;
+        Ok(outcome)
+    }
+
+    /// Leases `shard` for a consumer described by its ResourceAffinity. The
+    /// lease keeps the shard's replicas until it is released.
+    pub fn lease_weight_shard(
+        &mut self,
+        shard: WeightShardId,
+        consumer: &ResourceAffinity,
+    ) -> Result<ShardLease, WeightPlacementRefusal> {
+        let binding = self
+            .weight_residency
+            .as_mut()
+            .ok_or(WeightPlacementRefusal::Disabled)?;
+        binding
+            .planner
+            .lease_shard(shard, &consumer_affinity_for(consumer))
+            .map_err(WeightPlacementRefusal::Planner)
+    }
+
+    /// Releases a lease. A deferred eviction that this completes runs now, and
+    /// its MemoryManager bytes are released with it.
+    pub fn release_weight_lease(
+        &mut self,
+        lease: ShardLease,
+    ) -> Result<Option<EvictOutcome>, WeightPlacementRefusal> {
+        let binding = self
+            .weight_residency
+            .as_mut()
+            .ok_or(WeightPlacementRefusal::Disabled)?;
+        let outcome = binding
+            .planner
+            .release_shard(lease)
+            .map_err(WeightPlacementRefusal::Planner)?;
+        self.reconcile_weight_replicas()?;
+        Ok(outcome)
+    }
+
+    /// Snapshot of the current residency decisions.
+    pub fn weight_residency_plan(&mut self) -> Result<WeightResidencyPlan, WeightPlacementRefusal> {
+        let binding = self
+            .weight_residency
+            .as_mut()
+            .ok_or(WeightPlacementRefusal::Disabled)?;
+        binding
+            .planner
+            .plan()
+            .map_err(WeightPlacementRefusal::Planner)
+    }
+
+    /// Checks that `plan` is current and that every replica is accounted and reachable.
+    pub fn validate_weight_plan(
+        &self,
+        plan: &WeightResidencyPlan,
+        consumer: &ConsumerAffinity,
+    ) -> Result<(), WeightPlacementRefusal> {
+        let binding = self
+            .weight_residency
+            .as_ref()
+            .ok_or(WeightPlacementRefusal::Disabled)?;
+        binding
+            .planner
+            .validate_plan(plan, consumer)
+            .map_err(WeightPlacementRefusal::Planner)
+    }
+
+    /// Admits a replica's runtime bytes. Returns the allocation to keep for
+    /// RAM and VRAM, or `None` for SSD. Nothing is allocated on refusal.
+    fn admit_weight_replica(
+        &mut self,
+        shard: WeightShardId,
+        tier: ResidencyTier,
+    ) -> Result<Option<MemoryAllocationId>, WeightPlacementRefusal> {
+        let Runtime {
+            memory,
+            weight_residency,
+            ..
+        } = self;
+        let binding = weight_residency
+            .as_ref()
+            .ok_or(WeightPlacementRefusal::Disabled)?;
+        let bytes = binding
+            .planner
+            .shard_bytes(shard)
+            .ok_or(WeightPlacementRefusal::Planner(
+                ResidencyError::UnknownShard(shard),
+            ))?;
+        match binding
+            .planner
+            .placement_outlook(shard, tier)
+            .map_err(WeightPlacementRefusal::Planner)?
+        {
+            PlacementOutlook::Fits => {}
+            PlacementOutlook::AwaitingRecycle {
+                requested,
+                shortfall,
+                recyclable,
+            } => {
+                return Err(WeightPlacementRefusal::AwaitingRecycle {
+                    requested,
+                    shortfall,
+                    recyclable,
+                });
+            }
+            PlacementOutlook::Exhausted(ResidencyError::Budget(refusal)) => {
+                return Err(WeightPlacementRefusal::Exhausted(WeightExhaustion::Budget(
+                    refusal,
+                )));
+            }
+            PlacementOutlook::Exhausted(ResidencyError::Tier(refusal)) => {
+                return Err(WeightPlacementRefusal::Exhausted(WeightExhaustion::Tier(
+                    refusal,
+                )));
+            }
+            PlacementOutlook::Exhausted(other) => {
+                return Err(WeightPlacementRefusal::Planner(other));
+            }
+        }
+        let placement = match tier {
+            ResidencyTier::Ssd => return Ok(None),
+            ResidencyTier::Ram => MemoryPlacement::HostOrdinary,
+            ResidencyTier::Vram => {
+                let provider =
+                    binding
+                        .vram_provider
+                        .clone()
+                        .ok_or(WeightPlacementRefusal::Planner(
+                            ResidencyError::Unsupported {
+                                operation: "vram placement without a provider binding",
+                            },
+                        ))?;
+                MemoryPlacement::ProviderOwnedOpaque(provider)
+            }
+        };
+        let owner = match &binding.vram_provider {
+            Some(provider) if tier == ResidencyTier::Vram => {
+                MemoryAllocationOwner::Provider(provider.clone())
+            }
+            _ => MemoryAllocationOwner::Runtime,
+        };
+        let affinity = match tier {
+            ResidencyTier::Vram => ResourceAffinity::new(FallbackClass::ProviderPinned)
+                .with_provider(binding.vram_provider.clone().ok_or(
+                    WeightPlacementRefusal::Planner(ResidencyError::Unsupported {
+                        operation: "vram placement without a provider binding",
+                    }),
+                )?),
+            _ => ResourceAffinity::new(FallbackClass::Transparent),
+        };
+        let recyclable = binding.recyclable_runtime_bytes();
+        let request = MemoryAllocationRequest::new(
+            MemoryAllocationClass::ModelArtifact,
+            bytes,
+            placement,
+            owner,
+        )
+        .with_affinity(affinity);
+        let snapshot = memory.pressure_snapshot();
+        let used = snapshot.used_bytes;
+        match memory.allocate(request) {
+            Ok(allocation) => Ok(Some(allocation.id)),
+            Err(error) => {
+                let Some(limit) = snapshot.limit_bytes else {
+                    return Err(WeightPlacementRefusal::RuntimeAllocation(error));
+                };
+                if bytes > limit {
+                    return Err(WeightPlacementRefusal::Exhausted(
+                        WeightExhaustion::RuntimeMemory {
+                            requested: bytes,
+                            used,
+                            limit,
+                        },
+                    ));
+                }
+                let shortfall = used.saturating_add(bytes).saturating_sub(limit);
+                if shortfall > 0 {
+                    return Err(if recyclable >= shortfall {
+                        WeightPlacementRefusal::AwaitingRecycle {
+                            requested: bytes,
+                            shortfall,
+                            recyclable,
+                        }
+                    } else {
+                        WeightPlacementRefusal::Exhausted(WeightExhaustion::RuntimeMemory {
+                            requested: bytes,
+                            used,
+                            limit,
+                        })
+                    });
+                }
+                if snapshot.runtime == MemoryPressureLevel::Saturated {
+                    return Err(WeightPlacementRefusal::Exhausted(
+                        WeightExhaustion::RuntimePressure,
+                    ));
+                }
+                Err(WeightPlacementRefusal::RuntimeAllocation(error))
+            }
+        }
+    }
+
+    /// Releases the MemoryManager allocation of every RAM or VRAM replica the
+    /// planner no longer holds. Runs after each planner mutation.
+    fn reconcile_weight_replicas(&mut self) -> Result<(), WeightPlacementRefusal> {
+        let Runtime {
+            memory,
+            weight_residency,
+            ..
+        } = self;
+        let Some(binding) = weight_residency.as_mut() else {
+            return Ok(());
+        };
+        let live: BTreeSet<(WeightShardId, ResidencyTier)> = binding
+            .planner
+            .replicas()
+            .into_iter()
+            .map(|(shard, tier, _)| (shard, tier))
+            .collect();
+        let gone: Vec<(WeightShardId, ResidencyTier)> = binding
+            .allocations
+            .keys()
+            .filter(|key| !live.contains(key))
+            .copied()
+            .collect();
+        for key in gone {
+            if let Some(id) = binding.allocations.remove(&key) {
+                memory
+                    .release(id)
+                    .map_err(WeightPlacementRefusal::RuntimeAllocation)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn memory_admission_for_plan(
         &self,
         plan: &MemoryPlan,
@@ -374,3 +823,7 @@ impl Runtime {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "memory_planning_tests.rs"]
+mod tests;

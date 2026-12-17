@@ -82,6 +82,7 @@ impl RuntimeBuilder {
                 config: self.config.clone(),
             },
             memory: MemoryManager::new(self.config.memory),
+            weight_residency: None,
             batching: ContinuousBatchingManager::new(),
             model_instances: ModelInstanceManager::new(),
             kv_caches: KvCacheManager::new(),
