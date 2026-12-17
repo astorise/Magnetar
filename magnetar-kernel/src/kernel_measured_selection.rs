@@ -36,7 +36,14 @@
 //!   boundary with revalidation of every generation).
 
 use crate::ProviderBinding;
+use crate::kernel::{KernelObservation, KernelObservationKind};
+use crate::kernel_artifact::KernelArtifactTrust;
 use crate::kernel_benchmark::{BenchmarkFreshness, BenchmarkRecord};
+use crate::kernel_qualification::QualificationStatus;
+use crate::kernel_registry::{
+    KernelCandidate, KernelRegistry, KernelRegistryError, KernelSelectionRequest,
+    KernelSelectionResult,
+};
 use crate::kernel_selection_policy::{
     CandidateEligibilityInput, CandidateIdentity, GenerationPhase, KernelSelectionExclusionReason,
     PressureLevel, evaluate_candidate_eligibility,
@@ -925,6 +932,281 @@ impl SelectionControls {
             to,
             reason,
             skipped,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------
+// Wiring: measured selection over the Kernel Registry
+// ---------------------------------------------------------------------
+//
+// `KernelRegistry::select` stays the existing path and runs first, so its
+// refusals and its choice are unchanged. Measured evidence may replace that
+// choice only through `KernelRegistry::select_with_measured_evidence`, and
+// only when the options are enabled. Disabled options return the existing
+// selection as is.
+
+/// Minimum relative latency gain over the current choice before a measured
+/// candidate is promoted (`docs/owner-decisions.md`, A3 "Speed gain").
+pub const PROMOTION_MIN_GAIN_FRACTION: f64 = 0.10;
+
+/// A measured candidate slower than the current choice by more than this
+/// relative amount blocks promotion (`docs/owner-decisions.md`, A3 "Speed
+/// regression").
+pub const PROMOTION_MAX_REGRESSION_FRACTION: f64 = 0.05;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PromotionGateRefusal {
+    Regression { relative_increase: f64 },
+    GainBelowMinimum { relative_gain: f64 },
+}
+
+/// Gate between the current choice and a measured candidate. Both values are
+/// exact-context mean latencies in milliseconds (lower is better). Any value
+/// that is not a positive finite number fails the minimum-gain check.
+pub fn promotion_gate(current_ms: f64, candidate_ms: f64) -> Result<(), PromotionGateRefusal> {
+    if !(current_ms.is_finite()
+        && current_ms > 0.0
+        && candidate_ms.is_finite()
+        && candidate_ms > 0.0)
+    {
+        return Err(PromotionGateRefusal::GainBelowMinimum { relative_gain: 0.0 });
+    }
+    let relative_increase = (candidate_ms - current_ms) / current_ms;
+    if relative_increase > PROMOTION_MAX_REGRESSION_FRACTION {
+        return Err(PromotionGateRefusal::Regression { relative_increase });
+    }
+    let relative_gain = (current_ms - candidate_ms) / current_ms;
+    if relative_gain < PROMOTION_MIN_GAIN_FRACTION {
+        return Err(PromotionGateRefusal::GainBelowMinimum { relative_gain });
+    }
+    Ok(())
+}
+
+/// Evidence and switches for one measured registry selection. Borrowed, so
+/// the caller owns the store, the provenance and the trust map.
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredRegistryEvidence<'a> {
+    pub store: &'a MeasurementStore,
+    pub context: &'a MeasuredContextKey,
+    pub current: &'a MeasurementProvenance,
+    pub options: &'a MeasuredSelectionOptions,
+    /// Artifact trust per candidate identity (Kernel and Provider, no
+    /// artifact digest for registry candidates). A candidate missing from
+    /// this map is untrusted and is never ranked.
+    pub trust: &'a BTreeMap<CandidateIdentity, KernelArtifactTrust>,
+}
+
+/// Why measured evidence did not replace the existing choice.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MeasuredFallbackReason {
+    Refused(MeasuredSelectionRefusal),
+    NoRankedCandidate,
+    /// The existing choice has no exact-context measurement, so the gain
+    /// cannot be checked.
+    CurrentChoiceNotMeasured,
+    PromotionGate(PromotionGateRefusal),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MeasuredRegistryBasis {
+    /// Options disabled: the selection is the existing registry result.
+    Disabled,
+    /// Measured evidence made the choice. It can equal the existing choice.
+    Measured(MeasuredSelection),
+    /// Measured evidence was not used; the existing choice stands.
+    Kept(MeasuredFallbackReason),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasuredRegistrySelection {
+    pub selection: KernelSelectionResult,
+    pub basis: MeasuredRegistryBasis,
+}
+
+fn registry_identity(candidate: &KernelCandidate) -> CandidateIdentity {
+    CandidateIdentity {
+        kernel: candidate.kernel.clone(),
+        provider: candidate.provider.clone(),
+        artifact_digest: None,
+    }
+}
+
+/// Eligibility of a registry candidate that the existing path already marked
+/// compatible. Trust, qualification and an active prepared generation are
+/// required here, fail closed, before any measured ranking.
+fn registry_eligibility(
+    candidate: &KernelCandidate,
+    trust: KernelArtifactTrust,
+    prepared_generation_active: bool,
+) -> CandidateEligibilityInput {
+    CandidateEligibilityInput {
+        semantic_compatible: true,
+        operator_version_compatible: true,
+        qualification_status: if candidate.conformance_status.is_some() {
+            QualificationStatus::Qualified
+        } else {
+            QualificationStatus::Unqualified
+        },
+        require_qualified: true,
+        trust,
+        require_trusted: true,
+        revoked: false,
+        dtype_compatible: candidate.dtype_compatible,
+        layout_compatible: candidate.layout_compatible,
+        shape_compatible: candidate.shape_compatible,
+        precision_compatible: candidate.precision_compatible,
+        determinism_compatible: candidate.deterministic_compatible,
+        resource_affinity_compatible: candidate.affinity_compatible,
+        provider_ready: candidate.provider_ready,
+        device_available: candidate.device_ready,
+        device_healthy: candidate.device_ready,
+        memory_feasible: candidate.memory_compatible,
+        workspace_feasible: candidate.workspace_feasible,
+        required_features_satisfied: true,
+        prepared_kernel_ready: prepared_generation_active,
+        execution_mode_compatible: true,
+        benchmark_context_compatible: true,
+    }
+}
+
+impl KernelRegistry {
+    /// Runs the existing [`KernelRegistry::select`], then, when
+    /// `evidence.options` is enabled, lets exact-context measurements replace
+    /// its choice under these rules:
+    ///
+    /// - Only candidates the existing path marked compatible are offered, and
+    ///   each must be trusted, qualified and have an active prepared
+    ///   generation. Otherwise it is excluded before ranking.
+    /// - Measurements from another context, stale measurements or
+    ///   measurements that fail sample or provenance checks are ignored.
+    /// - A measured candidate replaces the existing choice only when the
+    ///   existing choice is itself measured in the same context and the
+    ///   [`promotion_gate`] passes (at least 10 % faster, never more than 5 %
+    ///   slower).
+    ///
+    /// Any other outcome keeps the existing choice, with the reason recorded.
+    /// Disabled options return the existing selection unchanged.
+    pub fn select_with_measured_evidence(
+        &self,
+        request: &KernelSelectionRequest,
+        evidence: &MeasuredRegistryEvidence<'_>,
+    ) -> Result<MeasuredRegistrySelection, KernelRegistryError> {
+        let baseline = self.select(request)?;
+        if !evidence.options.enabled {
+            return Ok(MeasuredRegistrySelection {
+                selection: baseline,
+                basis: MeasuredRegistryBasis::Disabled,
+            });
+        }
+        let kept = |selection: KernelSelectionResult, reason: MeasuredFallbackReason| {
+            MeasuredRegistrySelection {
+                selection,
+                basis: MeasuredRegistryBasis::Kept(reason),
+            }
+        };
+        let Some(current) = baseline.selected.as_ref().map(registry_identity) else {
+            return Ok(kept(baseline, MeasuredFallbackReason::NoRankedCandidate));
+        };
+
+        let offered: Vec<MeasuredCandidate> = baseline
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.compatible)
+            .map(|candidate| {
+                let identity = registry_identity(candidate);
+                let trust = evidence.trust.get(&identity).copied().unwrap_or_default();
+                let prepared = self.active_prepared_kernel(&candidate.kernel).is_some();
+                MeasuredCandidate {
+                    eligibility: registry_eligibility(candidate, trust, prepared),
+                    identity,
+                    conservative: false,
+                }
+            })
+            .collect();
+
+        let selection = match select_measured_kernel(
+            evidence.store,
+            evidence.context,
+            evidence.current,
+            &offered,
+            evidence.options,
+        ) {
+            Ok(MeasuredSelectionOutcome::Selected(selection)) => selection,
+            Ok(MeasuredSelectionOutcome::Disabled) => {
+                return Ok(kept(baseline, MeasuredFallbackReason::NoRankedCandidate));
+            }
+            Err(refusal) => {
+                return Ok(kept(baseline, MeasuredFallbackReason::Refused(refusal)));
+            }
+        };
+        if selection.basis != SelectionBasis::Measured {
+            return Ok(kept(baseline, MeasuredFallbackReason::NoRankedCandidate));
+        }
+        if selection.chosen == current {
+            return Ok(MeasuredRegistrySelection {
+                selection: baseline,
+                basis: MeasuredRegistryBasis::Measured(selection),
+            });
+        }
+
+        let ranked_latency = |identity: &CandidateIdentity| {
+            selection
+                .journal
+                .iter()
+                .find(|entry| &entry.candidate == identity)
+                .and_then(|entry| match entry.verdict {
+                    CandidateVerdict::Ranked {
+                        latency_ms_mean, ..
+                    } => Some(latency_ms_mean),
+                    _ => None,
+                })
+        };
+        let Some(current_ms) = ranked_latency(&current) else {
+            return Ok(kept(
+                baseline,
+                MeasuredFallbackReason::CurrentChoiceNotMeasured,
+            ));
+        };
+        let Some(candidate_ms) = ranked_latency(&selection.chosen) else {
+            return Ok(kept(baseline, MeasuredFallbackReason::NoRankedCandidate));
+        };
+        if let Err(refusal) = promotion_gate(current_ms, candidate_ms) {
+            return Ok(kept(
+                baseline,
+                MeasuredFallbackReason::PromotionGate(refusal),
+            ));
+        }
+        let Some(chosen) = baseline
+            .candidates
+            .iter()
+            .find(|candidate| {
+                candidate.compatible && registry_identity(candidate) == selection.chosen
+            })
+            .cloned()
+        else {
+            return Ok(kept(baseline, MeasuredFallbackReason::NoRankedCandidate));
+        };
+
+        let mut promoted = baseline;
+        promoted.fallback_chain = promoted
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.compatible && candidate.kernel != chosen.kernel)
+            .cloned()
+            .collect();
+        promoted
+            .observations
+            .retain(|observation| observation.kind != KernelObservationKind::KernelSelected);
+        promoted.observations.push(
+            KernelObservation::new(KernelObservationKind::KernelSelected)
+                .with_kernel(&chosen.kernel)
+                .with_redacted_metadata("request_id", request.request_id.clone()),
+        );
+        promoted.selected = Some(chosen);
+        Ok(MeasuredRegistrySelection {
+            selection: promoted,
+            basis: MeasuredRegistryBasis::Measured(selection),
         })
     }
 }

@@ -1072,3 +1072,328 @@ fn benchmark_record_missing_driver_spread_latency_or_context_is_refused() {
         Err(MeasuredSelectionRefusal::ContextMismatch)
     );
 }
+
+// ---------------------------------------------------------------------
+// Registry wiring
+// ---------------------------------------------------------------------
+
+use crate::kernel::{KernelAdvertisement, KernelObservationKind};
+use crate::kernel_artifact::KernelArtifactTrust as Trust;
+use crate::kernel_benchmark::BenchmarkStalenessReason;
+use crate::kernel_registry::KernelSelectionResult;
+use crate::kernel_registry::{KernelRegistryError, KernelSelectionRequest};
+
+fn matmul() -> OperatorId {
+    OperatorId::magnetar("matmul", 1, OperatorFamily::LinearAlgebra)
+}
+
+fn registry_kernel(name: &str) -> KernelId {
+    KernelId::new(
+        ProviderBinding::new("cpu"),
+        name,
+        crate::CapabilityVersion::new(1, 0, 0),
+        matmul(),
+        KernelOperatorVersionRange::exact(1),
+        crate::KernelImplementationFamily::CpuScalar,
+    )
+    .with_conformance_profile("qualified")
+}
+
+fn registry_identity(name: &str) -> CandidateIdentity {
+    CandidateIdentity {
+        kernel: registry_kernel(name),
+        provider: ProviderBinding::new("cpu"),
+        artifact_digest: None,
+    }
+}
+
+/// `(name, fallback rank, prepared)`. The lower fallback rank is the existing
+/// choice, so the first entry is the baseline when both are compatible.
+fn registry_with(kernels: &[(&str, u32, bool)]) -> KernelRegistry {
+    let mut registry = KernelRegistry::new();
+    let mut allocator = crate::PreparedKernelIdAllocator::default();
+    for (name, rank, prepared) in kernels {
+        let kernel = registry_kernel(name);
+        let mut advertisement = KernelAdvertisement::new(kernel.clone());
+        advertisement
+            .performance_hints
+            .insert("fallback-rank".into(), rank.to_string());
+        registry
+            .register_fixture_advertisement(advertisement)
+            .expect("fixture advertisement registers");
+        if *prepared {
+            let mut generation = crate::PreparedKernel::new(
+                allocator.allocate(),
+                kernel.clone(),
+                crate::CompiledKernelArtifactId::from_digest(format!("digest-{name}")),
+                ProviderBinding::new("cpu"),
+                crate::DeviceBinding::new(crate::DeviceId::new("cpu-0")),
+                crate::PreparedKernelGeneration::new(1),
+            );
+            generation
+                .mark_ready()
+                .expect("fixture generation is ready");
+            let id = generation.id;
+            registry.register_prepared_kernel(generation);
+            registry
+                .promote_generation(&kernel, id)
+                .expect("fixture generation promotes");
+        }
+    }
+    registry
+}
+
+fn registry_request() -> KernelSelectionRequest {
+    KernelSelectionRequest::new(
+        "request-1",
+        matmul(),
+        crate::ResourceAffinity::new(crate::FallbackClass::Transparent),
+    )
+}
+
+fn trust_all(names: &[&str]) -> BTreeMap<CandidateIdentity, Trust> {
+    names
+        .iter()
+        .map(|name| (registry_identity(name), Trust::Trusted))
+        .collect()
+}
+
+fn decode_key() -> MeasuredContextKey {
+    context(GenerationPhase::Decode, 1, 512)
+}
+
+fn measured_options() -> MeasuredSelectionOptions {
+    enabled()
+}
+
+fn select_with(
+    registry: &KernelRegistry,
+    store: &MeasurementStore,
+    trust: &BTreeMap<CandidateIdentity, Trust>,
+    options: &MeasuredSelectionOptions,
+) -> Result<MeasuredRegistrySelection, KernelRegistryError> {
+    let key = decode_key();
+    let current = provenance();
+    let evidence = MeasuredRegistryEvidence {
+        store,
+        context: &key,
+        current: &current,
+        options,
+        trust,
+    };
+    registry.select_with_measured_evidence(&registry_request(), &evidence)
+}
+
+fn selected_name(selection: &KernelSelectionResult) -> String {
+    selection
+        .selected
+        .as_ref()
+        .expect("a selection exists")
+        .kernel
+        .name
+        .clone()
+}
+
+#[test]
+fn disabled_options_return_the_existing_registry_selection_unchanged() {
+    let registry = registry_with(&[("slow", 1, true), ("fast", 2, true)]);
+    let store = store_with(&[
+        record(&registry_identity("slow"), &decode_key(), 10.0),
+        record(&registry_identity("fast"), &decode_key(), 8.0),
+    ]);
+    let trust = trust_all(&["slow", "fast"]);
+    let outcome = select_with(
+        &registry,
+        &store,
+        &trust,
+        &MeasuredSelectionOptions::default(),
+    )
+    .expect("selection succeeds");
+    assert_eq!(outcome.basis, MeasuredRegistryBasis::Disabled);
+    assert_eq!(
+        outcome.selection,
+        registry.select(&registry_request()).expect("existing path")
+    );
+    assert_eq!(selected_name(&outcome.selection), "slow");
+}
+
+#[test]
+fn twenty_percent_faster_measured_candidate_replaces_the_existing_choice() {
+    let registry = registry_with(&[("slow", 1, true), ("fast", 2, true)]);
+    let store = store_with(&[
+        record(&registry_identity("slow"), &decode_key(), 10.0),
+        record(&registry_identity("fast"), &decode_key(), 8.0),
+    ]);
+    let trust = trust_all(&["slow", "fast"]);
+    let outcome =
+        select_with(&registry, &store, &trust, &measured_options()).expect("selection succeeds");
+    assert_eq!(selected_name(&outcome.selection), "fast");
+    assert_eq!(outcome.selection.fallback_chain.len(), 1);
+    assert_eq!(outcome.selection.fallback_chain[0].kernel.name, "slow");
+    let selected_events = outcome
+        .selection
+        .observations
+        .iter()
+        .filter(|observation| observation.kind == KernelObservationKind::KernelSelected)
+        .count();
+    assert_eq!(selected_events, 1, "exactly one selection event");
+    match outcome.basis {
+        MeasuredRegistryBasis::Measured(selection) => {
+            assert_eq!(selection.chosen, registry_identity("fast"));
+            assert_eq!(selection.basis, SelectionBasis::Measured);
+        }
+        other => panic!("expected a measured choice, got {other:?}"),
+    }
+}
+
+#[test]
+fn gain_below_the_ten_percent_minimum_keeps_the_existing_choice() {
+    let registry = registry_with(&[("slow", 1, true), ("fast", 2, true)]);
+    let store = store_with(&[
+        record(&registry_identity("slow"), &decode_key(), 10.0),
+        record(&registry_identity("fast"), &decode_key(), 9.5),
+    ]);
+    let trust = trust_all(&["slow", "fast"]);
+    let outcome =
+        select_with(&registry, &store, &trust, &measured_options()).expect("selection succeeds");
+    assert_eq!(selected_name(&outcome.selection), "slow");
+    assert!(
+        matches!(
+            outcome.basis,
+            MeasuredRegistryBasis::Kept(MeasuredFallbackReason::PromotionGate(
+                PromotionGateRefusal::GainBelowMinimum { .. }
+            ))
+        ),
+        "got {:?}",
+        outcome.basis
+    );
+}
+
+#[test]
+fn promotion_gate_blocks_regressions_above_five_percent_and_needs_ten_percent_gain() {
+    assert!(matches!(
+        promotion_gate(10.0, 10.6),
+        Err(PromotionGateRefusal::Regression { .. })
+    ));
+    assert!(matches!(
+        promotion_gate(10.0, 10.4),
+        Err(PromotionGateRefusal::GainBelowMinimum { .. })
+    ));
+    assert!(promotion_gate(10.0, 8.0).is_ok());
+    assert!(matches!(
+        promotion_gate(10.0, 9.05),
+        Err(PromotionGateRefusal::GainBelowMinimum { .. })
+    ));
+    assert!(matches!(
+        promotion_gate(0.0, 1.0),
+        Err(PromotionGateRefusal::GainBelowMinimum { .. })
+    ));
+    assert!(matches!(
+        promotion_gate(10.0, f64::NAN),
+        Err(PromotionGateRefusal::GainBelowMinimum { .. })
+    ));
+}
+
+#[test]
+fn measurement_from_another_context_is_ignored_and_the_existing_choice_stands() {
+    let registry = registry_with(&[("slow", 1, true), ("fast", 2, true)]);
+    let prefill = context(GenerationPhase::Prefill, 1, 512);
+    let store = store_with(&[
+        record(&registry_identity("slow"), &prefill, 10.0),
+        record(&registry_identity("fast"), &prefill, 1.0),
+    ]);
+    let trust = trust_all(&["slow", "fast"]);
+    let outcome =
+        select_with(&registry, &store, &trust, &measured_options()).expect("selection succeeds");
+    assert_eq!(selected_name(&outcome.selection), "slow");
+    assert!(matches!(outcome.basis, MeasuredRegistryBasis::Kept(_)));
+}
+
+#[test]
+fn stale_measurement_of_the_faster_candidate_is_not_used() {
+    let registry = registry_with(&[("slow", 1, true), ("fast", 2, true)]);
+    let mut stale = record(&registry_identity("fast"), &decode_key(), 8.0);
+    stale.freshness = BenchmarkFreshness::Stale {
+        reason: BenchmarkStalenessReason::DriverChanged,
+    };
+    let store = store_with(&[
+        record(&registry_identity("slow"), &decode_key(), 10.0),
+        stale,
+    ]);
+    let trust = trust_all(&["slow", "fast"]);
+    let outcome =
+        select_with(&registry, &store, &trust, &measured_options()).expect("selection succeeds");
+    assert_eq!(selected_name(&outcome.selection), "slow");
+    match outcome.basis {
+        MeasuredRegistryBasis::Measured(selection) => {
+            assert_eq!(selection.chosen, registry_identity("slow"));
+        }
+        other => panic!("expected the measured ranking to keep slow, got {other:?}"),
+    }
+}
+
+#[test]
+fn untrusted_faster_candidate_is_never_chosen() {
+    let registry = registry_with(&[("slow", 1, true), ("fast", 2, true)]);
+    let store = store_with(&[
+        record(&registry_identity("slow"), &decode_key(), 10.0),
+        record(&registry_identity("fast"), &decode_key(), 8.0),
+    ]);
+    let trust = trust_all(&["slow"]);
+    let outcome =
+        select_with(&registry, &store, &trust, &measured_options()).expect("selection succeeds");
+    assert_eq!(selected_name(&outcome.selection), "slow");
+    match outcome.basis {
+        MeasuredRegistryBasis::Measured(selection) => assert_eq!(
+            verdict_of(&selection, &registry_identity("fast")),
+            CandidateVerdict::Excluded(KernelSelectionExclusionReason::TrustDenied)
+        ),
+        other => panic!("expected a measured ranking, got {other:?}"),
+    }
+}
+
+#[test]
+fn faster_candidate_without_an_active_prepared_generation_is_not_chosen() {
+    let registry = registry_with(&[("slow", 1, true), ("fast", 2, false)]);
+    let store = store_with(&[
+        record(&registry_identity("slow"), &decode_key(), 10.0),
+        record(&registry_identity("fast"), &decode_key(), 8.0),
+    ]);
+    let trust = trust_all(&["slow", "fast"]);
+    let outcome =
+        select_with(&registry, &store, &trust, &measured_options()).expect("selection succeeds");
+    assert_eq!(selected_name(&outcome.selection), "slow");
+    match outcome.basis {
+        MeasuredRegistryBasis::Measured(selection) => assert_eq!(
+            verdict_of(&selection, &registry_identity("fast")),
+            CandidateVerdict::Excluded(KernelSelectionExclusionReason::PreparedKernelUnavailable)
+        ),
+        other => panic!("expected a measured ranking, got {other:?}"),
+    }
+}
+
+#[test]
+fn without_any_exact_evidence_the_existing_choice_stands_with_its_reason() {
+    let registry = registry_with(&[("slow", 1, true), ("fast", 2, true)]);
+    let store = MeasurementStore::new();
+    let trust = trust_all(&["slow", "fast"]);
+    let outcome =
+        select_with(&registry, &store, &trust, &measured_options()).expect("selection succeeds");
+    assert_eq!(selected_name(&outcome.selection), "slow");
+    assert_eq!(
+        outcome.basis,
+        MeasuredRegistryBasis::Kept(MeasuredFallbackReason::Refused(
+            MeasuredSelectionRefusal::NoEligibleCandidate
+        ))
+    );
+}
+
+#[test]
+fn enabled_selection_on_an_empty_registry_keeps_the_existing_error() {
+    let registry = KernelRegistry::new();
+    let store = MeasurementStore::new();
+    let trust = BTreeMap::new();
+    let existing = registry.select(&registry_request());
+    let outcome = select_with(&registry, &store, &trust, &measured_options());
+    assert_eq!(outcome.err(), existing.err());
+}

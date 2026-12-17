@@ -735,3 +735,157 @@ fn finite_speed_regressions_are_gated_by_value_alone() {
         assert_eq!(format.verdict, Verdict::Passed, "{speed:?}");
     }
 }
+
+// ---------- Logit limits (A4, task 4.2) ----------
+
+const ALL_PRECISIONS: [KvStorePrecision; 7] = KvStorePrecision::ALL;
+
+#[test]
+fn every_precision_declares_a_logit_limit_and_f32_is_its_own_zero_reference() {
+    for precision in ALL_PRECISIONS {
+        let limit = logit_limit(precision);
+        assert!(
+            limit.max_abs.is_finite() && limit.mean_abs.is_finite(),
+            "{precision:?}"
+        );
+        assert!(limit.mean_abs <= limit.max_abs, "{precision:?}");
+        assert_eq!(
+            limit.max_abs == 0.0,
+            precision == KvStorePrecision::F32,
+            "{precision:?}"
+        );
+    }
+    assert_eq!(
+        logit_limit(KvStorePrecision::F32),
+        LogitLimit {
+            max_abs: 0.0,
+            mean_abs: 0.0
+        }
+    );
+}
+
+#[test]
+fn a_mixed_pair_is_held_to_its_coarser_role() {
+    let pair = logit_limit_for_pair(KvStorePrecision::Q8_0, KvStorePrecision::Q4_0);
+    assert_eq!(pair, logit_limit(KvStorePrecision::Q4_0));
+    let same = logit_limit_for_pair(KvStorePrecision::Bf16, KvStorePrecision::Bf16);
+    assert_eq!(same, logit_limit(KvStorePrecision::Bf16));
+}
+
+#[test]
+fn a_declared_logit_limit_turns_the_gate_into_passed_or_failed() {
+    let reference = reference_measurement();
+    let thresholds = QualificationThresholds::for_pair(
+        Tier::OptIn,
+        KvStorePrecision::Bf16,
+        KvStorePrecision::Bf16,
+    );
+    let logit_verdict = |shift: f32| {
+        let mut logits = reference.teacher_logits.clone();
+        logits[0][0] += shift;
+        let candidate = synthetic("bf16", "bf16", &[full_greedy(0)], logits);
+        qualify_format(&reference, &candidate, &thresholds, None)
+            .gates
+            .into_iter()
+            .find(|gate| gate.name == "logit_error")
+            .expect("gate")
+            .verdict
+    };
+    // One entry of six moves by 0.05: max 0.05 and mean 0.008, inside bf16.
+    assert_eq!(logit_verdict(0.05), Verdict::Passed);
+    // A shift of 1.0 is above the bf16 max limit of 0.18.
+    assert!(
+        matches!(logit_verdict(1.0), Verdict::Failed { .. }),
+        "{:?}",
+        logit_verdict(1.0)
+    );
+}
+
+#[test]
+fn a_missing_logit_row_keeps_the_gate_skipped_even_with_limits_declared() {
+    let reference = reference_measurement();
+    let thresholds = QualificationThresholds::for_pair(
+        Tier::Default,
+        KvStorePrecision::Q8_0,
+        KvStorePrecision::Q8_0,
+    );
+    let short = synthetic(
+        "q8_0",
+        "q8_0",
+        &[full_greedy(0)],
+        vec![reference.teacher_logits[0].clone()],
+    );
+    let format = qualify_format(&reference, &short, &thresholds, Some(&passing_speed()));
+    let logit = format
+        .gates
+        .iter()
+        .find(|gate| gate.name == "logit_error")
+        .expect("gate");
+    assert!(matches!(logit.verdict, Verdict::Skipped { .. }));
+    assert!(matches!(format.verdict, Verdict::Skipped { .. }));
+}
+
+/// The measured fixture errors, per precision, against the declared limits.
+/// This is the qualification check that would fail if a codec or a store
+/// drifted: every precision on two fixed texts stays inside its limit.
+#[test]
+fn fixture_logit_errors_stay_inside_their_declared_limits() {
+    let mut model = wide_model();
+    let prompt = encode_text(&mut model, "abababab").expect("prompt encodes");
+    for source in [TEXT, "sphinx of black quartz"] {
+        let text = encode_text(&mut model, source).expect("text encodes");
+        let reference = measure_pair(
+            &mut model,
+            precisions(KvStorePrecision::F32, KvStorePrecision::F32),
+            &text,
+            std::slice::from_ref(&prompt),
+            8,
+        );
+        for precision in ALL_PRECISIONS {
+            let candidate = measure_pair(
+                &mut model,
+                precisions(precision, precision),
+                &text,
+                std::slice::from_ref(&prompt),
+                8,
+            );
+            let thresholds = QualificationThresholds::for_pair(Tier::OptIn, precision, precision);
+            let format = qualify_format(&reference, &candidate, &thresholds, None);
+            assert!(format.measured, "{precision:?} resolved as requested");
+            let logit = format
+                .gates
+                .iter()
+                .find(|gate| gate.name == "logit_error")
+                .expect("gate");
+            assert_eq!(
+                logit.verdict,
+                Verdict::Passed,
+                "{precision:?} on {source:?}: {:?}",
+                format.logit_error
+            );
+        }
+    }
+}
+
+// ---------- Selection option (B1) ----------
+
+#[test]
+fn the_selection_option_parses_only_disabled_and_opt_in() {
+    assert_eq!(
+        KvDefaultSelection::parse("disabled"),
+        Ok(KvDefaultSelection::Disabled)
+    );
+    assert_eq!(
+        KvDefaultSelection::parse(" opt_in "),
+        Ok(KvDefaultSelection::OptIn)
+    );
+    assert!(KvDefaultSelection::parse("on").is_err());
+    assert!(KvDefaultSelection::parse("q8_0").is_err());
+    if std::env::var(KV_DEFAULT_SELECTION_ENV).is_err() {
+        assert_eq!(
+            KvDefaultSelection::from_env(),
+            Ok(KvDefaultSelection::Disabled),
+            "unset means disabled"
+        );
+    }
+}

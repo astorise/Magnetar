@@ -14,9 +14,13 @@
 //!   range, and the sampling RNG state when the source exposes it.
 //! - Capture ([`capture_kv_state`]) reads the live K/V tensors through
 //!   `Provider::read_tensor`. Restore admits the payload host-side
-//!   ([`InferenceStateStore::import`]). Binding admitted state into fresh
-//!   Provider resources and `MemoryManager` allocations is not implemented
-//!   here.
+//!   ([`InferenceStateStore::import`]) and binds it into fresh Provider
+//!   resources and `MemoryManager` allocations ([`InferenceStateStore::import_bound`]).
+//! - The Runtime entry points are `Runtime::export_session_state` and
+//!   `Runtime::import_session_state`, which create the resumed session and
+//!   attach the restored cache to it. Both are refused with
+//!   [`InferenceStateError::TransferDisabled`] until
+//!   `Runtime::enable_inference_state_transfer` is called.
 //!
 //! An envelope holds only plain data: no native handles, no Provider or Device
 //! bindings, no credentials. The SHA-256 checksum proves integrity only; it
@@ -203,6 +207,12 @@ pub enum InferenceStateError {
     Binding {
         field: &'static str,
     },
+    /// Portable state transfer is off on this Runtime (the default). Nothing
+    /// is captured, admitted or published.
+    TransferDisabled,
+    /// Portable state transfer was already enabled on this Runtime. The
+    /// existing store, its replay ledger and its admitted state are kept.
+    TransferAlreadyEnabled,
 }
 
 impl fmt::Display for InferenceStateError {
@@ -251,6 +261,12 @@ impl fmt::Display for InferenceStateError {
             }
             Self::Binding { field } => {
                 write!(f, "inference state could not be bound at `{field}`")
+            }
+            Self::TransferDisabled => {
+                write!(f, "portable inference state transfer is not enabled")
+            }
+            Self::TransferAlreadyEnabled => {
+                f.write_str("portable inference state transfer is already enabled")
             }
         }
     }

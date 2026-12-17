@@ -52,3 +52,21 @@ Left open, with reasons:
 - 5.5: no native library or generated artifact changed, so the license, SBOM and provenance gate has nothing to check here. Owner confirmation is still needed.
 - 5.6: support limits and migration documentation depend on measured evidence (5.4).
 - 5.7: the support matrix is updated only after the gates pass.
+
+### Registry wiring (this slice, disabled by default)
+
+`KernelRegistry::select_with_measured_evidence` (`magnetar-kernel/src/kernel_measured_selection.rs`) runs the existing `KernelRegistry::select` first. With `MeasuredSelectionOptions::default()` it returns that result unchanged (`disabled_options_return_the_existing_registry_selection_unchanged`). When enabled:
+
+- only candidates the existing path marked compatible are offered, and each must be trusted (`KernelArtifactTrust`, missing = untrusted), qualified (conformance profile present) and have an active prepared generation; otherwise it is excluded before ranking;
+- only fresh, complete, exact-context measurements rank candidates; other contexts and stale records are ignored;
+- a measured candidate replaces the existing choice only when the existing choice is itself measured in the same context and `promotion_gate` passes: at least 10 % lower mean latency (`PROMOTION_MIN_GAIN_FRACTION`), and no more than 5 % slower (`PROMOTION_MAX_REGRESSION_FRACTION`), per `docs/owner-decisions.md` A3;
+- every other outcome keeps the existing choice and returns its reason in `MeasuredRegistryBasis::Kept`.
+
+Mutation checks (each run fails at least one test, then restored): the disabled switch, the 10 % gain minimum, the 5 % regression gate, the trust default, the prepared-generation check, the freshness check.
+
+Tasks still open, with reasons:
+
+- 2.1: the route through `KernelPerformanceModel` is not in the path. The registry path reads `MeasurementRecord` values directly, and the real `KernelBenchmark` campaigns need hardware (5.4).
+- 4.1: `SelectionControls` (pin, per-axis disable, rollback) is not wired to `KernelRegistry::promote_generation` or `rollback_generation`, nor to in-flight leases or an operator surface.
+- Runtime callers: `magnetar-runtime` is outside this change's scope, so no runtime configuration turns the option on yet (owner decision F9 puts it in `RuntimeConfig`).
+- The promotion gate uses mean latency only. The p95 guard of A3 needs per-run percentiles, which the records do not carry.

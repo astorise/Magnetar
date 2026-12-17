@@ -38,6 +38,50 @@ pub const OPT_IN_PERPLEXITY_BOUND: f64 = 0.02;
 pub const MIN_SPEED_RUNS: u32 = 5;
 /// Relative TPOT and TTFT regression at p50 and p95 that blocks a promotion (A3).
 pub const MAX_SPEED_REGRESSION: f64 = 0.05;
+/// The environment variable that selects [`KvDefaultSelection`] (`disabled` or
+/// `opt_in`). Unset means `disabled`.
+pub const KV_DEFAULT_SELECTION_ENV: &str = "MAGNETAR_KV_DEFAULT_SELECTION";
+
+/// Largest absolute logit error a storage precision may show against the f32
+/// history of the same text (A4). The gate is `max_abs` and `mean_abs` over
+/// every position and vocabulary entry.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LogitLimit {
+    pub max_abs: f64,
+    pub mean_abs: f64,
+}
+
+/// The logit limit of one storage precision, applied to K and to V alike.
+///
+/// These are qualification thresholds, not results. Each non-f32 value is the
+/// worst measurement of the Qwen fixture (`wide_model` of the bench tests, two
+/// fixed texts, 8 greedy tokens) times two, rounded up. The fixture is
+/// synthetic and its context is 32 positions, so the limits must be confirmed
+/// on a real checkpoint before any promotion (`docs/owner-decisions.md`, A4).
+/// f32 is its own reference, so its limit is zero.
+pub fn logit_limit(precision: KvStorePrecision) -> LogitLimit {
+    let (max_abs, mean_abs) = match precision {
+        KvStorePrecision::F32 => (0.0, 0.0),
+        KvStorePrecision::Bf16 => (0.18, 0.02),
+        KvStorePrecision::Q8_0 => (0.8, 0.07),
+        KvStorePrecision::Q4_0 => (11.0, 1.3),
+        KvStorePrecision::Q2_0 => (25.0, 3.4),
+        KvStorePrecision::Tq4 => (10.0, 1.6),
+        KvStorePrecision::Tq3 => (17.0, 2.2),
+    };
+    LogitLimit { max_abs, mean_abs }
+}
+
+/// The logit limit of a K and V pair: the looser of the two roles' limits,
+/// componentwise. A mixed pair is therefore never held to less than its
+/// coarser role.
+pub fn logit_limit_for_pair(k: KvStorePrecision, v: KvStorePrecision) -> LogitLimit {
+    let (left, right) = (logit_limit(k), logit_limit(v));
+    LogitLimit {
+        max_abs: left.max_abs.max(right.max_abs),
+        mean_abs: left.mean_abs.max(right.mean_abs),
+    }
+}
 
 /// The precision names reports use.
 pub fn precision_name(precision: KvStorePrecision) -> &'static str {
@@ -421,6 +465,13 @@ impl QualificationThresholds {
         self.mean_logit_error = Some(mean_abs);
         self
     }
+
+    /// The owner's bounds for `tier`, with the logit limits of the K and V
+    /// pair from [`logit_limit_for_pair`] declared.
+    pub fn for_pair(tier: Tier, k: KvStorePrecision, v: KvStorePrecision) -> Self {
+        let limit = logit_limit_for_pair(k, v);
+        Self::for_tier(tier).with_logit_limits(limit.max_abs, limit.mean_abs)
+    }
 }
 
 /// Speed evidence from a hot-run campaign on the profile (A3, A6). The
@@ -720,6 +771,28 @@ pub enum KvDefaultSelection {
     #[default]
     Disabled,
     OptIn,
+}
+
+impl KvDefaultSelection {
+    /// Parses `disabled` or `opt_in`; an unknown value is an error.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "disabled" => Ok(Self::Disabled),
+            "opt_in" => Ok(Self::OptIn),
+            other => Err(format!(
+                "{KV_DEFAULT_SELECTION_ENV}='{other}' is not a KV default selection (disabled, opt_in)"
+            )),
+        }
+    }
+
+    /// From [`KV_DEFAULT_SELECTION_ENV`]: unset is [`Self::Disabled`], so the
+    /// default stays `f32` unless the operator opts in.
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var(KV_DEFAULT_SELECTION_ENV) {
+            Err(_) => Ok(Self::Disabled),
+            Ok(value) => Self::parse(&value),
+        }
+    }
 }
 
 /// The candidates a default may take, in preference order (B1, B2). K and V

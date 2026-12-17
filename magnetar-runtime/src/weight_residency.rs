@@ -126,6 +126,12 @@ pub enum ResidencyError {
         operation: &'static str,
     },
     Stream(StreamError),
+    /// The plan was taken before a later state change; it must be re-planned.
+    StalePlan {
+        plan_epoch: u64,
+        current_epoch: u64,
+    },
+    AlreadyEnabled,
 }
 
 impl fmt::Display for ResidencyError {
@@ -158,6 +164,14 @@ impl fmt::Display for ResidencyError {
                 )
             }
             Self::Stream(error) => write!(f, "verified range read: {error}"),
+            Self::StalePlan {
+                plan_epoch,
+                current_epoch,
+            } => write!(
+                f,
+                "residency plan epoch {plan_epoch} is stale; current epoch is {current_epoch}"
+            ),
+            Self::AlreadyEnabled => write!(f, "weight residency is already enabled"),
         }
     }
 }
@@ -1237,6 +1251,8 @@ pub struct PlanEntry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WeightResidencyPlan {
     pub generation: PlanGeneration,
+    /// Planner epoch the snapshot was taken at; see [`ResidencyError::StalePlan`].
+    pub epoch: u64,
     pub entries: Vec<PlanEntry>,
 }
 
@@ -1255,6 +1271,23 @@ struct ShardRecord {
     inflight: u32,
     deferred_evict: bool,
     streamed: bool,
+}
+
+/// Answer of [`WeightResidencyPlanner::placement_outlook`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlacementOutlook {
+    /// Fits in every budget and tier right now.
+    Fits,
+    /// Does not fit now, but deferred evictions will release enough bytes once
+    /// their consumers finish. The caller should retry after recycling.
+    AwaitingRecycle {
+        requested: u64,
+        shortfall: u64,
+        recyclable: u64,
+    },
+    /// No recycling in flight can free enough. The inner error is
+    /// [`ResidencyError::Budget`] or [`ResidencyError::Tier`].
+    Exhausted(ResidencyError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1281,6 +1314,8 @@ pub struct WeightResidencyPlanner {
     pressure: PressureLevel,
     generation: u64,
     next_serial: u64,
+    /// Bumped by every mutating call. A plan taken at an older epoch is stale.
+    epoch: u64,
     policy_history: PolicyHistory,
 }
 
@@ -1301,12 +1336,16 @@ impl WeightResidencyPlanner {
             pressure: PressureLevel::Normal,
             generation: 0,
             next_serial: 0,
+            epoch: 0,
             policy_history: PolicyHistory::default(),
         }
     }
 
-    fn ensure_enabled(&self) -> Result<(), ResidencyError> {
+    /// Every mutating call passes through here. Any attempt (even one that is
+    /// refused later) advances the epoch, so earlier plans are conservatively stale.
+    fn ensure_enabled(&mut self) -> Result<(), ResidencyError> {
         if self.options.is_enabled() {
+            self.epoch += 1;
             Ok(())
         } else {
             Err(ResidencyError::Disabled)
@@ -1554,6 +1593,10 @@ impl WeightResidencyPlanner {
         if was_inflight && state != BufferState::Inflight {
             let record = self.shard_mut(shard)?;
             record.inflight = record.inflight.saturating_sub(1);
+            let ready = record.deferred_evict && record.leases.is_empty() && record.inflight == 0;
+            if ready {
+                self.evict_now(shard)?;
+            }
         }
         Ok(state)
     }
@@ -1655,6 +1698,110 @@ impl WeightResidencyPlanner {
         Ok(outcomes)
     }
 
+    /// Byte size registered for `shard`.
+    pub fn shard_bytes(&self, shard: WeightShardId) -> Option<u64> {
+        self.shards.get(&shard).map(|record| record.bytes)
+    }
+
+    /// Every replica as `(shard, tier, bytes)`, in shard and tier order.
+    pub fn replicas(&self) -> Vec<(WeightShardId, ResidencyTier, u64)> {
+        self.shards
+            .iter()
+            .flat_map(|(id, record)| {
+                record
+                    .replicas
+                    .keys()
+                    .map(move |tier| (*id, *tier, record.bytes))
+            })
+            .collect()
+    }
+
+    /// Bytes that deferred evictions will release once their consumers
+    /// finish. `None` counts every tier; `Some(tier)` counts one tier.
+    pub fn recyclable_bytes(&self, tier: Option<ResidencyTier>) -> u64 {
+        self.shards
+            .values()
+            .filter(|record| record.deferred_evict)
+            .flat_map(|record| {
+                record
+                    .replicas
+                    .keys()
+                    .filter(move |replica| tier.is_none_or(|wanted| **replica == wanted))
+                    .map(move |_| record.bytes)
+            })
+            .fold(0u64, |acc, bytes| acc.saturating_add(bytes))
+    }
+
+    /// Whether a new replica of `shard` on `tier` fits now, would fit once
+    /// deferred evictions complete, or is exhausted. Nothing changes.
+    ///
+    /// The class quota, the total and the tier capacity are checked in that
+    /// order. Recycling counts only when the bytes it frees cover every
+    /// shortfall; otherwise the first unrecoverable refusal is reported.
+    pub fn placement_outlook(
+        &self,
+        shard: WeightShardId,
+        tier: ResidencyTier,
+    ) -> Result<PlacementOutlook, ResidencyError> {
+        let record = self
+            .shards
+            .get(&shard)
+            .ok_or(ResidencyError::UnknownShard(shard))?;
+        if record.replicas.contains_key(&tier) {
+            return Err(ResidencyError::AlreadyPlaced { shard, tier });
+        }
+        let bytes = record.bytes;
+        let class_remaining = self.weights_remaining();
+        let total_remaining = self
+            .budget
+            .quotas
+            .total_bytes()
+            .saturating_sub(self.budget.total_used());
+        let tier_capacity = self.tiers.capacity.get(&tier).copied().unwrap_or(0);
+        let tier_remaining = tier_capacity.saturating_sub(self.tier_reserved(tier));
+        let class_short = bytes.saturating_sub(class_remaining);
+        let total_short = bytes.saturating_sub(total_remaining);
+        let tier_short = bytes.saturating_sub(tier_remaining);
+        if class_short == 0 && total_short == 0 && tier_short == 0 {
+            return Ok(PlacementOutlook::Fits);
+        }
+        let budget_short = class_short.max(total_short);
+        let budget_recyclable = self.recyclable_bytes(None);
+        let tier_recyclable = self.recyclable_bytes(Some(tier));
+        let budget_ok = budget_short <= budget_recyclable;
+        let tier_ok = tier_short <= tier_recyclable;
+        if budget_ok && tier_ok {
+            return Ok(PlacementOutlook::AwaitingRecycle {
+                requested: bytes,
+                shortfall: budget_short.max(tier_short),
+                recyclable: budget_recyclable,
+            });
+        }
+        if !budget_ok {
+            let exhausted = if class_short > 0 {
+                Exhausted::Class(ResidencyClass::Weights)
+            } else {
+                Exhausted::Total
+            };
+            return Ok(PlacementOutlook::Exhausted(ResidencyError::Budget(
+                BudgetRefusal {
+                    class: ResidencyClass::Weights,
+                    requested: bytes,
+                    class_remaining,
+                    total_remaining,
+                    exhausted,
+                },
+            )));
+        }
+        Ok(PlacementOutlook::Exhausted(ResidencyError::Tier(
+            TierRefusal {
+                tier,
+                requested: bytes,
+                remaining: tier_remaining,
+            },
+        )))
+    }
+
     /// Shards that currently hold at least one replica.
     pub fn resident_shards(&self) -> BTreeSet<WeightShardId> {
         self.shards
@@ -1722,6 +1869,7 @@ impl WeightResidencyPlanner {
             .collect();
         Ok(WeightResidencyPlan {
             generation: PlanGeneration(self.generation),
+            epoch: self.epoch,
             entries,
         })
     }
@@ -1733,6 +1881,12 @@ impl WeightResidencyPlanner {
         plan: &WeightResidencyPlan,
         consumer: &ConsumerAffinity,
     ) -> Result<(), ResidencyError> {
+        if plan.epoch != self.epoch {
+            return Err(ResidencyError::StalePlan {
+                plan_epoch: plan.epoch,
+                current_epoch: self.epoch,
+            });
+        }
         for entry in &plan.entries {
             for replica in &entry.replicas {
                 let accounted = self

@@ -1,6 +1,11 @@
 //! Inference session lifecycle and session observations on the Runtime.
 
 use super::*;
+use crate::SamplingRngState;
+use crate::inference_state::{
+    ImportDestination, InferenceStateError, InferenceStateStore, RestoreTarget, StateAuthorization,
+    StateCodecLimits, capture_kv_state, encode_envelope,
+};
 
 impl Runtime {
     pub fn create_inference_session(
@@ -122,6 +127,7 @@ impl Runtime {
         session: &InferenceSessionId,
     ) -> Result<(), SessionError> {
         self.inference_session_mut(session)?.cancel()?;
+        self.release_inference_state(session);
         let cache_ids = self.releasable_session_kv_cache_ids(session);
         for cache in &cache_ids {
             self.release_kv_cache(cache)
@@ -157,6 +163,7 @@ impl Runtime {
         session: &InferenceSessionId,
     ) -> Result<(), SessionError> {
         self.inference_session_mut(session)?.close()?;
+        self.release_inference_state(session);
         let cache_ids = self.releasable_session_kv_cache_ids(session);
         for cache in &cache_ids {
             self.release_kv_cache(cache)
@@ -209,6 +216,7 @@ impl Runtime {
         for cache in &forgettable {
             let _ = self.kv_caches.forget_released(cache);
         }
+        self.release_inference_state(session);
         self.sessions.remove(session);
         Ok(())
     }
@@ -220,6 +228,7 @@ impl Runtime {
             .filter_map(|(id, session)| session.expire_if_needed(now_millis).then_some(id.clone()))
             .collect::<Vec<_>>();
         for session in &expired {
+            self.release_inference_state(session);
             for cache in self.releasable_session_kv_cache_ids(session) {
                 let _ = self.release_kv_cache(&cache);
             }
@@ -264,6 +273,171 @@ impl Runtime {
             .memory_admission(&self.memory)
     }
 
+    /// Turns on portable inference state transfer for this Runtime, with
+    /// `budget_bytes` bounding the admitted state its imports may hold. Off by
+    /// default: while off, [`Self::export_session_state`] and
+    /// [`Self::import_session_state`] are refused and nothing is captured or
+    /// published.
+    ///
+    /// Enabling is once per Runtime. A second call is refused with
+    /// [`InferenceStateError::TransferAlreadyEnabled`] and changes nothing, so
+    /// the replay ledger and the admitted state survive it.
+    pub fn enable_inference_state_transfer(
+        &mut self,
+        budget_bytes: u64,
+    ) -> Result<(), InferenceStateError> {
+        if self.inference_states.is_some() {
+            return Err(InferenceStateError::TransferAlreadyEnabled);
+        }
+        self.inference_states = Some(InferenceStateStore::new(budget_bytes));
+        Ok(())
+    }
+
+    /// Releases the state admitted for `session`, if any. The replay ledger is
+    /// kept, so a single-use envelope stays consumed after its session ends.
+    fn release_inference_state(&mut self, session: &InferenceSessionId) {
+        if let Some(store) = self.inference_states.as_mut() {
+            store.release(session);
+        }
+    }
+
+    /// Encodes the committed state of `session` into a portable envelope.
+    ///
+    /// The session must hold exactly one live KV cache. Its identities come
+    /// from that cache's own record, and its K/V bytes are read through the
+    /// Provider the cache is bound to. Nothing is published or mutated.
+    pub fn export_session_state(
+        &self,
+        session: &InferenceSessionId,
+        rng: &SamplingRngState,
+        authorization: StateAuthorization,
+        limits: &StateCodecLimits,
+    ) -> Result<Vec<u8>, InferenceStateError> {
+        if self.inference_states.is_none() {
+            return Err(InferenceStateError::TransferDisabled);
+        }
+        self.inference_session(session)
+            .map_err(|_| InferenceStateError::CaptureUnsupported {
+                reason: "session is not known to this runtime",
+            })?;
+        let caches: Vec<&KvCache> = self
+            .kv_caches
+            .caches()
+            .filter(|cache| cache.session.as_ref() == Some(session))
+            .filter(|cache| cache.lifecycle != KvCacheLifecycleState::Released)
+            .collect();
+        let [cache] = caches.as_slice() else {
+            return Err(InferenceStateError::CaptureUnsupported {
+                reason: "session does not hold exactly one live KV cache",
+            });
+        };
+        let binding =
+            cache
+                .residency
+                .provider
+                .as_ref()
+                .ok_or(InferenceStateError::CaptureUnsupported {
+                    reason: "the KV cache is not bound to a Provider",
+                })?;
+        let provider = self
+            .providers
+            .provider(binding.as_str())
+            .and_then(|provider| provider.execution_api())
+            .ok_or(InferenceStateError::CaptureUnsupported {
+                reason: "the KV cache's Provider exposes no execution API",
+            })?;
+        let envelope = capture_kv_state(provider.as_ref(), cache, rng, authorization, limits)?;
+        encode_envelope(&envelope, limits)
+    }
+
+    /// Restores an exported envelope into a new inference session.
+    ///
+    /// The session is created first. The envelope is admitted against
+    /// `template` (the destination's model, tokenizer, adapter, layout and
+    /// geometry) and bound into fresh KV resources through the Provider named
+    /// `provider_name`. The restored cache is then attached to the new session.
+    /// Any refusal removes the new session and releases what was admitted.
+    ///
+    /// A refusal before admission leaves a single-use envelope unconsumed. A
+    /// refusal after admission, such as a model quota that does not fit the
+    /// restored pages, has already consumed it, so it must be exported again.
+    pub fn import_session_state(
+        &mut self,
+        provider_name: &str,
+        request: SessionCreationRequest,
+        bytes: &[u8],
+        limits: &StateCodecLimits,
+        destination: &ImportDestination,
+        mut template: KvCache,
+    ) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
+        if self.inference_states.is_none() {
+            return Err(InferenceStateError::TransferDisabled);
+        }
+        let provider = self
+            .providers
+            .provider(provider_name)
+            .and_then(|provider| provider.execution_api())
+            .ok_or(InferenceStateError::Binding { field: "provider" })?;
+        bind_template_residency(&mut template, provider_name)?;
+        let session = self
+            .create_inference_session(request)
+            .map_err(|_| InferenceStateError::Binding { field: "session" })?;
+        let restored = match self.inference_states.as_mut() {
+            Some(store) => store.import_bound(
+                session.clone(),
+                bytes,
+                limits,
+                destination,
+                template,
+                RestoreTarget {
+                    kv: &mut self.kv_caches,
+                    memory: &mut self.memory,
+                    provider: provider.as_ref(),
+                },
+            ),
+            None => Err(InferenceStateError::TransferDisabled),
+        };
+        let cache = match restored {
+            Ok(cache) => cache,
+            Err(error) => {
+                self.sessions.remove(&session);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.attach_restored_cache(&session, &cache) {
+            let _ = self.release_kv_cache(&cache);
+            let _ = self.kv_caches.forget_released(&cache);
+            if let Some(store) = self.inference_states.as_mut() {
+                store.release(&session);
+            }
+            self.sessions.remove(&session);
+            return Err(error);
+        }
+        Ok((session, cache))
+    }
+
+    /// Makes a freshly restored cache the KV cache of `session`, and charges
+    /// its pages to the owning Model Instance's quota.
+    fn attach_restored_cache(
+        &mut self,
+        session: &InferenceSessionId,
+        cache: &KvCacheId,
+    ) -> Result<(), InferenceStateError> {
+        self.kv_caches
+            .cache_mut(cache)
+            .map_err(|_| InferenceStateError::Binding { field: "kv_cache" })?
+            .session = Some(session.clone());
+        self.sync_kv_quota(cache)
+            .map_err(|_| InferenceStateError::QuotaExceeded {
+                field: "model_quota",
+            })?;
+        self.inference_session_mut(session)
+            .map_err(|_| InferenceStateError::Binding { field: "session" })?
+            .resources
+            .kv_cache = Some(cache.clone());
+        Ok(())
+    }
+
     fn observe_session(
         &mut self,
         kind: SessionObservationKind,
@@ -286,5 +460,25 @@ impl Runtime {
             message: message.into(),
             correlation_id,
         });
+    }
+}
+
+/// Binds the template's residency to the Provider that will hold the restored
+/// tensors. A template already bound to another Provider, or one whose
+/// residency is not the plain host residency, is refused: the tensors would
+/// otherwise be written to one Provider and exported through another.
+fn bind_template_residency(
+    template: &mut KvCache,
+    provider_name: &str,
+) -> Result<(), InferenceStateError> {
+    match template.residency.provider.as_ref() {
+        Some(bound) if bound.as_str() == provider_name => Ok(()),
+        Some(_) => Err(InferenceStateError::Binding { field: "provider" }),
+        None if template.residency == crate::KvCacheResidency::host() => {
+            template.residency =
+                crate::KvCacheResidency::provider_owned(crate::ProviderBinding::new(provider_name));
+            Ok(())
+        }
+        None => Err(InferenceStateError::Binding { field: "provider" }),
     }
 }
