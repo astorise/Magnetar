@@ -11,7 +11,7 @@ only how it is now actually executed.
 | Artifact | Channel | Identity |
 |---|---|---|
 | `magnetar-runtime` crate | crates.io | SemVer + crate checksum |
-| CLI / binaries | GitHub Release | tag + checksum |
+| CLI / server binaries | GitHub Releases of `Magnetar-cli` / `Magnetar-server` (not this repository) | tag + checksum |
 | Conformance reports, SBOM, provenance, checksums | GitHub Release | tag + digest |
 | Component Artifacts (WASM) | OCI (GHCR) | `sha256:` digest |
 | Kernel Exchange Bundles | OCI (GHCR) | `sha256:` digest |
@@ -73,17 +73,8 @@ Every command is credential-free and network-free:
    jobs), maps them to `ReleaseGate`s, and evaluates both
    `release_may_publish_stable` and
    `evaluate_release_security_blocking`.
-3. `build-cli-binaries` (tag push only, needs 1+2 green; MAG-12) -- builds
-   a real `magnetar-cli` release binary on each of the three
-   `quality.yml`-proven OSes (`ubuntu-latest`/`windows-latest`/
-   `macos-latest`), from `submodule-workspace/Cargo.toml` (`magnetar-cli`
-   lives outside the root `[workspace]`, same as `quality.yml`'s "cli
-   boundary" job). Each binary is named by its real host target triple
-   (via `rustc -vV`, never a hardcoded guess) and uploaded as a workflow
-   artifact for `github-release` to pick up.
-4. `github-release` (tag push only, needs 1+2+3 green) -- creates a
-   GitHub Release with a source archive, the real CLI binaries from (3),
-   the release-gate/security-gate evidence `gate-evaluation` already
+3. `github-release` (tag push only, needs 1+2 green) -- creates a
+   GitHub Release with a source archive, the release-gate/security-gate evidence `gate-evaluation` already
    generated (MAG-12: previously only a workflow artifact, now attached
    to the release itself so a consumer can see the actual
    conformance/security verdicts a release was cut under), checksums
@@ -96,7 +87,7 @@ Every command is credential-free and network-free:
    nothing previously enforced that on the actual GitHub Release object).
    Uses only the workflow's own `GITHUB_TOKEN`; no external secret
    required.
-5. `real-publish` (manual `workflow_dispatch` only, needs 1+2 green) --
+4. `real-publish` (manual `workflow_dispatch` only, needs 1+2 green) --
    the real `cargo publish`. Asserts `CARGO_REGISTRY_TOKEN` is
    configured and fails closed with an explicit error if not, before any
    network call.
@@ -124,24 +115,25 @@ one happens to be ready.
    digest. The convenience tag is repointed alongside it but is never
    itself trust identity.
 
-## The gate-mapping gap, on purpose
+## Gate mapping
 
 `release_may_publish_stable` requires all fifteen `ReleaseGate`s to be
-present and passed. `gate-evaluation` maps thirteen of them to
-already-existing `quality.yml` check-runs (several roadmap-named gates --
-`ContractTests`, `OperatorFirstScopeConformance`,
+present and passed. `gate-evaluation` maps each of them to an existing
+`quality.yml` check-run of the tagged commit. Several roadmap-named gates
+-- `ContractTests`, `OperatorFirstScopeConformance`,
 `RuntimeInferenceApiTests`, `RedactionChecks`, `NoRawHandleExposureChecks`
--- map to `quality / test (ubuntu-latest)`, since the concerns they name
-are genuinely exercised there via `cargo test --workspace --all-targets`,
-just not as separately named check-runs yet). `CliBoundaryTests` (now fed by `quality / cli boundary`) has no
-mapping: `magnetar-cli` is deliberately excluded from the root
-`[workspace]` and no CI job runs its own test suite today. Until one
-exists, `gate-evaluation` -- and therefore `github-release` and
-`real-publish` -- correctly fails with `ReleaseGateMissing`. This is the
-required fail-closed behavior, not a defect in this change: it makes a
-real, previously-invisible release-readiness gap visible and named,
-rather than silently skipping it. Adding that CI job is separate,
-follow-up work.
+and `CliBoundaryTests` -- map to `quality / test`, since the concerns they
+name are exercised there via `cargo test --workspace --all-targets` (for
+`CliBoundaryTests`, the runtime-side `magnetar_runtime::cli_boundary`
+contract tests), just not as separately named check-runs.
+
+`quality / test` runs on Linux only. `magnetar-cli` and `magnetar-server`
+live in their own repositories (`astorise/Magnetar-cli`,
+`astorise/Magnetar-server`); each runs its own Linux/Windows/macOS test
+matrix and builds and publishes its own binaries. Their results do not
+feed this repository's release gate, and this workflow no longer builds
+CLI binaries. A check-run missing from the tagged commit still fails
+closed with `ReleaseGateMissing`.
 
 ## Security gate inputs, field by field (MAG-07)
 

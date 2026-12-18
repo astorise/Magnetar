@@ -61,13 +61,13 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+  # Windows/macOS coverage lives with the binaries that ship there:
+  # `astorise/Magnetar-cli` and `astorise/Magnetar-server` run their own
+  # three-OS test matrix. `release-publication.yml` maps this job's name
+  # ("quality / test") to release gates.
   test:
-    name: quality / test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    name: quality / test
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

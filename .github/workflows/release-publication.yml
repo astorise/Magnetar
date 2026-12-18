@@ -73,22 +73,24 @@ jobs:
       #   Formatting                    <- "quality / rustfmt"
       #   CargoCheck                    <- "quality / check (ubuntu-latest)"
       #   Clippy                        <- "quality / clippy"
-      #   UnitTests                     <- "quality / test (ubuntu-latest)"
-      #   ContractTests                 <- "quality / test (ubuntu-latest)"
+      #   UnitTests                     <- "quality / test"
+      #   ContractTests                 <- "quality / test"
       #   OpenSpecValidation            <- "quality / openspec"
       #   WitValidation                 <- "quality / wit"
       #   ReferenceCpuConformance       <- "quality / provider conformance"
-      #   OperatorFirstScopeConformance <- "quality / test (ubuntu-latest)"
-      #   RuntimeInferenceApiTests      <- "quality / test (ubuntu-latest)"
+      #   OperatorFirstScopeConformance <- "quality / test"
+      #   RuntimeInferenceApiTests      <- "quality / test"
       #   E2eLocalConformance           <- "quality / e2e conformance"
       #   CoverageGate                  <- "quality / coverage"
-      #   RedactionChecks               <- "quality / test (ubuntu-latest)"
-      #   NoRawHandleExposureChecks     <- "quality / test (ubuntu-latest)"
-      #   CliBoundaryTests              <- "quality / test (ubuntu-latest)"
+      #   RedactionChecks               <- "quality / test"
+      #   NoRawHandleExposureChecks     <- "quality / test"
+      #   CliBoundaryTests              <- "quality / test"
       #
-      # `magnetar-cli` now lives in its own repository
-      # (`astorise/Magnetar-cli`); runtime-side CLI boundary contract tests
-      # (`magnetar_runtime::cli_boundary`) run in `quality / test (ubuntu-latest)`.
+      # `magnetar-cli` and `magnetar-server` now live in their own
+      # repositories (`astorise/Magnetar-cli`, `astorise/Magnetar-server`),
+      # which test on Linux/Windows/macOS and ship their own binaries. This
+      # workflow only gates on the runtime-side CLI boundary contract tests
+      # (`magnetar_runtime::cli_boundary`) run in `quality / test`.
       - name: Fetch check-run conclusions for this commit
         id: check-runs
         env:
@@ -109,18 +111,18 @@ jobs:
               {gate: "Formatting", passed: passed("quality / rustfmt")},
               {gate: "CargoCheck", passed: passed("quality / check (ubuntu-latest)")},
               {gate: "Clippy", passed: passed("quality / clippy")},
-              {gate: "UnitTests", passed: passed("quality / test (ubuntu-latest)")},
-              {gate: "ContractTests", passed: passed("quality / test (ubuntu-latest)")},
+              {gate: "UnitTests", passed: passed("quality / test")},
+              {gate: "ContractTests", passed: passed("quality / test")},
               {gate: "OpenSpecValidation", passed: passed("quality / openspec")},
               {gate: "WitValidation", passed: passed("quality / wit")},
               {gate: "ReferenceCpuConformance", passed: passed("quality / provider conformance")},
-              {gate: "OperatorFirstScopeConformance", passed: passed("quality / test (ubuntu-latest)")},
-              {gate: "RuntimeInferenceApiTests", passed: passed("quality / test (ubuntu-latest)")},
+              {gate: "OperatorFirstScopeConformance", passed: passed("quality / test")},
+              {gate: "RuntimeInferenceApiTests", passed: passed("quality / test")},
               {gate: "E2eLocalConformance", passed: passed("quality / e2e conformance")},
               {gate: "CoverageGate", passed: passed("quality / coverage")},
-              {gate: "RedactionChecks", passed: passed("quality / test (ubuntu-latest)")},
-              {gate: "NoRawHandleExposureChecks", passed: passed("quality / test (ubuntu-latest)")},
-              {gate: "CliBoundaryTests", passed: passed("quality / test (ubuntu-latest)")}
+              {gate: "RedactionChecks", passed: passed("quality / test")},
+              {gate: "NoRawHandleExposureChecks", passed: passed("quality / test")},
+              {gate: "CliBoundaryTests", passed: passed("quality / test")}
             ]' > release-gate-results.json
           cat release-gate-results.json
       - name: Evaluate release_may_publish_stable
