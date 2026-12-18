@@ -987,3 +987,175 @@ fn failing_with_no_step_in_flight_is_an_explicit_error() {
     let mut lp = ContinuousServingLoop::with_pipeline_depth(policy(), 2).unwrap();
     assert_eq!(lp.fail_step(1, "none"), Err(ServingError::NoStepInFlight));
 }
+
+#[test]
+fn executor_cancel_records_its_reason_and_releases_the_slot() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 4, 10));
+    harness.submit(request(2, 4, 10));
+    harness.tick(None); // both finish prefill and emit their first token
+    let step = harness.lp.plan_step().unwrap().expect("decode step");
+    assert_eq!(step.decode, vec![sid(1), sid(2)]);
+    assert_eq!(harness.lp.committed_kv_tokens(), 28);
+
+    let mut outcomes = BTreeMap::new();
+    outcomes.insert(sid(1), StepOutcome::Cancel(CancelReason::DeadlineExpired));
+    outcomes.insert(sid(2), StepOutcome::Token(reference_token(sid(2), 5)));
+    harness.complete(&step, &outcomes);
+
+    assert_eq!(
+        harness.lp.outcome(sid(1)),
+        Some(&SessionOutcome::Cancelled {
+            reason: CancelReason::DeadlineExpired
+        })
+    );
+    // The cancelled session's slot is released with the step that reported it.
+    assert_eq!(harness.lp.committed_kv_tokens(), 14);
+    assert_eq!(harness.traces[&sid(1)].len(), 1);
+    harness.run_to_idle();
+    assert_eq!(
+        harness.traces[&sid(1)].len(),
+        1,
+        "no token after the cancel"
+    );
+    assert_eq!(harness.traces[&sid(2)], expected_trace(request(2, 4, 10)));
+}
+
+#[test]
+fn executor_cancel_on_a_partial_prefill_chunk_is_accepted_and_releases_the_slot() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 8, 4)); // two chunks of four: the first is not the last
+    let step = harness.lp.plan_step().unwrap().expect("prefill step");
+    assert_eq!(step.prefill.len(), 1);
+    assert!(!step.prefill[0].completes_prefill);
+    assert_eq!(harness.lp.committed_kv_tokens(), 12);
+
+    let mut outcomes = BTreeMap::new();
+    outcomes.insert(
+        sid(1),
+        StepOutcome::Cancel(CancelReason::StreamBudgetExhausted),
+    );
+    harness.complete(&step, &outcomes);
+
+    assert_eq!(
+        harness.lp.outcome(sid(1)),
+        Some(&SessionOutcome::Cancelled {
+            reason: CancelReason::StreamBudgetExhausted
+        })
+    );
+    assert_eq!(harness.lp.committed_kv_tokens(), 0);
+    assert_eq!(harness.lp.plan_step().unwrap(), None);
+}
+
+#[test]
+fn executor_cancel_keeps_a_later_in_flight_step_and_retires_only_its_own_slot() {
+    let mut harness = Harness::new(policy());
+    harness.lp = ContinuousServingLoop::with_pipeline_depth(policy(), 2).unwrap();
+    harness.submit(request(1, 4, 10));
+    harness.submit(request(2, 4, 10));
+    harness.tick(None); // 1 and 2 finish prefill and emit their first tokens
+
+    let step_a = harness.lp.plan_step().unwrap().expect("decode step");
+    assert_eq!(step_a.decode, vec![sid(1), sid(2)]);
+    // Submitted after step A is planned, so its first chunk goes into step B.
+    harness.submit(request(3, 8, 4));
+    let step_b = harness.lp.plan_step().unwrap().expect("prefill step");
+    assert!(step_b.decode.is_empty());
+    assert_eq!(step_b.prefill.len(), 1);
+    assert_eq!(step_b.prefill[0].session, sid(3));
+    assert_eq!(harness.lp.committed_kv_tokens(), 28 + 12);
+
+    // Session 1 is only in step A, so its slot goes when step A completes;
+    // step B is still in flight and its session is untouched.
+    let mut outcomes = BTreeMap::new();
+    outcomes.insert(sid(1), StepOutcome::Cancel(CancelReason::DeadlineExpired));
+    outcomes.insert(sid(2), StepOutcome::Token(reference_token(sid(2), 5)));
+    harness.complete(&step_a, &outcomes);
+    assert_eq!(harness.lp.committed_kv_tokens(), 26);
+    assert_eq!(harness.lp.in_flight().map(|step| step.id), Some(step_b.id));
+    assert_eq!(harness.lp.phase(sid(3)), Some(SessionPhase::Prefill));
+
+    harness.complete(&step_b, &BTreeMap::new());
+    harness.run_to_idle();
+    assert_eq!(harness.traces[&sid(2)], expected_trace(request(2, 4, 10)));
+    assert_eq!(harness.traces[&sid(3)], expected_trace(request(3, 8, 4)));
+    assert_eq!(harness.lp.committed_kv_tokens(), 0);
+}
+
+#[test]
+fn qos_profile_defaults_and_numbers_are_as_declared() {
+    assert_eq!(QosProfile::default(), QosProfile::Interactive);
+    assert_eq!(QosProfile::Interactive.priority(), 0);
+    assert_eq!(QosProfile::Batch.priority(), 1);
+    assert_eq!(QosProfile::Interactive.max_prefill_chunk_tokens(), 256);
+    assert_eq!(QosProfile::Batch.max_prefill_chunk_tokens(), 1024);
+    assert_eq!(
+        QosProfile::Batch.request(sid(7), 10, 5, Some(9), true),
+        ServingRequest {
+            id: sid(7),
+            prompt_tokens: 10,
+            max_new_tokens: 5,
+            priority: 1,
+            deadline_step: Some(9),
+            supports_chunked_prefill: true,
+        }
+    );
+}
+
+/// A policy large enough for both profiles: a step holds two 1024-token chunks.
+fn roomy_policy() -> ServingPolicy {
+    ServingPolicy {
+        max_step_tokens: 4096,
+        max_prefill_chunk_tokens: 4,
+        max_active_sessions: 4,
+        kv_capacity_tokens: 1 << 20,
+        stream_capacity: 4,
+        stall_budget_steps: 2,
+        aging_steps_per_level: 4,
+        prefill_time_budget_micros: None,
+        prefill_token_cost_micros: 0,
+    }
+}
+
+#[test]
+fn batch_profile_policy_takes_1024_token_chunks_and_ages_every_32_steps() {
+    let batch = QosProfile::Batch.policy(roomy_policy());
+    assert_eq!(batch.max_prefill_chunk_tokens, 1024);
+    assert_eq!(batch.aging_steps_per_level, 32);
+    assert_eq!(batch.max_step_tokens, 4096, "other budgets are kept");
+
+    let mut lp = ContinuousServingLoop::new(batch).unwrap();
+    lp.submit(QosProfile::Batch.request(sid(1), 3000, 4, None, true))
+        .unwrap();
+    let step = lp.plan_step().unwrap().expect("prefill step");
+    assert_eq!(step.prefill.len(), 1);
+    assert_eq!(step.prefill[0].len, 1024);
+    assert!(!step.prefill[0].completes_prefill);
+}
+
+#[test]
+fn interactive_profile_policy_takes_256_token_chunks_and_keeps_the_base_aging() {
+    let interactive = QosProfile::Interactive.policy(roomy_policy());
+    assert_eq!(interactive.max_prefill_chunk_tokens, 256);
+    assert_eq!(interactive.aging_steps_per_level, 4, "base aging is kept");
+
+    let mut lp = ContinuousServingLoop::new(interactive).unwrap();
+    lp.submit(QosProfile::Interactive.request(sid(1), 1000, 4, None, true))
+        .unwrap();
+    let step = lp.plan_step().unwrap().expect("prefill step");
+    assert_eq!(step.prefill[0].len, 256);
+}
+
+#[test]
+fn a_profile_policy_is_refused_when_the_step_budget_cannot_hold_two_chunks() {
+    // The test policy's step budget (8) holds neither profile's chunks.
+    for profile in [QosProfile::Interactive, QosProfile::Batch] {
+        assert!(
+            matches!(
+                ContinuousServingLoop::new(profile.policy(policy())),
+                Err(ServingError::InvalidPolicy { .. })
+            ),
+            "{profile:?} must not be applied to a step budget of 8"
+        );
+    }
+}

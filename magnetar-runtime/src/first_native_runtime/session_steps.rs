@@ -25,9 +25,9 @@ use crate::generation::{
     GenerationParameters, StopConditions, loop_selected_token, stop_reason_for,
 };
 use crate::serving_loop::{
-    ContinuousServingLoop, PrefillChunk, ServingError, ServingPolicy, ServingRequest,
-    ServingSessionId, ServingStep, ServingStepExecutor, SessionMetrics, SessionOutcome,
-    StepOutcome, drive_to_completion,
+    CancelReason, ContinuousServingLoop, PrefillChunk, QosProfile, ServingError, ServingPolicy,
+    ServingRequest, ServingSessionId, ServingStep, ServingStepExecutor, SessionMetrics,
+    SessionOutcome, StepOutcome, drive_to_completion,
 };
 use crate::speculative_generation::VerifyTarget;
 
