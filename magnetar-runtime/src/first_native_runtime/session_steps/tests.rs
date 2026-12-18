@@ -335,6 +335,7 @@ fn spec_for(
         parameters,
         stop: StopConditions::default(),
         max_generation_millis: None,
+        qos: None,
     }
 }
 

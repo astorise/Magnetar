@@ -128,6 +128,82 @@ pub struct ServingRequest {
     pub supports_chunked_prefill: bool,
 }
 
+/// A serving quality-of-service profile (E06; `docs/owner-decisions.md` I4).
+///
+/// The numbers below are defaults to be confirmed by the real-checkpoint
+/// campaign (`serve-continuous-batches-with-qos` task 6.4). They are counted in
+/// plan steps and tokens. No wall-clock target is implied by them.
+///
+/// Priority follows the loop's convention: a larger priority value is admitted
+/// and scheduled first. I4 makes `interactive` the highest class, so
+/// `Interactive` is class 1 and `Batch` is class 0, which aging then raises so
+/// a batch session never starves.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QosProfile {
+    /// Sessions that stream. The default, so existing behaviour does not change.
+    #[default]
+    Interactive,
+    /// Sessions that do not stream: larger prefill chunks and priority aging.
+    Batch,
+}
+
+impl QosProfile {
+    /// Largest prefill segment an interactive session takes in one step.
+    pub const INTERACTIVE_PREFILL_CHUNK_TOKENS: usize = 256;
+    /// Largest prefill segment a batch session takes in one step.
+    pub const BATCH_PREFILL_CHUNK_TOKENS: usize = 1024;
+    /// Waiting steps that buy a batch session one priority level.
+    pub const BATCH_AGING_STEPS_PER_LEVEL: u64 = 32;
+
+    /// The priority class of sessions under this profile.
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Interactive => 1,
+            Self::Batch => 0,
+        }
+    }
+
+    /// The largest prefill chunk a session under this profile takes in one step.
+    pub const fn max_prefill_chunk_tokens(self) -> usize {
+        match self {
+            Self::Interactive => Self::INTERACTIVE_PREFILL_CHUNK_TOKENS,
+            Self::Batch => Self::BATCH_PREFILL_CHUNK_TOKENS,
+        }
+    }
+
+    /// `base` with this profile's prefill chunk. The batch profile also sets
+    /// the aging interval. The interactive profile keeps `base`'s aging. A
+    /// profile policy can still be refused by validation, for example when the
+    /// step budget cannot hold two chunks of the profile's size.
+    pub fn policy(self, base: ServingPolicy) -> ServingPolicy {
+        let mut policy = base;
+        policy.max_prefill_chunk_tokens = self.max_prefill_chunk_tokens();
+        if self == Self::Batch {
+            policy.aging_steps_per_level = Self::BATCH_AGING_STEPS_PER_LEVEL;
+        }
+        policy
+    }
+
+    /// A request under this profile: its priority class is the profile's.
+    pub const fn request(
+        self,
+        id: ServingSessionId,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+        deadline_step: Option<u64>,
+        supports_chunked_prefill: bool,
+    ) -> ServingRequest {
+        ServingRequest {
+            id,
+            prompt_tokens,
+            max_new_tokens,
+            priority: self.priority(),
+            deadline_step,
+            supports_chunked_prefill,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionPhase {
     Waiting,
@@ -229,6 +305,12 @@ pub enum StepOutcome {
     StopAfter(u32),
     Stop,
     Failed(String),
+    /// The executor cancels the session itself (for example, its wall-clock
+    /// budget ran out before its next token). The loop records
+    /// `Cancelled { reason }`, stops the session's future work, and releases its
+    /// KV commitment under the same rules as [`ContinuousServingLoop::cancel`].
+    /// Like a failure, it is accepted whether or not the step expected a token.
+    Cancel(CancelReason),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -734,6 +816,9 @@ impl ContinuousServingLoop {
             Some(StepOutcome::Failed(reason)) => {
                 self.finish_session(id, SessionOutcome::Failed { reason });
             }
+            Some(StepOutcome::Cancel(reason)) => {
+                self.finish_session(id, SessionOutcome::Cancelled { reason });
+            }
             None => {}
         }
     }
@@ -744,8 +829,14 @@ impl ContinuousServingLoop {
             session.processed += chunk.len;
         }
         if !chunk.completes_prefill {
-            if let Some(StepOutcome::Failed(reason)) = outcome {
-                self.finish_session(id, SessionOutcome::Failed { reason });
+            match outcome {
+                Some(StepOutcome::Failed(reason)) => {
+                    self.finish_session(id, SessionOutcome::Failed { reason });
+                }
+                Some(StepOutcome::Cancel(reason)) => {
+                    self.finish_session(id, SessionOutcome::Cancelled { reason });
+                }
+                _ => {}
             }
             return;
         }
@@ -768,6 +859,9 @@ impl ContinuousServingLoop {
             }
             Some(StepOutcome::Failed(reason)) => {
                 self.finish_session(id, SessionOutcome::Failed { reason });
+            }
+            Some(StepOutcome::Cancel(reason)) => {
+                self.finish_session(id, SessionOutcome::Cancelled { reason });
             }
             None => {}
         }

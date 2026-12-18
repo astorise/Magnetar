@@ -868,3 +868,101 @@ fn serving_budget_of_zero_delivers_nothing_and_a_generous_one_changes_nothing() 
         SessionOutcome::Completed
     );
 }
+
+/// A roomy policy: a step holds two 1024-token chunks, so either QoS profile
+/// validates, and the short fixture prompts never need a chunk.
+fn roomy_serving_policy() -> ServingPolicy {
+    ServingPolicy {
+        max_step_tokens: 2048,
+        max_prefill_chunk_tokens: 2,
+        max_active_sessions: 4,
+        kv_capacity_tokens: 1024,
+        stream_capacity: 8,
+        stall_budget_steps: 2,
+        aging_steps_per_level: 4,
+        prefill_time_budget_micros: None,
+        prefill_token_cost_micros: 0,
+    }
+}
+
+/// A QoS profile is opt-in and changes no token: a batch that names a profile
+/// serves each session the loop's tokens, as a batch that names none does.
+#[test]
+fn serving_qos_profile_keeps_the_loops_tokens() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let other = prompt_tokens(&mut model, "hey you");
+    let max_new = 4;
+    let full = loop_tokens_under(
+        &mut model,
+        &prompt,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    let other_full = loop_tokens_under(
+        &mut model,
+        &other,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    let plain = [
+        spec_for(1, &prompt, max_new, None),
+        spec_for(2, &other, max_new, None),
+    ];
+    let mut profiled = plain.clone();
+    for spec in &mut profiled {
+        spec.qos = Some(crate::serving_loop::QosProfile::Batch);
+    }
+
+    let none = serve_on_production_model_with(&mut model, roomy_serving_policy(), &plain)
+        .expect("serving succeeds");
+    let batch = serve_on_production_model_with(&mut model, roomy_serving_policy(), &profiled)
+        .expect("serving succeeds");
+    for served in [&none, &batch] {
+        assert_eq!(served.tokens[&ServingSessionId::new(1)], full);
+        assert_eq!(served.tokens[&ServingSessionId::new(2)], other_full);
+        assert_eq!(
+            served.outcomes[&ServingSessionId::new(1)],
+            SessionOutcome::Completed
+        );
+    }
+}
+
+/// A profile is applied to the batch's policy: a policy whose step budget
+/// cannot hold two of the profile's chunks is refused, not served unchanged.
+#[test]
+fn serving_qos_profile_is_applied_to_the_policy_and_refused_when_it_cannot_hold() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let mut batch = spec_for(1, &prompt, 4, None);
+    batch.qos = Some(crate::serving_loop::QosProfile::Batch);
+    // The prefix tests' step budget (8) holds neither profile's chunks.
+    let error = serve_on_production_model_with(&mut model, prefix_serving_policy(), &[batch])
+        .expect_err("the profile's policy is invalid for this step budget");
+    assert!(
+        matches!(error, ServingError::InvalidPolicy { .. }),
+        "got {error:?}"
+    );
+}
+
+/// Sessions of one batch must name the same QoS profile, or none: a mixed
+/// batch is refused before any session runs.
+#[test]
+fn serving_refuses_a_batch_that_mixes_qos_profiles() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let plain = spec_for(1, &prompt, 4, None);
+    let mut interactive = spec_for(2, &prompt, 4, None);
+    interactive.qos = Some(crate::serving_loop::QosProfile::Interactive);
+    let error =
+        serve_on_production_model_with(&mut model, roomy_serving_policy(), &[plain, interactive])
+            .expect_err("mixed profiles are refused");
+    assert_eq!(
+        error,
+        ServingError::InvalidRequest {
+            reason: "sessions of one batch must name the same QoS profile, or none",
+        }
+    );
+}

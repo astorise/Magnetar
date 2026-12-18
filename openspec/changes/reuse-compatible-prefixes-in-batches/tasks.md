@@ -116,3 +116,28 @@ Not ticked, with reasons:
 - `TokenizerRevision` has no text accessor (`tokenizer.rs`, outside this slice), so the fingerprint uses its `Debug` form. That is deterministic and compared in-process only. A persisted fingerprint would need an accessor first.
 - The template is `token-ids`: no separate chat-template identity is carried on the production path, because the tokens already include the rendered template.
 - No time is measured, and no saved-prefill claim is made by this slice. Items 4.x are unchanged.
+
+## Implementation status (step path adapter sets and Radix/Trie comparison, Reference CPU)
+
+This section supersedes the earlier statements that the step path refuses adapter sets and that no Radix/Trie benchmark was done.
+
+Step path (`first_native_runtime/reuse.rs`): a request that names an adapter set is now served by the step path. The reuse lookup recomputes the v2 fingerprint from the request's own adapter set, not from the registration. A registration under another adapter set, or none against some, is refused by the sharing key and by the fingerprint, and is counted as a false match (`prefix_reuse_false_matches()`, a subset of `prefix_reuse_misses()`). The whole prompt is then prefilled. Serving admission (`session_steps/serving.rs`) still refuses adapter sets; it is unchanged. In the code read for this slice, no adapter weights are applied on the first-native path: the request's adapter set is read only for the fingerprint and the KV compatibility (`engine/kv_commit.rs`). The identity tests therefore check that the reused tokens equal `generate()` under the same adapter set, not adapter numerics.
+
+Verified (`first_native_runtime/reuse/tests.rs`, Qwen fixture, Reference CPU): `a_prefix_registered_under_an_adapter_set_is_reused_and_matches_generate`, `a_different_adapter_set_or_none_against_some_is_a_counted_false_match`, `the_step_path_serves_an_adapter_set_and_keeps_its_kv_identity` (replaces the refusal test), with `the_step_path_refuses_settings_it_does_not_implement` and `a_prefix_is_never_shared_across_scopes_or_adapter_sets` updated to the new behaviour. Mutations, each restored and checked with `cmp`: (M1) the adapter refusal reinstated, caught by 5 tests; (M2) the recomputed fingerprint uses the base set, caught by 2; (M3) false matches not counted, caught by 1; (M4) the sharing key drops the adapter on the generate path, caught by 2; (M5) M2 and M4 together, caught by 2.
+
+Radix/Trie comparison (`prefix_cache/lookup_model.rs`, a test-only model; assertions in `prefix_cache/tests.rs`). The model counts comparisons, not time: fingerprint equality tests for the scan, and token equality tests for the trie (one per key test during a child binary search, one per token consumed on a walk). The comparison is deterministic (fixed LCG seed, synthetic families sharing a 48-token prefix, 200 exact and 200 longest-prefix queries per size). Every answer is checked against a brute-force oracle. Counted comparisons, total over 200 queries:
+
+| entries | exact, scan (current index shape) | exact, trie | longest prefix, scan (reuse path shape) | longest prefix, trie |
+|---|---|---|---|---|
+| 8 | 1375 (6.9 per lookup) | 9217 (46.1) | 81255 (406.3) | 13029 (65.1) |
+| 64 | 10535 (52.7) | 9492 (47.5) | 92108 (460.5) | 12972 (64.9) |
+| 256 | 42343 (211.7) | 9679 (48.4) | 130436 (652.2) | 13255 (66.3) |
+
+Decision: the production index is kept unchanged. The index (`PrefixCacheManager`) answers exact fingerprint lookups. There the scan is about 6.7 times cheaper at 8 entries, the bound the step path uses, and the trie only overtakes it near 64 entries, so there is no clear win. The trie wins longest-prefix lookups by 6 to 10 times in counted comparisons, but that lookup is the per-request scan in `reuse.rs`, which also recomputes a fingerprint per candidate (hashing, not counted here). That scan is not replaced in this slice. The counts are not a measure of speed: a fingerprint comparison and a token comparison are not equal-cost, and the synthetic set is not a production trace. Mutations of the model (X1 trie tie-breaking, X2 trie exact ignoring the fingerprint, X3 scan tie-breaking, X4 wrong trie child, X5 no strict-prefix check) were each caught by at least one test. The pinned costs in `counted_lookup_costs_on_a_synthetic_prefix_set` document the counting.
+
+Ticked in this pass: none.
+
+Not ticked, with reasons:
+- 2.1 stays open. The step path now keys reuse on the v2 fingerprint with the request's adapter set, and the Radix/Trie benchmark is done with the index kept. D07 still names dtype and layout (the fingerprint carries only the KV precision, not a layout), a chat-template identity (the template is the constant `token-ids`), and a persisted tokenizer revision (the fingerprint uses its `Debug` form). These remain open.
+- 3.2, 3.3, 2.2, 2.3 are unchanged. Serving admission still refuses adapter sets.
+- 4.x: no real-checkpoint or hardware campaign. Cross-workspace qualification is run only on this worktree.
