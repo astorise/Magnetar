@@ -284,8 +284,11 @@ This is a Magnetar-only task and it matters most on constrained memory.
 (`run_generation_loop`, `finish_reason`) stops on an EOS token but leaves it in the generated
 token list, so `Include` and `Exclude` give the same output while the default says
 `Exclude`. Decision: `Exclude` removes the trailing EOS token from the returned token ids,
-the text and the stream events; the EOS token is still committed to the KV (it is part of
-the sequence) and still sets `FinishReason::EosToken`. `Include` keeps today's output. The
+the text and the stream events; the EOS token is still counted as a sampled and committed step and still sets
+`FinishReason::EosToken`. (Correction found at implementation: the KV row of the EOS token
+itself is never written, in either policy, because it would be written by a decode step that
+never runs; the loop commits one step per sampled token, EOS included, so the commit count is
+returned tokens plus one, not the KV row count.) `Include` keeps today's output. The
 step path (`reuse.rs`) and the loop must stay identical, so the change is made in one shared
 place and covered by a test on both. It changes default output by one trailing token, so it
 lands as its own change with its own test, after the current wave has merged, never mixed

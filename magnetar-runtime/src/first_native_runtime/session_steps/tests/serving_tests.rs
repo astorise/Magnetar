@@ -320,6 +320,16 @@ fn serving_eos_output_policy_matches_the_loop_under_either_policy() {
             expected,
             "{output:?}"
         );
+        // The EOS token is index 1 of `full`: `Exclude` withholds it.
+        let kept = match output {
+            EosOutputPolicy::Exclude => 1,
+            EosOutputPolicy::Include => 2,
+        };
+        assert_eq!(
+            served.tokens[&ServingSessionId::new(1)],
+            full[..kept],
+            "{output:?}"
+        );
         assert_eq!(
             served.outcomes[&ServingSessionId::new(1)],
             SessionOutcome::Stopped,

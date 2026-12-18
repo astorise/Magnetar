@@ -156,17 +156,37 @@ fn speculation_failed(error: SpeculationError) -> InferenceApiError {
     }
 }
 
+/// The EOS stop of a step-path run: the ids that stop it (none when EOS is
+/// ignored) and the output policy for the token that stops it.
+#[derive(Clone, Copy)]
+pub(super) struct EosStop<'a> {
+    pub(super) ids: &'a [TokenId],
+    pub(super) output: EosOutputPolicy,
+}
+
 /// Hands `token` to the consumer and records it in `delivered`, the tokens the
 /// run returns. Returns the finish reason when delivery ends the run, checked
 /// in the generation loop's order: the consumer breaks, then the budget is
-/// spent, then `token` is a stop token. `eos` is empty when EOS is ignored.
+/// spent, then `token` is a stop token. An EOS token that ends the run is
+/// withheld under `EosOutputPolicy::Exclude`: it is neither delivered nor
+/// streamed, and the run still finishes on it. The step committed it to the KV
+/// before delivery.
 fn deliver_token(
     token: TokenId,
     delivered: &mut Vec<TokenId>,
     max_new_tokens: usize,
-    eos: &[TokenId],
+    eos: EosStop<'_>,
     on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
 ) -> Option<FinishReason> {
+    // The budget is checked before EOS: a token that spends the budget ends
+    // the run as `MaxNewTokens`, so it is not withheld.
+    let eos_stop = eos.ids.contains(&token) && delivered.len() + 1 < max_new_tokens;
+    if eos
+        .output
+        .withholds(eos_stop.then_some(FinishReason::EosToken))
+    {
+        return Some(FinishReason::EosToken);
+    }
     delivered.push(token);
     if on_token(token).is_break() {
         return Some(FinishReason::Cancelled);
@@ -174,7 +194,7 @@ fn deliver_token(
     if delivered.len() >= max_new_tokens {
         return Some(FinishReason::MaxNewTokens);
     }
-    if eos.contains(&token) {
+    if eos_stop {
         return Some(FinishReason::EosToken);
     }
     None
@@ -391,7 +411,7 @@ impl ProductionLoadedModel {
         max_new_tokens: usize,
         key: Option<&str>,
         speculation: &SpeculationSettings,
-        eos: &[TokenId],
+        eos: EosStop<'_>,
         propose: &mut DraftProposer<'_>,
         should_cancel: &mut dyn FnMut(usize) -> bool,
         on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
@@ -445,7 +465,7 @@ impl ProductionLoadedModel {
         prompt: &[TokenId],
         max_new_tokens: usize,
         speculation: &SpeculationSettings,
-        eos: &[TokenId],
+        eos: EosStop<'_>,
         propose: &mut DraftProposer<'_>,
         should_cancel: &mut dyn FnMut(usize) -> bool,
         on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
@@ -489,7 +509,7 @@ impl ProductionLoadedModel {
         &mut self,
         session: &mut FirstNativeStepSession,
         max_new_tokens: usize,
-        eos: &[TokenId],
+        eos: EosStop<'_>,
         first: TokenId,
         should_cancel: &mut dyn FnMut(usize) -> bool,
         on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
@@ -526,7 +546,7 @@ impl ProductionLoadedModel {
         prompt: &[TokenId],
         max_new_tokens: usize,
         speculation: &SpeculationSettings,
-        eos: &[TokenId],
+        eos: EosStop<'_>,
         first: TokenId,
         propose: &mut DraftProposer<'_>,
         should_cancel: &mut dyn FnMut(usize) -> bool,
@@ -630,9 +650,12 @@ impl ProductionLoadedModel {
         // The generation loop stops on an EOS token only under `EosMode::Stop`;
         // under `Ignore` the EOS ids are ordinary tokens.
         let eos_policy = &prepared.generation_request.stop_conditions.eos;
-        let eos: &[TokenId] = match eos_policy.mode {
-            EosMode::Stop => &eos_policy.eos_token_ids,
-            EosMode::Ignore => &[],
+        let eos = EosStop {
+            ids: match eos_policy.mode {
+                EosMode::Stop => &eos_policy.eos_token_ids,
+                EosMode::Ignore => &[],
+            },
+            output: eos_policy.output,
         };
         let max_new_tokens = prepared.generation_request.max_new_tokens;
         let deadline = prepared

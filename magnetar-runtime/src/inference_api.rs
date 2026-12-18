@@ -2110,7 +2110,16 @@ fn run_generation_loop_inner(
             }
         }
         rng_state = sampling.updated_rng_state;
-        generated.push(step.token_id);
+        // The token is committed to the KV above either way. An EOS token that
+        // ends the run is withheld from the output under `Exclude`.
+        let withheld = request
+            .stop_conditions
+            .eos
+            .output
+            .withholds(step.finish_reason);
+        if !withheld {
+            generated.push(step.token_id);
+        }
         let token_context = vec![
             format!("request={}", request.request_id),
             format!("token_index={}", step.token_index),
@@ -2135,7 +2144,8 @@ fn run_generation_loop_inner(
             .record(observation_clock, StepPhase::StepObservation);
         // The consumer's own time is not part of the step.
         runtime.phase_ledger_mut().end_step();
-        if let Some(on_token) = on_token.as_deref_mut()
+        if !withheld
+            && let Some(on_token) = on_token.as_deref_mut()
             && on_token(step.token_id).is_break()
         {
             observer.observe(
