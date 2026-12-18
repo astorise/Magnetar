@@ -73,7 +73,7 @@ use std::{
     fs,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -206,6 +206,10 @@ pub(crate) struct TestProviderExecutionApi {
     pub(crate) released: AtomicBool,
     pub(crate) cancel_outcome: Mutex<ProviderCancellationOutcome>,
     pub(crate) outputs: Mutex<Vec<TensorResourceDescriptor>>,
+    /// The pinned host memory quota the Runtime handed over, if any.
+    pub(crate) host_quota: Mutex<Option<magnetar_provider_api::HostMemoryQuota>>,
+    /// Pinned host bytes this fake reports (task 2.4).
+    pub(crate) reported_pinned_host_bytes: AtomicU64,
 }
 
 impl TestProviderExecutionApi {
@@ -215,11 +219,28 @@ impl TestProviderExecutionApi {
             released: AtomicBool::new(false),
             cancel_outcome: Mutex::new(ProviderCancellationOutcome::Unsupported),
             outputs: Mutex::new(Vec::new()),
+            host_quota: Mutex::new(None),
+            reported_pinned_host_bytes: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn set_reported_pinned_host_bytes(&self, bytes: u64) {
+        self.reported_pinned_host_bytes
+            .store(bytes, Ordering::SeqCst);
     }
 }
 
 impl ProviderExecutionApi for TestProviderExecutionApi {
+    fn apply_host_memory_quota(
+        &self,
+        quota: &magnetar_provider_api::HostMemoryQuota,
+    ) -> Result<(), ProviderExecutionError> {
+        *self.host_quota.lock().unwrap() = Some(quota.clone());
+        Ok(())
+    }
+    fn reported_pinned_host_bytes(&self) -> u64 {
+        self.reported_pinned_host_bytes.load(Ordering::SeqCst)
+    }
     fn submit(
         &self,
         request: ProviderExecutionRequest,

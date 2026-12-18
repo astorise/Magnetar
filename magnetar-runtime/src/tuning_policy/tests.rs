@@ -1,9 +1,34 @@
 use super::*;
+use std::collections::BTreeMap as Map;
+
+const PAGE: u64 = MIN_DEVICE_SHARE_BYTES;
+const GIB: u64 = 1 << 30;
 
 fn gpus(count: usize) -> Vec<DeviceId> {
     (0..count)
         .map(|i| DeviceId::new(format!("gpu{i}")))
         .collect()
+}
+
+/// The files a test injects. A path left out is a missing file.
+#[derive(Default)]
+struct FakeFiles(Map<&'static str, String>);
+
+impl FakeFiles {
+    fn with(mut self, path: &'static str, text: &str) -> Self {
+        self.0.insert(path, text.to_owned());
+        self
+    }
+}
+
+impl HostMemoryFiles for FakeFiles {
+    fn read(&self, path: &str) -> Option<String> {
+        self.0.get(path).cloned()
+    }
+}
+
+fn meminfo_kib(kib: u64) -> String {
+    format!("MemTotal:       {kib} kB\nMemFree:        1 kB\n")
 }
 
 #[test]
@@ -18,21 +43,41 @@ fn default_policy_is_unbounded_and_refuses_nothing_early() {
 #[test]
 fn bounded_provider_splits_the_bound_equally_between_devices() {
     let policy = TuningPolicy::default();
-    let quota = policy.host_memory_quota("cuda", 24, &gpus(2)).unwrap();
-    assert_eq!(quota.bound(), Some(24));
-    assert_eq!(quota.share(&DeviceId::new("gpu0")), Some(12));
-    assert_eq!(quota.share(&DeviceId::new("gpu1")), Some(12));
+    let quota = policy
+        .host_memory_quota("cuda", 2 * PAGE, &gpus(2))
+        .unwrap();
+    assert_eq!(quota.bound(), Some(2 * PAGE));
+    assert_eq!(quota.share(&DeviceId::new("gpu0")), Some(PAGE));
+    assert_eq!(quota.share(&DeviceId::new("gpu1")), Some(PAGE));
+}
+
+#[test]
+fn one_device_gets_the_whole_bound_as_before_the_policy() {
+    // For one Device nothing changes: its share is the Provider's bound.
+    let policy = TuningPolicy::default();
+    let quota = policy
+        .host_memory_quota("cuda", 8 * PAGE, &gpus(1))
+        .unwrap();
+    assert_eq!(quota.bound(), Some(8 * PAGE));
+    assert_eq!(quota.share(&DeviceId::new("gpu0")), Some(8 * PAGE));
 }
 
 #[test]
 fn a_declared_provider_bound_overrides_the_node_bound() {
     let mut policy = TuningPolicy::default();
-    policy.host_memory.provider_bounds.insert("cuda".into(), 8);
-    let quota = policy.host_memory_quota("cuda", 24, &gpus(1)).unwrap();
-    assert_eq!(quota.bound(), Some(8));
+    policy
+        .host_memory
+        .provider_bounds
+        .insert("cuda".into(), PAGE);
+    let quota = policy
+        .host_memory_quota("cuda", 2 * PAGE, &gpus(1))
+        .unwrap();
+    assert_eq!(quota.bound(), Some(PAGE));
     // Another Provider keeps the node bound.
-    let other = policy.host_memory_quota("other", 24, &gpus(1)).unwrap();
-    assert_eq!(other.bound(), Some(24));
+    let other = policy
+        .host_memory_quota("other", 2 * PAGE, &gpus(1))
+        .unwrap();
+    assert_eq!(other.bound(), Some(2 * PAGE));
 }
 
 #[test]
@@ -41,12 +86,14 @@ fn declared_shares_that_exceed_the_bound_are_rejected_before_any_allocation() {
     policy
         .host_memory
         .device_shares
-        .insert(DeviceId::new("gpu0"), 16);
+        .insert(DeviceId::new("gpu0"), 2 * PAGE);
     policy
         .host_memory
         .device_shares
-        .insert(DeviceId::new("gpu1"), 16);
-    let error = policy.host_memory_quota("cuda", 24, &gpus(2)).unwrap_err();
+        .insert(DeviceId::new("gpu1"), 2 * PAGE);
+    let error = policy
+        .host_memory_quota("cuda", 3 * PAGE, &gpus(2))
+        .unwrap_err();
     let TuningPolicyError::Quota(HostMemoryQuotaError::SharesExceedBound {
         sum_bytes,
         bound_bytes,
@@ -54,7 +101,9 @@ fn declared_shares_that_exceed_the_bound_are_rejected_before_any_allocation() {
     else {
         panic!("expected a sum error, got {error:?}");
     };
-    assert_eq!((sum_bytes, bound_bytes), (32, 24));
+    assert_eq!((sum_bytes, bound_bytes), (4 * PAGE, 3 * PAGE));
+    // The refusal names the class that is exhausted: the Provider's bound.
+    assert!(error.to_string().contains("provider bound"));
 }
 
 #[test]
@@ -63,21 +112,175 @@ fn a_share_for_an_unknown_device_is_rejected_naming_it() {
     policy
         .host_memory
         .device_shares
-        .insert(DeviceId::new("gpu7"), 4);
-    let error = policy.host_memory_quota("cuda", 24, &gpus(2)).unwrap_err();
+        .insert(DeviceId::new("gpu7"), PAGE);
+    let error = policy
+        .host_memory_quota("cuda", 2 * PAGE, &gpus(2))
+        .unwrap_err();
     assert!(error.to_string().contains("gpu7"));
     assert!(matches!(error, TuningPolicyError::UnknownDevice { .. }));
+}
+
+#[test]
+fn a_device_share_below_its_signal_floor_is_refused_naming_device_and_rule() {
+    // An equal split of 24 bytes over two Devices leaves 12 bytes each, less than
+    // the one page their signal words need: loading refuses it.
+    let policy = TuningPolicy::default();
+    let error = policy.host_memory_quota("cuda", 24, &gpus(2)).unwrap_err();
+    let TuningPolicyError::ShareBelowMinimum {
+        device,
+        share_bytes,
+        minimum_bytes,
+        ..
+    } = &error
+    else {
+        panic!("expected a minimum error, got {error:?}");
+    };
+    assert_eq!(device, &DeviceId::new("gpu0"));
+    assert_eq!((*share_bytes, *minimum_bytes), (12, PAGE));
+    let message = error.to_string();
+    assert!(message.contains("gpu0") && message.contains("one page"));
+}
+
+#[test]
+fn a_declared_share_below_its_signal_floor_is_refused() {
+    let mut policy = TuningPolicy::default();
+    policy
+        .host_memory
+        .device_shares
+        .insert(DeviceId::new("gpu0"), 100);
+    let error = policy.host_memory_quota("cuda", 0, &gpus(1)).unwrap_err();
+    assert!(matches!(
+        error,
+        TuningPolicyError::ShareBelowMinimum {
+            share_bytes: 100,
+            ..
+        }
+    ));
 }
 
 #[test]
 fn two_devices_asking_for_the_round_32_tiers_are_cut_to_shares_inside_the_bound() {
     // Round 32: two tiers of 12 GiB in a 24 GiB container. Shares of the
     // one bound sum to the bound, so the second tier cannot exceed it.
-    let gib = 1u64 << 30;
     let policy = TuningPolicy::default();
     let quota = policy
-        .host_memory_quota("cuda", 24 * gib, &gpus(2))
+        .host_memory_quota("cuda", 24 * GIB, &gpus(2))
         .unwrap();
     let total: u64 = quota.shares().map(|(_, bytes)| bytes).sum();
-    assert!(total <= 24 * gib);
+    assert!(total <= 24 * GIB);
+    assert_eq!(quota.share(&DeviceId::new("gpu0")), Some(12 * GIB));
+}
+
+#[test]
+fn node_bound_is_sixty_percent_of_the_smaller_of_memory_max_and_mem_total() {
+    let container_smaller = FakeFiles::default()
+        .with(CGROUP_V2_MEMORY_MAX, "24000000000\n")
+        .with(PROC_MEMINFO, &meminfo_kib(64 * GIB / 1024));
+    assert_eq!(
+        node_pinned_host_bound(&container_smaller, None).unwrap(),
+        Some(24_000_000_000 * 60 / 100)
+    );
+    let host_smaller = FakeFiles::default()
+        .with(CGROUP_V2_MEMORY_MAX, "max\n")
+        .with(PROC_MEMINFO, &meminfo_kib(16 * GIB / 1024));
+    // `max` is unlimited: the host's total alone applies.
+    assert_eq!(
+        node_pinned_host_bound(&host_smaller, None).unwrap(),
+        Some(16 * GIB * 60 / 100)
+    );
+}
+
+#[test]
+fn the_declared_share_replaces_the_sixty_percent() {
+    let files = FakeFiles::default()
+        .with(CGROUP_V2_MEMORY_MAX, "1000")
+        .with(PROC_MEMINFO, &meminfo_kib(10_000));
+    assert_eq!(node_pinned_host_bound(&files, None).unwrap(), Some(600));
+    assert_eq!(
+        node_pinned_host_bound(&files, Some(100)).unwrap(),
+        Some(1000)
+    );
+    assert_eq!(node_pinned_host_bound(&files, Some(25)).unwrap(), Some(250));
+}
+
+#[test]
+fn missing_files_give_no_bound_so_nothing_is_limited() {
+    let files = FakeFiles::default();
+    assert_eq!(node_pinned_host_bound(&files, None).unwrap(), None);
+    // A missing MemTotal leaves the container limit alone.
+    let only_cgroup = FakeFiles::default().with(CGROUP_V2_MEMORY_MAX, "1000");
+    assert_eq!(
+        node_pinned_host_bound(&only_cgroup, None).unwrap(),
+        Some(600)
+    );
+    // A missing cgroup limit leaves MemTotal alone: 60 % of 10 000 KiB.
+    let only_meminfo = FakeFiles::default().with(PROC_MEMINFO, &meminfo_kib(10_000));
+    assert_eq!(
+        node_pinned_host_bound(&only_meminfo, None).unwrap(),
+        Some(10_000 * 1024 * 60 / 100)
+    );
+}
+
+#[test]
+fn the_cgroup_v1_limit_is_read_when_v2_is_absent() {
+    let files = FakeFiles::default()
+        .with(CGROUP_V1_MEMORY_LIMIT, "1000")
+        .with(PROC_MEMINFO, &meminfo_kib(10_000));
+    assert_eq!(node_pinned_host_bound(&files, None).unwrap(), Some(600));
+}
+
+#[test]
+fn a_share_outside_one_to_one_hundred_percent_is_rejected_even_without_files() {
+    let files = FakeFiles::default();
+    assert_eq!(
+        node_pinned_host_bound(&files, Some(0)).unwrap_err(),
+        HostMemoryBoundError::ShareOutOfRange { percent: 0 }
+    );
+    let error = node_pinned_host_bound(&files, Some(101)).unwrap_err();
+    assert_eq!(
+        error,
+        HostMemoryBoundError::ShareOutOfRange { percent: 101 }
+    );
+    assert!(error.to_string().contains("101"));
+}
+
+#[test]
+fn an_unreadable_memory_limit_is_named_by_its_source() {
+    let files = FakeFiles::default().with(CGROUP_V2_MEMORY_MAX, "lots");
+    let error = node_pinned_host_bound(&files, None).unwrap_err();
+    let HostMemoryBoundError::Malformed { source, .. } = &error else {
+        panic!("expected a malformed error, got {error:?}");
+    };
+    assert_eq!(*source, "cgroup v2 memory.max");
+    let no_total = FakeFiles::default().with(PROC_MEMINFO, "MemFree: 1 kB\n");
+    assert!(matches!(
+        node_pinned_host_bound(&no_total, None),
+        Err(HostMemoryBoundError::Malformed {
+            source: PROC_MEMINFO,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn the_policy_applies_its_declared_node_share() {
+    let files = FakeFiles::default().with(CGROUP_V2_MEMORY_MAX, "1000");
+    let mut policy = TuningPolicy::default();
+    assert_eq!(policy.node_pinned_bound(&files).unwrap(), Some(600));
+    policy.host_memory.node_share_percent = Some(50);
+    assert_eq!(policy.node_pinned_bound(&files).unwrap(), Some(500));
+}
+
+#[test]
+fn mirroring_a_provider_report_replaces_the_previous_figure() {
+    use crate::tests::TestProviderExecutionApi;
+    let execution = TestProviderExecutionApi::new();
+    execution.set_reported_pinned_host_bytes(PAGE);
+    let mut memory = MemoryManager::default();
+    mirror_reported_pinned_bytes(&mut memory, &execution);
+    mirror_reported_pinned_bytes(&mut memory, &execution);
+    assert_eq!(memory.reported_pinned_bytes(), PAGE);
+    execution.set_reported_pinned_host_bytes(0);
+    mirror_reported_pinned_bytes(&mut memory, &execution);
+    assert_eq!(memory.reported_pinned_bytes(), 0);
 }
