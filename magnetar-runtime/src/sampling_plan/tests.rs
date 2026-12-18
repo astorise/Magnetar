@@ -6,6 +6,11 @@
 //! scores bit for bit, including inputs with exact ties.
 
 use super::*;
+use crate::sampling::{SamplingError, SamplingRequest, SamplingRequestId, select_next_token};
+use crate::{
+    ModelDigest, TokenIdRange, TokenizerArtifactId, TokenizerFamily, TokenizerId,
+    TokenizerMetadata, TokenizerRevision,
+};
 
 const VOCAB: usize = 97;
 
@@ -676,5 +681,362 @@ fn all_masked_logits_report_no_eligible_token() {
     assert_eq!(
         device(chain).decide(&step(&logits, 0, &[])).unwrap_err(),
         SamplingPlanError::NoEligibleToken
+    );
+}
+
+// Parity with the production sampler. The planner's canonical request must
+// pick the same token, step by step, as `select_next_token` for the same seed,
+// step index, logits and token history.
+
+const PARITY_SEEDS: [u64; 8] = [
+    1,
+    42,
+    0xdead_beef,
+    7_777,
+    0x5eed_0001,
+    99,
+    12_345,
+    u64::MAX / 3,
+];
+const PARITY_STEPS: u64 = 24;
+
+/// A tokenizer whose token ids are the logits positions, with no special
+/// tokens, so the only candidate exclusions are the chain's own.
+fn parity_tokenizer() -> TokenizerMetadata {
+    TokenizerMetadata {
+        id: TokenizerId::new("parity").unwrap(),
+        artifact: TokenizerArtifactId::new("parity-tokenizer").unwrap(),
+        digest: ModelDigest::sha256(b"parity"),
+        family: TokenizerFamily::new("parity").unwrap(),
+        revision: TokenizerRevision::new("1.0.0").unwrap(),
+        vocabulary_size: VOCAB as u32,
+        added_token_count: 0,
+        token_id_range: TokenIdRange::new(0, (VOCAB - 1) as u32),
+        model_max_length: None,
+        special_tokens: Vec::new(),
+        additional_special_tokens: Vec::new(),
+        byte_fallback: false,
+        normalization: None,
+        pre_tokenizer: None,
+        supports_offsets: false,
+        supports_token_type_ids: false,
+        supports_browser: false,
+    }
+}
+
+/// The token the production sampler selects for one step of a seeded stream.
+fn production_token(
+    parameters: &GenerationParameters,
+    seed: u64,
+    step_index: u64,
+    logits: &[f32],
+    history: &[TokenId],
+) -> TokenId {
+    let mut request = SamplingRequest::host_scores(
+        SamplingRequestId::new(format!("parity-{seed}-{step_index}")).unwrap(),
+        logits.to_vec(),
+        parity_tokenizer(),
+    );
+    request.parameters = parameters.clone();
+    request.rng_seed = Some(seed);
+    request.step_index = step_index as usize;
+    request.token_history = history.to_vec();
+    select_next_token(&request)
+        .expect("production decision")
+        .selected_token_id
+}
+
+/// Parameter sets the production sampler accepts. It rejects min-p and
+/// typical-p, so neither can take part in a parity check.
+fn parity_parameters() -> Vec<GenerationParameters> {
+    let sampled = |temperature: f32| GenerationParameters {
+        temperature,
+        sampling_enabled: true,
+        ..parameters()
+    };
+    vec![
+        sampled(0.8),
+        GenerationParameters {
+            top_k: Some(8),
+            ..sampled(0.7)
+        },
+        GenerationParameters {
+            top_p: Some(0.9),
+            ..sampled(1.0)
+        },
+        GenerationParameters {
+            top_k: Some(16),
+            top_p: Some(0.8),
+            ..sampled(0.9)
+        },
+        GenerationParameters {
+            top_k: Some(12),
+            top_p: Some(0.95),
+            repetition_penalty: Some(1.2),
+            frequency_penalty: Some(0.1),
+            presence_penalty: Some(0.2),
+            banned_token_ids: vec![3, 7],
+            ..sampled(0.8)
+        },
+        GenerationParameters {
+            top_k: Some(5),
+            ..sampled(0.0)
+        },
+    ]
+}
+
+#[test]
+fn canonical_request_matches_the_production_sampler_over_seeded_runs() {
+    let mut decisions = 0;
+    for seed in PARITY_SEEDS {
+        for parameters in parity_parameters() {
+            let request = opted_in(
+                SamplingPlanRequest::from_generation_parameters(parameters.clone(), seed)
+                    .expect("canonical request"),
+            );
+            let SamplingPlan::Device(device_plan) =
+                plan_sampling(&request, &all_processors()).expect("device plan")
+            else {
+                panic!("supported canonical request must plan on Device");
+            };
+            let reference_plan = reference(request.chain.clone());
+            let mut history = Vec::new();
+            for step_index in 0..PARITY_STEPS {
+                let logits = logits_for(seed, step_index, VOCAB);
+                let expected = production_token(&parameters, seed, step_index, &logits, &history);
+                let probe = step(&logits, step_index, &history);
+                let reference_token = reference_plan.decide(&probe).expect("reference").token_id;
+                let device_token = device_plan
+                    .decide(&probe)
+                    .expect("device")
+                    .decision
+                    .token_id;
+                assert_eq!(
+                    reference_token, expected,
+                    "reference diverged from production: seed {seed}, step {step_index}, {parameters:?}"
+                );
+                assert_eq!(
+                    device_token, expected,
+                    "device diverged from production: seed {seed}, step {step_index}, {parameters:?}"
+                );
+                history.push(expected);
+                decisions += 1;
+            }
+        }
+    }
+    assert_eq!(
+        decisions,
+        PARITY_SEEDS.len() * parity_parameters().len() * PARITY_STEPS as usize
+    );
+}
+
+#[test]
+fn request_order_that_differs_from_production_is_detected_by_the_parity_check() {
+    // Applying the nucleus cut before temperature scaling is a different
+    // chain from the production order. The parity check must see it, or it
+    // proves nothing about order.
+    let parameters = GenerationParameters {
+        temperature: 0.7,
+        top_p: Some(0.9),
+        sampling_enabled: true,
+        ..parameters()
+    };
+    let mut mismatches = 0;
+    for seed in PARITY_SEEDS {
+        let plan = reference(SamplingChain::new(
+            vec![LogitsProcessorKind::TopP, LogitsProcessorKind::Temperature],
+            parameters.clone(),
+            seed,
+        ));
+        let mut history = Vec::new();
+        for step_index in 0..PARITY_STEPS {
+            let logits = logits_for(seed, step_index, VOCAB);
+            let expected = production_token(&parameters, seed, step_index, &logits, &history);
+            let token = plan
+                .decide(&step(&logits, step_index, &history))
+                .expect("reference")
+                .token_id;
+            if token != expected {
+                mismatches += 1;
+            }
+            history.push(expected);
+        }
+    }
+    assert!(
+        mismatches > 0,
+        "a non-production order must diverge from production on the seeded runs"
+    );
+}
+
+#[test]
+fn canonical_helper_follows_production_order_and_rejects_what_it_cannot_run() {
+    let base = GenerationParameters {
+        temperature: 0.8,
+        top_k: Some(4),
+        top_p: Some(0.9),
+        repetition_penalty: Some(1.1),
+        banned_token_ids: vec![2],
+        ..parameters()
+    };
+    let request = SamplingPlanRequest::from_generation_parameters(base.clone(), 3)
+        .expect("canonical request");
+    assert_eq!(
+        request.chain.processors,
+        vec![
+            LogitsProcessorKind::BannedTokenMask,
+            LogitsProcessorKind::RepetitionPenalty,
+            LogitsProcessorKind::Temperature,
+            LogitsProcessorKind::TopK,
+            LogitsProcessorKind::TopP,
+            LogitsProcessorKind::StopTokenMask,
+        ]
+    );
+    assert_eq!(request.chain.seed, 3);
+    assert_eq!(request.opt_in, DeviceSamplingOptIn::Off);
+    assert_eq!(request.fallback, FallbackPolicy::Reject);
+
+    let typical = GenerationParameters {
+        typical_p: Some(0.5),
+        ..base.clone()
+    };
+    assert!(matches!(
+        SamplingPlanRequest::from_generation_parameters(typical, 3),
+        Err(SamplingPlanError::NoReferenceImplementation {
+            processor: LogitsProcessorKind::TypicalP,
+            ..
+        })
+    ));
+    let allowed = GenerationParameters {
+        allowed_token_ids: Some(vec![1, 2]),
+        ..base
+    };
+    assert!(matches!(
+        SamplingPlanRequest::from_generation_parameters(allowed, 3),
+        Err(SamplingPlanError::NoReferenceImplementation {
+            processor: LogitsProcessorKind::AllowedTokenMask,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn production_rejects_min_p_so_min_p_has_no_production_parity() {
+    // Recorded gap: the planner runs min-p, the production sampler does not.
+    let parameters = GenerationParameters {
+        temperature: 0.8,
+        min_p: Some(0.1),
+        sampling_enabled: true,
+        ..parameters()
+    };
+    let mut request = SamplingRequest::host_scores(
+        SamplingRequestId::new("min-p").unwrap(),
+        vec![0.0; VOCAB],
+        parity_tokenizer(),
+    );
+    request.parameters = parameters;
+    request.rng_seed = Some(1);
+    assert!(matches!(
+        select_next_token(&request),
+        Err(SamplingError::MinPUnsupported)
+    ));
+}
+
+/// The stochastic draw written out from the production definition, without
+/// calling any production or planner helper: the stream position is one
+/// SplitMix64 step from `seed ^ step * golden`, the draw is the next step's
+/// output, and its top 53 bits map to `[0, 1)`. Not yet rounded to `f32`.
+fn oracle_exact_draw(seed: u64, step_index: u64) -> f64 {
+    const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut state = seed ^ step_index.wrapping_mul(GOLDEN);
+    state = state.wrapping_add(GOLDEN);
+    state = state.wrapping_add(GOLDEN);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1_u64 << 53) as f64
+}
+
+/// The production draw: the exact draw rounded to `f32`.
+fn oracle_draw(seed: u64, step_index: u64) -> f32 {
+    oracle_exact_draw(seed, step_index) as f32
+}
+
+#[test]
+fn sampling_draw_is_the_production_two_advance_f32_draw() {
+    for seed in PARITY_SEEDS {
+        for step_index in 0..64 {
+            assert_eq!(
+                sampling_draw(seed, step_index),
+                f64::from(oracle_draw(seed, step_index)),
+                "draw diverged for seed {seed}, step {step_index}"
+            );
+        }
+    }
+}
+
+/// The gap `g` for which scores `[g, 0]` give the first token exactly
+/// probability `target` in the production `f32` arithmetic, found by walking
+/// `g` a few thousand ulps from the logit of `target`.
+fn gap_with_probability(target: f32) -> Option<f32> {
+    let centre = (target / (1.0 - target)).ln();
+    let base = i64::from(centre.to_bits());
+    for offset in 0..20_000_i64 {
+        for signed in [offset, -offset] {
+            let Ok(bits) = u32::try_from(base + signed) else {
+                continue;
+            };
+            let gap = f32::from_bits(bits);
+            let candidates = [
+                Candidate {
+                    token_id: 0,
+                    score: gap,
+                    eligible: true,
+                },
+                Candidate {
+                    token_id: 1,
+                    score: 0.0,
+                    eligible: true,
+                },
+            ];
+            let eligible: Vec<&Candidate> = candidates.iter().collect();
+            if softmax(&eligible)[0].probability == target {
+                return Some(gap);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn stochastic_choice_on_an_exact_boundary_uses_the_f32_draw() {
+    // The production comparison is `draw_f32 < cumulative_f32`. Where the
+    // exact draw sits below its f32 rounding and the first token's probability
+    // equals that f32 draw, the production rule passes token 0 and selects
+    // token 1, while an f64 comparison of the exact draw would select token 0.
+    let seed = 42;
+    let mut checked = 0;
+    for step_index in 0..4096 {
+        let exact = oracle_exact_draw(seed, step_index);
+        let threshold = oracle_draw(seed, step_index);
+        if f64::from(threshold) <= exact {
+            continue;
+        }
+        let Some(gap) = gap_with_probability(threshold) else {
+            continue;
+        };
+        assert_eq!(
+            stochastic_select(&[gap, 0.0], seed, step_index).expect("selection"),
+            1,
+            "boundary draw at step {step_index} must follow the f32 comparison"
+        );
+        checked += 1;
+        if checked == 3 {
+            break;
+        }
+    }
+    assert!(
+        checked > 0,
+        "no exact-boundary case found for the seed; widen the search"
     );
 }

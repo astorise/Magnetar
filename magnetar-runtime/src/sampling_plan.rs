@@ -16,6 +16,9 @@
 //! Nothing here is wired into the generation loop; `generation.rs` is
 //! unchanged. The remaining hook is described in the change's `tasks.md`.
 
+use crate::sampling::{
+    Candidate, processor_order, sample_index, softmax, splitmix64, stream_position, unit_interval,
+};
 use crate::{GenerationParameters, LogitsProcessorKind, SamplingStopMetadata, TokenId};
 use std::{
     cmp::Ordering,
@@ -125,6 +128,43 @@ impl SamplingPlanRequest {
             opt_in: DeviceSamplingOptIn::Off,
             fallback: FallbackPolicy::Reject,
         }
+    }
+}
+
+impl SamplingPlanRequest {
+    /// A request whose processors are in the order the production sampler
+    /// applies them, taken from [`processor_order`].
+    ///
+    /// The planner keeps request order, so a caller that wants the production
+    /// result builds the request here. The processors listed there that the
+    /// planner does not implement are dropped only when `GenerationParameters`
+    /// does not ask for them. The token-table masks (invalid, vocabulary range,
+    /// special, policy filter) are request-level inputs this contract does not
+    /// model. A requested typical-p or allowed-token list is rejected, because
+    /// dropping it would change the output silently.
+    pub fn from_generation_parameters(
+        parameters: GenerationParameters,
+        seed: u64,
+    ) -> Result<Self, SamplingPlanError> {
+        let mut processors = Vec::new();
+        for (position, kind) in processor_order(&parameters).into_iter().enumerate() {
+            if REFERENCE_PROCESSORS.contains(&kind) {
+                processors.push(kind);
+                continue;
+            }
+            let requested = match kind {
+                LogitsProcessorKind::TypicalP => parameters.typical_p.is_some(),
+                LogitsProcessorKind::AllowedTokenMask => parameters.allowed_token_ids.is_some(),
+                _ => false,
+            };
+            if requested {
+                return Err(SamplingPlanError::NoReferenceImplementation {
+                    processor: kind,
+                    position,
+                });
+            }
+        }
+        Ok(Self::new(processors, parameters, seed))
     }
 }
 
@@ -420,19 +460,41 @@ impl DevicePlan {
 }
 
 /// The uniform draw of step `step_index` in the stream seeded by `seed`, in
-/// `[0, 1)`. Stateless, so a step's draw never depends on earlier draws.
+/// `[0, 1)`, exactly as the production sampler draws it: the stream position
+/// is derived once (`stream_position`), then one SplitMix64 step is taken and
+/// mapped to `[0, 1)` at `f32` precision. Stateless, so a step's draw never
+/// depends on earlier draws. The value is widened to `f64` for the caller.
 pub fn sampling_draw(seed: u64, step_index: u64) -> f64 {
-    let mut state = seed ^ step_index.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let bits = splitmix64(&mut state);
-    (bits >> 11) as f64 / (1_u64 << 53) as f64
+    let mut state = stream_position(seed, step_index);
+    f64::from(unit_interval(splitmix64(&mut state)))
 }
 
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+/// Selects the stochastic token with the production sampler's probability
+/// and index functions, so the same seed and step give the same token.
+fn stochastic_select(
+    scores: &[f32],
+    seed: u64,
+    step_index: u64,
+) -> Result<TokenId, SamplingPlanError> {
+    let candidates: Vec<Candidate> = scores
+        .iter()
+        .enumerate()
+        .map(|(index, &score)| Candidate {
+            token_id: index as TokenId,
+            score,
+            eligible: score.is_finite(),
+        })
+        .collect();
+    let eligible: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|candidate| candidate.eligible)
+        .collect();
+    if eligible.is_empty() {
+        return Err(SamplingPlanError::NoEligibleToken);
+    }
+    let probabilities = softmax(&eligible);
+    let mut state = stream_position(seed, step_index);
+    Ok(probabilities[sample_index(&probabilities, &mut state)].token_id)
 }
 
 fn stop_kind(stop: &SamplingStopMetadata, token_id: TokenId) -> Option<StopKind> {
@@ -652,33 +714,7 @@ fn reference_select(
             best.map(|(_, index)| index as TokenId)
                 .ok_or(SamplingPlanError::NoEligibleToken)
         }
-        SelectionMode::Stochastic => {
-            let Some(&(best, _)) = eligible
-                .iter()
-                .max_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal))
-            else {
-                return Err(SamplingPlanError::NoEligibleToken);
-            };
-            let weights: Vec<(usize, f32)> = eligible
-                .iter()
-                .map(|&(score, index)| (index, (score - best).exp()))
-                .collect();
-            let total = weights
-                .iter()
-                .fold(0.0_f32, |sum, (_, weight)| sum + weight);
-            let draw = sampling_draw(chain.seed, step_index);
-            let mut cumulative = 0.0_f64;
-            for &(index, weight) in &weights {
-                cumulative += f64::from(weight / total);
-                if draw < cumulative {
-                    return Ok(index as TokenId);
-                }
-            }
-            weights
-                .last()
-                .map(|&(index, _)| index as TokenId)
-                .ok_or(SamplingPlanError::NoEligibleToken)
-        }
+        SelectionMode::Stochastic => stochastic_select(scores, chain.seed, step_index),
     }
 }
 
@@ -867,24 +903,7 @@ fn device_select(
             .position(|v| *v == best)
             .map(|index| index as TokenId)
             .ok_or(SamplingPlanError::NoEligibleToken),
-        SelectionMode::Stochastic => {
-            let total = buffer
-                .iter()
-                .filter(|v| v.is_finite())
-                .fold(0.0_f32, |sum, value| sum + (*value - best).exp());
-            let draw = sampling_draw(chain.seed, step_index);
-            let mut cumulative = 0.0_f64;
-            let mut last = None;
-            for (index, value) in buffer.iter().enumerate().filter(|(_, v)| v.is_finite()) {
-                cumulative += f64::from((*value - best).exp() / total);
-                last = Some(index);
-                if draw < cumulative {
-                    return Ok(index as TokenId);
-                }
-            }
-            last.map(|index| index as TokenId)
-                .ok_or(SamplingPlanError::NoEligibleToken)
-        }
+        SelectionMode::Stochastic => stochastic_select(buffer, chain.seed, step_index),
     }
 }
 
