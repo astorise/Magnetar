@@ -5,29 +5,29 @@
 # that commit; `tools/repositories.sh bump <path> <commit>` moves a pin. A pin is a commit, never a
 # branch or a tag, so that a checkout of Magnetar names the exact code it was tested with.
 
-components/deepseek https://github.com/astorise/Magnetar-component-DeepSeek 1289817ab445ec11988b13e9a4a0a9174e7381c2
-components/gemma https://github.com/astorise/Magnetar-component-Gemma a0143b184a5443f9a9f132d677a3f58aa51ae77b
-components/glm https://github.com/astorise/Magnetar-component-GLM 4772b2e7167fab77c4eb39f03368c313c2c5226a
-components/kev https://github.com/astorise/Magnetar-component-Kev a5053d706f628b25393f67752dc78bffab04afeb
-components/kimi https://github.com/astorise/Magnetar-component-Kimi 4e9f18edf647488e607207c5b0b9d5b8fdee61e0
-components/laya https://github.com/astorise/Magnetar-component-Laya ad1a9350bc056d84e9e81f633953e70ad44814a9
-components/llama https://github.com/astorise/Magnetar-component-Llama 6eedb0a1634893df5a781f8095924cf011e3f543
-components/mistral https://github.com/astorise/Magnetar-component-Mistral f1c22dc8d0c7f37fc75d2b30aeab0ff20fd6ed35
-components/modernbert https://github.com/astorise/Magnetar-component-ModernBERT f68b6970b19e7261028bc52aec3f53a0091f6a02
-components/nemotron https://github.com/astorise/Magnetar-component-Nemotron 8e9788e22163c9fac2d6e118d47350e755317520
-components/olala https://github.com/astorise/Magnetar-component-Olala 5197fa9dcdb7474d015c1144375d3fb0a9257ba9
-components/olmo https://github.com/astorise/Magnetar-component-OLMo 74f3ffdb02b63b76b9545a5f69f7f61901591c57
+components/deepseek https://github.com/astorise/Magnetar-component-DeepSeek 1101ea4766ec0fdc2c0ec2f65929880d67be965f
+components/gemma https://github.com/astorise/Magnetar-component-Gemma 132236af0093f72004135dd6105fce711ac5d710
+components/glm https://github.com/astorise/Magnetar-component-GLM 8345b061191fcd5f1b40b5cbbf364c8a1277e246
+components/kev https://github.com/astorise/Magnetar-component-Kev 6a119ffc3d7d4eb58bc13bb739c708ff5b6accfb
+components/kimi https://github.com/astorise/Magnetar-component-Kimi c4be73eba8846aa872a85f3626d85290b8904e11
+components/laya https://github.com/astorise/Magnetar-component-Laya f42563a9453fe40fb61cd668c1bd86dd3695af0d
+components/llama https://github.com/astorise/Magnetar-component-Llama ea7b52dca8daf44c8017f50d6311134d0c94ff89
+components/mistral https://github.com/astorise/Magnetar-component-Mistral faeda6833249d8bbb365cb74eb733a24fb05e856
+components/modernbert https://github.com/astorise/Magnetar-component-ModernBERT b9ba7f830f6dcd34c8397e80d13bba25bc98fc8c
+components/nemotron https://github.com/astorise/Magnetar-component-Nemotron 87764bcc10f3e1206a3b8e0c203f34c2895d8754
+components/olala https://github.com/astorise/Magnetar-component-Olala 7070f85c3d7ab3cc94bb14405a711d9f8bfad885
+components/olmo https://github.com/astorise/Magnetar-component-OLMo 715b82a461c9ea53010733e17cf4ee84ffef0c15
 components/qwen https://github.com/astorise/Magnetar-component-Qwen 64a63a0df4231ad6539740dda077082d64d33e59
-components/smollm https://github.com/astorise/Magnetar-component-SmolLM b60566030fd5a13b2780256dc310e1d81c6630c3
-formats/gguf https://github.com/astorise/Magnetar-format-GGUF 122dff504620f297bdab7fc03d33ed90e303640a
-formats/safetensors https://github.com/astorise/Magnetar-format-safetensors e089e35223d308d7e93eba81164ac032a631effb
+components/smollm https://github.com/astorise/Magnetar-component-SmolLM 0d25c5fc4253a702465087a67206f1d894a2207f
+formats/gguf https://github.com/astorise/Magnetar-format-GGUF e08fb45cb6d105b24a0844aa4ae52744c0112cdb
+formats/safetensors https://github.com/astorise/Magnetar-format-safetensors 5a2a85eb8538c87143d7bb4cfb865b2d66a792e4
 loaders/gguf https://github.com/astorise/Magnetar-loader-GGUF 6eef46243a514e91da6c71699bc3d86029257d39
 loaders/huggingface https://github.com/astorise/Magnetar-loader-HuggingFace fdb85c5afaa31f93bdf9b77efe253b98242ffcb8
 providers/cpu https://github.com/astorise/Magnetar-provider-CPU 1541788b19945004ff37157eb3a614a64643ddce
 providers/cuda https://github.com/astorise/Magnetar-provider-CUDA 4a6b05a932318c254c18897313669323454ac6bd
-providers/metal https://github.com/astorise/Magnetar-provider-Metal bc405e565b91da2e9d1dc4710d4b4aa85f747897
+providers/metal https://github.com/astorise/Magnetar-provider-Metal 3f9be1a3e9ed2b6ce18481798b3bd11fc8b2681a
 providers/openvino https://github.com/astorise/Magnetar-provider-OpenVINO 9c4d1ce0b67634f3287839b25722d8a09ec61603
-providers/qnn https://github.com/astorise/Magnetar-provider-qnn f32dc7a7a6b660813bdff1513428234565574415
+providers/qnn https://github.com/astorise/Magnetar-provider-qnn 5de5e3353452d097963a529c810c4e95af8e2881
 providers/rocm https://github.com/astorise/Magnetar-provider-ROCm 090ae1fe14c9d11d19f60ee24bd47322fcd6702b
 providers/tpu https://github.com/astorise/Magnetar-provider-TPU fdcd8c525526341b6cece5aeec67d5a6bb0b20d7
-providers/wgpu https://github.com/astorise/Magnetar-provider-WGPU 866a294d451807da31d8fd2ec32a2ab6a73260db
+providers/wgpu https://github.com/astorise/Magnetar-provider-WGPU 83f3c2f1a6fd26ce0f5e51c1023dd6f24e01aee4
