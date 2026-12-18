@@ -37,13 +37,12 @@ mod tests;
 /// registration is cancelled to make room.
 pub const MAX_REGISTERED_PREFIXES: usize = 8;
 
-/// A registered prefix: its sharing key, the scope and adapter set it was
-/// registered under, its v2 compatibility fingerprint (`prefix_cache`), its
-/// tokens and the committed step session holding its KV rows.
+/// A registered prefix: its sharing key, the scope it was registered under,
+/// its v2 compatibility fingerprint (`prefix_cache`), its tokens and the
+/// committed step session holding its KV rows.
 struct RegisteredPrefix {
     key: String,
     scope: String,
-    adapter_set: Option<AdapterSetId>,
     fingerprint: PrefixCacheFingerprint,
     tokens: Vec<TokenId>,
     session: FirstNativeStepSession,
@@ -57,6 +56,15 @@ pub(crate) struct PrefixStore {
     entries: Vec<RegisteredPrefix>,
     hits: u64,
     misses: u64,
+    false_matches: u64,
+}
+
+/// The sharing scope and adapter set a step-path request may reuse a
+/// registered prefix under.
+#[derive(Clone, Copy)]
+pub(crate) struct PrefixSharing<'a> {
+    pub(crate) scope: &'a str,
+    pub(crate) adapter_set: Option<&'a AdapterSetId>,
 }
 
 /// The sharing key of a scope under an adapter set. The adapter identity is
@@ -92,12 +100,6 @@ fn step_path_refusal(parameters: &GenerationParameters) -> Option<&'static str> 
         return Some(
             "a request-level KV precision is not carried by step sessions; \
              use the model's KV precision with prefix reuse or speculation",
-        );
-    }
-    if parameters.adapter_set.is_some() {
-        return Some(
-            "step sessions do not carry an adapter set; prefix reuse and speculation \
-             support only the base model",
         );
     }
     None
@@ -268,7 +270,6 @@ impl ProductionLoadedModel {
         self.prefix_store.entries.push(RegisteredPrefix {
             key,
             scope: scope.to_owned(),
-            adapter_set: adapter_set.cloned(),
             fingerprint,
             tokens: tokens.to_vec(),
             session,
@@ -300,6 +301,14 @@ impl ProductionLoadedModel {
         self.prefix_store.misses
     }
 
+    /// Lookups that prefilled the whole prompt although a registration under
+    /// the same scope holds the prompt's prefix tokens: the fingerprint refused
+    /// it, because its adapter set or another compatibility field differs. A
+    /// subset of [`Self::prefix_reuse_misses`].
+    pub fn prefix_reuse_false_matches(&self) -> u64 {
+        self.prefix_store.false_matches
+    }
+
     /// The boundary of the longest registered prefix of `prompt` under `key`,
     /// when one is a strict prefix of it. A pure lookup: no KV is touched and no
     /// counter moves. Serving admission reads it to credit the loop before the
@@ -328,7 +337,9 @@ impl ProductionLoadedModel {
         key: &str,
         boundary: usize,
     ) -> Result<bool, InferenceApiError> {
-        let Some(index) = self.reusable_prefix_index(session, prompt, key, Some(boundary)) else {
+        // Serving admission refuses adapter sets, so the lookup is for the base model.
+        let Some(index) = self.reusable_prefix_index(session, prompt, key, None, Some(boundary))
+        else {
             self.prefix_store.misses += 1;
             return Ok(false);
         };
@@ -367,37 +378,36 @@ impl ProductionLoadedModel {
             .is_some_and(|resolution| kv_quantization_mode(resolution.resolved).is_some())
     }
 
-    /// Whether the registration `entry` may serve `prompt` under `session`: its
-    /// tokens are a strict prefix of the prompt, and the v2 fingerprint of those
-    /// tokens under the session's compatibility equals the fingerprint recorded
-    /// at registration. Fails closed: a fingerprint that cannot be built matches
-    /// nothing.
+    /// Whether the registration `entry` may serve `prompt` under `session` for a
+    /// request with `adapter_set`: its tokens are a strict prefix of the prompt,
+    /// and the v2 fingerprint of those tokens under the session's compatibility
+    /// and the request's own adapter set equals the fingerprint recorded at
+    /// registration. The fingerprint is recomputed from the request, not taken
+    /// from the entry, so a registration under another adapter set is refused.
+    /// Fails closed: a fingerprint that cannot be built matches nothing.
     fn registered_prefix_serves(
         &self,
         session: &FirstNativeStepSession,
         entry: &RegisteredPrefix,
         prompt: &[TokenId],
+        adapter_set: Option<&AdapterSetId>,
     ) -> bool {
         entry.tokens.len() < prompt.len()
             && prompt.starts_with(&entry.tokens)
             && self
-                .prefix_fingerprint(
-                    session,
-                    &entry.tokens,
-                    &entry.scope,
-                    entry.adapter_set.as_ref(),
-                )
+                .prefix_fingerprint(session, &entry.tokens, &entry.scope, adapter_set)
                 .is_ok_and(|fingerprint| fingerprint == entry.fingerprint)
     }
 
     /// The index of the longest registered prefix that `session` may reuse for
-    /// `prompt` under `key`. With `exact_len`, only a prefix of exactly that
-    /// length qualifies.
+    /// `prompt` under `key` and the request's `adapter_set`. With `exact_len`,
+    /// only a prefix of exactly that length qualifies.
     fn reusable_prefix_index(
         &self,
         session: &FirstNativeStepSession,
         prompt: &[TokenId],
         key: &str,
+        adapter_set: Option<&AdapterSetId>,
         exact_len: Option<usize>,
     ) -> Option<usize> {
         let mut best: Option<usize> = None;
@@ -410,26 +420,45 @@ impl ProductionLoadedModel {
             }) {
                 continue;
             }
-            if self.registered_prefix_serves(session, entry, prompt) {
+            if self.registered_prefix_serves(session, entry, prompt, adapter_set) {
                 best = Some(index);
             }
         }
         best
     }
 
-    /// Reuses the longest registered prefix of `prompt` under `key`, when one
-    /// applies. Returns the suffix prefill's logits on a hit, `None` otherwise.
+    /// Whether a registration under `scope` holds a prefix of `prompt`. Asked
+    /// only when no registration serves the lookup, such a registration is a
+    /// false match: its tokens agree, but its adapter set or another
+    /// compatibility field differs from the request's.
+    fn refused_same_scope_prefix(&self, scope: &str, prompt: &[TokenId]) -> bool {
+        self.prefix_store.entries.iter().any(|entry| {
+            entry.scope == scope
+                && entry.tokens.len() < prompt.len()
+                && prompt.starts_with(&entry.tokens)
+        })
+    }
+
+    /// Reuses the longest registered prefix of `prompt` under `sharing`, when
+    /// one applies. Returns the suffix prefill's logits on a hit, `None`
+    /// otherwise.
     fn reuse_registered_prefix(
         &mut self,
         session: &mut FirstNativeStepSession,
         prompt: &[TokenId],
-        key: Option<&str>,
+        sharing: Option<PrefixSharing<'_>>,
     ) -> Result<Option<Vec<f32>>, InferenceApiError> {
-        let Some(key) = key else {
+        let Some(sharing) = sharing else {
             return Ok(None);
         };
-        let Some(index) = self.reusable_prefix_index(session, prompt, key, None) else {
+        let key = sharing_key(sharing.scope, sharing.adapter_set);
+        let Some(index) =
+            self.reusable_prefix_index(session, prompt, &key, sharing.adapter_set, None)
+        else {
             self.prefix_store.misses += 1;
+            if self.refused_same_scope_prefix(sharing.scope, prompt) {
+                self.prefix_store.false_matches += 1;
+            }
             return Ok(None);
         };
         // Taken out for the call, since the step API borrows the prefix
@@ -452,17 +481,18 @@ impl ProductionLoadedModel {
     }
 
     /// Generates through one step session under `parameters`: prefix reuse
-    /// when `key` names a scope with a matching registration, then either
-    /// speculative verification or plain decode. Each token is the generation
-    /// loop's selection for the request. `on_token` sees each token as it is
-    /// emitted; breaking stops the run as a cancellation.
+    /// when `sharing` names a scope and adapter set with a matching
+    /// registration, then either speculative verification or plain decode.
+    /// Each token is the generation loop's selection for the request. `on_token`
+    /// sees each token as it is emitted; breaking stops the run as a
+    /// cancellation.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn generate_tokens_by_steps(
         &mut self,
         prompt: &[TokenId],
         parameters: &GenerationParameters,
         max_new_tokens: usize,
-        key: Option<&str>,
+        sharing: Option<PrefixSharing<'_>>,
         speculation: &SpeculationSettings,
         eos: EosStop<'_>,
         propose: &mut DraftProposer<'_>,
@@ -478,10 +508,11 @@ impl ProductionLoadedModel {
                 speculation: None,
             });
         }
+        let key = sharing.map(|sharing| sharing_key(sharing.scope, sharing.adapter_set));
         let mut session = self.begin_step_session_in_scope(
             PromptInput::TokenIds(prompt.to_vec()),
             max_new_tokens,
-            key,
+            key.as_deref(),
         )?;
         session.set_selection(parameters);
         let outcome = self.run_session_steps(
@@ -493,7 +524,7 @@ impl ProductionLoadedModel {
             propose,
             should_cancel,
             on_token,
-            key,
+            sharing,
         );
         match outcome {
             Ok(generation) => {
@@ -522,9 +553,9 @@ impl ProductionLoadedModel {
         propose: &mut DraftProposer<'_>,
         should_cancel: &mut dyn FnMut(usize) -> bool,
         on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
-        key: Option<&str>,
+        sharing: Option<PrefixSharing<'_>>,
     ) -> Result<StepGeneration, InferenceApiError> {
-        let prefilled = self.reuse_registered_prefix(session, prompt, key)?;
+        let prefilled = self.reuse_registered_prefix(session, prompt, sharing)?;
         let logits = match prefilled {
             Some(logits) => logits,
             None => self.step_prefill(session)?,
@@ -686,11 +717,6 @@ impl ProductionLoadedModel {
         let speculation = request.parameters.speculation.clone();
         let speculation = speculation
             .with_disable_override(std::env::var(SPECULATION_DISABLE_ENV).ok().as_deref());
-        let key = request
-            .parameters
-            .prefix_scope
-            .as_deref()
-            .map(|scope| sharing_key(scope, None));
         let drafter = match speculation.source {
             DraftSourceKind::NGram { max_ngram } if speculation.enabled => {
                 Some(NgramDraftSource::new(max_ngram).map_err(speculation_failed)?)
@@ -721,11 +747,19 @@ impl ProductionLoadedModel {
             Some(drafter) => drafter.propose(history, k),
             None => Vec::new(),
         };
+        let parameters = &prepared.generation_request.parameters;
+        let sharing = parameters
+            .prefix_scope
+            .as_deref()
+            .map(|scope| PrefixSharing {
+                scope,
+                adapter_set: parameters.adapter_set.as_ref(),
+            });
         let outcome = self.generate_tokens_by_steps(
             prompt,
-            &prepared.generation_request.parameters,
+            parameters,
             max_new_tokens,
-            key.as_deref(),
+            sharing,
             &speculation,
             eos,
             &mut propose,

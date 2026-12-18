@@ -25,9 +25,9 @@ use crate::generation::{
     GenerationParameters, StopConditions, loop_selected_token, stop_reason_for,
 };
 use crate::serving_loop::{
-    ContinuousServingLoop, PrefillChunk, ServingError, ServingPolicy, ServingRequest,
-    ServingSessionId, ServingStep, ServingStepExecutor, SessionMetrics, SessionOutcome,
-    StepOutcome, drive_to_completion,
+    CancelReason, ContinuousServingLoop, PrefillChunk, QosProfile, ServingError, ServingPolicy,
+    ServingRequest, ServingSessionId, ServingStep, ServingStepExecutor, SessionMetrics,
+    SessionOutcome, StepOutcome, drive_to_completion,
 };
 use crate::speculative_generation::VerifyTarget;
 
@@ -144,6 +144,15 @@ impl FirstNativeStepSession {
     /// the request it serves.
     pub(crate) fn set_selection(&mut self, parameters: &GenerationParameters) {
         self.selection = parameters.clone();
+        // The session's own request decides which adapter its committed K/V is
+        // labelled with, so it must name the adapter set the tokens run under.
+        self.request.parameters.adapter_set = parameters.adapter_set.clone();
+    }
+
+    /// The request the session commits its K/V under (tests read its adapter).
+    #[cfg(test)]
+    pub(crate) fn request_for_tests(&self) -> &GenerationRequest {
+        &self.request
     }
 
     /// Sets the stop conditions the session's tokens are checked against. The
