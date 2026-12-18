@@ -27,7 +27,7 @@ providers/cpu https://github.com/astorise/Magnetar-provider-CPU 1541788b19945004
 providers/cuda https://github.com/astorise/Magnetar-provider-CUDA 4a6b05a932318c254c18897313669323454ac6bd
 providers/metal https://github.com/astorise/Magnetar-provider-Metal 3f9be1a3e9ed2b6ce18481798b3bd11fc8b2681a
 providers/openvino https://github.com/astorise/Magnetar-provider-OpenVINO 9c4d1ce0b67634f3287839b25722d8a09ec61603
-providers/qnn https://github.com/astorise/Magnetar-provider-qnn 5de5e3353452d097963a529c810c4e95af8e2881
+providers/qnn https://github.com/astorise/Magnetar-provider-qnn f32dc7a7a6b660813bdff1513428234565574415
 providers/rocm https://github.com/astorise/Magnetar-provider-ROCm 090ae1fe14c9d11d19f60ee24bd47322fcd6702b
 providers/tpu https://github.com/astorise/Magnetar-provider-TPU fdcd8c525526341b6cece5aeec67d5a6bb0b20d7
 providers/wgpu https://github.com/astorise/Magnetar-provider-WGPU 83f3c2f1a6fd26ce0f5e51c1023dd6f24e01aee4
