@@ -206,15 +206,26 @@ impl<'a> StepServingExecutor<'a> {
         session.generated.push(token);
         // The loop's own stop check, over the history including this token.
         let reason = stop_reason_for(session.step.generation_request(), &session.generated);
+        let withheld = session
+            .step
+            .generation_request()
+            .stop_conditions
+            .eos
+            .output
+            .withholds(reason);
         match reason {
-            // The loop delivers its EOS or stop token and then stops, whatever
-            // the output policy (its tokens include it). The session's KV is
-            // released now: nothing more runs for it.
+            // The loop stops on its EOS or stop token. Its output carries that
+            // token, unless the EOS output policy withholds an EOS token. The
+            // session's KV is released now: nothing more runs for it.
             Some(FinishReason::EosToken | FinishReason::StopToken) => {
                 if let Some(mut ended) = self.active.remove(&id) {
                     let _ = self.model.step_cancel(&mut ended.step);
                 }
-                StepOutcome::StopAfter(token)
+                if withheld {
+                    StepOutcome::Stop
+                } else {
+                    StepOutcome::StopAfter(token)
+                }
             }
             None | Some(FinishReason::MaxNewTokens | FinishReason::MaxTotalTokens) => {
                 if let Err(error) = self.model.step_commit(&mut session.step, token) {

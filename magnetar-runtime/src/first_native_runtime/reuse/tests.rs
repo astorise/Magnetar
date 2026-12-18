@@ -486,7 +486,10 @@ fn a_prefix_is_never_shared_across_scopes_or_adapter_sets() {
             3,
             Some(&sharing_key(SCOPE, None)),
             &SpeculationSettings::default(),
-            &[],
+            EosStop {
+                ids: &[],
+                output: EosOutputPolicy::Exclude,
+            },
             &mut reject,
             &mut |_| false,
             &mut |_| ControlFlow::Continue(()),
@@ -629,7 +632,10 @@ fn speculate_with(
             max_new,
             None,
             &speculative(4),
-            &[],
+            EosStop {
+                ids: &[],
+                output: EosOutputPolicy::Exclude,
+            },
             propose,
             &mut |_| false,
             &mut |_| ControlFlow::Continue(()),
@@ -748,9 +754,19 @@ fn assert_eos_policy_matches_the_loop(
     tokens: &[TokenId],
     eos: EosPolicy,
 ) -> (Vec<TokenId>, FinishReason) {
+    assert_eos_policy_matches_the_loop_within(model, tokens, eos, 6)
+}
+
+/// [`assert_eos_policy_matches_the_loop`] with a budget of `max_new` tokens.
+fn assert_eos_policy_matches_the_loop_within(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+    eos: EosPolicy,
+    max_new: usize,
+) -> (Vec<TokenId>, FinishReason) {
     let reference = generate_with_request(
         model,
-        request_with_eos(tokens, GenerationParameters::greedy(), eos.clone(), 6),
+        request_with_eos(tokens, GenerationParameters::greedy(), eos.clone(), max_new),
     );
     let (expected, expected_finish) = reference;
     let routes = [
@@ -767,12 +783,14 @@ fn assert_eos_policy_matches_the_loop(
     for (route, parameters) in routes {
         let (tokens_out, finish) = generate_with_request(
             model,
-            request_with_eos(tokens, parameters.clone(), eos.clone(), 6),
+            request_with_eos(tokens, parameters.clone(), eos.clone(), max_new),
         );
         assert_eq!(tokens_out, expected, "{route}: returned tokens");
         assert_eq!(finish, expected_finish, "{route}: finish reason");
-        let (streamed, finished, returned) =
-            stream(model, request_with_eos(tokens, parameters, eos.clone(), 6));
+        let (streamed, finished, returned) = stream(
+            model,
+            request_with_eos(tokens, parameters, eos.clone(), max_new),
+        );
         assert_eq!(streamed, expected, "{route}: streamed tokens");
         assert_eq!(finished, Some(expected_finish), "{route}: streamed finish");
         assert_eq!(
@@ -824,7 +842,12 @@ fn eos_stop_returns_the_loops_tokens_on_every_route_with_either_output_policy() 
             eos_token_ids: vec![eos_id],
         };
         let (returned, finish) = assert_eos_policy_matches_the_loop(&mut model, &tokens, eos);
-        assert_eq!(returned, loop_tokens[..3], "{output:?}");
+        // The EOS token is at index 2. `Exclude` withholds it; `Include` returns it.
+        let kept = match output {
+            EosOutputPolicy::Exclude => 2,
+            EosOutputPolicy::Include => 3,
+        };
+        assert_eq!(returned, loop_tokens[..kept], "{output:?}");
         assert_eq!(finish, FinishReason::EosToken, "{output:?}");
     }
 }
@@ -851,7 +874,10 @@ fn a_consumer_break_inside_a_verified_batch_returns_only_the_delivered_tokens() 
             6,
             None,
             &speculative(4),
-            &[],
+            EosStop {
+                ids: &[],
+                output: EosOutputPolicy::Exclude,
+            },
             &mut correct,
             &mut |_| false,
             &mut |token| {
@@ -1148,4 +1174,184 @@ fn an_expired_deadline_cancels_before_any_work_on_every_route() {
         )
         .expect("the step path runs");
     assert_eq!(run.result.output.generated_token_ids, expected);
+}
+
+// -- EOS output policy (`EosOutputPolicy`, decision I1) ------------------------
+
+/// The EOS policy stopping on `eos_id` under `mode` and `output`.
+fn eos_policy(mode: EosMode, output: EosOutputPolicy, eos_id: TokenId) -> EosPolicy {
+    EosPolicy {
+        mode,
+        output,
+        eos_token_ids: vec![eos_id],
+    }
+}
+
+/// The text the fixture tokenizer gives `tokens`: it renders the token ids.
+fn fixture_text(tokens: &[TokenId]) -> String {
+    let ids: Vec<String> = tokens.iter().map(ToString::to_string).collect();
+    format!("[generated token ids: {}]", ids.join(" "))
+}
+
+/// The KV commits the classic loop observed for one run, in order, without
+/// the cache's id (each run builds its own cache).
+fn kv_commit_messages(generation: &FirstNativeFixtureGeneration) -> Vec<String> {
+    generation
+        .observer
+        .observations()
+        .iter()
+        .filter(|observation| {
+            observation.kind == crate::inference_api::InferenceApiObservationKind::KvCacheCommitted
+        })
+        .map(|observation| {
+            observation
+                .message
+                .split(' ')
+                .filter(|part| !part.starts_with("kv_cache="))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+#[test]
+fn the_default_output_policy_withholds_the_eos_token_everywhere() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let loop_tokens = baseline(&mut model, &tokens, 6);
+    assert_eq!(EosPolicy::default().output, EosOutputPolicy::Exclude);
+    let eos = EosPolicy {
+        eos_token_ids: vec![loop_tokens[2]],
+        ..EosPolicy::default()
+    };
+
+    // Classic loop: tokens, text, finish reason, and the KV it committed.
+    let excluded = model
+        .generate(
+            request_with_eos(&tokens, GenerationParameters::greedy(), eos.clone(), 6),
+            None,
+        )
+        .expect("generation succeeds");
+    let output = &excluded.result.output;
+    assert_eq!(output.generated_token_ids, loop_tokens[..2]);
+    assert_eq!(output.generated_token_count, 2);
+    assert_eq!(output.usage.generated_tokens, 2);
+    assert_eq!(output.finish_reason, FinishReason::EosToken);
+    assert_eq!(excluded.text, fixture_text(&loop_tokens[..2]));
+
+    // The EOS token is committed to the KV all the same: the run writes the
+    // same KV as the run that returns it.
+    let included = model
+        .generate(
+            request_with_eos(
+                &tokens,
+                GenerationParameters::greedy(),
+                EosPolicy {
+                    output: EosOutputPolicy::Include,
+                    ..eos.clone()
+                },
+                6,
+            ),
+            None,
+        )
+        .expect("generation succeeds");
+    assert_eq!(included.result.output.generated_token_ids, loop_tokens[..3]);
+    assert_eq!(included.text, fixture_text(&loop_tokens[..3]));
+    // The run samples the EOS token and commits that step to the KV as the
+    // run that returns it does: one commit per sampled token, EOS included.
+    assert_eq!(
+        kv_commit_messages(&excluded),
+        kv_commit_messages(&included),
+        "the withheld EOS token is committed to the KV exactly as the returned one is"
+    );
+    assert_eq!(
+        kv_commit_messages(&excluded).len(),
+        output.generated_token_count + 1
+    );
+
+    // Streaming: no event for the EOS token, and the finish is still EosToken.
+    let (streamed, finished, returned) = stream(
+        &mut model,
+        request_with_eos(&tokens, GenerationParameters::greedy(), eos.clone(), 6),
+    );
+    assert_eq!(streamed, loop_tokens[..2]);
+    assert_eq!(finished, Some(FinishReason::EosToken));
+    assert_eq!(returned, loop_tokens[..2]);
+
+    // Every route returns the same as the loop.
+    assert_eos_policy_matches_the_loop(&mut model, &tokens, eos);
+}
+
+#[test]
+fn include_returns_the_eos_token_on_the_loop_and_the_stream() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let loop_tokens = baseline(&mut model, &tokens, 6);
+    let eos = eos_policy(EosMode::Stop, EosOutputPolicy::Include, loop_tokens[2]);
+
+    let included = model
+        .generate(
+            request_with_eos(&tokens, GenerationParameters::greedy(), eos.clone(), 6),
+            None,
+        )
+        .expect("generation succeeds");
+    assert_eq!(included.result.output.generated_token_ids, loop_tokens[..3]);
+    assert_eq!(included.result.output.finish_reason, FinishReason::EosToken);
+    assert_eq!(included.text, fixture_text(&loop_tokens[..3]));
+
+    let (streamed, finished, returned) = stream(
+        &mut model,
+        request_with_eos(&tokens, GenerationParameters::greedy(), eos.clone(), 6),
+    );
+    assert_eq!(streamed, loop_tokens[..3]);
+    assert_eq!(finished, Some(FinishReason::EosToken));
+    assert_eq!(returned, loop_tokens[..3]);
+    assert_eos_policy_matches_the_loop(&mut model, &tokens, eos);
+}
+
+#[test]
+fn eos_ignored_returns_the_same_tokens_under_either_output_policy() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let loop_tokens = baseline(&mut model, &tokens, 6);
+    for output in [EosOutputPolicy::Exclude, EosOutputPolicy::Include] {
+        let eos = eos_policy(EosMode::Ignore, output, loop_tokens[2]);
+        let (returned, finish) = assert_eos_policy_matches_the_loop(&mut model, &tokens, eos);
+        assert_eq!(returned, loop_tokens, "{output:?}");
+        assert_eq!(finish, FinishReason::MaxNewTokens, "{output:?}");
+    }
+}
+
+#[test]
+fn eos_on_the_last_budgeted_token_is_not_withheld() {
+    // The budget ends the run on the EOS token: the run finishes on the budget
+    // and returns the token, under either policy. The EOS id first appears at
+    // the third token, so it is the budget's last token.
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let loop_tokens = baseline(&mut model, &tokens, 3);
+    assert_eq!(
+        loop_tokens.iter().position(|&t| t == loop_tokens[2]),
+        Some(2)
+    );
+    for output in [EosOutputPolicy::Exclude, EosOutputPolicy::Include] {
+        let eos = eos_policy(EosMode::Stop, output, loop_tokens[2]);
+        let (returned, finish) =
+            assert_eos_policy_matches_the_loop_within(&mut model, &tokens, eos, 3);
+        assert_eq!(returned, loop_tokens, "{output:?}");
+        assert_eq!(finish, FinishReason::MaxNewTokens, "{output:?}");
+    }
+}
+
+#[test]
+fn eos_as_the_first_token_leaves_an_empty_output_under_exclude() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let loop_tokens = baseline(&mut model, &tokens, 6);
+    for (output, kept) in [(EosOutputPolicy::Exclude, 0), (EosOutputPolicy::Include, 1)] {
+        let eos = eos_policy(EosMode::Stop, output, loop_tokens[0]);
+        let (returned, finish) = assert_eos_policy_matches_the_loop(&mut model, &tokens, eos);
+        assert_eq!(returned, loop_tokens[..kept], "{output:?}");
+        assert_eq!(finish, FinishReason::EosToken, "{output:?}");
+    }
 }

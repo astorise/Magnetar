@@ -412,6 +412,18 @@ pub enum EosOutputPolicy {
     Exclude,
 }
 
+impl EosOutputPolicy {
+    /// Whether the token that ends a run with `finish_reason` is withheld from
+    /// the run's output: its returned tokens and its stream events. Only the
+    /// EOS token that stops a run is withheld, and only under `Exclude`. The
+    /// token is still committed to the KV (it is part of the sequence), and the
+    /// finish reason stays `FinishReason::EosToken`. Every generation path asks
+    /// this one rule, so they agree on which token is withheld.
+    pub fn withholds(self, finish_reason: Option<FinishReason>) -> bool {
+        self == Self::Exclude && finish_reason == Some(FinishReason::EosToken)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StreamingMode {
     #[default]
