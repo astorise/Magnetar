@@ -998,6 +998,7 @@ fn the_graph_passes_publish_the_fixture_graphs_unchanged() {
 
 /// C03 (3.1): greedy generation on the production-shaped Qwen fixture
 /// produces the same tokens with the validated graph passes on and off.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn greedy_tokens_are_the_same_with_the_graph_passes_on_and_off() {
     let (fixture, payload_source) = production_shaped_canonical_fixture();
