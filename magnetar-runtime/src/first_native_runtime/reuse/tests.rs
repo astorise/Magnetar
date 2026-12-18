@@ -1605,3 +1605,30 @@ fn a_prefix_reused_by_a_request_outlives_the_unused_ones_when_the_store_is_full(
         "the least recently used prefix is the one evicted"
     );
 }
+
+#[test]
+fn a_step_session_under_an_adapter_set_labels_its_kv_with_that_adapter() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let parameters = GenerationParameters::greedy().with_adapter_set(adapter('a'));
+    let mut session = model
+        .begin_step_session_in_scope(PromptInput::TokenIds(full), 2, None)
+        .expect("session");
+    // Before the selection is set the session is a base-model session.
+    assert_eq!(
+        model
+            .execution_engine
+            .kv_compatibility(session.request_for_tests())
+            .adapter,
+        None
+    );
+    session.set_selection(&parameters);
+    assert_eq!(
+        model
+            .execution_engine
+            .kv_compatibility(session.request_for_tests())
+            .adapter,
+        Some(adapter('a')),
+        "committed K/V must carry the adapter the session runs under"
+    );
+}
