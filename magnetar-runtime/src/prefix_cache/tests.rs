@@ -1,6 +1,7 @@
 //! Unit tests for the versioned prefix fingerprint (D07), fail-closed
 //! sharing, lookup counters and the bounded index.
 
+use super::lookup_model::{IndexedPrefix, LookupCost, ScanIndex, TrieIndex};
 use super::*;
 use crate::{
     AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, FallbackClass, KvCacheId,
@@ -558,3 +559,274 @@ fn bounded_index_evicts_every_victim_an_admission_needs_in_lru_order() {
     assert_eq!(evicted, vec![older, recent]);
     assert_eq!(manager.stats().capacity_evictions, 2);
 }
+
+// -- Lookup strategy comparison (task 2.1) ------------------------------------
+
+/// A deterministic 64-bit linear congruential generator (Knuth's MMIX constants).
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % bound
+    }
+
+    fn tokens(&mut self, length: usize) -> Vec<TokenId> {
+        (0..length).map(|_| self.below(512) as TokenId).collect()
+    }
+}
+
+/// The declared compatibility of variant `variant` (four variants, by revision).
+fn variant(variant: u64) -> PrefixCacheCompatibility {
+    let mut compatibility = declared();
+    compatibility.model_revision = Some(format!("m-r{variant}"));
+    compatibility
+}
+
+fn indexed(tokens: Vec<TokenId>, variant_of: u64) -> IndexedPrefix {
+    let fingerprint =
+        PrefixCacheFingerprint::from_compatibility(&tokens, &variant(variant_of), "scope-a")
+            .unwrap();
+    IndexedPrefix {
+        tokens,
+        fingerprint,
+    }
+}
+
+/// A synthetic prefix set. Entries form families that share a 48-token
+/// prefix, each extended by its own tail of 4 to 31 tokens; entry `i` has
+/// compatibility variant `i % 4`. Also returns the family prefixes.
+fn synthetic_set(count: usize) -> (Vec<IndexedPrefix>, Vec<Vec<TokenId>>) {
+    let mut rng = Lcg(0x5eed_0001);
+    let families: Vec<Vec<TokenId>> = (0..(count / 8).max(1)).map(|_| rng.tokens(48)).collect();
+    let entries = (0..count)
+        .map(|index| {
+            let mut tokens = families[index % families.len()].clone();
+            let tail = 4 + rng.below(28) as usize;
+            tokens.extend(rng.tokens(tail));
+            indexed(tokens, (index % 4) as u64)
+        })
+        .collect();
+    (entries, families)
+}
+
+/// One exact-identity query: the tokens and the fingerprint of the lookup.
+struct ExactQuery {
+    tokens: Vec<TokenId>,
+    fingerprint: PrefixCacheFingerprint,
+}
+
+/// Queries over `entries`, a third each: an identical prefix (hit), the same
+/// tokens under another compatibility (miss), and unseen tokens (miss).
+fn exact_queries(entries: &[IndexedPrefix], count: usize) -> Vec<ExactQuery> {
+    let mut rng = Lcg(0x5eed_0002);
+    (0..count)
+        .map(|query| {
+            let entry = &entries[rng.below(entries.len() as u64) as usize];
+            match query % 3 {
+                0 => ExactQuery {
+                    tokens: entry.tokens.clone(),
+                    fingerprint: entry.fingerprint.clone(),
+                },
+                1 => ExactQuery {
+                    tokens: entry.tokens.clone(),
+                    fingerprint: PrefixCacheFingerprint::from_compatibility(
+                        &entry.tokens,
+                        &variant(9),
+                        "scope-a",
+                    )
+                    .unwrap(),
+                },
+                _ => {
+                    let tokens = rng.tokens(40);
+                    let fingerprint =
+                        PrefixCacheFingerprint::from_compatibility(&tokens, &variant(0), "scope-a")
+                            .unwrap();
+                    ExactQuery {
+                        tokens,
+                        fingerprint,
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Prompts over `entries` and `families`: an entry's tokens plus a tail (its
+/// strict prefix is in the set), or a family prefix plus a tail (usually no
+/// entry is a prefix of it).
+fn prefix_prompts(
+    entries: &[IndexedPrefix],
+    families: &[Vec<TokenId>],
+    count: usize,
+) -> Vec<Vec<TokenId>> {
+    let mut rng = Lcg(0x5eed_0003);
+    (0..count)
+        .map(|query| {
+            let tail = 1 + rng.below(24) as usize;
+            if query % 4 == 3 {
+                let mut prompt = families[rng.below(families.len() as u64) as usize].clone();
+                prompt.extend(rng.tokens(tail));
+                prompt
+            } else {
+                let mut prompt = entries[rng.below(entries.len() as u64) as usize]
+                    .tokens
+                    .clone();
+                prompt.extend(rng.tokens(tail));
+                prompt
+            }
+        })
+        .collect()
+}
+
+/// The brute-force answers both models must reproduce.
+fn oracle_exact(entries: &[IndexedPrefix], query: &ExactQuery) -> Option<usize> {
+    entries
+        .iter()
+        .position(|entry| entry.fingerprint == query.fingerprint)
+}
+
+fn oracle_longest(entries: &[IndexedPrefix], prompt: &[TokenId]) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (index, entry) in entries.iter().enumerate() {
+        let strict = entry.tokens.len() < prompt.len();
+        if strict
+            && prompt.starts_with(&entry.tokens)
+            && best.is_none_or(|(length, _)| entry.tokens.len() > length)
+        {
+            best = Some((entry.tokens.len(), index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
+/// The counted cost of both strategies over one prefix set and its queries.
+#[derive(Debug)]
+struct Comparison {
+    entries: usize,
+    scan_exact: LookupCost,
+    trie_exact: LookupCost,
+    scan_longest: LookupCost,
+    trie_longest: LookupCost,
+}
+
+/// Runs both strategies on every query, checks each answer against the
+/// oracle, and returns the counted costs.
+fn compare_strategies(count: usize) -> Comparison {
+    let (entries, families) = synthetic_set(count);
+    let scan = ScanIndex::new(entries.clone());
+    let trie = TrieIndex::new(entries.clone());
+    let mut comparison = Comparison {
+        entries: count,
+        scan_exact: LookupCost::default(),
+        trie_exact: LookupCost::default(),
+        scan_longest: LookupCost::default(),
+        trie_longest: LookupCost::default(),
+    };
+    for query in exact_queries(&entries, 200) {
+        let expected = oracle_exact(&entries, &query);
+        let by_scan = scan.exact(&query.fingerprint, &mut comparison.scan_exact);
+        let by_trie = trie.exact(
+            &query.tokens,
+            &query.fingerprint,
+            &mut comparison.trie_exact,
+        );
+        assert_eq!(by_scan, expected, "scan exact answer at {count} entries");
+        assert_eq!(by_trie, expected, "trie exact answer at {count} entries");
+    }
+    for prompt in prefix_prompts(&entries, &families, 200) {
+        let expected = oracle_longest(&entries, &prompt);
+        let by_scan = scan.longest_prefix(&prompt, &mut comparison.scan_longest);
+        let by_trie = trie.longest_prefix(&prompt, &mut comparison.trie_longest);
+        assert_eq!(by_scan, expected, "scan longest answer at {count} entries");
+        assert_eq!(by_trie, expected, "trie longest answer at {count} entries");
+    }
+    comparison
+}
+
+#[test]
+fn lookup_strategies_return_the_oracle_answer_on_a_synthetic_prefix_set() {
+    // Both strategies agree with a brute-force answer on every query, for
+    // sets of 8 (the production step path's bound), 64 and 256 entries.
+    for count in [8, 64, 256] {
+        let comparison = compare_strategies(count);
+        assert_eq!(comparison.scan_exact.lookups, 200);
+        assert_eq!(comparison.trie_exact.lookups, 200);
+    }
+}
+
+#[test]
+fn lookup_strategies_break_ties_to_the_first_entry() {
+    // Two entries with the same tokens under two compatibilities, and a
+    // longer and a shorter prefix of the same prompt.
+    let tokens: Vec<TokenId> = (0..12).collect();
+    let entries = vec![
+        indexed(tokens.clone(), 1),
+        indexed(tokens[..6].to_vec(), 0),
+        indexed(tokens.clone(), 2),
+        indexed(tokens[..6].to_vec(), 0),
+    ];
+    let scan = ScanIndex::new(entries.clone());
+    let trie = TrieIndex::new(entries.clone());
+    let mut cost = LookupCost::default();
+    let mut prompt = tokens.clone();
+    prompt.push(99);
+    assert_eq!(scan.longest_prefix(&prompt, &mut cost), Some(0));
+    assert_eq!(trie.longest_prefix(&prompt, &mut cost), Some(0));
+    // The same tokens under the second compatibility are the entry at 2.
+    let query = &entries[2].fingerprint;
+    assert_eq!(scan.exact(query, &mut cost), Some(2));
+    assert_eq!(trie.exact(&tokens, query, &mut cost), Some(2));
+    // A prompt equal to an entry is not a strict extension of it.
+    assert_eq!(scan.longest_prefix(&tokens, &mut cost), Some(1));
+    assert_eq!(trie.longest_prefix(&tokens, &mut cost), Some(1));
+}
+
+#[test]
+fn counted_lookup_costs_on_a_synthetic_prefix_set() {
+    // The benchmark: counted comparisons per lookup, not time. Printed with
+    // `--nocapture`, and pinned here so a change to either strategy's counting
+    // or work shows up.
+    let mut rows = Vec::new();
+    for count in [8, 64, 256] {
+        let c = compare_strategies(count);
+        rows.push(c);
+    }
+    for c in &rows {
+        eprintln!(
+            "entries={:>3} exact: scan {:>7} comparisons ({:.1}/lookup), trie {:>6} ({:.1}/lookup) | longest: scan {:>7} ({:.1}/lookup), trie {:>6} ({:.1}/lookup)",
+            c.entries,
+            c.scan_exact.comparisons(),
+            c.scan_exact.comparisons() as f64 / c.scan_exact.lookups as f64,
+            c.trie_exact.comparisons(),
+            c.trie_exact.comparisons() as f64 / c.trie_exact.lookups as f64,
+            c.scan_longest.comparisons(),
+            c.scan_longest.comparisons() as f64 / c.scan_longest.lookups as f64,
+            c.trie_longest.comparisons(),
+            c.trie_longest.comparisons() as f64 / c.trie_longest.lookups as f64,
+        );
+    }
+    let pinned: Vec<(u64, u64, u64, u64)> = rows
+        .iter()
+        .map(|c| {
+            (
+                c.scan_exact.comparisons(),
+                c.trie_exact.comparisons(),
+                c.scan_longest.comparisons(),
+                c.trie_longest.comparisons(),
+            )
+        })
+        .collect();
+    assert_eq!(pinned, PINNED_LOOKUP_COSTS, "counted costs changed");
+}
+
+/// Counted costs (scan exact, trie exact, scan longest, trie longest) for the
+/// set sizes of `counted_lookup_costs_on_a_synthetic_prefix_set`.
+const PINNED_LOOKUP_COSTS: [(u64, u64, u64, u64); 3] = [
+    (1375, 9217, 81255, 13029),
+    (10535, 9492, 92108, 12972),
+    (42343, 9679, 130436, 13255),
+];

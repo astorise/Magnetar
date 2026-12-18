@@ -221,8 +221,10 @@ fn the_step_path_refuses_settings_it_does_not_implement() {
         .clone()
         .with_kv_precisions(KvPrecisions::uniform(KvStorePrecision::Bf16));
     assert!(step_path_refusal(&precision).is_some_and(|reason| reason.contains("KV precision")));
+    // An adapter set is served: its identity is part of the fingerprint, and it
+    // changes no computation the step path runs that the loop does not also run.
     let with_adapter = greedy.with_adapter_set(adapter('a'));
-    assert!(step_path_refusal(&with_adapter).is_some_and(|reason| reason.contains("adapter")));
+    assert_eq!(step_path_refusal(&with_adapter), None);
 }
 
 #[test]
@@ -472,36 +474,28 @@ fn a_prefix_is_never_shared_across_scopes_or_adapter_sets() {
     assert_eq!(model.prefix_reuse_hits(), 0);
     assert_eq!(model.prefix_reuse_misses(), 1);
 
-    // The same scope under a different adapter identity is also a miss. The
-    // request is refused on the step path (no adapter support there), so the
-    // lookup is exercised through the key directly.
-    model
-        .register_prefix(SCOPE, Some(&adapter('a')), &full[..boundary])
-        .expect("adapter-scoped prefix registers");
-    assert_eq!(model.registered_prefix_count(), 2);
-    let mut reject = |_: &[TokenId], _: usize| Vec::new();
-    let generation = model
-        .generate_tokens_by_steps(
-            &full,
-            &GenerationParameters::greedy(),
-            3,
-            Some(&sharing_key(SCOPE, None)),
-            &SpeculationSettings::default(),
-            EosStop {
-                ids: &[],
-                output: EosOutputPolicy::Exclude,
-            },
-            &mut reject,
-            &mut |_| false,
-            &mut |_| ControlFlow::Continue(()),
-        )
-        .expect("generation runs");
-    assert_eq!(generation.tokens, expected);
-    assert_eq!(
-        model.prefix_reuse_hits(),
-        1,
-        "only the base-model registration matched"
+    // The same scope under a different adapter identity is also a miss: the
+    // base-model registration is not shared with a request under adapter 'a'.
+    let adapted_expected = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy().with_adapter_set(adapter('a')),
+        3,
+    )
+    .result
+    .output
+    .generated_token_ids;
+    let under_a = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy()
+            .with_prefix_scope(SCOPE)
+            .with_adapter_set(adapter('a')),
+        3,
     );
+    assert_eq!(under_a.result.output.generated_token_ids, adapted_expected);
+    assert_eq!(model.prefix_reuse_hits(), 0);
+    assert_eq!(model.prefix_reuse_misses(), 2);
 }
 
 #[test]
@@ -529,25 +523,130 @@ fn a_registered_prefix_that_is_not_the_prompts_prefix_is_not_reused() {
 }
 
 #[test]
-fn the_adapter_identity_is_refused_on_the_step_path_and_carried_by_kv_compatibility() {
+fn a_prefix_registered_under_an_adapter_set_is_reused_and_matches_generate() {
     let mut model = loaded_model();
     let full = prompt_tokens(&mut model, "abcdefgh");
-    let Err(error) = model.generate(
-        request(
-            &full,
-            GenerationParameters::greedy()
-                .with_prefix_scope(SCOPE)
-                .with_adapter_set(adapter('a')),
-            2,
-        ),
-        None,
-    ) else {
-        panic!("the step path must refuse an adapter set");
-    };
-    assert!(
-        matches!(&error, InferenceApiError::Unsupported { reason } if reason.contains("adapter")),
-        "{error:?}"
+    let set = adapter('a');
+    let expected = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy().with_adapter_set(set.clone()),
+        4,
+    )
+    .result
+    .output
+    .generated_token_ids;
+    let boundary = full.len() - 2;
+    model
+        .register_prefix(SCOPE, Some(&set), &full[..boundary])
+        .expect("prefix registers under the adapter set");
+
+    let run = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy()
+            .with_prefix_scope(SCOPE)
+            .with_adapter_set(set.clone()),
+        4,
     );
+    assert_eq!(
+        run.result.output.generated_token_ids, expected,
+        "the reused step path equals generate() under the same adapter set"
+    );
+    assert_eq!(model.prefix_reuse_hits(), 1);
+    assert_eq!(model.prefix_reuse_misses(), 0);
+    assert_eq!(model.prefix_reuse_false_matches(), 0);
+}
+
+#[test]
+fn a_different_adapter_set_or_none_against_some_is_a_counted_false_match() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let boundary = full.len() - 2;
+    let base = baseline(&mut model, &full, 3);
+    let under_a = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy().with_adapter_set(adapter('a')),
+        3,
+    )
+    .result
+    .output
+    .generated_token_ids;
+    let under_b = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy().with_adapter_set(adapter('b')),
+        3,
+    )
+    .result
+    .output
+    .generated_token_ids;
+    let scoped = |nibble: Option<char>| {
+        let parameters = GenerationParameters::greedy().with_prefix_scope(SCOPE);
+        match nibble {
+            Some(nibble) => parameters.with_adapter_set(adapter(nibble)),
+            None => parameters,
+        }
+    };
+
+    // Registered under no adapter set, requested under 'a': some against none.
+    model
+        .register_prefix(SCOPE, None, &full[..boundary])
+        .expect("base prefix registers");
+    let run = generate_with(&mut model, &full, scoped(Some('a')), 3);
+    assert_eq!(run.result.output.generated_token_ids, under_a);
+    assert_eq!(model.prefix_reuse_hits(), 0);
+    assert_eq!(model.prefix_reuse_misses(), 1);
+    assert_eq!(model.prefix_reuse_false_matches(), 1);
+
+    // Registered under 'a', requested under no set: none against some.
+    model.clear_registered_prefixes().expect("clears");
+    model
+        .register_prefix(SCOPE, Some(&adapter('a')), &full[..boundary])
+        .expect("adapter prefix registers");
+    let run = generate_with(&mut model, &full, scoped(None), 3);
+    assert_eq!(run.result.output.generated_token_ids, base);
+    assert_eq!(model.prefix_reuse_hits(), 0);
+    assert_eq!(model.prefix_reuse_misses(), 2);
+    assert_eq!(model.prefix_reuse_false_matches(), 2);
+
+    // Registered under 'a', requested under 'b': a different set.
+    let run = generate_with(&mut model, &full, scoped(Some('b')), 3);
+    assert_eq!(run.result.output.generated_token_ids, under_b);
+    assert_eq!(model.prefix_reuse_hits(), 0);
+    assert_eq!(model.prefix_reuse_misses(), 3);
+    assert_eq!(model.prefix_reuse_false_matches(), 3);
+
+    // The registration under 'a' still serves its own set.
+    let run = generate_with(&mut model, &full, scoped(Some('a')), 3);
+    assert_eq!(run.result.output.generated_token_ids, under_a);
+    assert_eq!(model.prefix_reuse_hits(), 1);
+    assert_eq!(model.prefix_reuse_false_matches(), 3);
+}
+
+#[test]
+fn the_step_path_serves_an_adapter_set_and_keeps_its_kv_identity() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let expected = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy().with_adapter_set(adapter('a')),
+        2,
+    )
+    .result
+    .output
+    .generated_token_ids;
+    let run = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy()
+            .with_prefix_scope(SCOPE)
+            .with_adapter_set(adapter('a')),
+        2,
+    );
+    assert_eq!(run.result.output.generated_token_ids, expected);
 
     // The plain loop computes its K/V under the request's adapter set.
     let prepared = model

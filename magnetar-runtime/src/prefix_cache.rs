@@ -1260,4 +1260,6 @@ fn validate_prefix_cache_identity(value: &str) -> Result<(), PrefixCacheError> {
 }
 
 #[cfg(test)]
+mod lookup_model;
+#[cfg(test)]
 mod tests;
