@@ -131,12 +131,16 @@ it is consumed by the qualification bench only.
 
 ## B. Quantization and KV formats
 
-**B1 KV default.** `f32` stays the default until a real-checkpoint campaign passes. The
-first format promoted is **`q8_0` for K and V** (3.8 times the capacity of f32, with the
-smallest measured error among the compressed formats). `bf16` is the fallback on any
-profile where `q8_0` fails the gates. `q2_0` is never a default. *Why:* on constrained
-memory the capacity gain is what raises batch size and context, and `q8_0` keeps greedy
-output on the synthetic fixtures.
+**B1 KV default.** `f32` stays the default until a real-checkpoint campaign passes.
+*Revised after the synthetic-fixture measurement above.* The promotion order is now:
+**`bf16` first** (the only format that meets the default gate on the fixture, 0.37 %),
+then **`q8_0` for K and V** as the capacity candidate (3.8 times the capacity of f32).
+`q8_0` becomes a default only on a profile where the real-checkpoint campaign shows
+identical greedy tokens on 128 tokens and a perplexity change of at most 0.5 %; until
+then it is an opt-in at the 2 % bound. `q2_0` is never a default. *Why:* on constrained
+memory the capacity gain is what raises batch size and context, but the fixture shows
+`q8_0` does not keep greedy output, and a quality regression is worse than a smaller
+batch. The original wording (`q8_0` first, `bf16` as fallback) is superseded.
 
 **B2 K and V defaults.** Independent. K and V both start at `q8_0`. `q4_0` for V is the
 first opt-in extension, because V tolerates more error than K. `q4_0` for K is never
@@ -273,6 +277,47 @@ segment before the first prefill, so that a request is refused before the first 
 This is a Magnetar-only task and it matters most on constrained memory.
 
 **H2 Coverage index.** Not a decision. It follows the implementation gates.
+
+## I. Decisions taken on the open questions (second pass)
+
+**I1 `EosOutputPolicy::Exclude`.** Honour the documented default. Today the generation loop
+(`run_generation_loop`, `finish_reason`) stops on an EOS token but leaves it in the generated
+token list, so `Include` and `Exclude` give the same output while the default says
+`Exclude`. Decision: `Exclude` removes the trailing EOS token from the returned token ids,
+the text and the stream events; the EOS token is still committed to the KV (it is part of
+the sequence) and still sets `FinishReason::EosToken`. `Include` keeps today's output. The
+step path (`reuse.rs`) and the loop must stay identical, so the change is made in one shared
+place and covered by a test on both. It changes default output by one trailing token, so it
+lands as its own change with its own test, after the current wave has merged, never mixed
+with a refactor. *Why:* a client reading text does not want the end-of-sequence marker, and
+a policy that is declared but ignored is a defect.
+
+**I2 The 90 % free-memory rule (H1).** Accepted, stricter than the task wording on purpose.
+On constrained infrastructure the failure to avoid is an out-of-memory in the middle of a
+request, and the 10 % reserve absorbs allocator fragmentation and the activation peak that
+the estimate misses. The ratio is a named constant, not a literal, so a profile can tighten
+or relax it after a measurement. No code change is needed beyond keeping it a constant.
+
+**I3 `signature_material`.** No format change. The field is a `KernelBlobDigest` (algorithm
+plus value): it names the detached signature blob by content digest, it does not embed the
+signature. An Ed25519 signature (64 bytes) lives in that blob and is verified by the
+`kernel_execution_trust` verifier over `signed_digest`. The 32-byte worry came from reading
+the field as the signature itself. Consequence: the verifier must resolve the blob by digest
+and refuse when it is missing, wrong-sized or fails verification (fail closed, D1).
+
+**I4 QoS profiles (serve-continuous-batches-with-qos 5.1).** Two profiles, expressed in
+planning steps first and in wall-clock time only once measured on real hardware:
+- `interactive` (default for sessions that stream): highest priority class, prefill split
+  into chunks so that a decoding session emits one token per step beside a long prefill,
+  and a time-to-first-token target counted in steps (`ceil(prompt / chunk)` plus queueing).
+- `batch` (sessions that do not stream): lower priority class, larger chunks, may be
+  deferred under memory pressure, and never starves: priority aging raises it after a
+  bounded number of steps.
+Both profiles share the same admission rule: a session is admitted only if its full KV fits
+the budget (no partial KV is published), and an unsegmentable prompt is never prefilled in
+part. Wall-clock TTFT/TPOT targets are not set here: they need a measured campaign
+(task 6.4) and stay a qualification criterion, not a number. The default profile is
+`interactive`, so existing behaviour does not change.
 
 ## What this unblocks
 

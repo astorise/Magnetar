@@ -12,9 +12,9 @@
 
 ## 3. E02 Fair chunked prefill
 
-- [ ] 3.1 Implement E02: The scheduler SHALL split supported long prefills by token/time budgets while preserving absolute positions and fair access for active decode work.
-- [ ] 3.2 Add the positive conformance case: when long prompts arrive during decode traffic, verify bounded prefill chunks produce the reference logits and report TTFT/TPOT fairness.
-- [ ] 3.3 Add the failure/isolation case: when a chunk would exceed memory or the model does not support segmentation, verify admission defers or explicitly rejects chunking without publishing partial invalid KV.
+- [x] 3.1 Implement E02: The scheduler SHALL split supported long prefills by token/time budgets while preserving absolute positions and fair access for active decode work.
+- [x] 3.2 Add the positive conformance case: when long prompts arrive during decode traffic, verify bounded prefill chunks produce the reference logits and report TTFT/TPOT fairness.
+- [x] 3.3 Add the failure/isolation case: when a chunk would exceed memory or the model does not support segmentation, verify admission defers or explicitly rejects chunking without publishing partial invalid KV.
 
 ## 4. E05 Local cost aware request routing
 
@@ -48,8 +48,16 @@ Wired: `ServingSessionSpec` (`first_native_runtime/session_steps.rs`) carries ea
 
 Evidence, on Reference CPU with the registered Qwen fixture: `serving_sessions_select_and_stop_like_the_loop_under_their_own_settings`, `serving_eos_output_policy_matches_the_loop_under_either_policy`, `serving_refuses_the_settings_it_does_not_carry`. Mutation checks: removing the loop's stop check, and delivering EOS as an ordinary token, each fail these tests. Dropping the loop's prefix credit fails `serving_prefix_reuse_matches_the_loop_and_counts_bound_rows`.
 
+## Implementation status (stop tokens, chunked-prefill fairness, admission)
+
+Serving now carries stop token ids (`validate_serving_spec` refuses only stop patterns, stop text sequences and prepared sequences). A stop token is delivered and then the session stops, as the EOS token is. Evidence: `serving_stop_tokens_match_the_loop_and_leave_other_sessions_alone`. Mutation: removing `StopToken` from the stop branch of `StepServingExecutor::emit` fails it.
+
+Chunked prefill on the production model: `chunked_prefill_beside_decode_keeps_reference_tokens_and_step_fairness` checks that both sessions serve the loop's tokens, that the long prompt takes `ceil(len / chunk)` plan steps to its first token, and that the decoding session emits one token per step from its first token on. `ServedOnModel::metrics` now reports each session's step-count metrics. Mutation: removing the loop's per-step chunk cap in `plan_step` fails it. Ticked 3.1 to 3.3 with these caveats:
+- 3.2: TTFT and TPOT are measured in plan steps, not wall-clock time. Wall-clock fairness on real hardware belongs to 6.4.
+- 3.3: `admission_defers_without_partial_kv_for_memory_and_unsegmentable_prompts` checks that a session over the KV budget waits with nothing committed, and that an unsegmentable prompt is never prefilled in part. Mutations: removing the KV admission check, and planning a partial chunk for an unsegmentable prompt, each fail it. Submission-time rejection was already covered by `submit_rejects_invalid_requests_without_changing_state`.
+
 Not ticked, with reasons:
-- 2.1: stop tokens, stop sequences and wall-clock `max_generation_millis` are not carried by serving requests, and this is not the default service path (`A05` is not wired).
-- 3.1, 3.2: chunked-prefill fairness and TTFT/TPOT are not measured.
-- 4.x, 5.x: routing (`serving_routing.rs`) is not wired, and QoS budgets are not measured.
+- 2.1: stop text sequences, prepared stop sequences and wall-clock `max_generation_millis` are still not carried by serving requests. The serving path is opt-in (`serve_on_production_model_with`), not the default service path (`A05` is not wired).
+- 4.1: `serving_routing.rs` is not wired. The production path holds one Model Instance, so there is no candidate set to route among. 4.2 and 4.3 remain ticked on the contract tests.
+- 5.1: no QoS profile is defined in `docs/owner-decisions.md`, and the task requires "profile-defined" policy. The loop enforces the budgets of its `ServingPolicy` (priority with aging, deadlines, backpressure, cancellation, KV budget), but there is no profile to enforce against.
 - 6.x: qualification, real hardware and rollout were not run.

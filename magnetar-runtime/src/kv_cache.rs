@@ -1134,7 +1134,8 @@ impl KvCacheManager {
     }
 
     pub fn invalidate(&mut self, id: &KvCacheId) -> Result<(), KvCacheError> {
-        self.cache_mut(id)?.lifecycle = KvCacheLifecycleState::Invalid;
+        self.cache_mut(id)?
+            .transition_to(KvCacheLifecycleState::Invalid)?;
         self.observe(
             KvCacheObservationKind::Invalidated,
             Some(id.clone()),
@@ -1362,6 +1363,13 @@ impl KvCacheManager {
         id: &KvCacheId,
     ) -> Result<KvReadFence, KvCacheError> {
         self.authorize(tenant, id)?;
+        // An invalidated or failed cache hands out no new reads.
+        if matches!(
+            self.cache(id)?.lifecycle,
+            KvCacheLifecycleState::Invalid | KvCacheLifecycleState::Failed
+        ) {
+            return Err(KvCacheError::CacheInvalid);
+        }
         let fence = self.pages.begin_read(id).map_err(pool_error)?;
         self.fence_owners
             .insert(fence.completion_token(), tenant.clone());

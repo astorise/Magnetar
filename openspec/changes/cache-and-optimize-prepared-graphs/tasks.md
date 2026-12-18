@@ -6,7 +6,7 @@
 
 ## 2. C02 Revalidated prepared plan cache
 
-- [ ] 2.1 Implement C02: Prepared plans SHALL be cached with graph, shape, dtype, layout, model, Provider, Device and version fingerprints, bounded storage and validation at every reuse.
+- [x] 2.1 Implement C02: Prepared plans SHALL be cached with graph, shape, dtype, layout, model, Provider, Device and version fingerprints, bounded storage and validation at every reuse.
 - [ ] 2.2 Add the positive conformance case: when a compatible request reuses a cached plan, verify the plan is reused only after its resources, trust generation and capacity assumptions are checked.
 - [x] 2.3 Add the failure/isolation case: when a model, driver, allocation generation or resource lifetime changes, verify the entry is invalidated and preparation or a validated fallback occurs before submission.
 
@@ -28,10 +28,11 @@
 
 ## Implementation status (this container)
 
-Ticked tasks (2.3, 3.2, 3.3) are implemented and verified by unit tests in `magnetar-graph` and `magnetar-runtime`. 2.3 is exercised with simulated model, registry, binding-generation and lifetime changes, not real Device or driver events. Still open, with reasons:
+Ticked tasks (2.1, 2.3, 3.2, 3.3) are implemented and verified by unit tests in `magnetar-graph` and `magnetar-runtime`. 2.1 and 2.3 are exercised with simulated model, registry, binding-generation and lifetime changes, not real Device or driver events.
 
+- 2.1: the key covers the graph content (operators, attributes, descriptors: shape, dtype, layout), prompt length, Model Instance and mutation version, Provider, the Devices of the Provider with their availability (`provider_device_states`) and the Kernel Registry revision. One plan generation is kept per graph set, and the graph cache is bounded. Test `cached_plans_are_keyed_by_the_device_states_they_were_prepared_for` fails when the Device states are left out of the key.
+- 2.2 stays open. Reuse now re-checks the cached bindings against the registry (Prepared Kernel, generation, Provider, Device) and re-runs each plan's guards against the live state (`live_first_native_plan_context`: Provider and Device readiness, and the runtime's memory pressure not Saturated). The capacity part is a pressure level, not a MemoryManager admission for the request's allocations, and no test drives the runtime to Saturated. Dispatch-time guards (`first_native_plan_context` in `dispatch.rs`) still assume ready. The owner-side memory budget is also open (task 1.2).
 - 1.1, 1.2, 1.3: reconciliation, owner-side thresholds and WIT review. No WIT change was made; the profile is the one recorded in design.md.
-- 2.1: the key covers the graph content (operators, attributes, descriptors: shape, dtype, layout), prompt length, Model Instance and mutation version, Provider and registry revision. Device is checked per binding on reuse but is not part of the key.
-- 2.2: reuse is checked against the registry bindings (Prepared Kernel, generation, Provider, Device). Trust generation and capacity (MemoryManager admission) are not re-checked on reuse.
-- 3.1: constant folding and dead computation removal exist as validated passes, but the production pipeline runs only the fusion passes. Component graphs have no constant-producing Operator, and dead removal needs roots the production path does not supply. Constant folding is not wired in.
+- 3.1 stays open. The validated graph pipeline (`ComponentGraphCache::run_graph_passes`, `graph_passes::optimize_graph`) runs after the fusions when `MAGNETAR_GRAPH_PASSES=1` (off by default). Its roots are every edge no node reads, because a Component graph declares no outputs. A node is therefore never dead by that rule, and on the Qwen fixture the pass removes nothing and folds nothing. Constant folding has no production source: no Component graph contains a constant-producing Operator. Type and layout propagation checks are not implemented. A candidate the gate rejects keeps its graph and is counted in `rejected_rewrites`, which is test-only until the model-level API exposes it. Test `the_graph_passes_publish_the_fixture_graphs_unchanged` checks the enabled path against the disabled one. It does not check token identity by running generation.
+- 3.2, 3.3: the fusion passes and the validation gate keep their outputs and KV writes (`graph_passes::publish_rewrite`). A rejected fusion is counted (`publish_or_keep`, test `a_rejected_rewrite_keeps_its_graph_and_is_counted`).
 - 4.1 to 4.7: need the affected extension repositories, the other workspaces, the conformance harness, license/SBOM review, multi-platform runs and real-checkpoint campaigns on real hardware. None was available here.

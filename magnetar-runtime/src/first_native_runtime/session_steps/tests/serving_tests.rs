@@ -328,6 +328,125 @@ fn serving_eos_output_policy_matches_the_loop_under_either_policy() {
     }
 }
 
+/// A stop token ends a served session exactly where the loop ends it, with the
+/// tokens the loop returns, and leaves a session without one to run its budget.
+#[test]
+fn serving_stop_tokens_match_the_loop_and_leave_other_sessions_alone() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let other = prompt_tokens(&mut model, "hey you");
+    let max_new = 4;
+    let full = loop_tokens_under(
+        &mut model,
+        &prompt,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    assert_eq!(full.len(), max_new, "reference stopped early");
+    let stop = StopConditions {
+        stop_token_ids: vec![full[2]],
+        ..StopConditions::default()
+    };
+    let expected = loop_tokens_under(
+        &mut model,
+        &prompt,
+        max_new,
+        GenerationParameters::greedy(),
+        stop.clone(),
+    );
+    assert_eq!(
+        expected.last(),
+        Some(&full[2]),
+        "the loop must end on the stop token"
+    );
+
+    let other_expected = loop_tokens_under(
+        &mut model,
+        &other,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    let mut with_stop = spec_for(1, &prompt, max_new, None);
+    with_stop.stop = stop;
+    let without = spec_for(2, &other, max_new, None);
+    let served =
+        serve_on_production_model_with(&mut model, prefix_serving_policy(), &[with_stop, without])
+            .expect("serving succeeds");
+    assert_eq!(served.tokens[&ServingSessionId::new(1)], expected);
+    assert_eq!(served.tokens[&ServingSessionId::new(2)], other_expected);
+    assert_eq!(
+        served.outcomes[&ServingSessionId::new(1)],
+        SessionOutcome::Stopped
+    );
+    assert_eq!(
+        served.outcomes[&ServingSessionId::new(2)],
+        SessionOutcome::Completed
+    );
+}
+
+/// A long prompt prefilled in chunks beside a decoding session: both serve the
+/// loop's tokens, the long prompt takes its chunk count of steps to its first
+/// token, and the short session is neither delayed by it nor starved: it
+/// emits one token per step from its first token on. Measured in plan steps.
+#[test]
+fn chunked_prefill_beside_decode_keeps_reference_tokens_and_step_fairness() {
+    let mut model = loaded_model();
+    let short = prompt_tokens(&mut model, "hey you");
+    let long = prompt_tokens(&mut model, "abcdefghabcdefgh");
+    let policy = prefix_serving_policy();
+    let chunk = policy.max_prefill_chunk_tokens;
+    assert!(
+        long.len() > 4 * chunk,
+        "the long prompt must span several chunks"
+    );
+    let max_new = 6;
+    let short_expected = loop_tokens_under(
+        &mut model,
+        &short,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    let long_expected = loop_tokens_under(
+        &mut model,
+        &long,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    let specs = [
+        spec_for(1, &short, max_new, None),
+        spec_for(2, &long, max_new, None),
+    ];
+    let served =
+        serve_on_production_model_with(&mut model, policy, &specs).expect("serving succeeds");
+    assert_eq!(served.tokens[&ServingSessionId::new(1)], short_expected);
+    assert_eq!(served.tokens[&ServingSessionId::new(2)], long_expected);
+
+    let short_metrics = served.metrics[&ServingSessionId::new(1)];
+    let long_metrics = served.metrics[&ServingSessionId::new(2)];
+    let prefill_steps = |metrics: SessionMetrics, prompt: &[TokenId]| {
+        metrics.first_token_at.expect("a first token") - metrics.admitted_at.expect("admitted") + 1
+            == prompt.len().div_ceil(chunk) as u64
+    };
+    assert!(
+        prefill_steps(long_metrics, &long),
+        "the long prompt must take ceil(len / chunk) steps to its first token: {long_metrics:?}"
+    );
+    assert!(
+        prefill_steps(short_metrics, &short),
+        "the short prompt must not wait for the long one: {short_metrics:?}"
+    );
+    assert_eq!(
+        short_metrics.finished_at.expect("finished") - short_metrics.first_token_at.expect("first")
+            + 1,
+        max_new as u64,
+        "the decoding session emits one token per step from its first token on"
+    );
+}
+
 /// Settings the serving path does not carry are refused before any session
 /// runs, each naming its setting.
 #[test]
@@ -354,10 +473,10 @@ fn serving_refuses_the_settings_it_does_not_carry() {
         ServingError::InvalidRequest { .. }
     ));
 
-    let mut stop_token = spec_for(4, &prompt, 2, None);
-    stop_token.stop.stop_token_ids = vec![5];
+    let mut stop_sequence = spec_for(4, &prompt, 2, None);
+    stop_sequence.stop.stop_text_sequences = vec!["zz".into()];
     assert!(matches!(
-        refused(stop_token),
+        refused(stop_sequence),
         ServingError::InvalidRequest { .. }
     ));
 

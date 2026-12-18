@@ -58,7 +58,10 @@ use std::{
     collections::{BTreeMap, VecDeque},
     error::Error,
     fmt,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// Index of one fixed-size physical page inside a [`KvPagePool`].
@@ -165,6 +168,9 @@ pub struct KvPoolStats {
 /// pages it pins can be recycled.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KvReadFence {
+    /// Identity of the pool that issued the fence. Fence tokens are numbered
+    /// per pool, so a token alone does not identify a fence.
+    pool: u64,
     token: CompletionTokenId,
     sequence: KvCacheId,
     token_count: u32,
@@ -327,8 +333,12 @@ impl AppendPlan {
     }
 }
 
+/// Source of [`KvReadFence`] pool identities.
+static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct KvPagePool {
+    id: u64,
     config: KvPagePoolConfig,
     has_rows: bool,
     alloc: PageAllocator,
@@ -367,6 +377,7 @@ impl KvPagePool {
 
     fn with_storage(config: KvPagePoolConfig, has_rows: bool, data: Vec<f32>) -> Self {
         Self {
+            id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
             config,
             has_rows,
             alloc: PageAllocator::new(config.page_size_tokens),
@@ -632,6 +643,7 @@ impl KvPagePool {
         }
         self.fences.insert(token, pages);
         Ok(KvReadFence {
+            pool: self.id,
             token,
             sequence: id.clone(),
             token_count,
@@ -643,10 +655,7 @@ impl KvPagePool {
         if !self.has_rows {
             return Err(KvPagePoolError::NoRowStorage);
         }
-        let pages = self
-            .fences
-            .get(&fence.token)
-            .ok_or(KvPagePoolError::FenceNotFound)?;
+        let pages = self.fence_pages(fence)?;
         if position >= fence.token_count {
             return Err(KvPagePoolError::PositionOutOfRange);
         }
@@ -659,6 +668,7 @@ impl KvPagePool {
 
     /// Ends a read. Pages it was the last holder of return to the free list.
     pub fn complete_read(&mut self, fence: KvReadFence) -> Result<(), KvPagePoolError> {
+        self.fence_pages(&fence)?;
         let pages = self
             .fences
             .remove(&fence.token)
@@ -948,6 +958,20 @@ impl KvPagePool {
                 pending_recycle,
             })
         }
+    }
+
+    /// The pages a fence pins. A fence issued by another pool is refused even
+    /// when its token matches an open fence here.
+    fn fence_pages(
+        &self,
+        fence: &KvReadFence,
+    ) -> Result<&Arc<Vec<KvPhysicalPage>>, KvPagePoolError> {
+        if fence.pool != self.id {
+            return Err(KvPagePoolError::FenceNotFound);
+        }
+        self.fences
+            .get(&fence.token)
+            .ok_or(KvPagePoolError::FenceNotFound)
     }
 
     fn sequence(&self, id: &KvCacheId) -> Result<&PoolSequence, KvPagePoolError> {

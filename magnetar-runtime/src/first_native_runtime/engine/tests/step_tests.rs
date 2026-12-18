@@ -1,6 +1,7 @@
 //! Unit tests: decode steps, replay, cached plans and KV history.
 
 use super::*;
+use crate::{Device, DeviceMetadata, DeviceType};
 
 #[test]
 fn kv_steps_require_the_committed_generated_token_history() {
@@ -839,4 +840,364 @@ fn kv_commit_refused_by_model_quota_keeps_pending_state_and_retries_after_reserv
     engine
         .release_request_state(&mut runtime, &request)
         .unwrap();
+}
+
+/// C02: the Devices of the Provider are part of a plan's cache key. Plans
+/// cached without them (a key that does not name the live Device states)
+/// are not reused: they are prepared again before anything runs with them.
+#[test]
+fn cached_plans_are_keyed_by_the_device_states_they_were_prepared_for() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = build_runtime_with_model_execution_engine(&fixture);
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graphs = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    let live = provider_device_states(&runtime, &provider);
+    assert!(
+        !live.is_empty(),
+        "the Reference CPU Provider exposes a Device"
+    );
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    {
+        let mut slot = graphs.plans.lock().unwrap();
+        let (key, _) = slot.as_mut().expect("plans were cached");
+        assert_eq!(key.devices, live);
+        key.devices.clear();
+    }
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
+}
+
+/// C02: a cached plan is reused only while its guards still pass against
+/// the live Provider, Device and memory state. A plan whose guard no longer
+/// holds is dropped and prepared again before anything is submitted.
+#[test]
+fn cached_plans_are_rechecked_against_their_guards_on_every_reuse() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = build_runtime_with_model_execution_engine(&fixture);
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graphs = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (1, 0));
+    {
+        // The request's two tokens are a total no guard allows any more.
+        let mut slot = graphs.plans.lock().unwrap();
+        let (_, plans) = slot.as_mut().expect("plans were cached");
+        plans.prefill.add_guard(PlanGuard::TotalTokens { max: 0 });
+    }
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
+}
+
+/// The live guard context reads the Provider's Devices and the runtime's
+/// memory instead of assuming them ready: a fresh runtime's Reference CPU
+/// Device accepts new work and its memory is not saturated.
+#[test]
+fn the_live_plan_context_reads_the_device_and_memory_state() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let runtime = build_runtime_with_model_execution_engine(&fixture);
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    let devices: Vec<DeviceId> = provider_device_states(&runtime, &provider)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let context = live_first_native_plan_context(
+        &runtime,
+        &provider,
+        &devices,
+        PreparedExecutionPhase::Decode,
+        1,
+    );
+    assert!(context.provider_ready && context.device_ready);
+    assert!(context.memory_feasible);
+}
+
+/// C03 (3.1): the graph gate rejects a candidate that drops a node touching
+/// KV state. The graph is kept as it was, the fusion counts as nothing, and
+/// the rejection is counted.
+#[test]
+fn a_rejected_rewrite_keeps_its_graph_and_is_counted() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let graph = first_native_component_graphs_for_prompt(&fixture, 2)
+        .expect("component graphs build")
+        .prefill;
+    let kv_edges: BTreeSet<_> = graph
+        .edges
+        .iter()
+        .filter(|(_, edge)| edge.kv_cache.is_some())
+        .map(|(id, _)| id.clone())
+        .collect();
+    let kv_write = graph
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.inputs
+                .iter()
+                .chain(&node.outputs)
+                .any(|edge| kv_edges.contains(edge))
+        })
+        .map(|(id, _)| id.clone())
+        .expect("the prefill graph reads or writes its KV cache");
+    let mut dropped = graph.clone();
+    dropped.nodes.remove(&kv_write);
+    let catalog = crate::shared_initial_operator_catalog();
+    let rejected = std::sync::atomic::AtomicU64::new(0);
+    let (kept, fused) = publish_or_keep(&graph, dropped, 3, catalog, &rejected);
+    assert!(kept == graph && fused == 0);
+    assert_eq!(rejected.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let (published, fused) = publish_or_keep(&graph, graph.clone(), 3, catalog, &rejected);
+    assert!(published == graph && fused == 3);
+    assert_eq!(rejected.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+/// C03 (3.1): the validated graph passes are off unless enabled. Enabled,
+/// they publish the fixture's graphs unchanged: no rejection, no node
+/// removed, so the graphs and their tokens are the ones of the disabled
+/// path.
+#[test]
+fn the_graph_passes_publish_the_fixture_graphs_unchanged() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let runtime = build_runtime_with_model_execution_engine(&fixture);
+    let graphs =
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build");
+    let cache = ComponentGraphCache::default();
+    let disabled = cache.optimize(&runtime, FirstNativeComponentGraphs::clone(&graphs));
+    cache.set_graph_passes(true);
+    let enabled = cache.optimize(&runtime, FirstNativeComponentGraphs::clone(&graphs));
+    assert!(disabled.prefill == enabled.prefill && disabled.decode == enabled.decode);
+    assert_eq!(
+        (enabled.prefill_node_count, enabled.decode_node_count),
+        (graphs.prefill_node_count, graphs.decode_node_count)
+    );
+    assert_eq!(cache.rejected_rewrites(), 0);
+}
+
+/// A Device next to the Reference CPU one, whose availability the test sets.
+struct SwitchableDevice {
+    metadata: DeviceMetadata,
+    availability: Mutex<DeviceAvailability>,
+}
+
+impl SwitchableDevice {
+    fn set(&self, state: DeviceAvailability) {
+        *self.availability.lock().unwrap() = state;
+    }
+}
+
+impl Device for SwitchableDevice {
+    fn metadata(&self) -> &DeviceMetadata {
+        &self.metadata
+    }
+    fn availability(&self) -> DeviceAvailability {
+        *self.availability.lock().unwrap()
+    }
+}
+
+/// Reference CPU, exposing one more Device of its own that the plans do not
+/// use unless the test binds them to it.
+struct TwoDeviceProvider {
+    inner: ReferenceCpuProvider,
+    extra: Arc<SwitchableDevice>,
+}
+
+impl Provider for TwoDeviceProvider {
+    fn metadata(&self) -> ProviderMetadata {
+        self.inner.metadata()
+    }
+    fn register(&self, registry: &mut ProviderRegistry) -> Result<(), ProviderError> {
+        self.inner.register(registry)
+    }
+    fn health(&self) -> ProviderHealth {
+        self.inner.health()
+    }
+    fn devices(&self) -> Vec<Arc<dyn Device>> {
+        let mut devices = self.inner.devices();
+        devices.push(self.extra.clone());
+        devices
+    }
+    fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
+        self.inner.kernel_advertisements()
+    }
+    fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
+        self.inner.execution_api()
+    }
+}
+
+fn extra_device(state: DeviceAvailability) -> Arc<SwitchableDevice> {
+    Arc::new(SwitchableDevice {
+        metadata: DeviceMetadata::new(
+            DeviceId::new("reference-cpu:extra"),
+            "Extra device",
+            DeviceType::Cpu,
+            REFERENCE_CPU_PROVIDER_NAME,
+        ),
+        availability: Mutex::new(state),
+    })
+}
+
+fn two_device_runtime(fixture: &E2eFixture, extra: Arc<SwitchableDevice>) -> Runtime {
+    let provider = Arc::new(TwoDeviceProvider {
+        inner: ReferenceCpuProvider::new(),
+        extra,
+    });
+    build_runtime_with_model_execution_engine_and_provider(fixture, provider).unwrap()
+}
+
+/// A Device the plans do not use, unavailable or saturated, cannot refuse
+/// plans that run entirely on the healthy Device of their Provider.
+#[test]
+fn a_device_the_plans_do_not_use_cannot_refuse_them() {
+    for state in [
+        DeviceAvailability::Unavailable,
+        DeviceAvailability::Saturated,
+    ] {
+        let fixture = e2e_fixture().expect("fixture builds");
+        let extra = extra_device(state);
+        let extra_id = extra.metadata.id.clone();
+        let mut runtime = two_device_runtime(&fixture, extra);
+        let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+        let graphs = CachedGraphs::new(
+            first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+        );
+        let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+        assert_eq!(provider_device_states(&runtime, &provider).len(), 2);
+        let plans = graphs
+            .prepared_plans(&runtime, &instance, 2, &provider)
+            .expect("plans bound to a healthy Device are prepared");
+        for plan in [&plans.prefill, &plans.decode] {
+            assert!(
+                plan.node_bindings
+                    .iter()
+                    .any(|binding| binding.device.is_some())
+            );
+            assert!(!plan.node_bindings.iter().any(|binding| matches!(
+                &binding.device,
+                Some(device) if device.id() == &extra_id
+            )));
+        }
+    }
+}
+
+/// A plan bound to a Device that stops accepting work is refused: the
+/// Device-level guard reads the Devices the plan names.
+#[test]
+fn a_plan_bound_to_an_unavailable_device_is_refused() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let extra = extra_device(DeviceAvailability::Available);
+    let mut runtime = two_device_runtime(&fixture, extra.clone());
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graphs = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    let plans = graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    let mut plan = plans.prefill.clone();
+    for binding in &mut plan.node_bindings {
+        binding.device = Some(DeviceBinding::new(extra.metadata.id.clone()));
+    }
+    let devices = plan_device_ids(&plan);
+    assert_eq!(devices, vec![extra.metadata.id.clone()]);
+
+    let healthy = live_first_native_plan_context(
+        &runtime,
+        &provider,
+        &devices,
+        PreparedExecutionPhase::Prefill,
+        2,
+    );
+    assert!(healthy.device_ready && healthy.provider_ready);
+    extra.set(DeviceAvailability::Unavailable);
+    let context = live_first_native_plan_context(
+        &runtime,
+        &provider,
+        &devices,
+        PreparedExecutionPhase::Prefill,
+        2,
+    );
+    assert!(!context.device_ready && !context.provider_ready);
+    assert!(matches!(
+        plan.execute_ready_path(&context),
+        Err(PreparedExecutionPlanError::PlanNotReadyForExecution)
+    ));
+}
+
+/// A plan that names no Device has nothing whose availability is known, so
+/// no Device state refuses it.
+#[test]
+fn a_plan_naming_no_device_is_not_refused_by_device_states() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let extra = extra_device(DeviceAvailability::Unavailable);
+    let mut runtime = two_device_runtime(&fixture, extra);
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graphs = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    let plans = graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    let mut plan = plans.prefill.clone();
+    for binding in &mut plan.node_bindings {
+        binding.device = None;
+    }
+    let devices = plan_device_ids(&plan);
+    assert!(devices.is_empty());
+    let context = live_first_native_plan_context(
+        &runtime,
+        &provider,
+        &devices,
+        PreparedExecutionPhase::Prefill,
+        2,
+    );
+    assert!(context.device_ready && context.provider_ready);
+    plan.execute_ready_path(&context)
+        .expect("no named Device leaves nothing to refuse the plan");
+}
+
+/// The plan cache key keeps every Device of the Provider: a state change of
+/// an unused Device re-prepares the cached plans, which are then accepted.
+#[test]
+fn an_unused_device_change_re_prepares_the_cached_plans() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let extra = extra_device(DeviceAvailability::Available);
+    let mut runtime = two_device_runtime(&fixture, extra.clone());
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graphs = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    extra.set(DeviceAvailability::Unavailable);
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .expect("plans bound to the healthy Device are prepared again and accepted");
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
 }
