@@ -19,6 +19,66 @@ pub struct ServingSessionSpec {
     pub prompt: Vec<TokenId>,
     pub parameters: GenerationParameters,
     pub stop: StopConditions,
+    /// The wall-clock budget of the session, as `ProductionGenerationRequest`
+    /// carries it. It starts when the batch is served, and a session whose
+    /// budget has run out stops before it selects its next token, as the
+    /// generation loop does. `None` runs without a clock.
+    pub max_generation_millis: Option<u64>,
+}
+
+/// The clock `max_generation_millis` is read against: milliseconds since an
+/// origin the clock fixes, never decreasing. A closure returning milliseconds
+/// is a clock, so tests inject a deterministic one.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub trait ServingClock {
+    fn now_millis(&self) -> u64;
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl<F: Fn() -> u64> ServingClock for F {
+    fn now_millis(&self) -> u64 {
+        self()
+    }
+}
+
+/// The system clock: the monotonic clock the generation loop's own deadline
+/// reads (`std::time::Instant`), from the moment it is created.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[derive(Clone, Debug)]
+pub struct SystemServingClock {
+    origin: std::time::Instant,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl SystemServingClock {
+    pub fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl Default for SystemServingClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl ServingClock for SystemServingClock {
+    fn now_millis(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// A session's wall-clock budget: where it started on the clock, and how long
+/// it may run.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GenerationBudget {
+    started_at: u64,
+    max_millis: u64,
 }
 
 /// What a served batch did with shared prefixes
@@ -64,6 +124,11 @@ pub struct StepServingExecutor<'a> {
     waiting: BTreeMap<ServingSessionId, WaitingSession>,
     active: BTreeMap<ServingSessionId, ServingStepSession>,
     report: ServingPrefixReport,
+    clock: &'a dyn ServingClock,
+    /// Sessions with a wall-clock budget.
+    budgets: BTreeMap<ServingSessionId, GenerationBudget>,
+    /// Sessions whose budget ran out before their next token.
+    expired: BTreeSet<ServingSessionId>,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -78,41 +143,71 @@ pub(super) struct ServingStepSession {
 impl<'a> StepServingExecutor<'a> {
     /// `span_length` is the pass length every chunked prefill runs; a serving
     /// policy's largest prefill chunk is the natural choice. `boundary` is the
-    /// prefix the loop was credited with for a session, if any.
+    /// prefix the loop was credited with for a session, if any. Each session's
+    /// wall-clock budget starts now, on `clock`.
     pub fn new(
         model: &'a mut ProductionLoadedModel,
         span_length: u64,
         sessions: impl IntoIterator<Item = (ServingSessionSpec, Option<usize>)>,
+        clock: &'a dyn ServingClock,
     ) -> Self {
+        let started_at = clock.now_millis();
+        let mut budgets = BTreeMap::new();
+        let waiting = sessions
+            .into_iter()
+            .map(|(spec, boundary)| {
+                if let Some(max_millis) = spec.max_generation_millis {
+                    budgets.insert(
+                        spec.request.id,
+                        GenerationBudget {
+                            started_at,
+                            max_millis,
+                        },
+                    );
+                }
+                let key = spec
+                    .parameters
+                    .prefix_scope
+                    .as_deref()
+                    .map(|scope| sharing_key(scope, None));
+                (
+                    spec.request.id,
+                    WaitingSession {
+                        spec,
+                        key,
+                        boundary,
+                    },
+                )
+            })
+            .collect();
         Self {
             model,
             span_length,
-            waiting: sessions
-                .into_iter()
-                .map(|(spec, boundary)| {
-                    let key = spec
-                        .parameters
-                        .prefix_scope
-                        .as_deref()
-                        .map(|scope| sharing_key(scope, None));
-                    (
-                        spec.request.id,
-                        WaitingSession {
-                            spec,
-                            key,
-                            boundary,
-                        },
-                    )
-                })
-                .collect(),
+            waiting,
             active: BTreeMap::new(),
             report: ServingPrefixReport::default(),
+            clock,
+            budgets,
+            expired: BTreeSet::new(),
         }
+    }
+
+    /// Whether `id`'s wall-clock budget has run out: the generation loop's own
+    /// test (`elapsed >= deadline`), read on the injected clock.
+    fn budget_expired(&self, id: ServingSessionId) -> bool {
+        self.budgets.get(&id).is_some_and(|budget| {
+            self.clock.now_millis().saturating_sub(budget.started_at) >= budget.max_millis
+        })
     }
 
     /// The shared-prefix report so far.
     pub fn prefix_report(&self) -> ServingPrefixReport {
         self.report.clone()
+    }
+
+    /// The sessions whose wall-clock budget ran out before they finished.
+    pub fn expired_sessions(&self) -> BTreeSet<ServingSessionId> {
+        self.expired.clone()
     }
 
     /// Prefills the first `boundary` prompt rows of `step` in spans, for a
@@ -196,6 +291,16 @@ impl<'a> StepServingExecutor<'a> {
 
     /// Commits the greedy token of `logits` for `id` and reports it.
     pub(super) fn emit(&mut self, id: ServingSessionId, logits: &[f32]) -> StepOutcome {
+        // The loop checks its cancellation before it selects a token. A session
+        // whose budget has run out selects none: it is released now, and the
+        // tokens it delivered before stand.
+        if self.budget_expired(id) {
+            self.expired.insert(id);
+            if let Some(mut ended) = self.active.remove(&id) {
+                let _ = self.model.step_cancel(&mut ended.step);
+            }
+            return StepOutcome::Stop;
+        }
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} is not open"));
         };
@@ -214,10 +319,11 @@ impl<'a> StepServingExecutor<'a> {
             .output
             .withholds(reason);
         match reason {
-            // The loop stops on its EOS or stop token. Its output carries that
-            // token, unless the EOS output policy withholds an EOS token. The
-            // session's KV is released now: nothing more runs for it.
-            Some(FinishReason::EosToken | FinishReason::StopToken) => {
+            // The loop stops on its EOS, stop token or stop sequence. Its output
+            // carries that token (a stop sequence's tokens are all kept), unless
+            // the EOS output policy withholds an EOS token. The session's KV is
+            // released now: nothing more runs for it.
+            Some(FinishReason::EosToken | FinishReason::StopToken | FinishReason::StopSequence) => {
                 if let Some(mut ended) = self.active.remove(&id) {
                     let _ = self.model.step_cancel(&mut ended.step);
                 }
@@ -238,8 +344,8 @@ impl<'a> StepServingExecutor<'a> {
                 }
                 StepOutcome::Token(token)
             }
-            // Validation refuses stop tokens, stop sequences and cancellation
-            // for serving, so the loop cannot stop here for another reason.
+            // Cancellation is not requested on the serving path, and the budget
+            // is checked above, so the loop cannot stop here for another reason.
             Some(other) => {
                 StepOutcome::Failed(format!("the serving path does not stop on {other:?}"))
             }
@@ -321,6 +427,7 @@ pub fn serve_on_production_model(
             prompt: prompt.clone(),
             parameters: GenerationParameters::greedy(),
             stop: StopConditions::default(),
+            max_generation_millis: None,
         })
         .collect();
     serve_on_production_model_with(model, policy, &specs).map(|served| served.tokens)
@@ -353,30 +460,66 @@ pub(super) fn validate_serving_spec(spec: &ServingSessionSpec) -> Result<(), Ser
     if !spec.parameters.logits_processors.is_empty() {
         return refuse("serving sessions do not run logits processors");
     }
-    if !spec.stop.stop_token_patterns.is_empty()
-        || !spec.stop.stop_text_sequences.is_empty()
-        || !spec.stop.prepared_stop_sequences.is_empty()
-    {
-        return refuse("serving honors the EOS and stop-token conditions only");
-    }
     Ok(())
+}
+
+/// The stop conditions a served session runs under, as the generation loop
+/// prepares them: its text stop sequences are resolved against the model's
+/// tokenizer (overwriting any prepared form, as the loop does), and every stop
+/// token must lie in the tokenizer's range.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn prepared_stop_conditions(
+    model: &ProductionLoadedModel,
+    stop: &StopConditions,
+) -> Result<StopConditions, ServingError> {
+    let mut prepared = stop.clone();
+    prepared.prepared_stop_sequences = stop
+        .stop_text_sequences
+        .iter()
+        .map(|text| model.fixture.tokenizer.resolve_stop_sequence(text))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ServingError::InvalidRequest {
+            reason: "a session's stop text sequence does not tokenize",
+        })?;
+    prepared
+        .validate(model.fixture.tokenizer.metadata())
+        .map_err(|_| ServingError::InvalidRequest {
+            reason: "a session's stop token is outside the tokenizer range",
+        })?;
+    Ok(prepared)
 }
 
 /// Serves `sessions` through the continuous serving loop on `model`, each
 /// under its own generation parameters and stop conditions. Shared prefixes
 /// are used where a session's scope has a registered prefix of its prompt:
 /// the loop is credited with the prefix, and the executor binds its rows when
-/// the loop admits the session.
+/// the loop admits the session. Wall-clock budgets read the system clock.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub fn serve_on_production_model_with(
     model: &mut ProductionLoadedModel,
     policy: ServingPolicy,
     sessions: &[ServingSessionSpec],
 ) -> Result<ServedOnModel, ServingError> {
+    serve_on_production_model_with_clock(model, policy, sessions, &SystemServingClock::new())
+}
+
+/// [`serve_on_production_model_with`], reading each session's wall-clock
+/// budget (`max_generation_millis`) on `clock`. A budget that runs out stops
+/// the session before its next token, and its outcome is
+/// `Cancelled { DeadlineExpired }`, as the loop's own budget reports.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn serve_on_production_model_with_clock(
+    model: &mut ProductionLoadedModel,
+    policy: ServingPolicy,
+    sessions: &[ServingSessionSpec],
+    clock: &dyn ServingClock,
+) -> Result<ServedOnModel, ServingError> {
     let mut loop_state = ContinuousServingLoop::new(policy)?;
     let mut credited = Vec::with_capacity(sessions.len());
     for spec in sessions {
         validate_serving_spec(spec)?;
+        let mut spec = spec.clone();
+        spec.stop = prepared_stop_conditions(model, &spec.stop)?;
         // Only the request's own scope is looked up: adapters are refused above.
         let boundary = spec
             .parameters
@@ -388,20 +531,30 @@ pub fn serve_on_production_model_with(
             Some(boundary) => loop_state.submit_with_prefilled_prefix(spec.request, boundary)?,
             None => loop_state.submit(spec.request)?,
         }
-        credited.push((spec.clone(), boundary));
+        credited.push((spec, boundary));
     }
     let ids: Vec<ServingSessionId> = sessions.iter().map(|spec| spec.request.id).collect();
-    let mut executor =
-        StepServingExecutor::new(model, policy.max_prefill_chunk_tokens as u64, credited);
+    let mut executor = StepServingExecutor::new(
+        model,
+        policy.max_prefill_chunk_tokens as u64,
+        credited,
+        clock,
+    );
     let served = drive_to_completion(&mut loop_state, &mut executor, &ids);
     let prefix = executor.prefix_report();
+    let expired = executor.expired_sessions();
     executor.close();
     let outcomes: BTreeMap<ServingSessionId, SessionOutcome> = ids
         .iter()
         .filter_map(|id| {
-            loop_state
-                .outcome(*id)
-                .map(|outcome| (*id, outcome.clone()))
+            let outcome = if expired.contains(id) {
+                SessionOutcome::Cancelled {
+                    reason: crate::serving_loop::CancelReason::DeadlineExpired,
+                }
+            } else {
+                loop_state.outcome(*id)?.clone()
+            };
+            Some((*id, outcome))
         })
         .collect();
     let metrics: BTreeMap<ServingSessionId, SessionMetrics> = ids
