@@ -169,14 +169,18 @@ pub(crate) fn graph_content_fingerprint(graphs: &FirstNativeComponentGraphs) -> 
 }
 
 /// Whether every node binding of `plans` still names the Prepared Kernel
-/// the registry has active for it, at the same generation and Device. A
-/// binding without a Prepared Kernel has nothing to check.
+/// the registry has active for it, at the same generation and Device, and
+/// whose Kernel is not revoked (trust). A binding without a Prepared Kernel
+/// has nothing else to check.
 pub(crate) fn plan_bindings_current(
     registry: &KernelRegistry,
     plans: &FirstNativePreparedPlans,
 ) -> bool {
     [&plans.prefill, &plans.decode].into_iter().all(|plan| {
         plan.node_bindings.iter().all(|binding| {
+            if registry.is_kernel_revoked(&binding.kernel) {
+                return false;
+            }
             match (
                 &binding.prepared_kernel,
                 &binding.prepared_kernel_generation,
@@ -236,10 +240,39 @@ pub(crate) fn provider_device_states(
     states
 }
 
+/// Whether the runtime's memory admits the workspace `plan` declares on
+/// `provider`, now (`MemoryManager::admit`, no queueing). A plan declaring
+/// no workspace is admitted unless the runtime's memory is saturated.
+pub(crate) fn plan_workspace_admitted(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+    plan: &PreparedExecutionPlan,
+) -> bool {
+    let bytes = plan
+        .memory_requirements
+        .workspace_upper_bound_bytes
+        .unwrap_or(0);
+    let allocation = MemoryAllocationRequest::new(
+        MemoryAllocationClass::TemporaryWorkspace,
+        bytes,
+        MemoryPlacement::ProviderOwnedOpaque(provider.clone()),
+        MemoryAllocationOwner::Provider(provider.clone()),
+    );
+    matches!(
+        runtime.memory().admit(MemoryAdmissionRequest {
+            allocation,
+            pressure: runtime.memory().pressure_snapshot(),
+            queue_allowed: false,
+        }),
+        MemoryAdmissionDecision::Admit { .. }
+    )
+}
+
 /// Whether every plan of `plans` still passes its guards against the live
 /// state of the runtime (`live_first_native_plan_context`): readiness of the
-/// Devices each plan is bound to, and memory feasibility. Checked on a copy,
-/// so the cached plans record nothing.
+/// Devices each plan is bound to, and memory feasibility, and whether the
+/// memory admits each plan's declared workspace (`plan_workspace_admitted`).
+/// Checked on a copy, so the cached plans record nothing.
 fn plans_pass_live_guards(
     runtime: &Runtime,
     provider: &ProviderBinding,
@@ -268,6 +301,8 @@ fn plans_pass_live_guards(
                 1,
             ))
             .is_ok()
+        && plan_workspace_admitted(runtime, provider, &plans.prefill)
+        && plan_workspace_admitted(runtime, provider, &plans.decode)
 }
 
 impl CachedGraphs {

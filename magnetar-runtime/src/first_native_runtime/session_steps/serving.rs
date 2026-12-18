@@ -24,6 +24,12 @@ pub struct ServingSessionSpec {
     /// budget has run out stops before it selects its next token, as the
     /// generation loop does. `None` runs without a clock.
     pub max_generation_millis: Option<u64>,
+    /// Opt-in QoS profile for the batch this session is served in. `None`
+    /// serves the policy and the request exactly as given. When set, the batch
+    /// runs under the profile's policy (prefill chunk, and aging for `Batch`),
+    /// and the session's priority class is the profile's. Every session of one
+    /// batch must name the same profile, or none.
+    pub qos: Option<QosProfile>,
 }
 
 /// The clock `max_generation_millis` is read against: milliseconds since an
@@ -127,8 +133,6 @@ pub struct StepServingExecutor<'a> {
     clock: &'a dyn ServingClock,
     /// Sessions with a wall-clock budget.
     budgets: BTreeMap<ServingSessionId, GenerationBudget>,
-    /// Sessions whose budget ran out before their next token.
-    expired: BTreeSet<ServingSessionId>,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -188,7 +192,6 @@ impl<'a> StepServingExecutor<'a> {
             report: ServingPrefixReport::default(),
             clock,
             budgets,
-            expired: BTreeSet::new(),
         }
     }
 
@@ -203,11 +206,6 @@ impl<'a> StepServingExecutor<'a> {
     /// The shared-prefix report so far.
     pub fn prefix_report(&self) -> ServingPrefixReport {
         self.report.clone()
-    }
-
-    /// The sessions whose wall-clock budget ran out before they finished.
-    pub fn expired_sessions(&self) -> BTreeSet<ServingSessionId> {
-        self.expired.clone()
     }
 
     /// Prefills the first `boundary` prompt rows of `step` in spans, for a
@@ -293,13 +291,12 @@ impl<'a> StepServingExecutor<'a> {
     pub(super) fn emit(&mut self, id: ServingSessionId, logits: &[f32]) -> StepOutcome {
         // The loop checks its cancellation before it selects a token. A session
         // whose budget has run out selects none: it is released now, and the
-        // tokens it delivered before stand.
+        // tokens it delivered before stand. The loop records the cancellation.
         if self.budget_expired(id) {
-            self.expired.insert(id);
             if let Some(mut ended) = self.active.remove(&id) {
                 let _ = self.model.step_cancel(&mut ended.step);
             }
-            return StepOutcome::Stop;
+            return StepOutcome::Cancel(CancelReason::DeadlineExpired);
         }
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} is not open"));
@@ -428,6 +425,7 @@ pub fn serve_on_production_model(
             parameters: GenerationParameters::greedy(),
             stop: StopConditions::default(),
             max_generation_millis: None,
+            qos: None,
         })
         .collect();
     serve_on_production_model_with(model, policy, &specs).map(|served| served.tokens)
@@ -489,6 +487,22 @@ fn prepared_stop_conditions(
     Ok(prepared)
 }
 
+/// The QoS profile a batch is served under: `None` when no session names one,
+/// the shared profile when every session names the same one, and an explicit
+/// refusal when the sessions disagree.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn batch_qos(sessions: &[ServingSessionSpec]) -> Result<Option<QosProfile>, ServingError> {
+    let Some(first) = sessions.first() else {
+        return Ok(None);
+    };
+    if sessions.iter().any(|spec| spec.qos != first.qos) {
+        return Err(ServingError::InvalidRequest {
+            reason: "sessions of one batch must name the same QoS profile, or none",
+        });
+    }
+    Ok(first.qos)
+}
+
 /// Serves `sessions` through the continuous serving loop on `model`, each
 /// under its own generation parameters and stop conditions. Shared prefixes
 /// are used where a session's scope has a registered prefix of its prompt:
@@ -514,11 +528,19 @@ pub fn serve_on_production_model_with_clock(
     sessions: &[ServingSessionSpec],
     clock: &dyn ServingClock,
 ) -> Result<ServedOnModel, ServingError> {
+    let qos = batch_qos(sessions)?;
+    let policy = match qos {
+        Some(profile) => profile.policy(policy),
+        None => policy,
+    };
     let mut loop_state = ContinuousServingLoop::new(policy)?;
     let mut credited = Vec::with_capacity(sessions.len());
     for spec in sessions {
         validate_serving_spec(spec)?;
         let mut spec = spec.clone();
+        if let Some(profile) = qos {
+            spec.request.priority = profile.priority();
+        }
         spec.stop = prepared_stop_conditions(model, &spec.stop)?;
         // Only the request's own scope is looked up: adapters are refused above.
         let boundary = spec
@@ -542,20 +564,10 @@ pub fn serve_on_production_model_with_clock(
     );
     let served = drive_to_completion(&mut loop_state, &mut executor, &ids);
     let prefix = executor.prefix_report();
-    let expired = executor.expired_sessions();
     executor.close();
     let outcomes: BTreeMap<ServingSessionId, SessionOutcome> = ids
         .iter()
-        .filter_map(|id| {
-            let outcome = if expired.contains(id) {
-                SessionOutcome::Cancelled {
-                    reason: crate::serving_loop::CancelReason::DeadlineExpired,
-                }
-            } else {
-                loop_state.outcome(*id)?.clone()
-            };
-            Some((*id, outcome))
-        })
+        .filter_map(|id| Some((*id, loop_state.outcome(*id)?.clone())))
         .collect();
     let metrics: BTreeMap<ServingSessionId, SessionMetrics> = ids
         .iter()
