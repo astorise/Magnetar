@@ -798,13 +798,23 @@ fn enumeration_node(
             feature: "enum or const combined with object or array keywords".into(),
         });
     }
-    if let Some(serde_json::Value::String(type_name)) = object.get("type") {
-        for value in values {
-            if !value_matches_type(value, type_name) {
-                return Err(OutputConstraintError::InvalidGrammar {
-                    reason: format!("enum value does not match type '{type_name}'"),
-                });
+    match object.get("type") {
+        None => {}
+        Some(serde_json::Value::String(type_name)) => {
+            for value in values {
+                if !value_matches_type(value, type_name) {
+                    return Err(OutputConstraintError::InvalidGrammar {
+                        reason: format!("enum value does not match type '{type_name}'"),
+                    });
+                }
             }
+        }
+        // A type union (or any non-string `type`) is not supported anywhere
+        // else, and an enum must not slip past that restriction.
+        Some(_) => {
+            return Err(OutputConstraintError::Unsupported {
+                feature: "enum or const combined with a type union".into(),
+            });
         }
     }
     let mut alternatives = Vec::with_capacity(values.len());
@@ -1670,7 +1680,68 @@ pub fn vocabulary_from_tokenizer(
         };
         token_bytes.push(bytes);
     }
+    let mut decode_sequence = |ids: &[TokenId]| {
+        tokenizer
+            .decode(DecodeInput {
+                token_ids: ids.to_vec(),
+                skip_special_tokens: false,
+                clean_up_tokenization_spaces: false,
+                streaming_state: None,
+            })
+            .ok()
+            .map(|output| output.text)
+    };
+    if let Some(reason) = decoding_composition_failure(&token_bytes, &mut decode_sequence) {
+        return Err(OutputConstraintError::VocabularyInvalid { reason });
+    }
     TokenVocabulary::new(token_bytes)
+}
+
+/// How many windows of consecutive tokens `decoding_composition_failure` probes.
+const COMPOSITION_PROBES: usize = 64;
+/// Tokens per probed window.
+const COMPOSITION_WINDOW: usize = 4;
+
+/// A constraint reasons about the bytes each token adds, so decoding a token
+/// sequence must equal the concatenation of its tokens decoded one by one. A
+/// tokenizer whose decoder joins tokens (for example with spaces) breaks that
+/// and the constraint would accept text the tokenizer never produces. Probes a
+/// deterministic spread of windows over the tokens that have bytes and returns
+/// the reason for the first window that differs.
+fn decoding_composition_failure(
+    token_bytes: &[Vec<u8>],
+    decode_sequence: &mut dyn FnMut(&[TokenId]) -> Option<String>,
+) -> Option<String> {
+    let usable: Vec<TokenId> = token_bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, bytes)| !bytes.is_empty())
+        .map(|(id, _)| id as TokenId)
+        .collect();
+    if usable.len() < 2 {
+        return None;
+    }
+    let window = COMPOSITION_WINDOW.min(usable.len());
+    let span = usable.len() - window + 1;
+    let probes = COMPOSITION_PROBES.min(span);
+    for probe in 0..probes {
+        let start = probe * span / probes;
+        let ids = &usable[start..start + window];
+        let joined: Vec<u8> = ids
+            .iter()
+            .flat_map(|id| token_bytes[*id as usize].iter().copied())
+            .collect();
+        match decode_sequence(ids) {
+            Some(text) if text.as_bytes() == joined.as_slice() => {}
+            _ => {
+                return Some(format!(
+                    "the tokenizer's decoding is not compositional: tokens {ids:?} do not \
+                     decode to the concatenation of their individual decodings"
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Binds the request tokenizer's vocabulary to `parameters`' constraint, if it

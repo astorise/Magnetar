@@ -786,3 +786,53 @@ fn a_constraint_is_refused_at_validation_only_with_prefix_reuse_or_speculation()
         })
     ));
 }
+
+#[test]
+fn a_decoder_that_joins_tokens_is_not_compositional() {
+    // Whole-sequence decoding joins tokens with a space, as a real BPE decoder
+    // can: the per-token bytes concatenate to "abcd" but the text is "a b c d".
+    let token_bytes: Vec<Vec<u8>> = (0..8u8).map(|byte| vec![b'a' + byte]).collect();
+    let mut joining = |ids: &[u32]| {
+        Some(
+            ids.iter()
+                .map(|id| char::from(b'a' + *id as u8).to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    };
+    let reason = super::decoding_composition_failure(&token_bytes, &mut joining)
+        .expect("a joining decoder is refused");
+    assert!(reason.contains("not compositional"), "{reason}");
+}
+
+#[test]
+fn a_concatenating_decoder_is_compositional() {
+    let token_bytes: Vec<Vec<u8>> = (0..8u8).map(|byte| vec![b'a' + byte]).collect();
+    let mut concatenating = |ids: &[u32]| {
+        Some(
+            ids.iter()
+                .map(|id| char::from(b'a' + *id as u8))
+                .collect::<String>(),
+        )
+    };
+    assert_eq!(
+        super::decoding_composition_failure(&token_bytes, &mut concatenating),
+        None
+    );
+    let mut failing = |_: &[u32]| None;
+    assert!(super::decoding_composition_failure(&token_bytes, &mut failing).is_some());
+}
+
+#[test]
+fn an_enum_or_const_with_a_type_union_is_unsupported() {
+    for schema in [
+        r#"{"type":["string","null"],"const":42}"#,
+        r#"{"type":["string","null"],"enum":["a",null]}"#,
+    ] {
+        let error = schema_error(schema);
+        assert!(
+            matches!(&error, OutputConstraintError::Unsupported { feature } if feature.contains("type union")),
+            "{error:?}"
+        );
+    }
+}
