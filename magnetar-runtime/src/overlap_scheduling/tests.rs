@@ -498,3 +498,33 @@ fn pipelined_driver_cancellation_retires_the_slot_only_after_its_step() {
         "only step 2 remains in flight"
     );
 }
+
+#[test]
+fn pipelined_driver_drains_in_flight_steps_after_every_session_is_terminal() {
+    // Depth 3, a two-token step budget and three unchunkable two-token prompts
+    // with a deadline: every session can become terminal while submitted steps
+    // still wait for collection.
+    let mut policy = pipeline_policy();
+    policy.max_step_tokens = 2;
+    policy.max_prefill_chunk_tokens = 1;
+    let requests: Vec<ServingRequest> = (1..=3)
+        .map(|id| ServingRequest {
+            supports_chunked_prefill: false,
+            deadline_step: Some(3),
+            ..pipeline_request(id, 2, 1)
+        })
+        .collect();
+    let ids: Vec<ServingSessionId> = requests.iter().map(|r| r.id).collect();
+    let mut lp = ContinuousServingLoop::with_pipeline_depth(policy, 3).expect("loop");
+    for request in &requests {
+        lp.submit(*request).expect("submit");
+    }
+    let mut executor = SimulatedDeferredExecutor::default();
+    drive_pipelined(&mut lp, &mut executor, &ids).expect("drive");
+    assert!(lp.in_flight().is_none(), "no step is left in flight");
+    assert!(
+        executor.pending.is_empty(),
+        "no submitted step is left uncollected"
+    );
+    assert_eq!(lp.committed_kv_tokens(), 0, "no KV commitment is retained");
+}

@@ -39,7 +39,10 @@ pub fn drive_pipelined(
 ) -> Result<BTreeMap<ServingSessionId, Vec<u32>>, ServingError> {
     let mut delivered: BTreeMap<ServingSessionId, Vec<u32>> =
         sessions.iter().map(|id| (*id, Vec::new())).collect();
-    while loop_state.has_unfinished_sessions() {
+    // Keep driving until the sessions are finished AND the window is empty:
+    // a deadline can make every session terminal while submitted steps still
+    // wait for collection, and those steps hold executor work and KV commitments.
+    while loop_state.has_unfinished_sessions() || loop_state.in_flight().is_some() {
         // Fill the window. Planning step N+1 here happens while N is in flight.
         while loop_state.in_flight_steps().count() < loop_state.pipeline_depth() {
             let Some(step) = loop_state.plan_step()? else {
@@ -48,7 +51,8 @@ pub fn drive_pipelined(
             executor.submit(&step);
         }
         let Some(oldest) = loop_state.in_flight().map(|step| step.id) else {
-            // Planning may have expired the last unfinished session.
+            // Planning may have expired the last unfinished session with
+            // nothing left in flight.
             if !loop_state.has_unfinished_sessions() {
                 break;
             }
