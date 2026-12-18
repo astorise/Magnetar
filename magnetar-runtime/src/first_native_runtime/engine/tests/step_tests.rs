@@ -996,6 +996,129 @@ fn the_graph_passes_publish_the_fixture_graphs_unchanged() {
     assert_eq!(cache.rejected_rewrites(), 0);
 }
 
+/// C03 (3.1): greedy generation on the production-shaped Qwen fixture
+/// produces the same tokens with the validated graph passes on and off.
+#[test]
+fn greedy_tokens_are_the_same_with_the_graph_passes_on_and_off() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let load = || {
+        let mut model = ProductionLoadedModel::load(
+            fixture.clone(),
+            &payload_source,
+            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+            Arc::new(ReferenceCpuProvider::new()),
+        )
+        .expect("production loading succeeds");
+        model.set_prefill_buckets(Vec::new());
+        model
+    };
+    let request = || ProductionGenerationRequest {
+        prompt: PromptInput::PlainText("hi there".into()),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(6),
+        max_generation_millis: None,
+    };
+    let mut off = load();
+    off.graph_cache.set_graph_passes(false);
+    let off_tokens = off
+        .generate(request(), None)
+        .unwrap()
+        .result
+        .output
+        .generated_token_ids;
+    let mut on = load();
+    on.graph_cache.set_graph_passes(true);
+    let on_tokens = on
+        .generate(request(), None)
+        .unwrap()
+        .result
+        .output
+        .generated_token_ids;
+    assert!(!off_tokens.is_empty());
+    assert_eq!(on_tokens, off_tokens);
+    assert_eq!(on.graph_cache.rejected_rewrites(), 0);
+}
+
+/// C02 (2.2): a cached binding to a revoked Kernel is not reused. The
+/// registry keeps the revoked Kernel's generation active, so only the
+/// trust check (not the binding's generation check) tells the plan apart.
+#[test]
+fn a_cached_binding_to_a_revoked_kernel_is_not_reused() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = build_runtime_with_model_execution_engine(&fixture);
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graphs = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    let plans = graphs
+        .plans
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("plans were cached")
+        .1
+        .clone();
+    assert!(plan_bindings_current(runtime.kernel_registry(), &plans));
+    let kernel = plans
+        .decode
+        .node_bindings
+        .first()
+        .expect("the decode plan binds at least one node")
+        .kernel
+        .clone();
+    runtime
+        .kernel_registry_mut()
+        .revoke_kernel(&kernel, "owner revoked the kernel");
+    assert!(!plan_bindings_current(runtime.kernel_registry(), &plans));
+}
+
+/// C02 (2.2): a cached plan whose declared workspace the runtime's memory no
+/// longer admits is not reused. The plans are prepared again, and the copy
+/// that memory admits is reused afterwards.
+#[test]
+fn cached_plans_are_rechecked_against_the_memory_admission_on_reuse() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = build_runtime_with_model_execution_engine(&fixture);
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graphs = CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build"),
+    );
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (1, 0));
+    // A 1 KiB runtime, and a cached plan that declares a 2 KiB workspace.
+    *runtime.memory_mut() = crate::memory::MemoryManager::new(crate::memory::MemoryManagerConfig {
+        max_runtime_bytes: Some(1024),
+        ..crate::memory::MemoryManagerConfig::default()
+    });
+    {
+        let mut slot = graphs.plans.lock().unwrap();
+        let (_, plans) = slot.as_mut().expect("plans were cached");
+        plans
+            .prefill
+            .memory_requirements
+            .workspace_upper_bound_bytes = Some(2048);
+    }
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
+    graphs
+        .prepared_plans(&runtime, &instance, 2, &provider)
+        .unwrap();
+    assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
+}
+
 /// A Device next to the Reference CPU one, whose availability the test sets.
 struct SwitchableDevice {
     metadata: DeviceMetadata,
