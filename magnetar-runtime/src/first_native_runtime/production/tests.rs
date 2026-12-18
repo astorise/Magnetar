@@ -1886,3 +1886,239 @@ fn qwen4_exp_ngram_embedding_derives_its_weight_shapes() {
     // Only the layers that declare one.
     assert!(!shapes.contains_key("layers.1.ple.table"));
 }
+
+// ---------------------------------------------------------------------------
+// Output constraints (`enforce-precompiled-output-constraints`) on the Qwen
+// fixture. The fixture tokenizer is byte-level: token `t` in `1..=256` emits
+// byte `t - 1`, token 0 is EOS and token 257 is BOS.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn load_constraint_fixture_model() -> ProductionLoadedModel {
+    let (fixture, payload_source) =
+        production_shaped_fixture(crate::first_native_runtime::fixture::e2e_fixture_config());
+    ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads")
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn constrained_request(
+    constraint: crate::output_constraints::OutputConstraint,
+    max_new_tokens: usize,
+) -> ProductionGenerationRequest {
+    ProductionGenerationRequest {
+        prompt: PromptInput::TokenIds(vec![5, 6, 7]),
+        parameters: GenerationParameters {
+            output_constraint: Some(constraint),
+            ..GenerationParameters::greedy()
+        },
+        stop_conditions: StopConditions {
+            eos: crate::EosPolicy {
+                eos_token_ids: vec![crate::first_native_runtime::fixture::E2E_FIXTURE_EOS_TOKEN],
+                ..crate::EosPolicy::default()
+            },
+            ..StopConditions::default()
+        },
+        max_new_tokens: Some(max_new_tokens),
+        max_generation_millis: None,
+    }
+}
+
+/// The bytes of the non-EOS tokens in `tokens`, or `None` if a token is
+/// neither a byte token nor EOS.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn fixture_output_bytes(tokens: &[TokenId]) -> Option<Vec<u8>> {
+    let eos = crate::first_native_runtime::fixture::E2E_FIXTURE_EOS_TOKEN;
+    tokens
+        .iter()
+        .filter(|token| **token != eos)
+        .map(|token| match token {
+            1..=256 => Some((token - 1) as u8),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_regex_constraint_emits_only_grammar_tokens_and_finishes_on_eos() {
+    let grammar = crate::output_constraints::OutputGrammar::Regex("[a-c]{2,4}".into());
+    let automaton = crate::output_constraints::compile(
+        &grammar,
+        &crate::output_constraints::ConstraintBudgets::default(),
+    )
+    .expect("the pattern compiles");
+    let mut model = load_constraint_fixture_model();
+    let generation = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::regex("[a-c]{2,4}"),
+                12,
+            ),
+            None,
+        )
+        .expect("constrained generation succeeds");
+    let output = &generation.result.output;
+    let bytes = fixture_output_bytes(&output.generated_token_ids)
+        .expect("every emitted token is a byte token or EOS");
+    assert!(automaton.run(automaton.start(), &bytes).is_some());
+    assert_eq!(output.finish_reason, FinishReason::EosToken);
+    assert!(
+        automaton.matches(&bytes),
+        "{:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!((2..=4).contains(&bytes.len()));
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_json_schema_constraint_keeps_every_emitted_token_on_the_grammar() {
+    let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#;
+    let automaton = crate::output_constraints::compile(
+        &crate::output_constraints::OutputGrammar::JsonSchema(schema.into()),
+        &crate::output_constraints::ConstraintBudgets::default(),
+    )
+    .expect("the schema compiles");
+    let mut model = load_constraint_fixture_model();
+    let generation = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::json_schema(schema),
+                28,
+            ),
+            None,
+        )
+        .expect("constrained generation succeeds");
+    let output = &generation.result.output;
+    let bytes = fixture_output_bytes(&output.generated_token_ids)
+        .expect("every emitted token is a byte token or EOS");
+    assert!(
+        automaton.run(automaton.start(), &bytes).is_some(),
+        "emitted bytes left the grammar: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    if output.finish_reason == FinishReason::EosToken {
+        let document: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("a finished output is JSON");
+        assert!(document["n"].is_i64() || document["n"].is_u64());
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_constraint_with_no_valid_token_fails_with_a_structured_error() {
+    // The first byte of "é" is not a whole-UTF-8 token in the byte fixture,
+    // so no token can start the output.
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(
+            constrained_request(crate::output_constraints::OutputConstraint::regex("é"), 4),
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("no unconstrained fallback is produced"));
+    assert!(
+        matches!(&error, InferenceApiError::GenerationFailed { reason } if reason.contains("no valid token")),
+        "{error:?}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_unsupported_constraint_is_refused_before_decoding() {
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(
+            constrained_request(crate::output_constraints::OutputConstraint::regex("a."), 4),
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("the wildcard is refused"));
+    assert!(
+        matches!(&error, InferenceApiError::Unsupported { reason } if reason.contains("'.' wildcard")),
+        "{error:?}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_constraint_is_refused_on_the_prefix_reuse_step_path() {
+    let mut model = load_constraint_fixture_model();
+    let mut request = constrained_request(
+        crate::output_constraints::OutputConstraint::regex("[a-c]+"),
+        4,
+    );
+    request.parameters.prefix_scope = Some("constraint-scope".into());
+    let error = model
+        .generate(request, None)
+        .err()
+        .unwrap_or_else(|| panic!("the step path refuses the constraint"));
+    assert!(
+        matches!(&error, InferenceApiError::Unsupported { reason } if reason.contains("step path")),
+        "{error:?}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_fixture_vocabulary_maps_byte_tokens_and_refuses_special_and_partial_ones() {
+    let tokenizer =
+        crate::first_native_runtime::fixture::e2e_fixture_tokenizer().expect("fixture tokenizer");
+    let vocabulary =
+        crate::output_constraints::vocabulary_from_tokenizer(&tokenizer).expect("vocabulary");
+    assert_eq!(vocabulary.len(), 258);
+    assert_eq!(
+        vocabulary.bytes(66),
+        b"A",
+        "token byte+1 emits the byte (66 is 65 = A)"
+    );
+    assert!(vocabulary.bytes(0).is_empty(), "EOS has no bytes");
+    assert!(vocabulary.bytes(257).is_empty(), "BOS has no bytes");
+    assert!(
+        vocabulary.bytes(200).is_empty(),
+        "a lone non-ASCII byte is not whole UTF-8"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_boolean_schema_finishes_with_a_document_that_validates() {
+    let schema = r#"{"type":"boolean"}"#;
+    let mut model = load_constraint_fixture_model();
+    let generation = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::json_schema(schema),
+                8,
+            ),
+            None,
+        )
+        .expect("constrained generation succeeds");
+    let output = &generation.result.output;
+    assert_eq!(output.finish_reason, FinishReason::EosToken);
+    let bytes = fixture_output_bytes(&output.generated_token_ids).expect("byte tokens");
+    let document: serde_json::Value = serde_json::from_slice(&bytes).expect("the output is JSON");
+    assert!(document.is_boolean(), "{document}");
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_constraint_over_its_budget_is_a_structured_rejection() {
+    let mut constraint = crate::output_constraints::OutputConstraint::regex("[a-c]{2,4}");
+    constraint.budgets.max_dfa_states = 2;
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(constrained_request(constraint, 4), None)
+        .err()
+        .unwrap_or_else(|| panic!("the budget refuses the constraint"));
+    assert!(
+        matches!(&error, InferenceApiError::GenerationRejected { reason } if reason.contains("dfa states")),
+        "{error:?}"
+    );
+}

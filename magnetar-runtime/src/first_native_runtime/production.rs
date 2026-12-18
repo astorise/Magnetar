@@ -1275,11 +1275,12 @@ pub(super) fn prepare_production_generation(
 ) -> Result<PreparedProductionGeneration, InferenceApiError> {
     let ProductionGenerationRequest {
         prompt,
-        parameters,
+        mut parameters,
         mut stop_conditions,
         max_new_tokens,
         max_generation_millis,
     } = request;
+    crate::output_constraints::bind_vocabulary(&mut parameters, &fixture.tokenizer)?;
 
     let max_tokens = max_new_tokens.unwrap_or_else(|| {
         fixture
@@ -2071,6 +2072,10 @@ impl ProductionLoadedModel {
         chat_formatter: Option<&dyn ChatTemplateFormatter>,
     ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
         if request.parameters.uses_step_path() {
+            if let Some(refusal) = crate::output_constraints::step_path_refusal(&request.parameters)
+            {
+                return Err(refusal);
+            }
             return self.generate_by_steps(request, chat_formatter, &mut |_| {
                 std::ops::ControlFlow::Continue(())
             });
@@ -2147,6 +2152,10 @@ impl ProductionLoadedModel {
         on_logits: Option<LogitsObserver<'_>>,
     ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
         if request.parameters.uses_step_path() {
+            if let Some(refusal) = crate::output_constraints::step_path_refusal(&request.parameters)
+            {
+                return Err(refusal);
+            }
             if on_logits.is_some() {
                 return Err(InferenceApiError::Unsupported {
                     reason: "per-step logits are not observable on the prefix-reuse and \
@@ -2258,11 +2267,12 @@ impl ProductionLoadedModel {
     ) -> Result<PreparedResidentProductionGeneration, InferenceApiError> {
         let ProductionGenerationRequest {
             prompt,
-            parameters,
+            mut parameters,
             mut stop_conditions,
             max_new_tokens,
             max_generation_millis,
         } = request;
+        crate::output_constraints::bind_vocabulary(&mut parameters, &self.fixture.tokenizer)?;
         let max_tokens = max_new_tokens.unwrap_or_else(|| {
             self.fixture
                 .manifest

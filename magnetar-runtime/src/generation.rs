@@ -174,6 +174,10 @@ pub struct GenerationParameters {
     /// (`KvCacheCompatibility.adapter`). `None` is the base model, the same
     /// scope as the empty set.
     pub adapter_set: Option<AdapterSetId>,
+    /// Precompiled output constraint (`enforce-precompiled-output-constraints`):
+    /// every emitted token follows the grammar. `None` (the default) is
+    /// unconstrained generation, byte-identical to before.
+    pub output_constraint: Option<crate::output_constraints::OutputConstraint>,
 }
 
 impl Default for GenerationParameters {
@@ -198,6 +202,7 @@ impl Default for GenerationParameters {
             kv_precisions: None,
             prefix_scope: None,
             adapter_set: None,
+            output_constraint: None,
         }
     }
 }
@@ -291,6 +296,14 @@ impl GenerationParameters {
             return Err(GenerationError::ParameterInvalid {
                 parameter: "greedy",
                 message: "greedy mode cannot also enable sampling".into(),
+            });
+        }
+        if self.output_constraint.is_some() && self.uses_step_path() {
+            return Err(GenerationError::ParameterInvalid {
+                parameter: "output constraint",
+                message: "an output constraint cannot be combined with prefix reuse or \
+                          speculation (the constraint state cannot be rolled back)"
+                    .into(),
             });
         }
         self.speculation
@@ -746,6 +759,17 @@ pub(crate) fn loop_selected_token(
     generated_so_far: &[TokenId],
     logits: Vec<f32>,
 ) -> Result<TokenId, GenerationError> {
+    // Output constraints are applied by the generation loop only. A step
+    // session selecting here would drop the constraint silently, so it is
+    // refused instead.
+    if parameters.output_constraint.is_some() {
+        return Err(GenerationError::ParameterInvalid {
+            parameter: "output constraint",
+            message: "output constraints are applied by the generation loop only; \
+                      step-session selection refuses them"
+                .into(),
+        });
+    }
     let sampling_request = sampling_request_for_parameters(
         request,
         parameters,

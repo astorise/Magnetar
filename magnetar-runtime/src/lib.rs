@@ -69,6 +69,7 @@ pub mod model_instance_quota;
 pub mod model_loading;
 pub mod multi_device_placement;
 pub mod observability;
+pub mod output_constraints;
 pub mod overlap_scheduling;
 pub mod prefill_admission;
 pub use magnetar_core::operator;

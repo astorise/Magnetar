@@ -1653,6 +1653,13 @@ fn run_generation_loop_inner(
         correlation_id.clone(),
     );
 
+    // The output constraint (E10) is compiled here, before any Runtime work or
+    // decode step; a grammar that is unsupported, over budget or without a
+    // vocabulary fails the request with a structured error.
+    let mut output_constraint = crate::output_constraints::ConstraintRuntime::for_request(
+        &request.parameters,
+        &request.stop_conditions.eos.eos_token_ids,
+    )?;
     let executor = runtime.model_execution_engine().cloned().ok_or_else(|| {
         InferenceApiError::ProviderUnavailable {
             reason: "no Runtime generation executor is registered".into(),
@@ -1769,6 +1776,9 @@ fn run_generation_loop_inner(
     let mut prefill_millis: Option<u64> = None;
     let mut decode_millis_total: u64 = 0;
     let mut decode_step_ran = false;
+    // Set when a committed token was EOS under an output constraint, which
+    // finishes the output even in an EOS mode that does not stop on EOS.
+    let mut constraint_finished = false;
     let finish_reason = loop {
         if should_cancel(&generated) {
             observer.observe(
@@ -1850,8 +1860,9 @@ fn run_generation_loop_inner(
         let step_started_at = std::time::Instant::now();
         // A plain greedy step may have its token selected on the Device,
         // unless its logits are observed.
-        let greedy = on_logits
-            .is_none()
+        // A constrained step selects on the host from masked logits, so the
+        // Device-side greedy selection is not used for it.
+        let greedy = (on_logits.is_none() && output_constraint.is_none())
             .then(|| {
                 crate::generation::sampling_request_for(
                     request,
@@ -2008,6 +2019,13 @@ fn run_generation_loop_inner(
                 .phase_ledger_mut()
                 .record(clock, StepPhase::LogitsObserve);
         }
+        if let Some(constraint) = output_constraint.as_mut()
+            && let Err(error) = constraint.mask_logits(&mut runtime_step.logits)
+        {
+            let error = InferenceApiError::from(error);
+            observe_generation_execution_error(observer, correlation_id.clone(), &error);
+            return Err(error);
+        }
         let sampling_clock = runtime.phase_ledger().clock();
         let selected = match (runtime_step.device_greedy_column, &greedy) {
             (Some(column), Some(greedy)) => crate::generation::decode_step_from_device_greedy(
@@ -2031,6 +2049,19 @@ fn run_generation_loop_inner(
         runtime
             .phase_ledger_mut()
             .record(sampling_clock, StepPhase::Sampling);
+        if let Some(constraint) = output_constraint.as_mut() {
+            match constraint.advance(step.token_id) {
+                Ok(crate::output_constraints::ConstraintStep::Finished) => {
+                    constraint_finished = true;
+                }
+                Ok(crate::output_constraints::ConstraintStep::Continue) => {}
+                Err(error) => {
+                    let error = InferenceApiError::from(error);
+                    observe_generation_execution_error(observer, correlation_id.clone(), &error);
+                    return Err(error);
+                }
+            }
+        }
         let commit_clock = runtime.phase_ledger().clock();
         if let Err(error) = executor.commit_generation_step(
             runtime,
@@ -2112,11 +2143,14 @@ fn run_generation_loop_inner(
         rng_state = sampling.updated_rng_state;
         // The token is committed to the KV above either way. An EOS token that
         // ends the run is withheld from the output under `Exclude`.
+        let effective_finish = step
+            .finish_reason
+            .or(constraint_finished.then_some(FinishReason::EosToken));
         let withheld = request
             .stop_conditions
             .eos
             .output
-            .withholds(step.finish_reason);
+            .withholds(effective_finish);
         if !withheld {
             generated.push(step.token_id);
         }
@@ -2160,7 +2194,7 @@ fn run_generation_loop_inner(
             );
             break FinishReason::Cancelled;
         }
-        if let Some(reason) = step.finish_reason {
+        if let Some(reason) = effective_finish {
             break reason;
         }
     };
