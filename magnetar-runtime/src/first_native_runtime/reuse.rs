@@ -9,12 +9,15 @@
 //! identity is covered by `session_steps/tests.rs` and `reuse/tests.rs`.
 //!
 //! Prefix reuse is explicit. A caller registers a prefix (`register_prefix`),
-//! which keeps a committed step session over those tokens alive under a
-//! sharing key. A later request with the same scope and adapter identity whose
-//! prompt starts with a registered prefix prefills only its suffix over that
-//! prefix's KV rows. Any other pairing is a safe miss and prefills the whole
-//! prompt. Speculation verifies n-gram drafts with the target's own greedy
-//! choices, so it never changes the tokens.
+//! which keeps a committed step session over those tokens alive. Each
+//! registration records the versioned compatibility fingerprint of its tokens
+//! (`PrefixCacheFingerprint::from_compatibility`: model, tokenizer, template,
+//! position, attention, KV precision, adapter set and sharing scope). A later
+//! request reuses it only when its prompt starts with those tokens and the
+//! fingerprint, taken under the request's own compatibility, is equal. Any other
+//! pairing is a safe miss and prefills the whole prompt. Speculation verifies
+//! n-gram drafts with the target's own greedy choices, so it never changes the
+//! tokens.
 
 use super::session_steps::{
     FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, ProductionVerifyTarget,
@@ -24,7 +27,7 @@ use crate::speculative_generation::{
     DraftSourceKind, NgramDraftSource, SPECULATION_DISABLE_ENV, SpeculationError,
     SpeculationSettings, SpeculationStats, SpeculativeSession, VerifyTarget,
 };
-use crate::{AdapterSetId, FinishReason};
+use crate::{AdapterSetId, FinishReason, PrefixCacheFingerprint};
 use std::ops::ControlFlow;
 
 #[cfg(test)]
@@ -34,10 +37,14 @@ mod tests;
 /// registration is cancelled to make room.
 pub const MAX_REGISTERED_PREFIXES: usize = 8;
 
-/// A registered prefix: its sharing key, its tokens and the committed step
-/// session holding its KV rows.
+/// A registered prefix: its sharing key, the scope and adapter set it was
+/// registered under, its v2 compatibility fingerprint (`prefix_cache`), its
+/// tokens and the committed step session holding its KV rows.
 struct RegisteredPrefix {
     key: String,
+    scope: String,
+    adapter_set: Option<AdapterSetId>,
+    fingerprint: PrefixCacheFingerprint,
     tokens: Vec<TokenId>,
     session: FirstNativeStepSession,
 }
@@ -226,6 +233,17 @@ impl ProductionLoadedModel {
             1,
             Some(key.as_str()),
         )?;
+        // The v2 fingerprint is taken under the session's own compatibility, so
+        // a lookup matches only a registration built under the same one.
+        let fingerprint = match self.prefix_fingerprint(&session, tokens, scope, adapter_set) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                let _ = self.step_cancel(&mut session);
+                return Err(InferenceApiError::GenerationFailed {
+                    reason: format!("prefix fingerprint: {error}"),
+                });
+            }
+        };
         // Prefilled and its first token committed: the shape a prefix must
         // have to serve a boundary (`prefix_miss_reason`).
         let prefilled = self.step_prefill(&mut session).and_then(|logits| {
@@ -237,12 +255,9 @@ impl ProductionLoadedModel {
             return Err(error);
         }
         // Replacing an identical registration; then keep the store bounded.
-        if let Some(index) = self
-            .prefix_store
-            .entries
-            .iter()
-            .position(|entry| entry.key == key && entry.tokens == tokens)
-        {
+        if let Some(index) = self.prefix_store.entries.iter().position(|entry| {
+            entry.key == key && entry.fingerprint == fingerprint && entry.tokens == tokens
+        }) {
             let mut replaced = self.prefix_store.entries.remove(index);
             self.step_cancel(&mut replaced.session)?;
         }
@@ -252,6 +267,9 @@ impl ProductionLoadedModel {
         }
         self.prefix_store.entries.push(RegisteredPrefix {
             key,
+            scope: scope.to_owned(),
+            adapter_set: adapter_set.cloned(),
+            fingerprint,
             tokens: tokens.to_vec(),
             session,
         });
@@ -310,10 +328,7 @@ impl ProductionLoadedModel {
         key: &str,
         boundary: usize,
     ) -> Result<bool, InferenceApiError> {
-        let index = self.prefix_store.entries.iter().position(|entry| {
-            entry.key == key && entry.tokens.len() == boundary && prompt.starts_with(&entry.tokens)
-        });
-        let Some(index) = index else {
+        let Some(index) = self.reusable_prefix_index(session, prompt, key, Some(boundary)) else {
             self.prefix_store.misses += 1;
             return Ok(false);
         };
@@ -352,6 +367,56 @@ impl ProductionLoadedModel {
             .is_some_and(|resolution| kv_quantization_mode(resolution.resolved).is_some())
     }
 
+    /// Whether the registration `entry` may serve `prompt` under `session`: its
+    /// tokens are a strict prefix of the prompt, and the v2 fingerprint of those
+    /// tokens under the session's compatibility equals the fingerprint recorded
+    /// at registration. Fails closed: a fingerprint that cannot be built matches
+    /// nothing.
+    fn registered_prefix_serves(
+        &self,
+        session: &FirstNativeStepSession,
+        entry: &RegisteredPrefix,
+        prompt: &[TokenId],
+    ) -> bool {
+        entry.tokens.len() < prompt.len()
+            && prompt.starts_with(&entry.tokens)
+            && self
+                .prefix_fingerprint(
+                    session,
+                    &entry.tokens,
+                    &entry.scope,
+                    entry.adapter_set.as_ref(),
+                )
+                .is_ok_and(|fingerprint| fingerprint == entry.fingerprint)
+    }
+
+    /// The index of the longest registered prefix that `session` may reuse for
+    /// `prompt` under `key`. With `exact_len`, only a prefix of exactly that
+    /// length qualifies.
+    fn reusable_prefix_index(
+        &self,
+        session: &FirstNativeStepSession,
+        prompt: &[TokenId],
+        key: &str,
+        exact_len: Option<usize>,
+    ) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (index, entry) in self.prefix_store.entries.iter().enumerate() {
+            if entry.key != key || exact_len.is_some_and(|len| len != entry.tokens.len()) {
+                continue;
+            }
+            if best.is_some_and(|best| {
+                self.prefix_store.entries[best].tokens.len() >= entry.tokens.len()
+            }) {
+                continue;
+            }
+            if self.registered_prefix_serves(session, entry, prompt) {
+                best = Some(index);
+            }
+        }
+        best
+    }
+
     /// Reuses the longest registered prefix of `prompt` under `key`, when one
     /// applies. Returns the suffix prefill's logits on a hit, `None` otherwise.
     fn reuse_registered_prefix(
@@ -363,19 +428,7 @@ impl ProductionLoadedModel {
         let Some(key) = key else {
             return Ok(None);
         };
-        let candidate = self
-            .prefix_store
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.key == key
-                    && entry.tokens.len() < prompt.len()
-                    && prompt.starts_with(&entry.tokens)
-            })
-            .max_by_key(|(_, entry)| entry.tokens.len())
-            .map(|(index, _)| index);
-        let Some(index) = candidate else {
+        let Some(index) = self.reusable_prefix_index(session, prompt, key, None) else {
             self.prefix_store.misses += 1;
             return Ok(None);
         };

@@ -3,6 +3,11 @@
 use super::*;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use crate::qwen_model_component::qwen_prefix_cache_compatibility;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use crate::{AdapterSetId, PrefixCacheCompatibility, PrefixCacheError, PrefixCacheFingerprint};
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 impl ProductionLoadedModel {
     /// Prefills the prompt's suffix after `boundary` over a prefix session's
     /// committed KV rows (copy-on-bind, see the verify-speculative design).
@@ -237,7 +242,76 @@ impl ProductionLoadedModel {
         kv.provider = Some(provider_binding);
         Ok(kv)
     }
+
+    /// The v2 compatibility of a production prefix computed under `session`:
+    /// the loaded Component identity and configuration, the Component digest,
+    /// the request's model and tokenizer revision, the KV precision the
+    /// session's stores resolve to, and the adapter set. Two prefixes match
+    /// only when every one of these agrees.
+    pub(crate) fn prefix_compatibility(
+        &self,
+        session: &FirstNativeStepSession,
+        adapter_set: Option<&AdapterSetId>,
+    ) -> PrefixCacheCompatibility {
+        let request = &session.request;
+        let mut compatibility = qwen_prefix_cache_compatibility(
+            &self.fixture.identity,
+            &self.fixture.config,
+            request.model.clone(),
+            request.tokenizer.tokenizer_id.clone(),
+            // `TokenizerRevision` has no text accessor; its derived `Debug` is
+            // deterministic for a given revision and is compared in-process only.
+            Some(format!("{:?}", request.tokenizer.metadata.revision)),
+            adapter_set,
+        );
+        let component = self
+            .component_digest
+            .as_ref()
+            .map(|digest| digest.value.as_str())
+            .unwrap_or("runtime-default");
+        compatibility.model_revision = compatibility
+            .model_revision
+            .map(|revision| format!("{revision}|component={component}"));
+        compatibility.template = Some(PRODUCTION_PREFIX_TEMPLATE.into());
+        compatibility.adapter = adapter_set.cloned();
+        // Resolved against the same Provider the prefill plan runs on, as
+        // `bind_shared_prefix` resolves it.
+        let provider = session
+            .plans
+            .prefill
+            .node_bindings
+            .first()
+            .map(|binding| binding.provider.clone());
+        let (precisions, _) = self.execution_engine.request_kv_precisions(
+            &self.runtime,
+            &session.request,
+            provider.as_ref(),
+        );
+        compatibility.quantization_mode = kv_quantization_mode(precisions);
+        compatibility
+    }
+
+    /// The v2 fingerprint of `tokens` as a prefix under `scope` and
+    /// `adapter_set`, for `session`'s compatibility. Fails closed: an error
+    /// means no prefix can be matched.
+    pub(crate) fn prefix_fingerprint(
+        &self,
+        session: &FirstNativeStepSession,
+        tokens: &[TokenId],
+        scope: &str,
+        adapter_set: Option<&AdapterSetId>,
+    ) -> Result<PrefixCacheFingerprint, PrefixCacheError> {
+        let compatibility = self.prefix_compatibility(session, adapter_set);
+        PrefixCacheFingerprint::from_compatibility(tokens, &compatibility, scope)
+    }
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+/// The template a production prefix is registered under. A prefix is given as
+/// token ids the caller already rendered, so the template is carried by the
+/// tokens themselves, and two requests with the same prefix tokens compute the
+/// same rows under it.
+pub(crate) const PRODUCTION_PREFIX_TEMPLATE: &str = "token-ids";
 
 /// Retires a cache created for a prefix binding that did not complete.
 pub(super) fn release_bound_cache(runtime: &mut Runtime, cache: &KvCacheId) {

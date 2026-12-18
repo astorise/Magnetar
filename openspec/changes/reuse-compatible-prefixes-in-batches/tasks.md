@@ -99,3 +99,20 @@ Not ticked, with reasons:
 - The index `PrefixCachePolicy::default` keeps `enabled: true`, but nothing in the production path creates index entries. The production gate is `GenerationParameters::prefix_scope`, which defaults to `None`, so reuse stays off by default.
 - Time is not measured anywhere in this slice. Avoided prefill is counted in rows by the batch path (3.1), not here.
 - 4.x: no real-checkpoint or hardware campaign; no cross-workspace qualification beyond `cargo test --workspace` on this worktree; lease retirement under cancellation not exercised.
+
+## Implementation status (production fingerprint and admission residue, Reference CPU)
+
+Wired: the production prefix path (`first_native_runtime/reuse.rs`, `session_steps/prefix.rs`) records, for each registration, the versioned fingerprint `PrefixCacheFingerprint::from_compatibility` (version 2) of its tokens. The compatibility is the loaded Component identity and configuration (`qwen_prefix_cache_compatibility`, with the Component digest), the request's model and tokenizer revision, the template `token-ids` (the prefix is given as tokens the caller rendered), the position and attention of the configuration, the KV precision the session's stores resolve to, the adapter set, and the sharing scope. A lookup reuses the longest registration that is a strict prefix of the prompt and whose fingerprint, recomputed under the request's compatibility, is equal. Any other case is a counted safe miss, and the whole prompt is prefilled. The sharing key (scope and adapter) still names the session scope. Behind `GenerationParameters::prefix_scope`, off by default.
+
+Serving: `serving_prefix_boundary` still matches by key and prefix; it only credits the loop. `bind_serving_prefix` applies the fingerprint before any row is bound, so a refusal is a safe miss and the executor prefills the prefix rows itself, as before.
+
+Residue fixed: `Runtime::create_prefix_cache_entry` (`runtime/prefix.rs`) attempts every victim's memory release even when one fails. A failure withdraws the entry just admitted (`PrefixCacheManager::withdraw`) and returns the error, so a failed create inserts nothing. Test: `a_failed_victim_release_admits_nothing_and_still_releases_the_other_victims` (contract tests). Before the fix it failed: the refused entry was inserted and two victims kept their memory.
+
+Verified: `a_registration_is_keyed_by_the_v2_fingerprint_of_its_tokens`, `a_registration_under_any_other_compatibility_field_is_a_safe_miss` (model, tokenizer, template, position, attention, KV precision and adapter each refuse a reuse with identical tokens), `a_prefix_reused_by_a_request_outlives_the_unused_ones_when_the_store_is_full` (LRU). Mutations: removing the fingerprint equality in `registered_prefix_serves` fails the field test; reinserting a reused prefix at its old position fails the LRU test. Each file was restored and checked with `cmp`. The Qwen identity tests (`greedy_tokens_are_identical_with_and_without_reuse_and_speculation_on_f32`, `greedy_tokens_are_identical_under_bf16_and_q8_0_kv`, `prefix_reuse_matches_uncached_generation`) are unchanged and pass.
+
+Not ticked, with reasons:
+- 2.1 stays open. The Radix/Trie benchmark is not done: no alternative index was built or measured. The production store is a bounded `Vec` scanned linearly (`MAX_REGISTERED_PREFIXES`), and the runtime index is a `BTreeMap`. Nothing here claims a benchmark result.
+- The adapter part of the fingerprint is exercised by the field test, not by a reuse under an adapter: the step path refuses adapter sets (`step_path_refusal`).
+- `TokenizerRevision` has no text accessor (`tokenizer.rs`, outside this slice), so the fingerprint uses its `Debug` form. That is deterministic and compared in-process only. A persisted fingerprint would need an accessor first.
+- The template is `token-ids`: no separate chat-template identity is carried on the production path, because the tokens already include the rendered template.
+- No time is measured, and no saved-prefill claim is made by this slice. Items 4.x are unchanged.
