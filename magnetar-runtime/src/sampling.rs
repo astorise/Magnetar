@@ -377,7 +377,7 @@ impl SamplingRngState {
     }
 
     /// Encodes a stream position produced by this module.
-    fn from_stream(state: u64) -> Self {
+    pub(crate) fn from_stream(state: u64) -> Self {
         Self::opaque(state.to_le_bytes().to_vec())
     }
 
@@ -387,7 +387,7 @@ impl SamplingRngState {
     /// round-trip losslessly, which is what lets a caller resume a stream
     /// rather than restart it. A state of any other length came from
     /// somewhere else, so it is folded down to a starting position instead.
-    fn stream_position(&self) -> u64 {
+    pub(crate) fn stream_position(&self) -> u64 {
         match <[u8; 8]>::try_from(self.bytes.as_slice()) {
             Ok(bytes) => u64::from_le_bytes(bytes),
             Err(_) => self.bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {

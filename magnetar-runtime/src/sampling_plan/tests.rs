@@ -40,12 +40,14 @@ fn logits_for(script_seed: u64, step_index: u64, vocab: usize) -> Vec<f32> {
         .collect()
 }
 
+/// A step with no threaded RNG state, so its draw uses `seed` and `step_index`.
 fn step<'a>(logits: &'a [f32], step_index: u64, history: &'a [TokenId]) -> SamplingStep<'a> {
     SamplingStep {
         logits,
         step_index,
         token_history: history,
         generated_count: history.len(),
+        rng_state: None,
     }
 }
 
@@ -622,6 +624,7 @@ fn stop_tokens_are_masked_until_the_minimum_and_then_end_generation() {
         step_index: 0,
         token_history: &[],
         generated_count: 0,
+        rng_state: None,
     };
     let decision = plan.decide(&early).expect("early");
     assert_eq!(decision.token_id, 2);
@@ -724,14 +727,19 @@ fn parity_tokenizer() -> TokenizerMetadata {
     }
 }
 
-/// The token the production sampler selects for one step of a seeded stream.
-fn production_token(
+/// One step of the production sampler, with its RNG state threaded the way the
+/// generation loop threads it. `rng_state` is the state the previous step
+/// returned (`None` on the first step, or when nothing is threaded, in which
+/// case the draw comes from `rng_seed` and the step index). Returns the token
+/// and the state to hand to the next step.
+fn production_step(
     parameters: &GenerationParameters,
     seed: u64,
     step_index: u64,
     logits: &[f32],
     history: &[TokenId],
-) -> TokenId {
+    rng_state: Option<&SamplingRngState>,
+) -> (TokenId, Option<SamplingRngState>) {
     let mut request = SamplingRequest::host_scores(
         SamplingRequestId::new(format!("parity-{seed}-{step_index}")).unwrap(),
         logits.to_vec(),
@@ -739,11 +747,106 @@ fn production_token(
     );
     request.parameters = parameters.clone();
     request.rng_seed = Some(seed);
+    request.rng_state = rng_state.cloned();
     request.step_index = step_index as usize;
     request.token_history = history.to_vec();
-    select_next_token(&request)
-        .expect("production decision")
-        .selected_token_id
+    let result = select_next_token(&request).expect("production decision");
+    (result.selected_token_id, result.updated_rng_state)
+}
+
+/// Runs one seeded generation through production, the Reference plan and the
+/// simulated Device, threading each one's RNG state into its own next step.
+/// At every step the tokens and the threaded RNG states must agree exactly.
+/// Returns the number of steps checked.
+fn assert_threaded_parity(
+    parameters: &GenerationParameters,
+    seed: u64,
+    steps: u64,
+    logits_for_step: impl Fn(u64) -> Vec<f32>,
+) -> u64 {
+    let request = opted_in(
+        SamplingPlanRequest::from_generation_parameters(parameters.clone(), seed)
+            .expect("canonical request"),
+    );
+    let SamplingPlan::Device(device_plan) =
+        plan_sampling(&request, &all_processors()).expect("device plan")
+    else {
+        panic!("supported canonical request must plan on Device");
+    };
+    let reference_plan = reference(request.chain.clone());
+    let mut history = Vec::new();
+    let mut production_state: Option<SamplingRngState> = None;
+    let mut reference_state: Option<SamplingRngState> = None;
+    let mut device_state: Option<SamplingRngState> = None;
+    for step_index in 0..steps {
+        let logits = logits_for_step(step_index);
+        let (expected, next_production) = production_step(
+            parameters,
+            seed,
+            step_index,
+            &logits,
+            &history,
+            production_state.as_ref(),
+        );
+        let reference_probe = SamplingStep {
+            rng_state: reference_state.as_ref(),
+            ..step(&logits, step_index, &history)
+        };
+        let reference_decision = reference_plan
+            .decide(&reference_probe)
+            .expect("reference decision");
+        let device_probe = SamplingStep {
+            rng_state: device_state.as_ref(),
+            ..step(&logits, step_index, &history)
+        };
+        let device_decision = device_plan
+            .decide(&device_probe)
+            .expect("device decision")
+            .decision;
+        assert_eq!(
+            reference_decision.token_id, expected,
+            "reference diverged from production: seed {seed}, step {step_index}, {parameters:?}"
+        );
+        assert_eq!(
+            device_decision.token_id, expected,
+            "device diverged from production: seed {seed}, step {step_index}, {parameters:?}"
+        );
+        assert_eq!(
+            reference_decision.updated_rng_state, next_production,
+            "reference RNG state diverged from production: seed {seed}, step {step_index}, {parameters:?}"
+        );
+        assert_eq!(
+            device_decision.updated_rng_state, next_production,
+            "device RNG state diverged from production: seed {seed}, step {step_index}, {parameters:?}"
+        );
+        production_state = next_production;
+        reference_state = reference_decision.updated_rng_state;
+        device_state = device_decision.updated_rng_state;
+        history.push(expected);
+    }
+    steps
+}
+
+/// Two candidates with equal probability (tokens 5 and 9), every other token
+/// masked. Production's cumulative order puts token 5 first.
+fn two_equal_candidates() -> Vec<f32> {
+    let mut logits = vec![f32::NEG_INFINITY; VOCAB];
+    logits[5] = 0.0;
+    logits[9] = 0.0;
+    logits
+}
+
+/// One dominant candidate (token 2 at 6.0) over a tail that falls away.
+fn skewed_distribution() -> Vec<f32> {
+    (0..VOCAB)
+        .map(|index| {
+            if index == 2 {
+                6.0
+            } else {
+                -(index as f32) * 0.25
+            }
+        })
+        .collect()
 }
 
 /// Parameter sets the production sampler accepts. It rejects min-p and
@@ -787,7 +890,108 @@ fn parity_parameters() -> Vec<GenerationParameters> {
 
 #[test]
 fn canonical_request_matches_the_production_sampler_over_seeded_runs() {
+    // Multi-step stochastic runs with the RNG state threaded through all three
+    // paths. Greedy parameter sets return no state, so they check that too.
     let mut decisions = 0;
+    for seed in PARITY_SEEDS {
+        for parameters in parity_parameters() {
+            decisions += assert_threaded_parity(&parameters, seed, PARITY_STEPS, |step_index| {
+                logits_for(seed, step_index, VOCAB)
+            });
+        }
+    }
+    assert_eq!(
+        decisions,
+        PARITY_SEEDS.len() as u64 * parity_parameters().len() as u64 * PARITY_STEPS
+    );
+}
+
+#[test]
+fn threaded_rng_matches_production_on_equal_and_skewed_distributions() {
+    let stochastic = GenerationParameters {
+        temperature: 1.0,
+        sampling_enabled: true,
+        ..parameters()
+    };
+    let truncated = GenerationParameters {
+        top_k: Some(4),
+        ..stochastic.clone()
+    };
+    for seed in [1_u64, 2, 3, 42, 0xdead_beef] {
+        for parameters in [stochastic.clone(), truncated.clone()] {
+            assert_threaded_parity(&parameters, seed, 16, |_| two_equal_candidates());
+            assert_threaded_parity(&parameters, seed, 16, |_| skewed_distribution());
+        }
+    }
+}
+
+#[test]
+fn two_equal_candidates_follow_the_threaded_stream_across_steps() {
+    // Seed 1, two candidates at probability 0.5 each. Production's draw at
+    // step 1, continuing the threaded stream, is 0.9710 and selects token 9.
+    // Restarting from `seed` and the step index draws `sampling_draw(1, 1)`,
+    // 0.2195, and selects token 5. The planner must match production, which
+    // needs the threaded state.
+    let parameters = GenerationParameters {
+        temperature: 1.0,
+        sampling_enabled: true,
+        ..parameters()
+    };
+    let steps = 12;
+    assert_eq!(
+        assert_threaded_parity(&parameters, 1, steps, |_| two_equal_candidates()),
+        steps
+    );
+
+    let mut production_state = None;
+    let mut history = Vec::new();
+    let mut production_tokens = Vec::new();
+    for step_index in 0..steps {
+        let (token, next) = production_step(
+            &parameters,
+            1,
+            step_index,
+            &two_equal_candidates(),
+            &history,
+            production_state.as_ref(),
+        );
+        production_tokens.push(token);
+        history.push(token);
+        production_state = next;
+    }
+    assert!(
+        (sampling_draw(1, 1) - 0.2195).abs() < 1e-4,
+        "the unthreaded draw at step 1 must be 0.2195"
+    );
+    assert_eq!(
+        production_tokens[1], 9,
+        "production's threaded step-1 draw (0.9710) selects token 9"
+    );
+
+    // Without threading, the planner restarts at seed and step index.
+    let plan = reference(SamplingChain::new(Vec::new(), parameters.clone(), 1));
+    let mut unthreaded = Vec::new();
+    let mut history = Vec::new();
+    for step_index in 0..steps {
+        let logits = two_equal_candidates();
+        let token = plan
+            .decide(&step(&logits, step_index, &history))
+            .expect("unthreaded decision")
+            .token_id;
+        unthreaded.push(token);
+        history.push(token);
+    }
+    assert_ne!(
+        unthreaded, production_tokens,
+        "without the threaded state the run must diverge from production"
+    );
+}
+
+#[test]
+fn unthreaded_steps_fall_back_to_seed_and_step_index_like_production() {
+    // With no state threaded, both the production sampler and the planner draw
+    // from `stream_position(seed, step_index)`. The tokens and the returned
+    // states must agree at every step.
     for seed in PARITY_SEEDS {
         for parameters in parity_parameters() {
             let request = opted_in(
@@ -803,38 +1007,26 @@ fn canonical_request_matches_the_production_sampler_over_seeded_runs() {
             let mut history = Vec::new();
             for step_index in 0..PARITY_STEPS {
                 let logits = logits_for(seed, step_index, VOCAB);
-                let expected = production_token(&parameters, seed, step_index, &logits, &history);
+                let (expected, expected_state) =
+                    production_step(&parameters, seed, step_index, &logits, &history, None);
                 let probe = step(&logits, step_index, &history);
-                let reference_token = reference_plan.decide(&probe).expect("reference").token_id;
-                let device_token = device_plan
-                    .decide(&probe)
-                    .expect("device")
-                    .decision
-                    .token_id;
-                assert_eq!(
-                    reference_token, expected,
-                    "reference diverged from production: seed {seed}, step {step_index}, {parameters:?}"
-                );
-                assert_eq!(
-                    device_token, expected,
-                    "device diverged from production: seed {seed}, step {step_index}, {parameters:?}"
-                );
+                let reference_decision = reference_plan.decide(&probe).expect("reference");
+                let device_decision = device_plan.decide(&probe).expect("device").decision;
+                assert_eq!(reference_decision.token_id, expected);
+                assert_eq!(device_decision.token_id, expected);
+                assert_eq!(reference_decision.updated_rng_state, expected_state);
+                assert_eq!(device_decision.updated_rng_state, expected_state);
                 history.push(expected);
-                decisions += 1;
             }
         }
     }
-    assert_eq!(
-        decisions,
-        PARITY_SEEDS.len() * parity_parameters().len() * PARITY_STEPS as usize
-    );
 }
 
 #[test]
 fn request_order_that_differs_from_production_is_detected_by_the_parity_check() {
     // Applying the nucleus cut before temperature scaling is a different
     // chain from the production order. The parity check must see it, or it
-    // proves nothing about order.
+    // proves nothing about order. Both sides thread their RNG state.
     let parameters = GenerationParameters {
         temperature: 0.7,
         top_p: Some(0.9),
@@ -849,17 +1041,29 @@ fn request_order_that_differs_from_production_is_detected_by_the_parity_check() 
             seed,
         ));
         let mut history = Vec::new();
+        let mut production_state = None;
+        let mut reference_state = None;
         for step_index in 0..PARITY_STEPS {
             let logits = logits_for(seed, step_index, VOCAB);
-            let expected = production_token(&parameters, seed, step_index, &logits, &history);
-            let token = plan
-                .decide(&step(&logits, step_index, &history))
-                .expect("reference")
-                .token_id;
-            if token != expected {
+            let (expected, next) = production_step(
+                &parameters,
+                seed,
+                step_index,
+                &logits,
+                &history,
+                production_state.as_ref(),
+            );
+            let probe = SamplingStep {
+                rng_state: reference_state.as_ref(),
+                ..step(&logits, step_index, &history)
+            };
+            let decision = plan.decide(&probe).expect("reference");
+            if decision.token_id != expected {
                 mismatches += 1;
             }
             history.push(expected);
+            production_state = next;
+            reference_state = decision.updated_rng_state;
         }
     }
     assert!(
@@ -1026,7 +1230,9 @@ fn stochastic_choice_on_an_exact_boundary_uses_the_f32_draw() {
             continue;
         };
         assert_eq!(
-            stochastic_select(&[gap, 0.0], seed, step_index).expect("selection"),
+            stochastic_select(&[gap, 0.0], seed, step_index, None)
+                .expect("selection")
+                .0,
             1,
             "boundary draw at step {step_index} must follow the f32 comparison"
         );

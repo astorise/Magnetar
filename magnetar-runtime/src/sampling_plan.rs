@@ -17,7 +17,8 @@
 //! unchanged. The remaining hook is described in the change's `tasks.md`.
 
 use crate::sampling::{
-    Candidate, processor_order, sample_index, softmax, splitmix64, stream_position, unit_interval,
+    Candidate, SamplingRngState, processor_order, sample_index, softmax, splitmix64,
+    stream_position, unit_interval,
 };
 use crate::{GenerationParameters, LogitsProcessorKind, SamplingStopMetadata, TokenId};
 use std::{
@@ -406,6 +407,12 @@ pub struct SamplingStep<'a> {
     pub token_history: &'a [TokenId],
     /// Tokens generated before this step, read by the stop-minimum rule.
     pub generated_count: usize,
+    /// The RNG state the previous step returned in
+    /// [`StepDecision::updated_rng_state`], threaded the way the generation
+    /// loop threads `SamplingRequest::rng_state`. `None` on the first step,
+    /// or when no state is threaded: the draw then comes from
+    /// `stream_position(seed, step_index)`, as production does.
+    pub rng_state: Option<&'a SamplingRngState>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -414,15 +421,19 @@ pub enum StopKind {
     StopToken,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StepDecision {
     pub token_id: TokenId,
     /// Set when the selected token ends generation, per the stop metadata.
     pub stop: Option<StopKind>,
+    /// The RNG state after this step, to thread into the next step's
+    /// [`SamplingStep::rng_state`]. `Some` only for stochastic selection,
+    /// matching `SamplingResult::updated_rng_state` from the production sampler.
+    pub updated_rng_state: Option<SamplingRngState>,
 }
 
 /// The result of a simulated Device step.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceStepReport {
     pub decision: StepDecision,
     /// Host-visible values this step transferred. Full logits never leave
@@ -434,10 +445,11 @@ pub struct DeviceStepReport {
 impl ReferencePlan {
     pub fn decide(&self, step: &SamplingStep) -> Result<StepDecision, SamplingPlanError> {
         let scores = reference_scores(&self.chain, step)?;
-        let token_id = reference_select(&scores, &self.chain, step.step_index)?;
+        let (token_id, updated_rng_state) = reference_select(&scores, &self.chain, step)?;
         Ok(StepDecision {
             token_id,
             stop: stop_kind(&self.chain.stop, token_id),
+            updated_rng_state,
         })
     }
 }
@@ -448,11 +460,12 @@ impl ReferencePlan {
 impl DevicePlan {
     pub fn decide(&self, step: &SamplingStep) -> Result<DeviceStepReport, SamplingPlanError> {
         let scores = device_scores(&self.chain, step)?;
-        let token_id = device_select(&scores, &self.chain, step.step_index)?;
+        let (token_id, updated_rng_state) = device_select(&scores, &self.chain, step)?;
         Ok(DeviceStepReport {
             decision: StepDecision {
                 token_id,
                 stop: stop_kind(&self.chain.stop, token_id),
+                updated_rng_state,
             },
             values_transferred: 1,
         })
@@ -470,12 +483,18 @@ pub fn sampling_draw(seed: u64, step_index: u64) -> f64 {
 }
 
 /// Selects the stochastic token with the production sampler's probability
-/// and index functions, so the same seed and step give the same token.
+/// and index functions, and returns the advanced stream state.
+///
+/// The stream position comes from the threaded state when there is one, and
+/// otherwise from `stream_position(seed, step_index)`, exactly as the
+/// production `resolve_stream_state` chooses it. The draw then advances that
+/// position once, as `sample_index` does in production.
 fn stochastic_select(
     scores: &[f32],
     seed: u64,
     step_index: u64,
-) -> Result<TokenId, SamplingPlanError> {
+    threaded: Option<&SamplingRngState>,
+) -> Result<(TokenId, SamplingRngState), SamplingPlanError> {
     let candidates: Vec<Candidate> = scores
         .iter()
         .enumerate()
@@ -493,8 +512,12 @@ fn stochastic_select(
         return Err(SamplingPlanError::NoEligibleToken);
     }
     let probabilities = softmax(&eligible);
-    let mut state = stream_position(seed, step_index);
-    Ok(probabilities[sample_index(&probabilities, &mut state)].token_id)
+    let mut state = match threaded {
+        Some(threaded) => threaded.stream_position(),
+        None => stream_position(seed, step_index),
+    };
+    let token_id = probabilities[sample_index(&probabilities, &mut state)].token_id;
+    Ok((token_id, SamplingRngState::from_stream(state)))
 }
 
 fn stop_kind(stop: &SamplingStopMetadata, token_id: TokenId) -> Option<StopKind> {
@@ -700,8 +723,8 @@ fn finite_entries(scores: &[f32]) -> Vec<(f32, usize)> {
 fn reference_select(
     scores: &[f32],
     chain: &SamplingChain,
-    step_index: u64,
-) -> Result<TokenId, SamplingPlanError> {
+    step: &SamplingStep,
+) -> Result<(TokenId, Option<SamplingRngState>), SamplingPlanError> {
     let eligible = finite_entries(scores);
     match selection_mode(&chain.parameters) {
         SelectionMode::Greedy => {
@@ -711,10 +734,13 @@ fn reference_select(
                     best = Some((score, index));
                 }
             }
-            best.map(|(_, index)| index as TokenId)
+            best.map(|(_, index)| (index as TokenId, None))
                 .ok_or(SamplingPlanError::NoEligibleToken)
         }
-        SelectionMode::Stochastic => stochastic_select(scores, chain.seed, step_index),
+        SelectionMode::Stochastic => {
+            stochastic_select(scores, chain.seed, step.step_index, step.rng_state)
+                .map(|(token_id, state)| (token_id, Some(state)))
+        }
     }
 }
 
@@ -887,8 +913,8 @@ fn device_kernel(
 fn device_select(
     buffer: &[f32],
     chain: &SamplingChain,
-    step_index: u64,
-) -> Result<TokenId, SamplingPlanError> {
+    step: &SamplingStep,
+) -> Result<(TokenId, Option<SamplingRngState>), SamplingPlanError> {
     let best = buffer
         .iter()
         .copied()
@@ -901,9 +927,12 @@ fn device_select(
         SelectionMode::Greedy => buffer
             .iter()
             .position(|v| *v == best)
-            .map(|index| index as TokenId)
+            .map(|index| (index as TokenId, None))
             .ok_or(SamplingPlanError::NoEligibleToken),
-        SelectionMode::Stochastic => stochastic_select(buffer, chain.seed, step_index),
+        SelectionMode::Stochastic => {
+            stochastic_select(buffer, chain.seed, step.step_index, step.rng_state)
+                .map(|(token_id, state)| (token_id, Some(state)))
+        }
     }
 }
 
