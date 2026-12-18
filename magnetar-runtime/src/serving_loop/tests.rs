@@ -1085,8 +1085,8 @@ fn executor_cancel_keeps_a_later_in_flight_step_and_retires_only_its_own_slot() 
 #[test]
 fn qos_profile_defaults_and_numbers_are_as_declared() {
     assert_eq!(QosProfile::default(), QosProfile::Interactive);
-    assert_eq!(QosProfile::Interactive.priority(), 0);
-    assert_eq!(QosProfile::Batch.priority(), 1);
+    assert_eq!(QosProfile::Interactive.priority(), 1);
+    assert_eq!(QosProfile::Batch.priority(), 0);
     assert_eq!(QosProfile::Interactive.max_prefill_chunk_tokens(), 256);
     assert_eq!(QosProfile::Batch.max_prefill_chunk_tokens(), 1024);
     assert_eq!(
@@ -1095,7 +1095,7 @@ fn qos_profile_defaults_and_numbers_are_as_declared() {
             id: sid(7),
             prompt_tokens: 10,
             max_new_tokens: 5,
-            priority: 1,
+            priority: 0,
             deadline_step: Some(9),
             supports_chunked_prefill: true,
         }
@@ -1158,4 +1158,20 @@ fn a_profile_policy_is_refused_when_the_step_budget_cannot_hold_two_chunks() {
             "{profile:?} must not be applied to a step budget of 8"
         );
     }
+}
+
+#[test]
+fn interactive_sessions_are_planned_before_batch_sessions_under_one_slot() {
+    // I4 makes `interactive` the highest class: with a single free slot the
+    // interactive session is admitted first, whatever the submission order.
+    let mut policy = roomy_policy();
+    policy.max_active_sessions = 1;
+    let mut lp = ContinuousServingLoop::new(policy).unwrap();
+    lp.submit(QosProfile::Batch.request(sid(1), 4, 2, None, true))
+        .unwrap();
+    lp.submit(QosProfile::Interactive.request(sid(2), 4, 2, None, true))
+        .unwrap();
+    let step = lp.plan_step().unwrap().expect("first step");
+    let planned: Vec<ServingSessionId> = step.prefill.iter().map(|chunk| chunk.session).collect();
+    assert_eq!(planned, vec![sid(2)], "the interactive session is admitted");
 }

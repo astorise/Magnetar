@@ -135,9 +135,9 @@ pub struct ServingRequest {
 /// plan steps and tokens. No wall-clock target is implied by them.
 ///
 /// Priority follows the loop's convention: a larger priority value is admitted
-/// and scheduled first. Under that convention `Batch` (class 1) ranks above
-/// `Interactive` (class 0), which is the reverse of I4's wording. This is kept
-/// as specified and is an open question for the owner.
+/// and scheduled first. I4 makes `interactive` the highest class, so
+/// `Interactive` is class 1 and `Batch` is class 0, which aging then raises so
+/// a batch session never starves.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum QosProfile {
     /// Sessions that stream. The default, so existing behaviour does not change.
@@ -158,8 +158,8 @@ impl QosProfile {
     /// The priority class of sessions under this profile.
     pub const fn priority(self) -> u8 {
         match self {
-            Self::Interactive => 0,
-            Self::Batch => 1,
+            Self::Interactive => 1,
+            Self::Batch => 0,
         }
     }
 
