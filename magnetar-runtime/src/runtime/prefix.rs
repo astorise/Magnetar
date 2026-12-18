@@ -11,10 +11,22 @@ impl Runtime {
     ) -> Result<PrefixCacheEntryId, PrefixCacheError> {
         let (id, evicted) = self.prefix_caches.create_with_evictions(entry, policy)?;
         // Entries evicted to stay within the index bound give back their memory.
+        // Admission is all or nothing: every victim is attempted even when one
+        // release fails, and a failure withdraws the new entry, so the call
+        // returns an error with no entry inserted.
+        let mut first_failure = None;
         for victim in &evicted {
-            self.release_prefix_cache_memory(victim)?;
+            if let Err(error) = self.release_prefix_cache_memory(victim) {
+                first_failure.get_or_insert(error);
+            }
         }
-        Ok(id)
+        match first_failure {
+            None => Ok(id),
+            Some(error) => {
+                self.prefix_caches.withdraw(&id)?;
+                Err(error)
+            }
+        }
     }
 
     /// Bounds the Runtime's prefix index to `max_entries` live entries; past

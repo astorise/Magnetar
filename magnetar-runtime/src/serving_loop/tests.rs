@@ -808,3 +808,182 @@ fn admission_defers_without_partial_kv_for_memory_and_unsegmentable_prompts() {
     assert_eq!(harness.traces[&sid(3)], expected_trace(unsegmentable));
     assert_eq!(harness.lp.committed_kv_tokens(), 0);
 }
+
+// Pipeline depth (E03 contract). Depth one is the default and is covered by
+// every test above; the tests below exercise depth two.
+
+fn outcome_map(entries: &[(u64, StepOutcome)]) -> BTreeMap<ServingSessionId, StepOutcome> {
+    entries
+        .iter()
+        .map(|(id, outcome)| (sid(*id), outcome.clone()))
+        .collect()
+}
+
+#[test]
+fn pipeline_depth_defaults_to_one_and_rejects_zero() {
+    assert_eq!(
+        ContinuousServingLoop::new(policy())
+            .unwrap()
+            .pipeline_depth(),
+        1
+    );
+    assert_eq!(
+        ContinuousServingLoop::with_pipeline_depth(policy(), 2)
+            .unwrap()
+            .pipeline_depth(),
+        2
+    );
+    assert!(matches!(
+        ContinuousServingLoop::with_pipeline_depth(policy(), 0),
+        Err(ServingError::InvalidPolicy { .. })
+    ));
+}
+
+#[test]
+fn depth_one_refuses_a_second_step_while_one_is_in_flight() {
+    let mut lp = ContinuousServingLoop::new(policy()).unwrap();
+    lp.submit(request(1, 2, 2)).unwrap();
+    let first = lp.plan_step().unwrap().expect("step 1");
+    lp.submit(request(2, 2, 2)).unwrap();
+    assert_eq!(
+        lp.plan_step(),
+        Err(ServingError::StepInFlight { step: first.id })
+    );
+    assert!(first.depends_on().is_empty());
+}
+
+#[test]
+fn depth_two_plans_a_disjoint_successor_while_the_first_step_is_in_flight() {
+    let mut lp = ContinuousServingLoop::with_pipeline_depth(policy(), 2).unwrap();
+    lp.submit(request(1, 2, 3)).unwrap();
+    let s1 = lp.plan_step().unwrap().expect("step 1");
+    lp.submit(request(2, 2, 3)).unwrap();
+    let s2 = lp.plan_step().unwrap().expect("step 2");
+
+    assert_eq!(s2.depends_on(), &[s1.id]);
+    assert_eq!(s2.prefill.len(), 1);
+    assert_eq!(s2.prefill[0].session, sid(2));
+    // The window is full: a third plan names the oldest step.
+    assert_eq!(
+        lp.plan_step(),
+        Err(ServingError::StepInFlight { step: s1.id })
+    );
+    // Nothing of step 1 is applied before its completion barrier.
+    assert_eq!(lp.stream_len(sid(1)), Some(0));
+    assert_eq!(lp.phase(sid(1)), Some(SessionPhase::Prefill));
+}
+
+#[test]
+fn depth_two_never_replans_a_session_for_its_next_token_while_it_is_in_flight() {
+    let mut lp = ContinuousServingLoop::with_pipeline_depth(policy(), 2).unwrap();
+    lp.submit(request(1, 2, 3)).unwrap();
+    let s1 = lp.plan_step().unwrap().expect("step 1");
+    lp.submit(request(2, 2, 3)).unwrap();
+    let s2 = lp.plan_step().unwrap().expect("step 2");
+    lp.complete_step(s1.id, &outcome_map(&[(1, StepOutcome::Token(7))]))
+        .unwrap();
+
+    // Session 1 has its token now. Session 2 is still in step 2 and must not
+    // be replanned for its next token before step 2 completes.
+    let s3 = lp.plan_step().unwrap().expect("step 3");
+    assert_eq!(s3.decode, vec![sid(1)]);
+    assert_eq!(s3.depends_on(), &[s2.id]);
+    assert!(!s3.contains(&sid(2)));
+    lp.complete_step(s2.id, &outcome_map(&[(2, StepOutcome::Token(8))]))
+        .unwrap();
+    let s4 = lp.plan_step().unwrap().expect("step 4");
+    assert_eq!(s4.decode, vec![sid(2)]);
+}
+
+#[test]
+fn planned_step_generations_are_immutable_while_later_steps_are_planned() {
+    let mut lp = ContinuousServingLoop::with_pipeline_depth(policy(), 2).unwrap();
+    lp.submit(request(1, 2, 3)).unwrap();
+    let _s1 = lp.plan_step().unwrap().expect("step 1");
+    lp.submit(request(2, 2, 3)).unwrap();
+    let _s2 = lp.plan_step().unwrap().expect("step 2");
+    let snapshot: Vec<ServingStep> = lp.in_flight_steps().cloned().collect();
+
+    lp.complete_step(snapshot[0].id, &outcome_map(&[(1, StepOutcome::Token(7))]))
+        .unwrap();
+    lp.submit(request(3, 2, 3)).unwrap();
+    let _s3 = lp.plan_step().unwrap().expect("step 3");
+
+    let still_in_flight: Vec<ServingStep> = lp.in_flight_steps().cloned().collect();
+    assert_eq!(still_in_flight[0], snapshot[1]);
+}
+
+#[test]
+fn cancel_of_an_in_flight_session_keeps_its_commitment_until_its_step_completes() {
+    let mut lp = ContinuousServingLoop::with_pipeline_depth(policy(), 2).unwrap();
+    lp.submit(request(1, 2, 3)).unwrap();
+    let s1 = lp.plan_step().unwrap().expect("step 1");
+    lp.submit(request(2, 2, 3)).unwrap();
+    let _s2 = lp.plan_step().unwrap().expect("step 2");
+    assert_eq!(lp.committed_kv_tokens(), 10);
+
+    lp.cancel(sid(1)).unwrap();
+    assert_eq!(
+        lp.committed_kv_tokens(),
+        10,
+        "slot held while step 1 is in flight"
+    );
+    lp.complete_step(s1.id, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        lp.committed_kv_tokens(),
+        5,
+        "only session 2 remains committed"
+    );
+    assert_eq!(
+        lp.outcome(sid(1)),
+        Some(&SessionOutcome::Cancelled {
+            reason: CancelReason::Requested
+        })
+    );
+}
+
+#[test]
+fn failed_step_fails_only_its_own_sessions_and_later_steps_continue() {
+    let mut lp = ContinuousServingLoop::with_pipeline_depth(policy(), 2).unwrap();
+    lp.submit(request(1, 2, 3)).unwrap();
+    let s1 = lp.plan_step().unwrap().expect("step 1");
+    lp.submit(request(2, 2, 3)).unwrap();
+    let s2 = lp.plan_step().unwrap().expect("step 2");
+
+    lp.fail_step(s1.id, "device lost").unwrap();
+    assert_eq!(
+        lp.outcome(sid(1)),
+        Some(&SessionOutcome::Failed {
+            reason: "device lost".to_owned()
+        })
+    );
+    assert_eq!(lp.outcome(sid(2)), None);
+    assert_eq!(
+        lp.committed_kv_tokens(),
+        5,
+        "failed session retired, session 2 kept"
+    );
+    assert_eq!(lp.in_flight().map(|step| step.id), Some(s2.id));
+
+    // Steps still complete in order: failing or completing out of order is refused
+    // and leaves the window unchanged.
+    assert_eq!(
+        lp.fail_step(s1.id, "again"),
+        Err(ServingError::StepMismatch {
+            expected: s2.id,
+            actual: s1.id,
+        })
+    );
+    assert_eq!(lp.in_flight().map(|step| step.id), Some(s2.id));
+
+    lp.complete_step(s2.id, &outcome_map(&[(2, StepOutcome::Token(9))]))
+        .unwrap();
+    assert_eq!(lp.phase(sid(2)), Some(SessionPhase::Decode));
+    assert_eq!(lp.stream_len(sid(2)), Some(1));
+}
+
+#[test]
+fn failing_with_no_step_in_flight_is_an_explicit_error() {
+    let mut lp = ContinuousServingLoop::with_pipeline_depth(policy(), 2).unwrap();
+    assert_eq!(lp.fail_step(1, "none"), Err(ServingError::NoStepInFlight));
+}

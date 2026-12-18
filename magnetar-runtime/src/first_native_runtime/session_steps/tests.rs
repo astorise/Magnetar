@@ -334,6 +334,7 @@ fn spec_for(
         prompt: prompt.to_vec(),
         parameters,
         stop: StopConditions::default(),
+        max_generation_millis: None,
     }
 }
 

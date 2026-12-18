@@ -565,3 +565,68 @@ fn refused_prefix_admission_keeps_the_victim_and_its_memory_reachable() {
         .unwrap();
     assert_eq!(allocation.state, MemoryAllocationState::Released);
 }
+
+#[test]
+fn a_failed_victim_release_admits_nothing_and_still_releases_the_other_victims() {
+    let mut runtime = Runtime::initialize(RuntimeConfig {
+        memory: MemoryManagerConfig {
+            max_runtime_bytes: Some(4096),
+            ..MemoryManagerConfig::default()
+        },
+        ..RuntimeConfig::default()
+    });
+    let kv = create_backing(&mut runtime);
+    // Three reusable entries, each with its memory; the first one used is the
+    // first victim in eviction order.
+    let token_sets: [&[u32]; 3] = [&[1], &[1, 2], &[1, 2, 3]];
+    let mut allocations = Vec::new();
+    for (index, tokens) in token_sets.iter().enumerate() {
+        let mut entry = prefix_entry(&runtime, &kv);
+        entry.fingerprint = fingerprint(tokens);
+        entry.prefix_token_length = tokens.len() as u32;
+        entry.last_used_at_millis = index as u64 + 1;
+        let id = runtime
+            .create_prefix_cache_entry(entry, &PrefixCachePolicy::default())
+            .unwrap();
+        allocations.push(runtime.allocate_prefix_cache_memory(&id).unwrap());
+    }
+    // Break the first victim's release: its allocation is released behind the
+    // index's back, so the runtime's own release of it fails.
+    runtime.memory_mut().release(allocations[0]).unwrap();
+
+    runtime.set_prefix_cache_max_entries(Some(std::num::NonZeroUsize::new(1).unwrap()));
+    let mut overflow = prefix_entry(&runtime, &kv);
+    overflow.fingerprint = fingerprint(&[4, 5]);
+    overflow.prefix_token_length = 2;
+    assert_eq!(
+        runtime.create_prefix_cache_entry(overflow, &PrefixCachePolicy::default()),
+        Err(PrefixCacheError::PrefixAllocationFailed)
+    );
+
+    // Nothing is admitted: the refused entry is not in the index.
+    let reusable = runtime
+        .prefix_caches()
+        .entries()
+        .filter(|entry| {
+            matches!(
+                entry.lifecycle,
+                PrefixCacheLifecycleState::Ready
+                    | PrefixCacheLifecycleState::Sealed
+                    | PrefixCacheLifecycleState::Active
+                    | PrefixCacheLifecycleState::Stale
+            )
+        })
+        .count();
+    assert_eq!(reusable, 0, "a refused admission must insert no entry");
+
+    // Every other victim still gives its memory back.
+    for allocation in &allocations[1..] {
+        let state = runtime
+            .memory()
+            .allocations()
+            .find(|item| item.id == *allocation)
+            .unwrap()
+            .state;
+        assert_eq!(state, MemoryAllocationState::Released);
+    }
+}

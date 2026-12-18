@@ -483,10 +483,10 @@ fn serving_refuses_the_settings_it_does_not_carry() {
         ServingError::InvalidRequest { .. }
     ));
 
-    let mut stop_sequence = spec_for(4, &prompt, 2, None);
-    stop_sequence.stop.stop_text_sequences = vec!["zz".into()];
+    let mut out_of_range = spec_for(4, &prompt, 2, None);
+    out_of_range.stop.stop_token_ids = vec![TokenId::MAX];
     assert!(matches!(
-        refused(stop_sequence),
+        refused(out_of_range),
         ServingError::InvalidRequest { .. }
     ));
 
@@ -669,5 +669,202 @@ fn a_bound_prefix_credits_the_loop_with_exactly_its_rows() {
             .submit_with_prefilled_prefix(spec_for(8, &[1, 2], 1, None).request, 2)
             .is_err(),
         "a prefix that is the whole prompt is refused"
+    );
+}
+
+/// A stop-token pattern and a stop text sequence end a served session where
+/// the loop ends it, with the loop's tokens: the sequence's own tokens are
+/// kept, as the loop keeps them, and another session runs its budget.
+#[test]
+fn serving_stop_sequences_match_the_loop_and_keep_their_tokens() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let other = prompt_tokens(&mut model, "hey you");
+    let max_new = 6;
+    let full = loop_tokens_under(
+        &mut model,
+        &prompt,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    assert_eq!(full.len(), max_new, "reference stopped early");
+    let other_expected = loop_tokens_under(
+        &mut model,
+        &other,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    // The loop's tokens are [232, 6, 157, 6, 157, 6] on this fixture. The
+    // pattern [157, 6] first ends the run after four tokens. Token 6 is the
+    // control character U+0005, a clean text stop that first ends it after two.
+    let cases = [
+        (
+            "stop token pattern",
+            StopConditions {
+                stop_token_patterns: vec![vec![full[2], full[3]]],
+                ..StopConditions::default()
+            },
+            4,
+        ),
+        (
+            "stop text sequence",
+            StopConditions {
+                stop_text_sequences: vec!["\u{5}".into()],
+                ..StopConditions::default()
+            },
+            2,
+        ),
+    ];
+    for (label, stop, kept) in cases {
+        let expected = loop_tokens_under(
+            &mut model,
+            &prompt,
+            max_new,
+            GenerationParameters::greedy(),
+            stop.clone(),
+        );
+        assert_eq!(
+            expected,
+            full[..kept],
+            "{label}: the loop must end after {kept} tokens"
+        );
+        let mut with_stop = spec_for(1, &prompt, max_new, None);
+        with_stop.stop = stop;
+        let without = spec_for(2, &other, max_new, None);
+        let served = serve_on_production_model_with(
+            &mut model,
+            prefix_serving_policy(),
+            &[with_stop, without],
+        )
+        .expect("serving succeeds");
+        assert_eq!(
+            served.tokens[&ServingSessionId::new(1)],
+            expected,
+            "{label}"
+        );
+        assert_eq!(
+            served.tokens[&ServingSessionId::new(2)],
+            other_expected,
+            "{label}"
+        );
+        assert_eq!(
+            served.outcomes[&ServingSessionId::new(1)],
+            SessionOutcome::Stopped,
+            "{label}"
+        );
+        assert_eq!(
+            served.outcomes[&ServingSessionId::new(2)],
+            SessionOutcome::Completed,
+            "{label}"
+        );
+    }
+}
+
+/// A wall-clock budget stops a served session before its next token, on the
+/// injected clock: the clock reads once when the batch is served, and once
+/// per token. A budget of 3 ms therefore delivers the loop's first two
+/// tokens, and the session is `Cancelled` by its budget. A session without a
+/// budget beside it runs to completion, and the clock is not read for it.
+#[test]
+fn serving_budget_stops_before_the_next_token_on_the_injected_clock() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let other = prompt_tokens(&mut model, "hey you");
+    let max_new = 4;
+    let full = loop_tokens_under(
+        &mut model,
+        &prompt,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    assert_eq!(full.len(), max_new, "reference stopped early");
+    let other_expected = loop_tokens_under(
+        &mut model,
+        &other,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    let reads = std::cell::Cell::new(0u64);
+    let clock = || {
+        let now = reads.get() + 1;
+        reads.set(now);
+        now
+    };
+    let mut budgeted = spec_for(1, &prompt, max_new, None);
+    budgeted.max_generation_millis = Some(3);
+    let without = spec_for(2, &other, max_new, None);
+    let served = serve_on_production_model_with_clock(
+        &mut model,
+        prefix_serving_policy(),
+        &[budgeted, without],
+        &clock,
+    )
+    .expect("serving succeeds");
+    assert_eq!(served.tokens[&ServingSessionId::new(1)], full[..2]);
+    assert_eq!(
+        served.outcomes[&ServingSessionId::new(1)],
+        SessionOutcome::Cancelled {
+            reason: crate::serving_loop::CancelReason::DeadlineExpired,
+        }
+    );
+    assert_eq!(served.tokens[&ServingSessionId::new(2)], other_expected);
+    assert_eq!(
+        served.outcomes[&ServingSessionId::new(2)],
+        SessionOutcome::Completed
+    );
+}
+
+/// A zero budget delivers no token: the loop's budget check runs before its
+/// first token, so the session is cancelled before it starts. A generous
+/// budget on the system clock changes nothing: the session runs to the loop's
+/// tokens and completes.
+#[test]
+fn serving_budget_of_zero_delivers_nothing_and_a_generous_one_changes_nothing() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefgh");
+    let max_new = 4;
+    let full = loop_tokens_under(
+        &mut model,
+        &prompt,
+        max_new,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    let zero_clock = || 0u64;
+    let mut zero = spec_for(1, &prompt, max_new, None);
+    zero.max_generation_millis = Some(0);
+    let served = serve_on_production_model_with_clock(
+        &mut model,
+        prefix_serving_policy(),
+        &[zero],
+        &zero_clock,
+    )
+    .expect("serving succeeds");
+    assert!(
+        served
+            .tokens
+            .get(&ServingSessionId::new(1))
+            .is_none_or(Vec::is_empty),
+        "a zero budget must deliver no token"
+    );
+    assert_eq!(
+        served.outcomes[&ServingSessionId::new(1)],
+        SessionOutcome::Cancelled {
+            reason: crate::serving_loop::CancelReason::DeadlineExpired,
+        }
+    );
+
+    let mut generous = spec_for(2, &prompt, max_new, None);
+    generous.max_generation_millis = Some(u64::MAX);
+    let served = serve_on_production_model_with(&mut model, prefix_serving_policy(), &[generous])
+        .expect("serving succeeds");
+    assert_eq!(served.tokens[&ServingSessionId::new(2)], full);
+    assert_eq!(
+        served.outcomes[&ServingSessionId::new(2)],
+        SessionOutcome::Completed
     );
 }

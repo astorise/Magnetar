@@ -996,6 +996,24 @@ impl PrefixCacheManager {
         Ok(())
     }
 
+    /// Removes an entry that a create call admitted but whose admission failed
+    /// afterwards (its victims' memory could not be released). Only a `Ready`
+    /// entry is withdrawn: one that was already used, sealed or shared is
+    /// never taken back out from under its holders.
+    pub fn withdraw(&mut self, id: &PrefixCacheEntryId) -> Result<(), PrefixCacheError> {
+        if self.entry(id)?.lifecycle != PrefixCacheLifecycleState::Ready {
+            return Err(PrefixCacheError::PrefixInvalid);
+        }
+        self.entries.remove(id);
+        self.observe(
+            PrefixCacheObservationKind::EntryInvalidated,
+            Some(id.clone()),
+            "prefix cache entry withdrawn after a failed admission",
+            None,
+        );
+        Ok(())
+    }
+
     fn validate_entry_for_request(
         &self,
         id: &PrefixCacheEntryId,

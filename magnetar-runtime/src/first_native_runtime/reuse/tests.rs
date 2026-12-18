@@ -5,6 +5,7 @@ use super::super::production::*;
 use super::super::session_steps::greedy_token_from_logits;
 use super::super::tests::*;
 use super::*;
+use crate::prefix_cache::{PREFIX_FINGERPRINT_VERSION, PrefixCacheCompatibility};
 use crate::speculative_generation::SpeculationSettings;
 use crate::tokenizer::{FixtureTokenizer, SpecialToken, SpecialTokenKind, Tokenizer};
 use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision};
@@ -1354,4 +1355,154 @@ fn eos_as_the_first_token_leaves_an_empty_output_under_exclude() {
         assert_eq!(returned, loop_tokens[..kept], "{output:?}");
         assert_eq!(finish, FinishReason::EosToken, "{output:?}");
     }
+}
+
+// -- The v2 fingerprint on the production path --------------------------------
+
+/// The compatibility a prefix of `tokens` carries under the model: read from a
+/// probe session that is cancelled again.
+fn probe_compatibility(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+) -> PrefixCacheCompatibility {
+    let mut probe = model
+        .begin_step_session_in_scope(PromptInput::TokenIds(tokens.to_vec()), 1, None)
+        .expect("probe session opens");
+    let compatibility = model.prefix_compatibility(&probe, None);
+    model
+        .step_cancel(&mut probe)
+        .expect("probe session cancels");
+    compatibility
+}
+
+#[test]
+fn a_registration_is_keyed_by_the_v2_fingerprint_of_its_tokens() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let prefix = full[..full.len() - 2].to_vec();
+    model
+        .register_prefix(SCOPE, None, &prefix)
+        .expect("prefix registers");
+    let compatibility = probe_compatibility(&mut model, &full);
+    let expected = PrefixCacheFingerprint::from_compatibility(&prefix, &compatibility, SCOPE)
+        .expect("declared");
+    let entry = &model.prefix_store.entries[0];
+    assert_eq!(entry.fingerprint.version(), PREFIX_FINGERPRINT_VERSION);
+    assert_eq!(entry.fingerprint, expected);
+}
+
+#[test]
+fn a_registration_under_any_other_compatibility_field_is_a_safe_miss() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &full, 4);
+    let prefix = full[..full.len() - 2].to_vec();
+    model
+        .register_prefix(SCOPE, None, &prefix)
+        .expect("prefix registers");
+    let base = probe_compatibility(&mut model, &full);
+    let recorded = model.prefix_store.entries[0].fingerprint.clone();
+
+    type Mutate = fn(&mut PrefixCacheCompatibility);
+    let mutations: [(&str, Mutate); 7] = [
+        ("model revision", |c| {
+            c.model_revision = Some("other-revision".into())
+        }),
+        ("tokenizer revision", |c| {
+            c.tokenizer_revision = Some("other-tokenizer".into())
+        }),
+        ("template", |c| c.template = Some("other-template".into())),
+        ("position encoding", |c| {
+            c.position_encoding = Some("other-position".into())
+        }),
+        ("attention", |c| {
+            c.attention_implementation = Some("other-attention".into())
+        }),
+        ("KV precision", |c| {
+            c.quantization_mode = Some("kv-precision-other".into())
+        }),
+        ("adapter set", |c| c.adapter = Some(adapter('a'))),
+    ];
+    for (field, mutate) in mutations {
+        let mut other = base.clone();
+        mutate(&mut other);
+        model.prefix_store.entries[0].fingerprint =
+            PrefixCacheFingerprint::from_compatibility(&prefix, &other, SCOPE).expect("declared");
+        let hits = model.prefix_reuse_hits();
+        let misses = model.prefix_reuse_misses();
+        let run = generate_with(
+            &mut model,
+            &full,
+            GenerationParameters::greedy().with_prefix_scope(SCOPE),
+            4,
+        );
+        assert_eq!(
+            run.result.output.generated_token_ids, expected,
+            "{field}: tokens"
+        );
+        assert_eq!(model.prefix_reuse_hits(), hits, "{field}: nothing reused");
+        assert_eq!(
+            model.prefix_reuse_misses(),
+            misses + 1,
+            "{field}: a counted safe miss"
+        );
+    }
+
+    // The recorded fingerprint restored, the same registration is reused.
+    model.prefix_store.entries[0].fingerprint = recorded;
+    let hits = model.prefix_reuse_hits();
+    let run = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy().with_prefix_scope(SCOPE),
+        4,
+    );
+    assert_eq!(run.result.output.generated_token_ids, expected);
+    assert_eq!(model.prefix_reuse_hits(), hits + 1);
+}
+
+#[test]
+fn a_prefix_reused_by_a_request_outlives_the_unused_ones_when_the_store_is_full() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    assert!(
+        full.len() > MAX_REGISTERED_PREFIXES + 1,
+        "the prompt is long enough"
+    );
+    for length in 1..=MAX_REGISTERED_PREFIXES {
+        model
+            .register_prefix(SCOPE, None, &full[..length])
+            .expect("prefix registers");
+    }
+    // This prompt shares only the one-token prefix, so its request reuses it
+    // and makes it the most recently used registration.
+    let other: TokenId = if full[1] == 5 { 6 } else { 5 };
+    let touching = vec![full[0], other];
+    let expected = baseline(&mut model, &touching, 2);
+    let run = generate_with(
+        &mut model,
+        &touching,
+        GenerationParameters::greedy().with_prefix_scope(SCOPE),
+        2,
+    );
+    assert_eq!(run.result.output.generated_token_ids, expected);
+    assert_eq!(model.prefix_reuse_hits(), 1);
+
+    model
+        .register_prefix(SCOPE, None, &[full[0], other])
+        .expect("another prefix registers");
+    let kept: Vec<Vec<TokenId>> = model
+        .prefix_store
+        .entries
+        .iter()
+        .map(|entry| entry.tokens.clone())
+        .collect();
+    assert!(
+        kept.contains(&full[..1].to_vec()),
+        "the reused prefix is kept"
+    );
+    assert!(
+        !kept.contains(&full[..2].to_vec()),
+        "the least recently used prefix is the one evicted"
+    );
 }

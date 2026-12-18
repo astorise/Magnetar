@@ -395,5 +395,7 @@ impl<M> OverlapPipeline<M> {
     }
 }
 
+pub mod serving_pipeline;
+
 #[cfg(test)]
 mod tests;

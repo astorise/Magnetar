@@ -10,10 +10,24 @@
 //! The loop does not execute kernels, hold Provider or Device handles, or
 //! allocate memory. The caller executes each planned [`ServingStep`] and
 //! reports per-session [`StepOutcome`]s back through
-//! [`ContinuousServingLoop::complete_step`]. Only one step is in flight at a
-//! time. A session cancelled while its step is in flight stops producing
-//! output immediately, but its KV commitment (its slot) is retired only when
-//! that step completes.
+//! [`ContinuousServingLoop::complete_step`].
+//!
+//! The in-flight window has a configurable depth (see
+//! [`ContinuousServingLoop::with_pipeline_depth`]). The default depth is one,
+//! which keeps a single step in flight. With depth `d`, up to `d` steps may be
+//! planned before the oldest one completes. Steps are completed strictly in
+//! planning order, and the contract that holds at every depth is:
+//!
+//! - a session that belongs to any in-flight step is never planned into a
+//!   later step, so its next token is not planned before its current step
+//!   reports back;
+//! - tokens and prefill progress are applied only by `complete_step`, so a
+//!   later step never observes an earlier step's outputs early;
+//! - a failed step ([`ContinuousServingLoop::fail_step`]) fails only its own
+//!   sessions; later steps keep running with their sessions intact;
+//! - a session cancelled while a step is in flight stops producing output
+//!   immediately, but its KV commitment (its slot) is retired only when every
+//!   in-flight step that contains it has completed or failed.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
@@ -177,6 +191,10 @@ pub struct ServingStep {
     pub time_step: u64,
     pub decode: Vec<ServingSessionId>,
     pub prefill: Vec<PrefillChunk>,
+    /// Ids of the earlier steps that were still in flight when this step was
+    /// planned. The step is ordered after each of them: it is completed (or
+    /// failed) only once they are. Empty at depth one.
+    depends_on: Vec<u64>,
 }
 
 impl ServingStep {
@@ -184,8 +202,21 @@ impl ServingStep {
         self.decode.len() + self.prefill.iter().map(|chunk| chunk.len).sum::<usize>()
     }
 
+    /// Earlier in-flight steps this step was planned after.
+    pub fn depends_on(&self) -> &[u64] {
+        &self.depends_on
+    }
+
     fn contains(&self, id: &ServingSessionId) -> bool {
         self.decode.contains(id) || self.prefill.iter().any(|chunk| chunk.session == *id)
+    }
+
+    /// Sessions this step carries, in decode then prefill order.
+    fn sessions(&self) -> impl Iterator<Item = ServingSessionId> + '_ {
+        self.decode
+            .iter()
+            .copied()
+            .chain(self.prefill.iter().map(|chunk| chunk.session))
     }
 }
 
@@ -299,24 +330,44 @@ pub struct ContinuousServingLoop {
     next_step: u64,
     sessions: BTreeMap<ServingSessionId, Session>,
     committed_kv_tokens: usize,
-    in_flight: Option<ServingStep>,
+    /// Maximum number of steps in flight at once (at least one).
+    depth: usize,
+    /// Steps planned and not yet completed or failed, oldest first.
+    in_flight: VecDeque<ServingStep>,
 }
 
 impl ContinuousServingLoop {
+    /// Creates a loop with one step in flight at a time.
     pub fn new(policy: ServingPolicy) -> Result<Self, ServingError> {
+        Self::with_pipeline_depth(policy, 1)
+    }
+
+    /// Creates a loop that keeps up to `depth` steps in flight. Depth one is
+    /// the default behavior of [`ContinuousServingLoop::new`].
+    pub fn with_pipeline_depth(policy: ServingPolicy, depth: usize) -> Result<Self, ServingError> {
         policy.validate()?;
+        if depth == 0 {
+            return Err(ServingError::InvalidPolicy {
+                reason: "pipeline depth must be non-zero",
+            });
+        }
         Ok(Self {
             policy,
             now: 0,
             next_step: 1,
             sessions: BTreeMap::new(),
             committed_kv_tokens: 0,
-            in_flight: None,
+            depth,
+            in_flight: VecDeque::new(),
         })
     }
 
     pub fn policy(&self) -> ServingPolicy {
         self.policy
+    }
+
+    pub fn pipeline_depth(&self) -> usize {
+        self.depth
     }
 
     pub fn now(&self) -> u64 {
@@ -327,8 +378,20 @@ impl ContinuousServingLoop {
         self.committed_kv_tokens
     }
 
+    /// The oldest step in flight, the one `complete_step` or `fail_step` must
+    /// name next.
     pub fn in_flight(&self) -> Option<&ServingStep> {
-        self.in_flight.as_ref()
+        self.in_flight.front()
+    }
+
+    /// Every step in flight, oldest first.
+    pub fn in_flight_steps(&self) -> impl Iterator<Item = &ServingStep> + '_ {
+        self.in_flight.iter()
+    }
+
+    /// Whether `id` belongs to some step in flight.
+    fn is_in_flight(&self, id: &ServingSessionId) -> bool {
+        self.in_flight.iter().any(|step| step.contains(id))
     }
 
     pub fn phase(&self, id: ServingSessionId) -> Option<SessionPhase> {
@@ -474,8 +537,10 @@ impl ContinuousServingLoop {
 
     /// Plans the next mixed step, or returns `None` when nothing is runnable.
     pub fn plan_step(&mut self) -> Result<Option<ServingStep>, ServingError> {
-        if let Some(step) = &self.in_flight {
-            return Err(ServingError::StepInFlight { step: step.id });
+        if self.in_flight.len() >= self.depth
+            && let Some(oldest) = self.in_flight.front()
+        {
+            return Err(ServingError::StepInFlight { step: oldest.id });
         }
         self.now += 1;
         self.expire_deadlines();
@@ -558,9 +623,10 @@ impl ContinuousServingLoop {
             time_step: self.now,
             decode,
             prefill,
+            depends_on: self.in_flight.iter().map(|earlier| earlier.id).collect(),
         };
         self.next_step += 1;
-        self.in_flight = Some(step.clone());
+        self.in_flight.push_back(step.clone());
         Ok(Some(step))
     }
 
@@ -571,16 +637,7 @@ impl ContinuousServingLoop {
         step_id: u64,
         outcomes: &BTreeMap<ServingSessionId, StepOutcome>,
     ) -> Result<(), ServingError> {
-        let step = match &self.in_flight {
-            None => return Err(ServingError::NoStepInFlight),
-            Some(step) if step.id != step_id => {
-                return Err(ServingError::StepMismatch {
-                    expected: step.id,
-                    actual: step_id,
-                });
-            }
-            Some(step) => step.clone(),
-        };
+        let step = self.oldest_step_for(step_id)?;
         for id in outcomes.keys() {
             if !step.contains(id) {
                 return Err(ServingError::UnexpectedStepOutcome(*id));
@@ -615,7 +672,7 @@ impl ContinuousServingLoop {
             }
         }
 
-        self.in_flight = None;
+        self.in_flight.pop_front();
         for (id, _) in &expectations {
             if self.sessions[id].phase == SessionPhase::Finished {
                 continue;
@@ -629,6 +686,39 @@ impl ContinuousServingLoop {
         }
         self.release_retired();
         Ok(())
+    }
+
+    /// Fails the oldest in-flight step as a whole. Only the sessions of that
+    /// step fail, with `reason`. Their progress is not applied and their KV
+    /// commitments are retired once no other in-flight step holds them. Later
+    /// in-flight steps carry disjoint sessions and continue unchanged, and
+    /// must still be completed or failed in order.
+    pub fn fail_step(&mut self, step_id: u64, reason: &str) -> Result<(), ServingError> {
+        let step = self.oldest_step_for(step_id)?;
+        self.in_flight.pop_front();
+        for id in step.sessions() {
+            self.finish_session(
+                id,
+                SessionOutcome::Failed {
+                    reason: reason.to_owned(),
+                },
+            );
+        }
+        self.release_retired();
+        Ok(())
+    }
+
+    /// The oldest in-flight step, provided the caller names it. Errors leave
+    /// the in-flight window unchanged.
+    fn oldest_step_for(&self, step_id: u64) -> Result<ServingStep, ServingError> {
+        match self.in_flight.front() {
+            None => Err(ServingError::NoStepInFlight),
+            Some(step) if step.id != step_id => Err(ServingError::StepMismatch {
+                expected: step.id,
+                actual: step_id,
+            }),
+            Some(step) => Ok(step.clone()),
+        }
     }
 
     fn apply_decode(&mut self, id: ServingSessionId, outcome: Option<StepOutcome>) {
@@ -720,14 +810,13 @@ impl ContinuousServingLoop {
     }
 
     /// Releases the KV commitment of finished sessions that are no longer part
-    /// of the step in flight. Their slots become reusable only at this point.
+    /// of any step in flight. Their slots become reusable only at this point.
     fn release_retired(&mut self) {
-        let in_flight = self.in_flight.as_ref();
         let mut released = 0;
         for (id, session) in self.sessions.iter_mut() {
             if session.holds_commit
                 && session.phase == SessionPhase::Finished
-                && !in_flight.is_some_and(|step| step.contains(id))
+                && !self.in_flight.iter().any(|step| step.contains(id))
             {
                 session.holds_commit = false;
                 released += session.commit_tokens();
@@ -829,11 +918,16 @@ impl ContinuousServingLoop {
         needed.min(self.policy.max_step_tokens)
     }
 
+    /// Sessions of `phase` that can take part in the next step. A session that
+    /// belongs to a step in flight is excluded: its progress and its next token
+    /// are not known until that step completes.
     fn ready_ids(&self, phase: SessionPhase) -> Vec<ServingSessionId> {
         let capacity = self.policy.stream_capacity;
         self.sessions
             .iter()
-            .filter(|(_, session)| session.phase == phase && session.stream.len() < capacity)
+            .filter(|(id, session)| {
+                session.phase == phase && session.stream.len() < capacity && !self.is_in_flight(id)
+            })
             .map(|(id, _)| *id)
             .collect()
     }
