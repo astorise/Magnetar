@@ -8,7 +8,7 @@ Round 32 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md
 
 The layer placement is the pattern to follow: the Runtime decides it and hands it to the Provider through `ProviderExecutionApi::apply_layer_placement` before any weight is written, and `MAGNETAR_LAYER_PLACEMENT_SHARES` is a Runtime-side override, not a Provider's private variable.
 
-The maintainer decided on 2026-12-11 (D9 and D10 of [`explore-component-kernel-ir-and-device-routing`](../explore-component-kernel-ir-and-device-routing/design.md)) that the Runtime owns the host-memory budget, that a configuration declares it, and that an optimizer of the declared values, if any, comes after the configuration. That exploration names this work "stage A, a change of its own". This is that change.
+The maintainer decided on 2026-12-11 (D9 and D10 of [`explore-component-kernel-ir-and-device-routing`](../archive/2026-12-19-explore-component-kernel-ir-and-device-routing/design.md)) that the Runtime owns the host-memory budget, that a configuration declares it, and that an optimizer of the declared values, if any, comes after the configuration. That exploration names this work "stage A, a change of its own". This is that change.
 
 ## What Changes
 
