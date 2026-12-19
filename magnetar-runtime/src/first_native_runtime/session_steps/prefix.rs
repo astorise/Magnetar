@@ -288,7 +288,16 @@ impl ProductionLoadedModel {
             provider.as_ref(),
         );
         compatibility.quantization_mode = kv_quantization_mode(precisions);
+        compatibility.model_scope = self.model_bound_prefix_scope();
         compatibility
+    }
+
+    /// The model-bound scope of this model's prefix keys: `None` while the
+    /// caller has not opted in (`set_model_bound_prefix_cache`), so the keys
+    /// are the unscoped ones as before.
+    pub(crate) fn model_bound_prefix_scope(&self) -> Option<String> {
+        self.model_bound_prefix_instance()
+            .map(|instance| model_instance_cache_scope(&self.runtime, instance))
     }
 
     /// The v2 fingerprint of `tokens` as a prefix under `scope` and
@@ -307,6 +316,35 @@ impl ProductionLoadedModel {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+/// The cache scope of Model Instance `instance` in `runtime`. An instance that
+/// is not serving yields the empty scope, which fails the fingerprint closed.
+/// With warmup tracking on, the scope is its serving identity, which carries
+/// the generation (`ModelBoundIdentity::cache_scope`). Without tracking, it is
+/// the instance id with its artifact digest: ids are issued once per manager,
+/// so two instances never share a scope.
+fn model_instance_cache_scope(runtime: &Runtime, instance: &ModelInstanceId) -> String {
+    let manager = runtime.model_instances();
+    if manager.generation_reference(instance).is_err() {
+        return String::new();
+    }
+    if manager.warmup_tracker().is_some() {
+        return manager
+            .serving_identity(instance)
+            .map_or_else(|_| String::new(), |identity| identity.cache_scope());
+    }
+    let Ok(record) = manager.instance(instance) else {
+        return String::new();
+    };
+    let id = instance.as_str();
+    let artifact = &record.definition.artifact.digest;
+    let digest = format!("{}:{}", artifact.algorithm, artifact.value);
+    format!(
+        "model-instance:{}:{id}|artifact:{}:{digest}",
+        id.len(),
+        digest.len()
+    )
+}
+
 /// The template a production prefix is registered under. A prefix is given as
 /// token ids the caller already rendered, so the template is carried by the
 /// tokens themselves, and two requests with the same prefix tokens compute the
