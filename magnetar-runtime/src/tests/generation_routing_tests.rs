@@ -8,7 +8,9 @@ use crate::inference_api::{ModelLoadingApiRequest, load_model};
 use crate::instance_routing::*;
 use crate::kv_cache::{
     KvCache, KvCacheCompatibility, KvCacheId, KvCacheLayoutMetadata, KvCacheScope,
+    KvCacheSharingPolicy, KvTenantId,
 };
+use crate::kv_page_pool::KvForkScope;
 use crate::model::ModelTrustStore;
 use crate::model_instance::{ModelInstanceId, ModelInstanceLifecycleState, ModelInstanceReadiness};
 use crate::model_loading::{
@@ -351,4 +353,61 @@ fn selection_returns_the_chosen_instance_with_its_routing_log() {
             exclusion: None,
         }
     );
+}
+
+/// Prefix forks share physical pages, so pressure counts each physical page
+/// once. The first instance holds two physical pages through three caches
+/// (an original and two forks): 25 percent. The second holds three distinct
+/// pages: 37 percent. Counting page-table lengths would put the first at 75
+/// percent and send the request to the heavier instance.
+#[test]
+fn forked_caches_count_their_shared_physical_pages_once() {
+    let (mut runtime, ids) = runtime_with_instances(2);
+    let (first, second) = (ids[0].clone(), ids[1].clone());
+    assert!(first < second);
+    let tenant = KvTenantId::new("tenant").unwrap();
+    let requested = KvCacheCompatibility::new(
+        GenerationModelReference::ModelInstance(first.clone()),
+        TokenizerId::new("tokenizer").unwrap(),
+    );
+    // Forks need an owning tenant, so the source is created for one.
+    let source = runtime
+        .kv_caches_mut()
+        .create_for_tenant(&tenant, {
+            let mut cache = KvCache::new(
+                KvCacheId::new("shared-original").unwrap(),
+                KvCacheScope::Session,
+                requested.clone(),
+                KvCacheLayoutMetadata::contiguous(1, 1, 2, 4096, ComputeDType::Float32),
+            );
+            cache.policy.sharing = KvCacheSharingPolicy::AllowWithinSession;
+            cache
+        })
+        .unwrap();
+    runtime.prefill_kv_cache_completed(&source, 32).unwrap();
+    occupy(&mut runtime, &second, "distinct", 48);
+
+    for _ in 0..2 {
+        runtime
+            .kv_caches_mut()
+            .fork_prefix(&tenant, &source, &requested, KvForkScope::Full)
+            .expect("the fork shares the source's pages");
+    }
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 5);
+
+    let signals = full_signals(&[first.clone(), second.clone()]);
+    let decision = runtime
+        .route_generation_instance(&request(&runtime, &first, 4), &signals)
+        .unwrap();
+
+    let cost_of = |id: &ModelInstanceId| {
+        decision
+            .considered
+            .iter()
+            .find(|c| c.instance == id.as_str())
+            .and_then(|c| c.cost)
+    };
+    assert_eq!(cost_of(&first), Some(125));
+    assert_eq!(cost_of(&second), Some(137));
+    assert_eq!(decision.instance, first);
 }

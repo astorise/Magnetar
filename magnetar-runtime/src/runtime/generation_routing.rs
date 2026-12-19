@@ -105,7 +105,7 @@ impl Runtime {
     fn kv_footprint(&self, instance: &ModelInstanceId) -> Result<(u64, u64), InstanceRoutingError> {
         let model = GenerationModelReference::ModelInstance(instance.clone());
         let mut tokens = 0u64;
-        let mut pages = 0u64;
+        let mut physical_pages = std::collections::BTreeSet::new();
         for cache in self.kv_caches.caches().filter(|cache| {
             cache.compatibility.model == model
                 && !matches!(
@@ -123,9 +123,20 @@ impl Runtime {
                 metadata.page_size_tokens, DEFAULT_KV_PAGE_SIZE_TOKENS,
                 "every Runtime KV pool is built with the default page size"
             );
-            pages = pages.saturating_add(u64::from(metadata.page_count));
+            // Forks share physical pages copy-on-write, so the page table's
+            // length would count one physical page once per fork. The union of
+            // physical page indices is the instance's real footprint.
+            let held = self
+                .kv_caches
+                .physical_page_indices(&cache.id)
+                .map_err(|error| InstanceRoutingError::KvAccounting {
+                    instance: instance.clone(),
+                    reason: error.to_string(),
+                })?;
+            physical_pages.extend(held);
             tokens = tokens.saturating_add(u64::from(cache.layout.current_token_length));
         }
+        let pages = physical_pages.len() as u64;
         Ok((tokens, pages))
     }
 }

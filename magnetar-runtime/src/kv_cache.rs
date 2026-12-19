@@ -941,6 +941,17 @@ impl KvCacheManager {
             .ok_or(KvCacheError::CacheInternal)
     }
 
+    /// The physical page indices cache `id` holds, for Runtime-internal
+    /// accounting that must not double count pages shared by forks. Indices
+    /// only: no rows, tokens or tenant data leave the pool, and the accessor
+    /// is crate-private for the same reason as `page_pool`.
+    pub(crate) fn physical_page_indices(&self, id: &KvCacheId) -> Result<Vec<u32>, KvCacheError> {
+        self.pages
+            .pages_of(id)
+            .map(|pages| pages.iter().map(|page| page.index()).collect())
+            .map_err(pool_error)
+    }
+
     /// Page accounting of one cache, in the [`KvCachePageMetadata`] shape.
     pub fn page_metadata(&self, id: &KvCacheId) -> Result<KvCachePageMetadata, KvCacheError> {
         self.pages.page_metadata(id).map_err(pool_error)
