@@ -83,6 +83,7 @@ mod instance_routing_tests;
 mod kernels_tests;
 mod kv_cache_tests;
 mod kv_format_planning_tests;
+mod kv_offload_policy_tests;
 mod kv_tier_store_tests;
 mod memory_quota_tests;
 mod model_loading_tests;
