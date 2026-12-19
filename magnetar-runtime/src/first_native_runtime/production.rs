@@ -1302,6 +1302,7 @@ pub(super) fn prepare_production_generation(
 
     let provider_binding = ProviderBinding::new(provider.metadata().name.clone());
     let mut runtime = Runtime::builder()
+        .config(production_runtime_config())
         .register_provider(provider.clone())
         .model_execution_engine(std::sync::Arc::new(E2eRuntimeModelExecutionEngine {
             fixture: fixture.clone(),
@@ -1898,6 +1899,7 @@ impl ProductionLoadedModel {
             kv_pool: kv_pool.clone(),
         };
         let mut runtime = Runtime::builder()
+            .config(production_runtime_config())
             .register_provider(provider.clone())
             .model_execution_engine(std::sync::Arc::new(execution_engine.clone()))
             .trust_store(trust_store)
