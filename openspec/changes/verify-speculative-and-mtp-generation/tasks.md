@@ -9,7 +9,7 @@
 - [ ] 2.1 Implement the verify step: extend graph over the last committed token plus `k` drafts, greedy acceptance, the target's correction, KV commit of accepted rows only.
 - [x] 2.2 Implement the n-gram draft source over the request's prompt and generated tokens.
 - [ ] 2.3 Add `GenerationParameters` speculation settings, the instance default, the disable control and drafted/accepted usage counts.
-- [ ] 2.4 Capture and replay verify steps for a small set of draft lengths; adaptive length within the bound; per-request fallback to target-only steps.
+- [ ] 2.4 Capture and replay verify steps for a small set of draft lengths; adaptive length within the bound; per-request fallback to target-only steps. (Note: adaptive length and per-request fallback now run on the production step path through `SpeculationController`; capture and replay of verify steps is still open and needs a device.)
 - [ ] 2.5 Tests: greedy identity with target-only generation (tiny bundle on Reference CPU, real checkpoint on CUDA); all-rejected and all-accepted steps; cancellation during verification leaves committed KV unchanged; no cross-request draft input.
 - [ ] 2.6 Campaign: Qwen2.5 and Mistral 7B (`Q8_0`, `Q4_K_M`) on the RTX 3060, code and prose prompts: acceptance rate, tokens per step, TPOT with and without speculation.
 
@@ -88,3 +88,12 @@ Ticked in this pass: none. Not ticked, with reasons:
 - 2.5, 2.3, 3.2, 3.3: unchanged. Cancellation during verification and per-request draft isolation remain untested; the stochastic acceptance test needs 3.2.
 - Note on draft KV: after a step where every draft is accepted, the draft decoder's row for the last accepted draft is fed by the next proposal (lazy catch-up), so the draft KV is at most one row behind the committed prefix; it equals the committed prefix after any step with a rejected draft.
 - Outside the file zone: one line `mod speculation_wiring_tests;` added to `magnetar-runtime/src/tests.rs` to register the new test module.
+
+## Implementation status (production speculation controller slice, task 2.4)
+
+Wired: `first_native_runtime/reuse.rs` (`run_speculative`) now builds a `SpeculationController` with `for_request` over the effective settings (kill switch applied) and greedy parameters. Each step draws its draft length from the controller and feeds the step's drafted and accepted counts back with `observe_step`. Adaptive length stays on the ladder within the bound, and after a low-acceptance window the request runs target-only steps (empty drafts) for the rest of its life. The controller attaches in `reuse.rs` rather than in `SpeculativeSession`: a `with_controller` constructor does not exist and `speculative_generation.rs` is outside this slice's file zone, so the session keeps its own inline adaptation, which the production path no longer reads. Tests: `first_native_runtime/reuse/speculation_controller_tests.rs` (5 tests on the Reference CPU Qwen fixture): greedy identity with usage counts for all-accepted and all-rejected drafts; draft length trajectory `4, 2, 1, ...` then zero after the window; low-acceptance fallback after eight drafted steps (11 steps, 3 target-only); kill-switch values keep every step target-only with no draft requested; unset or falsy values keep speculation on. Mutation checks: session length instead of controller, observations dropped, kill switch ignored; each fails a test.
+
+Ticked in this pass: none. Not ticked, with reasons:
+- 2.4: the adaptive length and per-request fallback are on the production path and tested. Capture and replay of verify steps for lengths 1, 2, 4 is not done: it needs a device and the extend-graph export (1.1).
+- The kill switch is tested through its pure mapping (`speculation_for_request`), not by setting `MAGNETAR_DISABLE_SPECULATION` in the process: the test binary runs in parallel and the environment is shared, so the env read itself is covered only by code review.
+- 2.5: the cancellation-during-verification test and the per-request draft isolation test remain open.
