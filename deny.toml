@@ -40,11 +40,19 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
     "ISC",
     "Unicode-3.0",
     "Zlib",
 ]
 confidence-threshold = 0.9
+
+# `colored` (MPL-2.0, weak file-level copyleft) is pulled in transitively by
+# `tokenizers 1.0` (`tk-encode` -> `ptr_hash` -> `colored`). Scope the
+# allowance to this single crate rather than opening MPL-2.0 workspace-wide.
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "colored"
 
 [sources]
 unknown-registry = "deny"
