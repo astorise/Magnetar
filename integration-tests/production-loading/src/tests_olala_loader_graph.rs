@@ -1,6 +1,7 @@
 //! Build real Component graph segments from the pinned loader's Olala plans.
 //!
-//! This validates graph construction only; no checkpoint payload is loaded.
+//! The full-size profile is used for graph construction only. The separate
+//! tiny synthetic checkpoint supplies the Runtime CPU test's weight bytes.
 
 use magnetar_loader_huggingface::{
     olala_attention_weights::plan_pinned_mini_attention_weights,
@@ -152,5 +153,37 @@ fn pinned_olala_loader_plans_build_mamba_and_attention_component_segments() {
                     .is_err()
             );
         }
+    }
+}
+
+#[test]
+fn tiny_olala_checkpoint_matches_the_runtime_inventory_and_upstream_weights() {
+    let bytes = include_bytes!("../../../magnetar-runtime/fixtures/olala-tiny.safetensors");
+    let checkpoint = magnetar_format_safetensors::parse(bytes).unwrap();
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../magnetar-runtime/fixtures/olala-hybrid-reference.json"
+    ))
+    .unwrap();
+    let weights = reference["weights"].as_object().unwrap();
+    assert_eq!(checkpoint.tensors.len(), weights.len());
+    // The CPU fixture consumes contiguous, name-sorted F32 payloads. Validate
+    // that contract here with the real format parser and per-tensor digests.
+    let mut offset = 0;
+    for tensor in checkpoint.tensors {
+        let expected = &weights[&tensor.name];
+        let shape: Vec<u64> = serde_json::from_value(expected["shape"].clone()).unwrap();
+        let data: Vec<f32> = serde_json::from_value(expected["data"].clone()).unwrap();
+        let payload: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(tensor.storage_dtype, magnetar_runtime::ModelDType::F32);
+        assert_eq!(tensor.shape, shape, "{}", tensor.name);
+        assert_eq!(tensor.offset_bytes, Some(offset), "{}", tensor.name);
+        assert_eq!(tensor.size_bytes, Some(payload.len() as u64));
+        assert_eq!(
+            tensor.digest,
+            Some(magnetar_runtime::ModelDigest::sha256(&payload)),
+            "{}",
+            tensor.name
+        );
+        offset += payload.len() as u64;
     }
 }

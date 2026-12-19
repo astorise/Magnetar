@@ -17,8 +17,10 @@
 ## 3. G06 Conditional expert parallelism
 
 - [ ] 3.1 Implement G06: Multi-GPU MoE SHALL qualify expert placement, duplication and load balancing under explicit interconnect capacity, routing ownership and per-Device budgets.
+  - Status (pure planner, unticked): `magnetar-runtime/src/moe_expert_placement.rs` plans placement, duplication and rebalancing under per-Device memory, declared link capacity and affinity, with rendezvous routing ownership and a recorded cost (bytes moved, duplicated bytes, loads, link usage). Tested in `tests/moe_expert_placement_tests.rs`. Still open: no live caller in the Runtime or a Provider; no real multi-GPU MoE workload and no measured per-step link capacity (the CI pair has no peer access); no executor applies a plan to a Provider, so demand is not yet measured from a run.
 - [ ] 3.2 Add the positive conformance case: when a real multi-GPU MoE workload changes expert demand, verify expert balance, communication, duplication memory and accepted throughput are measured.
 - [ ] 3.3 Add the failure/isolation case: when rebalancing would violate affinity or exceed link/memory budgets, verify the new placement is rejected and the current valid generation remains or fails explicitly.
+  - Status (unticked): the planner's refusals are tested as named results (affinity, memory, link capacity, no path, insufficient improvement) and leave the current placement and generation unchanged. Still open: the Runtime does not yet apply a plan to a live Provider, so the isolation case (the live generation keeps serving after a refused rebalance) is not exercised end to end.
 
 ## 4. Qualification, rollout and documentation
 

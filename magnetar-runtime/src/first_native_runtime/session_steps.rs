@@ -35,9 +35,13 @@ use crate::speculative_generation::VerifyTarget;
 mod tests;
 
 mod lifecycle;
+mod offload;
 mod prefill;
 mod prefix;
 mod serving;
+mod state_transfer;
+pub use offload::{RestoreChoice, SessionOffloadError, SessionOffloadReceipt, SessionRestore};
+pub use state_transfer::inspectable_rng;
 mod verify;
 
 pub(super) use self::verify::*;
@@ -131,6 +135,13 @@ struct StagedPrefill {
 }
 
 impl FirstNativeStepSession {
+    /// The session's identity. A restored session's snapshot is held in the
+    /// caller's `InferenceStateStore` under this id; release it with
+    /// `store.release(session.session_id())` once the session has finished.
+    pub fn session_id(&self) -> &InferenceSessionId {
+        &self.session
+    }
+
     pub fn phase(&self) -> FirstNativeStepPhase {
         self.phase
     }

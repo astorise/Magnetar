@@ -1,6 +1,6 @@
 ## Context
 
-Stage A of [`explore-component-kernel-ir-and-device-routing`](../explore-component-kernel-ir-and-device-routing/design.md) (decisions D9 and D10, recorded on 2026-12-11 with the maintainer). It needs no spike and moves no performance number. It closes a safety gap that round 32 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md) hit, and it gives every later setting (tier size, reserve, layer split, CPU-lane share) one declared place.
+Stage A of [`explore-component-kernel-ir-and-device-routing`](../archive/2026-12-19-explore-component-kernel-ir-and-device-routing/design.md) (decisions D9 and D10, recorded on 2026-12-11 with the maintainer). It needs no spike and moves no performance number. It closes a safety gap that round 32 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md) hit, and it gives every later setting (tier size, reserve, layer split, CPU-lane share) one declared place.
 
 What the code does today (read on 2026-12-13, Provider checkout `6ab6604`, Magnetar `main` `f9331ede`):
 
@@ -17,9 +17,9 @@ What the code does today (read on 2026-12-13, Provider checkout `6ab6604`, Magne
 
 The Runtime's own `MAGNETAR_*` reads (13 distinct names in `magnetar-runtime`, test files and test hooks excluded, including `MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES`; `MAGNETAR_STEP_CAPTURE_TRACE` is also among the CUDA Provider's six diagnostics) are not migrated here. Task 1.3 inventories them to decide whether they belong to the same policy.
 
-## Inventory (task 1.3, in part)
+## Inventory (task 1.3)
 
-Read from the code on 2026-12-13, one row for each name; five rows were re-checked against the source (the cache reserves, the host tier's shift, the prefill buckets, the multi-capture switch). Classes of the 28 names the CUDA Provider reads: 4 sizes, 3 counts, 3 modes, 11 switches, 1 path (the seed) and 6 diagnostics. The 13 names of the Runtime: 4 sizes, 1 list (the prefill buckets), 4 modes, 2 switches, 1 path and 1 diagnostic shared with the Provider. The values that migrate first (task 3.4) are the sizes, then the counts:
+Read from the code on 2026-12-13, one row for each name; five rows were re-checked against the source (the cache reserves, the host tier's shift, the prefill buckets, the multi-capture switch). Classes of the names the CUDA Provider reads, corrected on 2026-12-19 from its source (the table of each name, its bounds and its decision is in `tuning-inventory.md`): 29 names, 2 sizes, 6 counts, 2 modes, 12 switches, 1 path (the seed) and 6 diagnostics. The first count (28, with 4 sizes) took into the Provider four of the Runtime's names in the table below. The 13 names of the Runtime: 4 sizes, 1 list (the prefill buckets), 4 modes, 2 switches, 1 path and 1 diagnostic shared with the Provider. The values that migrate first (task 3.4) are the sizes, then the counts:
 
 | Value | Type and unit | Default when unset | Programmatic override |
 | --- | --- | --- | --- |
@@ -35,7 +35,7 @@ Read from the code on 2026-12-13, one row for each name; five rows were re-check
 | `MAGNETAR_KV_EXACT_ROWS` | rows | 1024 | `KvPrecisions::with_exact_rows` |
 | `MAGNETAR_PREFILL_CHUNK` | tokens | 2048 | `set_prefill_chunk` |
 
-Whether `MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES` count host or Device bytes is not established; task 1.3 settles it before they join the quota.
+`MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES` bound Provider-resident tensors (the pooled KV stores, the recorded prefill intermediates): Device memory on CUDA, never page-locked, so neither joins the pinned quota (task 1.3).
 
 What the inventory shows, and what P4 has to settle:
 
@@ -100,6 +100,18 @@ At load the Provider prints one line with the values in force and the quota it r
 ### P7. An optimizer is not in this change
 
 D10 puts an optimizer after the configuration, as a proposer inside an envelope the configuration declares, admitted through the Runtime's qualification, canary, hysteresis and rollback. The bounds of P4 are that envelope. Whether `run-bounded-external-autotuning` covers policy values, or a change of its own does, stays open question 2 of that decision.
+
+### P8. One channel carries the declared values from the Runtime to each Provider
+
+P4 says what a value is. P8 says how it reaches the Provider, so that each Provider does not write its own reader.
+
+- **Declaration.** `ProviderExecutionApi::tuning_declarations` lists a Provider's values (`magnetar-provider-api`, `provider_tuning`). Each one has a name, the environment variable that set it before the policy, a kind, bounds and a default. The kind is also the class of P4: a size in a unit, a count of a unit, one of a set of modes, or a switch. The default is `None` when the Provider computes it itself, for example from the Device. The trait's default declares nothing.
+- **Configuration.** `TuningPolicy.provider_values` maps a Provider's name to explicit values (F9: a typed `RuntimeConfig` field). It is empty by default. The production loaders build their own Runtime, so an embedder declares the configuration once for the process with `set_production_runtime_config`, as it pushes the Qwen Component with `register_qwen_component_artifact`. Every production load that starts afterwards builds its Runtime with it. With nothing declared the loaders get `RuntimeConfig::default()`, as before. The same call makes the pinned quota's node share (`TuningPolicy.host_memory`) reachable in production: until now the loaders never passed a configuration, so the share was always unset there.
+- **Resolution.** At load, before the host memory quota (P1) and before placement or any weight write, the Runtime resolves each declared value: the configured value first, then the variable, then the default. A blank variable counts as unset. A value out of bounds, of the wrong kind, or unreadable stops the load with an error that names the value, the text and its source. So does a configured name the Provider does not declare, and a configured value for a Provider that has no execution API. Nothing is clamped.
+- **Hand-off.** `ProviderExecutionApi::apply_tuning` receives the resolved values, each with its source, and the Provider prints them in its load line (P6). A Provider that declares nothing, with nothing configured for it, is not called.
+- **A Provider without the Runtime** (its own tests, a benchmark) calls `ProviderTuning::resolve` with no configuration and reads what it read before.
+
+What this changes for a run with nothing configured: a variable text that a reader used to drop silently for its default is now refused at load. This is P4's rule, and it is the only behavior change. The migration of 3.4 declares the values group by group, so each group's refusal arrives with its own pull request.
 
 ## Boundaries with pending changes
 

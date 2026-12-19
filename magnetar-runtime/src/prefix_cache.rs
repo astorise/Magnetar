@@ -248,6 +248,12 @@ pub struct PrefixCacheCompatibility {
     /// The active adapter set the prefix history was computed under. An
     /// absent set and the empty set are the same: no adapter contributes.
     pub adapter: Option<AdapterSetId>,
+    /// The model-instance identity scope the prefix history was computed under
+    /// (`ModelBoundIdentity::cache_scope`). It changes on reload, invalidation,
+    /// adapter activation or semantic mutation, so a prefix written under one
+    /// scope is never reused under another. `None` is the unscoped key that
+    /// predates model scopes: its fingerprint bytes are unchanged.
+    pub model_scope: Option<String>,
 }
 
 impl PrefixCacheCompatibility {
@@ -262,11 +268,15 @@ impl PrefixCacheCompatibility {
             attention_implementation: None,
             quantization_mode: None,
             adapter: None,
+            model_scope: None,
         }
     }
 
     pub fn validate_reuse(&self, requested: &Self) -> Result<(), PrefixCacheError> {
         if self.model != requested.model || self.model_revision != requested.model_revision {
+            return Err(PrefixCacheError::PrefixModelMismatch);
+        }
+        if self.model_scope != requested.model_scope {
             return Err(PrefixCacheError::PrefixModelMismatch);
         }
         if self.tokenizer != requested.tokenizer
@@ -338,6 +348,15 @@ impl PrefixCacheCompatibility {
         push_canonical_field(&mut header, "attention", attention);
         push_canonical_field(&mut header, "dtype", dtype);
         push_canonical_field(&mut header, "adapter", &adapter);
+        // Written only when a model scope is declared, so an unscoped header
+        // (`None`) is byte-identical to the header before model scopes existed.
+        // A declared but empty scope fails closed, like any other empty field.
+        if let Some(model_scope) = &self.model_scope {
+            if model_scope.is_empty() {
+                return Err(PrefixCacheError::PrefixFingerprintIncomplete);
+            }
+            push_canonical_field(&mut header, "model-scope", model_scope);
+        }
         push_canonical_field(&mut header, "scope", sharing_scope);
         Ok(header)
     }

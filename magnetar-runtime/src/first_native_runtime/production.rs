@@ -1302,11 +1302,13 @@ pub(super) fn prepare_production_generation(
 
     let provider_binding = ProviderBinding::new(provider.metadata().name.clone());
     let mut runtime = Runtime::builder()
+        .config(production_runtime_config())
         .register_provider(provider.clone())
         .model_execution_engine(std::sync::Arc::new(E2eRuntimeModelExecutionEngine {
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: None,
             forced_token: None,
             graph_cache: None,
@@ -1454,6 +1456,22 @@ pub(super) fn finish_production_generation(
         result: generation_result,
         observer,
     })
+}
+
+/// Opt-in settings for [`ProductionLoadedModel::load_with_options`]. The
+/// default is the behaviour of [`ProductionLoadedModel::load_with_component`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub struct ProductionLoadOptions {
+    /// Enables warmup tracking before the instance is created
+    /// (`ModelInstanceManager::enable_warmup_tracking`). Off by default.
+    /// With it on, the production load's transition to `Ready` (the
+    /// materialization commit, `ModelInstanceManager::mark_ready`) is a tracked
+    /// warmup attempt, so the loaded instance has a serving identity and its
+    /// model-bound scopes are non-empty. Limit: the tracker's clock is the
+    /// fixed [`crate::ManualWarmupClock`] at zero, not a wall clock, so the
+    /// recorded warmup latency is always zero.
+    pub warmup_tracking: bool,
 }
 
 /// Production model state loaded once into a Magnetar [`Runtime`].
@@ -1610,6 +1628,56 @@ pub(super) fn layer_placement_bytes(
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+/// Resolves the tuning values `provider` declares (`govern-provider-tuning-and-host-memory`, P4
+/// and P8): the Runtime's configuration first, then each value's environment variable, then its
+/// default. A value the resolution refuses, or a configured value for a Provider with no
+/// execution API, stops the load with an error naming the value and its source; otherwise the
+/// Provider gets what was resolved before its quota and its first weight. A Provider that
+/// declares nothing, with nothing configured for it, is not called.
+pub(super) fn apply_production_tuning(
+    runtime: &Runtime,
+    provider: &dyn Provider,
+) -> Result<(), InferenceApiError> {
+    let name = provider.metadata().name.clone();
+    let configured = runtime
+        .runtime_config()
+        .tuning
+        .provider_values
+        .get(&name)
+        .cloned()
+        .unwrap_or_default();
+    let Some(execution) = provider.execution_api() else {
+        return match configured.keys().next() {
+            None => Ok(()),
+            Some(value) => Err(InferenceApiError::ModelLoadingFailed {
+                reason: format!(
+                    "tuning value '{value}' is configured for provider '{name}', which has no \
+                     execution API to take it"
+                ),
+            }),
+        };
+    };
+    let declarations = execution.tuning_declarations();
+    if declarations.is_empty() && configured.is_empty() {
+        return Ok(());
+    }
+    let tuning = magnetar_provider_api::ProviderTuning::resolve(
+        &name,
+        &declarations,
+        &configured,
+        &|variable| std::env::var(variable).ok(),
+    )
+    .map_err(|error| InferenceApiError::ModelLoadingFailed {
+        reason: error.to_string(),
+    })?;
+    execution
+        .apply_tuning(&tuning)
+        .map_err(|error| InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 /// Hands `provider` its pinned host memory quota, computed by the Runtime's
 /// tuning policy from the node bound and the Provider's Devices. With the
 /// default policy the quota is unbounded and a Provider that pins nothing
@@ -1625,17 +1693,22 @@ pub(super) fn apply_production_host_memory_quota(
         .iter()
         .map(|device| device.id().clone())
         .collect();
+    let execution = provider.execution_api();
+    // The floor each share must reach is the Provider's own signal, one page
+    // by default (`min_device_host_memory_share_bytes`).
+    let minimum_share = execution
+        .as_ref()
+        .map_or(crate::tuning_policy::MIN_DEVICE_SHARE_BYTES, |execution| {
+            execution.min_device_host_memory_share_bytes()
+        });
+    let node_bound = production_node_pinned_bound(config)?;
     let quota = config
         .tuning
-        .host_memory_quota(
-            &metadata.name,
-            config.memory.max_pinned_host_bytes,
-            &devices,
-        )
+        .host_memory_quota_with_minimum(&metadata.name, node_bound, &devices, minimum_share)
         .map_err(|error| InferenceApiError::ModelLoadingFailed {
             reason: error.to_string(),
         })?;
-    let Some(execution) = provider.execution_api() else {
+    let Some(execution) = execution else {
         return Ok(());
     };
     execution.apply_host_memory_quota(&quota).map_err(|error| {
@@ -1643,6 +1716,25 @@ pub(super) fn apply_production_host_memory_quota(
             reason: error.to_string(),
         }
     })
+}
+
+/// The node bound the production quota is derived from. With no node share
+/// declared it is `RuntimeConfig::memory.max_pinned_host_bytes`, as before. With
+/// a share declared on the Runtime's tuning policy it is computed by
+/// [`crate::tuning_policy::node_pinned_host_bound`] from the real host files;
+/// no readable figure gives zero, which is unbounded.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn production_node_pinned_bound(config: &crate::RuntimeConfig) -> Result<u64, InferenceApiError> {
+    if config.tuning.host_memory.node_share_percent.is_none() {
+        return Ok(config.memory.max_pinned_host_bytes);
+    }
+    let bound = config
+        .tuning
+        .node_pinned_bound(&crate::tuning_policy::SystemHostMemoryFiles)
+        .map_err(|error| InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        })?;
+    Ok(bound.unwrap_or(0))
 }
 
 /// `enforce-local-multigpu-and-expert-placement` G05: when `provider`
@@ -1748,6 +1840,26 @@ impl ProductionLoadedModel {
         provider: Arc<dyn Provider>,
         component_digest: Option<ComponentDigest>,
     ) -> Result<Self, InferenceApiError> {
+        Self::load_with_options(
+            fixture,
+            payload_source,
+            trust_store,
+            provider,
+            component_digest,
+            ProductionLoadOptions::default(),
+        )
+    }
+
+    /// [`Self::load_with_component`], with explicit [`ProductionLoadOptions`].
+    /// The default options reproduce [`Self::load_with_component`] exactly.
+    pub fn load_with_options(
+        fixture: E2eFixture,
+        payload_source: &dyn crate::production_model_ingestion::ProductionArtifactPayloadSource,
+        trust_store: ModelTrustStore,
+        provider: Arc<dyn Provider>,
+        component_digest: Option<ComponentDigest>,
+        options: ProductionLoadOptions,
+    ) -> Result<Self, InferenceApiError> {
         // astorise/Magnetar#83 steps 6-7: the real Component-vs-family
         // compatibility gate. `None` (the pre-existing hardcoded-singleton
         // path) is unaffected -- there is no caller-registered manifest to
@@ -1816,6 +1928,7 @@ impl ProductionLoadedModel {
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: component_digest.clone(),
             forced_token: None,
             graph_cache: Some(graph_cache.clone()),
@@ -1824,6 +1937,7 @@ impl ProductionLoadedModel {
             kv_pool: kv_pool.clone(),
         };
         let mut runtime = Runtime::builder()
+            .config(production_runtime_config())
             .register_provider(provider.clone())
             .model_execution_engine(std::sync::Arc::new(execution_engine.clone()))
             .trust_store(trust_store)
@@ -1840,6 +1954,7 @@ impl ProductionLoadedModel {
             apply_production_tensor_parallel(&*provider, &fixture, component_digest.as_ref())?;
         // The pinned host memory quota is handed over before any placement
         // or allocation (`govern-provider-tuning-and-host-memory`, F8).
+        apply_production_tuning(&runtime, &*provider)?;
         apply_production_host_memory_quota(&runtime, &*provider)?;
         if !tensor_parallel {
             apply_production_layer_placement(&*provider, &fixture.manifest)?;
@@ -1849,6 +1964,17 @@ impl ProductionLoadedModel {
             super::prefill_buckets::prefill_buckets_from_env(),
             fixture.config.architecture.context_length,
         ));
+        // Warmup tracking must be on before the first instance exists: the
+        // manager refuses to enable it later. Off by default, so the instance
+        // and its cache scopes are unchanged unless the caller asked.
+        if options.warmup_tracking {
+            runtime
+                .model_instances_mut()
+                .enable_warmup_tracking(crate::ManualWarmupClock::new(0))
+                .map_err(|error| InferenceApiError::ModelLoadingFailed {
+                    reason: error.to_string(),
+                })?;
+        }
         let instance = load_production_model_instance_for_provider(
             &mut runtime,
             &fixture.manifest,

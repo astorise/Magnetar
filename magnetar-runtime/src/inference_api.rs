@@ -1660,6 +1660,14 @@ fn run_generation_loop_inner(
         &request.parameters,
         &request.stop_conditions.eos.eos_token_ids,
     )?;
+    // The sampling plan (`keep-sampling-on-device`) is built once, before any
+    // Runtime work. Without the opt-in it is `None` and the loop below keeps
+    // the production sampler's path. A rejection fails the request here.
+    let sampling_plan = crate::generation::sampling_plan_for_request(request).map_err(|error| {
+        let error = InferenceApiError::from(error);
+        observe_generation_execution_error(observer, correlation_id.clone(), &error);
+        error
+    })?;
     let executor = runtime.model_execution_engine().cloned().ok_or_else(|| {
         InferenceApiError::ProviderUnavailable {
             reason: "no Runtime generation executor is registered".into(),
@@ -1862,18 +1870,19 @@ fn run_generation_loop_inner(
         // unless its logits are observed.
         // A constrained step selects on the host from masked logits, so the
         // Device-side greedy selection is not used for it.
-        let greedy = (on_logits.is_none() && output_constraint.is_none())
-            .then(|| {
-                crate::generation::sampling_request_for(
-                    request,
-                    &generated,
-                    Vec::new(),
-                    sampling_policy.clone(),
-                    None,
-                )
-                .ok()
-            })
-            .flatten();
+        let greedy =
+            (on_logits.is_none() && output_constraint.is_none() && sampling_plan.is_none())
+                .then(|| {
+                    crate::generation::sampling_request_for(
+                        request,
+                        &generated,
+                        Vec::new(),
+                        sampling_policy.clone(),
+                        None,
+                    )
+                    .ok()
+                })
+                .flatten();
         let executed = match &greedy {
             Some(greedy) => executor.execute_generation_step_selecting(
                 runtime,
@@ -2027,11 +2036,29 @@ fn run_generation_loop_inner(
             return Err(error);
         }
         let sampling_clock = runtime.phase_ledger().clock();
-        let selected = match (runtime_step.device_greedy_column, &greedy) {
-            (Some(column), Some(greedy)) => crate::generation::decode_step_from_device_greedy(
-                request, &generated, greedy, column,
-            ),
-            _ => decode_step_from_sampling_with_rng(
+        let mut planned_by: Option<String> = None;
+        let selected = match (&sampling_plan, runtime_step.device_greedy_column, &greedy) {
+            (Some(plan), _, _) => crate::generation::decode_step_from_plan(
+                request,
+                plan,
+                &generated,
+                // Moved, not copied: nothing reads a step's logits after
+                // sampling (`commit_generation_step` only commits its KV).
+                std::mem::take(&mut runtime_step.logits),
+                sampling_policy.clone(),
+                rng_state.take(),
+            )
+            .map(|planned| {
+                planned_by = Some(planned.plan);
+                (planned.updated_rng_state, planned.step)
+            }),
+            (None, Some(column), Some(greedy)) => {
+                crate::generation::decode_step_from_device_greedy(
+                    request, &generated, greedy, column,
+                )
+                .map(|(sampling, step)| (sampling.updated_rng_state, step))
+            }
+            (None, _, _) => decode_step_from_sampling_with_rng(
                 request,
                 &generated,
                 // Moved, not copied: nothing reads a step's logits after
@@ -2039,13 +2066,28 @@ fn run_generation_loop_inner(
                 std::mem::take(&mut runtime_step.logits),
                 sampling_policy.clone(),
                 rng_state.take(),
-            ),
+            )
+            .map(|(sampling, step)| (sampling.updated_rng_state, step)),
         };
-        let (sampling, step) = selected.map_err(|error| {
+        let (updated_rng_state, step) = selected.map_err(|error| {
             let error = InferenceApiError::from(error);
             observe_generation_execution_error(observer, correlation_id.clone(), &error);
             error
         })?;
+        if let Some(plan) = planned_by {
+            observer.observe(
+                InferenceApiObservationKind::SamplingPlanDecided,
+                observation_message(
+                    "sampling plan decided the token",
+                    &[
+                        format!("request={}", request.request_id),
+                        format!("token_index={}", step.token_index),
+                        format!("plan={plan}"),
+                    ],
+                ),
+                correlation_id.clone(),
+            );
+        }
         runtime
             .phase_ledger_mut()
             .record(sampling_clock, StepPhase::Sampling);
@@ -2140,7 +2182,7 @@ fn run_generation_loop_inner(
                 }
             }
         }
-        rng_state = sampling.updated_rng_state;
+        rng_state = updated_rng_state;
         // The token is committed to the KV above either way. An EOS token that
         // ends the run is withheld from the output under `Exclude`.
         let effective_finish = step
@@ -2736,6 +2778,10 @@ pub enum InferenceApiObservationKind {
     GraphValidationCompleted,
     PlanSelected,
     PlanGuardAccepted,
+    /// One decode step decided by the opt-in sampling plan
+    /// (`keep-sampling-on-device`); the message names the plan and, for a
+    /// Reference plan, the reason it runs on the Reference path.
+    SamplingPlanDecided,
     KernelSelected,
     KernelResolved,
     KernelPrepared,

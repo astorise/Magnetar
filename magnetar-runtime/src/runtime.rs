@@ -87,6 +87,7 @@ mod builder;
 mod compute_graph;
 mod compute_validation;
 mod execution_planning;
+mod generation_routing;
 mod ids;
 mod kv;
 mod memory_planning;
@@ -282,6 +283,21 @@ impl Runtime {
         &mut self,
     ) -> (&KernelRegistry, &mut MemoryManager, &mut PhaseLedger) {
         (&self.kernel_registry, &mut self.memory, &mut self.phases)
+    }
+
+    /// Refreshes the Memory Manager's count of the pinned host bytes the
+    /// Providers report (`govern-provider-tuning-and-host-memory`, task 3.x).
+    /// The admission points that read the ledger call it first, so the
+    /// pinned-limit check sees each Provider's current ledger. The figure
+    /// replaces the previous one; it is never added to a second count.
+    pub(crate) fn refresh_reported_pinned_bytes(&mut self) {
+        let providers = &self.providers;
+        let reported = providers
+            .provider_names()
+            .filter_map(|name| providers.provider(name))
+            .filter_map(|provider| provider.execution_api())
+            .map(|execution| execution.reported_pinned_host_bytes());
+        crate::tuning_policy::mirror_reported_pinned_bytes_total(&mut self.memory, reported);
     }
 
     pub fn kernel_registry_mut(&mut self) -> &mut KernelRegistry {

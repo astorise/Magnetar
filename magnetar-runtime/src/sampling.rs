@@ -789,7 +789,7 @@ fn apply_token_constraints(
 /// (`token_id_range.start` plus position, see `select_next_token`), so a
 /// rule naming token ids marks exactly those positions instead of every
 /// candidate of the vocabulary looking itself up in every rule's set.
-fn excluded_candidate_positions(
+pub(crate) fn excluded_candidate_positions(
     request: &SamplingRequest,
     len: usize,
 ) -> Result<Vec<std::ops::Range<usize>>, SamplingError> {

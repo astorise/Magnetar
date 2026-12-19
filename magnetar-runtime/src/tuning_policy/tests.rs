@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeMap as Map;
+use std::sync::Arc;
 
 const PAGE: u64 = MIN_DEVICE_SHARE_BYTES;
 const GIB: u64 = 1 << 30;
@@ -283,4 +284,96 @@ fn mirroring_a_provider_report_replaces_the_previous_figure() {
     execution.set_reported_pinned_host_bytes(0);
     mirror_reported_pinned_bytes(&mut memory, &execution);
     assert_eq!(memory.reported_pinned_bytes(), 0);
+}
+
+#[test]
+fn a_provider_signalled_minimum_replaces_the_one_page_floor() {
+    // govern-provider-tuning-and-host-memory, task 2.2: the floor is the
+    // Provider's signal, one page only when it signals nothing. The one page is
+    // written as a literal so that a change of the constant is caught here.
+    const ONE_PAGE: u64 = 4096;
+    assert_eq!(MIN_DEVICE_SHARE_BYTES, ONE_PAGE);
+    let mut policy = TuningPolicy::default();
+    policy
+        .host_memory
+        .device_shares
+        .insert(DeviceId::new("gpu0"), ONE_PAGE / 2);
+    let below = policy.host_memory_quota_with_minimum("cuda", 0, &gpus(1), ONE_PAGE / 4);
+    assert!(below.is_ok(), "a share above the signalled minimum is kept");
+    let refused = policy.host_memory_quota_with_minimum("cuda", 0, &gpus(1), ONE_PAGE);
+    assert!(matches!(
+        refused,
+        Err(TuningPolicyError::ShareBelowMinimum {
+            minimum_bytes: ONE_PAGE,
+            ..
+        })
+    ));
+    // The default entry point keeps the one-page floor.
+    assert!(matches!(
+        policy.host_memory_quota("cuda", 0, &gpus(1)),
+        Err(TuningPolicyError::ShareBelowMinimum {
+            minimum_bytes: ONE_PAGE,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_reported_pinned_figure_counts_in_the_limit_and_refreshes_without_double_counting() {
+    // govern-provider-tuning-and-host-memory, task 3: a fake Provider reports
+    // a non-zero figure that enters the pinned-limit check, a repeated refresh
+    // does not add it twice, and a report of zero clears it.
+    use crate::tests::{TestProvider, TestProviderExecutionApi};
+    use crate::{Runtime, RuntimeConfig};
+    use magnetar_graph::memory::{
+        MemoryAllocationClass, MemoryAllocationOwner, MemoryAllocationRequest, MemoryManagerConfig,
+        MemoryPlacement,
+    };
+
+    let execution = Arc::new(TestProviderExecutionApi::new());
+    let as_dyn: Arc<dyn ProviderExecutionApi> = execution.clone();
+    let mut provider = TestProvider::new("cuda");
+    provider.execution_api = Some(as_dyn);
+    let config = RuntimeConfig {
+        memory: MemoryManagerConfig {
+            max_pinned_host_bytes: 2 * PAGE,
+            ..MemoryManagerConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+    let mut runtime = Runtime::builder()
+        .config(config)
+        .register_provider(Arc::new(provider))
+        .build()
+        .unwrap();
+    let pinned = |bytes: u64| {
+        MemoryAllocationRequest::new(
+            MemoryAllocationClass::HostPinned,
+            bytes,
+            MemoryPlacement::HostPinned,
+            MemoryAllocationOwner::Runtime,
+        )
+    };
+
+    execution.set_reported_pinned_host_bytes(PAGE);
+    runtime.refresh_reported_pinned_bytes();
+    assert_eq!(runtime.memory().reported_pinned_bytes(), PAGE);
+    // The report is inside the limit: two pages do not fit beside one.
+    assert!(runtime.memory_mut().allocate(pinned(2 * PAGE)).is_err());
+
+    // Refreshing again with the same report does not count it twice: one
+    // more page still fits beside it.
+    runtime.refresh_reported_pinned_bytes();
+    assert_eq!(runtime.memory().reported_pinned_bytes(), PAGE);
+    let kept = runtime
+        .memory_mut()
+        .allocate(pinned(PAGE))
+        .expect("one page fits beside the reported page");
+
+    // A report of zero clears the figure: only the manager's own page remains.
+    execution.set_reported_pinned_host_bytes(0);
+    runtime.refresh_reported_pinned_bytes();
+    assert_eq!(runtime.memory().reported_pinned_bytes(), 0);
+    assert_eq!(runtime.memory().pinned_host_bytes(), PAGE);
+    let _ = kept;
 }

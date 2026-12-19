@@ -2483,6 +2483,7 @@ pub(super) fn build_runtime_with_model_execution_engine_and_forced_token(
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: None,
             forced_token,
             graph_cache: None,
@@ -5745,6 +5746,7 @@ pub(super) fn new_kv_lifecycle_engine(fixture: &E2eFixture) -> E2eRuntimeModelEx
         fixture: fixture.clone(),
         kv_states: Arc::new(Mutex::new(BTreeMap::new())),
         pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+        model_bound_instance: Arc::new(Mutex::new(None)),
         component_digest: None,
         forced_token: None,
         graph_cache: None,
@@ -7605,4 +7607,222 @@ fn the_pinned_host_quota_reaches_the_provider_before_it_pins_and_a_bad_one_never
     provider.execution_api = None;
     let runtime = Runtime::builder().config(config(&[])).build().unwrap();
     super::production::apply_production_host_memory_quota(&runtime, &provider).unwrap();
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_provider_minimum_share_and_the_declared_node_share_shape_the_production_quota() {
+    // govern-provider-tuning-and-host-memory, tasks 2.2 and 1: the floor a
+    // share must reach is the Provider's signal (one page by default), and a
+    // declared node share derives the bound from the host, not from the
+    // container's `max_pinned_host_bytes`. A bad share is refused before the
+    // Provider receives any quota.
+    use crate::tests::{TestProvider, TestProviderExecutionApi};
+    use crate::tuning_policy::{MIN_DEVICE_SHARE_BYTES as PAGE, SystemHostMemoryFiles};
+    use magnetar_core::{DeviceDescriptor, DeviceId, DeviceMetadata, DeviceType};
+    use magnetar_provider_api::{HostMemoryQuota, ProviderExecutionApi};
+    // One page written as a literal, so that a changed default is caught.
+    const ONE_PAGE: u64 = 4096;
+    assert_eq!(PAGE, ONE_PAGE);
+
+    // Returns the outcome of the hand-off and the quota the Provider received.
+    let hand_off = |min_share: Option<u64>,
+                    device_shares: &[(&str, u64)],
+                    node_share: Option<u32>|
+     -> (Result<(), InferenceApiError>, Option<HostMemoryQuota>) {
+        let mut execution = TestProviderExecutionApi::new();
+        execution.min_device_share = min_share;
+        let execution = Arc::new(execution);
+        let as_dyn: Arc<dyn ProviderExecutionApi> = execution.clone();
+        let mut provider = TestProvider::new("cuda");
+        provider
+            .devices
+            .push(Arc::new(DeviceDescriptor::new(DeviceMetadata::new(
+                DeviceId::new("gpu0"),
+                "GPU",
+                DeviceType::Gpu,
+                "test",
+            ))));
+        provider.execution_api = Some(as_dyn);
+        let mut config = RuntimeConfig {
+            memory: MemoryManagerConfig {
+                max_pinned_host_bytes: 2 * PAGE,
+                ..MemoryManagerConfig::default()
+            },
+            ..RuntimeConfig::default()
+        };
+        config.tuning.host_memory.node_share_percent = node_share;
+        for (device, bytes) in device_shares {
+            config
+                .tuning
+                .host_memory
+                .device_shares
+                .insert(DeviceId::new(*device), *bytes);
+        }
+        let runtime = Runtime::builder().config(config).build().unwrap();
+        let result = super::production::apply_production_host_memory_quota(&runtime, &provider);
+        let handed = execution.host_quota.lock().unwrap().clone();
+        (result, handed)
+    };
+
+    // A Provider signalling a floor of two pages refuses a one-page share,
+    // naming the Device and the floor it signalled.
+    let (result, handed) = hand_off(Some(2 * ONE_PAGE), &[("gpu0", ONE_PAGE)], None);
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("gpu0") && message.contains(&(2 * ONE_PAGE).to_string()));
+    assert!(handed.is_none());
+
+    // A Provider signalling a half-page floor accepts a half-page share, which
+    // the one-page default would refuse.
+    let (result, handed) = hand_off(Some(ONE_PAGE / 2), &[("gpu0", ONE_PAGE / 2)], None);
+    result.unwrap();
+    assert_eq!(
+        handed.unwrap().share(&DeviceId::new("gpu0")),
+        Some(ONE_PAGE / 2)
+    );
+    let (result, handed) = hand_off(None, &[("gpu0", ONE_PAGE / 2)], None);
+    assert!(result.is_err() && handed.is_none());
+
+    // A declared node share of zero is refused before the Provider sees a quota.
+    let (result, handed) = hand_off(None, &[], Some(0));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("between 1 and 100")
+    );
+    assert!(handed.is_none());
+
+    // A declared node share derives the bound from the host files, and the
+    // quota handed over carries that bound rather than `max_pinned_host_bytes`.
+    let mut declared = RuntimeConfig::default();
+    declared.tuning.host_memory.node_share_percent = Some(100);
+    let derived = declared
+        .tuning
+        .node_pinned_bound(&SystemHostMemoryFiles)
+        .unwrap()
+        .unwrap_or(0);
+    let (result, handed) = hand_off(None, &[], Some(100));
+    result.unwrap();
+    assert_eq!(
+        handed.unwrap().bound(),
+        if derived == 0 { None } else { Some(derived) }
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn declared_tuning_values_are_resolved_at_load_and_a_refused_one_stops_it() {
+    // govern-provider-tuning-and-host-memory, task 3.4 (design P8): the values a Provider
+    // declares are resolved at load, the configuration before the environment and the default,
+    // and a value the resolution refuses stops the load before the Provider gets any of them.
+    use crate::tests::{TestProvider, TestProviderExecutionApi};
+    use magnetar_provider_api::{
+        ProviderTuningDeclaration, ProviderTuningKind, ProviderTuningSource, ProviderTuningValue,
+    };
+
+    let ring = ProviderTuningDeclaration {
+        name: "expert_ring",
+        // Unset in every test process: the environment never decides here.
+        environment: Some("MAGNETAR_TEST_TUNING_RING_NEVER_SET"),
+        kind: ProviderTuningKind::Count {
+            unit: "buffers",
+            min: 16,
+            max: 4096,
+        },
+        default: Some(ProviderTuningValue::Integer(64)),
+    };
+    let provider_declaring = |declarations: Vec<ProviderTuningDeclaration>| {
+        let mut fake = TestProviderExecutionApi::new();
+        fake.tuning_declarations = declarations;
+        let execution = Arc::new(fake);
+        let as_dyn: Arc<dyn ProviderExecutionApi> = execution.clone();
+        let mut provider = TestProvider::new("cuda");
+        provider.execution_api = Some(as_dyn);
+        (provider, execution)
+    };
+    let runtime_with = |values: &[(&str, ProviderTuningValue)]| {
+        let mut config = RuntimeConfig::default();
+        if !values.is_empty() {
+            config.tuning.provider_values.insert(
+                "cuda".to_owned(),
+                values
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                    .collect(),
+            );
+        }
+        Runtime::builder().config(config).build().unwrap()
+    };
+
+    // Nothing configured: the default, with its source.
+    let (provider, execution) = provider_declaring(vec![ring.clone()]);
+    super::production::apply_production_tuning(&runtime_with(&[]), &provider).unwrap();
+    let tuning = execution
+        .tuning
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("handed over");
+    assert_eq!(tuning.integer("expert_ring"), Some(64));
+    assert_eq!(
+        tuning.source("expert_ring"),
+        Some(ProviderTuningSource::Default)
+    );
+
+    // A configured value comes first.
+    let (provider, execution) = provider_declaring(vec![ring.clone()]);
+    let runtime = runtime_with(&[("expert_ring", ProviderTuningValue::Integer(128))]);
+    super::production::apply_production_tuning(&runtime, &provider).unwrap();
+    let tuning = execution
+        .tuning
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("handed over");
+    assert_eq!(tuning.integer("expert_ring"), Some(128));
+    assert_eq!(
+        tuning.source("expert_ring"),
+        Some(ProviderTuningSource::Configuration)
+    );
+
+    // Out of its bounds, or a name the Provider does not declare: refused, naming the value and
+    // its source, and the Provider gets nothing.
+    for (values, expected) in [
+        (
+            vec![("expert_ring", ProviderTuningValue::Integer(8))],
+            "tuning value 'expert_ring' of provider 'cuda' from configuration: '8' is outside 16 \
+             to 4096 buffers",
+        ),
+        (
+            vec![("expert_rings", ProviderTuningValue::Integer(64))],
+            "tuning value 'expert_rings' of provider 'cuda' from configuration: '64' is not a \
+             value this Provider declares",
+        ),
+    ] {
+        let (provider, execution) = provider_declaring(vec![ring.clone()]);
+        let error = super::production::apply_production_tuning(&runtime_with(&values), &provider)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            InferenceApiError::ModelLoadingFailed {
+                reason: expected.to_owned()
+            }
+        );
+        assert!(execution.tuning.lock().unwrap().is_none());
+    }
+
+    // A Provider that declares nothing, with nothing configured for it, is not called.
+    let (provider, execution) = provider_declaring(Vec::new());
+    super::production::apply_production_tuning(&runtime_with(&[]), &provider).unwrap();
+    assert!(execution.tuning.lock().unwrap().is_none());
+
+    // A value configured for a Provider with no execution API is refused.
+    let provider = TestProvider::new("cuda");
+    let error = super::production::apply_production_tuning(
+        &runtime_with(&[("expert_ring", ProviderTuningValue::Integer(64))]),
+        &provider,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no execution API"), "{error}");
 }

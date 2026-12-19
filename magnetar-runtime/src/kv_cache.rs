@@ -375,6 +375,11 @@ pub struct KvCacheCompatibility {
     /// none; an absent set and the empty set are the same scope (see
     /// [`AdapterSetId::effective`]). Mirrors `PrefixCacheCompatibility::adapter`.
     pub adapter: Option<AdapterSetId>,
+    /// The model-instance identity scope the cached K/V were computed under
+    /// (`ModelBoundIdentity::cache_scope`). A cache computed under one scope is
+    /// never reused under another, nor under none. `None` is the unscoped
+    /// default. Mirrors `PrefixCacheCompatibility::model_scope`.
+    pub model_scope: Option<String>,
 }
 
 impl KvCacheCompatibility {
@@ -390,7 +395,14 @@ impl KvCacheCompatibility {
             attention_implementation: None,
             quantization_mode: None,
             adapter: None,
+            model_scope: None,
         }
+    }
+
+    /// Scopes the cache to the model-instance identity it was computed under.
+    pub fn with_model_scope(mut self, model_scope: impl Into<String>) -> Self {
+        self.model_scope = Some(model_scope.into());
+        self
     }
 
     pub fn with_prefix_fingerprint(mut self, fingerprint: PrefixFingerprint) -> Self {
@@ -415,6 +427,11 @@ impl KvCacheCompatibility {
             || self.tokenizer_vocabulary_size != requested.tokenizer_vocabulary_size
         {
             return Err(KvCacheError::CacheTokenizerMismatch);
+        }
+        // An empty scope is what a non-serving instance yields: it never
+        // matches, on either side, so the refusal is closed.
+        if self.model_scope != requested.model_scope || self.model_scope.as_deref() == Some("") {
+            return Err(KvCacheError::CacheModelMismatch);
         }
         if self.prefix_fingerprint != requested.prefix_fingerprint {
             return Err(KvCacheError::CachePromptMismatch);
@@ -922,6 +939,17 @@ impl KvCacheManager {
         pages
             .checked_mul(page_bytes)
             .ok_or(KvCacheError::CacheInternal)
+    }
+
+    /// The physical page indices cache `id` holds, for Runtime-internal
+    /// accounting that must not double count pages shared by forks. Indices
+    /// only: no rows, tokens or tenant data leave the pool, and the accessor
+    /// is crate-private for the same reason as `page_pool`.
+    pub(crate) fn physical_page_indices(&self, id: &KvCacheId) -> Result<Vec<u32>, KvCacheError> {
+        self.pages
+            .pages_of(id)
+            .map(|pages| pages.iter().map(|page| page.index()).collect())
+            .map_err(pool_error)
     }
 
     /// Page accounting of one cache, in the [`KvCachePageMetadata`] shape.

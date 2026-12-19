@@ -17,6 +17,8 @@
 //! per-row probability vectors. [`SpeculativeSession`] accepts only greedy
 //! requests and refuses stochastic ones.
 
+use crate::draft_source::{DraftSource, DraftSourceError};
+use crate::speculation_control::{SpeculationControlError, SpeculationController};
 use crate::{FinishReason, GenerationParameters, GenerationUsage, TokenId};
 use std::{error::Error, fmt};
 
@@ -404,6 +406,13 @@ pub struct SpeculativeSession {
     finish_reason: Option<FinishReason>,
     stats: SpeculationStats,
     prefilled: bool,
+    /// Opt-in adaptive control. When set, it replaces the inline `adapt` rule
+    /// and can move the session to target-only for the rest of the request.
+    controller: Option<SpeculationController>,
+    /// Whether the session speculated when the controller was attached. A
+    /// session disabled by its settings or the kill switch stays target-only
+    /// whatever the controller later reports.
+    controller_eligible: bool,
 }
 
 impl SpeculativeSession {
@@ -456,7 +465,39 @@ impl SpeculativeSession {
             finish_reason: None,
             stats: SpeculationStats::default(),
             prefilled: false,
+            controller: None,
+            controller_eligible: false,
         })
+    }
+
+    /// Hands the draft length to `controller` (opt-in). The controller replaces
+    /// the inline adaptation rule for this session. A session whose settings
+    /// do not speculate stays target-only whatever the controller says. The
+    /// controller's largest rung must not exceed the settings' draft bound.
+    pub fn with_controller(
+        mut self,
+        controller: SpeculationController,
+    ) -> Result<Self, SpeculationError> {
+        let bound = controller.ladder().rungs().last().copied().unwrap_or(0);
+        if bound > self.settings.max_draft_tokens {
+            return Err(SpeculationError::SettingsInvalid {
+                message: format!(
+                    "controller draft bound {bound} exceeds the session bound {}",
+                    self.settings.max_draft_tokens
+                ),
+            });
+        }
+        self.controller_eligible = self.draft_length > 0;
+        if self.controller_eligible {
+            self.draft_length = controller.draft_length();
+        }
+        self.controller = Some(controller);
+        Ok(self)
+    }
+
+    /// The controller that drives this session, when one was attached.
+    pub fn controller(&self) -> Option<&SpeculationController> {
+        self.controller.as_ref()
     }
 
     pub fn committed_rows(&self) -> usize {
@@ -511,17 +552,51 @@ impl SpeculativeSession {
         target: &mut impl VerifyTarget,
         drafter: &NgramDraftSource,
     ) -> Result<SpeculativeStepReport, SpeculationError> {
+        let mut source = *drafter;
+        self.step_with_source(target, &mut source)
+    }
+
+    /// One verification step whose drafts come from `source`. The source is
+    /// told the accepted count after the commit (see [`DraftSource`]). A
+    /// finished session proposes nothing, so a stateful source is not fed.
+    pub fn step_with_source(
+        &mut self,
+        target: &mut impl VerifyTarget,
+        source: &mut dyn DraftSource,
+    ) -> Result<SpeculativeStepReport, SpeculationError> {
         if !self.prefilled {
             return Err(SpeculationError::Unsupported {
                 message: "step called before prefill".into(),
             });
         }
+        if self.pending.is_none() {
+            return self.verify_drafts(target, Vec::new(), None);
+        }
         let remaining = self.max_new_tokens - self.generated.len();
-        let drafts = drafter.propose(
-            &self.history,
-            self.draft_length.min(remaining.saturating_sub(1)),
-        );
-        self.verify_drafts(target, drafts)
+        let k = self.draft_length.min(remaining.saturating_sub(1));
+        let drafts = source
+            .propose(&self.history, k)
+            .map_err(SpeculationError::from)?;
+        self.verify_drafts(target, drafts, Some(source))
+    }
+
+    /// Prefill, then steps with `source` until a stop condition.
+    pub fn run_with_source(
+        mut self,
+        target: &mut impl VerifyTarget,
+        source: &mut dyn DraftSource,
+    ) -> Result<SpeculativeOutput, SpeculationError> {
+        if !self.prefilled {
+            self.prefill(target)?;
+        }
+        while self.finish_reason.is_none() {
+            self.step_with_source(target, source)?;
+        }
+        Ok(SpeculativeOutput {
+            generated_token_ids: self.generated.clone(),
+            finish_reason: self.finish_reason.unwrap_or(FinishReason::Error),
+            stats: self.stats,
+        })
     }
 
     /// One verification step over drafts the caller gives, as [`Self::step`]
@@ -539,13 +614,14 @@ impl SpeculativeSession {
         }
         let remaining = self.max_new_tokens - self.generated.len();
         drafts.truncate(remaining.saturating_sub(1));
-        self.verify_drafts(target, drafts)
+        self.verify_drafts(target, drafts, None)
     }
 
     fn verify_drafts(
         &mut self,
         target: &mut impl VerifyTarget,
         drafts: Vec<TokenId>,
+        source: Option<&mut dyn DraftSource>,
     ) -> Result<SpeculativeStepReport, SpeculationError> {
         let Some(pending) = self.pending else {
             return Ok(SpeculativeStepReport {
@@ -599,7 +675,26 @@ impl SpeculativeSession {
         if drafted == 0 {
             self.stats.target_only_steps += 1;
         }
-        self.adapt(drafted, acceptance.accepted_drafts);
+        match self.controller.as_mut() {
+            Some(controller) => {
+                controller
+                    .observe_step(drafted, acceptance.accepted_drafts)
+                    .map_err(SpeculationError::from)?;
+                self.draft_length = if self.controller_eligible {
+                    controller.draft_length()
+                } else {
+                    0
+                };
+            }
+            None => self.adapt(drafted, acceptance.accepted_drafts),
+        }
+        // The target has committed, so the source keeps pace with it: a
+        // stateful source trims to the accepted prefix here.
+        if let Some(source) = source {
+            source
+                .sync_after_verify(acceptance.accepted_drafts)
+                .map_err(SpeculationError::from)?;
+        }
 
         Ok(SpeculativeStepReport {
             drafted,
@@ -611,21 +706,12 @@ impl SpeculativeSession {
 
     /// Prefill, then steps until a stop condition.
     pub fn run(
-        mut self,
+        self,
         target: &mut impl VerifyTarget,
         drafter: &NgramDraftSource,
     ) -> Result<SpeculativeOutput, SpeculationError> {
-        if !self.prefilled {
-            self.prefill(target)?;
-        }
-        while self.finish_reason.is_none() {
-            self.step(target, drafter)?;
-        }
-        Ok(SpeculativeOutput {
-            generated_token_ids: self.generated.clone(),
-            finish_reason: self.finish_reason.unwrap_or(FinishReason::Error),
-            stats: self.stats,
-        })
+        let mut source = *drafter;
+        self.run_with_source(target, &mut source)
     }
 
     fn emit(&mut self, token: TokenId) {
@@ -661,11 +747,25 @@ impl SpeculativeSession {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SpeculationError {
-    SettingsInvalid { message: String },
-    ShapeMismatch { message: String },
-    ProbabilityInvalid { message: String },
-    Target { message: String },
-    Unsupported { message: String },
+    SettingsInvalid {
+        message: String,
+    },
+    ShapeMismatch {
+        message: String,
+    },
+    ProbabilityInvalid {
+        message: String,
+    },
+    Target {
+        message: String,
+    },
+    Unsupported {
+        message: String,
+    },
+    /// A draft source refused or failed (tokenizer mismatch, decoder or KV).
+    Draft {
+        message: String,
+    },
 }
 
 impl fmt::Display for SpeculationError {
@@ -680,11 +780,31 @@ impl fmt::Display for SpeculationError {
             }
             Self::Target { message } => write!(f, "speculation target failed: {message}"),
             Self::Unsupported { message } => write!(f, "speculation unsupported: {message}"),
+            Self::Draft { message } => write!(f, "speculation draft source: {message}"),
         }
     }
 }
 
 impl Error for SpeculationError {}
+
+impl From<DraftSourceError> for SpeculationError {
+    fn from(error: DraftSourceError) -> Self {
+        Self::Draft {
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<SpeculationControlError> for SpeculationError {
+    fn from(error: SpeculationControlError) -> Self {
+        match error {
+            SpeculationControlError::Settings(inner) => inner,
+            other => Self::ShapeMismatch {
+                message: other.to_string(),
+            },
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

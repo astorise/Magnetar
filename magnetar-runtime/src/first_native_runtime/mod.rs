@@ -105,6 +105,8 @@ mod prefill_observation;
 mod prepared_plans;
 mod production;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod production_config;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 mod production_encoder;
 mod recurrent_state;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -118,7 +120,10 @@ mod segments;
 mod session_steps;
 // The step API's types, nameable by callers that match its outcomes.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-pub use session_steps::{FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession};
+pub use session_steps::{
+    FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, RestoreChoice,
+    SessionOffloadError, SessionOffloadReceipt, SessionRestore, inspectable_rng,
+};
 mod weights;
 
 pub use chat_session::*;
@@ -137,6 +142,10 @@ use kv_state::*;
 use magnetar_provider_api::KvStorePrecision;
 pub use prepared_plans::*;
 pub use production::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use production_config::production_runtime_config;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use production_config::set_production_runtime_config;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub use production_encoder::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]

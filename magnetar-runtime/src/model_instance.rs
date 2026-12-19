@@ -18,6 +18,10 @@ pub use crate::model_identity::{
     ModelInstanceWarmupPolicy, ModelInstanceWarmupStep,
 };
 use crate::model_instance_quota::{ModelCharge, ModelInstanceQuotaError, ModelInstanceQuotaLedger};
+use crate::model_warmup::{
+    ModelBoundIdentity, ModelWarmupError, ModelWarmupState, ModelWarmupTracker, SharedWarmupClock,
+    WarmupAttempt, WarmupClock,
+};
 use crate::{
     AdapterSetId, CorrelationId, DeviceBinding, GenerationModelReference, InferenceSessionId,
     KernelAutotuningPolicy, KernelPerformanceFeedbackMode, KvCacheId, LoadedModelContext,
@@ -1181,6 +1185,11 @@ pub struct ModelInstanceManager {
     /// adapter slots. Dropped on unload; unload is refused while leases are
     /// held.
     adapter_pools: BTreeMap<ModelInstanceId, AdapterSlotPool>,
+    /// Off unless enabled with [`Self::enable_warmup_tracking`]. When on,
+    /// every created instance has a warmup record, the warmup call drives
+    /// it through `begin` and `complete`/`fail`, unload removes it, and
+    /// serving requires it to be `Ready`.
+    warmup_tracker: Option<ModelWarmupTracker<SharedWarmupClock>>,
 }
 
 impl ModelInstanceManager {
@@ -1192,7 +1201,83 @@ impl ModelInstanceManager {
             materialization_evidence: BTreeMap::new(),
             memory_quota: None,
             adapter_pools: BTreeMap::new(),
+            warmup_tracker: None,
         }
+    }
+
+    /// Enables warmup tracking with `clock` as the only time source. Must be
+    /// called before any instance is created, so every live instance has a
+    /// record from its creation. Warmup latency is the clock difference the
+    /// caller controls; no wall-clock time is read here.
+    pub fn enable_warmup_tracking(
+        &mut self,
+        clock: impl WarmupClock + 'static,
+    ) -> Result<(), ModelWarmupError> {
+        if self.warmup_tracker.is_some() {
+            return Err(ModelWarmupError::TrackingAlreadyEnabled);
+        }
+        if !self.instances.is_empty() {
+            return Err(ModelWarmupError::InstancesPresent {
+                count: self.instances.len(),
+            });
+        }
+        self.warmup_tracker = Some(ModelWarmupTracker::new(SharedWarmupClock::new(clock)));
+        Ok(())
+    }
+
+    /// The warmup tracker, when enabled. Read-only.
+    pub fn warmup_tracker(&self) -> Option<&ModelWarmupTracker<SharedWarmupClock>> {
+        self.warmup_tracker.as_ref()
+    }
+
+    /// Test-only mutable view of the tracker, so a test can hold a real
+    /// `WarmupAttempt` across a reload. Production paths reach the tracker
+    /// only through the warmup, unload and invalidation methods above.
+    #[cfg(test)]
+    pub(crate) fn warmup_tracker_mut(
+        &mut self,
+    ) -> Option<&mut ModelWarmupTracker<SharedWarmupClock>> {
+        self.warmup_tracker.as_mut()
+    }
+
+    /// The cache identity of `id` for serving: its kernel-compatibility and
+    /// cache scope at its current generation. Callers scope KV and prefix
+    /// keys with [`ModelBoundIdentity::cache_scope`]. Refused unless tracking
+    /// is on and the model is serving (`Ready`); a reload or invalidation
+    /// makes the identity from before it stale.
+    pub fn serving_identity(
+        &self,
+        id: &ModelInstanceId,
+    ) -> Result<ModelBoundIdentity, ModelWarmupError> {
+        let tracker = self
+            .warmup_tracker
+            .as_ref()
+            .ok_or(ModelWarmupError::TrackingDisabled)?;
+        let instance = self
+            .instances
+            .get(id)
+            .ok_or_else(|| ModelWarmupError::UnknownModel(id.clone()))?;
+        // Also checks the instance's own lifecycle, so a model that failed or
+        // was suspended is not served even if its last warmup succeeded.
+        self.generation_reference(id)
+            .map_err(|_| ModelWarmupError::NotReady {
+                model: id.clone(),
+                state: "not-serving",
+            })?;
+        let digest = &instance.definition.artifact.digest;
+        let policy = match &instance.definition.kernel_selection_policy {
+            Some(policy) => format!("policy:{}", policy.as_str()),
+            None => "policy-absent".to_owned(),
+        };
+        let kernel_profile = format!(
+            "arch:{}|{policy}",
+            instance.definition.architecture.architecture.identifier
+        );
+        tracker.identity(
+            id,
+            &format!("{}:{}", digest.algorithm, digest.value),
+            &kernel_profile,
+        )
     }
 
     /// Enables per-model memory quotas with a shared `budget_bytes`. Must be
@@ -1375,6 +1460,11 @@ impl ModelInstanceManager {
             let _ = ledger.unregister_releasing(id);
         }
         self.adapter_pools.remove(id);
+        // Unregistering retires the model's generation, so every identity
+        // issued for it (and any attempt still held) is stale from now on.
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.unregister(id);
+        }
     }
 
     /// Grows `id`'s quota by `bytes` out of the unreserved budget, for the
@@ -1487,7 +1577,17 @@ impl ModelInstanceManager {
         let mut instance = ModelInstance::new(id.clone(), definition);
         instance.transition_to(ModelInstanceLifecycleState::Loading)?;
         let residency_bytes = instance.definition.usage.residency_bytes;
-        self.charge_new_instance(&id, residency_bytes)?;
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            tracker
+                .register(&id)
+                .map_err(|_| ModelInstanceError::ModelInstanceFailed)?;
+        }
+        if let Err(error) = self.charge_new_instance(&id, residency_bytes) {
+            if let Some(tracker) = self.warmup_tracker.as_mut() {
+                let _ = tracker.unregister(&id);
+            }
+            return Err(error);
+        }
         self.instances.insert(id.clone(), instance);
         self.observe(
             ModelInstanceObservationKind::Created,
@@ -1530,7 +1630,7 @@ impl ModelInstanceManager {
     /// instance).
     /// Crate-internal only -- see `ModelInstance::mark_ready` above.
     pub(crate) fn mark_ready(&mut self, id: &ModelInstanceId) -> Result<(), ModelInstanceError> {
-        let result = self.instance_mut(id)?.mark_ready();
+        let result = self.mark_ready_tracked(id);
         self.observe(
             if result.is_ok() {
                 ModelInstanceObservationKind::Ready
@@ -1555,7 +1655,7 @@ impl ModelInstanceManager {
         plan: &ModelInstanceWarmupPlan,
         checks: &ModelInstanceReadinessChecks,
     ) -> Result<(), ModelInstanceError> {
-        let result = self.instance_mut(id)?.warmup(plan, checks);
+        let result = self.warm_tracked(id, plan, checks);
         self.observe(
             if result.is_ok() {
                 ModelInstanceObservationKind::Ready
@@ -1571,6 +1671,105 @@ impl ModelInstanceManager {
             None,
         );
         result
+    }
+
+    /// Marks `id` Ready. With tracking off this is exactly
+    /// `ModelInstance::mark_ready`. With tracking on, the transition is a
+    /// warmup attempt: `begin`, then `complete` once the instance serves, or
+    /// `fail` otherwise. So a loaded instance that becomes Ready here has a
+    /// tracked serving identity, as one warmed through [`Self::warmup`] does.
+    /// A tracked instance already serving stays as it is; one whose tracked
+    /// warmup is Ready but whose lifecycle is not serving is invalidated first.
+    fn mark_ready_tracked(&mut self, id: &ModelInstanceId) -> Result<(), ModelInstanceError> {
+        let Some(tracker) = self.warmup_tracker.as_mut() else {
+            return self.instance_mut(id)?.mark_ready();
+        };
+        let Some(instance) = self.instances.get_mut(id) else {
+            return Err(ModelInstanceError::ModelInstanceNotFound);
+        };
+        let tracked_ready = matches!(tracker.state(id), Ok(ModelWarmupState::Ready { .. }));
+        if tracked_ready && instance.lifecycle == ModelInstanceLifecycleState::Ready {
+            return instance.mark_ready();
+        }
+        if tracked_ready {
+            tracker
+                .invalidate(id)
+                .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        }
+        let attempt: WarmupAttempt = tracker
+            .begin(id)
+            .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        match instance.mark_ready() {
+            Ok(())
+                if instance.lifecycle.supports_inference_use()
+                    && instance.readiness.accepts_generation() =>
+            {
+                tracker
+                    .complete(id, attempt)
+                    .map(|_| ())
+                    .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)
+            }
+            Ok(()) => {
+                let _ = tracker.fail(id, attempt, "mark-ready did not reach a serving readiness");
+                Err(ModelInstanceError::ModelInstanceNotReady)
+            }
+            Err(error) => {
+                let _ = tracker.fail(id, attempt, format!("{error:?}"));
+                Err(error)
+            }
+        }
+    }
+
+    /// Runs the instance warmup. With tracking off this is exactly
+    /// `ModelInstance::warmup`. With tracking on, the attempt is `begin`,
+    /// then `complete` on a Ready instance or `fail` otherwise, using the
+    /// attempt token. Re-warming a Ready model first invalidates it, so the
+    /// identities issued before are stale.
+    fn warm_tracked(
+        &mut self,
+        id: &ModelInstanceId,
+        plan: &ModelInstanceWarmupPlan,
+        checks: &ModelInstanceReadinessChecks,
+    ) -> Result<(), ModelInstanceError> {
+        let Some(tracker) = self.warmup_tracker.as_mut() else {
+            return self.instance_mut(id)?.warmup(plan, checks);
+        };
+        let Some(instance) = self.instances.get_mut(id) else {
+            return Err(ModelInstanceError::ModelInstanceNotFound);
+        };
+        let tracked_ready = matches!(tracker.state(id), Ok(ModelWarmupState::Ready { .. }));
+        if tracked_ready && instance.lifecycle == ModelInstanceLifecycleState::Ready {
+            // Already warmed and serving: the instance answers for itself and
+            // the identities stay valid, so the tracker is left unchanged.
+            return instance.warmup(plan, checks);
+        }
+        if tracked_ready {
+            tracker
+                .invalidate(id)
+                .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        }
+        let attempt: WarmupAttempt = tracker
+            .begin(id)
+            .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        match instance.warmup(plan, checks) {
+            Ok(())
+                if instance.lifecycle.supports_inference_use()
+                    && instance.readiness.accepts_generation() =>
+            {
+                tracker
+                    .complete(id, attempt)
+                    .map(|_| ())
+                    .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)
+            }
+            Ok(()) => {
+                let _ = tracker.fail(id, attempt, "warmup did not reach a serving readiness");
+                Err(ModelInstanceError::ModelInstanceNotReady)
+            }
+            Err(error) => {
+                let _ = tracker.fail(id, attempt, format!("{error:?}"));
+                Err(error)
+            }
+        }
     }
 
     pub fn acquire_usage(
@@ -1607,6 +1806,14 @@ impl ModelInstanceManager {
         if !instance.lifecycle.supports_inference_use() || !instance.readiness.accepts_generation()
         {
             return Err(readiness_error(instance.lifecycle, instance.readiness));
+        }
+        // With tracking on, a model that was never warmed (or whose warmup
+        // failed or was invalidated) is refused even if its lifecycle says
+        // Ready. With tracking off this check does not exist.
+        if let Some(tracker) = self.warmup_tracker.as_ref() {
+            tracker
+                .require_ready(id)
+                .map_err(|_| ModelInstanceError::ModelInstanceNotReady)?;
         }
         Ok(GenerationModelReference::ModelInstance(id.clone()))
     }
@@ -1688,6 +1895,11 @@ impl ModelInstanceManager {
         let report = self
             .instance_mut(id)?
             .activate_adapters(adapter_set, scope, merged);
+        // The adapter change alters the model's semantics: identities issued
+        // before it no longer scope new cache entries.
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.advance_generation(id);
+        }
         self.observe(
             ModelInstanceObservationKind::CacheInvalidation,
             Some(id.clone()),
@@ -1705,6 +1917,9 @@ impl ModelInstanceManager {
         let instance = self.instance_mut(id)?;
         instance.record_mutation(kind);
         let report = instance.invalidate_cache_dependencies();
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.advance_generation(id);
+        }
         self.observe(
             ModelInstanceObservationKind::CacheInvalidation,
             Some(id.clone()),
@@ -1735,6 +1950,11 @@ impl ModelInstanceManager {
         error: ModelInstanceError,
     ) -> Result<(), ModelInstanceError> {
         self.instance_mut(id)?.invalidate(error);
+        // Invalidation advances the model's generation: identities issued
+        // before it no longer scope new cache entries.
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.invalidate(id);
+        }
         self.observe(
             ModelInstanceObservationKind::Invalidated,
             Some(id.clone()),

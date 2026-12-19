@@ -6,9 +6,12 @@
 //!
 //! Supported profile (initial, explicit):
 //!
-//! - Envelope format version [`STATE_FORMAT_VERSION`] (1). Readers accept only
+//! - Envelope format version [`STATE_FORMAT_VERSION`] (2). Readers accept only
 //!   the versions in [`SUPPORTED_STATE_FORMAT_VERSIONS`]; anything else is
-//!   rejected with [`InferenceStateError::UnsupportedFormatVersion`].
+//!   rejected with [`InferenceStateError::UnsupportedFormatVersion`]. Version 2
+//!   appends an optional token digest ([`token_identity_digest`]) to the body.
+//!   Version 1 envelopes have no such field and decode with no token identity,
+//!   which a restore refuses unless its destination opts in.
 //! - Schema [`KV_DENSE_F32_SCHEMA`]: dense, contiguous, Float32 K and V blobs
 //!   for every layer of one KV cache, the committed token count and position
 //!   range, and the sampling RNG state when the source exposes it.
@@ -35,6 +38,7 @@ use crate::{
     KvCache, KvCacheError, KvCacheId, KvCacheLayoutFormat, KvCacheLayoutMetadata,
     KvCacheLifecycleState, KvCacheManager, KvLayerResourceBinding, MemoryAllocationClass,
     MemoryAllocationId, MemoryAllocationOwner, MemoryManager, SamplingRngState, TensorResourceId,
+    TokenId,
 };
 use magnetar_provider_api::provider_api::{ProviderExecutionApi, TensorValueAdmissionError};
 use sha2::{Digest, Sha256};
@@ -48,10 +52,15 @@ use std::{
 /// Eight-byte envelope magic: `MGSTATE` plus a format-family byte.
 pub const STATE_ENVELOPE_MAGIC: [u8; 8] = *b"MGSTATE\x01";
 /// The format version this build writes.
-pub const STATE_FORMAT_VERSION: u16 = 1;
+pub const STATE_FORMAT_VERSION: u16 = 2;
 /// The format versions this build can read. Widening this range is a public
 /// compatibility change and needs its own migration note.
-pub const SUPPORTED_STATE_FORMAT_VERSIONS: RangeInclusive<u16> = 1..=1;
+pub const SUPPORTED_STATE_FORMAT_VERSIONS: RangeInclusive<u16> = 1..=2;
+/// The first format version that carries the optional token digest.
+const TOKEN_DIGEST_FORMAT_VERSION: u16 = 2;
+/// Domain tag of the token identity digest, so it cannot collide with another
+/// SHA-256 over the same bytes.
+const TOKEN_IDENTITY_DOMAIN: &[u8] = b"magnetar-token-identity-v1";
 /// Schema identifier of the dense Float32 KV payload.
 pub const KV_DENSE_F32_SCHEMA: &str = "kv-dense-f32/1";
 
@@ -155,6 +164,11 @@ pub struct InferenceStateEnvelope {
     pub rng_state: Vec<u8>,
     pub authorization: StateAuthorization,
     pub blobs: Vec<StateBlob>,
+    /// The `sha256:` digest of the prompt and committed token ids the state was
+    /// produced under ([`token_identity_digest`]). `None` for an envelope with
+    /// no token identity: every version 1 envelope, and any capture that was
+    /// not given the tokens.
+    pub token_digest: Option<String>,
 }
 
 impl InferenceStateEnvelope {
@@ -213,6 +227,13 @@ pub enum InferenceStateError {
     /// Portable state transfer was already enabled on this Runtime. The
     /// existing store, its replay ledger and its admitted state are kept.
     TransferAlreadyEnabled,
+    /// The envelope's token digest does not match the prompt and committed
+    /// tokens the restore was given. Nothing is admitted or published.
+    TokenIdentityMismatch,
+    /// The envelope carries no token identity (a version 1 envelope, or one
+    /// captured without its tokens), and the restore did not opt in to such
+    /// state. Nothing is admitted or published.
+    TokenIdentityAbsent,
 }
 
 impl fmt::Display for InferenceStateError {
@@ -268,6 +289,12 @@ impl fmt::Display for InferenceStateError {
             Self::TransferAlreadyEnabled => {
                 f.write_str("portable inference state transfer is already enabled")
             }
+            Self::TokenIdentityMismatch => f.write_str(
+                "inference state does not match the supplied prompt or committed tokens",
+            ),
+            Self::TokenIdentityAbsent => f.write_str(
+                "inference state carries no token identity and the restore did not opt in",
+            ),
         }
     }
 }
@@ -320,6 +347,9 @@ impl InferenceStateEnvelope {
         text_ok(&self.identity.component_id, "component_id", limits)?;
         if let Some(adapter) = &self.identity.adapter_digest {
             digest_ok(adapter, "adapter_digest")?;
+        }
+        if let Some(token_digest) = &self.token_digest {
+            digest_ok(token_digest, "token_digest")?;
         }
 
         if self.layout.dtype != ComputeDType::Float32 {
@@ -567,6 +597,7 @@ pub fn encode_envelope(
         });
         body.blob(&blob.bytes);
     }
+    body.optional_text(envelope.token_digest.as_deref());
 
     let total = (HEADER_BYTES as u64)
         .checked_add(body.bytes.len() as u64)
@@ -685,6 +716,11 @@ pub fn decode_envelope(
         let bytes = reader.blob("blob", limits.max_blob_bytes)?;
         blobs.push(StateBlob { layer, kind, bytes });
     }
+    let token_digest = if version >= TOKEN_DIGEST_FORMAT_VERSION {
+        reader.optional_text("token_digest", limits)?
+    } else {
+        None
+    };
     if reader.position != reader.bytes.len() {
         return Err(InferenceStateError::Malformed { field: "body" });
     }
@@ -718,6 +754,7 @@ pub fn decode_envelope(
             expires_at_millis,
         },
         blobs,
+        token_digest,
     };
     envelope.validate(limits)?;
     Ok(envelope)
@@ -828,6 +865,84 @@ pub fn state_layout_of(layout: &KvCacheLayoutMetadata) -> Result<StateLayout, In
     })
 }
 
+/// The identity of the tokens a state was produced under: a `sha256:` digest
+/// over a domain tag, the prompt token ids and the committed token ids, each
+/// sequence length-prefixed, so different splits of the same ids differ.
+pub fn token_identity_digest(prompt: &[TokenId], committed: &[TokenId]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(TOKEN_IDENTITY_DOMAIN);
+    for tokens in [prompt, committed] {
+        hasher.update((tokens.len() as u64).to_le_bytes());
+        for token in tokens {
+            hasher.update(token.to_le_bytes());
+        }
+    }
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("sha256:{hex}")
+}
+
+/// Checks an envelope's token identity against the prompt and committed tokens
+/// a restore was given, before anything is admitted.
+///
+/// An envelope with a digest must match the digest recomputed from `prompt`
+/// and `committed`. An envelope without one is refused unless
+/// `accept_unidentified` is set, the explicit opt-in for state that predates
+/// token identity.
+pub fn check_token_identity(
+    envelope: &InferenceStateEnvelope,
+    prompt: &[TokenId],
+    committed: &[TokenId],
+    accept_unidentified: bool,
+) -> Result<(), InferenceStateError> {
+    match envelope.token_digest.as_deref() {
+        Some(digest) if digest == token_identity_digest(prompt, committed) => Ok(()),
+        Some(_) => Err(InferenceStateError::TokenIdentityMismatch),
+        None if accept_unidentified => Ok(()),
+        None => Err(InferenceStateError::TokenIdentityAbsent),
+    }
+}
+
+/// The token identity a caller supplies to the Runtime-level export and import:
+/// the prompt token ids and the committed token ids the state was produced
+/// under. Its digest is [`token_identity_digest`], the same digest the step
+/// session path writes and checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TokenIdentity<'a> {
+    pub prompt: &'a [TokenId],
+    pub committed: &'a [TokenId],
+}
+
+/// Verifies an envelope's token identity against the tokens a Runtime-level
+/// caller supplied, before anything is admitted or any single-use envelope is
+/// spent.
+///
+/// With `Some(tokens)` this is [`check_token_identity`]. With `None` the caller
+/// supplies no tokens, so an envelope that carries a digest cannot be verified
+/// and is refused as [`InferenceStateError::TokenIdentityMismatch`]; an
+/// envelope without a digest is handled as in [`check_token_identity`], so it
+/// is refused unless `accept_unidentified` is set.
+pub fn verify_token_identity(
+    envelope: &InferenceStateEnvelope,
+    tokens: Option<TokenIdentity<'_>>,
+    accept_unidentified: bool,
+) -> Result<(), InferenceStateError> {
+    match tokens {
+        Some(tokens) => check_token_identity(
+            envelope,
+            tokens.prompt,
+            tokens.committed,
+            accept_unidentified,
+        ),
+        None if envelope.token_digest.is_some() => Err(InferenceStateError::TokenIdentityMismatch),
+        None if accept_unidentified => Ok(()),
+        None => Err(InferenceStateError::TokenIdentityAbsent),
+    }
+}
+
 /// Captures a committed KV cache into an envelope.
 ///
 /// The identities come from the cache's own compatibility record
@@ -922,6 +1037,7 @@ pub fn capture_kv_state(
         rng_state: rng_bytes.to_vec(),
         authorization,
         blobs,
+        token_digest: None,
     };
     envelope.validate(limits)?;
     Ok(envelope)
@@ -1129,6 +1245,9 @@ pub struct ImportDestination {
     pub now_millis: u64,
     pub max_committed_tokens: u32,
     pub max_state_bytes: u64,
+    /// Explicit opt-in to restore an envelope that carries no token identity
+    /// (see [`check_token_identity`]). `false` refuses such state.
+    pub accept_unidentified_state: bool,
 }
 
 impl InferenceStateStore {
@@ -1380,3 +1499,7 @@ fn cache_admission_error(error: KvCacheError) -> InferenceStateError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/inference_state_roundtrip_tests.rs"]
+mod roundtrip_tests;

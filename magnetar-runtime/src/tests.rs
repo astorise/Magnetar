@@ -78,13 +78,23 @@ use std::{
 };
 
 mod artifacts_tests;
+mod generation_routing_tests;
 mod inference_api_tests;
+mod instance_routing_tests;
 mod kernels_tests;
 mod kv_cache_tests;
+mod kv_format_planning_tests;
+mod kv_offload_policy_tests;
+mod kv_tier_store_tests;
 mod memory_quota_tests;
 mod model_loading_tests;
+mod model_scope_keys_tests;
+mod moe_expert_cache_tests;
+mod moe_expert_placement_tests;
+mod multiplex_conformance_tests;
 mod providers_tests;
 mod scheduling_tests;
+mod speculation_wiring_tests;
 mod tensors_tests;
 
 pub(crate) struct TestProvider {
@@ -210,6 +220,11 @@ pub(crate) struct TestProviderExecutionApi {
     pub(crate) host_quota: Mutex<Option<magnetar_provider_api::HostMemoryQuota>>,
     /// Pinned host bytes this fake reports (task 2.4).
     pub(crate) reported_pinned_host_bytes: AtomicU64,
+    /// The minimum Device share this fake signals; `None` keeps the default.
+    pub(crate) min_device_share: Option<u64>,
+    /// The tuning values this fake declares, and what the Runtime resolved for it.
+    pub(crate) tuning_declarations: Vec<magnetar_provider_api::ProviderTuningDeclaration>,
+    pub(crate) tuning: Mutex<Option<magnetar_provider_api::ProviderTuning>>,
 }
 
 impl TestProviderExecutionApi {
@@ -221,6 +236,9 @@ impl TestProviderExecutionApi {
             outputs: Mutex::new(Vec::new()),
             host_quota: Mutex::new(None),
             reported_pinned_host_bytes: AtomicU64::new(0),
+            min_device_share: None,
+            tuning_declarations: Vec::new(),
+            tuning: Mutex::new(None),
         }
     }
 
@@ -240,6 +258,20 @@ impl ProviderExecutionApi for TestProviderExecutionApi {
     }
     fn reported_pinned_host_bytes(&self) -> u64 {
         self.reported_pinned_host_bytes.load(Ordering::SeqCst)
+    }
+    fn min_device_host_memory_share_bytes(&self) -> u64 {
+        self.min_device_share
+            .unwrap_or(magnetar_provider_api::DEFAULT_MIN_DEVICE_SHARE_BYTES)
+    }
+    fn tuning_declarations(&self) -> Vec<magnetar_provider_api::ProviderTuningDeclaration> {
+        self.tuning_declarations.clone()
+    }
+    fn apply_tuning(
+        &self,
+        tuning: &magnetar_provider_api::ProviderTuning,
+    ) -> Result<(), ProviderExecutionError> {
+        *self.tuning.lock().unwrap() = Some(tuning.clone());
+        Ok(())
     }
     fn submit(
         &self,

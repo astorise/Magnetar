@@ -3,6 +3,8 @@
 use super::*;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use super::super::engine::model_instance_cache_scope;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 use crate::qwen_model_component::qwen_prefix_cache_compatibility;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 use crate::{AdapterSetId, PrefixCacheCompatibility, PrefixCacheError, PrefixCacheFingerprint};
@@ -288,7 +290,16 @@ impl ProductionLoadedModel {
             provider.as_ref(),
         );
         compatibility.quantization_mode = kv_quantization_mode(precisions);
+        compatibility.model_scope = self.model_bound_prefix_scope();
         compatibility
+    }
+
+    /// The model-bound scope of this model's prefix keys: `None` while the
+    /// caller has not opted in (`set_model_bound_prefix_cache`), so the keys
+    /// are the unscoped ones as before.
+    pub(crate) fn model_bound_prefix_scope(&self) -> Option<String> {
+        self.model_bound_prefix_instance()
+            .map(|instance| model_instance_cache_scope(&self.runtime, instance))
     }
 
     /// The v2 fingerprint of `tokens` as a prefix under `scope` and
@@ -306,7 +317,6 @@ impl ProductionLoadedModel {
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 /// The template a production prefix is registered under. A prefix is given as
 /// token ids the caller already rendered, so the template is carried by the
 /// tokens themselves, and two requests with the same prefix tokens compute the

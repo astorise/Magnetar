@@ -23,6 +23,12 @@ pub(super) struct E2eRuntimeModelExecutionEngine {
     pub(super) fixture: E2eFixture,
     pub(super) kv_states: Arc<Mutex<BTreeMap<String, FirstNativeExecutionKvState>>>,
     pub(super) pending_kv_states: Arc<Mutex<BTreeMap<String, FirstNativeExecutionKvState>>>,
+    /// The Model Instance whose serving identity scopes this model's KV
+    /// states, when the caller opted in (`set_model_bound_prefix_cache`). Shared
+    /// with the `ProductionLoadedModel` that owns this engine and with every
+    /// clone of it, so the opt-in set there reaches the Runtime's engine. `None`
+    /// (the default) leaves KV compatibility unscoped, as before.
+    pub(super) model_bound_instance: Arc<Mutex<Option<ModelInstanceId>>>,
     /// See [`ProductionLoadedModel::component_digest`]'s doc comment --
     /// must stay in lockstep with the same instance's `prepare_generation`
     /// digest so a published plan's fingerprint matches what dispatch here

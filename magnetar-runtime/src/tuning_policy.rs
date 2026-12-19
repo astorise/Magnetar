@@ -22,7 +22,9 @@
 
 use crate::memory::MemoryManager;
 use magnetar_core::DeviceId;
-use magnetar_provider_api::{HostMemoryQuota, HostMemoryQuotaError, ProviderExecutionApi};
+use magnetar_provider_api::{
+    DEFAULT_MIN_DEVICE_SHARE_BYTES, HostMemoryQuota, HostMemoryQuotaError, ProviderExecutionApi,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -36,10 +38,13 @@ pub const PREFILL_FREE_MEMORY_BUDGET_PERCENT: u64 = 90;
 /// 60 % is right.
 pub const DEFAULT_NODE_SHARE_PERCENT: u32 = 60;
 
-/// The smallest share a Device may hold: one page, the floor of its signal
-/// words (`HostSignal` in the CUDA Provider rounds up to a page). A share below
-/// it cannot hold the words a routed server needs, so loading refuses it.
-pub const MIN_DEVICE_SHARE_BYTES: u64 = 4096;
+/// The smallest share a Device may hold by default: one page, the floor of its
+/// signal words (`HostSignal` in the CUDA Provider rounds up to a page). A share
+/// below it cannot hold the words a routed server needs, so loading refuses it.
+/// A Provider signals its own floor through
+/// `ProviderExecutionApi::min_device_host_memory_share_bytes`; this is the value
+/// of that method's default.
+pub const MIN_DEVICE_SHARE_BYTES: u64 = DEFAULT_MIN_DEVICE_SHARE_BYTES;
 
 /// Cgroup v2 limit of the container, `max` when unlimited.
 pub const CGROUP_V2_MEMORY_MAX: &str = "/sys/fs/cgroup/memory.max";
@@ -57,6 +62,12 @@ pub struct TuningPolicy {
     /// decision H1). Off by default: with `false` no free-memory query is made
     /// and the prefill path is unchanged.
     pub early_prefill_refusal: bool,
+    /// Explicit values of the tuning values Providers declare, by Provider name then value name
+    /// (design P8): resolved at load before the value's environment variable and its default,
+    /// and refused there when a Provider does not declare the name or the value is out of its
+    /// bounds. Empty by default: every Provider reads what it read before.
+    pub provider_values:
+        BTreeMap<String, BTreeMap<String, magnetar_provider_api::ProviderTuningValue>>,
 }
 
 /// The declared host-memory budget.
@@ -81,7 +92,7 @@ pub enum TuningPolicyError {
     UnknownDevice { device: DeviceId, provider: String },
     /// The quota the declared values make does not fit its bound.
     Quota(HostMemoryQuotaError),
-    /// A Device's share is below the floor its signal words need. Rule: one page.
+    /// A Device's share is below the floor its Provider signals (one page by default).
     ShareBelowMinimum {
         device: DeviceId,
         provider: String,
@@ -105,7 +116,7 @@ impl fmt::Display for TuningPolicyError {
                 minimum_bytes,
             } => write!(
                 f,
-                "pinned host memory share of device {device} for provider '{provider}' is {share_bytes} bytes, below the {minimum_bytes} bytes its signal words need (rule: one page)"
+                "pinned host memory share of device {device} for provider '{provider}' is {share_bytes} bytes, below the {minimum_bytes} bytes its signal words need (rule: the provider's minimum, one page by default)"
             ),
         }
     }
@@ -127,6 +138,19 @@ impl TuningPolicy {
         provider: &str,
         node_bound: u64,
         devices: &[DeviceId],
+    ) -> Result<HostMemoryQuota, TuningPolicyError> {
+        self.host_memory_quota_with_minimum(provider, node_bound, devices, MIN_DEVICE_SHARE_BYTES)
+    }
+
+    /// As [`Self::host_memory_quota`], refusing any share below `minimum_share`
+    /// bytes: the floor the Provider signals through
+    /// `ProviderExecutionApi::min_device_host_memory_share_bytes`.
+    pub fn host_memory_quota_with_minimum(
+        &self,
+        provider: &str,
+        node_bound: u64,
+        devices: &[DeviceId],
+        minimum_share: u64,
     ) -> Result<HostMemoryQuota, TuningPolicyError> {
         let bound = self
             .host_memory
@@ -157,12 +181,12 @@ impl TuningPolicy {
             HostMemoryQuota::new(Some(bound), shares)?
         };
         for (device, share_bytes) in quota.shares() {
-            if share_bytes < MIN_DEVICE_SHARE_BYTES {
+            if share_bytes < minimum_share {
                 return Err(TuningPolicyError::ShareBelowMinimum {
                     device: device.clone(),
                     provider: provider.to_owned(),
                     share_bytes,
-                    minimum_bytes: MIN_DEVICE_SHARE_BYTES,
+                    minimum_bytes: minimum_share,
                 });
             }
         }
@@ -321,7 +345,18 @@ pub fn mirror_reported_pinned_bytes(
     memory: &mut MemoryManager,
     execution: &dyn ProviderExecutionApi,
 ) {
-    memory.set_reported_pinned_bytes(execution.reported_pinned_host_bytes());
+    mirror_reported_pinned_bytes_total(memory, [execution.reported_pinned_host_bytes()]);
+}
+
+/// Replaces the Memory Manager's reported pinned bytes with the sum of the
+/// figures the Providers report now. The sum replaces the previous total, so a
+/// refresh that repeats a figure never counts it twice.
+pub fn mirror_reported_pinned_bytes_total(
+    memory: &mut MemoryManager,
+    reported: impl IntoIterator<Item = u64>,
+) {
+    let total = reported.into_iter().fold(0u64, u64::saturating_add);
+    memory.set_reported_pinned_bytes(total);
 }
 
 #[cfg(test)]

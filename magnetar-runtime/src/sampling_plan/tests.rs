@@ -46,7 +46,6 @@ fn step<'a>(logits: &'a [f32], step_index: u64, history: &'a [TokenId]) -> Sampl
         logits,
         step_index,
         token_history: history,
-        generated_count: history.len(),
         rng_state: None,
     }
 }
@@ -154,7 +153,10 @@ fn allowed_fallback_runs_reference_and_records_the_reason() {
     let request = SamplingPlanRequest {
         fallback: FallbackPolicy::AllowReference,
         ..opted_in(SamplingPlanRequest::new(
-            vec![LogitsProcessorKind::Temperature, LogitsProcessorKind::MinP],
+            vec![
+                LogitsProcessorKind::Temperature,
+                LogitsProcessorKind::RepetitionPenalty,
+            ],
             parameters(),
             1,
         ))
@@ -163,7 +165,7 @@ fn allowed_fallback_runs_reference_and_records_the_reason() {
         SamplingPlan::Reference(plan) => assert_eq!(
             plan.reason,
             ReferenceReason::UnsupportedOnDevice {
-                processor: LogitsProcessorKind::MinP,
+                processor: LogitsProcessorKind::RepetitionPenalty,
                 position: 1,
             }
         ),
@@ -236,10 +238,6 @@ fn invalid_parameters_are_rejected_by_the_planner() {
         },
         GenerationParameters {
             top_p: Some(0.0),
-            ..parameters()
-        },
-        GenerationParameters {
-            min_p: Some(1.5),
             ..parameters()
         },
         GenerationParameters {
@@ -407,14 +405,14 @@ fn conformance_chains() -> Vec<SamplingChain> {
         chain_for(
             vec![
                 LogitsProcessorKind::Temperature,
-                LogitsProcessorKind::MinP,
+                LogitsProcessorKind::TopP,
                 LogitsProcessorKind::FrequencyPenalty,
                 LogitsProcessorKind::PresencePenalty,
                 LogitsProcessorKind::TopK,
             ],
             GenerationParameters {
                 temperature: 1.3,
-                min_p: Some(0.05),
+                top_p: Some(0.95),
                 frequency_penalty: Some(0.3),
                 presence_penalty: Some(0.2),
                 top_k: Some(8),
@@ -501,7 +499,6 @@ fn every_processor_matches_reference_bit_for_bit_including_ties() {
             temperature: 0.6,
             top_k: Some(3),
             top_p: Some(0.7),
-            min_p: Some(0.2),
             repetition_penalty: Some(1.4),
             frequency_penalty: Some(0.25),
             presence_penalty: Some(0.5),
@@ -560,25 +557,43 @@ fn top_p_keeps_the_smallest_prefix_reaching_the_threshold() {
     );
 }
 
+/// Min-p is refused with production's error class whatever the Device
+/// supports, opted in or not, and whether or not the fallback would allow a
+/// Reference path. Production rejects it in `validate`, before any step.
 #[test]
-fn min_p_masks_tokens_below_the_fraction_of_the_best() {
-    let logits = [0.5_f32.ln(), 0.2_f32.ln(), 0.05_f32.ln()];
-    let chain = chain_for(
-        vec![LogitsProcessorKind::MinP],
-        GenerationParameters {
-            min_p: Some(0.3),
-            ..parameters()
-        },
-        1,
-    );
-    let probe = step(&logits, 0, &[]);
+fn min_p_is_rejected_with_production_s_error_class() {
+    let min_p = GenerationParameters {
+        temperature: 0.8,
+        min_p: Some(0.1),
+        ..parameters()
+    };
+    assert!(matches!(
+        SamplingPlanRequest::from_generation_parameters(min_p.clone(), 1),
+        Err(SamplingPlanError::MinPUnsupported)
+    ));
+    let chain = SamplingPlanRequest::new(vec![LogitsProcessorKind::Temperature], min_p, 1);
+    for opt_in in [DeviceSamplingOptIn::Off, DeviceSamplingOptIn::On] {
+        for fallback in [FallbackPolicy::Reject, FallbackPolicy::AllowReference] {
+            let request = SamplingPlanRequest {
+                opt_in,
+                fallback,
+                ..chain.clone()
+            };
+            assert_eq!(
+                plan_sampling(&request, &all_processors()).unwrap_err(),
+                SamplingPlanError::MinPUnsupported,
+                "opt_in {opt_in:?}, fallback {fallback:?}"
+            );
+        }
+    }
+    // A MinP entry in a chain with min-p unset is refused the same way.
+    let listed = SamplingPlanRequest {
+        chain: chain_for(vec![LogitsProcessorKind::MinP], parameters(), 1),
+        ..SamplingPlanRequest::new(Vec::new(), parameters(), 1)
+    };
     assert_eq!(
-        finite_indices(&reference_scores(&chain, &probe).unwrap()),
-        vec![0, 1]
-    );
-    assert_eq!(
-        finite_indices(&device_scores(&chain, &probe).unwrap()),
-        vec![0, 1]
+        plan_sampling(&opted_in(listed), &all_processors()).unwrap_err(),
+        SamplingPlanError::MinPUnsupported
     );
 }
 
@@ -599,16 +614,18 @@ fn banned_tokens_are_never_selected() {
     }
 }
 
+/// Production masks stop tokens (only) while `step_index` is below the
+/// minimum. EOS is never masked by this rule, so an EOS token stays selectable
+/// before the minimum, and the mask follows the step index, not the count of
+/// generated tokens.
 #[test]
-fn stop_tokens_are_masked_until_the_minimum_and_then_end_generation() {
+fn stop_tokens_are_masked_by_step_index_and_eos_is_not_masked() {
     let stop = SamplingStopMetadata {
         eos_token_ids: vec![0],
         stop_token_ids: vec![1],
         minimum_generated_tokens: Some(3),
         mask_stop_tokens_before_minimum: true,
     };
-    // Token 0 is the best, then token 1, then token 2.
-    let logits = [4.0_f32, 3.0, 2.0];
     let mut chain = chain_for(
         vec![LogitsProcessorKind::StopTokenMask],
         GenerationParameters {
@@ -619,27 +636,99 @@ fn stop_tokens_are_masked_until_the_minimum_and_then_end_generation() {
     );
     chain.stop = stop;
     let plan = reference(chain.clone());
+    let device_plan = device(chain);
+
+    // Stop token 1 is the best and is masked before the minimum; token 2 wins.
+    let logits = [3.0_f32, 4.0, 2.0];
     let early = SamplingStep {
         logits: &logits,
         step_index: 0,
         token_history: &[],
-        generated_count: 0,
         rng_state: None,
     };
     let decision = plan.decide(&early).expect("early");
-    assert_eq!(decision.token_id, 2);
-    assert_eq!(decision.stop, None);
+    assert_eq!(
+        decision.token_id, 0,
+        "EOS stays selectable before the minimum"
+    );
+    assert_eq!(decision.stop, Some(StopKind::EndOfSequence));
+    assert_eq!(
+        device_plan.decide(&early).expect("device early").decision,
+        decision
+    );
 
+    // The same logits at the minimum: nothing is masked, the stop token wins.
     let late = SamplingStep {
-        generated_count: 3,
+        step_index: 3,
         ..early
     };
     let decision = plan.decide(&late).expect("late");
-    assert_eq!(decision.token_id, 0);
-    assert_eq!(decision.stop, Some(StopKind::EndOfSequence));
+    assert_eq!(decision.token_id, 1);
+    assert_eq!(decision.stop, Some(StopKind::StopToken));
+    assert_eq!(
+        device_plan.decide(&late).expect("device late").decision,
+        decision
+    );
 
-    let device_decision = device(chain).decide(&late).expect("device late");
-    assert_eq!(device_decision.decision, decision);
+    // EOS is never masked: with EOS best and the stop token absent it is kept.
+    let eos_best = [4.0_f32, 1.0, 2.0];
+    let decision = plan
+        .decide(&SamplingStep {
+            logits: &eos_best,
+            ..early
+        })
+        .expect("eos before minimum");
+    assert_eq!(decision.token_id, 0);
+}
+
+/// Production applies the stop mask before top-k, so with `top_k = 1` the best
+/// non-stop token is selected, not nothing. Checked against production itself,
+/// on the Reference and the simulated Device, with stop metadata set.
+#[test]
+fn stop_mask_applies_before_top_k_like_production() {
+    let stop = SamplingStopMetadata {
+        eos_token_ids: vec![0],
+        stop_token_ids: vec![1],
+        minimum_generated_tokens: Some(2),
+        mask_stop_tokens_before_minimum: true,
+    };
+    // Stop token 1 is the best; token 2 is the best eligible candidate. The
+    // rest is far below both, so the top-k cut is decided by the first two.
+    let mut logits = vec![-10.0_f32; VOCAB];
+    logits[..4].copy_from_slice(&[0.5, 9.0, 3.0, 2.0]);
+    let parameters = GenerationParameters {
+        top_k: Some(1),
+        ..GenerationParameters::greedy()
+    };
+    let mut production = SamplingRequest::host_scores(
+        SamplingRequestId::new("stop-before-top-k").unwrap(),
+        logits.to_vec(),
+        parity_tokenizer(),
+    );
+    production.parameters = parameters.clone();
+    production.stop = stop.clone();
+    production.step_index = 0;
+    let expected = select_next_token(&production)
+        .expect("production")
+        .selected_token_id;
+    assert_eq!(expected, 2);
+
+    let mut request =
+        SamplingPlanRequest::from_generation_parameters(parameters, 1).expect("canonical request");
+    request.chain.stop = stop;
+    let request = opted_in(request);
+    let SamplingPlan::Device(device_plan) =
+        plan_sampling(&request, &all_processors()).expect("device plan")
+    else {
+        panic!("supported request must plan on Device");
+    };
+    let reference_plan = reference(request.chain.clone());
+    let probe = step(&logits, 0, &[]);
+    assert_eq!(reference_plan.decide(&probe).unwrap().token_id, expected);
+    assert_eq!(
+        device_plan.decide(&probe).unwrap().decision.token_id,
+        expected
+    );
 }
 
 #[test]
@@ -734,6 +823,7 @@ fn parity_tokenizer() -> TokenizerMetadata {
 /// and the state to hand to the next step.
 fn production_step(
     parameters: &GenerationParameters,
+    stop: &SamplingStopMetadata,
     seed: u64,
     step_index: u64,
     logits: &[f32],
@@ -746,6 +836,7 @@ fn production_step(
         parity_tokenizer(),
     );
     request.parameters = parameters.clone();
+    request.stop = stop.clone();
     request.rng_seed = Some(seed);
     request.rng_state = rng_state.cloned();
     request.step_index = step_index as usize;
@@ -764,10 +855,28 @@ fn assert_threaded_parity(
     steps: u64,
     logits_for_step: impl Fn(u64) -> Vec<f32>,
 ) -> u64 {
-    let request = opted_in(
+    assert_threaded_parity_with_stop(
+        parameters,
+        &SamplingStopMetadata::default(),
+        seed,
+        steps,
+        logits_for_step,
+    )
+}
+
+/// [`assert_threaded_parity`] with stop metadata on both sides.
+fn assert_threaded_parity_with_stop(
+    parameters: &GenerationParameters,
+    stop: &SamplingStopMetadata,
+    seed: u64,
+    steps: u64,
+    logits_for_step: impl Fn(u64) -> Vec<f32>,
+) -> u64 {
+    let mut request = opted_in(
         SamplingPlanRequest::from_generation_parameters(parameters.clone(), seed)
             .expect("canonical request"),
     );
+    request.chain.stop = stop.clone();
     let SamplingPlan::Device(device_plan) =
         plan_sampling(&request, &all_processors()).expect("device plan")
     else {
@@ -782,6 +891,7 @@ fn assert_threaded_parity(
         let logits = logits_for_step(step_index);
         let (expected, next_production) = production_step(
             parameters,
+            stop,
             seed,
             step_index,
             &logits,
@@ -906,6 +1016,42 @@ fn canonical_request_matches_the_production_sampler_over_seeded_runs() {
     );
 }
 
+/// The stop-token case of the threaded parity check: stop and EOS tokens are
+/// boosted so they are often the best candidate, and the stop mask is active
+/// for the first steps. Every seed and every chain must agree with production
+/// token by token, with the RNG state threaded through both.
+#[test]
+fn threaded_parity_includes_stop_tokens_over_seeds_and_chains() {
+    let stop = SamplingStopMetadata {
+        eos_token_ids: vec![0],
+        stop_token_ids: vec![5, 11],
+        minimum_generated_tokens: Some(6),
+        mask_stop_tokens_before_minimum: true,
+    };
+    let mut decisions = 0;
+    for seed in PARITY_SEEDS {
+        for parameters in parity_parameters() {
+            decisions += assert_threaded_parity_with_stop(
+                &parameters,
+                &stop,
+                seed,
+                PARITY_STEPS,
+                |step_index| {
+                    let mut logits = logits_for(seed, step_index, VOCAB);
+                    for boosted in [0_usize, 5, 11] {
+                        logits[boosted] += 3.0;
+                    }
+                    logits
+                },
+            );
+        }
+    }
+    assert_eq!(
+        decisions,
+        PARITY_SEEDS.len() as u64 * parity_parameters().len() as u64 * PARITY_STEPS
+    );
+}
+
 #[test]
 fn threaded_rng_matches_production_on_equal_and_skewed_distributions() {
     let stochastic = GenerationParameters {
@@ -949,6 +1095,7 @@ fn two_equal_candidates_follow_the_threaded_stream_across_steps() {
     for step_index in 0..steps {
         let (token, next) = production_step(
             &parameters,
+            &SamplingStopMetadata::default(),
             1,
             step_index,
             &two_equal_candidates(),
@@ -1007,8 +1154,15 @@ fn unthreaded_steps_fall_back_to_seed_and_step_index_like_production() {
             let mut history = Vec::new();
             for step_index in 0..PARITY_STEPS {
                 let logits = logits_for(seed, step_index, VOCAB);
-                let (expected, expected_state) =
-                    production_step(&parameters, seed, step_index, &logits, &history, None);
+                let (expected, expected_state) = production_step(
+                    &parameters,
+                    &SamplingStopMetadata::default(),
+                    seed,
+                    step_index,
+                    &logits,
+                    &history,
+                    None,
+                );
                 let probe = step(&logits, step_index, &history);
                 let reference_decision = reference_plan.decide(&probe).expect("reference");
                 let device_decision = device_plan.decide(&probe).expect("device").decision;
@@ -1047,6 +1201,7 @@ fn request_order_that_differs_from_production_is_detected_by_the_parity_check() 
             let logits = logits_for(seed, step_index, VOCAB);
             let (expected, next) = production_step(
                 &parameters,
+                &SamplingStopMetadata::default(),
                 seed,
                 step_index,
                 &logits,
@@ -1124,8 +1279,9 @@ fn canonical_helper_follows_production_order_and_rejects_what_it_cannot_run() {
 }
 
 #[test]
-fn production_rejects_min_p_so_min_p_has_no_production_parity() {
-    // Recorded gap: the planner runs min-p, the production sampler does not.
+fn production_and_planner_reject_min_p_with_the_same_class() {
+    // The production sampler rejects min-p in `validate`. The planner refuses
+    // it with the same class, so the gap recorded in tasks.md 1.1 is closed.
     let parameters = GenerationParameters {
         temperature: 0.8,
         min_p: Some(0.1),
@@ -1137,11 +1293,15 @@ fn production_rejects_min_p_so_min_p_has_no_production_parity() {
         vec![0.0; VOCAB],
         parity_tokenizer(),
     );
-    request.parameters = parameters;
+    request.parameters = parameters.clone();
     request.rng_seed = Some(1);
     assert!(matches!(
         select_next_token(&request),
         Err(SamplingError::MinPUnsupported)
+    ));
+    assert!(matches!(
+        SamplingPlanRequest::from_generation_parameters(parameters, 1),
+        Err(SamplingPlanError::MinPUnsupported)
     ));
 }
 
