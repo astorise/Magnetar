@@ -9,12 +9,16 @@
 - [ ] 2.1 Implement B06: Providers SHALL qualify RMSNorm plus residual, RoPE plus QKV, SiLU/SwiGLU plus MatMul and epilogue fusion against the unfused graph with equivalent ordering, aliasing and dtype semantics.
 - [ ] 2.2 Add the positive conformance case: when a validated fusion pattern is selected, verify fused outputs meet numerical tolerances and launches, synchronization and workspace are compared with the unfused path.
 - [ ] 2.3 Add the failure/isolation case: when an alias, layout or shape violates the fusion preconditions, verify the unfused qualified path is selected and no partial graph rewrite is published.
+  - Unit-level evidence only (not ticked): `magnetar-graph/src/graph_fusion/tests.rs` (11 tests). Each fusion of `matmul-bias`, `matmul-residual`, `silu-mul` and `gated-matmul` is refused on any aliased folded tensor, on a dtype, view, storage or layout mismatch, or on a shape mismatch, and the graph comes back byte-identical. The gate (`graph_passes::publish_rewrite`) rejects a candidate built over aliasing the caller no longer holds. Before this change, `graph_fusion` compared shapes only and accepted dtype/layout mismatches; five of these tests fail on the previous code.
+  - Remaining: exercise the same refusals through a Provider on the runtime graph path (`graph_cache` `fuse`), check that the unfused qualified kernels are selected there, and run the matching conformance on a real Device. Not run in this change.
 
 ## 3. B07 Optimized attention profiles
 
 - [ ] 3.1 Implement B07: Providers SHALL implement explicitly qualified FlashAttention-style or SDPA attention profiles covering GQA, masks, long contexts, prefill and incremental decode with declared workspace and dtype limits.
 - [ ] 3.2 Add the positive conformance case: when supported GQA and masking cases execute through a real checkpoint, verify logits, KV growth, memory and phase latency match the profile acceptance criteria.
 - [ ] 3.3 Add the failure/isolation case: when a mask, context length or head arrangement is unsupported, verify planning rejects that optimized candidate and retains a valid reference attention path.
+  - Unit-level evidence only (not ticked): `magnetar-runtime/src/attention_profile.rs` (pure `plan_attention`) and `attention_profile_tests.rs` (25 tests). It names every rejection (phase, dtype, unsupported mask, empty shape, zero or mismatched heads, non-integral GQA grouping, group size, head dimension, empty or too long context, workspace overflow, workspace over headroom), keeps the reference path when nothing qualifies, and breaks ties by profile id. The declared profiles `flash-tiled-f32` and `sdpa-decode-f32` carry declared limits only.
+  - Remaining: no Provider advertises these profiles and graph planning does not call `plan_attention`. Still to do: wire it into planning, run the profiles' kernels against the reference path, and run the positive case of 3.2 on a real checkpoint. The declared limits (4096 context, group 8, head dimensions 64 and 128, `f32`) are not measured. No checkpoint run was made here.
 
 ## 4. Qualification, rollout and documentation
 
