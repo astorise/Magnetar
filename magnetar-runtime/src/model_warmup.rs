@@ -56,6 +56,38 @@ impl WarmupClock for ManualWarmupClock {
     }
 }
 
+/// A type-erased, shared clock. `ModelInstanceManager` holds its tracker as
+/// a plain field, so the clock must be `Clone`, `Debug`, `Eq`. Two handles
+/// are equal only when they share one clock.
+#[derive(Clone)]
+pub struct SharedWarmupClock(Arc<dyn WarmupClock>);
+
+impl SharedWarmupClock {
+    pub fn new(clock: impl WarmupClock + 'static) -> Self {
+        Self(Arc::new(clock))
+    }
+}
+
+impl WarmupClock for SharedWarmupClock {
+    fn now_millis(&self) -> u64 {
+        self.0.now_millis()
+    }
+}
+
+impl fmt::Debug for SharedWarmupClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SharedWarmupClock")
+    }
+}
+
+impl PartialEq for SharedWarmupClock {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SharedWarmupClock {}
+
 /// Warmup state of one Model Instance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ModelWarmupState {
@@ -101,6 +133,15 @@ pub enum ModelWarmupError {
         state: &'static str,
     },
     EmptyIdentityField(&'static str),
+    /// Warmup tracking is off, so there is no tracker to query.
+    TrackingDisabled,
+    /// Warmup tracking is already on.
+    TrackingAlreadyEnabled,
+    /// Warmup tracking can only be enabled before any Model Instance exists,
+    /// so every live instance has a record from its creation.
+    InstancesPresent {
+        count: usize,
+    },
 }
 
 impl fmt::Display for ModelWarmupError {
@@ -108,6 +149,14 @@ impl fmt::Display for ModelWarmupError {
         match self {
             Self::UnknownModel(model) => write!(f, "model {model} has no warmup record"),
             Self::AlreadyRegistered(model) => write!(f, "model {model} is already registered"),
+            Self::TrackingDisabled => write!(f, "warmup tracking is not enabled"),
+            Self::TrackingAlreadyEnabled => write!(f, "warmup tracking is already enabled"),
+            Self::InstancesPresent { count } => {
+                write!(
+                    f,
+                    "warmup tracking must be enabled before instances exist ({count} present)"
+                )
+            }
             Self::InvalidTransition {
                 model,
                 from,
@@ -131,12 +180,12 @@ pub struct WarmupAttempt(u64);
 struct ModelWarmupRecord {
     state: ModelWarmupState,
     generation: u64,
-    /// Attempts issued so far; the current attempt is the last one issued.
+    /// Token of the current attempt: the last one issued for this model.
     attempts: u64,
 }
 
 /// One warmup state machine per registered Model Instance.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelWarmupTracker<C: WarmupClock> {
     clock: C,
     records: BTreeMap<ModelInstanceId, ModelWarmupRecord>,
@@ -144,6 +193,10 @@ pub struct ModelWarmupTracker<C: WarmupClock> {
     /// registered again under the same id never repeats an identity or an
     /// attempt token issued before its removal.
     retired: BTreeMap<ModelInstanceId, (u64, u64)>,
+    /// The last attempt token issued by this tracker, across all models. Tokens
+    /// are drawn from this one counter, so a token issued for one model can
+    /// never equal the current token of another model.
+    last_attempt: u64,
 }
 
 impl<C: WarmupClock> ModelWarmupTracker<C> {
@@ -152,6 +205,7 @@ impl<C: WarmupClock> ModelWarmupTracker<C> {
             clock,
             records: BTreeMap::new(),
             retired: BTreeMap::new(),
+            last_attempt: 0,
         }
     }
 
@@ -186,17 +240,19 @@ impl<C: WarmupClock> ModelWarmupTracker<C> {
     /// `Cold` or `Failed` -> `Warming`.
     pub fn begin(&mut self, model: &ModelInstanceId) -> Result<WarmupAttempt, ModelWarmupError> {
         let now = self.clock.now_millis();
+        let token = self.last_attempt + 1;
         let record = self.record_mut(model)?;
         match record.state {
             ModelWarmupState::Cold | ModelWarmupState::Failed { .. } => {
                 record.state = ModelWarmupState::Warming {
                     started_at_millis: now,
                 };
-                record.attempts += 1;
-                Ok(WarmupAttempt(record.attempts))
+                record.attempts = token;
             }
-            ref other => Err(invalid(model, other, "begin warmup")),
+            ref other => return Err(invalid(model, other, "begin warmup")),
         }
+        self.last_attempt = token;
+        Ok(WarmupAttempt(token))
     }
 
     /// `Warming` -> `Ready`. The warmup duration is the clock difference since
