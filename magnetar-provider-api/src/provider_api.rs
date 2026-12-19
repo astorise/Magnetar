@@ -761,6 +761,15 @@ pub trait ProviderExecutionApi: Send + Sync {
         0
     }
 
+    /// The smallest pinned host share, in bytes, that one of this Provider's
+    /// Devices may be given (`govern-provider-tuning-and-host-memory`, task 2.2).
+    /// The Runtime refuses a share below it at load. The default is
+    /// [`crate::host_memory::DEFAULT_MIN_DEVICE_SHARE_BYTES`], one page, which is
+    /// what every Provider had before this method existed.
+    fn min_device_host_memory_share_bytes(&self) -> u64 {
+        crate::host_memory::DEFAULT_MIN_DEVICE_SHARE_BYTES
+    }
+
     /// Takes the Runtime's tensor-parallel plan (which weights are split
     /// across this Provider's Devices, and how) before any weight is
     /// written: every later weight is stored as each Device's shard, and

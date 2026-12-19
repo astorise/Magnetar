@@ -8,13 +8,13 @@
 
 - [ ] 2.1 Implement D08: Quantized INT8, FP8 or Q4 KV SHALL be enabled only with compatible attention kernels, explicit scale/layout metadata and context-length quality qualification.
 - [ ] 2.2 Add the positive conformance case: when a supported long-context generation uses quantized pages, verify memory savings and quality/latency are measured across declared context lengths.
-- [ ] 2.3 Add the failure/isolation case: when the attention implementation cannot consume the selected KV format, verify planning rejects the profile or performs an explicitly authorized conversion before use.
+- [x] 2.3 Add the failure/isolation case: when the attention implementation cannot consume the selected KV format, verify planning rejects the profile or performs an explicitly authorized conversion before use.
 
 ## 3. D09 Explicit KV tier movement
 
 - [ ] 3.1 Implement D09: KV offload/resume across GPU, RAM and SSD SHALL use bounded, completion-aware transfers with declared costs, integrity checks and optional measured prefetch.
-- [ ] 3.2 Add the positive conformance case: when a session resumes from an admitted lower-tier KV copy, verify fresh Device leases are bound and transfer cost is compared with re-prefill.
-- [ ] 3.3 Add the failure/isolation case: when a page is corrupted, unavailable or still being written, verify restore fails atomically without reusing stale KV and an authorized re-prefill or error is reported.
+- [x] 3.2 Add the positive conformance case: when a session resumes from an admitted lower-tier KV copy, verify fresh Device leases are bound and transfer cost is compared with re-prefill.
+- [x] 3.3 Add the failure/isolation case: when a page is corrupted, unavailable or still being written, verify restore fails atomically without reusing stale KV and an authorized re-prefill or error is reported.
 
 ## 4. Qualification, rollout and documentation
 
@@ -25,3 +25,22 @@
 - [ ] 4.5 Check third-party licenses, SBOM, signatures/provenance and artifact reproducibility where native libraries or generated artifacts change.
 - [ ] 4.6 Verify targeted disable, safe fallback/Unsupported, pinned mode and generation rollback; document support limits, public architecture/API migration and measurements.
 - [ ] 4.7 Update the roadmap coverage/support matrix with evidence and actual maturity only after implementation gates pass; archive only completed scope.
+
+## Status of this implementation pass (Reference CPU, opt-in, default off)
+
+Implemented as new modules, with no change to the default `f32` path:
+
+- `magnetar-runtime/src/kv_format_planning.rs`: `AttentionKvCapability` (per-format scale and layout declarations), `plan_kv_formats` (native, or a conversion to `f32` recorded in the plan only under `AllowConversionToF32`), structured `KvFormatPlanError`. Tests: `src/tests/kv_format_planning_tests.rs`.
+- `magnetar-runtime/src/kv_tier_store.rs`: bounded GPU/RAM/SSD tiers with abstract transfer costs, per-page SHA-256 checksums, begin/write/commit copies (a page still being written is unrestorable), offload from a `KvPagePool` under a read fence, atomic restore that binds fresh pool leases, explicit re-prefill fallback, cost comparison in units. Tests: `src/tests/kv_tier_store_tests.rs`.
+
+Ticked: 2.3 (planning rejects or explicitly converts; each format by capability state tested), 3.2 (pool-level: fresh pool leases bound, cost compared with re-prefill; there is no Device binding), 3.3 (corruption, missing commit, unavailable tier, target conflict and pool exhaustion all restore nothing).
+
+Open, with reasons:
+
+- 1.1, 1.2, 1.3: scope reconciliation, owner thresholds, hardware and checkpoint authorisation are not settled (docs/owner-decisions.md B1 is still under its checkpoint campaign).
+- 2.1: the planning check exists, but quantized pages are not yet wired into the engine's attention path, and the context-length quality qualification has not been run.
+- 2.2: needs long-context measurement (512 to 16,384 tokens); the synthetic fixture has a 32-position context.
+- 3.1: the tiers are modelled in memory, so no real GPU, RAM or SSD transfer happens; measured prefetch is not implemented, and bounded transfers are a per-page bound only.
+- 4.x: requires real hardware, real checkpoints, licence/SBOM review and the campaigns; none is run here.
+
+Not done: the Qwen greedy-token equality after restore. The existing `export_session_state` / `import_session_state` path has no end-to-end greedy test to extend, and wiring the tier store to a live session was not feasible in this pass, so the restore is verified at the page-pool level only.
