@@ -428,7 +428,9 @@ impl KvCacheCompatibility {
         {
             return Err(KvCacheError::CacheTokenizerMismatch);
         }
-        if self.model_scope != requested.model_scope {
+        // An empty scope is what a non-serving instance yields: it never
+        // matches, on either side, so the refusal is closed.
+        if self.model_scope != requested.model_scope || self.model_scope.as_deref() == Some("") {
             return Err(KvCacheError::CacheModelMismatch);
         }
         if self.prefix_fingerprint != requested.prefix_fingerprint {
