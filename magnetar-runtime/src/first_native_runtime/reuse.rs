@@ -311,7 +311,18 @@ impl ProductionLoadedModel {
     /// yields an empty scope, which fails closed. `None` (the default) restores
     /// the unscoped keys. Registrations made under another setting never match,
     /// so changing the setting is a safe miss.
+    /// The same opt-in is shared with the execution engine, which scopes the
+    /// KV compatibility of this model's sessions the same way.
     pub fn set_model_bound_prefix_cache(&mut self, instance: Option<ModelInstanceId>) {
+        // A poisoned lock still takes the new opt-in, so the engine never keeps
+        // a stale scope.
+        let mut bound = self
+            .execution_engine
+            .model_bound_instance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bound.clone_from(&instance);
+        drop(bound);
         self.prefix_store.model_bound_instance = instance;
     }
 

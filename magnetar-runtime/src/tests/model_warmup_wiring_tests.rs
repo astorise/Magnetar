@@ -240,23 +240,28 @@ fn two_models_from_one_artifact_never_share_a_cache_scope() {
 }
 
 #[test]
-fn a_model_without_its_own_warmup_is_refused_only_when_tracking_is_on() {
-    // Reaching Ready without a warmup (as a materialization commit does) is
-    // served by the untracked manager, and refused once tracking is on.
+fn a_tracked_mark_ready_is_a_warmup_attempt_that_serves_and_a_plain_one_does_not_track() {
+    // Reaching Ready (as a materialization commit does) is served by the
+    // untracked manager without a tracked identity. With tracking on the same
+    // transition is a warmup attempt, so the model is served with an identity.
     let mut plain = ModelInstanceManager::new();
     let plain_id = plain.create(model_instance_definition()).unwrap();
     plain.mark_ready(&plain_id).unwrap();
     assert!(plain.generation_reference(&plain_id).is_ok());
+    assert!(plain.serving_identity(&plain_id).is_err());
 
     let (mut manager, _clock) = tracked_manager();
     let id = manager.create(model_instance_definition()).unwrap();
     manager.mark_ready(&id).unwrap();
-    assert_eq!(
-        manager.generation_reference(&id),
-        Err(ModelInstanceError::ModelInstanceNotReady)
-    );
-    // The existing warmup refuses Ready -> Ready, so the model cannot be
-    // warmed in place. It stays unserved (fail closed) until it is reloaded.
+    assert_eq!(state_kind(&manager, &id), "ready");
+    assert!(manager.generation_reference(&id).is_ok());
+    let identity = manager.serving_identity(&id).unwrap();
+    assert!(!identity.cache_scope().is_empty());
+    // Marking a serving model again keeps its identity.
+    manager.mark_ready(&id).unwrap();
+    assert_eq!(manager.serving_identity(&id).unwrap(), identity);
+    // A serving model is not warmed in place: the instance refuses Ready ->
+    // Ready and the model keeps serving under its identity.
     assert_eq!(
         warm(&mut manager, &id),
         Err(ModelInstanceError::InvalidLifecycleTransition {
@@ -264,7 +269,13 @@ fn a_model_without_its_own_warmup_is_refused_only_when_tracking_is_on() {
             to: ModelInstanceLifecycleState::Ready,
         })
     );
-    assert_eq!(state_kind(&manager, &id), "failed");
+    assert_eq!(state_kind(&manager, &id), "ready");
+    assert!(manager.generation_reference(&id).is_ok());
+    // Only a reload (invalidation) stales the identity from before it.
+    manager
+        .invalidate_instance(&id, ModelInstanceError::ModelInstanceInvalid)
+        .unwrap();
+    assert!(!manager.warmup_tracker().unwrap().is_current(&identity));
     assert!(manager.generation_reference(&id).is_err());
 }
 

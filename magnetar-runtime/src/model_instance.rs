@@ -1630,7 +1630,7 @@ impl ModelInstanceManager {
     /// instance).
     /// Crate-internal only -- see `ModelInstance::mark_ready` above.
     pub(crate) fn mark_ready(&mut self, id: &ModelInstanceId) -> Result<(), ModelInstanceError> {
-        let result = self.instance_mut(id)?.mark_ready();
+        let result = self.mark_ready_tracked(id);
         self.observe(
             if result.is_ok() {
                 ModelInstanceObservationKind::Ready
@@ -1671,6 +1671,53 @@ impl ModelInstanceManager {
             None,
         );
         result
+    }
+
+    /// Marks `id` Ready. With tracking off this is exactly
+    /// `ModelInstance::mark_ready`. With tracking on, the transition is a
+    /// warmup attempt: `begin`, then `complete` once the instance serves, or
+    /// `fail` otherwise. So a loaded instance that becomes Ready here has a
+    /// tracked serving identity, as one warmed through [`Self::warmup`] does.
+    /// A tracked instance already serving stays as it is; one whose tracked
+    /// warmup is Ready but whose lifecycle is not serving is invalidated first.
+    fn mark_ready_tracked(&mut self, id: &ModelInstanceId) -> Result<(), ModelInstanceError> {
+        let Some(tracker) = self.warmup_tracker.as_mut() else {
+            return self.instance_mut(id)?.mark_ready();
+        };
+        let Some(instance) = self.instances.get_mut(id) else {
+            return Err(ModelInstanceError::ModelInstanceNotFound);
+        };
+        let tracked_ready = matches!(tracker.state(id), Ok(ModelWarmupState::Ready { .. }));
+        if tracked_ready && instance.lifecycle == ModelInstanceLifecycleState::Ready {
+            return instance.mark_ready();
+        }
+        if tracked_ready {
+            tracker
+                .invalidate(id)
+                .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        }
+        let attempt: WarmupAttempt = tracker
+            .begin(id)
+            .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        match instance.mark_ready() {
+            Ok(())
+                if instance.lifecycle.supports_inference_use()
+                    && instance.readiness.accepts_generation() =>
+            {
+                tracker
+                    .complete(id, attempt)
+                    .map(|_| ())
+                    .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)
+            }
+            Ok(()) => {
+                let _ = tracker.fail(id, attempt, "mark-ready did not reach a serving readiness");
+                Err(ModelInstanceError::ModelInstanceNotReady)
+            }
+            Err(error) => {
+                let _ = tracker.fail(id, attempt, format!("{error:?}"));
+                Err(error)
+            }
+        }
     }
 
     /// Runs the instance warmup. With tracking off this is exactly
