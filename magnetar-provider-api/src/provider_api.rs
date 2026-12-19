@@ -770,6 +770,25 @@ pub trait ProviderExecutionApi: Send + Sync {
         crate::host_memory::DEFAULT_MIN_DEVICE_SHARE_BYTES
     }
 
+    /// The tuning values this Provider declares (`govern-provider-tuning-and-host-memory`, P4
+    /// and P8): each one's name, the environment variable that set it before the policy, its
+    /// kind and bounds, and its default. The Runtime resolves them at load and hands the result
+    /// to [`Self::apply_tuning`]. The default declares none, which is what a Provider without
+    /// tuning values says.
+    fn tuning_declarations(&self) -> Vec<crate::provider_tuning::ProviderTuningDeclaration> {
+        Vec::new()
+    }
+
+    /// Takes the values the Runtime resolved from [`Self::tuning_declarations`], each with its
+    /// source, before the host memory quota and any weight write. The default ignores them.
+    fn apply_tuning(
+        &self,
+        tuning: &crate::provider_tuning::ProviderTuning,
+    ) -> Result<(), ProviderExecutionError> {
+        let _ = tuning;
+        Ok(())
+    }
+
     /// Takes the Runtime's tensor-parallel plan (which weights are split
     /// across this Provider's Devices, and how) before any weight is
     /// written: every later weight is stored as each Device's shard, and

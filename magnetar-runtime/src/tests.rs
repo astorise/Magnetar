@@ -215,6 +215,9 @@ pub(crate) struct TestProviderExecutionApi {
     pub(crate) reported_pinned_host_bytes: AtomicU64,
     /// The minimum Device share this fake signals; `None` keeps the default.
     pub(crate) min_device_share: Option<u64>,
+    /// The tuning values this fake declares, and what the Runtime resolved for it.
+    pub(crate) tuning_declarations: Vec<magnetar_provider_api::ProviderTuningDeclaration>,
+    pub(crate) tuning: Mutex<Option<magnetar_provider_api::ProviderTuning>>,
 }
 
 impl TestProviderExecutionApi {
@@ -227,6 +230,8 @@ impl TestProviderExecutionApi {
             host_quota: Mutex::new(None),
             reported_pinned_host_bytes: AtomicU64::new(0),
             min_device_share: None,
+            tuning_declarations: Vec::new(),
+            tuning: Mutex::new(None),
         }
     }
 
@@ -250,6 +255,16 @@ impl ProviderExecutionApi for TestProviderExecutionApi {
     fn min_device_host_memory_share_bytes(&self) -> u64 {
         self.min_device_share
             .unwrap_or(magnetar_provider_api::DEFAULT_MIN_DEVICE_SHARE_BYTES)
+    }
+    fn tuning_declarations(&self) -> Vec<magnetar_provider_api::ProviderTuningDeclaration> {
+        self.tuning_declarations.clone()
+    }
+    fn apply_tuning(
+        &self,
+        tuning: &magnetar_provider_api::ProviderTuning,
+    ) -> Result<(), ProviderExecutionError> {
+        *self.tuning.lock().unwrap() = Some(tuning.clone());
+        Ok(())
     }
     fn submit(
         &self,

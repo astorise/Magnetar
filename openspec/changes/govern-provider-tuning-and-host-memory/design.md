@@ -101,6 +101,18 @@ At load the Provider prints one line with the values in force and the quota it r
 
 D10 puts an optimizer after the configuration, as a proposer inside an envelope the configuration declares, admitted through the Runtime's qualification, canary, hysteresis and rollback. The bounds of P4 are that envelope. Whether `run-bounded-external-autotuning` covers policy values, or a change of its own does, stays open question 2 of that decision.
 
+### P8. One channel carries the declared values from the Runtime to each Provider
+
+P4 says what a value is. P8 says how it reaches the Provider, so that each Provider does not write its own reader.
+
+- **Declaration.** `ProviderExecutionApi::tuning_declarations` lists a Provider's values (`magnetar-provider-api`, `provider_tuning`). Each one has a name, the environment variable that set it before the policy, a kind, bounds and a default. The kind is also the class of P4: a size in a unit, a count of a unit, one of a set of modes, or a switch. The default is `None` when the Provider computes it itself, for example from the Device. The trait's default declares nothing.
+- **Configuration.** `TuningPolicy.provider_values` maps a Provider's name to explicit values (F9: a typed `RuntimeConfig` field). It is empty by default. The production loaders build their own Runtime, so an embedder declares the configuration once for the process with `set_production_runtime_config`, as it pushes the Qwen Component with `register_qwen_component_artifact`. Every production load that starts afterwards builds its Runtime with it. With nothing declared the loaders get `RuntimeConfig::default()`, as before. The same call makes the pinned quota's node share (`TuningPolicy.host_memory`) reachable in production: until now the loaders never passed a configuration, so the share was always unset there.
+- **Resolution.** At load, before the host memory quota (P1) and before placement or any weight write, the Runtime resolves each declared value: the configured value first, then the variable, then the default. A blank variable counts as unset. A value out of bounds, of the wrong kind, or unreadable stops the load with an error that names the value, the text and its source. So does a configured name the Provider does not declare, and a configured value for a Provider that has no execution API. Nothing is clamped.
+- **Hand-off.** `ProviderExecutionApi::apply_tuning` receives the resolved values, each with its source, and the Provider prints them in its load line (P6). A Provider that declares nothing, with nothing configured for it, is not called.
+- **A Provider without the Runtime** (its own tests, a benchmark) calls `ProviderTuning::resolve` with no configuration and reads what it read before.
+
+What this changes for a run with nothing configured: a variable text that a reader used to drop silently for its default is now refused at load. This is P4's rule, and it is the only behavior change. The migration of 3.4 declares the values group by group, so each group's refusal arrives with its own pull request.
+
 ## Boundaries with pending changes
 
 | Change | Overlap | Boundary |

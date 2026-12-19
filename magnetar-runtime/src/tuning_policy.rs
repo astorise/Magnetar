@@ -62,6 +62,12 @@ pub struct TuningPolicy {
     /// decision H1). Off by default: with `false` no free-memory query is made
     /// and the prefill path is unchanged.
     pub early_prefill_refusal: bool,
+    /// Explicit values of the tuning values Providers declare, by Provider name then value name
+    /// (design P8): resolved at load before the value's environment variable and its default,
+    /// and refused there when a Provider does not declare the name or the value is out of its
+    /// bounds. Empty by default: every Provider reads what it read before.
+    pub provider_values:
+        BTreeMap<String, BTreeMap<String, magnetar_provider_api::ProviderTuningValue>>,
 }
 
 /// The declared host-memory budget.
