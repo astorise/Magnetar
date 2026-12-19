@@ -100,6 +100,7 @@ fn runtime_with(
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: None,
             forced_token: None,
             graph_cache: None,

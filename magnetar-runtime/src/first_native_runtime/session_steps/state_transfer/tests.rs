@@ -758,3 +758,42 @@ fn an_old_format_envelope_is_refused_without_opt_in_and_restores_with_it() {
         .expect("the opted-in destination restores the old envelope");
     assert_eq!(continue_greedy(&mut model, &mut restored, 5), uninterrupted);
 }
+
+#[test]
+fn a_restored_session_decodes_under_the_opted_in_model_scope() {
+    let mut model = loaded_model();
+    let instance = model.model_instance_id().clone();
+    model.set_model_bound_prefix_cache(Some(instance));
+    assert!(
+        model
+            .model_bound_prefix_scope()
+            .is_some_and(|scope| !scope.is_empty()),
+        "the opt-in must be live for this test to mean anything"
+    );
+    let mut source = begin(&mut model, 16);
+    let prefix = committed_greedy_prefix(&mut model, &mut source, 3);
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    let bytes = model
+        .step_export_state(&source, &rng, authorization("scoped"), &limits())
+        .expect("export at the boundary");
+    let mut uninterrupted = prefix.clone();
+    uninterrupted.extend(continue_greedy(&mut model, &mut source, 4));
+
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let (mut restored, _) = model
+        .step_import_state(
+            &mut store,
+            &bytes,
+            &limits(),
+            &destination(),
+            PromptInput::PlainText(PROMPT.into()),
+            16,
+            &prefix,
+        )
+        .expect("a compatible snapshot restores");
+
+    // The restored KV carries the scope a fresh prefill would give it, so the
+    // decode scope check accepts it and generation continues unchanged.
+    let continued = continue_greedy(&mut model, &mut restored, 4);
+    assert_eq!(continued, uninterrupted[prefix.len()..]);
+}

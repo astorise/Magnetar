@@ -1308,6 +1308,7 @@ pub(super) fn prepare_production_generation(
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: None,
             forced_token: None,
             graph_cache: None,
@@ -1464,11 +1465,12 @@ pub(super) fn finish_production_generation(
 pub struct ProductionLoadOptions {
     /// Enables warmup tracking before the instance is created
     /// (`ModelInstanceManager::enable_warmup_tracking`). Off by default.
-    /// Limit: the production load marks the instance `Ready` through the
-    /// materialization commit (`ModelInstanceManager::mark_ready`), which the
-    /// tracker does not see, so the loaded instance has no tracked serving
-    /// identity yet and model-bound scopes for it fail closed (empty). The
-    /// tracker's clock is fixed at zero, so recorded warmup latency is zero.
+    /// With it on, the production load's transition to `Ready` (the
+    /// materialization commit, `ModelInstanceManager::mark_ready`) is a tracked
+    /// warmup attempt, so the loaded instance has a serving identity and its
+    /// model-bound scopes are non-empty. Limit: the tracker's clock is the
+    /// fixed [`crate::ManualWarmupClock`] at zero, not a wall clock, so the
+    /// recorded warmup latency is always zero.
     pub warmup_tracking: bool,
 }
 
@@ -1926,6 +1928,7 @@ impl ProductionLoadedModel {
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: component_digest.clone(),
             forced_token: None,
             graph_cache: Some(graph_cache.clone()),

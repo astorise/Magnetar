@@ -3,6 +3,8 @@
 use super::*;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use super::super::engine::model_instance_cache_scope;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 use crate::qwen_model_component::qwen_prefix_cache_compatibility;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 use crate::{AdapterSetId, PrefixCacheCompatibility, PrefixCacheError, PrefixCacheFingerprint};
@@ -313,36 +315,6 @@ impl ProductionLoadedModel {
         let compatibility = self.prefix_compatibility(session, adapter_set);
         PrefixCacheFingerprint::from_compatibility(tokens, &compatibility, scope)
     }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-/// The cache scope of Model Instance `instance` in `runtime`. An instance that
-/// is not serving yields the empty scope, which fails the fingerprint closed.
-/// With warmup tracking on, the scope is its serving identity, which carries
-/// the generation (`ModelBoundIdentity::cache_scope`). Without tracking, it is
-/// the instance id with its artifact digest: ids are issued once per manager,
-/// so two instances never share a scope.
-fn model_instance_cache_scope(runtime: &Runtime, instance: &ModelInstanceId) -> String {
-    let manager = runtime.model_instances();
-    if manager.generation_reference(instance).is_err() {
-        return String::new();
-    }
-    if manager.warmup_tracker().is_some() {
-        return manager
-            .serving_identity(instance)
-            .map_or_else(|_| String::new(), |identity| identity.cache_scope());
-    }
-    let Ok(record) = manager.instance(instance) else {
-        return String::new();
-    };
-    let id = instance.as_str();
-    let artifact = &record.definition.artifact.digest;
-    let digest = format!("{}:{}", artifact.algorithm, artifact.value);
-    format!(
-        "model-instance:{}:{id}|artifact:{}:{digest}",
-        id.len(),
-        digest.len()
-    )
 }
 
 /// The template a production prefix is registered under. A prefix is given as

@@ -287,6 +287,8 @@ fn two_distinct_model_instance_scopes_never_reuse_each_others_prefix() {
 #[test]
 fn a_model_instance_that_is_not_serving_fails_the_scope_closed() {
     let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &full, 4);
     let cold = second_instance(&mut model);
     model.set_model_bound_prefix_cache(Some(cold));
     assert_eq!(
@@ -295,8 +297,6 @@ fn a_model_instance_that_is_not_serving_fails_the_scope_closed() {
         "a non-serving instance yields the empty scope"
     );
 
-    let full = prompt_tokens(&mut model, "abcdefgh");
-    let expected = baseline(&mut model, &full, 4);
     let boundary = full.len() - 2;
     assert!(
         model
@@ -305,17 +305,28 @@ fn a_model_instance_that_is_not_serving_fails_the_scope_closed() {
         "an empty scope fails the fingerprint closed, so nothing registers"
     );
     assert_eq!(model.registered_prefix_count(), 0);
-    let run = generate_with(
-        &mut model,
-        &full,
-        GenerationParameters::greedy().with_prefix_scope(SCOPE),
-        4,
+    // The engine's KV carries the same empty scope, which KV compatibility
+    // refuses, so the opted-in generation fails closed instead of running on
+    // unscoped KV. Generation with the opt-in off is unaffected.
+    let refused = model.generate(
+        request(
+            &full,
+            GenerationParameters::greedy().with_prefix_scope(SCOPE),
+            4,
+        ),
+        None,
     );
-    assert_eq!(
-        run, expected,
-        "the whole prompt prefills to the loop's tokens"
+    assert!(
+        refused.is_err(),
+        "KV under an empty scope is refused: nothing is generated on it"
     );
     assert_eq!(model.prefix_reuse_hits(), 0);
+    model.set_model_bound_prefix_cache(None);
+    assert_eq!(
+        generate_with(&mut model, &full, GenerationParameters::greedy(), 4),
+        expected,
+        "with the opt-in off the loop's tokens are unchanged"
+    );
 }
 
 #[test]
@@ -328,7 +339,7 @@ fn load_leaves_warmup_tracking_off_unless_the_option_is_set() {
 }
 
 #[test]
-fn the_warmup_tracking_load_option_enables_tracking_and_the_loaded_instance_fails_closed() {
+fn the_warmup_tracking_load_option_enables_tracking_and_the_loaded_instance_is_served() {
     let mut model = loaded_model_with(ProductionLoadOptions {
         warmup_tracking: true,
     });
@@ -337,19 +348,16 @@ fn the_warmup_tracking_load_option_enables_tracking_and_the_loaded_instance_fail
         "the option enables tracking before the instance is created"
     );
     let instance = model.model_instance_id().clone();
-    assert!(
-        model
-            .runtime
-            .model_instances()
-            .serving_identity(&instance)
-            .is_err(),
-        "the production load marks the instance Ready outside the tracker, so it has no tracked identity"
-    );
+    let identity = model
+        .runtime
+        .model_instances()
+        .serving_identity(&instance)
+        .expect("the tracked load's Ready transition is a warmup, so the instance is served");
     model.set_model_bound_prefix_cache(Some(instance));
     assert_eq!(
-        model.model_bound_prefix_scope().as_deref(),
-        Some(""),
-        "an opted-in scope with no tracked identity is empty, so it fails closed"
+        model.model_bound_prefix_scope(),
+        Some(identity.cache_scope()),
+        "the opted-in scope is the loaded instance's serving identity"
     );
 }
 
@@ -419,9 +427,7 @@ fn an_adapter_activation_that_advances_the_serving_generation_refuses_prior_kv()
     let mut model = loaded_model_with(ProductionLoadOptions {
         warmup_tracking: true,
     });
-    // The loaded instance has no tracked identity, so the scope is taken from
-    // a second instance created and warmed through the tracker.
-    let serving = second_serving_instance(&mut model);
+    let serving = model.model_instance_id().clone();
     model.set_model_bound_prefix_cache(Some(serving.clone()));
     let full = prompt_tokens(&mut model, "abcdefgh");
 
@@ -459,4 +465,197 @@ fn an_adapter_activation_that_advances_the_serving_generation_refuses_prior_kv()
         Err(crate::KvCacheError::CacheModelMismatch),
         "KV computed before the activation is not reused after it"
     );
+}
+
+/// The model scopes of every KV state the engine holds, committed or pending.
+fn held_kv_scopes(model: &ProductionLoadedModel) -> Vec<Option<String>> {
+    let engine = &model.execution_engine;
+    let mut scopes = Vec::new();
+    for states in [&engine.kv_states, &engine.pending_kv_states] {
+        let states = states.lock().expect("the KV state lock is not poisoned");
+        scopes.extend(
+            states
+                .values()
+                .map(|state| state.compatibility.model_scope.clone()),
+        );
+    }
+    scopes
+}
+
+/// Greedy tokens of a step session over `tokens`: prefill, then commit and
+/// decode each step, as the generation loop does.
+fn stepped_tokens(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+    max_new: usize,
+) -> Vec<TokenId> {
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(tokens.to_vec()), max_new)
+        .expect("a step session begins");
+    let mut logits = model.step_prefill(&mut session).expect("prefill");
+    let mut produced = Vec::new();
+    for index in 0..max_new {
+        let token = crate::first_native_runtime::session_steps::greedy_token_from_logits(&logits)
+            .expect("the logits pick a token");
+        produced.push(token);
+        model
+            .step_commit(&mut session, token)
+            .expect("the token commits");
+        if index + 1 < max_new {
+            logits = model.step_decode(&mut session).expect("decode");
+        }
+    }
+    model.step_finish(&mut session).expect("finish");
+    produced
+}
+
+#[test]
+fn engine_kv_scope_is_none_while_the_opt_in_is_off() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(full.clone()), 1)
+        .expect("a step session begins");
+    model.step_prefill(&mut session).expect("prefill");
+    let scopes = held_kv_scopes(&model);
+    assert!(!scopes.is_empty(), "the prefill holds a KV state");
+    assert!(
+        scopes.iter().all(Option::is_none),
+        "with the opt-in off the engine's KV is unscoped: {scopes:?}"
+    );
+    model.step_cancel(&mut session).expect("cancel");
+}
+
+#[test]
+fn opt_in_off_step_path_matches_the_generation_loop_and_stays_unscoped() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &full, 4);
+    assert_eq!(
+        stepped_tokens(&mut model, &full, 4),
+        expected,
+        "the unscoped step path yields the loop's tokens"
+    );
+    assert_eq!(model.model_bound_prefix_scope(), None);
+}
+
+#[test]
+fn engine_kv_is_scoped_by_the_opted_in_instance_on_the_step_path() {
+    let mut model = loaded_model_with(ProductionLoadOptions {
+        warmup_tracking: true,
+    });
+    let instance = model.model_instance_id().clone();
+    model.set_model_bound_prefix_cache(Some(instance));
+    let expected = model
+        .model_bound_prefix_scope()
+        .expect("the opted-in scope");
+    assert!(!expected.is_empty(), "a tracked loaded instance is served");
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(full.clone()), 1)
+        .expect("a step session begins");
+    model.step_prefill(&mut session).expect("prefill");
+    let scopes = held_kv_scopes(&model);
+    assert!(
+        !scopes.is_empty()
+            && scopes
+                .iter()
+                .all(|scope| scope.as_deref() == Some(expected.as_str())),
+        "the KV the engine computes carries the opted-in instance's scope: {scopes:?}"
+    );
+    model.step_cancel(&mut session).expect("cancel");
+}
+
+#[test]
+fn same_scope_step_session_reuses_its_kv_and_its_tokens_equal_the_loops() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &full, 4);
+    let instance = model.model_instance_id().clone();
+    model.set_model_bound_prefix_cache(Some(instance));
+    assert_eq!(
+        stepped_tokens(&mut model, &full, 4),
+        expected,
+        "decode under the same scope reads the KV the prefill committed"
+    );
+}
+
+#[test]
+fn kv_from_two_model_scopes_is_never_decoded_under_the_other_scope() {
+    let mut model = loaded_model();
+    let first = model.model_instance_id().clone();
+    let second = second_serving_instance(&mut model);
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &full, 4);
+
+    model.set_model_bound_prefix_cache(Some(first.clone()));
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(full.clone()), 4)
+        .expect("a step session begins");
+    let logits = model.step_prefill(&mut session).expect("prefill");
+    let token = crate::first_native_runtime::session_steps::greedy_token_from_logits(&logits)
+        .expect("a token");
+    model.step_commit(&mut session, token).expect("commit");
+
+    // Identical tokens and adapter set, another instance's scope: refused.
+    model.set_model_bound_prefix_cache(Some(second.clone()));
+    assert!(
+        model.step_decode(&mut session).is_err(),
+        "KV computed under the first scope is not decoded under the second"
+    );
+    model.set_model_bound_prefix_cache(Some(first));
+    let resumed = model
+        .step_decode(&mut session)
+        .expect("the same scope decodes its own KV");
+    let next = crate::first_native_runtime::session_steps::greedy_token_from_logits(&resumed)
+        .expect("a token");
+    assert_eq!(
+        next, expected[1],
+        "the resumed decode yields the loop's token"
+    );
+    model.step_cancel(&mut session).expect("cancel");
+
+    // A fresh session under the second scope computes its own KV and matches.
+    model.set_model_bound_prefix_cache(Some(second));
+    assert_eq!(
+        stepped_tokens(&mut model, &full, 4),
+        expected,
+        "the second scope computes its own prefill and yields the loop's tokens"
+    );
+}
+
+#[test]
+fn adapter_activation_on_the_tracked_instance_refuses_kv_computed_before_it() {
+    let mut model = loaded_model_with(ProductionLoadOptions {
+        warmup_tracking: true,
+    });
+    let instance = model.model_instance_id().clone();
+    model.set_model_bound_prefix_cache(Some(instance.clone()));
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let before = model.model_bound_prefix_scope();
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(full.clone()), 4)
+        .expect("a step session begins");
+    let logits = model.step_prefill(&mut session).expect("prefill");
+    let token = crate::first_native_runtime::session_steps::greedy_token_from_logits(&logits)
+        .expect("a token");
+    model.step_commit(&mut session, token).expect("commit");
+
+    let adapter = AdapterSetId::from_adapters([AdapterArtifactId::new(
+        AdapterName::new("lora-a").expect("a valid adapter name"),
+        AdapterRevision::new("1").expect("a valid adapter revision"),
+        AdapterDigest::parse(format!("sha256:{}", "a".repeat(64))).expect("a valid digest"),
+    )]);
+    model
+        .runtime
+        .model_instances_mut()
+        .activate_adapters(&instance, adapter, "session:opaque", true)
+        .expect("the adapter set activates");
+    let after = model.model_bound_prefix_scope();
+    assert_ne!(before, after, "the activation advances the scope");
+    assert!(
+        model.step_decode(&mut session).is_err(),
+        "KV computed before the activation is refused after it"
+    );
+    model.step_cancel(&mut session).expect("cancel");
 }

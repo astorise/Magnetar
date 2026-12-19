@@ -59,6 +59,7 @@ pub use magnetar_kernel::kernel_registry;
 pub use magnetar_kernel::kernel_selection_policy;
 pub mod kv_cache;
 pub mod kv_format_planning;
+pub mod kv_offload_policy;
 pub mod kv_page_pool;
 pub mod kv_tier_store;
 pub use magnetar_engine::model_component;

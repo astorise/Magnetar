@@ -74,13 +74,76 @@ pub struct FirstNativeLayerKvState {
     pub(in crate::first_native_runtime) history_position: Option<u64>,
 }
 
+/// The cache scope of Model Instance `instance` in `runtime`. An instance that
+/// is not serving yields the empty scope, which fails the fingerprint closed.
+/// With warmup tracking on, the scope is its serving identity, which carries
+/// the generation (`ModelBoundIdentity::cache_scope`). Without tracking, it is
+/// the instance id with its artifact digest: ids are issued once per manager,
+/// so two instances never share a scope. Shared by the prefix keys and the KV
+/// compatibility, so both derive the same scope for one instance.
+pub(in crate::first_native_runtime) fn model_instance_cache_scope(
+    runtime: &Runtime,
+    instance: &ModelInstanceId,
+) -> String {
+    let manager = runtime.model_instances();
+    if manager.generation_reference(instance).is_err() {
+        return String::new();
+    }
+    if manager.warmup_tracker().is_some() {
+        return manager
+            .serving_identity(instance)
+            .map_or_else(|_| String::new(), |identity| identity.cache_scope());
+    }
+    let Ok(record) = manager.instance(instance) else {
+        return String::new();
+    };
+    let id = instance.as_str();
+    let artifact = &record.definition.artifact.digest;
+    let digest = format!("{}:{}", artifact.algorithm, artifact.value);
+    format!(
+        "model-instance:{}:{id}|artifact:{}:{digest}",
+        id.len(),
+        digest.len()
+    )
+}
+
 impl E2eRuntimeModelExecutionEngine {
+    /// The model-bound scope of the KV this engine computes now: `None` while
+    /// the opt-in is off, else the opted-in instance's scope in `runtime`. A
+    /// poisoned opt-in lock yields the empty scope, which fails closed.
+    pub(in crate::first_native_runtime) fn model_bound_kv_scope(
+        &self,
+        runtime: &Runtime,
+    ) -> Option<String> {
+        let Ok(bound) = self.model_bound_instance.lock() else {
+            return Some(String::new());
+        };
+        let instance = bound.clone()?;
+        drop(bound);
+        Some(model_instance_cache_scope(runtime, &instance))
+    }
+
+    /// The KV compatibility of `request` under the scope this engine computes
+    /// KV with now. Restored state is built with it, so it compares equal to
+    /// the state a fresh prefill creates (`create_prefill_kv_state`) and the
+    /// decode scope check accepts it.
+    pub(in crate::first_native_runtime) fn scoped_kv_compatibility(
+        &self,
+        runtime: &Runtime,
+        request: &GenerationRequest,
+    ) -> KvCacheCompatibility {
+        let mut compatibility = self.kv_compatibility(request);
+        compatibility.model_scope = self.model_bound_kv_scope(runtime);
+        compatibility
+    }
+
     pub(in crate::first_native_runtime) fn create_prefill_kv_state(
         &self,
         runtime: &mut Runtime,
         request: &GenerationRequest,
     ) -> Result<FirstNativeExecutionKvState, InferenceApiError> {
-        let compatibility = self.kv_compatibility(request);
+        let mut compatibility = self.kv_compatibility(request);
+        compatibility.model_scope = self.model_bound_kv_scope(runtime);
         let mut cache = KvCache::new(
             KvCacheId::new("first-native-temporary-kv").map_err(InferenceApiError::from)?,
             if request.session.is_some() {
@@ -324,6 +387,14 @@ impl E2eRuntimeModelExecutionEngine {
                 reason: "decode requires existing first-native KV state".into(),
             })?;
         self.validate_kv_state_owner(&state, request)?;
+        // The state was computed under the scope of its creation. A later
+        // scope (the opt-in changed, or the instance's generation advanced, as
+        // an adapter activation does) makes it a stale reuse, refused here.
+        if state.compatibility.model_scope != self.model_bound_kv_scope(runtime) {
+            return Err(InferenceApiError::KvCacheUnavailable {
+                reason: "first-native KV state was computed under another model scope".into(),
+            });
+        }
         if runtime.kv_cache(&state.cache)?.session != state.session {
             return Err(InferenceApiError::KvCacheUnavailable {
                 reason: "first-native KV cache session does not match its owner".into(),
