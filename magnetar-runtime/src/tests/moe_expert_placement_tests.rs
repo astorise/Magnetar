@@ -427,3 +427,97 @@ fn a_squared_load_sum_overflow_is_a_named_rejection() {
         "expected a named overflow rejection, got {rejection:?}"
     );
 }
+
+const HUGE: u64 = 1 << 63;
+
+fn overflow_inputs(
+    devices_and_budgets: &[(&str, u64)],
+    links: &[(&str, &str)],
+) -> ExpertPlacementInputs {
+    let mut inputs = ExpertPlacementInputs::new(1).expect("inputs");
+    for (name, budget) in devices_and_budgets {
+        inputs = inputs.with_device(dev(name), *budget).expect("device");
+    }
+    for (from, to) in links {
+        inputs = inputs.with_link(dev(from), dev(to), HUGE).expect("link");
+    }
+    inputs
+}
+
+#[test]
+fn a_duplicated_byte_product_overflow_is_a_named_rejection() {
+    // One expert of 2^63 bytes replicated from gpu0 onto three more Devices:
+    // every budget and link holds it, but 3 * 2^63 does not fit.
+    let names = ["gpu0", "gpu1", "gpu2", "gpu3"];
+    let budgets: Vec<(&str, u64)> = names.iter().map(|name| (*name, HUGE)).collect();
+    let inputs = overflow_inputs(
+        &budgets,
+        &[("gpu0", "gpu1"), ("gpu0", "gpu2"), ("gpu0", "gpu3")],
+    )
+    .with_expert(key(0), spec(HUGE, 6))
+    .expect("expert");
+    let current = placement(&[(0, &["gpu0"])]);
+    let proposed = BTreeMap::from([(key(0), devices(&names))]);
+
+    assert_eq!(
+        evaluate_proposal(&inputs, &current, &proposed).expect_err("the cost overflows"),
+        ExpertPlacementRejection::InvalidInput("placement duplicated byte cost overflow")
+    );
+}
+
+#[test]
+fn a_duplicated_byte_sum_overflow_is_a_named_rejection() {
+    // Two experts, each replicated once: each product is 2^63, their sum is not.
+    let budgets = [
+        ("gpu0", HUGE),
+        ("gpu1", HUGE),
+        ("gpu2", HUGE),
+        ("gpu3", HUGE),
+    ];
+    let inputs = overflow_inputs(&budgets, &[("gpu0", "gpu2"), ("gpu1", "gpu3")])
+        .with_expert(key(0), spec(HUGE, 10))
+        .expect("e0")
+        .with_expert(key(1), spec(HUGE, 10))
+        .expect("e1");
+    let current = placement(&[(0, &["gpu0"]), (1, &["gpu1"])]);
+    let proposed = BTreeMap::from([
+        (key(0), devices(&["gpu0", "gpu2"])),
+        (key(1), devices(&["gpu1", "gpu3"])),
+    ]);
+
+    assert_eq!(
+        evaluate_proposal(&inputs, &current, &proposed).expect_err("the sum overflows"),
+        ExpertPlacementRejection::InvalidInput("placement duplicated byte cost overflow")
+    );
+}
+
+#[test]
+fn a_moved_byte_sum_overflow_is_a_named_rejection() {
+    // Two 2^63-byte experts each move to a new Device and nothing is duplicated,
+    // so only the bytes moved reach 2^64. A small hot expert on gpu0 gives the
+    // move a real load improvement.
+    let budgets = [
+        ("gpu0", u64::MAX),
+        ("gpu1", HUGE),
+        ("gpu2", HUGE),
+        ("gpu3", HUGE),
+    ];
+    let inputs = overflow_inputs(&budgets, &[("gpu0", "gpu2"), ("gpu1", "gpu3")])
+        .with_expert(key(0), spec(HUGE, 5))
+        .expect("e0")
+        .with_expert(key(1), spec(HUGE, 5))
+        .expect("e1")
+        .with_expert(key(2), spec(1, 100))
+        .expect("hot");
+    let current = placement(&[(0, &["gpu0"]), (1, &["gpu1"]), (2, &["gpu0"])]);
+    let proposed = BTreeMap::from([
+        (key(0), devices(&["gpu2"])),
+        (key(1), devices(&["gpu3"])),
+        (key(2), devices(&["gpu0"])),
+    ]);
+
+    assert_eq!(
+        evaluate_proposal(&inputs, &current, &proposed).expect_err("the moved sum overflows"),
+        ExpertPlacementRejection::InvalidInput("placement moved byte cost overflow")
+    );
+}

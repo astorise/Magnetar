@@ -341,14 +341,27 @@ pub fn evaluate_proposal(
         });
     }
 
-    let duplicated_bytes = proposed
-        .iter()
-        .map(|(key, set)| {
-            let bytes = inputs.experts[key].bytes;
-            bytes * (set.len() as u64 - 1)
-        })
-        .sum();
-    let bytes_moved = transfers.iter().map(|transfer| transfer.bytes).sum();
+    let duplicated_overflow =
+        ExpertPlacementRejection::InvalidInput("placement duplicated byte cost overflow");
+    let moved_overflow =
+        ExpertPlacementRejection::InvalidInput("placement moved byte cost overflow");
+    let mut duplicated_bytes = 0u64;
+    for (key, set) in proposed {
+        let extra = set.len().saturating_sub(1) as u64;
+        let bytes = inputs.experts[key]
+            .bytes
+            .checked_mul(extra)
+            .ok_or_else(|| duplicated_overflow.clone())?;
+        duplicated_bytes = duplicated_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| duplicated_overflow.clone())?;
+    }
+    let mut bytes_moved = 0u64;
+    for transfer in &transfers {
+        bytes_moved = bytes_moved
+            .checked_add(transfer.bytes)
+            .ok_or_else(|| moved_overflow.clone())?;
+    }
     let placement = ExpertPlacement {
         generation,
         replicas: proposed.clone(),
