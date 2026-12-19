@@ -942,9 +942,16 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     );
     execution_runtime.release_kv_cache(&cache).unwrap();
 
-    // Load the same synthetic f32 tensors through the production-shaped
-    // Model Artifact path, then compare the first generated logits to the
-    // independent full-prefill reference. This does not load a checkpoint.
+    // Load the tiny synthetic checkpoint through the Model Artifact path.
+    // The external format integration test verifies the exact canonical
+    // inventory and offsets. Keep the Runtime independent of format crates.
+    let checkpoint = include_bytes!("../../../fixtures/olala-tiny.safetensors");
+    assert_eq!(
+        ModelDigest::sha256(checkpoint).value,
+        "sha256:e8b420c973d1f143d8a85802c9df0725fb18ad349bee318fde4b814c0701575e"
+    );
+    let payload_start = 8 + u64::from_le_bytes(checkpoint[..8].try_into().unwrap()) as usize;
+    let payload_bytes = &checkpoint[payload_start..];
     let (mut production, _) = super::super::tests::production_shaped_canonical_fixture();
     production.config = first_native_model_config_from_architecture_config(
         &config,
@@ -959,7 +966,8 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         .weights
         .iter()
         .map(|(name, value)| {
-            let bytes: Vec<u8> = value.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let start = offset as usize;
+            let bytes = payload_bytes[start..start + 4 * value.data.len()].to_vec();
             let mut tensor = template.clone();
             tensor.name = name.clone();
             tensor.shape = value.shape.clone();
@@ -971,6 +979,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
             tensor
         })
         .collect();
+    assert_eq!(offset as usize, payload_bytes.len());
     let mut tokenizer = production.tokenizer.metadata().clone();
     tokenizer.vocabulary_size = 11;
     tokenizer.token_id_range = TokenIdRange::new(0, 10);
@@ -1156,6 +1165,28 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     let disabled = generate(&mut model, &reference.ids, 1);
     assert_eq!(disabled.2, 1, "chunking can be disabled again");
     close(&disabled.1[0], &full.1[0], "production disabled chunking");
+
+    // Teacher-force the same tokens as the pinned upstream run. Comparing
+    // greedy decode to another Runtime run alone cannot detect shared drift.
+    // Cancel with an uncommitted last step and retry on the same loaded model.
+    assert_eq!(reference.steps.len(), reference.ids.len() - 3);
+    for _ in 0..2 {
+        let mut session = model
+            .begin_step_session(PromptInput::TokenIds(reference.ids[..3].to_vec()), 5)
+            .unwrap();
+        let prefix = model.step_prefill(&mut session).unwrap();
+        close(
+            &prefix,
+            &reference.prefix.data[2 * 11..],
+            "checkpoint prefix",
+        );
+        for (&token, expected) in reference.ids[3..].iter().zip(&reference.steps) {
+            model.step_commit(&mut session, token).unwrap();
+            let logits = model.step_decode(&mut session).unwrap();
+            close(&logits, &expected["logits"].data, "checkpoint decode");
+        }
+        model.step_cancel(&mut session).unwrap();
+    }
 
     // Exercise the same staged operation through the reusable attempt runner.
     let cache = new_cache(&mut execution_runtime, "olala-history-attempt");
