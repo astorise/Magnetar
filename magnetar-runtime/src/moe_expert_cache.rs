@@ -829,22 +829,35 @@ impl ValidatedTrace {
     pub fn top_k_before(&self, index: usize, count: u32) -> Vec<ExpertKey> {
         let mut counts: BTreeMap<ExpertKey, u64> = BTreeMap::new();
         for step in self.steps.iter().take(index) {
-            for &key in step {
-                *counts.entry(key).or_insert(0) += 1;
-            }
+            count_routed(&mut counts, step);
         }
-        let mut ranked: Vec<(ExpertKey, u64)> = counts.into_iter().collect();
-        ranked.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
-        ranked
-            .into_iter()
-            .take(count as usize)
-            .map(|(key, _)| key)
-            .collect()
+        rank_top_k(&counts, count)
     }
 
     pub fn shape(&self) -> ExpertShape {
         self.shape
     }
+}
+
+/// Adds one routed step to causal routing counts.
+fn count_routed(counts: &mut BTreeMap<ExpertKey, u64>, step: &BTreeSet<ExpertKey>) {
+    for &key in step {
+        *counts.entry(key).or_insert(0) += 1;
+    }
+}
+
+/// The `count` most routed experts, most routed first, ties by identity.
+fn rank_top_k(counts: &BTreeMap<ExpertKey, u64>, count: u32) -> Vec<ExpertKey> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(ExpertKey, u64)> = counts.iter().map(|(key, n)| (*key, *n)).collect();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+    ranked
+        .into_iter()
+        .take(count as usize)
+        .map(|(key, _)| key)
+        .collect()
 }
 
 /// Validates every step of a trace under the configuration's shape and slots.
@@ -874,10 +887,14 @@ pub fn run_trace(
 ) -> Result<CacheStats, ExpertCacheError> {
     let validated = validate_trace(config, trace)?;
     let mut cache = ExpertCache::new(config.clone())?;
-    for (index, routed) in validated.steps.iter().enumerate() {
-        let prefetch = validated.top_k_before(index, config.prefetch_top_k);
+    // Causal counts grow by one step at a time, so a replay stays linear in
+    // the trace instead of recounting the whole prefix at every step.
+    let mut counts: BTreeMap<ExpertKey, u64> = BTreeMap::new();
+    for routed in &validated.steps {
+        let prefetch = rank_top_k(&counts, config.prefetch_top_k);
         let routing: Vec<ExpertKey> = routed.iter().copied().collect();
         cache.step(&routing, &prefetch)?;
+        count_routed(&mut counts, routed);
     }
     Ok(cache.stats().clone())
 }

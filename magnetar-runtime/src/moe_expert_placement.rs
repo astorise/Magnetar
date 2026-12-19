@@ -391,7 +391,7 @@ pub fn plan_rebalance(
     let mut state_usage = BTreeMap::new();
 
     loop {
-        let base = objective(&state_loads);
+        let base = objective(&state_loads)?;
         let mut best: Option<((u64, u128), Candidate)> = None;
         for (key, set) in &replicas {
             let spec = inputs.experts[key];
@@ -417,7 +417,7 @@ pub fn plan_rebalance(
                     ) else {
                         continue;
                     };
-                    let value = objective(&candidate.loads);
+                    let value = objective(&candidate.loads)?;
                     if value < base
                         && best
                             .as_ref()
@@ -727,12 +727,20 @@ fn max_load(loads: &BTreeMap<DeviceBinding, u64>) -> u64 {
     loads.values().copied().max().unwrap_or(0)
 }
 
-fn objective(loads: &BTreeMap<DeviceBinding, u64>) -> (u64, u128) {
-    let squares = loads
-        .values()
-        .map(|load| u128::from(*load) * u128::from(*load))
-        .sum();
-    (max_load(loads), squares)
+fn objective(
+    loads: &BTreeMap<DeviceBinding, u64>,
+) -> Result<(u64, u128), ExpertPlacementRejection> {
+    let mut squares = 0u128;
+    for load in loads.values() {
+        // A u64 squared always fits u128; only the running sum can overflow.
+        let square = u128::from(*load) * u128::from(*load);
+        squares = squares
+            .checked_add(square)
+            .ok_or(ExpertPlacementRejection::InvalidInput(
+                "placement objective overflow",
+            ))?;
+    }
+    Ok((max_load(loads), squares))
 }
 
 fn next_generation(

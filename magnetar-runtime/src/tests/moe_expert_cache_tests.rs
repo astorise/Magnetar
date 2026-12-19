@@ -457,3 +457,40 @@ fn a_prefetch_admitted_this_step_is_not_evicted_by_a_later_one() {
     assert!(!cache.contains(key(0, 3)));
     assert_eq!(cache.stats().misprefetches, 0);
 }
+
+#[test]
+fn incremental_trace_replay_matches_a_per_step_recount() {
+    let mut config = config(6, 3);
+    config.prefetch_top_k = 2;
+    config.max_staged_bytes = EXPERT * 2;
+    config.max_transfers_per_step = 3;
+    config.expert_slots_per_layer = 2;
+    // A fixed pseudo-random trace, so ranking ties and shifts both occur.
+    let mut state = 0x2545_f491_u32;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) % 6
+    };
+    let trace: Vec<Vec<ExpertKey>> = (0..200)
+        .map(|_| {
+            let first = next();
+            let second = next();
+            if first == second {
+                vec![key(0, first)]
+            } else {
+                vec![key(0, first), key(0, second)]
+            }
+        })
+        .collect();
+
+    let replayed = run_trace(&config, &trace).expect("the replay runs");
+
+    // Reference: rank from the steps before each one, recounting every time.
+    let validated = validate_trace(&config, &trace).expect("valid trace");
+    let mut cache = cache(config.clone());
+    for (index, step) in trace.iter().enumerate() {
+        let prefetch = validated.top_k_before(index, config.prefetch_top_k);
+        cache.step(step, &prefetch).expect("the step runs");
+    }
+    assert_eq!(&replayed, cache.stats());
+}

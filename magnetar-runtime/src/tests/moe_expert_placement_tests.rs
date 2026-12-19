@@ -403,3 +403,27 @@ fn structural_refusals_are_named() {
         Err(ExpertPlacementRejection::UnknownExpert(key(2)))
     );
 }
+
+#[test]
+fn a_squared_load_sum_overflow_is_a_named_rejection() {
+    // Four Devices each hold one expert of demand 2^63: every load fits u64,
+    // but the sum of their squares is exactly 2^128.
+    let mut inputs = ExpertPlacementInputs::new(1).expect("inputs");
+    let mut replicas = BTreeMap::new();
+    for index in 0..4u32 {
+        let name = format!("gpu{index}");
+        inputs = inputs
+            .with_device(dev(&name), 1)
+            .expect("device")
+            .with_expert(key(index), spec(1, 1u64 << 63))
+            .expect("expert");
+        replicas.insert(key(index), devices(&[&name]));
+    }
+    let current = ExpertPlacement::new(generation(1), replicas).expect("valid placement");
+
+    let rejection = plan_rebalance(&inputs, &current).expect_err("the objective overflows");
+    assert!(
+        matches!(rejection, ExpertPlacementRejection::InvalidInput(reason) if reason.contains("overflow")),
+        "expected a named overflow rejection, got {rejection:?}"
+    );
+}
