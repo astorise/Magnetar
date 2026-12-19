@@ -12,7 +12,7 @@
 
 ## 3. F08 Concurrent model instance management
 
-- [x] 3.1 Implement F08: Runtime SHALL manage multiple Model Instances with explicit warmup, per-model quotas/reservations and model-bound kernel compatibility and cache identities.
+- [ ] 3.1 Implement F08: Runtime SHALL manage multiple Model Instances with explicit warmup, per-model quotas/reservations and model-bound kernel compatibility and cache identities.
 - [ ] 3.2 Add the positive conformance case: when multiple real models share admitted local resources, verify warmup and request latency are measured without cross-model state or weight aliasing.
 - [x] 3.3 Add the failure/isolation case: when one model reloads, exceeds quota or changes generation, verify only dependent plans/caches are invalidated and unrelated admitted models retain valid leases.
 
@@ -63,3 +63,4 @@ Left unchecked, with reasons:
   - Limit: KV taken from `take_pending_kv_state` (chunked prefill continuation) is not re-checked against the scope; the decode path and the prefix path are.
 - 3.2: no multi-model conformance case was run.
 - 4.x: the other workspaces, hardware, cross-platform, and real-checkpoint campaigns are not available in this container.
+- 3.1 left unticked on purpose: KV taken by `take_pending_kv_state` (the continuation of a chunked prefill) is not re-checked against the model scope, so an adapter activation between prefill chunks is not caught on that path (prefix reuse and decode are checked). It also still has no end-to-end test with a real second model, no wall-clock warmup latency (the tracker clock is fixed at 0) and no LoRA apply path.
