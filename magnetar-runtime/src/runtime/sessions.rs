@@ -4,7 +4,8 @@ use super::*;
 use crate::SamplingRngState;
 use crate::inference_state::{
     ImportDestination, InferenceStateError, InferenceStateStore, RestoreTarget, StateAuthorization,
-    StateCodecLimits, capture_kv_state, encode_envelope,
+    StateCodecLimits, TokenIdentity, capture_kv_state, decode_envelope, encode_envelope,
+    token_identity_digest, verify_token_identity,
 };
 
 impl Runtime {
@@ -306,12 +307,19 @@ impl Runtime {
     /// The session must hold exactly one live KV cache. Its identities come
     /// from that cache's own record, and its K/V bytes are read through the
     /// Provider the cache is bound to. Nothing is published or mutated.
+    ///
+    /// `tokens` is the prompt and committed token ids the state was produced
+    /// under. When given, the envelope carries their token identity digest
+    /// (the same digest the step session export writes), and a restore must
+    /// supply the same tokens. `None` writes an envelope without a token
+    /// identity, which a restore refuses unless its destination opts in.
     pub fn export_session_state(
         &self,
         session: &InferenceSessionId,
         rng: &SamplingRngState,
         authorization: StateAuthorization,
         limits: &StateCodecLimits,
+        tokens: Option<TokenIdentity<'_>>,
     ) -> Result<Vec<u8>, InferenceStateError> {
         if self.inference_states.is_none() {
             return Err(InferenceStateError::TransferDisabled);
@@ -346,7 +354,9 @@ impl Runtime {
             .ok_or(InferenceStateError::CaptureUnsupported {
                 reason: "the KV cache's Provider exposes no execution API",
             })?;
-        let envelope = capture_kv_state(provider.as_ref(), cache, rng, authorization, limits)?;
+        let mut envelope = capture_kv_state(provider.as_ref(), cache, rng, authorization, limits)?;
+        envelope.token_digest =
+            tokens.map(|tokens| token_identity_digest(tokens.prompt, tokens.committed));
         encode_envelope(&envelope, limits)
     }
 
@@ -358,9 +368,16 @@ impl Runtime {
     /// `provider_name`. The restored cache is then attached to the new session.
     /// Any refusal removes the new session and releases what was admitted.
     ///
-    /// A refusal before admission leaves a single-use envelope unconsumed. A
-    /// refusal after admission, such as a model quota that does not fit the
-    /// restored pages, has already consumed it, so it must be exported again.
+    /// `tokens` is the prompt and committed token ids the restore expects. The
+    /// envelope's token identity is verified against them before the session
+    /// is created, so a refusal publishes nothing and leaves a single-use
+    /// envelope unconsumed. An envelope without a token identity is refused
+    /// unless `destination.accept_unidentified_state` is set.
+    ///
+    /// A refusal after admission, such as a model quota that does not fit the
+    /// restored pages, has already consumed a single-use envelope, so it must
+    /// be exported again.
+    #[allow(clippy::too_many_arguments)]
     pub fn import_session_state(
         &mut self,
         provider_name: &str,
@@ -369,10 +386,15 @@ impl Runtime {
         limits: &StateCodecLimits,
         destination: &ImportDestination,
         mut template: KvCache,
+        tokens: Option<TokenIdentity<'_>>,
     ) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
         if self.inference_states.is_none() {
             return Err(InferenceStateError::TransferDisabled);
         }
+        // Before the session is created and before admission: a token identity
+        // refusal leaves no session and no replay-ledger entry behind.
+        let decoded = decode_envelope(bytes, limits)?;
+        verify_token_identity(&decoded, tokens, destination.accept_unidentified_state)?;
         let provider = self
             .providers
             .provider(provider_name)
