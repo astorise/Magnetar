@@ -327,6 +327,14 @@ impl GenerationParameters {
                     .into(),
             });
         }
+        if self.device_sampling.is_some() && self.uses_step_path() {
+            return Err(GenerationError::ParameterInvalid {
+                parameter: "device sampling",
+                message: "device sampling cannot be combined with prefix reuse or \
+                          speculation (the step path does not build a sampling plan)"
+                    .into(),
+            });
+        }
         self.speculation
             .validate()
             .map_err(|error| GenerationError::ParameterInvalid {

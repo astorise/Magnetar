@@ -244,6 +244,28 @@ mod planned_sampling {
         }
     }
 
+    #[test]
+    fn device_sampling_is_refused_at_validation_with_prefix_reuse_or_speculation() {
+        use crate::generation::GenerationError;
+        let sampled = opted_in(
+            GenerationParameters::default(),
+            full_device(),
+            FallbackPolicy::Reject,
+        );
+        assert!(sampled.validate().is_ok());
+        let stepped = GenerationParameters {
+            prefix_scope: Some("scope".into()),
+            ..sampled
+        };
+        assert!(matches!(
+            stepped.validate(),
+            Err(GenerationError::ParameterInvalid {
+                parameter: "device sampling",
+                ..
+            })
+        ));
+    }
+
     fn stochastic(seed: u64) -> GenerationParameters {
         GenerationParameters {
             temperature: 0.9,
