@@ -23,6 +23,7 @@ pub use magnetar_core::compute_types;
 pub use magnetar_provider_api::compute_support;
 pub mod conformance;
 pub mod decision;
+pub mod draft_source;
 pub use magnetar_core::device;
 #[allow(dead_code)]
 mod e2e_conformance;
@@ -69,6 +70,7 @@ pub use magnetar_model::model_identity;
 pub mod model_instance;
 pub mod model_instance_quota;
 pub mod model_loading;
+pub mod model_warmup;
 pub mod multi_device_placement;
 pub mod observability;
 pub mod output_constraints;
@@ -100,6 +102,7 @@ pub mod scheduler;
 pub mod serving_loop;
 pub mod serving_routing;
 pub mod session;
+pub mod speculation_control;
 pub mod speculative_generation;
 pub use magnetar_provider_api::tensor;
 pub use magnetar_provider_api::tensor_parallel;
@@ -158,6 +161,7 @@ pub use model_identity::*;
 pub use model_instance::*;
 pub use model_instance_quota::*;
 pub use model_loading::*;
+pub use model_warmup::*;
 pub use multi_device_placement::*;
 pub use observability::*;
 pub use operator::*;
@@ -177,11 +181,15 @@ pub use session::*;
 pub use tensor::*;
 pub use tokenizer::*;
 #[cfg(test)]
+mod draft_source_tests;
+#[cfg(test)]
 mod graph_fusion_runtime_tests;
 #[cfg(test)]
 mod kernel_registry_runtime_tests;
 #[cfg(test)]
 mod qwen4_exp_semantics_tests;
+#[cfg(test)]
+mod speculation_control_tests;
 #[cfg(test)]
 mod tests;
 pub mod weight_residency;

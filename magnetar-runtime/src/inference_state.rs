@@ -1380,3 +1380,7 @@ fn cache_admission_error(error: KvCacheError) -> InferenceStateError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/inference_state_roundtrip_tests.rs"]
+mod roundtrip_tests;
