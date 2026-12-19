@@ -157,6 +157,7 @@ serving_loop = "runtime"
 serving_routing = "runtime"
 session = "runtime"
 tokenizer = "runtime"
+tuning_promotion = "runtime"
 weight_residency = "runtime"
 
 # Modules kept in a higher layer than the one first planned for them, with

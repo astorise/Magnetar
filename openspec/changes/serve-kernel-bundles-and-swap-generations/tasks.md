@@ -19,14 +19,17 @@ Status: **Proposed (RFC lot 2).** No task is implemented yet. Requires lots 0 an
 
 ## 3. Promotion policy (design D6)
 
-- [ ] 3.1 Hardware target identity (Provider, Device architecture or CPU model with features, driver or runtime major version); evidence and promotions keyed on it.
+- [x] 3.1 Hardware target identity (Provider, Device architecture or CPU model with features, driver or runtime major version); evidence and promotions keyed on it.
+  - Note: `HardwareTarget` in `magnetar-runtime/src/tuning_promotion.rs`; `decide_promotion` and `TargetPromotionController` refuse evidence for another target. Not wired: no Provider reports its target from a real device.
 - [ ] 3.2 Interleaved A/B comparison on a qualified workload, off the token path:
   - a policy minimum of 10 runs per generation;
   - a bootstrap 95% interval of the relative gain on the primary latency metric;
   - guarded metrics (TTFT, TPOT, p95, peak memory, error rate) with a 2% default tolerance;
   - correctness checks.
-- [ ] 3.3 Bands: automatic promotion at 10% or more; manual promotion offered from 5% to below 10%; none below 5%; each decision recorded with its evidence.
-- [ ] 3.4 Automatic rollback within the observation and rollback windows, recorded with its reason, and a bar on automatic re-promotion until new evidence.
+- [x] 3.3 Bands: automatic promotion at 10% or more; manual promotion offered from 5% to below 10%; none below 5%; each decision recorded with its evidence.
+  - Note: `decide_promotion` in `tuning_promotion.rs`, integer permille, exact boundaries; `PromotionRecord` keeps the evidence. The gain and its 95% lower bound are inputs: the bootstrap that computes them is task 3.2 and is not implemented. Minimum runs are 5 per owner decision A6, the floor this policy enforces; 10 is a valid deployment tightening.
+- [x] 3.4 Automatic rollback within the observation and rollback windows, recorded with its reason, and a bar on automatic re-promotion until new evidence.
+  - Note: `TargetPromotionController` (tick counter, no wall clock) rolls back inside the observation window, records the reason, and bars the generation until a new evidence id. The rollback changes only the controller's state. The registry revision, the drain and the release of the retired module (task 2.2 and 2.4) are not wired.
 - [ ] 3.5 Tests with scripted measurements:
   - 11% significant (automatic); 12% not significant (refused); 7% (manual only); 3% (refused);
   - 12% with a significant 8% memory regression (refused);

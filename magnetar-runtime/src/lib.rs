@@ -116,6 +116,7 @@ pub use magnetar_provider_api::turboquant;
 pub use magnetar_provider_api::{KvStorePrecision, kv_store_round_trip};
 pub mod tokenizer;
 pub mod tuning_policy;
+pub mod tuning_promotion;
 pub use magnetar_core::trace_id;
 
 pub use adapter::*;
