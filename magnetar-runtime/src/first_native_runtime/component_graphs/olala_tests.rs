@@ -563,7 +563,9 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     for (start, end, expected) in [
         (0, 3, &reference.prefix_state),
         (3, 5, &reference.steps[1]),
-        (5, 7, &reference.full_state),
+        // Continuations retain the unwrapped angle. A single full prefill
+        // instead wraps its final angle modulo 2*pi.
+        (5, 7, &reference.steps[3]),
     ] {
         let tokens = (end - start) as u64;
         let mut hidden = None;
