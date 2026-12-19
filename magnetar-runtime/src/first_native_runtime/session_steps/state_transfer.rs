@@ -77,7 +77,7 @@ impl FirstNativeStepSession {
     /// this session's parameters, threading `rng` the way the sampling plan
     /// does. Returns the token and the advanced stream state (`None` for
     /// greedy selection). With `rng` `None` the stream starts from the seed and
-    /// step index, as [`Self::select_token`] does.
+    /// step index, as `select_token` does.
     pub fn select_token_threaded(
         &self,
         logits: Vec<f32>,
@@ -110,7 +110,7 @@ impl ProductionLoadedModel {
     /// Encodes the committed K/V of `session` at its committed token boundary
     /// into a state envelope.
     ///
-    /// `rng` must be inspectable (see [`inspectable_rng`]). `authorization`
+    /// `rng` must be inspectable (see `inspectable_rng`). `authorization`
     /// and `limits` are those of the existing state codec. Nothing is changed.
     /// Refused with `CaptureUnsupported` unless the session is `Committed`.
     pub fn step_export_state(
