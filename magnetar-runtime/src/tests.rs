@@ -89,6 +89,7 @@ mod kv_tier_store_tests;
 mod memory_quota_tests;
 mod model_loading_tests;
 mod model_scope_keys_tests;
+mod moe_expert_cache_tests;
 mod moe_expert_placement_tests;
 mod multiplex_conformance_tests;
 mod providers_tests;

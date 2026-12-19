@@ -74,6 +74,7 @@ pub mod model_instance;
 pub mod model_instance_quota;
 pub mod model_loading;
 pub mod model_warmup;
+pub mod moe_expert_cache;
 pub mod moe_expert_placement;
 pub mod multi_device_placement;
 pub mod observability;
