@@ -344,7 +344,21 @@ impl ProductionLoadedModel {
         // Admission publishes the envelope to the caller's store only when every
         // check has passed. Binding below can still fail; then it is released.
         store.import(session.session.clone(), bytes, limits, &expectation)?;
-        match self.bind_restored_cache(&template, envelope, &request, committed_tokens, rows) {
+        // The restored state must carry the Provider the session's decode plan
+        // was prepared for: `prepare_history_decode_step` refuses a state whose
+        // Provider differs from the plan's.
+        let Some(binding) = session.plans.decode.scope.provider.clone() else {
+            store.release(&session.session);
+            return Err(InferenceStateError::Binding { field: "provider" });
+        };
+        match self.bind_restored_cache(
+            &template,
+            envelope,
+            &request,
+            committed_tokens,
+            rows,
+            binding,
+        ) {
             Ok(()) => {
                 session.committed = committed_tokens.to_vec();
                 session.phase = FirstNativeStepPhase::Committed;
@@ -367,8 +381,8 @@ impl ProductionLoadedModel {
         request: &GenerationRequest,
         committed_tokens: &[TokenId],
         rows: u64,
+        binding: ProviderBinding,
     ) -> Result<(), InferenceStateError> {
-        let binding = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
         let provider = resolve_kernel_execution_provider(&self.runtime, &binding)
             .map_err(|_| InferenceStateError::Binding { field: "provider" })?;
         let cache = self

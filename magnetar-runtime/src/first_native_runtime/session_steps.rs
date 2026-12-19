@@ -133,6 +133,13 @@ struct StagedPrefill {
 }
 
 impl FirstNativeStepSession {
+    /// The session's identity. A restored session's snapshot is held in the
+    /// caller's `InferenceStateStore` under this id; release it with
+    /// `store.release(session.session_id())` once the session has finished.
+    pub fn session_id(&self) -> &InferenceSessionId {
+        &self.session
+    }
+
     pub fn phase(&self) -> FirstNativeStepPhase {
         self.phase
     }

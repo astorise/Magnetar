@@ -496,3 +496,62 @@ fn restore_is_refused_when_the_snapshot_would_overflow_the_session_capacity() {
     ));
     assert_eq!(store.reserved_bytes(), 0);
 }
+
+#[test]
+fn a_restored_snapshot_is_released_from_the_caller_store_by_the_session_id() {
+    let mut model = loaded_model();
+    let mut source = begin(&mut model, 8);
+    let prefix = committed_greedy_prefix(&mut model, &mut source, 3);
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    let bytes = model
+        .step_export_state(&source, &rng, authorization("release"), &limits())
+        .expect("export");
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let (restored, _) = model
+        .step_import_state(
+            &mut store,
+            &bytes,
+            &limits(),
+            &destination(),
+            PromptInput::PlainText(PROMPT.into()),
+            8,
+            &prefix,
+        )
+        .expect("restore");
+
+    // The caller, outside the module, finds the entry by the public id.
+    assert!(store.release(restored.session_id()));
+    assert!(
+        !store.release(restored.session_id()),
+        "the entry is released once"
+    );
+}
+
+#[test]
+fn a_restored_state_carries_the_provider_of_the_sessions_decode_plan() {
+    let mut model = loaded_model();
+    let mut source = begin(&mut model, 8);
+    let prefix = committed_greedy_prefix(&mut model, &mut source, 3);
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    let bytes = model
+        .step_export_state(&source, &rng, authorization("provider"), &limits())
+        .expect("export");
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let (restored, _) = model
+        .step_import_state(
+            &mut store,
+            &bytes,
+            &limits(),
+            &destination(),
+            PromptInput::PlainText(PROMPT.into()),
+            8,
+            &prefix,
+        )
+        .expect("restore");
+    let state = model
+        .execution_engine
+        .decode_kv_state(&mut model.runtime, &restored.request)
+        .expect("the restored state is published");
+    assert_eq!(state.provider, restored.plans.decode.scope.provider);
+    assert!(state.provider.is_some());
+}
