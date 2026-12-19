@@ -35,10 +35,12 @@ use crate::speculative_generation::VerifyTarget;
 mod tests;
 
 mod lifecycle;
+mod offload;
 mod prefill;
 mod prefix;
 mod serving;
 mod state_transfer;
+pub use offload::{RestoreChoice, SessionOffloadError, SessionOffloadReceipt, SessionRestore};
 pub use state_transfer::inspectable_rng;
 mod verify;
 

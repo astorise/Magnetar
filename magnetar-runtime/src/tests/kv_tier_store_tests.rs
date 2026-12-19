@@ -472,3 +472,33 @@ fn an_overflowing_transfer_cost_fails_the_offload_and_keeps_the_source() {
     assert_eq!(tiers.used_bytes(KvTier::Ram), 0);
     assert!(pool.begin_read(&id("s1")).is_ok());
 }
+
+#[test]
+fn a_paged_write_is_refused_for_an_id_already_stored_as_an_opaque_entry() {
+    let mut tiers = store(100);
+    tiers
+        .put_entry(&id("s1"), KvTier::Ram, b"snapshot")
+        .expect("opaque entry stored");
+    let used = tiers.used_bytes(KvTier::Ram);
+
+    let begin = tiers.begin_write(
+        &id("s1"),
+        KvTier::Ram,
+        SOURCE_TOKENS,
+        ROW_WIDTH,
+        PAGE_TOKENS,
+    );
+    assert_eq!(begin, Err(KvTierError::AlreadyStored(id("s1"))));
+
+    let mut pool = source_pool(16);
+    let offload = tiers.offload(&mut pool, &id("s1"), KvTier::Ram);
+    assert_eq!(offload.unwrap_err(), KvTierError::AlreadyStored(id("s1")));
+
+    // Neither refusal reserved anything or touched the pool.
+    assert_eq!(tiers.used_bytes(KvTier::Ram), used);
+    assert_eq!(pool.token_count(&id("s1")), Ok(SOURCE_TOKENS));
+    assert_eq!(
+        tiers.read_entry(&id("s1")).as_deref().ok(),
+        Some(&b"snapshot"[..])
+    );
+}
