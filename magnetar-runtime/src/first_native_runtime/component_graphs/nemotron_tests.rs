@@ -29,6 +29,15 @@ fn close(actual: &[f32], expected: &[f32], label: &str) {
     }
 }
 
+// The upstream oracle retains the singleton batch dimension on logits,
+// and two singleton axes (cache layer and batch, or batch and KV head)
+// on state. Check those axes explicitly before comparing the CPU layout.
+fn close_tensor(actual: &HostTensor, expected: &ReferenceTensor, leading: usize, label: &str) {
+    assert_eq!(&expected.shape[..leading], vec![1; leading], "{label}");
+    assert_eq!(actual.shape, expected.shape[leading..], "{label} shape");
+    close(&actual.data, &expected.data, label);
+}
+
 #[test]
 fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
     // Built from components/nemotron with cargo build --locked --release
@@ -189,17 +198,20 @@ fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
         .mutation_version;
     let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
     let executor = resolve_kernel_execution_provider(&execution_runtime, &provider).unwrap();
-    let cache = execution_runtime
-        .create_kv_cache(KvCache::new(
-            KvCacheId::new("nemotron-hybrid-reference").unwrap(),
-            KvCacheScope::Session,
-            KvCacheCompatibility::new(
-                GenerationModelReference::ModelInstance(instance.clone()),
-                TokenizerId::new("tokenizer").unwrap(),
-            ),
-            KvCacheLayoutMetadata::contiguous(4, 1, 5, 32, ComputeDType::Float32),
-        ))
-        .unwrap();
+    let new_cache = |runtime: &mut Runtime, name: &str| {
+        runtime
+            .create_kv_cache(KvCache::new(
+                KvCacheId::new(name).unwrap(),
+                KvCacheScope::Session,
+                KvCacheCompatibility::new(
+                    GenerationModelReference::ModelInstance(instance.clone()),
+                    TokenizerId::new("tokenizer").unwrap(),
+                ),
+                KvCacheLayoutMetadata::contiguous(4, 1, 5, 32, ComputeDType::Float32),
+            ))
+            .unwrap()
+    };
+    let cache = new_cache(&mut execution_runtime, "nemotron-hybrid-reference");
     let bindings = |ids: &[u32]| {
         let mut result: BTreeMap<_, _> = reference
             .weights
@@ -231,62 +243,6 @@ fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
         &provider,
     )
     .unwrap();
-    let (_, outputs, pending, _) = execute_first_native_graph_materializing(
-        &mut execution_runtime,
-        &execution_fixture,
-        &instance,
-        &cache,
-        &graphs.prefill,
-        &mut plan,
-        bindings(&reference.ids[..4]),
-        None,
-        Some(0),
-        &mut Vec::new(),
-        MaterializedEdges::All,
-        None,
-        None,
-    )
-    .unwrap();
-    close(
-        &outputs[&TensorEdgeId::new("logits")].data,
-        &reference.prefix.data,
-        "prefix logits",
-    );
-    for slot in ["conv", "ssm"] {
-        let (edge, _) = graphs
-            .prefill
-            .edges
-            .iter()
-            .find(|(_, edge)| {
-                edge.recurrent_state.as_ref().is_some_and(|state| {
-                    state.slot == slot && state.behavior == GraphRecurrentStateBehavior::Output
-                })
-            })
-            .unwrap();
-        close(
-            &outputs[edge].data,
-            &reference.prefix_state[slot].data,
-            slot,
-        );
-    }
-    for (role, resource) in [("keys", &pending[&1].k), ("values", &pending[&1].v)] {
-        close(
-            &executor.read_tensor(resource).unwrap().data,
-            &reference.prefix_state[role].data,
-            role,
-        );
-    }
-    let mut transaction = KvUpdateTransaction {
-        provider_binding: provider.clone(),
-        executor: executor.clone(),
-        promoted: Vec::new(),
-    };
-    for (&layer, state) in &pending {
-        transaction
-            .promote_layer(&mut execution_runtime, &cache, layer, state)
-            .unwrap();
-    }
-    let mut history = transaction.commit(&mut execution_runtime, &cache).unwrap();
     let mut decode_plan = prepare_first_native_plan_for_graph(
         &execution_runtime,
         &graphs.decode,
@@ -297,17 +253,56 @@ fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
         &provider,
     )
     .unwrap();
-    for (index, expected) in reference.steps.iter().enumerate() {
-        let position = index + 4;
+    let compare = |graph: &ExecutionGraph,
+                   outputs: &BTreeMap<TensorEdgeId, HostTensor>,
+                   pending: &LayerKvMap,
+                   logits: &ReferenceTensor,
+                   state: &BTreeMap<String, ReferenceTensor>| {
+        close_tensor(&outputs[&TensorEdgeId::new("logits")], logits, 1, "logits");
+        for binding in graph.recurrent_state_bindings().unwrap() {
+            let slot = &binding.layout.slot;
+            close_tensor(&outputs[&binding.output_edge], &state[slot], 2, slot);
+        }
+        for (role, resource) in [("keys", &pending[&1].k), ("values", &pending[&1].v)] {
+            close_tensor(
+                &executor.read_tensor(resource).unwrap(),
+                &state[role],
+                2,
+                role,
+            );
+        }
+    };
+    let mut advance = |runtime: &mut Runtime,
+                       cache: &KvCacheId,
+                       position: usize,
+                       history: Option<&LayerKvMap>| {
+        let (graph, prepared, ids, logits, state) = if position == 0 {
+            (
+                &graphs.prefill,
+                &mut plan,
+                &reference.ids[..4],
+                &reference.prefix,
+                &reference.prefix_state,
+            )
+        } else {
+            let expected = &reference.steps[position - 4];
+            (
+                &graphs.decode,
+                &mut decode_plan,
+                &reference.ids[position..position + 1],
+                &expected["logits"],
+                expected,
+            )
+        };
         let (_, outputs, pending, _) = execute_first_native_graph_materializing(
-            &mut execution_runtime,
+            runtime,
             &execution_fixture,
             &instance,
-            &cache,
-            &graphs.decode,
-            &mut decode_plan,
-            bindings(&reference.ids[position..position + 1]),
-            Some(&history),
+            cache,
+            graph,
+            prepared,
+            bindings(ids),
+            history,
             Some(position as u64),
             &mut Vec::new(),
             MaterializedEdges::All,
@@ -315,31 +310,7 @@ fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
             None,
         )
         .unwrap();
-        close(
-            &outputs[&TensorEdgeId::new("logits")].data,
-            &expected["logits"].data,
-            "decode logits",
-        );
-        for slot in ["conv", "ssm"] {
-            let (edge, _) = graphs
-                .decode
-                .edges
-                .iter()
-                .find(|(_, edge)| {
-                    edge.recurrent_state.as_ref().is_some_and(|state| {
-                        state.slot == slot && state.behavior == GraphRecurrentStateBehavior::Output
-                    })
-                })
-                .unwrap();
-            close(&outputs[edge].data, &expected[slot].data, slot);
-        }
-        for (role, resource) in [("keys", &pending[&1].k), ("values", &pending[&1].v)] {
-            close(
-                &executor.read_tensor(resource).unwrap().data,
-                &expected[role].data,
-                role,
-            );
-        }
+        compare(graph, &outputs, &pending, logits, state);
         let mut transaction = KvUpdateTransaction {
             provider_binding: provider.clone(),
             executor: executor.clone(),
@@ -347,26 +318,28 @@ fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
         };
         for (&layer, state) in &pending {
             transaction
-                .promote_layer(&mut execution_runtime, &cache, layer, state)
+                .promote_layer(runtime, cache, layer, state)
                 .unwrap();
         }
-        history = transaction.commit(&mut execution_runtime, &cache).unwrap();
+        transaction.commit(runtime, cache).unwrap()
+    };
+    assert_eq!(reference.steps.len(), 4);
+    let mut history = advance(&mut execution_runtime, &cache, 0, None);
+    for position in 4..7 {
+        history = advance(&mut execution_runtime, &cache, position, Some(&history));
     }
+    // A remains live at seven. Run B to five through the same plans, release
+    // it, then actually resume A using its own KV and recurrent resources.
+    let parallel = new_cache(&mut execution_runtime, "nemotron-hybrid-parallel");
+    let other = advance(&mut execution_runtime, &parallel, 0, None);
+    advance(&mut execution_runtime, &parallel, 4, Some(&other));
+    execution_runtime.release_kv_cache(&parallel).unwrap();
+    advance(&mut execution_runtime, &cache, 7, Some(&history));
     // Closing the old session and opening a fresh one resets both recurrent
     // state and attention history. Its full prefill must match the separately
     // computed PyTorch full sequence, including the final state tensors.
     execution_runtime.release_kv_cache(&cache).unwrap();
-    let reset_cache = execution_runtime
-        .create_kv_cache(KvCache::new(
-            KvCacheId::new("nemotron-hybrid-reset").unwrap(),
-            KvCacheScope::Session,
-            KvCacheCompatibility::new(
-                GenerationModelReference::ModelInstance(instance.clone()),
-                TokenizerId::new("tokenizer").unwrap(),
-            ),
-            KvCacheLayoutMetadata::contiguous(4, 1, 5, 32, ComputeDType::Float32),
-        ))
-        .unwrap();
+    let reset_cache = new_cache(&mut execution_runtime, "nemotron-hybrid-reset");
     let (full_graphs, _, _) = build(&config, weights.clone(), 8).unwrap();
     let mut full_plan = prepare_first_native_plan_for_graph(
         &execution_runtime,
@@ -394,47 +367,19 @@ fn nemotron_component_builds_mixed_prefill_and_decode_graphs() {
         None,
     )
     .unwrap();
-    close(
-        &outputs[&TensorEdgeId::new("logits")].data,
-        &reference.full.data,
-        "full prefill logits",
-    );
     let final_state = reference.steps.last().unwrap();
-    for slot in ["conv", "ssm"] {
-        let (edge, _) = full_graphs
-            .prefill
-            .edges
-            .iter()
-            .find(|(_, edge)| {
-                edge.recurrent_state.as_ref().is_some_and(|state| {
-                    state.slot == slot && state.behavior == GraphRecurrentStateBehavior::Output
-                })
-            })
-            .unwrap();
-        close(&outputs[edge].data, &final_state[slot].data, slot);
-    }
-    for (role, resource) in [("keys", &pending[&1].k), ("values", &pending[&1].v)] {
-        close(
-            &executor.read_tensor(resource).unwrap().data,
-            &final_state[role].data,
-            role,
-        );
-    }
+    compare(
+        &full_graphs.prefill,
+        &outputs,
+        &pending,
+        &reference.full,
+        final_state,
+    );
     execution_runtime.release_kv_cache(&reset_cache).unwrap();
     // Run the mixed graph as two prefill passes, like production chunking.
     // The KV stores contain all prior rows while the recurrent inputs come
     // from the previous pass's pending state, not the caller's bindings.
-    let chunk_cache = execution_runtime
-        .create_kv_cache(KvCache::new(
-            KvCacheId::new("nemotron-hybrid-chunks").unwrap(),
-            KvCacheScope::Session,
-            KvCacheCompatibility::new(
-                GenerationModelReference::ModelInstance(instance.clone()),
-                TokenizerId::new("tokenizer").unwrap(),
-            ),
-            KvCacheLayoutMetadata::contiguous(4, 1, 5, 32, ComputeDType::Float32),
-        ))
-        .unwrap();
+    let chunk_cache = new_cache(&mut execution_runtime, "nemotron-hybrid-chunks");
     let (chunk_graphs, _, _) = build(&config, weights.clone(), 4).unwrap();
     assert!(super::super::prefill_chunks::prefill_continues_history(
         &chunk_graphs.prefill

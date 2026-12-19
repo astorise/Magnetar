@@ -2147,11 +2147,23 @@ pub(super) fn execute_first_native_graph_nodes(
     // (Correctif 4): the same value every dispatched node's Plan guards
     // were built against (`PlanGuard::SequenceRange`), read from the graph
     // input rather than recomputed per node.
-    let token_ids = TensorEdgeId::new("input.token_ids");
+    // A noninitial layer segment receives [tokens, hidden] instead of token
+    // IDs. Resolve its declared boundary even when the caller supplied other
+    // bindings, including token IDs that do not belong to this graph.
+    let boundary = TensorEdgeId::new("input.hidden_states_in");
+    let sequence_input = if graph.edges.contains_key(&boundary) {
+        boundary
+    } else {
+        TensorEdgeId::new("input.token_ids")
+    };
     let sequence_length = initial_bindings
-        .get(&token_ids)
+        .get(&sequence_input)
         .map(|tensor| &tensor.shape)
-        .or_else(|| resident_bindings.get(&token_ids).map(|(_, shape)| shape))
+        .or_else(|| {
+            resident_bindings
+                .get(&sequence_input)
+                .map(|(_, shape)| shape)
+        })
         .and_then(|shape| shape.first().copied());
     let mut dispatch_ctx = FirstNativeDispatchContext {
         runtime,
