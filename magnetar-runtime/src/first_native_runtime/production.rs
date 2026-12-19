@@ -1457,6 +1457,21 @@ pub(super) fn finish_production_generation(
     })
 }
 
+/// Opt-in settings for [`ProductionLoadedModel::load_with_options`]. The
+/// default is the behaviour of [`ProductionLoadedModel::load_with_component`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub struct ProductionLoadOptions {
+    /// Enables warmup tracking before the instance is created
+    /// (`ModelInstanceManager::enable_warmup_tracking`). Off by default.
+    /// Limit: the production load marks the instance `Ready` through the
+    /// materialization commit (`ModelInstanceManager::mark_ready`), which the
+    /// tracker does not see, so the loaded instance has no tracked serving
+    /// identity yet and model-bound scopes for it fail closed (empty). The
+    /// tracker's clock is fixed at zero, so recorded warmup latency is zero.
+    pub warmup_tracking: bool,
+}
+
 /// Production model state loaded once into a Magnetar [`Runtime`].
 /// Embedders with an external model registry keep this object behind their
 /// own `LoadedModel` lifecycle and create per-request sessions on top of the
@@ -1823,6 +1838,26 @@ impl ProductionLoadedModel {
         provider: Arc<dyn Provider>,
         component_digest: Option<ComponentDigest>,
     ) -> Result<Self, InferenceApiError> {
+        Self::load_with_options(
+            fixture,
+            payload_source,
+            trust_store,
+            provider,
+            component_digest,
+            ProductionLoadOptions::default(),
+        )
+    }
+
+    /// [`Self::load_with_component`], with explicit [`ProductionLoadOptions`].
+    /// The default options reproduce [`Self::load_with_component`] exactly.
+    pub fn load_with_options(
+        fixture: E2eFixture,
+        payload_source: &dyn crate::production_model_ingestion::ProductionArtifactPayloadSource,
+        trust_store: ModelTrustStore,
+        provider: Arc<dyn Provider>,
+        component_digest: Option<ComponentDigest>,
+        options: ProductionLoadOptions,
+    ) -> Result<Self, InferenceApiError> {
         // astorise/Magnetar#83 steps 6-7: the real Component-vs-family
         // compatibility gate. `None` (the pre-existing hardcoded-singleton
         // path) is unaffected -- there is no caller-registered manifest to
@@ -1926,6 +1961,17 @@ impl ProductionLoadedModel {
             super::prefill_buckets::prefill_buckets_from_env(),
             fixture.config.architecture.context_length,
         ));
+        // Warmup tracking must be on before the first instance exists: the
+        // manager refuses to enable it later. Off by default, so the instance
+        // and its cache scopes are unchanged unless the caller asked.
+        if options.warmup_tracking {
+            runtime
+                .model_instances_mut()
+                .enable_warmup_tracking(crate::ManualWarmupClock::new(0))
+                .map_err(|error| InferenceApiError::ModelLoadingFailed {
+                    reason: error.to_string(),
+                })?;
+        }
         let instance = load_production_model_instance_for_provider(
             &mut runtime,
             &fixture.manifest,

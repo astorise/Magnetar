@@ -1756,12 +1756,24 @@ fn rng() -> SamplingRngState {
     SamplingRngState::inspectable(vec![1, 2, 3, 4, 5, 6, 7, 8])
 }
 
+/// Exports `session` with the token identity of `prompt_tokens` and
+/// `committed_tokens`, the tokens every Runtime-level test restores against.
 fn export_of(
     runtime: &crate::Runtime,
     session: &InferenceSessionId,
     envelope_id: &str,
 ) -> Result<Vec<u8>, InferenceStateError> {
-    runtime.export_session_state(session, &rng(), authorization(envelope_id), &limits())
+    let (prompt, committed) = (prompt_tokens(), committed_tokens());
+    runtime.export_session_state(
+        session,
+        &rng(),
+        authorization(envelope_id),
+        &limits(),
+        Some(TokenIdentity {
+            prompt: &prompt,
+            committed: &committed,
+        }),
+    )
 }
 
 fn import_into(
@@ -1769,6 +1781,7 @@ fn import_into(
     bytes: &[u8],
     template: KvCache,
 ) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
+    let (prompt, committed) = (prompt_tokens(), committed_tokens());
     runtime.import_session_state(
         crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME,
         crate::tests::session_creation_request(),
@@ -1776,6 +1789,10 @@ fn import_into(
         &limits(),
         &runtime_destination(),
         template,
+        Some(TokenIdentity {
+            prompt: &prompt,
+            committed: &committed,
+        }),
     )
 }
 
@@ -1926,6 +1943,10 @@ fn runtime_import_refuses_tampered_foreign_and_replayed_envelopes() {
             &limits(),
             &other_tenant,
             template("kv-restored-u"),
+            Some(TokenIdentity {
+                prompt: &prompt_tokens(),
+                committed: &committed_tokens(),
+            }),
         ),
         Err(InferenceStateError::Unauthorized {
             reason: "tenant mismatch",
@@ -1961,6 +1982,7 @@ fn import_with_request(
     bytes: &[u8],
     template: KvCache,
 ) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
+    let (prompt, committed) = (prompt_tokens(), committed_tokens());
     runtime.import_session_state(
         REFERENCE_PROVIDER,
         request,
@@ -1968,6 +1990,10 @@ fn import_with_request(
         &limits(),
         &runtime_destination(),
         template,
+        Some(TokenIdentity {
+            prompt: &prompt,
+            committed: &committed,
+        }),
     )
 }
 
@@ -2249,4 +2275,215 @@ fn a_malformed_token_digest_is_refused_at_validation() {
             field: "token_digest"
         })
     );
+}
+
+// ---- Runtime-level token identity: export writes it, import verifies it -----
+
+/// The Runtime-level token identity of `prompt` and `committed`.
+fn token_identity<'a>(
+    prompt: &'a [TokenId],
+    committed: &'a [TokenId],
+) -> Option<TokenIdentity<'a>> {
+    Some(TokenIdentity { prompt, committed })
+}
+
+/// Restores `bytes` into `runtime` with `destination` and the given tokens.
+fn import_with(
+    runtime: &mut crate::Runtime,
+    bytes: &[u8],
+    destination: &ImportDestination,
+    template: KvCache,
+    tokens: Option<TokenIdentity<'_>>,
+) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
+    runtime.import_session_state(
+        REFERENCE_PROVIDER,
+        crate::tests::session_creation_request(),
+        bytes,
+        &limits(),
+        destination,
+        template,
+        tokens,
+    )
+}
+
+#[test]
+fn runtime_export_writes_the_digest_of_the_tokens_it_is_given() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20).unwrap();
+    let (session, _) = committed_session(&mut source);
+    let (prompt, committed) = (prompt_tokens(), committed_tokens());
+
+    let identified = source
+        .export_session_state(
+            &session,
+            &rng(),
+            authorization("export-digest"),
+            &limits(),
+            token_identity(&prompt, &committed),
+        )
+        .unwrap();
+    assert_eq!(
+        decode_envelope(&identified, &limits())
+            .unwrap()
+            .token_digest,
+        Some(token_identity_digest(&prompt, &committed))
+    );
+
+    let plain = source
+        .export_session_state(
+            &session,
+            &rng(),
+            authorization("export-digest-none"),
+            &limits(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        decode_envelope(&plain, &limits()).unwrap().token_digest,
+        None
+    );
+}
+
+#[test]
+fn runtime_and_step_paths_agree_on_the_digest_for_the_same_tokens() {
+    // Pinned: sha256 over the domain tag, then length-prefixed prompt and
+    // committed ids (u64 length, u32 little-endian ids). The step path writes
+    // `token_identity_digest(&session.request.input_token_ids, &session.committed)`
+    // (state_transfer.rs, step_export_state) and checks it with
+    // `check_token_identity`; the Runtime export and import use the same two
+    // functions, so both paths must produce this value for these tokens.
+    const REFERENCE: &str =
+        "sha256:24dbf198ccb1d14afb244ac6fcd48d6a8de569f3a8d3101542ccee14b73b279e";
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20).unwrap();
+    let (session, _) = committed_session(&mut source);
+    let (prompt, committed) = (prompt_tokens(), committed_tokens());
+
+    let bytes = source
+        .export_session_state(
+            &session,
+            &rng(),
+            authorization("export-agree"),
+            &limits(),
+            token_identity(&prompt, &committed),
+        )
+        .unwrap();
+    let envelope = decode_envelope(&bytes, &limits()).unwrap();
+    let runtime_digest = envelope.token_digest.clone().unwrap();
+
+    assert_eq!(runtime_digest, token_identity_digest(&prompt, &committed));
+    assert_eq!(runtime_digest, REFERENCE);
+    assert_eq!(
+        check_token_identity(&envelope, &prompt, &committed, false),
+        Ok(())
+    );
+}
+
+#[test]
+fn runtime_import_refuses_other_tokens_without_publishing_or_spending_the_envelope() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20).unwrap();
+    let (session, _) = committed_session(&mut source);
+    let bytes = export_of(&source, &session, "export-tokens").unwrap();
+
+    let mut target = reference_runtime();
+    target.enable_inference_state_transfer(1 << 20).unwrap();
+    let destination = runtime_destination();
+    let committed = committed_tokens();
+    let other_prompt = vec![11, 22, 33, 45];
+    let other_committed = vec![7, 8, 10];
+    let refusals: [(&[TokenId], &[TokenId]); 4] = [
+        // A different prompt, the same committed ids.
+        (&other_prompt, &committed),
+        // The same length of committed ids, different values.
+        (&prompt_tokens(), &other_committed),
+        // A truncated and an extended committed history.
+        (&prompt_tokens(), &committed[..2]),
+        (&prompt_tokens(), &[7, 8, 9, 10]),
+    ];
+    for (index, (prompt, committed)) in refusals.into_iter().enumerate() {
+        let name = format!("kv-tokens-refused-{index}");
+        assert_eq!(
+            import_with(
+                &mut target,
+                &bytes,
+                &destination,
+                template(&name),
+                token_identity(prompt, committed),
+            ),
+            Err(InferenceStateError::TokenIdentityMismatch)
+        );
+    }
+    // A digested envelope restored with no tokens cannot be verified.
+    assert_eq!(
+        import_with(
+            &mut target,
+            &bytes,
+            &destination,
+            template("kv-tokens-none"),
+            None
+        ),
+        Err(InferenceStateError::TokenIdentityMismatch)
+    );
+    assert_eq!(target.sessions().count(), 0);
+
+    // None of those refusals spent the single-use envelope: the right tokens
+    // restore it.
+    import_with(
+        &mut target,
+        &bytes,
+        &destination,
+        template("kv-tokens-ok"),
+        token_identity(&prompt_tokens(), &committed),
+    )
+    .unwrap();
+    assert_eq!(target.sessions().count(), 1);
+}
+
+#[test]
+fn runtime_import_refuses_identity_less_state_unless_the_destination_opts_in() {
+    let mut source = reference_runtime();
+    source.enable_inference_state_transfer(1 << 20).unwrap();
+    let (session, _) = committed_session(&mut source);
+    let bytes = source
+        .export_session_state(
+            &session,
+            &rng(),
+            authorization("export-plain"),
+            &limits(),
+            None,
+        )
+        .unwrap();
+
+    let mut target = reference_runtime();
+    target.enable_inference_state_transfer(1 << 20).unwrap();
+    let destination = runtime_destination();
+    let (prompt, committed) = (prompt_tokens(), committed_tokens());
+    assert_eq!(
+        import_with(
+            &mut target,
+            &bytes,
+            &destination,
+            template("kv-plain-a"),
+            token_identity(&prompt, &committed),
+        ),
+        Err(InferenceStateError::TokenIdentityAbsent)
+    );
+    assert_eq!(
+        import_with(
+            &mut target,
+            &bytes,
+            &destination,
+            template("kv-plain-b"),
+            None
+        ),
+        Err(InferenceStateError::TokenIdentityAbsent)
+    );
+    assert_eq!(target.sessions().count(), 0);
+
+    // The explicit opt-in restores it, and the refusals above left it unspent.
+    let mut opted_in = runtime_destination();
+    opted_in.accept_unidentified_state = true;
+    import_with(&mut target, &bytes, &opted_in, template("kv-plain-c"), None).unwrap();
+    assert_eq!(target.sessions().count(), 1);
 }
