@@ -15,6 +15,7 @@ Status: **Proposed (RFC lot 2).** No task is implemented yet. Requires lots 0 an
 - [ ] 2.3 Capture keys (CUDA pooled decode and prefill captures, CPU captures) include the generation set. A step resolved to another generation records a new capture.
 - [ ] 2.4 Promotion publishes a revision without mutating plans. Rollback re-promotes within the window. Revocation follows `RevocationInFlightPolicy`.
 - [ ] 2.5 Observability: lease counts per generation, draining generations, promotions, rollbacks and revocations, with bundle identities and no payload data.
+  - Note (2.1 to 2.5 stay unticked): `magnetar-runtime/src/kernel_generation_leases.rs` is a pure model of the leases, drain, capture keys, promotion, rollback, revocation and counters, tested in `magnetar-runtime/src/tests/kernel_generation_leases_tests.rs`. Nothing is wired yet: no Ready Plan, CPU or CUDA step capture or in-flight request takes a lease through it, no Provider releases a module on `GenerationEvent::Destroyed`, and no live request enforces `RevocationInFlightPolicy` at a step boundary.
 
 ## 3. Promotion policy (design D6)
 
