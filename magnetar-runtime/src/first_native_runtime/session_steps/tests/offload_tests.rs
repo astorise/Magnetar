@@ -492,3 +492,18 @@ fn a_restored_entry_is_consumed_and_cannot_be_restored_twice() {
         Some(SessionOffloadError::Tier(KvTierError::NotStored(_)))
     ));
 }
+
+/// The offload API's choice and outcome types are nameable through the public
+/// `first_native_runtime` surface, next to `FirstNativeStepSession`.
+#[test]
+fn the_offload_types_are_nameable_through_the_public_surface() {
+    use crate::first_native_runtime as public;
+    let choice = public::RestoreChoice::AlwaysRestore;
+    assert_eq!(choice, RestoreChoice::AlwaysRestore);
+    fn outcome_is_matchable(outcome: public::SessionRestore) -> bool {
+        matches!(outcome, public::SessionRestore::Restored { .. })
+    }
+    let _ = outcome_is_matchable;
+    let _: Option<public::SessionOffloadError> = None;
+    let _: Option<public::SessionOffloadReceipt> = None;
+}
