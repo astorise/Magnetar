@@ -61,6 +61,7 @@ fn synthetic(
         head_dims: &[64],
         max_context: 4096,
         max_group_size: 8,
+        max_query_len: 1,
         workspace,
     }
 }
@@ -485,4 +486,46 @@ fn odd_shapes_never_panic_and_never_select_an_undeclared_profile() {
             }
         }
     }
+}
+
+#[test]
+fn a_multi_row_decode_is_rejected_by_the_single_row_profile() {
+    // 32 query rows against 32 keys, within every other limit of the profile
+    // and with room in the headroom: only the query length rules it out.
+    let request = AttentionRequest {
+        batch: 1,
+        query_heads: 1,
+        kv_heads: 1,
+        query_len: 32,
+        context_len: 32,
+        head_dim: 64,
+        ..decode()
+    };
+
+    let plan = plan_attention(&request, &declared_profiles(), u64::MAX);
+    assert_eq!(plan.choice, AttentionChoice::Optimized(FLASH));
+    assert_eq!(
+        reasons(&plan),
+        vec![(
+            SDPA,
+            RejectionReason::QueryLenUnsupported {
+                query_len: 32,
+                max_query_len: 1
+            }
+        )]
+    );
+
+    // With only the single-row profile available, the reference path serves it.
+    let alone = plan_attention(
+        &request,
+        &[crate::attention_profile::SDPA_DECODE_F32],
+        u64::MAX,
+    );
+    assert_eq!(alone.choice, AttentionChoice::Reference);
+}
+
+#[test]
+fn a_single_row_decode_is_still_accepted_by_the_single_row_profile() {
+    let plan = plan_attention(&decode(), &declared_profiles(), u64::MAX);
+    assert!(reasons(&plan).is_empty());
 }

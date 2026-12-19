@@ -15,7 +15,7 @@
 //! Selection rules:
 //!
 //! 1. A candidate is rejected with the first reason that applies, checked in
-//!    this order: phase, dtype, mask, empty shape, head arrangement, group
+//!    this order: phase, dtype, mask, empty shape, query length, head arrangement, group
 //!    size, head dimension, empty context, context length, workspace
 //!    overflow, workspace over headroom.
 //! 2. Among accepted candidates the smallest declared workspace wins. Equal
@@ -92,6 +92,9 @@ pub struct AttentionProfile {
     pub max_context: u64,
     /// The largest GQA group: query heads per KV head.
     pub max_group_size: u64,
+    /// The most query rows one call can carry: one for a single-row decode
+    /// profile, `u64::MAX` for a profile with no such limit.
+    pub max_query_len: u64,
     pub workspace: WorkspaceFormula,
 }
 
@@ -106,6 +109,8 @@ pub enum RejectionReason {
     UnsupportedMask(AttentionMask),
     /// The batch or the query length is zero.
     EmptyShape,
+    /// The request carries more query rows than the profile supports.
+    QueryLenUnsupported { query_len: u64, max_query_len: u64 },
     /// The query or KV head count is zero.
     ZeroHeads,
     /// There are more KV heads than query heads.
@@ -192,6 +197,7 @@ pub const FLASH_TILED_F32: AttentionProfile = AttentionProfile {
     head_dims: &[64, 128],
     max_context: 4096,
     max_group_size: 8,
+    max_query_len: u64::MAX,
     workspace: tiled_workspace,
 };
 
@@ -206,6 +212,7 @@ pub const SDPA_DECODE_F32: AttentionProfile = AttentionProfile {
     head_dims: &[64, 128],
     max_context: 4096,
     max_group_size: 8,
+    max_query_len: 1,
     workspace: materialized_workspace,
 };
 
@@ -252,6 +259,12 @@ fn check_candidate(
     }
     if request.batch == 0 || request.query_len == 0 {
         return Err(RejectionReason::EmptyShape);
+    }
+    if request.query_len > profile.max_query_len {
+        return Err(RejectionReason::QueryLenUnsupported {
+            query_len: request.query_len,
+            max_query_len: profile.max_query_len,
+        });
     }
     let group_size = head_group(request.query_heads, request.kv_heads)?;
     if group_size > profile.max_group_size {
