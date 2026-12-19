@@ -123,6 +123,20 @@ impl E2eRuntimeModelExecutionEngine {
         Some(model_instance_cache_scope(runtime, &instance))
     }
 
+    /// The KV compatibility of `request` under the scope this engine computes
+    /// KV with now. Restored state is built with it, so it compares equal to
+    /// the state a fresh prefill creates (`create_prefill_kv_state`) and the
+    /// decode scope check accepts it.
+    pub(in crate::first_native_runtime) fn scoped_kv_compatibility(
+        &self,
+        runtime: &Runtime,
+        request: &GenerationRequest,
+    ) -> KvCacheCompatibility {
+        let mut compatibility = self.kv_compatibility(request);
+        compatibility.model_scope = self.model_bound_kv_scope(runtime);
+        compatibility
+    }
+
     pub(in crate::first_native_runtime) fn create_prefill_kv_state(
         &self,
         runtime: &mut Runtime,

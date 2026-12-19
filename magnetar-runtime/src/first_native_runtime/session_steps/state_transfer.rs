@@ -171,9 +171,10 @@ impl ProductionLoadedModel {
 /// without registering it, so the restored state compares equal to a live one.
 fn restore_template(
     engine: &E2eRuntimeModelExecutionEngine,
+    runtime: &Runtime,
     request: &GenerationRequest,
 ) -> Result<KvCache, InferenceStateError> {
-    let compatibility = engine.kv_compatibility(request);
+    let compatibility = engine.scoped_kv_compatibility(runtime, request);
     let id = KvCacheId::new("first-native-temporary-kv")
         .map_err(|_| InferenceStateError::Binding { field: "kv_cache" })?;
     let mut cache = KvCache::new(
@@ -342,7 +343,7 @@ impl ProductionLoadedModel {
             });
         }
         let request = session.request.clone();
-        let template = restore_template(&self.execution_engine, &request)?;
+        let template = restore_template(&self.execution_engine, &self.runtime, &request)?;
         if u64::from(template.layout.token_capacity) < rows {
             return Err(InferenceStateError::QuotaExceeded {
                 field: "kv_capacity",
@@ -441,7 +442,9 @@ impl ProductionLoadedModel {
             .collect();
         let state = FirstNativeExecutionKvState {
             cache: cache.clone(),
-            compatibility: self.execution_engine.kv_compatibility(request),
+            compatibility: self
+                .execution_engine
+                .scoped_kv_compatibility(&self.runtime, request),
             session: request.session.clone(),
             tokenizer: request.tokenizer.clone(),
             generated: FirstNativeCommittedTokens::from_tokens(committed_tokens.to_vec()),
