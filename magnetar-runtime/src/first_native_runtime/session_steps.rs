@@ -38,6 +38,7 @@ mod lifecycle;
 mod prefill;
 mod prefix;
 mod serving;
+mod state_transfer;
 mod verify;
 
 pub(super) use self::verify::*;
