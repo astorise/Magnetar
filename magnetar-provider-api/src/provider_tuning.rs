@@ -169,7 +169,19 @@ impl ProviderTuning {
                 })?;
                 (Some(value), source)
             } else {
-                (declared.default.clone(), ProviderTuningSource::Default)
+                // A declared default is checked like any other value: a Provider whose default is
+                // out of its own bounds, or of another kind, is refused at load too.
+                let source = ProviderTuningSource::Default;
+                let value = declared
+                    .default
+                    .as_ref()
+                    .map(|value| {
+                        check(declared.kind, value).map_err(|reason| {
+                            refuse(declared.name, value.to_string(), source.to_string(), reason)
+                        })
+                    })
+                    .transpose()?;
+                (value, source)
             };
             values.insert(declared.name.to_owned(), resolved);
         }

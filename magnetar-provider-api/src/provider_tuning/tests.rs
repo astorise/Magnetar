@@ -209,3 +209,46 @@ fn a_provider_that_declares_nothing_resolves_to_nothing() {
     let tuning = ProviderTuning::resolve("cpu", &[], &BTreeMap::new(), &environment(&[])).unwrap();
     assert_eq!(tuning, ProviderTuning::default());
 }
+
+#[test]
+fn a_declared_default_is_checked_like_any_value_and_a_mode_keeps_its_declared_spelling() {
+    let out_of_bounds = ProviderTuningDeclaration {
+        default: Some(ProviderTuningValue::Integer(0)),
+        ..ring()
+    };
+    let error = ProviderTuning::resolve(
+        "cuda",
+        &[out_of_bounds],
+        &BTreeMap::new(),
+        &environment(&[]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "tuning value 'expert_ring' of provider 'cuda' from default: '0' is outside 1 to 4096 \
+         buffers"
+    );
+    let wrong_kind = ProviderTuningDeclaration {
+        default: Some(ProviderTuningValue::Switch(true)),
+        ..ring()
+    };
+    let error = ProviderTuning::resolve("cuda", &[wrong_kind], &BTreeMap::new(), &environment(&[]))
+        .unwrap_err();
+    assert_eq!(error.source, "default");
+    assert!(error.reason.contains("a count of buffers"), "{error}");
+    let spelt = ProviderTuningDeclaration {
+        default: Some(ProviderTuningValue::Mode("ADAPTIVE".to_owned())),
+        ..look_ahead()
+    };
+    let tuning =
+        ProviderTuning::resolve("cuda", &[spelt], &BTreeMap::new(), &environment(&[])).unwrap();
+    assert_eq!(tuning.mode("expert_look_ahead"), Some("adaptive"));
+    // A default the Provider computes itself stays unset.
+    let computed =
+        ProviderTuning::resolve("cuda", &[cache()], &BTreeMap::new(), &environment(&[])).unwrap();
+    assert_eq!(computed.value("expert_cache_bytes"), None);
+    assert_eq!(
+        computed.source("expert_cache_bytes"),
+        Some(ProviderTuningSource::Default)
+    );
+}
