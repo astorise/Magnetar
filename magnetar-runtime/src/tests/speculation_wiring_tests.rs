@@ -547,3 +547,28 @@ fn controller_bound_above_the_session_bound_is_refused() {
         Err(SpeculationError::SettingsInvalid { .. })
     ));
 }
+
+#[test]
+fn a_disabled_session_stays_target_only_after_every_controller_update() {
+    let target_id = identity(b"tok-a");
+    let prompt = [8u32, 1, 8];
+    let mut source = draft_model(agreeing_next, &target_id);
+    let mut target = ToyTarget::new();
+    let disabled = SpeculationSettings {
+        enabled: false,
+        max_draft_tokens: 4,
+        ..SpeculationSettings::default()
+    };
+    let controller = SpeculationController::new(4, 0.0, 2).unwrap();
+    let mut session = SpeculativeSession::new(&prompt, disabled, &greedy(), 12, vec![])
+        .unwrap()
+        .with_controller(controller)
+        .unwrap();
+    session.prefill(&mut target).unwrap();
+
+    while session.finish_reason().is_none() {
+        let report = session.step_with_source(&mut target, &mut source).unwrap();
+        assert_eq!(report.drafted, 0, "a disabled session never drafts");
+    }
+    assert_eq!(session.generated(), reference(&prompt, 12).as_slice());
+}

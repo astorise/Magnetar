@@ -409,6 +409,10 @@ pub struct SpeculativeSession {
     /// Opt-in adaptive control. When set, it replaces the inline `adapt` rule
     /// and can move the session to target-only for the rest of the request.
     controller: Option<SpeculationController>,
+    /// Whether the session speculated when the controller was attached. A
+    /// session disabled by its settings or the kill switch stays target-only
+    /// whatever the controller later reports.
+    controller_eligible: bool,
 }
 
 impl SpeculativeSession {
@@ -462,6 +466,7 @@ impl SpeculativeSession {
             stats: SpeculationStats::default(),
             prefilled: false,
             controller: None,
+            controller_eligible: false,
         })
     }
 
@@ -482,7 +487,8 @@ impl SpeculativeSession {
                 ),
             });
         }
-        if self.draft_length > 0 {
+        self.controller_eligible = self.draft_length > 0;
+        if self.controller_eligible {
             self.draft_length = controller.draft_length();
         }
         self.controller = Some(controller);
@@ -674,7 +680,11 @@ impl SpeculativeSession {
                 controller
                     .observe_step(drafted, acceptance.accepted_drafts)
                     .map_err(SpeculationError::from)?;
-                self.draft_length = controller.draft_length();
+                self.draft_length = if self.controller_eligible {
+                    controller.draft_length()
+                } else {
+                    0
+                };
             }
             None => self.adapt(drafted, acceptance.accepted_drafts),
         }
