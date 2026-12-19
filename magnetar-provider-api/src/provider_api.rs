@@ -752,6 +752,15 @@ pub trait ProviderExecutionApi: Send + Sync {
         Ok(())
     }
 
+    /// Pinned host bytes this Provider holds right now, as counted by its own
+    /// [`crate::HostMemoryLedger`]. The Runtime mirrors this figure into its
+    /// pinned-bytes accounting (`govern-provider-tuning-and-host-memory`, task
+    /// 2.4); it never adds it to a second count. The default reports none, which
+    /// is what a Provider that pins nothing says.
+    fn reported_pinned_host_bytes(&self) -> u64 {
+        0
+    }
+
     /// Takes the Runtime's tensor-parallel plan (which weights are split
     /// across this Provider's Devices, and how) before any weight is
     /// written: every later weight is stored as each Device's shard, and

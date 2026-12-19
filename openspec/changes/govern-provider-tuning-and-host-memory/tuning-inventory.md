@@ -33,8 +33,9 @@ Grep of this checkout for `alloc_pinned`, `cuMemHostAlloc`, `cuMemHostRegister`,
 this checkout, so its three sites (`expert_arena.rs`, `host_tier.rs`, `host_signal.rs`) are taken
 from `design.md`, read on 2026-12-13, and are not re-verified here. Page-locking needs the Device's
 CUDA context, which the Provider holds, so the Provider keeps the allocation and the Runtime keeps
-the budget. The reporting of pinned bytes into the Runtime's `pinned_bytes` accounting is not
-built yet: it needs the CUDA Provider (task 2.4 stays open, see the report).
+the budget. The Runtime side of the reporting is built (task 2.4): `ProviderExecutionApi::reported_pinned_host_bytes`
+and `MemoryManager::set_reported_pinned_bytes`, counted in its pinned limit without a second count.
+The CUDA Provider must call its ledger on each pinned allocation; that is outside this checkout.
 
 ## 1.4 Where the explicit configuration is declared (decided)
 
