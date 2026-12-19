@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod adapter_slots;
 pub mod affinity;
+pub mod attention_profile;
 pub use magnetar_core::artifact_signature;
 pub mod batch_class_replay;
 pub mod batching;
@@ -73,6 +74,8 @@ pub mod model_instance;
 pub mod model_instance_quota;
 pub mod model_loading;
 pub mod model_warmup;
+pub mod moe_expert_cache;
+pub mod moe_expert_placement;
 pub mod multi_device_placement;
 pub mod observability;
 pub mod output_constraints;
@@ -182,6 +185,8 @@ pub use scheduler::*;
 pub use session::*;
 pub use tensor::*;
 pub use tokenizer::*;
+#[cfg(test)]
+mod attention_profile_tests;
 #[cfg(test)]
 mod draft_source_tests;
 #[cfg(test)]
