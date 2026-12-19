@@ -7,7 +7,9 @@
 ## 2. D10 Versioned inference state snapshot
 
 - [ ] 2.1 Implement D10: Local serialization SHALL capture a consistent committed token boundary and model/component/tokenizer/adapter identities, KV or recurrent state, RNG, positions, dtype/layout, version and checksums without native handles.
+  Note: met on the KV branch only (Float32 contiguous KV, Reference CPU); recurrent state is refused, which the "KV or recurrent" wording allows. Verified by `captured_snapshot_carries_its_position_identities_and_rng_and_round_trips_the_wire` and the bit-flip test in `src/tests/inference_state_roundtrip_tests.rs`.
 - [ ] 2.2 Add the positive conformance case: when a compatible snapshot is restored into newly admitted resources, verify subsequent generation follows its declared numerical and RNG continuity profile.
+  Note: not done. The restore side is verified (restored resources re-capture to identical bytes), but generation continuation is not: greedy and seeded stochastic output after restore is not compared. Missing hook: the step session in `first_native_runtime/session_steps` keeps its KV in its own runtime and exposes no way to export that KV into a `KvCache` record or to start a step from an imported cache. That hook sits in `first_native_runtime`, outside this change's file zone.
 - [x] 2.3 Add the failure/isolation case: when the snapshot is truncated, incompatible, untrusted or exceeds destination quotas, verify restore rejects before publishing session state and releases only safely completed allocations.
 
 ## 3. G07 Authorized portable state export import
@@ -21,6 +23,7 @@
 - [ ] 4.1 Run affected cargo fmt/check/clippy/tests and conformance in both relevant workspaces and affected extension repositories; keep baseline F32 tests passing.
 - [ ] 4.2 Validate any changed WIT and old/new linking, OpenSpec deltas and native/wasm boundaries; test Linux, Windows/macOS and ARM where applicable, with explicit hardware skips.
 - [ ] 4.3 Exercise cancellation, failure, memory pressure, invalid artifact/state reuse and tenant/session isolation; prove lease retirement waits for completion.
+  Note: partly done. Covered: replayed single-use envelope, cross-tenant refusal (no allocation, envelope not spent), non-f32 restore refused, and every single-bit corruption refused with nothing published. Not done: cancellation, memory pressure beyond the existing quota refusals, and lease retirement waiting for completion.
 - [ ] 4.4 Execute versioned before/after real-checkpoint campaigns on appropriate real hardware using shared V0 evidence, recording tail latency, total memory, I/O, numeric and downstream quality. Do not mark skipped hardware passed.
 - [ ] 4.5 Check third-party licenses, SBOM, signatures/provenance and artifact reproducibility where native libraries or generated artifacts change.
 - [ ] 4.6 Verify targeted disable, safe fallback/Unsupported, pinned mode and generation rollback; document support limits, public architecture/API migration and measurements.

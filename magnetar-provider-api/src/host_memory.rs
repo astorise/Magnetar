@@ -16,6 +16,12 @@ use crate::DeviceId;
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// The smallest share a Device may hold by default: one page, the floor of its
+/// signal words. A Provider whose Devices need more or less signals this through
+/// [`crate::ProviderExecutionApi::min_device_host_memory_share_bytes`]; a Provider
+/// that does not override it gets this value, so nothing changes for it.
+pub const DEFAULT_MIN_DEVICE_SHARE_BYTES: u64 = 4096;
+
 /// The shares of one Provider's pinned host memory.
 ///
 /// `bound` is the Provider's total; `None` means unbounded. Each share is a

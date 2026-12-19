@@ -13,8 +13,15 @@
 //! policy-required output (one token record) and never materialises a full
 //! logits download. Conformance tests compare the two token by token.
 //!
-//! Nothing here is wired into the generation loop; `generation.rs` is
-//! unchanged. The remaining hook is described in the change's `tasks.md`.
+//! The generation loop calls this module when a request opts in
+//! (`GenerationParameters::device_sampling`, see `generation.rs`). Without the
+//! opt-in the loop keeps the production sampler's path unchanged.
+//!
+//! Parity with production (`sampling.rs`) is part of the contract: min-p is
+//! rejected with production's `MinPUnsupported` class, stop tokens are masked
+//! by the step index exactly as production masks them, and the eligibility
+//! masks (banned and stop tokens) apply before the penalty, temperature and
+//! cut processors, as they do in production.
 
 use crate::sampling::{
     Candidate, SamplingRngState, processor_order, sample_index, softmax, splitmix64,
@@ -47,8 +54,10 @@ pub enum FallbackPolicy {
 }
 
 /// Processors the Reference executor implements. A chain holding any other
-/// kind is rejected whatever the Device supports.
-pub const REFERENCE_PROCESSORS: [LogitsProcessorKind; 9] = [
+/// kind is rejected whatever the Device supports. `MinP` is not here: the
+/// production sampler rejects min-p (`SamplingError::MinPUnsupported`), so
+/// the planner rejects it too.
+pub const REFERENCE_PROCESSORS: [LogitsProcessorKind; 8] = [
     LogitsProcessorKind::BannedTokenMask,
     LogitsProcessorKind::RepetitionPenalty,
     LogitsProcessorKind::FrequencyPenalty,
@@ -56,7 +65,6 @@ pub const REFERENCE_PROCESSORS: [LogitsProcessorKind; 9] = [
     LogitsProcessorKind::Temperature,
     LogitsProcessorKind::TopK,
     LogitsProcessorKind::TopP,
-    LogitsProcessorKind::MinP,
     LogitsProcessorKind::StopTokenMask,
 ];
 
@@ -147,6 +155,9 @@ impl SamplingPlanRequest {
         parameters: GenerationParameters,
         seed: u64,
     ) -> Result<Self, SamplingPlanError> {
+        if parameters.min_p.is_some() {
+            return Err(SamplingPlanError::MinPUnsupported);
+        }
         let mut processors = Vec::new();
         for (position, kind) in processor_order(&parameters).into_iter().enumerate() {
             if REFERENCE_PROCESSORS.contains(&kind) {
@@ -242,6 +253,9 @@ pub enum SamplingPlanError {
     },
     /// Stochastic selection the Device cannot run, with no allowed fallback.
     StochasticSelectionUnsupported,
+    /// Min-p was requested. Production rejects it too, so this is the same
+    /// error class (`SamplingError::MinPUnsupported`) whatever the Device.
+    MinPUnsupported,
     /// A parameter outside its valid range.
     InvalidRequest { message: String },
     /// Every candidate was masked or non-finite.
@@ -268,6 +282,7 @@ impl fmt::Display for SamplingPlanError {
             Self::StochasticSelectionUnsupported => f.write_str(
                 "stochastic selection is not supported on Device and no fallback is allowed",
             ),
+            Self::MinPUnsupported => f.write_str("min-p unsupported"),
             Self::InvalidRequest { message } => write!(f, "invalid sampling request: {message}"),
             Self::NoEligibleToken => f.write_str("no eligible token after processing"),
         }
@@ -287,6 +302,9 @@ pub fn plan_sampling(
 ) -> Result<SamplingPlan, SamplingPlanError> {
     validate(&request.chain.parameters)?;
     for (position, &processor) in request.chain.processors.iter().enumerate() {
+        if processor == LogitsProcessorKind::MinP {
+            return Err(SamplingPlanError::MinPUnsupported);
+        }
         if !REFERENCE_PROCESSORS.contains(&processor) {
             return Err(SamplingPlanError::NoReferenceImplementation {
                 processor,
@@ -363,6 +381,9 @@ fn device_blocker(
 }
 
 fn validate(parameters: &GenerationParameters) -> Result<(), SamplingPlanError> {
+    if parameters.min_p.is_some() {
+        return Err(SamplingPlanError::MinPUnsupported);
+    }
     let invalid = |message: &str| SamplingPlanError::InvalidRequest {
         message: message.to_owned(),
     };
@@ -372,10 +393,10 @@ fn validate(parameters: &GenerationParameters) -> Result<(), SamplingPlanError> 
     if parameters.top_k == Some(0) {
         return Err(invalid("top-k must be at least 1"));
     }
-    for value in [parameters.top_p, parameters.min_p].into_iter().flatten() {
-        if !(value.is_finite() && value > 0.0 && value <= 1.0) {
-            return Err(invalid("top-p and min-p must be within (0, 1]"));
-        }
+    if let Some(value) = parameters.top_p
+        && !(value.is_finite() && value > 0.0 && value <= 1.0)
+    {
+        return Err(invalid("top-p must be within (0, 1]"));
     }
     if parameters
         .repetition_penalty
@@ -401,12 +422,11 @@ fn validate(parameters: &GenerationParameters) -> Result<(), SamplingPlanError> 
 pub struct SamplingStep<'a> {
     /// Logits of this step, indexed by token id.
     pub logits: &'a [f32],
-    /// Position of this step in the stream, starting at 0.
+    /// Position of this step in the stream, starting at 0. The stop-minimum
+    /// rule reads it, as production does (`SamplingRequest::step_index`).
     pub step_index: u64,
     /// Tokens already committed, read by the penalty processors.
     pub token_history: &'a [TokenId],
-    /// Tokens generated before this step, read by the stop-minimum rule.
-    pub generated_count: usize,
     /// The RNG state the previous step returned in
     /// [`StepDecision::updated_rng_state`], threaded the way the generation
     /// loop threads `SamplingRequest::rng_state`. `None` on the first step,
@@ -530,20 +550,29 @@ fn stop_kind(stop: &SamplingStopMetadata, token_id: TokenId) -> Option<StopKind>
     }
 }
 
-/// Whether stop and EOS tokens are masked at this step.
+/// Whether stop tokens are masked at this step. Production
+/// (`excluded_candidate_positions`) masks stop tokens while the step index is
+/// below the minimum, and masks nothing else: EOS is not a stop-mask token.
 fn stop_tokens_masked(chain: &SamplingChain, step: &SamplingStep) -> bool {
     chain.stop.mask_stop_tokens_before_minimum
         && chain
             .stop
             .minimum_generated_tokens
-            .is_some_and(|minimum| step.generated_count < minimum)
+            .is_some_and(|minimum| step.step_index < minimum as u64)
 }
 
 fn stop_mask_ids(stop: &SamplingStopMetadata) -> impl Iterator<Item = TokenId> + '_ {
-    stop.eos_token_ids
-        .iter()
-        .chain(stop.stop_token_ids.iter())
-        .copied()
+    stop.stop_token_ids.iter().copied()
+}
+
+/// The eligibility masks. Production applies them before any penalty,
+/// temperature or cut, so the planner applies them first too, whatever
+/// position the chain lists them in.
+fn is_eligibility_mask(kind: LogitsProcessorKind) -> bool {
+    matches!(
+        kind,
+        LogitsProcessorKind::BannedTokenMask | LogitsProcessorKind::StopTokenMask
+    )
 }
 
 /// Descending by score, ties to the lower index. Scores are finite here.
@@ -581,8 +610,12 @@ fn reference_scores(
     step: &SamplingStep,
 ) -> Result<Vec<f32>, SamplingPlanError> {
     let mut scores = normalise_logits(step.logits);
-    for (position, &kind) in chain.processors.iter().enumerate() {
-        reference_processor(kind, position, chain, step, &mut scores)?;
+    for masks in [true, false] {
+        for (position, &kind) in chain.processors.iter().enumerate() {
+            if is_eligibility_mask(kind) == masks {
+                reference_processor(kind, position, chain, step, &mut scores)?;
+            }
+        }
     }
     Ok(scores)
 }
@@ -636,20 +669,6 @@ fn reference_processor(
                     }
                     for &(_, index) in &ranked[keep..] {
                         scores[index] = f32::NEG_INFINITY;
-                    }
-                }
-            }
-        }
-        LogitsProcessorKind::MinP => {
-            let best = scores
-                .iter()
-                .copied()
-                .filter(|s| s.is_finite())
-                .reduce(f32::max);
-            if let (Some(min_p), Some(best)) = (parameters.min_p, best) {
-                for score in scores.iter_mut().filter(|score| score.is_finite()) {
-                    if (*score - best).exp() < min_p {
-                        *score = f32::NEG_INFINITY;
                     }
                 }
             }
@@ -749,8 +768,12 @@ fn device_scores(
     step: &SamplingStep,
 ) -> Result<Vec<f32>, SamplingPlanError> {
     let mut buffer = normalise_logits(step.logits);
-    for (position, &kind) in chain.processors.iter().enumerate() {
-        device_kernel(kind, position, chain, step, &mut buffer)?;
+    for masks in [true, false] {
+        for (position, &kind) in chain.processors.iter().enumerate() {
+            if is_eligibility_mask(kind) == masks {
+                device_kernel(kind, position, chain, step, &mut buffer)?;
+            }
+        }
     }
     Ok(buffer)
 }
@@ -828,22 +851,6 @@ fn device_kernel(
                     let cutoff = values[cut];
                     let above = values.iter().filter(|v| **v > cutoff).count();
                     mask_by_threshold(buffer, cutoff, cut + 1 - above);
-                }
-            }
-        }
-        LogitsProcessorKind::MinP => {
-            if let Some(min_p) = parameters.min_p {
-                let best = buffer
-                    .iter()
-                    .copied()
-                    .filter(|v| v.is_finite())
-                    .fold(f32::NEG_INFINITY, f32::max);
-                if best.is_finite() {
-                    for value in buffer.iter_mut().filter(|v| v.is_finite()) {
-                        if (*value - best).exp() < min_p {
-                            *value = f32::NEG_INFINITY;
-                        }
-                    }
                 }
             }
         }
