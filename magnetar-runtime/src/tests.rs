@@ -78,6 +78,7 @@ use std::{
 };
 
 mod artifacts_tests;
+mod draft_model_source_tests;
 mod generation_routing_tests;
 mod inference_api_tests;
 mod instance_routing_tests;

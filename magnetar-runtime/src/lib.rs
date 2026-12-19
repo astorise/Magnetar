@@ -24,6 +24,7 @@ pub use magnetar_core::compute_types;
 pub use magnetar_provider_api::compute_support;
 pub mod conformance;
 pub mod decision;
+pub mod draft_model_source;
 pub mod draft_source;
 pub use magnetar_core::device;
 #[allow(dead_code)]
