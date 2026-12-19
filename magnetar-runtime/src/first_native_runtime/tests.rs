@@ -7547,3 +7547,62 @@ pub(super) fn copy_history_probe_model(
     model.set_prefill_buckets(Vec::new());
     (model, embedding, head)
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_pinned_host_quota_reaches_the_provider_before_it_pins_and_a_bad_one_never_does() {
+    // govern-provider-tuning-and-host-memory, tasks 2.3 and 2.5: the Runtime's
+    // quota is handed over through the production call point, and a quota the
+    // policy refuses is refused before the Provider sees any of it.
+    use crate::tests::{TestProvider, TestProviderExecutionApi};
+    use crate::tuning_policy::MIN_DEVICE_SHARE_BYTES as PAGE;
+
+    let execution = Arc::new(TestProviderExecutionApi::new());
+    let as_dyn: Arc<dyn ProviderExecutionApi> = execution.clone();
+    let mut provider = TestProvider::new("cuda");
+    provider.execution_api = Some(as_dyn);
+    let config = |shares: &[(&str, u64)]| {
+        let mut config = RuntimeConfig {
+            memory: MemoryManagerConfig {
+                max_pinned_host_bytes: 2 * PAGE,
+                ..MemoryManagerConfig::default()
+            },
+            ..RuntimeConfig::default()
+        };
+        for (device, bytes) in shares {
+            config
+                .tuning
+                .host_memory
+                .device_shares
+                .insert(DeviceId::new(*device), *bytes);
+        }
+        config
+    };
+
+    let runtime = Runtime::builder().config(config(&[])).build().unwrap();
+    super::production::apply_production_host_memory_quota(&runtime, &provider).unwrap();
+    let handed = execution.host_quota.lock().unwrap().clone();
+    assert_eq!(
+        handed.expect("the quota is handed over").bound(),
+        Some(2 * PAGE)
+    );
+
+    // A share for a Device the Provider does not expose is refused at load,
+    // and the Provider receives no quota at all.
+    let fresh = Arc::new(TestProviderExecutionApi::new());
+    let fresh_dyn: Arc<dyn ProviderExecutionApi> = fresh.clone();
+    provider.execution_api = Some(fresh_dyn);
+    let runtime = Runtime::builder()
+        .config(config(&[("gpu7", PAGE)]))
+        .build()
+        .unwrap();
+    let error =
+        super::production::apply_production_host_memory_quota(&runtime, &provider).unwrap_err();
+    assert!(error.to_string().contains("gpu7"));
+    assert!(fresh.host_quota.lock().unwrap().is_none());
+
+    // A Provider with no execution API pins nothing and is unaffected.
+    provider.execution_api = None;
+    let runtime = Runtime::builder().config(config(&[])).build().unwrap();
+    super::production::apply_production_host_memory_quota(&runtime, &provider).unwrap();
+}

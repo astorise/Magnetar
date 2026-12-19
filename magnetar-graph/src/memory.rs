@@ -3603,6 +3603,11 @@ pub struct MemoryManager {
     /// walks this map, so it must not accumulate retired entries.
     allocations: BTreeMap<MemoryAllocationId, MemoryAllocation>,
     totals: AllocationTotals,
+    /// Pinned host bytes a Provider reports that this manager does not
+    /// allocate itself (`govern-provider-tuning-and-host-memory`, task 2.4).
+    /// The Provider's own ledger is the one count; this is its current total,
+    /// replaced on each report and never added to `totals`.
+    reported_pinned_bytes: u64,
     /// Bounded history of terminal allocations, see
     /// [`RETIRED_ALLOCATION_HISTORY_CAPACITY`].
     retired: BTreeMap<MemoryAllocationId, MemoryAllocation>,
@@ -3634,6 +3639,7 @@ impl MemoryManager {
             next_view_id: 1,
             allocations: BTreeMap::new(),
             totals: AllocationTotals::default(),
+            reported_pinned_bytes: 0,
             retired: BTreeMap::new(),
             retired_order: VecDeque::new(),
             arenas: BTreeMap::new(),
@@ -3646,6 +3652,24 @@ impl MemoryManager {
             residency_observations: Vec::new(),
             observations: Vec::new(),
         }
+    }
+
+    /// Replaces the pinned host bytes a Provider reports (its own ledger's
+    /// total). Setting the same total twice counts it once; the bytes are
+    /// included in the pinned-host limit checked by [`MemoryManager::allocate`].
+    pub fn set_reported_pinned_bytes(&mut self, bytes: u64) {
+        self.reported_pinned_bytes = bytes;
+    }
+
+    /// The pinned host bytes last reported by a Provider.
+    pub fn reported_pinned_bytes(&self) -> u64 {
+        self.reported_pinned_bytes
+    }
+
+    /// Pinned host bytes in use: the manager's own active pinned allocations
+    /// plus the Provider's reported bytes.
+    pub fn pinned_host_bytes(&self) -> u64 {
+        self.pinned_bytes()
     }
 
     pub fn config(&self) -> &MemoryManagerConfig {
@@ -4931,6 +4955,7 @@ impl MemoryManager {
     fn pinned_bytes(&self) -> u64 {
         self.totals
             .bytes(|state, _, pinned| state == MemoryAllocationState::Active && pinned)
+            .saturating_add(self.reported_pinned_bytes)
     }
 
     fn bytes_for_state(&self, state: MemoryAllocationState) -> u64 {
