@@ -6,7 +6,7 @@
 
 ## 2. D10 Versioned inference state snapshot
 
-- [x] 2.1 Implement D10: Local serialization SHALL capture a consistent committed token boundary and model/component/tokenizer/adapter identities, KV or recurrent state, RNG, positions, dtype/layout, version and checksums without native handles.
+- [ ] 2.1 Implement D10: Local serialization SHALL capture a consistent committed token boundary and model/component/tokenizer/adapter identities, KV or recurrent state, RNG, positions, dtype/layout, version and checksums without native handles.
   Note: met on the KV branch only (Float32 contiguous KV, Reference CPU); recurrent state is refused, which the "KV or recurrent" wording allows. Verified by `captured_snapshot_carries_its_position_identities_and_rng_and_round_trips_the_wire` and the bit-flip test in `src/tests/inference_state_roundtrip_tests.rs`.
 - [ ] 2.2 Add the positive conformance case: when a compatible snapshot is restored into newly admitted resources, verify subsequent generation follows its declared numerical and RNG continuity profile.
   Note: not done. The restore side is verified (restored resources re-capture to identical bytes), but generation continuation is not: greedy and seeded stochastic output after restore is not compared. Missing hook: the step session in `first_native_runtime/session_steps` keeps its KV in its own runtime and exposes no way to export that KV into a `KvCache` record or to start a step from an imported cache. That hook sits in `first_native_runtime`, outside this change's file zone.
