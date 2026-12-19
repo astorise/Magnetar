@@ -87,6 +87,7 @@ mod builder;
 mod compute_graph;
 mod compute_validation;
 mod execution_planning;
+mod generation_routing;
 mod ids;
 mod kv;
 mod memory_planning;

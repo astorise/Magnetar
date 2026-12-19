@@ -14,10 +14,12 @@
 //! Routing only reads the manager. It is not called by the generation path.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use crate::model_instance::{ModelInstanceError, ModelInstanceId, ModelInstanceManager};
 use crate::serving_routing::{
-    CandidateCost, RouteCandidate, RouteDecision, RouteRequest, RoutingError, route,
+    CandidateCost, CandidateExclusion, RouteCandidate, RouteDecision, RouteRequest, RoutingError,
+    route,
 };
 use crate::{AdapterSetId, ModelArtifactId};
 
@@ -70,6 +72,28 @@ pub enum InstanceExclusion {
     },
 }
 
+/// A load figure an objective needs that the Runtime does not hold, so the
+/// caller must supply it per instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteSignal {
+    /// Remaining FLOP quota. The router always checks it against the request.
+    FlopQuota,
+    /// Estimated time to first token. Checked only when the request sets a
+    /// TTFT objective.
+    Ttft,
+}
+
+/// Caller-supplied figures the Runtime cannot derive. `None` means the caller
+/// did not supply that figure.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InstanceSignalOverride {
+    pub flop_quota_remaining: Option<u64>,
+    pub estimated_ttft_steps: Option<u64>,
+}
+
+/// Per-instance caller-supplied signals, keyed by Model Instance.
+pub type InstanceSignalOverrides = BTreeMap<ModelInstanceId, InstanceSignalOverride>;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstanceRouteDecision {
     pub instance: ModelInstanceId,
@@ -92,6 +116,101 @@ pub enum InstanceRoutingError {
     },
     /// The pure router refused for another reason.
     Route(RoutingError),
+    /// An objective needs `signal` for `instance`, and no caller supplied it.
+    /// The route is refused rather than ranked on a guessed figure.
+    MissingSignal {
+        instance: ModelInstanceId,
+        signal: RouteSignal,
+    },
+    /// The KV page pool could not report the pages `instance` holds.
+    KvAccounting {
+        instance: ModelInstanceId,
+        reason: String,
+    },
+}
+
+impl fmt::Display for InstanceRoutingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoInstances => write!(formatter, "no Model Instance is loaded"),
+            Self::NoEligibleInstance { .. } => {
+                write!(formatter, "no Model Instance is eligible for the request")
+            }
+            Self::Route(error) => write!(formatter, "{error}"),
+            Self::MissingSignal { instance, signal } => write!(
+                formatter,
+                "routing needs {signal:?} for {instance}, and the caller supplied none"
+            ),
+            Self::KvAccounting { instance, reason } => {
+                write!(formatter, "KV pages of {instance} cannot be read: {reason}")
+            }
+        }
+    }
+}
+
+/// One entry of the routing log: a pre-ranking exclusion, or a ranked
+/// candidate with its cost or the reason it was excluded from ranking.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InstanceRoutingLogEntry {
+    Excluded(InstanceExclusion),
+    Considered {
+        instance: String,
+        cost: Option<u64>,
+        exclusion: Option<CandidateExclusion>,
+    },
+}
+
+impl fmt::Display for InstanceRoutingLogEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Excluded(exclusion) => {
+                write!(formatter, "excluded before ranking: {exclusion:?}")
+            }
+            Self::Considered {
+                instance,
+                cost,
+                exclusion,
+            } => match (cost, exclusion) {
+                (_, Some(reason)) => write!(formatter, "{instance}: excluded ({reason:?})"),
+                (Some(cost), None) => write!(formatter, "{instance}: eligible, cost {cost}"),
+                (None, None) => write!(formatter, "{instance}: eligible, no cost"),
+            },
+        }
+    }
+}
+
+/// The instance chosen from a decision, with the routing log for auditing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstanceSelection {
+    pub instance: ModelInstanceId,
+    pub cost: u64,
+    /// Every pre-ranking exclusion first, then every ranked candidate, in the
+    /// order the router reported them.
+    pub log: Vec<InstanceRoutingLogEntry>,
+}
+
+/// Returns the chosen instance of `decision` with its routing log. The
+/// decision is not changed.
+pub fn select_instance(decision: &InstanceRouteDecision) -> InstanceSelection {
+    let log =
+        decision
+            .excluded
+            .iter()
+            .cloned()
+            .map(InstanceRoutingLogEntry::Excluded)
+            .chain(decision.considered.iter().map(|candidate| {
+                InstanceRoutingLogEntry::Considered {
+                    instance: candidate.instance.clone(),
+                    cost: candidate.cost,
+                    exclusion: candidate.exclusion.clone(),
+                }
+            }))
+            .collect();
+    InstanceSelection {
+        instance: decision.instance.clone(),
+        cost: decision.cost,
+        log,
+    }
 }
 
 /// Routes `request` across the instances of `manager`. Read-only: neither the
