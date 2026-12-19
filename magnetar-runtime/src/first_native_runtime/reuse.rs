@@ -23,6 +23,7 @@ use super::session_steps::{
     FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, ProductionVerifyTarget,
 };
 use super::*;
+use crate::speculation_control::{SpeculationControlError, SpeculationController};
 use crate::speculative_generation::{
     DraftSourceKind, NgramDraftSource, SPECULATION_DISABLE_ENV, SpeculationError,
     SpeculationSettings, SpeculationStats, SpeculativeSession, VerifyTarget,
@@ -30,6 +31,8 @@ use crate::speculative_generation::{
 use crate::{AdapterSetId, FinishReason, PrefixCacheFingerprint};
 use std::ops::ControlFlow;
 
+#[cfg(test)]
+mod speculation_controller_tests;
 #[cfg(test)]
 mod tests;
 
@@ -163,6 +166,22 @@ fn speculation_failed(error: SpeculationError) -> InferenceApiError {
     InferenceApiError::GenerationFailed {
         reason: error.to_string(),
     }
+}
+
+fn control_failed(error: SpeculationControlError) -> InferenceApiError {
+    InferenceApiError::GenerationFailed {
+        reason: error.to_string(),
+    }
+}
+
+/// The speculation settings a request runs with: the requested ones, with the
+/// process-wide kill switch (`MAGNETAR_DISABLE_SPECULATION`, passed in as
+/// `disable_env`) applied. A disabled result takes the target-only path.
+fn speculation_for_request(
+    requested: &SpeculationSettings,
+    disable_env: Option<&str>,
+) -> SpeculationSettings {
+    requested.clone().with_disable_override(disable_env)
 }
 
 /// The EOS stop of a step-path run: the ids that stop it (none when EOS is
@@ -622,7 +641,9 @@ impl ProductionLoadedModel {
 
     /// Speculative decode: each verification pass checks up to `k` drafts
     /// against the target's greedy choices, and emits the accepted prefix plus
-    /// the target's correction.
+    /// the target's correction. `k` comes from a [`SpeculationController`]: it
+    /// adapts within the bound and falls back to target-only steps for the rest
+    /// of the request when acceptance is low.
     #[allow(clippy::too_many_arguments)]
     fn run_speculative(
         &mut self,
@@ -655,6 +676,8 @@ impl ProductionLoadedModel {
             first,
         };
         spec.prefill(&mut target).map_err(speculation_failed)?;
+        let mut controller =
+            SpeculationController::for_request(speculation, &greedy).map_err(control_failed)?;
         let mut history = prompt.to_vec();
         let mut delivered: Vec<TokenId> = Vec::new();
         let mut stopped: Option<FinishReason> = None;
@@ -670,10 +693,13 @@ impl ProductionLoadedModel {
                 stopped = Some(FinishReason::Cancelled);
                 break;
             }
-            let drafts = propose(&history, spec.draft_length());
+            let drafts = propose(&history, controller.draft_length());
             let report = spec
                 .step_with_drafts(&mut target, drafts)
                 .map_err(speculation_failed)?;
+            controller
+                .observe_step(report.drafted, report.accepted)
+                .map_err(control_failed)?;
             for token in report.emitted {
                 history.push(token);
                 stopped = deliver_token(token, &mut delivered, max_new_tokens, eos, on_token);
@@ -714,9 +740,10 @@ impl ProductionLoadedModel {
                 reason: reason.into(),
             });
         }
-        let speculation = request.parameters.speculation.clone();
-        let speculation = speculation
-            .with_disable_override(std::env::var(SPECULATION_DISABLE_ENV).ok().as_deref());
+        let speculation = speculation_for_request(
+            &request.parameters.speculation,
+            std::env::var(SPECULATION_DISABLE_ENV).ok().as_deref(),
+        );
         let drafter = match speculation.source {
             DraftSourceKind::NGram { max_ngram } if speculation.enabled => {
                 Some(NgramDraftSource::new(max_ngram).map_err(speculation_failed)?)

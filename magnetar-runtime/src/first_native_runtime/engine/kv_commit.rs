@@ -27,6 +27,16 @@ pub(in crate::first_native_runtime) struct FirstNativeExecutionKvState {
 #[derive(Clone, Default)]
 pub(in crate::first_native_runtime) struct FirstNativeCommittedTokens(pub(super) Arc<Vec<TokenId>>);
 
+impl FirstNativeCommittedTokens {
+    /// The committed history a restored step state starts from. Callers outside
+    /// this module (the state restore in `session_steps`) build it from the
+    /// tokens the snapshot was taken at.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+    pub(in crate::first_native_runtime) fn from_tokens(tokens: Vec<TokenId>) -> Self {
+        Self(Arc::new(tokens))
+    }
+}
+
 impl fmt::Debug for FirstNativeCommittedTokens {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
