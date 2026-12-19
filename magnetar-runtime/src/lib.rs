@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod adapter_slots;
 pub mod affinity;
+pub mod attention_profile;
 pub use magnetar_core::artifact_signature;
 pub mod batch_class_replay;
 pub mod batching;
@@ -183,6 +184,8 @@ pub use scheduler::*;
 pub use session::*;
 pub use tensor::*;
 pub use tokenizer::*;
+#[cfg(test)]
+mod attention_profile_tests;
 #[cfg(test)]
 mod draft_source_tests;
 #[cfg(test)]
