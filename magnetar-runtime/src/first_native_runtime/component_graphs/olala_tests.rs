@@ -555,9 +555,101 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         )
         .is_err()
     );
-    for (start, end) in [(0, 1), (1, 2)] {
-        build_history(2, 3, Some((start, end))).unwrap();
+    // Run each span as two independently prepared graphs in one CPU
+    // session. Only the hidden rows cross the boundary. Publish the Mamba
+    // and token-shift slots together with attention history after layer 1.
+    let cache = new_cache(&mut execution_runtime, "olala-hybrid-segments");
+    let mut segment_history = None;
+    for (start, end, expected) in [
+        (0, 3, &reference.prefix_state),
+        (3, 5, &reference.steps[1]),
+        (5, 7, &reference.full_state),
+    ] {
+        let tokens = (end - start) as u64;
+        let mut hidden = None;
+        for layer in 0..2 {
+            let graph = build_history(tokens, start as u64, Some((layer, layer + 1))).unwrap();
+            let mut segment_plan = prepare_first_native_plan_for_graph(
+                &execution_runtime,
+                &graph,
+                &instance,
+                revision,
+                tokens,
+                PreparedExecutionPlanGeneration::new(10 + start as u64 + u64::from(layer)),
+                &provider,
+            )
+            .unwrap();
+            // The second segment must check the actual hidden row count,
+            // not the one-token fallback used for graphs without a sequence.
+            segment_plan.add_guard(PlanGuard::SequenceRange {
+                min: tokens,
+                max: tokens,
+            });
+            let mut inputs = bindings(&reference.ids[start..end]);
+            inputs.retain(|id, _| graph.edges.contains_key(id));
+            if let Some(rows) = hidden.take() {
+                inputs.insert(TensorEdgeId::new("input.hidden_states_in"), rows);
+            }
+            let (_, mut outputs, pending, _) = execute_first_native_graph_materializing(
+                &mut execution_runtime,
+                &execution_fixture,
+                &instance,
+                &cache,
+                &graph,
+                &mut segment_plan,
+                inputs,
+                segment_history.as_ref(),
+                Some(start as u64),
+                &mut Vec::new(),
+                MaterializedEdges::All,
+                None,
+                None,
+            )
+            .unwrap();
+            let states = graph.recurrent_state_bindings().unwrap();
+            assert_eq!(states.len(), if layer == 0 { 4 } else { 2 });
+            for state in states {
+                assert_eq!(state.layout.layer, layer);
+                let mixer = if layer == 0 { "mamba" } else { "attention" };
+                let name = format!("{mixer}.{}", state.layout.slot);
+                let actual = &outputs[&state.output_edge];
+                assert_eq!(actual.shape, expected[&name].shape, "{name}");
+                close(&actual.data, &expected[&name].data, &name);
+            }
+            let result = outputs.remove(&TensorEdgeId::new("logits")).unwrap();
+            if layer == 0 {
+                assert!(pending.is_empty());
+                assert_eq!(result.shape, [tokens, 4]);
+                let staged = execution_runtime.kv_cache(&cache).unwrap();
+                assert_eq!(staged.pending_recurrent_resources.len(), 4);
+                assert_eq!(
+                    staged.recurrent_resources.len(),
+                    if start == 0 { 0 } else { 6 }
+                );
+                hidden = Some(result);
+            } else {
+                assert_eq!(result.shape, [tokens, 11]);
+                close(
+                    &result.data,
+                    &reference.full.data[start * 11..end * 11],
+                    "segment logits",
+                );
+                for (name, resource) in [
+                    ("attention.keys", &pending[&1].k),
+                    ("attention.values", &pending[&1].v),
+                ] {
+                    let actual = executor.read_tensor(resource).unwrap();
+                    assert_eq!(actual.shape, expected[name].shape, "{name}");
+                    close(&actual.data, &expected[name].data, name);
+                }
+                segment_history = Some(commit(&mut execution_runtime, &cache, &pending));
+                let committed = execution_runtime.kv_cache(&cache).unwrap();
+                assert!(committed.pending_recurrent_resources.is_empty());
+                assert_eq!(committed.recurrent_resources.len(), 6);
+            }
+        }
     }
+    execution_runtime.release_kv_cache(&cache).unwrap();
     let history_runtime = named_component_runtime(&digest).unwrap();
     let (baseline, _, _) = build_first_native_graphs_with_runtime(
         &history_runtime.manager,

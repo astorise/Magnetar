@@ -19,8 +19,11 @@ It also builds history-aware prefill graphs from experimental Component commit
 `8c2e4b9becb4d743f6bcebf844a055969afd705b3353ca82edcfa711b57b2210`, and
 executes the seven tokens in passes of two, one, two and two. It checks logits
 against the full upstream reference and states at the available boundaries,
-before and after the three-row attention window saturates. The two layer
-segments are built and validated, not executed as a pipeline in this test.
+before and after the three-row attention window saturates. A separate single-device CPU run executes both layer segments as independently
+prepared graphs for spans of three, two and two tokens. It passes the hidden
+rows between segments, checks the exact sequence length guard, compares logits
+and state at each boundary, and commits all six recurrent slots with attention
+history only after the second segment succeeds.
 The Component fixture was built with Rust 1.100.0 and wasm-tools 1.245.1.
 The chunk test advances a validated execution plan for each changing chunk size
 and stages KV and recurrent state without publishing intermediate boundaries.
