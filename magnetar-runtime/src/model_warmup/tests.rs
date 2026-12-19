@@ -28,7 +28,7 @@ fn warmup_walks_cold_warming_ready_and_measures_clock_difference() {
         })
     );
 
-    tracker.begin(&qwen).unwrap();
+    let attempt_qwen = tracker.begin(&qwen).unwrap();
     clock.advance(250);
     assert_eq!(
         tracker.require_ready(&qwen),
@@ -40,7 +40,7 @@ fn warmup_walks_cold_warming_ready_and_measures_clock_difference() {
     );
 
     // Simulated: the clock is advanced by the test, not by a real load.
-    let warmup_millis = tracker.complete(&qwen).unwrap();
+    let warmup_millis = tracker.complete(&qwen, attempt_qwen).unwrap();
     assert_eq!(warmup_millis, 250);
     assert_eq!(
         tracker.state(&qwen),
@@ -57,9 +57,10 @@ fn transitions_out_of_order_are_refused_and_change_nothing() {
     let (mut tracker, _clock) = tracker();
     let qwen = model("qwen");
     tracker.register(&qwen).unwrap();
+    let attempt_qwen = WarmupAttempt::default();
 
     assert_eq!(
-        tracker.complete(&qwen),
+        tracker.complete(&qwen, attempt_qwen),
         Err(ModelWarmupError::InvalidTransition {
             model: qwen.clone(),
             from: "cold",
@@ -67,7 +68,7 @@ fn transitions_out_of_order_are_refused_and_change_nothing() {
         })
     );
     assert_eq!(
-        tracker.fail(&qwen, "no provider"),
+        tracker.fail(&qwen, attempt_qwen, "no provider"),
         Err(ModelWarmupError::InvalidTransition {
             model: qwen.clone(),
             from: "cold",
@@ -76,7 +77,7 @@ fn transitions_out_of_order_are_refused_and_change_nothing() {
     );
     assert_eq!(tracker.state(&qwen), Ok(&ModelWarmupState::Cold));
 
-    tracker.begin(&qwen).unwrap();
+    let attempt_qwen = tracker.begin(&qwen).unwrap();
     assert!(matches!(
         tracker.begin(&qwen),
         Err(ModelWarmupError::InvalidTransition {
@@ -84,7 +85,7 @@ fn transitions_out_of_order_are_refused_and_change_nothing() {
             ..
         })
     ));
-    tracker.complete(&qwen).unwrap();
+    tracker.complete(&qwen, attempt_qwen).unwrap();
     assert!(matches!(
         tracker.begin(&qwen),
         Err(ModelWarmupError::InvalidTransition { from: "ready", .. })
@@ -96,9 +97,11 @@ fn failed_warmup_is_not_ready_and_can_be_retried() {
     let (mut tracker, clock) = tracker();
     let qwen = model("qwen");
     tracker.register(&qwen).unwrap();
-    tracker.begin(&qwen).unwrap();
+    let attempt_qwen = tracker.begin(&qwen).unwrap();
     clock.advance(40);
-    tracker.fail(&qwen, "kernel blob rejected").unwrap();
+    tracker
+        .fail(&qwen, attempt_qwen, "kernel blob rejected")
+        .unwrap();
 
     assert_eq!(
         tracker.state(&qwen),
@@ -115,8 +118,8 @@ fn failed_warmup_is_not_ready_and_can_be_retried() {
         })
     );
 
-    tracker.begin(&qwen).unwrap();
-    tracker.complete(&qwen).unwrap();
+    let attempt_qwen = tracker.begin(&qwen).unwrap();
+    tracker.complete(&qwen, attempt_qwen).unwrap();
     assert_eq!(tracker.require_ready(&qwen), Ok(()));
 }
 
@@ -127,12 +130,12 @@ fn warmup_state_is_per_model_and_one_model_never_changes_another() {
     let b = model("model-b");
     tracker.register(&a).unwrap();
     tracker.register(&b).unwrap();
-    tracker.begin(&a).unwrap();
+    let attempt_a = tracker.begin(&a).unwrap();
     clock.advance(10);
-    tracker.complete(&a).unwrap();
+    tracker.complete(&a, attempt_a).unwrap();
 
-    tracker.begin(&b).unwrap();
-    tracker.fail(&b, "out of memory").unwrap();
+    let attempt_b = tracker.begin(&b).unwrap();
+    tracker.fail(&b, attempt_b, "out of memory").unwrap();
     assert_eq!(tracker.require_ready(&a), Ok(()));
     assert_eq!(tracker.state(&b).map(ModelWarmupState::kind), Ok("failed"));
 
@@ -149,12 +152,12 @@ fn reload_during_warmup_refuses_the_stale_completion() {
     let (mut tracker, _clock) = tracker();
     let qwen = model("qwen");
     tracker.register(&qwen).unwrap();
-    tracker.begin(&qwen).unwrap();
+    let attempt_qwen = tracker.begin(&qwen).unwrap();
     let generation = tracker.invalidate(&qwen).unwrap();
 
     assert_eq!(generation, 1);
     assert!(matches!(
-        tracker.complete(&qwen),
+        tracker.complete(&qwen, attempt_qwen),
         Err(ModelWarmupError::InvalidTransition { from: "cold", .. })
     ));
     assert!(tracker.require_ready(&qwen).is_err());
@@ -251,4 +254,51 @@ fn identity_refuses_empty_artifact_or_kernel_fields() {
         ModelBoundIdentity::new(a, 0, "sha256:aa", ""),
         Err(ModelWarmupError::EmptyIdentityField("kernel_profile"))
     );
+}
+
+#[test]
+fn a_stale_attempt_cannot_complete_or_fail_the_replacement_warmup() {
+    let (mut tracker, _clock) = tracker();
+    let qwen = model("qwen");
+    tracker.register(&qwen).unwrap();
+    let old = tracker.begin(&qwen).unwrap();
+    tracker.invalidate(&qwen).unwrap();
+    let new = tracker.begin(&qwen).unwrap();
+
+    assert!(matches!(
+        tracker.complete(&qwen, old),
+        Err(ModelWarmupError::InvalidTransition {
+            from: "warming",
+            ..
+        })
+    ));
+    assert!(matches!(
+        tracker.fail(&qwen, old, "late failure"),
+        Err(ModelWarmupError::InvalidTransition {
+            from: "warming",
+            ..
+        })
+    ));
+    assert!(tracker.require_ready(&qwen).is_err());
+    assert!(matches!(
+        tracker.state(&qwen),
+        Ok(ModelWarmupState::Warming { .. })
+    ));
+    tracker.complete(&qwen, new).unwrap();
+    assert!(tracker.require_ready(&qwen).is_ok());
+}
+
+#[test]
+fn re_registering_a_model_never_repeats_an_earlier_generation() {
+    let (mut tracker, _clock) = tracker();
+    let qwen = model("qwen");
+    tracker.register(&qwen).unwrap();
+    let before = tracker.identity(&qwen, "digest", "profile").unwrap();
+    tracker.unregister(&qwen).unwrap();
+    tracker.register(&qwen).unwrap();
+    let after = tracker.identity(&qwen, "digest", "profile").unwrap();
+
+    assert!(!tracker.is_current(&before));
+    assert!(tracker.is_current(&after));
+    assert_ne!(before.cache_scope(), after.cache_scope());
 }

@@ -460,4 +460,7 @@ fn draft_pool_exhaustion_is_a_kv_error_not_a_panic() {
         source.propose(&[1, 2, 3, 4], 2),
         Err(DraftSourceError::Kv { .. })
     ));
+    // A full ledger is detected before the decoder writes its row, so the
+    // decoder and the ledger still agree on the rows held.
+    assert_eq!(source.decoder().rows.len(), source.rows().unwrap());
 }

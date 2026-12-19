@@ -121,10 +121,18 @@ impl fmt::Display for ModelWarmupError {
     }
 }
 
+/// The token of one warmup attempt. `begin` issues it and `complete` and
+/// `fail` must present it, so an operation that began before an
+/// invalidation cannot finish a later attempt's warmup.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WarmupAttempt(u64);
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ModelWarmupRecord {
     state: ModelWarmupState,
     generation: u64,
+    /// Attempts issued so far; the current attempt is the last one issued.
+    attempts: u64,
 }
 
 /// One warmup state machine per registered Model Instance.
@@ -132,6 +140,10 @@ struct ModelWarmupRecord {
 pub struct ModelWarmupTracker<C: WarmupClock> {
     clock: C,
     records: BTreeMap<ModelInstanceId, ModelWarmupRecord>,
+    /// The (next generation, attempts) of unregistered models, so a model
+    /// registered again under the same id never repeats an identity or an
+    /// attempt token issued before its removal.
+    retired: BTreeMap<ModelInstanceId, (u64, u64)>,
 }
 
 impl<C: WarmupClock> ModelWarmupTracker<C> {
@@ -139,6 +151,7 @@ impl<C: WarmupClock> ModelWarmupTracker<C> {
         Self {
             clock,
             records: BTreeMap::new(),
+            retired: BTreeMap::new(),
         }
     }
 
@@ -147,11 +160,13 @@ impl<C: WarmupClock> ModelWarmupTracker<C> {
         if self.records.contains_key(model) {
             return Err(ModelWarmupError::AlreadyRegistered(model.clone()));
         }
+        let (generation, attempts) = self.retired.remove(model).unwrap_or((0, 0));
         self.records.insert(
             model.clone(),
             ModelWarmupRecord {
                 state: ModelWarmupState::Cold,
-                generation: 0,
+                generation,
+                attempts,
             },
         );
         Ok(())
@@ -159,14 +174,17 @@ impl<C: WarmupClock> ModelWarmupTracker<C> {
 
     /// Removes `model`'s record. Its identities stop being current.
     pub fn unregister(&mut self, model: &ModelInstanceId) -> Result<(), ModelWarmupError> {
-        self.records
+        let record = self
+            .records
             .remove(model)
-            .map(|_| ())
-            .ok_or_else(|| ModelWarmupError::UnknownModel(model.clone()))
+            .ok_or_else(|| ModelWarmupError::UnknownModel(model.clone()))?;
+        self.retired
+            .insert(model.clone(), (record.generation + 1, record.attempts));
+        Ok(())
     }
 
     /// `Cold` or `Failed` -> `Warming`.
-    pub fn begin(&mut self, model: &ModelInstanceId) -> Result<(), ModelWarmupError> {
+    pub fn begin(&mut self, model: &ModelInstanceId) -> Result<WarmupAttempt, ModelWarmupError> {
         let now = self.clock.now_millis();
         let record = self.record_mut(model)?;
         match record.state {
@@ -174,7 +192,8 @@ impl<C: WarmupClock> ModelWarmupTracker<C> {
                 record.state = ModelWarmupState::Warming {
                     started_at_millis: now,
                 };
-                Ok(())
+                record.attempts += 1;
+                Ok(WarmupAttempt(record.attempts))
             }
             ref other => Err(invalid(model, other, "begin warmup")),
         }
@@ -182,10 +201,17 @@ impl<C: WarmupClock> ModelWarmupTracker<C> {
 
     /// `Warming` -> `Ready`. The warmup duration is the clock difference since
     /// [`Self::begin`].
-    pub fn complete(&mut self, model: &ModelInstanceId) -> Result<u64, ModelWarmupError> {
+    pub fn complete(
+        &mut self,
+        model: &ModelInstanceId,
+        attempt: WarmupAttempt,
+    ) -> Result<u64, ModelWarmupError> {
         let now = self.clock.now_millis();
         let record = self.record_mut(model)?;
         match record.state {
+            ModelWarmupState::Warming { .. } if attempt.0 != record.attempts => {
+                Err(invalid(model, &record.state, "complete a stale warmup"))
+            }
             ModelWarmupState::Warming { started_at_millis } => {
                 let warmup_millis = now.saturating_sub(started_at_millis);
                 record.state = ModelWarmupState::Ready {
@@ -202,11 +228,15 @@ impl<C: WarmupClock> ModelWarmupTracker<C> {
     pub fn fail(
         &mut self,
         model: &ModelInstanceId,
+        attempt: WarmupAttempt,
         reason: impl Into<String>,
     ) -> Result<(), ModelWarmupError> {
         let now = self.clock.now_millis();
         let record = self.record_mut(model)?;
         match record.state {
+            ModelWarmupState::Warming { .. } if attempt.0 != record.attempts => {
+                Err(invalid(model, &record.state, "fail a stale warmup"))
+            }
             ModelWarmupState::Warming { .. } => {
                 record.state = ModelWarmupState::Failed {
                     reason: reason.into(),

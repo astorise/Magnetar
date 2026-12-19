@@ -206,6 +206,9 @@ impl<D: DraftDecoder> DraftModelSource<D> {
                 message: format!("row {position} fed while the draft KV holds {rows} rows"),
             });
         }
+        // Capacity is checked before the decoder writes its row, so a full
+        // ledger leaves the decoder and the ledger in agreement.
+        self.pool.check_append(&self.sequence, 1)?;
         let selection = self
             .decoder
             .decode_greedy(position, token)
