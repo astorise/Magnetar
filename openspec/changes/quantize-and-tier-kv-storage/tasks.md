@@ -44,3 +44,10 @@ Open, with reasons:
 - 4.x: requires real hardware, real checkpoints, licence/SBOM review and the campaigns; none is run here.
 
 Not done: the Qwen greedy-token equality after restore. The existing `export_session_state` / `import_session_state` path has no end-to-end greedy test to extend, and wiring the tier store to a live session was not feasible in this pass, so the restore is verified at the page-pool level only.
+
+Status of the offload pass (3.1, still unticked):
+
+- `magnetar-runtime/src/first_native_runtime/session_steps/offload.rs` (new, opt-in): `offload_step_session` exports a step session's committed KV through `step_export_state` and stores the envelope bytes as one checksummed entry in `KvTierStore` (`put_entry`). `restore_step_session` verifies the entry's checksum first, then calls `step_import_state`, and consumes the entry only on success. `RestoreChoice` defaults to `AlwaysRestore`; `CheaperOfRestoreAndReprefill` compares the declared restore and re-prefill units and returns `Reprefill` when re-prefill is cheaper.
+- `kv_tier_store.rs`: opaque entries (`put_entry`, `read_entry`, `discard_entry`, `compare_entry_cost`) bounded by the store's `max_transfer_bytes`.
+- Tests: `session_steps/tests/offload_tests.rs` (8 tests: greedy and seeded continuation after restore, corrupted entry refused, over-bound entry refused, default restore, cost-gated re-prefill and restore, consumption on restore).
+- Not ticked: the module is not wired into a scheduler, no live serving path calls it, and tiers are in-memory models with abstract costs. There is no measured prefetch, no real GPU, RAM or SSD transfer, and no completion-aware overlap with decode, so the spec's bounded, completion-aware transfer and measured prefetch are not met.

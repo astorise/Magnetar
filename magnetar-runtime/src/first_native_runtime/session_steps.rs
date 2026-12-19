@@ -35,6 +35,7 @@ use crate::speculative_generation::VerifyTarget;
 mod tests;
 
 mod lifecycle;
+mod offload;
 mod prefill;
 mod prefix;
 mod serving;

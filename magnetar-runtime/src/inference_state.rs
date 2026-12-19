@@ -906,6 +906,43 @@ pub fn check_token_identity(
     }
 }
 
+/// The token identity a caller supplies to the Runtime-level export and import:
+/// the prompt token ids and the committed token ids the state was produced
+/// under. Its digest is [`token_identity_digest`], the same digest the step
+/// session path writes and checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TokenIdentity<'a> {
+    pub prompt: &'a [TokenId],
+    pub committed: &'a [TokenId],
+}
+
+/// Verifies an envelope's token identity against the tokens a Runtime-level
+/// caller supplied, before anything is admitted or any single-use envelope is
+/// spent.
+///
+/// With `Some(tokens)` this is [`check_token_identity`]. With `None` the caller
+/// supplies no tokens, so an envelope that carries a digest cannot be verified
+/// and is refused as [`InferenceStateError::TokenIdentityMismatch`]; an
+/// envelope without a digest is handled as in [`check_token_identity`], so it
+/// is refused unless `accept_unidentified` is set.
+pub fn verify_token_identity(
+    envelope: &InferenceStateEnvelope,
+    tokens: Option<TokenIdentity<'_>>,
+    accept_unidentified: bool,
+) -> Result<(), InferenceStateError> {
+    match tokens {
+        Some(tokens) => check_token_identity(
+            envelope,
+            tokens.prompt,
+            tokens.committed,
+            accept_unidentified,
+        ),
+        None if envelope.token_digest.is_some() => Err(InferenceStateError::TokenIdentityMismatch),
+        None if accept_unidentified => Ok(()),
+        None => Err(InferenceStateError::TokenIdentityAbsent),
+    }
+}
+
 /// Captures a committed KV cache into an envelope.
 ///
 /// The identities come from the cache's own compatibility record

@@ -8,13 +8,19 @@ use super::super::production::*;
 use super::super::tests::*;
 use super::*;
 use crate::{
-    ModelInstanceId, ModelInstanceReadinessChecks, ModelInstanceWarmupPlan,
-    ModelInstanceWarmupPolicy,
+    AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, ModelInstanceId,
+    ModelInstanceReadinessChecks, ModelInstanceWarmupPlan, ModelInstanceWarmupPolicy,
 };
 
 const SCOPE: &str = "tenant-a";
 
 fn loaded_model() -> ProductionLoadedModel {
+    loaded_model_with(ProductionLoadOptions::default())
+}
+
+/// The Qwen fixture loaded with `options`. The default options are exactly
+/// [`loaded_model`]'s load.
+fn loaded_model_with(options: ProductionLoadOptions) -> ProductionLoadedModel {
     let (fixture, payload_source) = production_shaped_canonical_fixture();
     let component_trust = ComponentTrustStore::default()
         .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value);
@@ -25,14 +31,41 @@ fn loaded_model() -> ProductionLoadedModel {
     )
     .expect("registration succeeds")
     .digest;
-    ProductionLoadedModel::load_with_component(
+    ProductionLoadedModel::load_with_options(
         fixture.clone(),
         &payload_source,
         ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
         Arc::new(ReferenceCpuProvider::new()),
         Some(digest),
+        options,
     )
     .expect("production loading succeeds")
+}
+
+/// The KV compatibility a request for `tokens` builds, carrying `scope` as its
+/// model scope. Only the scope varies between two calls on one prompt.
+fn kv_compatibility_in_scope(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+    scope: Option<String>,
+) -> crate::KvCacheCompatibility {
+    let prepared = model
+        .prepare_generation(request(tokens, GenerationParameters::greedy(), 1), None)
+        .expect("prepares");
+    let generation = &prepared.generation_request;
+    let mut compatibility = crate::KvCacheCompatibility::new(
+        generation.model.clone(),
+        generation.tokenizer.tokenizer_id.clone(),
+    );
+    compatibility.model_scope = scope;
+    let _ = model.cleanup_failed_request(
+        &prepared.session,
+        Some(generation),
+        InferenceApiError::Unsupported {
+            reason: "test cleanup".into(),
+        },
+    );
+    compatibility
 }
 
 /// A second Model Instance of the same runtime, warmed to serving: the same
@@ -283,4 +316,147 @@ fn a_model_instance_that_is_not_serving_fails_the_scope_closed() {
         "the whole prompt prefills to the loop's tokens"
     );
     assert_eq!(model.prefix_reuse_hits(), 0);
+}
+
+#[test]
+fn load_leaves_warmup_tracking_off_unless_the_option_is_set() {
+    let model = loaded_model();
+    assert!(
+        model.runtime.model_instances().warmup_tracker().is_none(),
+        "the default load does not track warmup"
+    );
+}
+
+#[test]
+fn the_warmup_tracking_load_option_enables_tracking_and_the_loaded_instance_fails_closed() {
+    let mut model = loaded_model_with(ProductionLoadOptions {
+        warmup_tracking: true,
+    });
+    assert!(
+        model.runtime.model_instances().warmup_tracker().is_some(),
+        "the option enables tracking before the instance is created"
+    );
+    let instance = model.model_instance_id().clone();
+    assert!(
+        model
+            .runtime
+            .model_instances()
+            .serving_identity(&instance)
+            .is_err(),
+        "the production load marks the instance Ready outside the tracker, so it has no tracked identity"
+    );
+    model.set_model_bound_prefix_cache(Some(instance));
+    assert_eq!(
+        model.model_bound_prefix_scope().as_deref(),
+        Some(""),
+        "an opted-in scope with no tracked identity is empty, so it fails closed"
+    );
+}
+
+#[test]
+fn kv_scope_is_unset_by_default_and_matches_the_unscoped_compatibility() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let scope = model.model_bound_prefix_scope();
+    assert_eq!(scope, None);
+    let compatibility = kv_compatibility_in_scope(&mut model, &full, scope);
+    assert_eq!(compatibility.model_scope, None);
+    assert_eq!(compatibility.validate_reuse(&compatibility), Ok(()));
+}
+
+#[test]
+fn kv_from_two_model_scopes_never_reuse_each_other_and_the_same_scope_does() {
+    let mut model = loaded_model();
+    let first = model.model_instance_id().clone();
+    let second = second_serving_instance(&mut model);
+    let full = prompt_tokens(&mut model, "abcdefgh");
+
+    model.set_model_bound_prefix_cache(Some(first));
+    let first_scope = model.model_bound_prefix_scope();
+    let cached = kv_compatibility_in_scope(&mut model, &full, first_scope.clone());
+    let same_scope = kv_compatibility_in_scope(&mut model, &full, first_scope);
+
+    model.set_model_bound_prefix_cache(Some(second));
+    let second_scope = model.model_bound_prefix_scope();
+    let other_scope = kv_compatibility_in_scope(&mut model, &full, second_scope);
+    let unscoped = kv_compatibility_in_scope(&mut model, &full, None);
+
+    assert_eq!(cached.validate_reuse(&same_scope), Ok(()));
+    assert_eq!(
+        cached.validate_reuse(&other_scope),
+        Err(crate::KvCacheError::CacheModelMismatch),
+        "identical tokens under another instance's scope are refused"
+    );
+    assert_eq!(
+        cached.validate_reuse(&unscoped),
+        Err(crate::KvCacheError::CacheModelMismatch),
+        "a scoped cache is never reused unscoped"
+    );
+}
+
+#[test]
+fn a_non_serving_instance_scope_fails_kv_reuse_closed() {
+    let mut model = loaded_model();
+    let cold = second_instance(&mut model);
+    model.set_model_bound_prefix_cache(Some(cold));
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let scope = model.model_bound_prefix_scope();
+    assert_eq!(
+        scope.as_deref(),
+        Some(""),
+        "the scope of a non-serving instance is empty"
+    );
+    let empty = kv_compatibility_in_scope(&mut model, &full, scope);
+    assert_eq!(
+        empty.validate_reuse(&empty),
+        Err(crate::KvCacheError::CacheModelMismatch),
+        "an empty scope never matches, even against an identical compatibility"
+    );
+}
+
+#[test]
+fn an_adapter_activation_that_advances_the_serving_generation_refuses_prior_kv() {
+    let mut model = loaded_model_with(ProductionLoadOptions {
+        warmup_tracking: true,
+    });
+    // The loaded instance has no tracked identity, so the scope is taken from
+    // a second instance created and warmed through the tracker.
+    let serving = second_serving_instance(&mut model);
+    model.set_model_bound_prefix_cache(Some(serving.clone()));
+    let full = prompt_tokens(&mut model, "abcdefgh");
+
+    let before = model.model_bound_prefix_scope();
+    assert!(
+        before.as_deref().is_some_and(|scope| !scope.is_empty()),
+        "the tracked, serving instance has a non-empty scope"
+    );
+    let prior = kv_compatibility_in_scope(&mut model, &full, before.clone());
+    assert_eq!(prior.validate_reuse(&prior), Ok(()));
+
+    let adapter = AdapterSetId::from_adapters([AdapterArtifactId::new(
+        AdapterName::new("lora-a").expect("a valid adapter name"),
+        AdapterRevision::new("1").expect("a valid adapter revision"),
+        AdapterDigest::parse(format!("sha256:{}", "a".repeat(64))).expect("a valid digest"),
+    )]);
+    model
+        .runtime
+        .model_instances_mut()
+        .activate_adapters(&serving, adapter, "session:opaque", true)
+        .expect("the adapter set activates");
+
+    let after = model.model_bound_prefix_scope();
+    assert!(
+        after.as_deref().is_some_and(|scope| !scope.is_empty()),
+        "the instance still serves after the activation"
+    );
+    assert_ne!(
+        before, after,
+        "the activation advanced the serving generation"
+    );
+    let current = kv_compatibility_in_scope(&mut model, &full, after);
+    assert_eq!(
+        prior.validate_reuse(&current),
+        Err(crate::KvCacheError::CacheModelMismatch),
+        "KV computed before the activation is not reused after it"
+    );
 }
