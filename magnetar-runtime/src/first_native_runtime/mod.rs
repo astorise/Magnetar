@@ -105,6 +105,8 @@ mod prefill_observation;
 mod prepared_plans;
 mod production;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod production_config;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 mod production_encoder;
 mod recurrent_state;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -139,6 +141,10 @@ use kv_state::*;
 use magnetar_provider_api::KvStorePrecision;
 pub use prepared_plans::*;
 pub use production::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use production_config::production_runtime_config;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use production_config::set_production_runtime_config;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub use production_encoder::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]

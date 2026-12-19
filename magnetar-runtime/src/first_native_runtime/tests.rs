@@ -7707,3 +7707,120 @@ fn the_provider_minimum_share_and_the_declared_node_share_shape_the_production_q
         if derived == 0 { None } else { Some(derived) }
     );
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn declared_tuning_values_are_resolved_at_load_and_a_refused_one_stops_it() {
+    // govern-provider-tuning-and-host-memory, task 3.4 (design P8): the values a Provider
+    // declares are resolved at load, the configuration before the environment and the default,
+    // and a value the resolution refuses stops the load before the Provider gets any of them.
+    use crate::tests::{TestProvider, TestProviderExecutionApi};
+    use magnetar_provider_api::{
+        ProviderTuningDeclaration, ProviderTuningKind, ProviderTuningSource, ProviderTuningValue,
+    };
+
+    let ring = ProviderTuningDeclaration {
+        name: "expert_ring",
+        // Unset in every test process: the environment never decides here.
+        environment: Some("MAGNETAR_TEST_TUNING_RING_NEVER_SET"),
+        kind: ProviderTuningKind::Count {
+            unit: "buffers",
+            min: 16,
+            max: 4096,
+        },
+        default: Some(ProviderTuningValue::Integer(64)),
+    };
+    let provider_declaring = |declarations: Vec<ProviderTuningDeclaration>| {
+        let mut fake = TestProviderExecutionApi::new();
+        fake.tuning_declarations = declarations;
+        let execution = Arc::new(fake);
+        let as_dyn: Arc<dyn ProviderExecutionApi> = execution.clone();
+        let mut provider = TestProvider::new("cuda");
+        provider.execution_api = Some(as_dyn);
+        (provider, execution)
+    };
+    let runtime_with = |values: &[(&str, ProviderTuningValue)]| {
+        let mut config = RuntimeConfig::default();
+        if !values.is_empty() {
+            config.tuning.provider_values.insert(
+                "cuda".to_owned(),
+                values
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                    .collect(),
+            );
+        }
+        Runtime::builder().config(config).build().unwrap()
+    };
+
+    // Nothing configured: the default, with its source.
+    let (provider, execution) = provider_declaring(vec![ring.clone()]);
+    super::production::apply_production_tuning(&runtime_with(&[]), &provider).unwrap();
+    let tuning = execution
+        .tuning
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("handed over");
+    assert_eq!(tuning.integer("expert_ring"), Some(64));
+    assert_eq!(
+        tuning.source("expert_ring"),
+        Some(ProviderTuningSource::Default)
+    );
+
+    // A configured value comes first.
+    let (provider, execution) = provider_declaring(vec![ring.clone()]);
+    let runtime = runtime_with(&[("expert_ring", ProviderTuningValue::Integer(128))]);
+    super::production::apply_production_tuning(&runtime, &provider).unwrap();
+    let tuning = execution
+        .tuning
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("handed over");
+    assert_eq!(tuning.integer("expert_ring"), Some(128));
+    assert_eq!(
+        tuning.source("expert_ring"),
+        Some(ProviderTuningSource::Configuration)
+    );
+
+    // Out of its bounds, or a name the Provider does not declare: refused, naming the value and
+    // its source, and the Provider gets nothing.
+    for (values, expected) in [
+        (
+            vec![("expert_ring", ProviderTuningValue::Integer(8))],
+            "tuning value 'expert_ring' of provider 'cuda' from configuration: '8' is outside 16 \
+             to 4096 buffers",
+        ),
+        (
+            vec![("expert_rings", ProviderTuningValue::Integer(64))],
+            "tuning value 'expert_rings' of provider 'cuda' from configuration: '64' is not a \
+             value this Provider declares",
+        ),
+    ] {
+        let (provider, execution) = provider_declaring(vec![ring.clone()]);
+        let error = super::production::apply_production_tuning(&runtime_with(&values), &provider)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            InferenceApiError::ModelLoadingFailed {
+                reason: expected.to_owned()
+            }
+        );
+        assert!(execution.tuning.lock().unwrap().is_none());
+    }
+
+    // A Provider that declares nothing, with nothing configured for it, is not called.
+    let (provider, execution) = provider_declaring(Vec::new());
+    super::production::apply_production_tuning(&runtime_with(&[]), &provider).unwrap();
+    assert!(execution.tuning.lock().unwrap().is_none());
+
+    // A value configured for a Provider with no execution API is refused.
+    let provider = TestProvider::new("cuda");
+    let error = super::production::apply_production_tuning(
+        &runtime_with(&[("expert_ring", ProviderTuningValue::Integer(64))]),
+        &provider,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no execution API"), "{error}");
+}
