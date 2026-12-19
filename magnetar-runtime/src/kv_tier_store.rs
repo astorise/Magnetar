@@ -328,7 +328,7 @@ impl KvTierStore {
         page_size_tokens: u32,
     ) -> Result<(), KvTierError> {
         let spec = self.ready_tier(tier)?;
-        if self.copies.contains_key(id) {
+        if self.contains(id) {
             return Err(KvTierError::AlreadyStored(id.clone()));
         }
         if page_size_tokens == 0 {
@@ -559,7 +559,7 @@ impl KvTierStore {
         tier: KvTier,
     ) -> Result<OffloadReceipt, KvTierError> {
         self.ready_tier(tier)?;
-        if self.copies.contains_key(id) {
+        if self.contains(id) {
             return Err(KvTierError::AlreadyStored(id.clone()));
         }
         let fence = pool.begin_read(id)?;
