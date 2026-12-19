@@ -40,6 +40,7 @@ impl Runtime {
         &mut self,
         entry: &PrefixCacheEntryId,
     ) -> Result<MemoryAllocationId, PrefixCacheError> {
+        self.refresh_reported_pinned_bytes();
         self.prefix_caches.allocate_memory(entry, &mut self.memory)
     }
 

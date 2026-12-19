@@ -212,6 +212,8 @@ pub(crate) struct TestProviderExecutionApi {
     pub(crate) host_quota: Mutex<Option<magnetar_provider_api::HostMemoryQuota>>,
     /// Pinned host bytes this fake reports (task 2.4).
     pub(crate) reported_pinned_host_bytes: AtomicU64,
+    /// The minimum Device share this fake signals; `None` keeps the default.
+    pub(crate) min_device_share: Option<u64>,
 }
 
 impl TestProviderExecutionApi {
@@ -223,6 +225,7 @@ impl TestProviderExecutionApi {
             outputs: Mutex::new(Vec::new()),
             host_quota: Mutex::new(None),
             reported_pinned_host_bytes: AtomicU64::new(0),
+            min_device_share: None,
         }
     }
 
@@ -242,6 +245,10 @@ impl ProviderExecutionApi for TestProviderExecutionApi {
     }
     fn reported_pinned_host_bytes(&self) -> u64 {
         self.reported_pinned_host_bytes.load(Ordering::SeqCst)
+    }
+    fn min_device_host_memory_share_bytes(&self) -> u64 {
+        self.min_device_share
+            .unwrap_or(magnetar_provider_api::DEFAULT_MIN_DEVICE_SHARE_BYTES)
     }
     fn submit(
         &self,

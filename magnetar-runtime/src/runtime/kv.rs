@@ -151,6 +151,7 @@ impl Runtime {
         &mut self,
         cache: &KvCacheId,
     ) -> Result<MemoryAllocationId, KvCacheError> {
+        self.refresh_reported_pinned_bytes();
         self.kv_caches.allocate_memory(cache, &mut self.memory)
     }
 

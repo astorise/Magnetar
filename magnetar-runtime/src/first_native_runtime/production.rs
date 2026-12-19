@@ -1625,17 +1625,22 @@ pub(super) fn apply_production_host_memory_quota(
         .iter()
         .map(|device| device.id().clone())
         .collect();
+    let execution = provider.execution_api();
+    // The floor each share must reach is the Provider's own signal, one page
+    // by default (`min_device_host_memory_share_bytes`).
+    let minimum_share = execution
+        .as_ref()
+        .map_or(crate::tuning_policy::MIN_DEVICE_SHARE_BYTES, |execution| {
+            execution.min_device_host_memory_share_bytes()
+        });
+    let node_bound = production_node_pinned_bound(config)?;
     let quota = config
         .tuning
-        .host_memory_quota(
-            &metadata.name,
-            config.memory.max_pinned_host_bytes,
-            &devices,
-        )
+        .host_memory_quota_with_minimum(&metadata.name, node_bound, &devices, minimum_share)
         .map_err(|error| InferenceApiError::ModelLoadingFailed {
             reason: error.to_string(),
         })?;
-    let Some(execution) = provider.execution_api() else {
+    let Some(execution) = execution else {
         return Ok(());
     };
     execution.apply_host_memory_quota(&quota).map_err(|error| {
@@ -1643,6 +1648,25 @@ pub(super) fn apply_production_host_memory_quota(
             reason: error.to_string(),
         }
     })
+}
+
+/// The node bound the production quota is derived from. With no node share
+/// declared it is `RuntimeConfig::memory.max_pinned_host_bytes`, as before. With
+/// a share declared on the Runtime's tuning policy it is computed by
+/// [`crate::tuning_policy::node_pinned_host_bound`] from the real host files;
+/// no readable figure gives zero, which is unbounded.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn production_node_pinned_bound(config: &crate::RuntimeConfig) -> Result<u64, InferenceApiError> {
+    if config.tuning.host_memory.node_share_percent.is_none() {
+        return Ok(config.memory.max_pinned_host_bytes);
+    }
+    let bound = config
+        .tuning
+        .node_pinned_bound(&crate::tuning_policy::SystemHostMemoryFiles)
+        .map_err(|error| InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        })?;
+    Ok(bound.unwrap_or(0))
 }
 
 /// `enforce-local-multigpu-and-expert-placement` G05: when `provider`

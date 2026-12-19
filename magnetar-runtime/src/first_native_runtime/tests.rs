@@ -7606,3 +7606,104 @@ fn the_pinned_host_quota_reaches_the_provider_before_it_pins_and_a_bad_one_never
     let runtime = Runtime::builder().config(config(&[])).build().unwrap();
     super::production::apply_production_host_memory_quota(&runtime, &provider).unwrap();
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_provider_minimum_share_and_the_declared_node_share_shape_the_production_quota() {
+    // govern-provider-tuning-and-host-memory, tasks 2.2 and 1: the floor a
+    // share must reach is the Provider's signal (one page by default), and a
+    // declared node share derives the bound from the host, not from the
+    // container's `max_pinned_host_bytes`. A bad share is refused before the
+    // Provider receives any quota.
+    use crate::tests::{TestProvider, TestProviderExecutionApi};
+    use crate::tuning_policy::{MIN_DEVICE_SHARE_BYTES as PAGE, SystemHostMemoryFiles};
+    use magnetar_core::{DeviceDescriptor, DeviceId, DeviceMetadata, DeviceType};
+    use magnetar_provider_api::{HostMemoryQuota, ProviderExecutionApi};
+    // One page written as a literal, so that a changed default is caught.
+    const ONE_PAGE: u64 = 4096;
+    assert_eq!(PAGE, ONE_PAGE);
+
+    // Returns the outcome of the hand-off and the quota the Provider received.
+    let hand_off = |min_share: Option<u64>,
+                    device_shares: &[(&str, u64)],
+                    node_share: Option<u32>|
+     -> (Result<(), InferenceApiError>, Option<HostMemoryQuota>) {
+        let mut execution = TestProviderExecutionApi::new();
+        execution.min_device_share = min_share;
+        let execution = Arc::new(execution);
+        let as_dyn: Arc<dyn ProviderExecutionApi> = execution.clone();
+        let mut provider = TestProvider::new("cuda");
+        provider
+            .devices
+            .push(Arc::new(DeviceDescriptor::new(DeviceMetadata::new(
+                DeviceId::new("gpu0"),
+                "GPU",
+                DeviceType::Gpu,
+                "test",
+            ))));
+        provider.execution_api = Some(as_dyn);
+        let mut config = RuntimeConfig {
+            memory: MemoryManagerConfig {
+                max_pinned_host_bytes: 2 * PAGE,
+                ..MemoryManagerConfig::default()
+            },
+            ..RuntimeConfig::default()
+        };
+        config.tuning.host_memory.node_share_percent = node_share;
+        for (device, bytes) in device_shares {
+            config
+                .tuning
+                .host_memory
+                .device_shares
+                .insert(DeviceId::new(*device), *bytes);
+        }
+        let runtime = Runtime::builder().config(config).build().unwrap();
+        let result = super::production::apply_production_host_memory_quota(&runtime, &provider);
+        let handed = execution.host_quota.lock().unwrap().clone();
+        (result, handed)
+    };
+
+    // A Provider signalling a floor of two pages refuses a one-page share,
+    // naming the Device and the floor it signalled.
+    let (result, handed) = hand_off(Some(2 * ONE_PAGE), &[("gpu0", ONE_PAGE)], None);
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("gpu0") && message.contains(&(2 * ONE_PAGE).to_string()));
+    assert!(handed.is_none());
+
+    // A Provider signalling a half-page floor accepts a half-page share, which
+    // the one-page default would refuse.
+    let (result, handed) = hand_off(Some(ONE_PAGE / 2), &[("gpu0", ONE_PAGE / 2)], None);
+    result.unwrap();
+    assert_eq!(
+        handed.unwrap().share(&DeviceId::new("gpu0")),
+        Some(ONE_PAGE / 2)
+    );
+    let (result, handed) = hand_off(None, &[("gpu0", ONE_PAGE / 2)], None);
+    assert!(result.is_err() && handed.is_none());
+
+    // A declared node share of zero is refused before the Provider sees a quota.
+    let (result, handed) = hand_off(None, &[], Some(0));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("between 1 and 100")
+    );
+    assert!(handed.is_none());
+
+    // A declared node share derives the bound from the host files, and the
+    // quota handed over carries that bound rather than `max_pinned_host_bytes`.
+    let mut declared = RuntimeConfig::default();
+    declared.tuning.host_memory.node_share_percent = Some(100);
+    let derived = declared
+        .tuning
+        .node_pinned_bound(&SystemHostMemoryFiles)
+        .unwrap()
+        .unwrap_or(0);
+    let (result, handed) = hand_off(None, &[], Some(100));
+    result.unwrap();
+    assert_eq!(
+        handed.unwrap().bound(),
+        if derived == 0 { None } else { Some(derived) }
+    );
+}

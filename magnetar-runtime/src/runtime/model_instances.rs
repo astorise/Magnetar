@@ -44,6 +44,7 @@ impl Runtime {
         // it, and a second model-sized allocation is not required. A snapshot
         // whose reservation was already released (by an earlier instance
         // creation from the same context) covers nothing.
+        self.refresh_reported_pinned_bytes();
         let covered = loaded
             .allocation
             .as_ref()
