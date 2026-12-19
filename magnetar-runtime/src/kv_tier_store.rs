@@ -218,6 +218,22 @@ fn page_checksum(tokens: u32, row_width: u32, payload: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// An opaque entry: one page of bytes (an exported state envelope), checksummed
+/// as a whole.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TierEntry {
+    tier: KvTier,
+    payload: Vec<u8>,
+    checksum: [u8; 32],
+}
+
+fn entry_checksum(payload: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"kv-tier-entry\0");
+    hasher.update(payload);
+    hasher.finalize().into()
+}
+
 fn copy_bytes(tokens: u32, row_width: u32) -> Option<u64> {
     u64::from(tokens)
         .checked_mul(u64::from(row_width))?
@@ -231,6 +247,7 @@ pub struct KvTierStore {
     used: BTreeMap<KvTier, u64>,
     available: BTreeMap<KvTier, bool>,
     copies: BTreeMap<KvCacheId, TierCopy>,
+    entries: BTreeMap<KvCacheId, TierEntry>,
     max_transfer_bytes: u64,
     reprefill: ReprefillModel,
 }
@@ -259,6 +276,7 @@ impl KvTierStore {
             used,
             available,
             copies: BTreeMap::new(),
+            entries: BTreeMap::new(),
             max_transfer_bytes,
             reprefill,
         })
@@ -274,7 +292,7 @@ impl KvTierStore {
     }
 
     pub fn contains(&self, id: &KvCacheId) -> bool {
-        self.copies.contains_key(id)
+        self.copies.contains_key(id) || self.entries.contains_key(id)
     }
 
     /// Marks `tier` reachable or not. A restore from an unreachable tier fails.
@@ -421,6 +439,112 @@ impl KvTierStore {
     fn release_reservation(&mut self, tier: KvTier, bytes: u64) {
         if let Some(used) = self.used.get_mut(&tier) {
             *used = used.saturating_sub(bytes);
+        }
+    }
+
+    /// Stores `payload` as one opaque entry `id` in `tier`, reserving its bytes.
+    /// The entry is a single transfer: it is refused above the transfer bound
+    /// (`TransferTooLarge`) and when the tier cannot hold it, and nothing is
+    /// stored in either case. Returns the transfer cost in units.
+    pub fn put_entry(
+        &mut self,
+        id: &KvCacheId,
+        tier: KvTier,
+        payload: &[u8],
+    ) -> Result<u64, KvTierError> {
+        let spec = self.ready_tier(tier)?;
+        if self.contains(id) {
+            return Err(KvTierError::AlreadyStored(id.clone()));
+        }
+        let limit = self.max_transfer_bytes;
+        let requested = payload.len() as u64;
+        if requested > limit {
+            return Err(KvTierError::TransferTooLarge { limit, requested });
+        }
+        let used = self.used_bytes(tier);
+        let free = spec.capacity_bytes.saturating_sub(used);
+        if requested > free {
+            return Err(KvTierError::CapacityExceeded {
+                tier,
+                needed: requested,
+                free,
+            });
+        }
+        let units = spec
+            .transfer_units(requested)
+            .ok_or(KvTierError::Arithmetic)?;
+        self.used.insert(tier, used + requested);
+        self.entries.insert(
+            id.clone(),
+            TierEntry {
+                tier,
+                payload: payload.to_vec(),
+                checksum: entry_checksum(payload),
+            },
+        );
+        Ok(units)
+    }
+
+    /// Reads entry `id` after verifying its checksum. A corrupted entry is
+    /// refused with `Corrupted`. The read is non-destructive: the entry stays
+    /// stored either way.
+    pub fn read_entry(&self, id: &KvCacheId) -> Result<&[u8], KvTierError> {
+        let entry = self
+            .entries
+            .get(id)
+            .ok_or_else(|| KvTierError::NotStored(id.clone()))?;
+        self.ready_tier(entry.tier)?;
+        if entry_checksum(&entry.payload) != entry.checksum {
+            return Err(KvTierError::Corrupted { page: 0 });
+        }
+        Ok(&entry.payload)
+    }
+
+    /// Drops entry `id` and returns its reservation.
+    pub fn discard_entry(&mut self, id: &KvCacheId) -> Result<(), KvTierError> {
+        let entry = self
+            .entries
+            .remove(id)
+            .ok_or_else(|| KvTierError::NotStored(id.clone()))?;
+        self.release_reservation(entry.tier, entry.payload.len() as u64);
+        Ok(())
+    }
+
+    /// The declared cost of restoring entry `id` (its transfer) against
+    /// re-prefilling `tokens` tokens.
+    pub fn compare_entry_cost(
+        &self,
+        id: &KvCacheId,
+        tokens: u32,
+    ) -> Result<CostComparison, KvTierError> {
+        let entry = self
+            .entries
+            .get(id)
+            .ok_or_else(|| KvTierError::NotStored(id.clone()))?;
+        let spec = self
+            .specs
+            .get(&entry.tier)
+            .ok_or(KvTierError::UnknownTier(entry.tier))?;
+        Ok(CostComparison {
+            restore_units: spec
+                .transfer_units(entry.payload.len() as u64)
+                .ok_or(KvTierError::Arithmetic)?,
+            reprefill_units: self
+                .reprefill
+                .units_for(tokens)
+                .ok_or(KvTierError::Arithmetic)?,
+        })
+    }
+
+    /// Flips one bit of a stored entry, to model silent corruption in a tier.
+    #[cfg(test)]
+    pub(crate) fn tamper_entry_for_test(&mut self, id: &KvCacheId, byte: usize) {
+        if let Some(stored) = self
+            .entries
+            .get_mut(id)
+            .and_then(|entry| entry.payload.get_mut(byte))
+        {
+            *stored ^= 0x01;
         }
     }
 
