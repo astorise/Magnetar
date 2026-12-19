@@ -234,12 +234,15 @@ impl SpeculationController {
         settings
             .validate()
             .map_err(SpeculationControlError::Settings)?;
-        let mut controller = Self::new(
-            settings.max_draft_tokens,
-            settings.min_acceptance_rate,
-            ACCEPTANCE_WINDOW_STEPS as usize,
-        )?;
-        if !settings.applies_to(parameters) {
+        // Disabled settings are valid with any draft bound or threshold, so
+        // they build an inert controller from fixed defaults instead.
+        let (bound, minimum) = if settings.enabled {
+            (settings.max_draft_tokens, settings.min_acceptance_rate)
+        } else {
+            (1, 0.0)
+        };
+        let mut controller = Self::new(bound, minimum, ACCEPTANCE_WINDOW_STEPS as usize)?;
+        if !settings.enabled || !settings.applies_to(parameters) {
             controller.phase = SpeculationPhase::TargetOnly(FallbackReason::NotSpeculating);
         }
         Ok(controller)

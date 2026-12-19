@@ -247,3 +247,20 @@ fn invalid_enabled_settings_are_refused_before_any_controller_exists() {
         Err(SpeculationControlError::Settings(_))
     ));
 }
+
+#[test]
+fn disabled_settings_with_unused_values_still_build_a_target_only_controller() {
+    let settings = SpeculationSettings {
+        enabled: false,
+        max_draft_tokens: 0,
+        min_acceptance_rate: 7.0,
+        ..SpeculationSettings::default()
+    };
+    assert!(settings.validate().is_ok());
+    let controller = SpeculationController::for_request(&settings, &greedy()).unwrap();
+    assert_eq!(
+        controller.phase(),
+        SpeculationPhase::TargetOnly(FallbackReason::NotSpeculating)
+    );
+    assert_eq!(controller.draft_length(), 0);
+}
