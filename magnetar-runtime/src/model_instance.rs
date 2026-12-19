@@ -1848,6 +1848,11 @@ impl ModelInstanceManager {
         let report = self
             .instance_mut(id)?
             .activate_adapters(adapter_set, scope, merged);
+        // The adapter change alters the model's semantics: identities issued
+        // before it no longer scope new cache entries.
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.advance_generation(id);
+        }
         self.observe(
             ModelInstanceObservationKind::CacheInvalidation,
             Some(id.clone()),
@@ -1865,6 +1870,9 @@ impl ModelInstanceManager {
         let instance = self.instance_mut(id)?;
         instance.record_mutation(kind);
         let report = instance.invalidate_cache_dependencies();
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.advance_generation(id);
+        }
         self.observe(
             ModelInstanceObservationKind::CacheInvalidation,
             Some(id.clone()),

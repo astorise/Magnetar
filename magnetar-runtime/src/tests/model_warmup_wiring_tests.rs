@@ -323,3 +323,38 @@ fn rewarming_after_a_suspension_advances_the_generation() {
     assert!(!manager.warmup_tracker().unwrap().is_current(&before));
     assert!(manager.warmup_tracker().unwrap().is_current(&after));
 }
+
+#[test]
+fn an_in_place_semantic_mutation_retires_earlier_serving_identities_but_keeps_the_model_ready() {
+    let (mut manager, _clock) = tracked_manager();
+    let id = manager.create(model_instance_definition()).unwrap();
+    warm(&mut manager, &id).unwrap();
+    let before = manager.serving_identity(&id).unwrap();
+
+    manager
+        .invalidate_for_mutation(&id, ModelInstanceMutationKind::AdapterMerge)
+        .unwrap();
+    let after_mutation = manager.serving_identity(&id).unwrap();
+    assert_eq!(state_kind(&manager, &id), "ready");
+    assert!(!manager.warmup_tracker().unwrap().is_current(&before));
+    assert!(
+        manager
+            .warmup_tracker()
+            .unwrap()
+            .is_current(&after_mutation)
+    );
+    assert_ne!(before.cache_scope(), after_mutation.cache_scope());
+
+    manager
+        .activate_adapters(&id, AdapterSetId::empty(), "session:opaque", true)
+        .unwrap();
+    let after_adapters = manager.serving_identity(&id).unwrap();
+    assert!(
+        !manager
+            .warmup_tracker()
+            .unwrap()
+            .is_current(&after_mutation)
+    );
+    assert_ne!(after_mutation.cache_scope(), after_adapters.cache_scope());
+    assert_eq!(state_kind(&manager, &id), "ready");
+}

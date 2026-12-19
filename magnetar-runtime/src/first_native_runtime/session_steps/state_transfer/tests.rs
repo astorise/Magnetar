@@ -167,3 +167,12 @@ fn a_threaded_sampling_state_exports_as_its_stream_position() {
     let envelope = decode_envelope(&bytes, &limits()).unwrap();
     assert_eq!(envelope.rng_state, advanced.stream_position().to_le_bytes());
 }
+
+#[test]
+fn the_rng_conversion_is_reachable_through_the_public_first_native_runtime_path() {
+    // The path an outside caller uses: re-exported from `first_native_runtime`,
+    // not the private `state_transfer` module.
+    let converter: fn(&crate::SamplingRngState) -> crate::SamplingRngState =
+        crate::first_native_runtime::inspectable_rng;
+    let _ = converter;
+}

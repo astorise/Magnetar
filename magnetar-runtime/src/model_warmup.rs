@@ -314,6 +314,16 @@ impl<C: WarmupClock> ModelWarmupTracker<C> {
         Ok(record.generation)
     }
 
+    /// Advances the generation without changing the warmup state. Called when
+    /// the model's semantics change in place (adapter activation, a semantic
+    /// mutation): identities issued before it stop being current and new ones
+    /// scope fresh cache entries, while the loaded model stays `Ready`.
+    pub fn advance_generation(&mut self, model: &ModelInstanceId) -> Result<u64, ModelWarmupError> {
+        let record = self.record_mut(model)?;
+        record.generation += 1;
+        Ok(record.generation)
+    }
+
     /// Accepts serving only in `Ready`.
     pub fn require_ready(&self, model: &ModelInstanceId) -> Result<(), ModelWarmupError> {
         match self.state(model)? {
