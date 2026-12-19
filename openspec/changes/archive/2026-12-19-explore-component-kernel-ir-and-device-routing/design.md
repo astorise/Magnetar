@@ -80,6 +80,8 @@ Provisionally O3, because the Device's share of the step is already on par and o
 
 A candidate capability, `component-shipped-kernel-programs`, is created after the gate of the staging section and not before.
 
+Closed at the gate (2026-12-19, below): O1 is ruled out by D13, and O2 and O3 wait with track B. No capability is created.
+
 ### D5. The JIT and its cache
 
 - **Provider-side.** The Provider compiles, through `ProviderKernelCompilationApi` and a new `KernelSourceFormat` (principle 3). The Runtime verifies the program, keys the cache and decides eligibility.
@@ -139,8 +141,16 @@ Recorded on 2026-12-11 with the maintainer, answering open question 4 in part.
 - **Configuration.** Whether the lane exists, how many cores it may use, the largest share of a layer's misses it takes, and the accumulation mode of D7 (a declared tolerance or a fixed order) are settings. A feedback controller may move the share at run time inside the declared bound. An optimizer (D10) may propose values, never exceed the bound.
 - **The mechanism** (choosing the misses, sending them, adding the result into the Device's accumulation) lives with the Provider that owns the Device. **The expert kernels** come from the CPU Provider, whose AVX2 changes (`execute-quantized-weights-on-cpu`, `optimize-cpu-simd-and-locality`, `load-specialized-cpu-kernels`) have no task done, or, in track B, from the same program lowered to the CPU.
 - **Reserved cores.** The 3-CPU quota is shared with the Runtime's host threads and with the other loaded models, so the configuration reserves cores and the lane never takes more.
-- **Nothing ships before S1 and D7's choice.** If S1 finds fewer than about 10 % of a step's misses absorbable, there is no lane and no configuration for it. The default of the accumulation mode is still to be chosen before a lane ships.
+- **Nothing ships before S1 and D7's choice.** If S1 finds fewer than about 10 % of a step's misses absorbable, there is no lane and no configuration for it. The default of the accumulation mode is a fixed order, a declared tolerance being opt-in (owner decision F13, `docs/owner-decisions.md`, recorded on 2026-12-19).
 - **Where it is tracked.** Task 4.3 of `support-qwen38-flash-next` is attributed to `enforce-local-multigpu-and-expert-placement`. This change moves nothing.
+
+### D13. What a Component may ship for a kernel
+
+Recorded on 2026-12-19 under the owner's delegation, from `docs/owner-decisions.md` (D1) and the kernel sources of `define-kernel-artifact-sources`. It answers whether the Qwen Component could inject an optimized kernel binary.
+
+- **No native code on a Component's own signature.** A Component signed by its owner is not trusted to deliver native CUDA C or a compiled kernel (owner decision D1). This rules out O1 of D4 until a verifier has a track record.
+- **An optimized binary reaches a Provider as a kernel package, never through the Component.** The model WIT has no association between a Component and a kernel bundle: the Runtime resolves bundles from an independent catalog by policy. A bundle is trusted only when its key is in the operator's `trusted_publisher_keys`, a Component's own key gains nothing, and execution is denied by default for each Provider, format and publisher (`docs/architecture/kernel-artifact-sources.md`, lines 70 to 101; the "Suivi lot 0" answers to Q3 and Q4 of the accelerator packages RFC).
+- **The only kernel form a Component could ship itself is a closed program** behind the fail-closed, fuzzed verifier D1 requires, which is track B, and track B waits (gate below).
 
 ## Spikes
 
@@ -202,9 +212,7 @@ They run on measurement branches, one GPU job at a time, and their results are r
 - **What it is worth, from the recorded routing (`tools/expert_tier_coverage.py` on the 5,3 trace, GPU 0: 80 matrices missed a step, 6,454 distinct pairs of 15,360).** If every missed matrix of GPU 0 travelled the registered road the saving is at most 80 x (93 - 46) us = 3.8 ms a step (3.2 ms with the fit's 86 us a matrix), an upper bound. The share of the misses a registered range holds: 4 GiB 56 % (an oracle that picks the pairs that missed most in this trace, which the repeated questions favour) or 25 % (the first pairs of Strata's ranking); 6 GiB 75 % or 37 %; 8 GiB 93 % or 48 %; 10 GiB 100 % or 58 %. A 6 GiB range chosen by Strata's ranking is therefore worth about 1.2 to 1.4 ms, and 2.4 to 2.8 ms at best with an oracle ranking. GPU 1 gains nothing at the shares 5,3: it misses almost nothing, and its link is the limit.
 - **What the probe leaves open for S3.** The step's time (readout), the integration (the loader's mapping, who owns the registered ranges, how they count in the host budget of D9), the cost of registering a working set at start (0.05 to 0.6 s a GiB, by how warm the pages are), a range of the 12 GiB scale of round 32, and whether the kernel can reclaim a registered page under memory pressure (a pinned page is expected not to be, `memory.stat` does not show it as unevictable; no pressure was applied).
 
-Bounds together (task 2.4, not closed): S2's bound is 4 to 5 ms and S3's 3.2 to 3.8 ms, so the two upper bounds sum to 7 to 9 ms, at or just under Strata's 40.2 ms from the 47.2 ms modelled for the shares 5,3. What the recorded routing supports for S3 is 1 to 3 ms, and S2's gain is not measured. Closing the gap needs both to reach their bounds.
-
-S2 and S3 together are bounded by about 47 ms (D1 table). Beyond it only a CPU lane helps, which S1 decides.
+Bounds together (task 2.4, recorded on 2026-12-19). S2 was built and measured on two GPUs: the routed decode mode took the step from 47.5 ms (45 to 49, two runs without it) to 50.5 ms (47 to 54, run 49634836513), so it gives nothing at the shares 5,3 instead of the 4 to 5 ms of its bound. S3 is worth 1 to 3 ms a step by the recorded routing (1.2 to 1.4 ms with a 6 GiB range chosen by Strata's ranking, 2.4 to 2.8 ms with an oracle ranking, 3.8 ms if every miss of GPU 0 took it), and was not built. Together they leave the step at about 44.5 to 46.5 ms at best, against Strata's 40.2 ms: 4 to 6 ms (11 to 16 %) stay. S3 alone is 2 to 6 % of the step, under the 10 % gain owner decision A3 asks before a candidate is promoted, so it is not worth a default by itself. S1's step model puts a CPU lane built on our kernels at no gain at today's miss count. One run per arm on one pod; the readings are bounds, not a forecast.
 
 ## Staging
 
@@ -215,6 +223,16 @@ S2 and S3 together are bounded by about 47 ms (D1 table). Beyond it only a CPU l
 5. **Stage B2:** one model-specific operator moved into the Qwen Component, then the others one at a time, each against its oracle.
 
 The complete chain (IR, verifier, interpreter, lowering, cache, qualification, specifications) is several lots of the accelerator packages RFC. It is not estimated here.
+
+## Decision gate (2026-12-19)
+
+Passed under the owner's delegation, with `docs/owner-decisions.md` as the authority (F15, F16).
+
+- **Track B is not justified now.** By performance: the spikes show the gap is not in what a kernel program would express. S2 built Device routing, a slot table and a miss queue natively, without any language, and the mode is no faster on two GPUs; S3 is a copy-path change; S1 finds no gain for a lane at today's misses. By portability: no backend beyond the CPU reference and one consumer CUDA GPU is in the supported profile (owner decision A1), so a lowering has no second user to repay it (Risks, first item).
+- **What reopens it.** A backend that qualifies and needs the same model-specific kernels as CUDA, or a measured gap that track A and the native levers cannot close (F15).
+- **What the provisional choice of D4 became.** O3 was the right shape for what S2 needed, and S2 needed no program at all; O1 is ruled out by D13. No spec delta for an IR, a kernel program Capability or a `KernelSourceFormat` is written.
+- **Track A goes on independently** (F16): `govern-provider-tuning-and-host-memory` holds it. Its optimizer of declared values is a change of its own, outside `run-bounded-external-autotuning`, with no language model in it (F12, D10).
+- **The decode gap stays a native question**: fewer misses (a ranking built from Magnetar's own routing traces, owner decision G2), the hiding of what remains, and the node's second link (GPU 1 on PCIe x4). None of it needs track B.
 
 ## Boundaries with pending changes
 
@@ -243,10 +261,12 @@ Checked on 2026-12-11 by parsing the 35 pending changes' spec deltas and proposa
 
 ## Open Questions
 
-1. Is the first goal the portability and hygiene of B, or closing the gap to Strata with C? The order of the staging follows the answer.
-2. Must a shipped program be safe by construction, or is a Component signed by its owner trusted to ship CUDA C (O1)?
-3. How many backends beyond CUDA are expected soon (ROCm, Metal, WGPU)? They are what repays a lowering.
-4. For a CPU lane: a declared tolerance or a fixed accumulation order (D7)? D12 makes the mode a setting; the default is still to be chosen before a lane ships.
-5. Is the cache's policy declared by the Component with native code behind it, or entirely native?
+Answered on 2026-12-19 from `docs/owner-decisions.md`, the authority the owner set for the open questions of these designs.
+
+1. **First goal.** Track A first, independently of the gate; track B not now (F15, F16).
+2. **Trust.** Safe by construction, with a mandatory verifier that fails closed and is fuzzed; a Component signed by its owner is not trusted to ship CUDA C (D1). See D13.
+3. **Backends.** None beyond the CPU reference and one consumer CUDA GPU until its own repository qualifies against the same suites (A1).
+4. **CPU-lane correctness.** A fixed accumulation order by default, a declared tolerance opt-in (F13). D7 and D12 follow it.
+5. **Cache policy.** Native to the Runtime; a Component declares hints only and never carries native code behind the cache (F14).
 6. Resolved on 2026-12-11 (D9): the Runtime owns the host-memory budget and hands the Provider a quota.
-7. Which quota of `operate-budgeted-weight-residency` covers an expert tier and a miss queue (prefetch or a new one), and should `run-bounded-external-autotuning` cover policy parameters, with a language model as an optional proposer (D9, D10)?
+7. **Quotas and the optimizer.** An expert tier uses the shared prefetch quota of `operate-budgeted-weight-residency` (its D11), no new class (F11); the optimizer of policy values is its own change, outside `run-bounded-external-autotuning`, with no language model (F12).

@@ -1,6 +1,6 @@
 ## Context
 
-Stage A of [`explore-component-kernel-ir-and-device-routing`](../explore-component-kernel-ir-and-device-routing/design.md) (decisions D9 and D10, recorded on 2026-12-11 with the maintainer). It needs no spike and moves no performance number. It closes a safety gap that round 32 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md) hit, and it gives every later setting (tier size, reserve, layer split, CPU-lane share) one declared place.
+Stage A of [`explore-component-kernel-ir-and-device-routing`](../archive/2026-12-19-explore-component-kernel-ir-and-device-routing/design.md) (decisions D9 and D10, recorded on 2026-12-11 with the maintainer). It needs no spike and moves no performance number. It closes a safety gap that round 32 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md) hit, and it gives every later setting (tier size, reserve, layer split, CPU-lane share) one declared place.
 
 What the code does today (read on 2026-12-13, Provider checkout `6ab6604`, Magnetar `main` `f9331ede`):
 
@@ -17,9 +17,9 @@ What the code does today (read on 2026-12-13, Provider checkout `6ab6604`, Magne
 
 The Runtime's own `MAGNETAR_*` reads (13 distinct names in `magnetar-runtime`, test files and test hooks excluded, including `MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES`; `MAGNETAR_STEP_CAPTURE_TRACE` is also among the CUDA Provider's six diagnostics) are not migrated here. Task 1.3 inventories them to decide whether they belong to the same policy.
 
-## Inventory (task 1.3, in part)
+## Inventory (task 1.3)
 
-Read from the code on 2026-12-13, one row for each name; five rows were re-checked against the source (the cache reserves, the host tier's shift, the prefill buckets, the multi-capture switch). Classes of the 28 names the CUDA Provider reads: 4 sizes, 3 counts, 3 modes, 11 switches, 1 path (the seed) and 6 diagnostics. The 13 names of the Runtime: 4 sizes, 1 list (the prefill buckets), 4 modes, 2 switches, 1 path and 1 diagnostic shared with the Provider. The values that migrate first (task 3.4) are the sizes, then the counts:
+Read from the code on 2026-12-13, one row for each name; five rows were re-checked against the source (the cache reserves, the host tier's shift, the prefill buckets, the multi-capture switch). Classes of the names the CUDA Provider reads, corrected on 2026-12-19 from its source (the table of each name, its bounds and its decision is in `tuning-inventory.md`): 29 names, 2 sizes, 6 counts, 2 modes, 12 switches, 1 path (the seed) and 6 diagnostics. The first count (28, with 4 sizes) took into the Provider four of the Runtime's names in the table below. The 13 names of the Runtime: 4 sizes, 1 list (the prefill buckets), 4 modes, 2 switches, 1 path and 1 diagnostic shared with the Provider. The values that migrate first (task 3.4) are the sizes, then the counts:
 
 | Value | Type and unit | Default when unset | Programmatic override |
 | --- | --- | --- | --- |
@@ -35,7 +35,7 @@ Read from the code on 2026-12-13, one row for each name; five rows were re-check
 | `MAGNETAR_KV_EXACT_ROWS` | rows | 1024 | `KvPrecisions::with_exact_rows` |
 | `MAGNETAR_PREFILL_CHUNK` | tokens | 2048 | `set_prefill_chunk` |
 
-Whether `MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES` count host or Device bytes is not established; task 1.3 settles it before they join the quota.
+`MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES` bound Provider-resident tensors (the pooled KV stores, the recorded prefill intermediates): Device memory on CUDA, never page-locked, so neither joins the pinned quota (task 1.3).
 
 What the inventory shows, and what P4 has to settle:
 

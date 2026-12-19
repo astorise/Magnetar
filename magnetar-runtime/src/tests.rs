@@ -85,6 +85,7 @@ mod kv_format_planning_tests;
 mod kv_tier_store_tests;
 mod memory_quota_tests;
 mod model_loading_tests;
+mod multiplex_conformance_tests;
 mod providers_tests;
 mod scheduling_tests;
 mod tensors_tests;

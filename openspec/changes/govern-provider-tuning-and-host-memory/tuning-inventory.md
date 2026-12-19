@@ -73,20 +73,65 @@ Totals for this checkout: 16 names (`MAGNETAR_KV_PRECISION`, `_K` and `_V` are t
 13 move to the policy in a later step; 3 stay environment (`MAGNETAR_QWEN_COMPONENT_PATH`,
 `MAGNETAR_DISABLE_SPECULATION`, `MAGNETAR_STEP_CAPTURE_TRACE`, the last a diagnostic).
 
-### CUDA Provider (not in this checkout; from `design.md`, read on 2026-12-13)
+### CUDA Provider (read on 2026-12-19 in `astorise/Magnetar-provider-CUDA` at `4a6b05a`)
 
-The design records 28 distinct names in `providers/cuda`, test hooks excluded: 22 to tune
-(4 sizes, 3 counts, 3 modes, 11 switches, 1 path) and 6 diagnostics (`EXPERT_TRACE`,
-`HOST_TIMINGS`, `NODE_EVENTS`, `SYNC_NODES`, `TRACE_MEMORY`, `STEP_CAPTURE_TRACE`). The
-design's table of 11 values (cache bytes, host tier MiB, packed matmul rows, routed stuck
-seconds, ring, expert readers, prompt readers, KV pool, prefill replay, KV exact rows, prefill
-chunk) is the source of the sizes and counts; the remaining names must be listed row by row
-when the CUDA checkout is available. Task 1.3 stays open for that reason.
+Names found by `grep` of string literals and `*_ENV` constants in `providers/cuda/src`, test
+files excluded; `kernels.cu` and `tensor_kernels.cu` read no variable. 29 `MAGNETAR_*` names:
+23 to tune (2 sizes, 6 counts, 2 modes, 12 switches, 1 path) and 6 diagnostics. The design's
+earlier count (28 names, 4 sizes, 3 counts, 3 modes, 11 switches) took four Runtime names
+(`MAGNETAR_KV_POOL_BYTES`, `MAGNETAR_PREFILL_REPLAY_BYTES`, `MAGNETAR_KV_EXACT_ROWS`,
+`MAGNETAR_PREFILL_CHUNK`) into its table of sizes and missed one switch; the Provider reads none
+of the four. "Bounds as coded" is what the code accepts today: no value of this Provider is
+rejected, an unreadable one is the default without a message (P4 changes that, task 3.4).
+
+| Variable | Class | Type and unit | Default when unset | Bounds as coded | Memory it sizes | Decision (F10) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `MAGNETAR_CUDA_EXPERT_CACHE_BYTES` | size | bytes | free Device memory less a reserve: the arena's `max(total/8, 1 GiB)`, `max(total/5, 3 GiB)` once pressured; the cache's `max(total/10, 2 GiB)` | any `u64`, `0` accepted | Device: the arena (halved while it does not fit, to 256 MiB) and the cache | policy field `memory` |
+| `MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB` | size | MiB, shifted to bytes | 0, the tier off | any `u64`; cut to 60 % of the smaller of `MemTotal` and `memory.max`, shared by the Provider's Devices (P5) | pinned host: the tier | policy field `memory` |
+| `MAGNETAR_CUDA_EXPERT_RING` | count | staging buffers of the largest raw matrix | 64 | at least 16 (clamped), no upper bound | pinned host and Device: buffer size times count (96 MB each at 64 on the Qwen export) | policy field `memory` |
+| `MAGNETAR_CUDA_EXPERT_READERS` | count | threads | adaptive: 3, 8 after a slow wave | `0` means 16, no upper bound | none | policy field `performance` |
+| `MAGNETAR_CUDA_PROMPT_READERS` | count | threads | 16 | above 0 (0 is the default), capped by the reader pool | none | policy field `performance` |
+| `MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS` | count | rows | 64 | above 0 (0 is the default), no upper bound | none | policy field `performance` |
+| `MAGNETAR_CUDA_ROUTED_STUCK_SECONDS` | count (a duration) | seconds | 120 | above 0 (0 is the default); read on every call | none | policy field `performance` |
+| `MAGNETAR_CUDA_ROUTED_LOOKAHEAD` | count | layers | 6 | `0` is unbounded, no upper bound | none (bounds the launch queue) | policy field `performance` |
+| `MAGNETAR_CUDA_EXPERT_LOOKAHEAD` | mode | `always`, `adaptive`, `off` | `adaptive` | case-insensitive; other text is the default | none | policy field `performance` |
+| `MAGNETAR_CUDA_EXPERT_TENSOR_CORES` | mode | `0`, or a tile `1x1`, `1x2`, `2x2` | the tile chosen by launch size | exact text; other text is the default | none | policy field `performance` |
+| `MAGNETAR_CUDA_EXPERT_PRELOAD` | switch | on at `1` | off | any other text is off | none | policy field `performance` |
+| `MAGNETAR_CUDA_INT8_PROJECTIONS` | switch | on at `1` | off | as above; changes the numerics | none | policy field `performance` |
+| `MAGNETAR_CUDA_HITS_FIRST` | switch | on at `1` | off (measured not to pay on the runner) | as above | none | policy field `performance` |
+| `MAGNETAR_CUDA_ROUTED_DECODE` | switch | on at `1`, with `CUDA_MODULE_LOADING=EAGER` | off | as above | pinned host: one page of shared words a Device | policy field `performance` |
+| `MAGNETAR_CUDA_MULTI_CAPTURE` | switch | off at `0` | on | any other text is on | none | **stays environment** (kill switch) |
+| `MAGNETAR_CUDA_TENSOR_CORES` | switch | off at `0` | on | as above | none | **stays environment** (kill switch, same results) |
+| `MAGNETAR_CUDA_PACKED_WEIGHTS` | switch | off at `0` | on | as above | Device, in effect (weights arrive as f32), not sized by it | **stays environment** (kill switch) |
+| `MAGNETAR_CUDA_INT8_ACTIVATIONS` | switch | off at `0` | on | as above | a small int8 scratch | **stays environment** (kill switch, numerics) |
+| `MAGNETAR_CUDA_EXPERT_TABLES` | switch | off at `0` | on | as above | Device, in effect (whole experts staged) | **stays environment** (kill switch; revisit, it moves the memory profile) |
+| `MAGNETAR_CUDA_FUSED_GATED_RESIDUAL` | switch | off at `0` | on | as above | none | **stays environment** (comparison switch) |
+| `MAGNETAR_CUDA_PRECISE_PROJECTIONS` | switch | on at `1` | off | as above | none | **stays environment** (precision choice) |
+| `MAGNETAR_CUDA_HOST_FORMS` | switch | on at `1` | off | as above | none | **stays environment** (reference switch) |
+| `MAGNETAR_CUDA_EXPERT_SEED` | path | file | none | empty is none; an unreadable file is reported once and is none | none (chooses the experts preloaded) | **stays environment** (locates an artifact) |
+
+Diagnostics, which stay environment switches: `MAGNETAR_CUDA_EXPERT_TRACE` (a path),
+`MAGNETAR_CUDA_TRACE_MEMORY`, `MAGNETAR_CUDA_HOST_TIMINGS`, `MAGNETAR_CUDA_NODE_EVENTS`,
+`MAGNETAR_CUDA_SYNC_NODES` and `MAGNETAR_STEP_CAPTURE_TRACE` (shared with the Runtime).
+`CUDA_MODULE_LOADING` is the driver's own variable, which the routed mode only checks; it is not
+a tuning value.
+
+Totals: 14 of the 23 move to the policy in task 3.4 (2 sizes, 6 counts, 2 modes and 4 switches
+that set a performance mode); 9 stay environment, as kill switches, a precision choice, a
+reference switch and a path. This is the strict reading of F10 (a value that sets a memory or
+performance budget). Read as "every value but the diagnostics", all 23 would move.
+
+The Runtime's two sizes whose memory was open (`MAGNETAR_KV_POOL_BYTES`,
+`MAGNETAR_PREFILL_REPLAY_BYTES`) bound Provider-resident tensors: the pooled KV stores are the
+Device buffers a bucketed request writes into again (`kv_pool.rs`), and the replay bytes the
+recorded prefill intermediates (`engine/step_replay.rs`). They are Device memory on CUDA and the
+process's memory on the Reference CPU, never page-locked, so neither joins the pinned quota.
 
 ## Open decisions named by this inventory
 
 1. `MAGNETAR_DISABLE_SPECULATION`: kill switch (environment) or policy switch. Proposed:
    environment, pending the owner.
-2. Whether `MAGNETAR_KV_POOL_BYTES` and `MAGNETAR_PREFILL_REPLAY_BYTES` count Device bytes
-   (read here as Device) must be confirmed by a run before they join the Device share.
+2. Settled by reading the code (above): `MAGNETAR_KV_POOL_BYTES` and
+   `MAGNETAR_PREFILL_REPLAY_BYTES` bound Provider-resident tensors, never page-locked memory,
+   and stay out of the pinned quota.
 3. The unified `device_shares` of the policy and `MAGNETAR_LAYER_PLACEMENT_SHARES`.
