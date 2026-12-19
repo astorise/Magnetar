@@ -415,3 +415,45 @@ fn top_k_prefetch_ranks_only_past_steps() {
     // Steps 0 to 2 contain A twice, so A leads and step 3 is not consulted.
     assert_eq!(validated.top_k_before(3, 1), vec![key(0, 0)]);
 }
+
+#[test]
+fn a_transfer_accounting_overflow_leaves_the_cache_unchanged() {
+    let huge = 1u64 << 63;
+    let mut config = config(2, 1);
+    config.expert_bytes = vec![huge, huge];
+    config.budget_bytes = huge;
+    let mut cache = cache(config);
+
+    cache.step(&[key(0, 0)], &[]).expect("the first load fits");
+    let before = cache.clone();
+
+    // Loading the second expert evicts the first, inserts itself and only then
+    // overflows the transferred-byte counter; the refused step must undo that.
+    let error = cache
+        .step(&[key(0, 1)], &[])
+        .expect_err("the byte counter overflows");
+    assert_eq!(error, ExpertCacheError::Arithmetic);
+    assert_eq!(cache, before, "a refused step must change nothing");
+    assert!(cache.contains(key(0, 0)));
+    assert!(!cache.contains(key(0, 1)));
+}
+
+#[test]
+fn a_prefetch_admitted_this_step_is_not_evicted_by_a_later_one() {
+    let mut config = config(4, 4);
+    config.max_staged_bytes = EXPERT;
+    config.max_transfers_per_step = 3;
+    config.expert_slots_per_layer = 2;
+    let mut cache = cache(config);
+
+    // Ranked most to least likely: the first prefetch must survive the rest.
+    let report = cache
+        .step(&[key(0, 0)], &[key(0, 1), key(0, 2), key(0, 3)])
+        .expect("the step runs");
+    assert_eq!(report.prefetch_admitted, 1);
+    assert_eq!(report.prefetch_refused, 2);
+    assert_eq!(cache.is_staged(key(0, 1)), Some(true));
+    assert!(!cache.contains(key(0, 2)));
+    assert!(!cache.contains(key(0, 3)));
+    assert_eq!(cache.stats().misprefetches, 0);
+}

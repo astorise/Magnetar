@@ -512,6 +512,21 @@ impl ExpertCache {
         routing: &[ExpertKey],
         prefetch: &[ExpertKey],
     ) -> Result<StepReport, ExpertCacheError> {
+        // Transactional: any error, including a counter overflow raised after
+        // the commit began, restores the state the step started from.
+        let snapshot = self.clone();
+        let outcome = self.run_step(routing, prefetch);
+        if outcome.is_err() {
+            *self = snapshot;
+        }
+        outcome
+    }
+
+    fn run_step(
+        &mut self,
+        routing: &[ExpertKey],
+        prefetch: &[ExpertKey],
+    ) -> Result<StepReport, ExpertCacheError> {
         let now = self.step;
         let routed = validate_routing(
             self.config.shape,
@@ -646,8 +661,8 @@ impl ExpertCache {
     }
 
     /// Unprotected residents in displacement order. Pinned experts, experts
-    /// routed by the current step and experts inside their hold window are
-    /// never listed; `staged_only` restricts the list to prefetched experts.
+    /// routed by the current step, experts loaded during the current step and
+    /// experts inside their hold window are never listed; `staged_only` restricts the list to prefetched experts.
     fn victims(&self, now: u64, routed: &BTreeSet<ExpertKey>, staged_only: bool) -> Vec<ExpertKey> {
         let hold = self.config.min_hold_steps;
         let mut candidates: Vec<(ExpertKey, Entry)> = self
@@ -656,6 +671,7 @@ impl ExpertCache {
             .filter(|(key, entry)| {
                 !entry.pinned
                     && !routed.contains(key)
+                    && entry.loaded_step != now
                     && now.saturating_sub(entry.loaded_step) >= hold
                     && (!staged_only || entry.staged)
             })
