@@ -1610,6 +1610,56 @@ pub(super) fn layer_placement_bytes(
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+/// Resolves the tuning values `provider` declares (`govern-provider-tuning-and-host-memory`, P4
+/// and P8): the Runtime's configuration first, then each value's environment variable, then its
+/// default. A value the resolution refuses, or a configured value for a Provider with no
+/// execution API, stops the load with an error naming the value and its source; otherwise the
+/// Provider gets what was resolved before its quota and its first weight. A Provider that
+/// declares nothing, with nothing configured for it, is not called.
+pub(super) fn apply_production_tuning(
+    runtime: &Runtime,
+    provider: &dyn Provider,
+) -> Result<(), InferenceApiError> {
+    let name = provider.metadata().name.clone();
+    let configured = runtime
+        .runtime_config()
+        .tuning
+        .provider_values
+        .get(&name)
+        .cloned()
+        .unwrap_or_default();
+    let Some(execution) = provider.execution_api() else {
+        return match configured.keys().next() {
+            None => Ok(()),
+            Some(value) => Err(InferenceApiError::ModelLoadingFailed {
+                reason: format!(
+                    "tuning value '{value}' is configured for provider '{name}', which has no \
+                     execution API to take it"
+                ),
+            }),
+        };
+    };
+    let declarations = execution.tuning_declarations();
+    if declarations.is_empty() && configured.is_empty() {
+        return Ok(());
+    }
+    let tuning = magnetar_provider_api::ProviderTuning::resolve(
+        &name,
+        &declarations,
+        &configured,
+        &|variable| std::env::var(variable).ok(),
+    )
+    .map_err(|error| InferenceApiError::ModelLoadingFailed {
+        reason: error.to_string(),
+    })?;
+    execution
+        .apply_tuning(&tuning)
+        .map_err(|error| InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 /// Hands `provider` its pinned host memory quota, computed by the Runtime's
 /// tuning policy from the node bound and the Provider's Devices. With the
 /// default policy the quota is unbounded and a Provider that pins nothing
@@ -1864,6 +1914,7 @@ impl ProductionLoadedModel {
             apply_production_tensor_parallel(&*provider, &fixture, component_digest.as_ref())?;
         // The pinned host memory quota is handed over before any placement
         // or allocation (`govern-provider-tuning-and-host-memory`, F8).
+        apply_production_tuning(&runtime, &*provider)?;
         apply_production_host_memory_quota(&runtime, &*provider)?;
         if !tensor_parallel {
             apply_production_layer_placement(&*provider, &fixture.manifest)?;
