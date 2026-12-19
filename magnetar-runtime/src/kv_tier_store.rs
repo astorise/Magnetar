@@ -122,6 +122,11 @@ pub enum KvTierError {
     },
     /// The restore target id already exists in the pool.
     TargetExists(KvCacheId),
+    /// The destination pool stores rows of another width than the copy.
+    RowWidthMismatch {
+        stored: u32,
+        pool: u32,
+    },
     Pool(KvPagePoolError),
     Arithmetic,
 }
@@ -434,6 +439,19 @@ impl KvTierStore {
             return Err(KvTierError::AlreadyStored(id.clone()));
         }
         let fence = pool.begin_read(id)?;
+        // The transfer cost is validated before anything is committed or the
+        // source is released, so an arithmetic failure leaves the pool intact.
+        let cost = copy_bytes(fence.token_count(), pool.config().row_width)
+            .ok_or(KvTierError::Arithmetic)
+            .and_then(|bytes| {
+                self.ready_tier(tier)?
+                    .transfer_units(bytes)
+                    .ok_or(KvTierError::Arithmetic)
+            });
+        if let Err(error) = cost {
+            pool.complete_read(fence)?;
+            return Err(error);
+        }
         let copied = self.copy_out(pool, &fence, id, tier);
         // The pool's pages stay pinned until this completes; the sequence is
         // released only after the copy has been committed.
@@ -574,6 +592,12 @@ impl KvTierStore {
             .ok_or(KvTierError::UnknownTier(tier))?
             .transfer_units(bytes)
             .ok_or(KvTierError::Arithmetic)?;
+        if pool.config().row_width != copy.row_width {
+            return Err(KvTierError::RowWidthMismatch {
+                stored: copy.row_width,
+                pool: pool.config().row_width,
+            });
+        }
         bind_fresh(pool, &target, &rows)?;
         if let Some(copy) = self.copies.remove(id) {
             self.release_reservation(copy.tier, copy.reserved_bytes);

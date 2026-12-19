@@ -429,3 +429,46 @@ fn invalid_tier_configurations_are_refused() {
     );
     assert!(KvTierStore::new(&specs(), 0, ReprefillModel { units_per_token: 0 }).is_err());
 }
+
+#[test]
+fn a_restore_into_a_pool_of_another_row_width_is_refused_and_keeps_the_copy() {
+    let (_, mut tiers) = offloaded(KvTier::Ram);
+    let mut narrow = KvPagePool::new(KvPagePoolConfig {
+        page_size_tokens: PAGE_TOKENS,
+        page_count: 16,
+        row_width: 2,
+    })
+    .expect("pool configuration is valid");
+    let error = restore_refused(&mut tiers, &mut narrow, "t1").unwrap_err();
+    assert_eq!(
+        error,
+        KvTierError::RowWidthMismatch {
+            stored: ROW_WIDTH,
+            pool: 2,
+        }
+    );
+    assert!(narrow.token_count(&id("t1")).is_err());
+    let mut right = pool(16);
+    assert!(matches!(
+        restore_refused(&mut tiers, &mut right, "t1"),
+        Ok(RestoreOutcome::Restored(_))
+    ));
+}
+
+#[test]
+fn an_overflowing_transfer_cost_fails_the_offload_and_keeps_the_source() {
+    let mut pool = source_pool(16);
+    let mut tiers = KvTierStore::new(
+        &[spec(KvTier::Ram, 4096, 1, u64::MAX)],
+        256,
+        ReprefillModel { units_per_token: 1 },
+    )
+    .expect("valid configuration");
+    let error = tiers
+        .offload(&mut pool, &id("s1"), KvTier::Ram)
+        .unwrap_err();
+    assert_eq!(error, KvTierError::Arithmetic);
+    assert_eq!(pool.token_count(&id("s1")), Ok(SOURCE_TOKENS));
+    assert_eq!(tiers.used_bytes(KvTier::Ram), 0);
+    assert!(pool.begin_read(&id("s1")).is_ok());
+}
