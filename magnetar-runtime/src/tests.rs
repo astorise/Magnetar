@@ -79,6 +79,7 @@ use std::{
 
 mod artifacts_tests;
 mod inference_api_tests;
+mod instance_routing_tests;
 mod kernels_tests;
 mod kv_cache_tests;
 mod kv_format_planning_tests;

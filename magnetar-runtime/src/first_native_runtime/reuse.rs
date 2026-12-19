@@ -32,6 +32,8 @@ use crate::{AdapterSetId, FinishReason, PrefixCacheFingerprint};
 use std::ops::ControlFlow;
 
 #[cfg(test)]
+mod model_scope_tests;
+#[cfg(test)]
 mod speculation_controller_tests;
 #[cfg(test)]
 mod tests;
@@ -60,6 +62,10 @@ pub(crate) struct PrefixStore {
     hits: u64,
     misses: u64,
     false_matches: u64,
+    /// The Model Instance whose identity scopes this model's prefix keys, when
+    /// the caller opted in (`set_model_bound_prefix_cache`). `None`, the
+    /// default, keeps the unscoped keys that predate model scopes.
+    model_bound_instance: Option<ModelInstanceId>,
 }
 
 /// The sharing scope and adapter set a step-path request may reuse a
@@ -294,6 +300,24 @@ impl ProductionLoadedModel {
             session,
         });
         Ok(())
+    }
+
+    /// Opts this model's prefix keys into model-bound scoping. With `Some`, a
+    /// prefix is reused only under the same Model Instance identity, so two
+    /// instances never share prefix rows even for identical tokens, adapter
+    /// set and dtype. The scope is the instance's serving identity: its
+    /// generation is part of it when warmup tracking is on, so a reload or
+    /// invalidation makes older prefixes miss. An instance that is not serving
+    /// yields an empty scope, which fails closed. `None` (the default) restores
+    /// the unscoped keys. Registrations made under another setting never match,
+    /// so changing the setting is a safe miss.
+    pub fn set_model_bound_prefix_cache(&mut self, instance: Option<ModelInstanceId>) {
+        self.prefix_store.model_bound_instance = instance;
+    }
+
+    /// The Model Instance the prefix keys are bound to, when opted in.
+    pub(crate) fn model_bound_prefix_instance(&self) -> Option<&ModelInstanceId> {
+        self.prefix_store.model_bound_instance.as_ref()
     }
 
     /// Cancels every registered prefix, releasing its KV rows.

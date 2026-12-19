@@ -5,7 +5,8 @@ use super::super::super::tests::*;
 use super::super::*;
 use super::*;
 use crate::GenerationParameters;
-use crate::inference_state::decode_envelope;
+use crate::inference_state::{STATE_ENVELOPE_MAGIC, decode_envelope, token_identity_digest};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const PROMPT: &str = "abcdefgh";
@@ -99,6 +100,14 @@ fn export_at_a_committed_boundary_carries_the_committed_rows_and_the_model_ident
         model.fixture.manifest.id.digest.value
     );
     assert_eq!(envelope.rng_state, rng.expose().unwrap().to_vec());
+    // The token identity is the exporting session's prompt and committed ids.
+    assert_eq!(
+        envelope.token_digest,
+        Some(token_identity_digest(
+            &session.request.input_token_ids,
+            &tokens
+        ))
+    );
     assert_eq!(
         envelope.blobs.len(),
         2 * envelope.layout.layer_count as usize
@@ -180,6 +189,7 @@ fn destination() -> ImportDestination {
         now_millis: 0,
         max_committed_tokens: 4096,
         max_state_bytes: 1 << 30,
+        accept_unidentified_state: false,
     }
 }
 
@@ -425,13 +435,11 @@ fn a_restored_session_publishes_nothing_on_any_refusal() {
         assert_eq!(reserved, 0);
     }
 
-    // A committed history that does not match the snapshot's rows.
+    // A committed history that does not match the snapshot's token identity.
     let (error, reserved, _) = attempt(&mut model, &bytes, &destination(), &prefix[..2]);
     assert!(matches!(
         error,
-        Some(InferenceStateError::IncompatibleState {
-            field: "committed_tokens"
-        })
+        Some(InferenceStateError::TokenIdentityMismatch)
     ));
     assert_eq!(reserved, 0);
 
@@ -554,4 +562,199 @@ fn a_restored_state_carries_the_provider_of_the_sessions_decode_plan() {
         .expect("the restored state is published");
     assert_eq!(state.provider, restored.plans.decode.scope.provider);
     assert!(state.provider.is_some());
+}
+
+// ---- token identity on restore ------------------------------------------------
+
+/// A version 1 envelope: the same state with no token identity, in the bytes the
+/// previous codec wrote (no trailing token field, version 1 in the header).
+fn as_version_one(bytes: &[u8]) -> Vec<u8> {
+    const HEADER: usize = 20;
+    const CHECKSUM: usize = 32;
+    let mut envelope = decode_envelope(bytes, &limits()).expect("the export decodes");
+    envelope.token_digest = None;
+    let current = encode_envelope(&envelope, &limits()).expect("re-encodes");
+    let body = &current[HEADER..current.len() - CHECKSUM];
+    let body = &body[..body.len() - 1];
+    let mut out = Vec::new();
+    out.extend_from_slice(&STATE_ENVELOPE_MAGIC);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend_from_slice(body);
+    let digest = Sha256::digest(&out);
+    out.extend_from_slice(&digest);
+    out
+}
+
+/// A committed session's prompt and committed tokens, and its export.
+fn export_with_tokens(
+    model: &mut ProductionLoadedModel,
+    authorization_for: StateAuthorization,
+    count: usize,
+) -> (Vec<TokenId>, Vec<TokenId>, Vec<u8>) {
+    let mut source = begin(model, 16);
+    let prefix = committed_greedy_prefix(model, &mut source, count);
+    let prompt = source.request.input_token_ids.clone();
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    let bytes = model
+        .step_export_state(&source, &rng, authorization_for, &limits())
+        .expect("export at the boundary");
+    (prompt, prefix, bytes)
+}
+
+fn restore_with(
+    model: &mut ProductionLoadedModel,
+    store: &mut InferenceStateStore,
+    bytes: &[u8],
+    destination: &ImportDestination,
+    prompt: &str,
+    committed: &[TokenId],
+) -> Result<FirstNativeStepSession, InferenceStateError> {
+    model
+        .step_import_state(
+            store,
+            bytes,
+            &limits(),
+            destination,
+            PromptInput::PlainText(prompt.into()),
+            16,
+            committed,
+        )
+        .map(|(session, _)| session)
+}
+
+#[test]
+fn restore_refuses_a_different_prompt_and_publishes_nothing_then_accepts_the_right_one() {
+    let mut model = loaded_model();
+    let (prompt, prefix, bytes) =
+        export_with_tokens(&mut model, single_use_authorization("other-prompt"), 3);
+    // Same length as PROMPT, different ids: the token digest alone tells them apart.
+    let other = "hgfedcba";
+    let other_tokens = model
+        .begin_step_session(PromptInput::PlainText(other.into()), 16)
+        .expect("begins")
+        .request
+        .input_token_ids
+        .clone();
+    assert_eq!(other_tokens.len(), prompt.len());
+    assert_ne!(other_tokens, prompt);
+
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let refused = restore_with(
+        &mut model,
+        &mut store,
+        &bytes,
+        &destination(),
+        other,
+        &prefix,
+    );
+    assert!(matches!(
+        refused.err(),
+        Some(InferenceStateError::TokenIdentityMismatch)
+    ));
+    assert_eq!(store.reserved_bytes(), 0);
+    assert_eq!(store.consumed_envelope_count(), 0);
+
+    // The refusal did not spend the single-use envelope: the right prompt restores.
+    let restored = restore_with(
+        &mut model,
+        &mut store,
+        &bytes,
+        &destination(),
+        PROMPT,
+        &prefix,
+    )
+    .expect("the matching prompt restores");
+    assert_eq!(restored.committed_tokens(), prefix.as_slice());
+}
+
+#[test]
+fn restore_refuses_different_committed_tokens_of_the_same_length() {
+    let mut model = loaded_model();
+    let (_, prefix, bytes) = export_with_tokens(&mut model, authorization("other-commit"), 3);
+    let mut other = prefix.clone();
+    other[1] = other[1].wrapping_add(1);
+
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let refused = restore_with(
+        &mut model,
+        &mut store,
+        &bytes,
+        &destination(),
+        PROMPT,
+        &other,
+    );
+    assert!(matches!(
+        refused.err(),
+        Some(InferenceStateError::TokenIdentityMismatch)
+    ));
+    assert_eq!(store.reserved_bytes(), 0);
+}
+
+#[test]
+fn restore_refuses_truncated_and_extended_committed_tokens() {
+    let mut model = loaded_model();
+    let (_, prefix, bytes) = export_with_tokens(&mut model, authorization("truncated"), 3);
+    let mut extended = prefix.clone();
+    extended.push(1);
+    for committed in [&prefix[..2], extended.as_slice()] {
+        let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+        let refused = restore_with(
+            &mut model,
+            &mut store,
+            &bytes,
+            &destination(),
+            PROMPT,
+            committed,
+        );
+        assert!(matches!(
+            refused.err(),
+            Some(InferenceStateError::TokenIdentityMismatch)
+        ));
+        assert_eq!(store.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn an_old_format_envelope_is_refused_without_opt_in_and_restores_with_it() {
+    let mut model = loaded_model();
+    let (_, prefix, bytes) = export_with_tokens(&mut model, authorization("old-format"), 3);
+    let old = as_version_one(&bytes);
+    assert_eq!(decode_envelope(&old, &limits()).unwrap().token_digest, None);
+
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let refused = restore_with(
+        &mut model,
+        &mut store,
+        &old,
+        &destination(),
+        PROMPT,
+        &prefix,
+    );
+    assert!(matches!(
+        refused.err(),
+        Some(InferenceStateError::TokenIdentityAbsent)
+    ));
+    assert_eq!(store.reserved_bytes(), 0);
+
+    let mut opted_in = destination();
+    opted_in.accept_unidentified_state = true;
+    let mut source = begin(&mut model, 16);
+    let source_prefix = committed_greedy_prefix(&mut model, &mut source, 3);
+    assert_eq!(source_prefix, prefix);
+    let uninterrupted = continue_greedy(&mut model, &mut source, 5);
+
+    let (mut restored, _) = model
+        .step_import_state(
+            &mut store,
+            &old,
+            &limits(),
+            &opted_in,
+            PromptInput::PlainText(PROMPT.into()),
+            16,
+            &prefix,
+        )
+        .expect("the opted-in destination restores the old envelope");
+    assert_eq!(continue_greedy(&mut model, &mut restored, 5), uninterrupted);
 }

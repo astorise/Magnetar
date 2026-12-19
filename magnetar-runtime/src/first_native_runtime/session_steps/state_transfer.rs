@@ -26,7 +26,8 @@ use crate::generation::sampling_request_for_parameters;
 use crate::inference_state::{
     ImportDestination, ImportExpectation, InferenceStateEnvelope, InferenceStateError,
     InferenceStateStore, StateAuthorization, StateBlobKind, StateCodecLimits, capture_kv_state,
-    decode_envelope, encode_envelope, identity_from_cache, state_layout_of,
+    check_token_identity, decode_envelope, encode_envelope, identity_from_cache, state_layout_of,
+    token_identity_digest,
 };
 use crate::sampling::SamplingPolicy;
 use crate::tensor::HostTensor;
@@ -154,7 +155,13 @@ impl ProductionLoadedModel {
             }
         })?;
         let view = artifact_view(cache, &self.fixture.manifest.id);
-        let envelope = capture_kv_state(provider.as_ref(), &view, rng, authorization, limits)?;
+        let mut envelope = capture_kv_state(provider.as_ref(), &view, rng, authorization, limits)?;
+        // The token identity: the prompt this session was begun with and every
+        // token committed since, so a restore must supply exactly these.
+        envelope.token_digest = Some(token_identity_digest(
+            &session.request.input_token_ids,
+            &session.committed,
+        ));
         encode_envelope(&envelope, limits)
     }
 }
@@ -231,10 +238,12 @@ impl ProductionLoadedModel {
     /// session, positioned at the snapshot's committed token boundary.
     ///
     /// `committed_tokens` are the tokens the snapshot was taken at, in generation
-    /// order. The envelope carries no token history, so the caller supplies them.
-    /// `prompt` and `max_new_tokens` must be those of the exporting session. The
-    /// engine's decode step compares the session's tokens with the restored
-    /// history, so a mismatch fails at the first decode rather than silently.
+    /// order, and `prompt` the prompt of the exporting session. The envelope
+    /// carries only a digest of those ids (its token identity), so the restore
+    /// recomputes the digest from the caller's tokens and refuses a mismatch
+    /// before anything is admitted. An envelope without a token identity (a
+    /// version 1 envelope) is refused unless `destination.accept_unidentified_state`
+    /// is set. `max_new_tokens` must be that of the exporting session.
     ///
     /// The envelope is admitted through `store`, which owns the single-use
     /// replay ledger; the caller keeps that store and releases a restored session
@@ -243,10 +252,12 @@ impl ProductionLoadedModel {
     ///
     /// Fail closed. Refused, with nothing left published: a stream position that
     /// is not 8 bytes (an opaque RNG state), a snapshot that does not start at
-    /// position zero, an empty or mismatched committed history, a copy-based
-    /// engine, a store too small for the snapshot, and any admission refusal
-    /// (identity, tenant, source, destination, expiry, replay, quota, corruption).
-    /// A refusal after admission consumes a single-use envelope.
+    /// position zero, a token identity mismatch or absence, an empty or
+    /// mismatched committed history, a copy-based engine, a store too small for
+    /// the snapshot, and any admission refusal (identity, tenant, source,
+    /// destination, expiry, replay, quota, corruption). The token identity is
+    /// checked before admission, so that refusal leaves a single-use envelope
+    /// unconsumed. A refusal after admission consumes a single-use envelope.
     #[allow(clippy::too_many_arguments)]
     pub fn step_import_state(
         &mut self,
@@ -313,6 +324,15 @@ impl ProductionLoadedModel {
         envelope: &InferenceStateEnvelope,
         committed_tokens: &[TokenId],
     ) -> Result<(), InferenceStateError> {
+        // Before anything else: the snapshot must have been taken under exactly
+        // these prompt and committed tokens. Checked before admission, so a
+        // refusal publishes nothing and does not consume a single-use envelope.
+        check_token_identity(
+            envelope,
+            &session.request.input_token_ids,
+            committed_tokens,
+            destination.accept_unidentified_state,
+        )?;
         // The KV rows after `n` committed tokens are the prompt plus `n - 1`: the
         // last committed token's row is written by the decode step that feeds it.
         let rows = session.prompt_token_count() + committed_tokens.len() as u64 - 1;

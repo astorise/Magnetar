@@ -119,6 +119,7 @@ fn destination(tenant: &str) -> ImportDestination {
         now_millis: 0,
         max_committed_tokens: 8,
         max_state_bytes: 1 << 20,
+        accept_unidentified_state: false,
     }
 }
 

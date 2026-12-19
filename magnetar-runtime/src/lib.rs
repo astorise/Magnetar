@@ -40,6 +40,7 @@ pub use magnetar_graph::graph_fusion;
 pub use magnetar_graph::graph_passes;
 pub mod inference_api;
 pub mod inference_state;
+pub mod instance_routing;
 pub use magnetar_kernel::kernel;
 pub use magnetar_kernel::kernel_artifact;
 pub use magnetar_kernel::kernel_artifact_ingestion;
