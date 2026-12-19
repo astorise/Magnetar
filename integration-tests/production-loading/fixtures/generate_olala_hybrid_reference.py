@@ -2,7 +2,8 @@
 
 Usage: python generate_olala_hybrid_reference.py MODELING.py OUTPUT.json
 The weights are synthetic. The upstream block, mixers, expert and geodesic
-methods are executed with a small cache adapter; this is not a checkpoint test.
+methods are executed with a small cache adapter. Rebuild the tiny synthetic
+checkpoint with --write-checkpoint MODELING.py before updating its oracle.
 """
 
 from __future__ import annotations
@@ -18,9 +19,11 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 from torch import nn
+from safetensors.torch import load_file, save_file
 
 
 ROOT = Path(__file__).resolve().parents[3]
+CHECKPOINT = ROOT / "magnetar-runtime/fixtures/olala-tiny.safetensors"
 SOURCE_HASH = "357c01b34490ee8650a42a8acdd38bc186bd35863edbbeb4e2bf0746e9b31bcf"
 
 
@@ -156,20 +159,8 @@ def main(source, destination):
                 hidden = block_forward(block, hidden, position_ids=positions, cache_params=cache)
             return head(hidden).squeeze(0)
 
-        full_cache = Cache()
-        full = run(ids, 0, full_cache)
-        full_state = states(full_cache)
-        cache = Cache()
-        prefix = run(ids[:, :3], 0, cache)
-        prefix_state = states(cache)
-        steps = []
-        for index in range(3, ids.shape[1]):
-            output = run(ids[:, index:index + 1], index, cache)
-            steps.append({"logits": tensor(output), **states(cache)})
-        joined = torch.cat([prefix] + [torch.tensor(step["logits"]["data"]).reshape(1, -1) for step in steps])
-        if not torch.allclose(joined, full, atol=3e-5, rtol=2e-5):
-            raise AssertionError(f"upstream prefill/decode disagree: {(joined - full).abs().max().item()}")
-
+        # These must all be writable views of the upstream parameters. In
+        # particular, view() fails instead of silently copying packed experts.
         p = dict(mixer.named_parameters())
         weights = {
             "token_embedding": embedding.weight, "lm_head": head.weight.T,
@@ -198,19 +189,47 @@ def main(source, destination):
             prefix_name = f"layers.{layer}."
             weights[prefix_name + "mixer_proj"] = mixer_proj[layer].weight.T
             for part, name in enumerate(("mixer", "mlp")):
-                weights[prefix_name + f"geodesic_{name}.scale"] = geodesic[layer][part].scale.reshape(1)
-                weights[prefix_name + f"geodesic_{name}.bias"] = geodesic[layer][part].bias.reshape(1)
+                weights[prefix_name + f"geodesic_{name}.scale"] = geodesic[layer][part].scale.view(1)
+                weights[prefix_name + f"geodesic_{name}.bias"] = geodesic[layer][part].bias.view(1)
             model = moe[layer]
             weights.update({
                 prefix_name + "moe.router": model.moe_gate.weight.T,
                 prefix_name + "moe.routed_down": model.down_proj.weight.T,
-                prefix_name + "moe.experts_in": model.experts.experts.weight.permute(2, 0, 1).reshape(3, -1),
-                prefix_name + "moe.experts_out": model.experts.output_experts.weight.permute(2, 0, 1).reshape(4, -1),
+                prefix_name + "moe.experts_in": model.experts.experts.weight.permute(2, 0, 1).view(3, -1),
+                prefix_name + "moe.experts_out": model.experts.output_experts.weight.permute(2, 0, 1).view(4, -1),
                 prefix_name + "moe.selection_bias": model.expert_bias,
                 prefix_name + "moe.routed_up": model.up_proj.weight.T,
                 prefix_name + "moe.shared.in": model.shared_experts.fc_1.weight.T,
                 prefix_name + "moe.shared.out": model.shared_experts.fc_2.weight.T,
             })
+
+        if destination is None:
+            save_file({name: value.contiguous() for name, value in weights.items()}, str(CHECKPOINT))
+            print(CHECKPOINT)
+            return
+        checkpoint = load_file(str(CHECKPOINT), device="cpu")
+        if checkpoint.keys() != weights.keys():
+            raise ValueError("unexpected Olala checkpoint inventory")
+        for name, target in weights.items():
+            stored = checkpoint[name]
+            if stored.dtype != torch.float32 or not torch.equal(stored, target):
+                raise ValueError(f"checkpoint differs from seeded upstream weight: {name}")
+            target.copy_(stored)
+
+        full_cache = Cache()
+        full = run(ids, 0, full_cache)
+        full_state = states(full_cache)
+        cache = Cache()
+        prefix = run(ids[:, :3], 0, cache)
+        prefix_state = states(cache)
+        steps = []
+        for index in range(3, ids.shape[1]):
+            output = run(ids[:, index:index + 1], index, cache)
+            steps.append({"logits": tensor(output), **states(cache)})
+        joined = torch.cat([prefix] + [torch.tensor(step["logits"]["data"]).reshape(1, -1) for step in steps])
+        if not torch.allclose(joined, full, atol=3e-5, rtol=2e-5):
+            raise AssertionError(f"upstream prefill/decode disagree: {(joined - full).abs().max().item()}")
+
         fixture = {"ids": ids.reshape(-1).tolist(), "weights": {name: tensor(value) for name, value in weights.items()},
                    "full": tensor(full), "full_state": full_state, "prefix": tensor(prefix),
                    "prefix_state": prefix_state, "steps": steps}
@@ -221,4 +240,7 @@ def main(source, destination):
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         raise ValueError("expected MODELING.py OUTPUT.json")
-    main(sys.argv[1], sys.argv[2])
+    if sys.argv[1] == "--write-checkpoint":
+        main(sys.argv[2], None)
+    else:
+        main(sys.argv[1], sys.argv[2])

@@ -555,9 +555,103 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         )
         .is_err()
     );
-    for (start, end) in [(0, 1), (1, 2)] {
-        build_history(2, 3, Some((start, end))).unwrap();
+    // Run each span as two independently prepared graphs in one CPU
+    // session. Only the hidden rows cross the boundary. Publish the Mamba
+    // and token-shift slots together with attention history after layer 1.
+    let cache = new_cache(&mut execution_runtime, "olala-hybrid-segments");
+    let mut segment_history = None;
+    for (start, end, expected) in [
+        (0, 3, &reference.prefix_state),
+        (3, 5, &reference.steps[1]),
+        // Continuations retain the unwrapped angle. A single full prefill
+        // instead wraps its final angle modulo 2*pi.
+        (5, 7, &reference.steps[3]),
+    ] {
+        let tokens = (end - start) as u64;
+        let mut hidden = None;
+        for layer in 0..2 {
+            let graph = build_history(tokens, start as u64, Some((layer, layer + 1))).unwrap();
+            let mut segment_plan = prepare_first_native_plan_for_graph(
+                &execution_runtime,
+                &graph,
+                &instance,
+                revision,
+                tokens,
+                PreparedExecutionPlanGeneration::new(10 + start as u64 + u64::from(layer)),
+                &provider,
+            )
+            .unwrap();
+            // The second segment must check the actual hidden row count,
+            // not the one-token fallback used for graphs without a sequence.
+            segment_plan.add_guard(PlanGuard::SequenceRange {
+                min: tokens,
+                max: tokens,
+            });
+            let mut inputs = bindings(&reference.ids[start..end]);
+            inputs.retain(|id, _| graph.edges.contains_key(id));
+            if let Some(rows) = hidden.take() {
+                inputs.insert(TensorEdgeId::new("input.hidden_states_in"), rows);
+            }
+            let (_, mut outputs, pending, _) = execute_first_native_graph_materializing(
+                &mut execution_runtime,
+                &execution_fixture,
+                &instance,
+                &cache,
+                &graph,
+                &mut segment_plan,
+                inputs,
+                segment_history.as_ref(),
+                Some(start as u64),
+                &mut Vec::new(),
+                MaterializedEdges::All,
+                None,
+                None,
+            )
+            .unwrap();
+            let states = graph.recurrent_state_bindings().unwrap();
+            assert_eq!(states.len(), if layer == 0 { 4 } else { 2 });
+            for state in states {
+                assert_eq!(state.layout.layer, layer);
+                let mixer = if layer == 0 { "mamba" } else { "attention" };
+                let name = format!("{mixer}.{}", state.layout.slot);
+                let actual = &outputs[&state.output_edge];
+                assert_eq!(actual.shape, expected[&name].shape, "{name}");
+                close(&actual.data, &expected[&name].data, &name);
+            }
+            let result = outputs.remove(&TensorEdgeId::new("logits")).unwrap();
+            if layer == 0 {
+                assert!(pending.is_empty());
+                assert_eq!(result.shape, [tokens, 4]);
+                let staged = execution_runtime.kv_cache(&cache).unwrap();
+                assert_eq!(staged.pending_recurrent_resources.len(), 4);
+                assert_eq!(
+                    staged.recurrent_resources.len(),
+                    if start == 0 { 0 } else { 6 }
+                );
+                hidden = Some(result);
+            } else {
+                assert_eq!(result.shape, [tokens, 11]);
+                close(
+                    &result.data,
+                    &reference.full.data[start * 11..end * 11],
+                    "segment logits",
+                );
+                for (name, resource) in [
+                    ("attention.keys", &pending[&1].k),
+                    ("attention.values", &pending[&1].v),
+                ] {
+                    let actual = executor.read_tensor(resource).unwrap();
+                    assert_eq!(actual.shape, expected[name].shape, "{name}");
+                    close(&actual.data, &expected[name].data, name);
+                }
+                segment_history = Some(commit(&mut execution_runtime, &cache, &pending));
+                let committed = execution_runtime.kv_cache(&cache).unwrap();
+                assert!(committed.pending_recurrent_resources.is_empty());
+                assert_eq!(committed.recurrent_resources.len(), 6);
+            }
+        }
     }
+    execution_runtime.release_kv_cache(&cache).unwrap();
     let history_runtime = named_component_runtime(&digest).unwrap();
     let (baseline, _, _) = build_first_native_graphs_with_runtime(
         &history_runtime.manager,
@@ -848,9 +942,16 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     );
     execution_runtime.release_kv_cache(&cache).unwrap();
 
-    // Load the same synthetic f32 tensors through the production-shaped
-    // Model Artifact path, then compare the first generated logits to the
-    // independent full-prefill reference. This does not load a checkpoint.
+    // Load the tiny synthetic checkpoint through the Model Artifact path.
+    // The external format integration test verifies the exact canonical
+    // inventory and offsets. Keep the Runtime independent of format crates.
+    let checkpoint = include_bytes!("../../../fixtures/olala-tiny.safetensors");
+    assert_eq!(
+        ModelDigest::sha256(checkpoint).value,
+        "sha256:e8b420c973d1f143d8a85802c9df0725fb18ad349bee318fde4b814c0701575e"
+    );
+    let payload_start = 8 + u64::from_le_bytes(checkpoint[..8].try_into().unwrap()) as usize;
+    let payload_bytes = &checkpoint[payload_start..];
     let (mut production, _) = super::super::tests::production_shaped_canonical_fixture();
     production.config = first_native_model_config_from_architecture_config(
         &config,
@@ -865,7 +966,8 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         .weights
         .iter()
         .map(|(name, value)| {
-            let bytes: Vec<u8> = value.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let start = offset as usize;
+            let bytes = payload_bytes[start..start + 4 * value.data.len()].to_vec();
             let mut tensor = template.clone();
             tensor.name = name.clone();
             tensor.shape = value.shape.clone();
@@ -877,6 +979,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
             tensor
         })
         .collect();
+    assert_eq!(offset as usize, payload_bytes.len());
     let mut tokenizer = production.tokenizer.metadata().clone();
     tokenizer.vocabulary_size = 11;
     tokenizer.token_id_range = TokenIdRange::new(0, 10);
@@ -1062,6 +1165,28 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
     let disabled = generate(&mut model, &reference.ids, 1);
     assert_eq!(disabled.2, 1, "chunking can be disabled again");
     close(&disabled.1[0], &full.1[0], "production disabled chunking");
+
+    // Teacher-force the same tokens as the pinned upstream run. Comparing
+    // greedy decode to another Runtime run alone cannot detect shared drift.
+    // Cancel with an uncommitted last step and retry on the same loaded model.
+    assert_eq!(reference.steps.len(), reference.ids.len() - 3);
+    for _ in 0..2 {
+        let mut session = model
+            .begin_step_session(PromptInput::TokenIds(reference.ids[..3].to_vec()), 5)
+            .unwrap();
+        let prefix = model.step_prefill(&mut session).unwrap();
+        close(
+            &prefix,
+            &reference.prefix.data[2 * 11..],
+            "checkpoint prefix",
+        );
+        for (&token, expected) in reference.ids[3..].iter().zip(&reference.steps) {
+            model.step_commit(&mut session, token).unwrap();
+            let logits = model.step_decode(&mut session).unwrap();
+            close(&logits, &expected["logits"].data, "checkpoint decode");
+        }
+        model.step_cancel(&mut session).unwrap();
+    }
 
     // Exercise the same staged operation through the reusable attempt runner.
     let cache = new_cache(&mut execution_runtime, "olala-history-attempt");

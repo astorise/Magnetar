@@ -15,9 +15,16 @@ cached equivalence to the unmodified whole-model block.
 The real Wasmtime Component builds a four-block graph for these weights. The
 Reference CPU test compares full prefill, a shorter prefill followed by four
 cached steps, convolution and SSM states, attention K/V, and a new session
-after release. It also executes two prefill chunks and compares logits and
-both recurrent and attention states at each boundary with the upstream
-composition. It rejects unsupported position settings and missing weights.
+after release. While the first cache remains live at position seven, a second
+session independently prefills to position four and decodes to position five.
+After releasing the second session, the first continues from its original KV
+history to position eight and matches the upstream logits, recurrent states
+and attention K/V. The test checks the upstream singleton axes before
+comparing the corresponding CPU shapes. For example, each K/V tensor has
+shape `[1, 1, n, 5]` in PyTorch and `[n, 5]` in the Runtime. The test also
+executes two prefill chunks and compares logits and both recurrent and
+attention states at each boundary with the upstream composition. It rejects
+unsupported position settings and missing weights.
 The fixture does not contain checkpoint weights and does not qualify checkpoint
 loading, native BF16 arithmetic or GPU execution.
 
