@@ -375,6 +375,11 @@ pub struct KvCacheCompatibility {
     /// none; an absent set and the empty set are the same scope (see
     /// [`AdapterSetId::effective`]). Mirrors `PrefixCacheCompatibility::adapter`.
     pub adapter: Option<AdapterSetId>,
+    /// The model-instance identity scope the cached K/V were computed under
+    /// (`ModelBoundIdentity::cache_scope`). A cache computed under one scope is
+    /// never reused under another, nor under none. `None` is the unscoped
+    /// default. Mirrors `PrefixCacheCompatibility::model_scope`.
+    pub model_scope: Option<String>,
 }
 
 impl KvCacheCompatibility {
@@ -390,7 +395,14 @@ impl KvCacheCompatibility {
             attention_implementation: None,
             quantization_mode: None,
             adapter: None,
+            model_scope: None,
         }
+    }
+
+    /// Scopes the cache to the model-instance identity it was computed under.
+    pub fn with_model_scope(mut self, model_scope: impl Into<String>) -> Self {
+        self.model_scope = Some(model_scope.into());
+        self
     }
 
     pub fn with_prefix_fingerprint(mut self, fingerprint: PrefixFingerprint) -> Self {
@@ -415,6 +427,9 @@ impl KvCacheCompatibility {
             || self.tokenizer_vocabulary_size != requested.tokenizer_vocabulary_size
         {
             return Err(KvCacheError::CacheTokenizerMismatch);
+        }
+        if self.model_scope != requested.model_scope {
+            return Err(KvCacheError::CacheModelMismatch);
         }
         if self.prefix_fingerprint != requested.prefix_fingerprint {
             return Err(KvCacheError::CachePromptMismatch);
