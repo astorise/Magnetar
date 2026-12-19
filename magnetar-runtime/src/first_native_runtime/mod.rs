@@ -120,7 +120,9 @@ mod segments;
 mod session_steps;
 // The step API's types, nameable by callers that match its outcomes.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-pub use session_steps::{FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession};
+pub use session_steps::{
+    FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, inspectable_rng,
+};
 mod weights;
 
 pub use chat_session::*;

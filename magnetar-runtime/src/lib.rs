@@ -187,6 +187,9 @@ mod graph_fusion_runtime_tests;
 #[cfg(test)]
 mod kernel_registry_runtime_tests;
 #[cfg(test)]
+#[path = "tests/model_warmup_wiring_tests.rs"]
+mod model_warmup_wiring_tests;
+#[cfg(test)]
 mod qwen4_exp_semantics_tests;
 #[cfg(test)]
 mod speculation_control_tests;

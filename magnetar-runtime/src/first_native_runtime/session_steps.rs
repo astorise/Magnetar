@@ -38,6 +38,8 @@ mod lifecycle;
 mod prefill;
 mod prefix;
 mod serving;
+mod state_transfer;
+pub use state_transfer::inspectable_rng;
 mod verify;
 
 pub(super) use self::verify::*;
