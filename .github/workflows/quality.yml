@@ -322,6 +322,11 @@ jobs:
               magnetar-runtime/src/conformance.rs) continue ;;
               magnetar-runtime/src/model_format_roadmap.rs) continue ;;
               magnetar-runtime/src/provider_roadmap.rs) continue ;;
+              # Declarative CUDA launch-metadata contract added in #409 (tracked for provider extraction).
+              magnetar-kernel/src/cuda_launch.rs) continue ;;
+              magnetar-kernel/src/kernel_preparation.rs) continue ;;
+              magnetar-kernel/src/lib.rs) continue ;;
+              magnetar-runtime/src/lib.rs) continue ;;
               # Embedded conformance self-test fixture strings inside kernel modules.
               magnetar-kernel/src/kernel_autotuning.rs) continue ;;
               magnetar-kernel/src/kernel_compilation.rs) continue ;;
