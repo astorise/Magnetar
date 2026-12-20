@@ -738,6 +738,11 @@ impl TargetPromotionController {
         self.active
     }
 
+    /// The promotion policy this controller decides under.
+    pub fn policy(&self) -> &PromotionPolicy {
+        &self.policy
+    }
+
     /// The current tick.
     pub fn now_tick(&self) -> u64 {
         self.now_tick

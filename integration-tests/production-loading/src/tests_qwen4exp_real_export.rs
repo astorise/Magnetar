@@ -952,9 +952,12 @@ fn cpu_quota() -> String {
 /// Strata's protocol (`strata_bench.py`, benchmark/README.md): a short
 /// question of about 46 tokens answered with 100 (first token and decode),
 /// three times, and, with `long`, a prompt of about 4,019 tokens for the
-/// prefill. The numbers to meet are Strata's of run 48482270287 (both GPUs, the pod held to
-/// 24 GiB, no drafter): 24.9 tokens/s (40.2 ms a token, 34.9 ms on a question asked again), 0.85 s
-/// to the first token and 232 tokens/s for the prefill (17.3 s). Its run of 2026-11-24 (45446491115,
+/// prefill. The numbers to meet are Strata's of run 50529470989 (fork commit 1503ce9, 2026-12-19,
+/// both GPUs, the pod held to 24 GiB, no drafter): 27.5 tokens/s (36.4 ms a token, 35.0 ms in the
+/// median of the six warm requests), 0.91 s to the first token and 236 tokens/s for the prefill
+/// (17.0 s). Its earlier run 48482270287 (commit 7db5058, same pod) was 24.9 tokens/s (40.2 ms,
+/// 34.9 ms on a question asked again), 0.85 s and 232 tokens/s (17.3 s): the median moved because
+/// the cold first round got faster, not the warm decode. Its run of 2026-11-24 (45446491115,
 /// before the pod's limit) was 23.3 tokens/s, 1.15 s and 353 tokens/s.
 /// With `MAGNETAR_QWEN4EXP_QUESTIONS=3` the questions are Strata's benchmark's way: three different
 /// texts, the whole series asked three times, so a question comes back after the other two.
@@ -1030,7 +1033,7 @@ fn strata_protocol(
                 let title: &'static str =
                     Box::leak(format!("question {}, run {run}", number + 1).into_boxed_str());
                 let strata = if run == 1 && number == 0 {
-                    "24.9 tok/s, 0.85 s"
+                    "27.5 tok/s, 0.91 s"
                 } else {
                     ""
                 };
@@ -1044,7 +1047,7 @@ fn strata_protocol(
                 "short question, run 1",
                 short.clone(),
                 100,
-                "24.9 tok/s, 0.85 s",
+                "27.5 tok/s, 0.91 s",
                 None,
             ),
             ("short question, run 2", short.clone(), 100, "", None),
@@ -1136,7 +1139,7 @@ fn strata_protocol(
                         format!("prompt of about 4K tokens, run {run} [{name}]").into_boxed_str(),
                     ),
                 };
-                jobs.push((title, text.clone(), 1, "232 tok/s prefill", *options));
+                jobs.push((title, text.clone(), 1, "236 tok/s prefill", *options));
             }
         }
     }
@@ -1927,7 +1930,7 @@ fn cache_line(stats: magnetar_provider_cuda::kernels::ExpertCacheStats) -> Strin
 /// cold (the cache fills), warm (the experts the cold pass chose are on the
 /// Device), and a second warm one for the hit rate of a repeated prompt. It
 /// is the baseline the next Kernels are measured against; the target is
-/// Strata's 24.9 tokens a second (40 ms a token) on this runner.
+/// Strata's 27.5 tokens a second (36 ms a token, run 50529470989) on this runner.
 ///
 /// Run by `.github/workflows/qwen4exp-cuda.yml`; by hand, as the CPU test
 /// (`MAGNETAR_QWEN4EXP_REAL_EXPORT_DIR`, `MAGNETAR_QWEN4EXP_PROMPT`,
@@ -2116,7 +2119,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
     // file at all unless the budget could not keep it.
     let _ = writeln!(
         report,
-        "\n- Strata (run 48482270287): 24.9 tokens/s, 0.85 s to the first token; this run: median \
+        "\n- Strata (run 50529470989): 27.5 tokens/s, 0.91 s to the first token; this run: median \
          decode {:.3} s warm, first token {:.2} s warm",
         median_decode(&passes[1]),
         passes[1].steps[0].seconds

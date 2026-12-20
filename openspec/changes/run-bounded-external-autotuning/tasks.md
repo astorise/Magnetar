@@ -7,8 +7,11 @@
 ## 2. C06 Bounded off path autotuning
 
 - [ ] 2.1 Implement C06: Autotuning SHALL run outside token dispatch on already-qualified candidates with explicit compute/memory/time budgets, canaries, hysteresis and rollback at safe generation boundaries.
-- [ ] 2.2 Add the positive conformance case: when a tuning campaign yields a qualified improvement, verify a new generation is promoted after canary checks while in-flight work retains its original leases.
-- [ ] 2.3 Add the failure/isolation case: when canary tail latency regresses or campaign budgets are exhausted, verify promotion stops and the last valid generation remains available without blocking decode.
+  - Note (2026-12-20): `magnetar-runtime/src/tuning_campaign.rs` is the campaign state machine: qualified candidates only, explicit budgets, canary against the incumbent, hysteresis, cool-down, and promotion through `TargetPromotionController` and `GenerationRegistry`. Nothing calls it. It is not wired into the scheduler, token dispatch or a Provider, and no production caller exists. Rollback after promotion is not in the campaign (it stays with `TargetPromotionController::observe`). The task stays unticked.
+- [x] 2.2 Add the positive conformance case: when a tuning campaign yields a qualified improvement, verify a new generation is promoted after canary checks while in-flight work retains its original leases.
+  - Note (2026-12-20): proven on the real campaign, controller and registry in `magnetar-runtime/src/tests/tuning_campaign_tests.rs` (`promotes_through_the_registry_after_hysteresis_and_canary`, `in_flight_plan_keeps_its_original_generation_across_promotion`).
+- [x] 2.3 Add the failure/isolation case: when canary tail latency regresses or campaign budgets are exhausted, verify promotion stops and the last valid generation remains available without blocking decode.
+  - Note (2026-12-20): proven in `magnetar-runtime/src/tests/tuning_campaign_tests.rs` (canary regression, tolerance boundary, compute/memory/wall/evaluation exhaustion, and exhaustion during the canary), each checking that the registry still resolves the prior generation.
 
 ## 3. C08 External optimization campaign boundary
 
