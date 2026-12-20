@@ -13,10 +13,15 @@
     - Parity gaps, resolved in the wiring change (2026-12-19):
       - (a) min-p. The planner no longer runs `MinP`. `plan_sampling` and `SamplingPlanRequest::from_generation_parameters` refuse min-p with `SamplingPlanError::MinPUnsupported`, the same class as production's `SamplingError::MinPUnsupported`, whatever the Device supports and whether or not a fallback is allowed (`min_p_is_rejected_with_production_s_error_class`, `production_and_planner_reject_min_p_with_the_same_class`).
       - (b) Stop masking. The planner masks stop tokens only (not EOS), keyed on `step_index < minimum_generated_tokens`, as production does. `SamplingStep::generated_count` is removed. The eligibility masks (banned and stop tokens) apply before penalties, temperature and cuts, as production applies them, so a stop token is not counted by top-k (`stop_mask_applies_before_top_k_like_production`). Verified token by token against production with stop metadata over 8 seeds and 6 chains (`threaded_parity_includes_stop_tokens_over_seeds_and_chains`).
-- [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-  - Open. `docs/owner-decisions.md` has no B10-specific decision. Hardware, checkpoint, thresholds and budgets are not decided, and this environment has no Device hardware.
+- [x] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
+  - Resolved by the owner decisions in `docs/owner-decisions.md` (arbitrated 2026-12), not by a measurement:
+    - Upstream exit gates: `B01` (`execute-native-half-precision`). They are exit-gate prerequisites. Their open tasks stay open in their own changes, and per A2 their absence leaves the dependent qualification gates open here rather than weakening them.
+    - Hardware access (A1, A2): the Reference CPU f32 baseline, then one 12 GB-class CUDA GPU on the `arc-gpu-magnetar` CI runner (the only qualification hardware); every other backend stays `skipped`.
+    - Checkpoint authorization (A2): Qwen component, dense and Qwen1.5-MoE checkpoints whose licence allows publishing derived measurements. No other checkpoint is authorized.
+    - Thresholds and budgets (A3 to A6): default rule is identical greedy tokens over 128 new tokens and at most 0.5 % pinned-perplexity delta; opt-in at most 2 %; promotion blocked above 5 % TPOT or TTFT regression at p50 and p95 and needs a 10 % gain; model plus KV plus workspace at most 90 % of free device memory; 5 hot runs; 1, 4, 16 and 32 sessions.
+    - Not a result: these are limits to qualify against. The qualification gates (real-checkpoint campaigns) are carried by `astorise/Magnetar-server`, change `qualify-magnetar-runtime-through-service`, section 5.
 - [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
-  - Open. No WIT change was made. The planner is a Runtime-internal Rust API. Whether Device execution needs a versioned WIT operator depends on the Provider hook, which is not designed yet.
+  - Open. No WIT change was made: the planner is a Runtime-internal Rust API. `docs/owner-decisions.md` C1 governs the Provider execution hook when it is designed: reuse the current WIT first, and anything new is an additive, versioned extension with negotiation, an `Unsupported` path and a migration test, written before implementation. This task closes when that hook is designed or shown to need no WIT change.
 
 ## 2. B10 Device resident logits and sampling
 
