@@ -179,8 +179,12 @@ use std::{
 /// Stable, package-qualified Reference CPU Provider identity.
 pub const REFERENCE_CPU_PROVIDER_NAME: &str = "magnetar:provider/reference-cpu";
 
-/// Whether `provider` executes its Kernels on host-resident tensors (the
-/// CPU Providers) rather than on a Device's own memory.
+/// Legacy helper checking whether `provider` matches the built-in Reference
+/// CPU or native CPU provider names.
+///
+/// Runtime dispatch and planning no longer call this helper; they resolve
+/// memory classes from advertised provider, device, and kernel capability
+/// metadata instead. Kept exported for SemVer compatibility.
 pub fn host_memory_provider(provider: &str) -> bool {
     provider == REFERENCE_CPU_PROVIDER_NAME || provider == NATIVE_CPU_PROVIDER_NAME
 }

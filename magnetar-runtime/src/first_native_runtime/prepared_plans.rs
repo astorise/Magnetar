@@ -173,7 +173,7 @@ pub(super) fn prepare_first_native_plan_serving(
         selection_request.observability_correlation =
             Some(format!("first-native-plan:{phase:?}:{node_id}"));
         for input in &node.inputs {
-            let resource = graph_kernel_resource(graph, input, &node_affinity, provider)?;
+            let resource = graph_kernel_resource(runtime, graph, input, &node_affinity, provider)?;
             merge_graph_edge_requirements(&mut selection_request, &resource);
             if let Some(kv) = graph
                 .edges
@@ -188,7 +188,7 @@ pub(super) fn prepare_first_native_plan_serving(
             selection_request = selection_request.with_input(resource);
         }
         for output in &node.outputs {
-            let resource = graph_kernel_resource(graph, output, &node_affinity, provider)?;
+            let resource = graph_kernel_resource(runtime, graph, output, &node_affinity, provider)?;
             merge_graph_edge_requirements(&mut selection_request, &resource);
             if let Some(kv) = graph
                 .edges
@@ -270,25 +270,22 @@ pub(super) fn prepare_first_native_plan_serving(
     Ok(plan)
 }
 
-/// `provider`-aware (`audit-complet-cuda-hot-path-2026-09-08` P1-1,
-/// discovered as a real blocker, not just the audit's own separately-
-/// flagged P2-1 architecture debt in `resolved_kernel_memory_class`):
-/// every graph edge this crate produces -- Rust-constructed and real
-/// Component-produced alike -- declares `TensorResidencyConstraint::Host`
-/// by default (a graph is Provider-agnostic declarative metadata; it does
-/// not know in advance which Provider will execute it), so the unqualified
-/// `Host` case previously mapped unconditionally to `KernelMemoryClass::
-/// Host`. That happened to match Reference CPU's own kernels (the only
-/// Provider this ever ran against before `run_first_native_graph_with_
-/// provider`), so the mismatch was never exercised -- CUDA's kernels
-/// require `KernelMemoryClass::Device` and were rejected outright
-/// (`MemoryClassUnsupported`) the first time a Prepared Plan was actually
-/// built for a non-Reference-CPU Provider. An edge that *explicitly*
-/// declares a residency constraint (`Device`, `BrowserLinearMemory`,
-/// `ProviderOwnedOpaque`) still wins outright -- only the default,
-/// unconstrained `Host` case is resolved from `provider` instead of
-/// assumed.
+/// Derives the `KernelMemoryClass` for a graph edge from its explicit
+/// residency/memory-class constraint when specified, and otherwise from the
+/// target `provider`'s advertised capability metadata registered on `runtime`
+/// (device `memory_class_support` / `DeviceType` and active kernel
+/// advertisement `memory_classes`), replacing the legacy provider-name string
+/// heuristic (audit debt `P2-1`).
+///
+/// Every graph edge this crate produces -- Rust-constructed and real
+/// Component-produced alike -- declares `TensorResidencyConstraint::Host` by
+/// default (a graph is Provider-agnostic declarative metadata). An edge that
+/// *explicitly* declares a residency constraint (`Device`,
+/// `BrowserLinearMemory`, `ProviderOwnedOpaque`) still wins outright -- only
+/// the default, unconstrained `Host` case is resolved from capability
+/// metadata.
 pub(super) fn kernel_memory_class_for_edge(
+    runtime: &Runtime,
     edge: &TensorEdge,
     provider: &ProviderBinding,
 ) -> KernelMemoryClass {
@@ -301,10 +298,12 @@ pub(super) fn kernel_memory_class_for_edge(
                 KernelMemoryClass::PinnedHost
             }
             MemoryAllocationClass::BrowserLinearMemory => KernelMemoryClass::BrowserLinearMemory,
-            _ if crate::reference_cpu::host_memory_provider(provider.as_str()) => {
-                KernelMemoryClass::Host
-            }
-            _ => KernelMemoryClass::Device,
+            _ => provider_memory_class(
+                runtime,
+                provider,
+                edge.affinity.as_ref().and_then(ResourceAffinity::device),
+                None,
+            ),
         },
     }
 }
@@ -323,6 +322,7 @@ pub(super) fn layout_kind_for_descriptor(descriptor: &TensorDescriptor) -> Tenso
 }
 
 pub(super) fn graph_kernel_resource(
+    runtime: &Runtime,
     graph: &ExecutionGraph,
     edge_id: &TensorEdgeId,
     default_affinity: &ResourceAffinity,
@@ -345,7 +345,7 @@ pub(super) fn graph_kernel_resource(
             edge.descriptor.clone(),
             affinity,
         ),
-        kernel_memory_class_for_edge(edge, provider),
+        kernel_memory_class_for_edge(runtime, edge, provider),
     ))
 }
 
