@@ -355,6 +355,17 @@ impl GenerationRegistry {
         Ok(())
     }
 
+    /// The generation a [`GenerationRegistry::rollback`] of `kernel` would
+    /// re-promote, if the last promotion superseded one. Read-only: the window
+    /// and the target's state are checked by `rollback` itself.
+    pub fn rollback_target(&self, kernel: &KernelId) -> Option<GenerationRef> {
+        self.lock()
+            .slots
+            .get(kernel)
+            .and_then(|slot| slot.previous)
+            .map(|generation| GenerationRef::new(kernel.clone(), generation))
+    }
+
     /// Re-promotes the generation that the last promotion superseded, while
     /// its rollback window is open. The generation it replaces drains. Returns
     /// the generation that is active again.
