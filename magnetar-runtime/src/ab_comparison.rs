@@ -442,8 +442,8 @@ fn resample_sums(rows: &[[f64; ROWS]], rng: &mut SplitMix64) -> [f64; ROWS] {
 
 /// The statistics of one comparison of sums, with the incumbent as the
 /// baseline. Both arms have the same run count, so the sums stand for the
-/// means. A zero denominator gives negative infinity, the least favourable
-/// value, for every statistic.
+/// means. A zero denominator takes the adverse value for its statistic:
+/// negative infinity for the gain, positive infinity for a regression.
 fn statistics(baseline: &[f64; ROWS], measured: &[f64; ROWS]) -> [f64; STATS] {
     let mut stats = [0.0; STATS];
     stats[GAIN] = relative_gain(baseline[PRIMARY], measured[PRIMARY]);
@@ -465,11 +465,18 @@ fn relative_gain(baseline: f64, measured: f64) -> f64 {
     }
 }
 
+/// The relative increase of a guarded metric. A resample whose baseline is zero
+/// but whose measured sum is positive is an unbounded regression, so it counts
+/// as positive infinity: the adverse direction for a regression, where negative
+/// infinity would read as an improvement and hide the guard. Zero over zero is
+/// no change.
 fn relative_regression(baseline: f64, measured: f64) -> f64 {
     if baseline > 0.0 {
         (measured - baseline) / baseline
+    } else if measured > 0.0 {
+        f64::INFINITY
     } else {
-        f64::NEG_INFINITY
+        0.0
     }
 }
 
@@ -487,7 +494,9 @@ pub(crate) fn guard(point: f64, distribution: &mut [f64]) -> GuardComparison {
     let (low, _) = interval(distribution);
     GuardComparison {
         regression_permille: permille_ceil(point),
-        significant: permille_floor(low) > 0,
+        // The unrounded bound is compared with zero: rounding it down to a
+        // permille first would hide a positive bound below one permille.
+        significant: low > 0.0,
     }
 }
 

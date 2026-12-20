@@ -652,15 +652,66 @@ fn permille_ceil_rounds_up_and_saturates() {
 }
 
 #[test]
-fn a_guard_is_significant_only_when_its_lower_bound_is_at_least_one_permille() {
+fn a_guard_is_significant_when_its_unrounded_lower_bound_is_positive() {
     let mut zero = vec![0.0; 1_000];
     assert!(!guard(0.0, &mut zero).significant);
+    // A positive bound below one permille still excludes zero: rounding it
+    // down first would disable the guard.
     let mut below_one = vec![0.0009; 1_000];
-    assert!(!guard(0.0009, &mut below_one).significant);
-    let mut at_one = vec![0.001; 1_000];
-    let at_one = guard(0.001, &mut at_one);
-    assert!(at_one.significant);
-    assert_eq!(at_one.regression_permille, 1);
+    let below_one = guard(0.0009, &mut below_one);
+    assert!(below_one.significant);
+    assert_eq!(below_one.regression_permille, 1);
+    let mut negative = vec![-0.0001; 1_000];
+    assert!(!guard(-0.0001, &mut negative).significant);
+}
+
+#[test]
+fn a_zero_baseline_resample_is_an_adverse_regression_not_an_improvement() {
+    // Incumbent TTFT is [0, 0, 0, 0, 1] against a candidate at 10, while the
+    // primary latency improves by 20 percent. Resamples that draw only zero
+    // incumbent runs are unbounded regressions and must not hide the guard.
+    let mut runs = interleaved(5, 1000.0, 800.0, 0.0, 0);
+    let mut seen = 0;
+    for run in runs.iter_mut() {
+        if run.arm == Arm::Incumbent {
+            seen += 1;
+            run.ttft_us = if seen == 5 { 1.0 } else { 0.0 };
+        } else {
+            run.ttft_us = 10.0;
+        }
+    }
+    let result = compare(&runs);
+    assert!(
+        result.evidence.guards.ttft.significant,
+        "the TTFT regression is significant"
+    );
+    assert!(
+        matches!(decision(&result), PromotionDecision::Reject(_)),
+        "a significant TTFT regression blocks promotion, got {:?}",
+        decision(&result)
+    );
+}
+
+#[test]
+fn a_tiny_positive_error_rate_bound_still_blocks_promotion() {
+    // Zero incumbent errors; candidate errors [0, 0, 1, 1, 200] over 1000
+    // requests each. The interval excludes zero and the reported regression is
+    // far above the tolerance.
+    let mut runs = interleaved(5, 1000.0, 800.0, 0.0, 0);
+    let mut errors = [0u64, 0, 1, 1, 200].into_iter();
+    for run in runs.iter_mut() {
+        run.requests = 1_000;
+        if run.arm == Arm::Candidate {
+            run.errors = errors.next().expect("five candidate runs");
+        }
+    }
+    let result = compare(&runs);
+    assert!(result.evidence.guards.error_rate.significant);
+    assert!(
+        matches!(decision(&result), PromotionDecision::Reject(_)),
+        "a significant error-rate increase blocks promotion, got {:?}",
+        decision(&result)
+    );
 }
 
 #[test]
