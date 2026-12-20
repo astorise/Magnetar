@@ -22,7 +22,7 @@ components/smollm https://github.com/astorise/Magnetar-component-SmolLM 0d25c5fc
 formats/gguf https://github.com/astorise/Magnetar-format-GGUF fb5fbb54ec307a89979ef8df6d41b5064c16016d
 formats/safetensors https://github.com/astorise/Magnetar-format-safetensors bff08c2fb86f91419555deacc54684a6b3923e32
 loaders/gguf https://github.com/astorise/Magnetar-loader-GGUF 526b055f767ef0a35e4dd420adee349e3a51a4c8
-loaders/huggingface https://github.com/astorise/Magnetar-loader-HuggingFace 1561b61e831a51f7b8095f8ebe5adc2ab3e17f90
+loaders/huggingface https://github.com/astorise/Magnetar-loader-HuggingFace c1cb534c862d33b07a225791743ea05f357d85a9
 providers/cpu https://github.com/astorise/Magnetar-provider-CPU 1541788b19945004ff37157eb3a614a64643ddce
 providers/cuda https://github.com/astorise/Magnetar-provider-CUDA 47cfa4402ff1f678176498d6993dfd6f1540781f
 providers/metal https://github.com/astorise/Magnetar-provider-Metal 3f9be1a3e9ed2b6ce18481798b3bd11fc8b2681a
