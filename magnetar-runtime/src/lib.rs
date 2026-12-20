@@ -105,6 +105,7 @@ pub mod provider_loading;
 pub mod provider_roadmap;
 pub use magnetar_core::provider_status;
 pub use magnetar_provider_api::quantization;
+pub mod quantized_weight_admission;
 pub mod qwen_model_component;
 pub mod reference_cpu;
 pub use magnetar_core::resolution;

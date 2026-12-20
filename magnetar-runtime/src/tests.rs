@@ -101,6 +101,7 @@ mod moe_expert_placement_tests;
 mod multiplex_conformance_tests;
 mod output_grammar_tests;
 mod providers_tests;
+mod quantized_weight_admission_tests;
 mod scheduling_tests;
 mod speculation_wiring_tests;
 mod tensors_tests;
