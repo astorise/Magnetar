@@ -1,6 +1,6 @@
 # Runtime layer map (`layer-and-split-runtime-crate`).
 #
-# Checked on every pull request by `tools/layering-check`, on the six Runtime
+# Checked on every pull request by `tools/layering-check`, on the seven Runtime
 # crates as one module graph:
 #
 #     cargo run -p layering-check -- magnetar-core/src magnetar-graph/src \
@@ -115,6 +115,7 @@ decision = "runtime"
 draft_model_source = "runtime"
 draft_source = "runtime"
 e2e_conformance = "runtime"
+execution_pins = "runtime"
 first_native_implementation_cut = "runtime"
 first_native_runtime = "runtime"
 generation = "runtime"
@@ -160,8 +161,10 @@ serving_loop = "runtime"
 serving_routing = "runtime"
 session = "runtime"
 tokenizer = "runtime"
+tuning_campaign = "runtime"
 tuning_promotion = "runtime"
 weight_residency = "runtime"
+weight_streaming = "runtime"
 
 # Modules kept in a higher layer than the one first planned for them, with
 # the dependency that keeps them there.

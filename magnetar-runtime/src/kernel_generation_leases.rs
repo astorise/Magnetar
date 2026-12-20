@@ -149,6 +149,18 @@ pub enum GenerationLeaseError {
     },
     NoActiveGeneration(KernelId),
     NoRollbackTarget(KernelId),
+    /// The rollback target changed between the caller's check and the rollback.
+    /// Both values are generation numbers of the same kernel.
+    RollbackTargetChanged {
+        expected: PreparedKernelGeneration,
+        actual: Option<PreparedKernelGeneration>,
+    },
+    /// A conditional promotion found a different active generation than the
+    /// one its caller measured against.
+    IncumbentChanged {
+        expected: Option<PreparedKernelGeneration>,
+        actual: Option<PreparedKernelGeneration>,
+    },
     RollbackWindowClosed {
         generation: GenerationRef,
         step: u64,
@@ -321,8 +333,38 @@ impl GenerationRegistry {
     /// a new revision. The superseded generation drains, held for the rollback
     /// window. No existing plan, capture or lease changes.
     pub fn promote(&self, generation: &GenerationRef) -> Result<(), GenerationLeaseError> {
+        self.promote_checked(generation, None)
+    }
+
+    /// Like [`Self::promote`], but refuses unless the kernel's active
+    /// generation is still `incumbent` (`None` meaning no active generation)
+    /// when the mutation applies. The check and the mutation share one lock, so
+    /// evidence measured against `incumbent` cannot promote over a generation
+    /// another holder promoted in between.
+    pub fn promote_over(
+        &self,
+        generation: &GenerationRef,
+        incumbent: Option<PreparedKernelGeneration>,
+    ) -> Result<(), GenerationLeaseError> {
+        self.promote_checked(generation, Some(incumbent))
+    }
+
+    fn promote_checked(
+        &self,
+        generation: &GenerationRef,
+        incumbent: Option<Option<PreparedKernelGeneration>>,
+    ) -> Result<(), GenerationLeaseError> {
         let mut guard = self.lock();
         let table = &mut *guard;
+        if let Some(expected) = incumbent {
+            let actual = table
+                .slots
+                .get(generation.kernel())
+                .and_then(|slot| slot.active);
+            if actual != expected {
+                return Err(GenerationLeaseError::IncumbentChanged { expected, actual });
+            }
+        }
         let phase = table
             .entries
             .get(generation)
@@ -355,17 +397,55 @@ impl GenerationRegistry {
         Ok(())
     }
 
+    /// The generation a [`GenerationRegistry::rollback`] of `kernel` would
+    /// re-promote, if the last promotion superseded one. Read-only: the window
+    /// and the target's state are checked by `rollback` itself.
+    pub fn rollback_target(&self, kernel: &KernelId) -> Option<GenerationRef> {
+        self.lock()
+            .slots
+            .get(kernel)
+            .and_then(|slot| slot.previous)
+            .map(|generation| GenerationRef::new(kernel.clone(), generation))
+    }
+
     /// Re-promotes the generation that the last promotion superseded, while
     /// its rollback window is open. The generation it replaces drains. Returns
     /// the generation that is active again.
     pub fn rollback(&self, kernel: &KernelId) -> Result<GenerationRef, GenerationLeaseError> {
+        self.rollback_checked(kernel, None)
+    }
+
+    /// Like [`Self::rollback`], but refuses unless the rollback target is still
+    /// `expected` when the mutation applies. The check and the mutation share
+    /// one lock, so a promotion by another holder cannot slip in between a
+    /// caller's revalidation of `expected` and the rollback.
+    pub fn rollback_to(
+        &self,
+        kernel: &KernelId,
+        expected: &GenerationRef,
+    ) -> Result<GenerationRef, GenerationLeaseError> {
+        self.rollback_checked(kernel, Some(expected))
+    }
+
+    fn rollback_checked(
+        &self,
+        kernel: &KernelId,
+        expected: Option<&GenerationRef>,
+    ) -> Result<GenerationRef, GenerationLeaseError> {
         let mut guard = self.lock();
         let table = &mut *guard;
-        let target = table
-            .slots
-            .get(kernel)
-            .and_then(|slot| slot.previous)
-            .ok_or_else(|| GenerationLeaseError::NoRollbackTarget(kernel.clone()))?;
+        let previous = table.slots.get(kernel).and_then(|slot| slot.previous);
+        if let Some(expected) = expected {
+            let matches = expected.kernel() == kernel && previous == Some(expected.generation());
+            if !matches {
+                return Err(GenerationLeaseError::RollbackTargetChanged {
+                    expected: expected.generation(),
+                    actual: previous,
+                });
+            }
+        }
+        let target =
+            previous.ok_or_else(|| GenerationLeaseError::NoRollbackTarget(kernel.clone()))?;
         let target_ref = GenerationRef::new(kernel.clone(), target);
         let step = table.step;
         let open = matches!(

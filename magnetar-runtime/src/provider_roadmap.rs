@@ -433,13 +433,15 @@ pub fn reject_model_family_provider_name(name: &str) -> Result<(), ProviderRoadm
 // Hardware families
 // ---------------------------------------------------------------------
 
-/// The five post-baseline hardware Provider families named in the proposal.
+/// The post-baseline hardware Provider families.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ProviderRoadmapHardwareFamily {
     Cuda,
     Metal,
     OpenVino,
     Qnn,
+    Rocm,
+    Tpu,
     WebGpu,
 }
 
@@ -450,6 +452,8 @@ impl ProviderRoadmapHardwareFamily {
             Self::Metal => "metal",
             Self::OpenVino => "openvino",
             Self::Qnn => "qnn",
+            Self::Rocm => "rocm",
+            Self::Tpu => "tpu",
             Self::WebGpu => "webgpu",
         }
     }
@@ -460,6 +464,8 @@ impl ProviderRoadmapHardwareFamily {
             Self::Metal => ProviderConformanceProfile::Metal,
             Self::OpenVino => ProviderConformanceProfile::OpenVino,
             Self::Qnn => ProviderConformanceProfile::Qnn,
+            Self::Rocm => ProviderConformanceProfile::Rocm,
+            Self::Tpu => ProviderConformanceProfile::Tpu,
             Self::WebGpu => ProviderConformanceProfile::WebGpu,
         }
     }
@@ -489,6 +495,14 @@ impl ProviderRoadmapHardwareFamily {
             ],
             Self::OpenVino => &["openvino-compiled-graph"],
             Self::Qnn => &["qnn-native-handle"],
+            Self::Rocm => &[
+                "rocm-stream",
+                "rocm-device-pointer",
+                "rocm-module",
+                "rocm-event",
+                "rocm-kernel-handle",
+            ],
+            Self::Tpu => &["tpu-native-handle"],
             Self::WebGpu => &[],
         }
     }
@@ -505,6 +519,12 @@ impl ProviderRoadmapHardwareFamily {
             Self::Qnn => {
                 BTreeSet::from([KernelMemoryClass::ProviderOwned, KernelMemoryClass::Device])
             }
+            Self::Rocm => {
+                BTreeSet::from([KernelMemoryClass::Device, KernelMemoryClass::PinnedHost])
+            }
+            Self::Tpu => {
+                BTreeSet::from([KernelMemoryClass::ProviderOwned, KernelMemoryClass::Device])
+            }
             Self::WebGpu => BTreeSet::from([
                 KernelMemoryClass::BrowserLinearMemory,
                 KernelMemoryClass::FutureWebGpuBuffer,
@@ -519,6 +539,8 @@ impl ProviderRoadmapHardwareFamily {
             Self::Metal => ProviderRoadmapFallbackEdge::MetalToReferenceCpu,
             Self::OpenVino => ProviderRoadmapFallbackEdge::OpenVinoToReferenceCpu,
             Self::Qnn => ProviderRoadmapFallbackEdge::QnnToReferenceCpu,
+            Self::Rocm => ProviderRoadmapFallbackEdge::RocmToReferenceCpu,
+            Self::Tpu => ProviderRoadmapFallbackEdge::TpuToReferenceCpu,
             Self::WebGpu => ProviderRoadmapFallbackEdge::WebGpuToBrowserCpuLike,
         }
     }
@@ -539,6 +561,8 @@ impl ProviderRoadmapHardwareFamily {
             Self::Metal => (DeviceType::Gpu, "Apple", "metal"),
             Self::OpenVino => (DeviceType::Cpu, "Intel", "openvino"),
             Self::Qnn => (DeviceType::Npu, "Qualcomm", "qnn"),
+            Self::Rocm => (DeviceType::Gpu, "AMD", "rocm"),
+            Self::Tpu => (DeviceType::Tpu, "Google", "tpu"),
             Self::WebGpu => (DeviceType::Gpu, "browser", "webgpu"),
         };
         let mut metadata = DeviceMetadata::new(
@@ -850,6 +874,8 @@ pub fn provider_roadmap_conformance_profile_ids() -> BTreeMap<String, bool> {
         ProviderConformanceProfile::Metal,
         ProviderConformanceProfile::OpenVino,
         ProviderConformanceProfile::Qnn,
+        ProviderConformanceProfile::Rocm,
+        ProviderConformanceProfile::Tpu,
         ProviderConformanceProfile::WebGpu,
         ProviderConformanceProfile::Quantized,
         ProviderConformanceProfile::AdvancedAttention,
@@ -922,6 +948,8 @@ pub enum ProviderRoadmapFallbackEdge {
     MetalToReferenceCpu,
     OpenVinoToReferenceCpu,
     QnnToReferenceCpu,
+    RocmToReferenceCpu,
+    TpuToReferenceCpu,
     WebGpuToBrowserCpuLike,
 }
 
@@ -934,6 +962,8 @@ impl ProviderRoadmapFallbackEdge {
             Self::MetalToReferenceCpu => "metal-to-reference-cpu",
             Self::OpenVinoToReferenceCpu => "openvino-to-reference-cpu",
             Self::QnnToReferenceCpu => "qnn-to-reference-cpu",
+            Self::RocmToReferenceCpu => "rocm-to-reference-cpu",
+            Self::TpuToReferenceCpu => "tpu-to-reference-cpu",
             Self::WebGpuToBrowserCpuLike => "webgpu-to-browser-cpu-like",
         }
     }
@@ -1049,6 +1079,12 @@ pub const PROVIDER_ROADMAP_FORBIDDEN_API_HANDLE_SCOPES: &[&str] = &[
     "metal-event",
     "openvino-compiled-graph",
     "qnn-native-handle",
+    "rocm-stream",
+    "rocm-device-pointer",
+    "rocm-module",
+    "rocm-event",
+    "rocm-kernel-handle",
+    "tpu-native-handle",
 ];
 
 /// Rejects a caller-supplied capability/scope name that would expose a
@@ -1362,6 +1398,8 @@ pub fn run_provider_roadmap_conformance() -> ProviderRoadmapConformanceReport {
         ProviderRoadmapHardwareFamily::Metal,
         ProviderRoadmapHardwareFamily::OpenVino,
         ProviderRoadmapHardwareFamily::Qnn,
+        ProviderRoadmapHardwareFamily::Rocm,
+        ProviderRoadmapHardwareFamily::Tpu,
     ] {
         for handle_kind in family.native_handle_kinds() {
             let outcome = reject_native_handle_exposure(family, handle_kind);

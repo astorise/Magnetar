@@ -113,6 +113,59 @@ P4 says what a value is. P8 says how it reaches the Provider, so that each Provi
 
 What this changes for a run with nothing configured: a variable text that a reader used to drop silently for its default is now refused at load. This is P4's rule, and it is the only behavior change. The migration of 3.4 declares the values group by group, so each group's refusal arrives with its own pull request.
 
+## Evidence (tasks 4.1 to 4.3)
+
+Recorded on 2026-12-20, on `main` at `15daf4db` with the CUDA Provider pinned at `f3c33bb`.
+
+### Checks (4.1)
+
+- Repository root: `cargo fmt --all -- --check` passes. `cargo clippy --locked -p magnetar-runtime -p magnetar-provider-api -p magnetar-graph --all-targets -- -D warnings` passes. `cargo test --locked` on the same three crates: 2155 passed, 0 failed, 2 ignored.
+- CUDA Provider (`providers/cuda`): `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings` pass. `cargo test --locked`: 225 passed, 0 failed, 15 ignored. The ignored tests need a GPU, and that machine has none.
+- `openspec validate govern-provider-tuning-and-host-memory --strict` passes (OpenSpec 1.2.0). The Provider's GPU tests ran in the `module / gpu` jobs of its pull requests on the runner: astorise/Magnetar-provider-CUDA#89 ran 207 tests including the two quota tests, #90 ran 231.
+
+### The two-GPU pair (4.2)
+
+Two runs of `.github/workflows/qwen4exp-cuda.yml` with the same inputs (real export, protocol only, two GPUs, one long run, the `base` long variant) and the Provider's defaults: no routed decode, no layer-placement shares, the workflow's default arena of 6 GiB a GPU.
+
+- **A**: run 50594151213 on `main` at `15daf4db`, CUDA Provider at `f3c33bb` (Track A's merge `3db0287` plus a module rename, PR 91, with no runtime effect).
+- **B**: run 50599087047 on the measurement branch `claude/track-a-baseline-pin` at `686b5736`: the same Magnetar commit with only the CUDA Provider pin moved back to `4a6b05a`, its commit before Track A.
+
+Two GPUs, Strata protocol, A / B:
+
+| Request | First token (s) | Decode median (s) | Decode-step misses |
+| --- | --- | --- | --- |
+| Short question, run 1 | 3.45 / 3.45 | 0.057 / 0.058 | 6259 (90.8 % hits, 2950 MB read) / same |
+| Short question, runs 2 and 3 | 1.67, 1.68 / 1.67, 1.68 | 0.055 / 0.055 | 5961 (91.3 % hits, 2820 MB) / same |
+
+- 4K prompt (three runs, s): 23.24, 21.86, 21.87 / 23.42, 21.85, 21.77.
+- One GPU, same protocol in the same runs: decode median 0.062 and 0.061 s / 0.062 and 0.063 s on runs 2 and 3; first token 1.97 and 1.87 s / 1.89 and 1.93 s; 311.5 misses (149.7 MB) a decode step in both.
+- Misses a step on each GPU are identical in A and B: GPU 0 63.2 then 60.2, GPU 1 65.9 then 63.8.
+
+Load lines. The arena line is the same in both (`expert arena: 6.03 GiB for 4 geometries (budget 6.00 GiB)` on two GPUs). Run A prints two lines that run B does not, because they did not exist before Track A. The first, verbatim:
+
+```
+cuda pinned host memory: quota unbounded, shares none for 2 Device(s); expert ring 64 slots (default); host tier 0 MiB asked (default), each Device's tier within 7372 MiB (60 % of 24576 MiB, shared by 2 Devices); routed shared words not reserved (routed decode mode off)
+```
+
+The second is a `cuda tuning:` line that lists each value with its source, for example `expert_cache_bytes 6442450944 bytes (MAGNETAR_CUDA_EXPERT_CACHE_BYTES), expert_host_tier_mib 0 MiB (default), expert_ring_slots 64 (default), expert_readers adaptive (default), prompt_readers 16 (default), packed_matmul_max_rows 64 (default), routed_stuck_seconds 120 (default), routed_lookahead 6 (default), ...`.
+
+Conclusion: nothing moved. The expert cache counts match to the unit, the decode and first-token medians match, and the 4K prompt is within 1 %. It is not a performance claim.
+
+### Limits
+
+One run each, one pod, one host. With nothing declared the quota is unbounded (the runner declares no node share), the host tier is off and the routed mode is off. The quota's refusals, the tier giving way and the reservation of the shared words did not run on the GPU in this pair. The Provider's GPU tests in #89 cover them.
+
+### Variables that moved to the policy (4.3)
+
+14 of the Provider's 23 tuning values move to the policy, as `tuning-inventory.md` decides under F10; 9 stay environment. Each variable below keeps working as an override under its present name.
+
+- Sizes: `MAGNETAR_CUDA_EXPERT_CACHE_BYTES`, `MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB`.
+- Counts: `MAGNETAR_CUDA_EXPERT_RING`, `MAGNETAR_CUDA_EXPERT_READERS`, `MAGNETAR_CUDA_PROMPT_READERS`, `MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS`, `MAGNETAR_CUDA_ROUTED_STUCK_SECONDS`, `MAGNETAR_CUDA_ROUTED_LOOKAHEAD`.
+- Modes: `MAGNETAR_CUDA_EXPERT_LOOKAHEAD`, `MAGNETAR_CUDA_EXPERT_TENSOR_CORES`.
+- Switches: `MAGNETAR_CUDA_EXPERT_PRELOAD`, `MAGNETAR_CUDA_INT8_PROJECTIONS`, `MAGNETAR_CUDA_HITS_FIRST`, `MAGNETAR_CUDA_ROUTED_DECODE`.
+
+Stay environment: `MAGNETAR_CUDA_MULTI_CAPTURE`, `_TENSOR_CORES`, `_PACKED_WEIGHTS`, `_INT8_ACTIVATIONS`, `_EXPERT_TABLES`, `_FUSED_GATED_RESIDUAL`, `_PRECISE_PROJECTIONS`, `_HOST_FORMS` and `_EXPERT_SEED`, plus the diagnostics.
+
 ## Boundaries with pending changes
 
 | Change | Overlap | Boundary |
@@ -133,7 +186,7 @@ What this changes for a run with nothing configured: a variable text that a read
 
 ## What this design does not establish
 
-- Whether a bound on pinned memory changes any measured number. It is expected not to, since the defaults are kept, and one two-GPU run of the protocol checks it. It is one run on one pod.
+- Whether a bound on pinned memory changes any measured number. It is expected not to, since the defaults are kept, and one two-GPU run of the protocol checks it. It is one run on one pod. Run on 2026-12-20 with the defaults: nothing moved (section "Evidence (tasks 4.1 to 4.3)").
 - The right node share. The 60 % is today's constant.
 - That the Provider's three allocation sites are the only ones that page-lock. Task 1.2 greps for the others (the CPU Provider, the loader).
 

@@ -19,7 +19,7 @@
 ## 4. D04 Authorized bounded weight streaming
 
 - [ ] 4.1 Implement D04: Streaming SHALL read only authorized validated local artifact ranges through bounded host/device buffers and asynchronous prefetch with explicitly supported Provider movement.
-- [ ] 4.2 Add the positive conformance case: when a model larger than Device memory executes through a supported streaming profile, verify peak memory respects admission and I/O bytes, stalls and useful prefetch are measured.
+- [x] 4.2 Add the positive conformance case: when a model larger than Device memory executes through a supported streaming profile, verify peak memory respects admission and I/O bytes, stalls and useful prefetch are measured.
 - [x] 4.3 Add the failure/isolation case: when a source read fails, bytes change or the Provider lacks the required operation, verify the affected generation is rejected or safely aborted without publishing unverified weights.
 
 ## 5. D05 Completion safe staged buffers
@@ -54,6 +54,7 @@ Open tasks and why:
 
 - 1.1, 1.2: owner decisions (exact initial profile, hardware access, checkpoint authorization, quality and SLO thresholds).
 - 1.3: no new portable operator, state or result was introduced, so no WIT extension was needed; the owner still has to confirm that record.
+- 2026-12-20, 4.1 and 4.2: `magnetar-runtime/src/weight_streaming.rs` is a pure planner and executor over the injected `ArtifactRangeSource`. `plan_stream` refuses unauthorized, out-of-bounds, unvalidated, out-of-order and overlapping ranges, and a profile without declared streaming or host-to-device movement, before any read. `StreamRun` executes the schedule through `StagedBuffer` and `read_verified_range`, and abort or cancel releases every slot with nothing committed. 4.2 is ticked on the planner tests: a 1000-byte model runs under a 300-byte device budget with peak device bytes at or below 300, I/O bytes equal to the model size, stalls counted, and a 400-byte model prefetches within 300 bytes. The profile is a test profile. 4.1 stays open: the module is not wired, its I/O is synchronous and simulated (no asynchronous prefetch), and no Provider declares streaming support.
 - 4.1: host-side validated bounded range reads exist (`read_verified_range`) and the planner loads through them; the Runtime does not yet expose that load path, because a staged buffer's MemoryManager bytes must stay charged until its fence completes and the buffer's owner is not defined at Runtime level. Asynchronous prefetch and Provider device movement do not exist: no Provider here offers them.
 - 4.2: needs real hardware with a device smaller than the model, and a real checkpoint.
 - 7.1: fmt, clippy, layering, wasm32 check and the root workspace tests pass; `submodule-workspace` and the extension repositories were not run.

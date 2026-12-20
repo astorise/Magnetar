@@ -15,3 +15,23 @@ fn kernel_result_tracks_aliasing_updates_alongside_readiness_and_residency() {
         Some(&TensorAliasingKind::InputOutputAlias)
     );
 }
+
+#[test]
+fn kernel_implementation_family_includes_rocm_and_tpu() {
+    let families = [
+        KernelImplementationFamily::CpuScalar,
+        KernelImplementationFamily::CpuVector,
+        KernelImplementationFamily::Cuda,
+        KernelImplementationFamily::Metal,
+        KernelImplementationFamily::OpenVino,
+        KernelImplementationFamily::Qnn,
+        KernelImplementationFamily::Rocm,
+        KernelImplementationFamily::Tpu,
+        KernelImplementationFamily::Wasm,
+        KernelImplementationFamily::WebGpu,
+        KernelImplementationFamily::ProviderFused,
+        KernelImplementationFamily::TestFixture,
+    ];
+    let unique: std::collections::BTreeSet<_> = families.into_iter().collect();
+    assert_eq!(unique.len(), 12);
+}
