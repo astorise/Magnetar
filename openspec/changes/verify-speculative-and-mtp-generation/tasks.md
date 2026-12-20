@@ -30,7 +30,7 @@
 
 - [ ] 5.1 cargo fmt/clippy/tests in the Runtime, affected Providers and Components; WIT validation; native and `wasm32` builds.
 - [ ] 5.2 Document the controls, the exactness guarantee, the measured gains per prompt class and the limits (no prefill effect, acceptance-dependent).
-- [ ] 5.3 Update the roadmap coverage index (E08 for stages 1-2, F03 and E09 for stage 3) only with qualified evidence.
+- [x] 5.3 Update the roadmap coverage index (E08 for stages 1-2, F03 and E09 for stage 3) only with qualified evidence. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.27.1). Carried there, not verified in this repository.
 
 ## Implementation status (runtime slice, Reference CPU not yet driven)
 
