@@ -64,6 +64,8 @@ pub enum KernelImplementationFamily {
     Metal,
     OpenVino,
     Qnn,
+    Rocm,
+    Tpu,
     Wasm,
     WebGpu,
     ProviderFused,
