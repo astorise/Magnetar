@@ -338,6 +338,8 @@ pub enum ProviderConformanceProfile {
     Metal,
     OpenVino,
     Qnn,
+    Rocm,
+    Tpu,
     /// Post-baseline WebGPU hardware profile (`define-post-baseline-provider-roadmap`).
     WebGpu,
     /// Post-baseline quantized execution profile.
@@ -363,6 +365,8 @@ impl ProviderConformanceProfile {
             Self::Metal => "provider-hardware-metal",
             Self::OpenVino => "provider-hardware-openvino",
             Self::Qnn => "provider-hardware-qnn",
+            Self::Rocm => "provider-hardware-rocm",
+            Self::Tpu => "provider-hardware-tpu",
             Self::WebGpu => "provider-hardware-webgpu",
             Self::Quantized => "provider-quantized",
             Self::AdvancedAttention => "provider-advanced-attention",
@@ -644,6 +648,8 @@ impl ProviderConformanceSuite {
                 | ProviderConformanceProfile::Metal
                 | ProviderConformanceProfile::OpenVino
                 | ProviderConformanceProfile::Qnn
+                | ProviderConformanceProfile::Rocm
+                | ProviderConformanceProfile::Tpu
                 | ProviderConformanceProfile::WebGpu => {
                     report
                         .unsupported_optional_features
