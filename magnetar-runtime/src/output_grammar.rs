@@ -3,7 +3,7 @@
 //! A small EBNF-style grammar is parsed, checked and compiled once, before the
 //! decode loop starts, into the same [`CompiledConstraint`] byte automaton the
 //! regex and JSON Schema constraints produce. The automaton is then served by
-//! [`ConstraintRuntime::new`] unchanged, so allowed-token masks, EOS handling
+//! [`ConstraintRuntime::new`](crate::output_constraints::ConstraintRuntime::new) unchanged, so allowed-token masks, EOS handling
 //! (EOS only in an accepting state) and failure reporting are the regex path's.
 //!
 //! Syntax. Whitespace and `#` line comments are ignored, every rule ends with
@@ -84,10 +84,10 @@ struct Grammar {
 
 /// Compiles the EBNF `text` under `budgets` and `grammar_budgets` into a
 /// validated byte automaton. This runs before the decode loop; the result is
-/// served to a request through [`ConstraintRuntime::new`]. Each call returns
+/// served to a request through [`ConstraintRuntime::new`](crate::output_constraints::ConstraintRuntime::new). Each call returns
 /// an independent automaton, and many runtimes may share one through `Arc`.
 ///
-/// [`ConstraintRuntime::new`]: crate::output_constraints::ConstraintRuntime::new
+/// [`ConstraintRuntime::new`](crate::output_constraints::ConstraintRuntime::new): crate::output_constraints::ConstraintRuntime::new
 pub fn compile_grammar(
     text: &str,
     budgets: &ConstraintBudgets,

@@ -4,7 +4,7 @@
 //! This is pure and deterministic: no clock, no threads, no I/O. The caller
 //! supplies the runs in execution order, each tagged with the arm it measured.
 //! The comparison refuses any input that cannot support a decision, and
-//! otherwise returns an [`AbEvidence`] that [`decide_promotion`] consumes.
+//! otherwise returns an [`AbEvidence`] that [`decide_promotion`](crate::tuning_promotion::decide_promotion) consumes.
 //!
 //! - Runs must alternate between the arms, with the same number of runs per
 //!   arm, and every arm needs at least the policy's minimum (5 by owner
@@ -111,7 +111,7 @@ pub struct Bootstrap {
 }
 
 /// A comparison that passed every check. The evidence is what
-/// [`decide_promotion`] takes. The rest records how the interval was computed.
+/// [`decide_promotion`](crate::tuning_promotion::decide_promotion) takes. The rest records how the interval was computed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbComparison {
     pub evidence: AbEvidence,
