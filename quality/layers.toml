@@ -1,6 +1,6 @@
 # Runtime layer map (`layer-and-split-runtime-crate`).
 #
-# Checked on every pull request by `tools/layering-check`, on the six Runtime
+# Checked on every pull request by `tools/layering-check`, on the seven Runtime
 # crates as one module graph:
 #
 #     cargo run -p layering-check -- magnetar-core/src magnetar-graph/src \
