@@ -131,6 +131,13 @@ pub trait Provider: Send + Sync {
     ) -> Option<&dyn crate::kernel_compilation::ProviderKernelCompilationApi> {
         None
     }
+    /// Optional cold-path API for precompiled artifacts. Neither execution
+    /// nor source compilation implies that a Provider accepts binary code.
+    fn kernel_preparation_api(
+        &self,
+    ) -> Option<&dyn crate::kernel_preparation::ProviderKernelPreparationApi> {
+        None
+    }
     /// Whether this Provider can service a generation request needing more
     /// than one decode step (`close-tachyon-scope-audit-gaps` task group
     /// 4). Defaults to `true` so every existing implementor's behavior is
@@ -1265,3 +1272,6 @@ impl From<ProviderError> for ComputeError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
