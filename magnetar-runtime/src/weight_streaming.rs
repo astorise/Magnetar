@@ -167,6 +167,15 @@ impl std::error::Error for WeightStreamError {}
 /// Consumes one verified layer. The bytes are valid only during the call.
 pub type LayerConsumer<'a> = dyn FnMut(usize, &[u8]) -> Result<(), String> + 'a;
 
+/// Host bytes one verified read holds at once: the staged copy of the whole
+/// range plus the chunk buffer `read_verified_range` fills while hashing.
+fn host_read_bytes(len: u64, chunk_bytes: usize) -> Result<u64, WeightStreamError> {
+    let chunk = u64::try_from(chunk_bytes)
+        .map_err(|_| WeightStreamError::Arithmetic)?
+        .min(len);
+    len.checked_add(chunk).ok_or(WeightStreamError::Arithmetic)
+}
+
 /// Admits `len` more bytes on top of `resident` device bytes. The host staging
 /// budget bounds the single verified read that holds `len` bytes. Only the
 /// planner admits loads: a schedule is the sole input to the executor, so the
@@ -175,13 +184,15 @@ fn admit(
     resident: u64,
     layer: usize,
     len: u64,
+    chunk_bytes: usize,
     budget: &StreamBudget,
 ) -> Result<u64, WeightStreamError> {
-    if len > budget.host_staging_bytes {
+    let host = host_read_bytes(len, chunk_bytes)?;
+    if host > budget.host_staging_bytes {
         return Err(WeightStreamError::OverBudget {
             layer,
             class: StreamClass::HostStaging,
-            needed: len,
+            needed: host,
             budget: budget.host_staging_bytes,
         });
     }
@@ -347,7 +358,7 @@ pub fn plan_stream(
                 return Err(WeightStreamError::Overlap { layer });
             }
         }
-        admit(0, layer, range.len, &budget)?;
+        admit(0, layer, range.len, authorization.chunk_bytes, &budget)?;
         previous = Some((range.offset, end));
         requests.push(request);
     }
@@ -376,7 +387,9 @@ pub fn plan_stream(
             let Some(buffer) = free.iter().position(|slot| *slot) else {
                 break;
             };
-            let Ok(next_resident) = admit(resident, next_load, len, &budget) else {
+            let Ok(next_resident) =
+                admit(resident, next_load, len, authorization.chunk_bytes, &budget)
+            else {
                 break;
             };
             generation = generation
@@ -386,7 +399,7 @@ pub fn plan_stream(
             slot_of[next_load] = buffer;
             resident = next_resident;
             peak_device = peak_device.max(resident);
-            peak_host = peak_host.max(len);
+            peak_host = peak_host.max(host_read_bytes(len, authorization.chunk_bytes)?);
             io_bytes = io_bytes
                 .checked_add(len)
                 .ok_or(WeightStreamError::Arithmetic)?;

@@ -688,3 +688,34 @@ fn lifecycle_state_is_unchanged_by_refused_pins() {
     assert_eq!(pins.pinned(&scope(), &matmul_kernel()), None);
     assert_eq!(gens.phase(&g(1)), Some(GenerationLifecycle::Active));
 }
+
+#[test]
+fn rollback_refuses_when_the_target_changes_during_revalidation() {
+    let gens = generations();
+    promoted(&gens, 2);
+    let mut pins = ExecutionPins::new();
+    pins.request_rollback(&gens, &matmul_kernel(), "regression")
+        .expect("request");
+    let other_holder = gens.clone();
+
+    // Generation 1 passes revalidation, but another holder of the shared
+    // registry promotes generation 3 meanwhile, so the rollback target is now
+    // generation 2, which was never revalidated.
+    let refused = pins
+        .apply_rollback(&gens, &matmul_kernel(), StepPhase::Boundary, |target| {
+            assert_eq!(target, &g(1));
+            promote_generation(&other_holder, 3);
+            Ok(())
+        })
+        .expect_err("the target changed");
+
+    assert_eq!(
+        refused,
+        ExecutionPinError::Generations(GenerationLeaseError::RollbackTargetChanged {
+            expected: PreparedKernelGeneration::new(1),
+            actual: Some(PreparedKernelGeneration::new(2)),
+        })
+    );
+    assert_eq!(gens.active(&matmul_kernel()), Some(g(3)));
+    assert_eq!(pins.pending_rollback(&matmul_kernel()), Some("regression"));
+}

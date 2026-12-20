@@ -149,6 +149,12 @@ pub enum GenerationLeaseError {
     },
     NoActiveGeneration(KernelId),
     NoRollbackTarget(KernelId),
+    /// The rollback target changed between the caller's check and the rollback.
+    /// Both values are generation numbers of the same kernel.
+    RollbackTargetChanged {
+        expected: PreparedKernelGeneration,
+        actual: Option<PreparedKernelGeneration>,
+    },
     RollbackWindowClosed {
         generation: GenerationRef,
         step: u64,
@@ -370,13 +376,40 @@ impl GenerationRegistry {
     /// its rollback window is open. The generation it replaces drains. Returns
     /// the generation that is active again.
     pub fn rollback(&self, kernel: &KernelId) -> Result<GenerationRef, GenerationLeaseError> {
+        self.rollback_checked(kernel, None)
+    }
+
+    /// Like [`Self::rollback`], but refuses unless the rollback target is still
+    /// `expected` when the mutation applies. The check and the mutation share
+    /// one lock, so a promotion by another holder cannot slip in between a
+    /// caller's revalidation of `expected` and the rollback.
+    pub fn rollback_to(
+        &self,
+        kernel: &KernelId,
+        expected: &GenerationRef,
+    ) -> Result<GenerationRef, GenerationLeaseError> {
+        self.rollback_checked(kernel, Some(expected))
+    }
+
+    fn rollback_checked(
+        &self,
+        kernel: &KernelId,
+        expected: Option<&GenerationRef>,
+    ) -> Result<GenerationRef, GenerationLeaseError> {
         let mut guard = self.lock();
         let table = &mut *guard;
-        let target = table
-            .slots
-            .get(kernel)
-            .and_then(|slot| slot.previous)
-            .ok_or_else(|| GenerationLeaseError::NoRollbackTarget(kernel.clone()))?;
+        let previous = table.slots.get(kernel).and_then(|slot| slot.previous);
+        if let Some(expected) = expected {
+            let matches = expected.kernel() == kernel && previous == Some(expected.generation());
+            if !matches {
+                return Err(GenerationLeaseError::RollbackTargetChanged {
+                    expected: expected.generation(),
+                    actual: previous,
+                });
+            }
+        }
+        let target =
+            previous.ok_or_else(|| GenerationLeaseError::NoRollbackTarget(kernel.clone()))?;
         let target_ref = GenerationRef::new(kernel.clone(), target);
         let step = table.step;
         let open = matches!(

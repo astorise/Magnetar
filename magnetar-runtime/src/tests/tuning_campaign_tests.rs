@@ -9,7 +9,9 @@ use crate::kernel_artifact::{
     CompiledKernelArtifactId, KernelArtifactTrust, PreparedKernelGeneration,
 };
 use crate::kernel_autotuning::KernelAutotuningCandidate;
-use crate::kernel_generation_leases::{GenerationLifecycle, GenerationRef, GenerationRegistry};
+use crate::kernel_generation_leases::{
+    GenerationLeaseError, GenerationLifecycle, GenerationRef, GenerationRegistry,
+};
 use crate::operator::{OperatorFamily, OperatorId};
 use crate::tuning_campaign::*;
 use crate::tuning_promotion::{
@@ -829,4 +831,28 @@ fn a_promotion_refused_by_a_changed_registry_mutates_nothing() {
     ));
     assert_eq!(campaign.controller().active(), prepared(1));
     assert_eq!(registry.active(&kernel_id()), Some(g(4)));
+}
+
+#[test]
+fn a_registry_refusal_leaves_the_controller_on_the_incumbent() {
+    let config = CampaignConfig::new(1, 0, 1, false).expect("config");
+    let (registry, mut campaign) = setup(&[2], budget(), config);
+    campaign
+        .submit_evidence(auto("ev-1", 2, 1))
+        .expect("qualifying round");
+    // The registry refuses the promotion after the prechecks passed: the
+    // window end overflows, as it would if another holder changed the
+    // registry in between.
+    registry.advance(u64::MAX - 2).expect("advance");
+
+    let refused = campaign
+        .observe_canary(&registry, steady(100))
+        .expect_err("registry refuses");
+
+    assert_eq!(
+        refused,
+        TuningCampaignError::Registry(GenerationLeaseError::CounterOverflow)
+    );
+    assert_eq!(campaign.controller().active(), prepared(1));
+    assert_eq!(registry.active(&kernel_id()), Some(g(1)));
 }

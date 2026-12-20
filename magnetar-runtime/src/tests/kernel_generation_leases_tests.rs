@@ -676,3 +676,23 @@ fn a_cached_capture_is_still_replayed_when_the_policy_lets_work_complete() {
         Ok(CaptureOutcome::Replayed)
     );
 }
+
+#[test]
+fn rollback_to_applies_only_to_the_expected_target() {
+    let reg = GenerationRegistry::new(5);
+    for value in 1..=2 {
+        reg.prepare(g(value)).expect("prepare");
+        reg.promote(&g(value)).expect("promote");
+    }
+    assert_eq!(
+        reg.rollback_to(&kernel_id(), &g(2))
+            .expect_err("generation 2 is not the target"),
+        GenerationLeaseError::RollbackTargetChanged {
+            expected: PreparedKernelGeneration::new(2),
+            actual: Some(PreparedKernelGeneration::new(1)),
+        }
+    );
+    assert_eq!(reg.active(&kernel_id()), Some(g(2)));
+    assert_eq!(reg.rollback_to(&kernel_id(), &g(1)), Ok(g(1)));
+    assert_eq!(reg.active(&kernel_id()), Some(g(1)));
+}

@@ -550,7 +550,7 @@ impl ExecutionPins {
             return self.refuse(step, "apply_rollback", error);
         }
         let from = generations.active(kernel);
-        let to = match generations.rollback(kernel) {
+        let to = match generations.rollback_to(kernel, &target) {
             Ok(to) => to,
             Err(error) => {
                 return self.refuse(

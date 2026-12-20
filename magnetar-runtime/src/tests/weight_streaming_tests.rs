@@ -340,10 +340,35 @@ fn refuses_a_layer_larger_than_the_device_or_host_budget() {
         Err(WeightStreamError::OverBudget {
             layer: 0,
             class: StreamClass::HostStaging,
-            needed: 150,
+            needed: 166,
             budget: 100,
         })
     );
+}
+
+#[test]
+fn host_staging_admission_counts_the_read_chunk_buffer() {
+    // `read_verified_range` holds the staged copy of the range and a separate
+    // chunk buffer (16 bytes here) at the same time, so a layer as large as
+    // the whole host budget does not fit.
+    let bytes = pattern(150);
+    let layers = layers_for(&bytes, &[150]);
+    assert_eq!(
+        plan(budget(1000, 150, 1), 150, &layers),
+        Err(WeightStreamError::OverBudget {
+            layer: 0,
+            class: StreamClass::HostStaging,
+            needed: 166,
+            budget: 150,
+        })
+    );
+    let schedule = plan(budget(1000, 166, 1), 150, &layers).expect("exactly fits");
+    assert_eq!(schedule.peak_host_bytes(), 166);
+    // The chunk buffer never exceeds the range itself.
+    let tiny = pattern(10);
+    let tiny_layers = layers_for(&tiny, &[10]);
+    let schedule = plan(budget(1000, 20, 1), 10, &tiny_layers).expect("10 + 10 fits");
+    assert_eq!(schedule.peak_host_bytes(), 20);
 }
 
 // ---- positive: a model larger than the device budget streams -------------
@@ -352,7 +377,7 @@ fn refuses_a_layer_larger_than_the_device_or_host_budget() {
 fn model_larger_than_device_budget_streams_within_budget() {
     let bytes = pattern(1000);
     let layers = layers_for(&bytes, &[200, 150, 300, 120, 230]);
-    let schedule = plan(budget(300, 300, 1), 1000, &layers).expect("plan admits every layer");
+    let schedule = plan(budget(300, 320, 1), 1000, &layers).expect("plan admits every layer");
 
     assert_eq!(schedule.layer_count(), 5);
     assert!(
@@ -360,7 +385,11 @@ fn model_larger_than_device_budget_streams_within_budget() {
         "planned peak {} exceeds the device budget",
         schedule.peak_device_bytes()
     );
-    assert!(schedule.peak_host_bytes() <= 300);
+    assert_eq!(
+        schedule.peak_host_bytes(),
+        316,
+        "largest layer plus its chunk buffer"
+    );
     assert_eq!(schedule.io_bytes(), 1000, "every byte is read once");
     assert_eq!(schedule.stalled_loads(), 5, "no layer pair fits together");
 

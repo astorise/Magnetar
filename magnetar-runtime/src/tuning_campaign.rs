@@ -698,16 +698,21 @@ impl TuningCampaign {
             });
         }
 
-        let decision = self
-            .controller
-            .submit(evidence, self.config.operator_approves_manual());
-        if self.controller.active() == candidate {
+        // The controller decision is staged on a copy. A promotion commits it
+        // only after the registry accepted the same promotion, so a registry
+        // refusal (a revoked or retired candidate, a counter overflow) leaves
+        // the controller and the registry agreeing about the active generation.
+        let mut staged = self.controller.clone();
+        let decision = staged.submit(evidence, self.config.operator_approves_manual());
+        if staged.active() == candidate {
             registry.promote(&reference)?;
+            self.controller = staged;
             self.last_promotion_tick = Some(self.controller.now_tick());
             self.last_evidence = None;
             self.phase = self.next_candidate(index)?;
             return Ok(self.phase);
         }
+        self.controller = staged;
         self.phase = match decision {
             PromotionDecision::OfferManual => CampaignPhase::AwaitingOperator {
                 generation: candidate,
