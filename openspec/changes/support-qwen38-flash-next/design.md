@@ -718,6 +718,25 @@ Three measurements made on the node after the memory limits of the pods were fix
 - **Limits.** One run for each arm, one pod, one GPU. The two-GPU step, the one Strata's 40.2 ms is compared with, was not measured with the mode (each executor has its own server; its multi-GPU rig prints no server line). The mode needs `CUDA_MODULE_LOADING=EAGER` from the start of the process, and stays off by default.
 - **A later run of the mode hung.** Run 49145691349 (the mode on with `CUDA_MODULE_LOADING=EAGER`, the one-GPU step first, a two-GPU step to follow; the Provider's tree is the same as the measured one, `5837fc8` and its merge `00a076e` do not differ, and the branch had `main` merged in) printed the report of five of the nine passes in the time the step takes in the table's run, about seven minutes (the last server line: 25,104 layers queued, 18,820 requests served), then nothing more during 63 minutes, until it was cancelled by hand. The third question's second appearance was the pass under way. The steps after it did not run, so there is no two-GPU result. The runner and its container were not lost. The cause is not found: the log of a cancelled job holds nothing after the last report, the stream's wait for the host (`experts_wait_reset_kernel`) has no bound, and nothing tells where the host's thread or the Device stopped. One hang in two runs with the mode on, on a tree that did not change, means that the table above is one run that was not repeated, and that the mode stays opt-in and off by default until a wait that ends with an error and a state dump exists.
 
+**Thirty-fourth round: Strata's reference at fork commit 1503ce9 (run 50529470989): the cold first round is faster, the warm decode is where it was.**
+
+Strata's fork moved from commit 7db5058 (engine 0.1.73) to 1503ce9 (engine 0.1.84). Run 50529470989 of 2026-12-19 reran its benchmark (`strata_bench.py`: three different questions of about 46 tokens, each answered with 100 tokens, asked three times, and a prompt of 4,019 tokens three times) on the same host, with the same pod limit (24 GiB), the same two RTX 3060 12 GB and the same arguments, no drafter.
+
+| | run 48482270287 (7db5058, 2026-12-10) | run 50529470989 (1503ce9, 2026-12-19) |
+|---|---|---|
+| median decode | 24.9 tokens/s (40.2 ms a token) | 27.5 tokens/s (36.4 ms a token) |
+| median of the six warm requests (rounds 2 and 3) | 34.8 ms a token | 35.0 ms a token |
+| first round (cold) decode | 9.9 to 17.0 tokens/s | 19.3 to 22.7 tokens/s |
+| median first token | 0.85 s (first round 1.6 to 2.9 s) | 0.91 s (first round 1.0 to 1.2 s) |
+| 4K prefill, median | 232 tokens/s (17.3 s) | 236 tokens/s (17.0 s) |
+
+- **The median moved because the cold first round got faster.** The six warm requests are at 35.0 ms against 34.8 ms, so the warm decode did not move. The earlier run's 34.9 ms on a question asked again agrees with it.
+- **What is new in its log.** The engine splits the layers between the two GPUs itself, from the measured link bandwidth of each (11.8 GB/s for GPU 0, 3.0 GB/s for GPU 1). It kept 28 layers on GPU 0, the best of 46 placements, and predicted 72.5 ms for a decode window. Its caches hold 12,340 of 24,576 ranked expert pairs (about 98 % of the routed mass). It adds a 1 GiB conversation cache and uses 2 CPU pool workers.
+- **Its drafter (MTP).** With the drafter on, one run gave 46.3 ms against 39.5 ms a token and 1.93 s against 1.31 s to the first token, with values spread from 10.7 to 43.1 tokens/s. One run does not settle whether the drafter helps, and the reference stays the run without it.
+- **The gap that remains for Magnetar.** Its latest two-GPU medians are about 47.5 ms a token, about 1.0 s to the first token and about 21 s for a 4K prompt warm. Against Strata's 35.0 ms warm decode that is 1.36 times, and the prefill is 21 s against 17.0 s.
+- **The harness.** The figures the real-export test prints as the ones to meet (the label of the decode and first-token jobs, the prefill label and the protocol report's Strata line) now name run 50529470989: 27.5 tokens/s, 0.91 s and 236 tokens/s.
+- **Limits.** One run for each commit, one pod, one host.
+
 ## Risks / Trade-offs
 
 - **QSA and residual semantics.** They are defined by D7's pinned source, which is public and Apache-2.0. Fixtures come from running that source, never from Strata's binary engine.
