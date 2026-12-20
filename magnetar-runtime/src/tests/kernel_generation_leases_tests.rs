@@ -696,3 +696,33 @@ fn rollback_to_applies_only_to_the_expected_target() {
     assert_eq!(reg.rollback_to(&kernel_id(), &g(1)), Ok(g(1)));
     assert_eq!(reg.active(&kernel_id()), Some(g(1)));
 }
+
+#[test]
+fn promote_over_applies_only_over_the_expected_incumbent() {
+    let reg = GenerationRegistry::new(5);
+    for value in 1..=3 {
+        reg.prepare(g(value)).expect("prepare");
+    }
+    let p = PreparedKernelGeneration::new;
+    // No active generation yet: only `None` matches.
+    assert_eq!(
+        reg.promote_over(&g(1), Some(p(9))),
+        Err(GenerationLeaseError::IncumbentChanged {
+            expected: Some(p(9)),
+            actual: None,
+        })
+    );
+    reg.promote_over(&g(1), None).expect("first promotion");
+    reg.promote(&g(2)).expect("another holder promotes 2");
+    assert_eq!(
+        reg.promote_over(&g(3), Some(p(1))),
+        Err(GenerationLeaseError::IncumbentChanged {
+            expected: Some(p(1)),
+            actual: Some(p(2)),
+        })
+    );
+    assert_eq!(reg.active(&kernel_id()), Some(g(2)));
+    reg.promote_over(&g(3), Some(p(2)))
+        .expect("matching incumbent");
+    assert_eq!(reg.active(&kernel_id()), Some(g(3)));
+}

@@ -692,11 +692,6 @@ impl TuningCampaign {
             });
         }
         let active = self.controller.active();
-        if registry.active(&self.kernel) != Some(GenerationRef::new(self.kernel.clone(), active)) {
-            return Err(TuningCampaignError::RegistryMismatch {
-                reason: "the registry and the controller disagree about the active generation",
-            });
-        }
 
         // The controller decision is staged on a copy. A promotion commits it
         // only after the registry accepted the same promotion, so a registry
@@ -705,7 +700,10 @@ impl TuningCampaign {
         let mut staged = self.controller.clone();
         let decision = staged.submit(evidence, self.config.operator_approves_manual());
         if staged.active() == candidate {
-            registry.promote(&reference)?;
+            // The registry applies the promotion only while `active` is still
+            // its active generation, so evidence measured against `active`
+            // cannot replace a generation promoted by another holder.
+            registry.promote_over(&reference, Some(active))?;
             self.controller = staged;
             self.last_promotion_tick = Some(self.controller.now_tick());
             self.last_evidence = None;

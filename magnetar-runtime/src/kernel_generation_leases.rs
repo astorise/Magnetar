@@ -155,6 +155,12 @@ pub enum GenerationLeaseError {
         expected: PreparedKernelGeneration,
         actual: Option<PreparedKernelGeneration>,
     },
+    /// A conditional promotion found a different active generation than the
+    /// one its caller measured against.
+    IncumbentChanged {
+        expected: Option<PreparedKernelGeneration>,
+        actual: Option<PreparedKernelGeneration>,
+    },
     RollbackWindowClosed {
         generation: GenerationRef,
         step: u64,
@@ -327,8 +333,38 @@ impl GenerationRegistry {
     /// a new revision. The superseded generation drains, held for the rollback
     /// window. No existing plan, capture or lease changes.
     pub fn promote(&self, generation: &GenerationRef) -> Result<(), GenerationLeaseError> {
+        self.promote_checked(generation, None)
+    }
+
+    /// Like [`Self::promote`], but refuses unless the kernel's active
+    /// generation is still `incumbent` (`None` meaning no active generation)
+    /// when the mutation applies. The check and the mutation share one lock, so
+    /// evidence measured against `incumbent` cannot promote over a generation
+    /// another holder promoted in between.
+    pub fn promote_over(
+        &self,
+        generation: &GenerationRef,
+        incumbent: Option<PreparedKernelGeneration>,
+    ) -> Result<(), GenerationLeaseError> {
+        self.promote_checked(generation, Some(incumbent))
+    }
+
+    fn promote_checked(
+        &self,
+        generation: &GenerationRef,
+        incumbent: Option<Option<PreparedKernelGeneration>>,
+    ) -> Result<(), GenerationLeaseError> {
         let mut guard = self.lock();
         let table = &mut *guard;
+        if let Some(expected) = incumbent {
+            let actual = table
+                .slots
+                .get(generation.kernel())
+                .and_then(|slot| slot.active);
+            if actual != expected {
+                return Err(GenerationLeaseError::IncumbentChanged { expected, actual });
+            }
+        }
         let phase = table
             .entries
             .get(generation)

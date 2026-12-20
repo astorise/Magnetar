@@ -825,10 +825,13 @@ fn a_promotion_refused_by_a_changed_registry_mutates_nothing() {
     registry.promote(&g(4)).expect("promote other");
 
     campaign.submit_evidence(auto("ev-1", 2, 1)).expect("round");
-    assert!(matches!(
+    assert_eq!(
         campaign.observe_canary(&registry, steady(100)).unwrap_err(),
-        TuningCampaignError::RegistryMismatch { .. }
-    ));
+        TuningCampaignError::Registry(GenerationLeaseError::IncumbentChanged {
+            expected: Some(prepared(1)),
+            actual: Some(prepared(4)),
+        })
+    );
     assert_eq!(campaign.controller().active(), prepared(1));
     assert_eq!(registry.active(&kernel_id()), Some(g(4)));
 }
