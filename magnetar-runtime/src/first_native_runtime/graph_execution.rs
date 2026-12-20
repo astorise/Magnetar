@@ -339,7 +339,8 @@ pub(super) fn dispatch_first_native_graph_node(
                     reason: format!("graph node '{node_id}' has no output edge"),
                 })?;
         let output_resource_id = ctx.edge_resource(output_edge.as_str());
-        let placement = resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id);
+        let placement =
+            resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id);
         let owner = ctx.output_owner(kv_cache_id);
         (output_resource_id, placement, owner)
     };
@@ -708,7 +709,7 @@ pub(super) fn dispatch_first_native_graph_node(
             for edge_id in &node.outputs[1..] {
                 targets.push((
                     ctx.edge_resource(edge_id.as_str()),
-                    resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id),
+                    resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
                     ctx.output_owner(kv_cache_id),
                 ));
             }
@@ -760,12 +761,12 @@ pub(super) fn dispatch_first_native_graph_node(
             }
             let second: OutputTarget = (
                 ctx.edge_resource(node.outputs[1].as_str()),
-                resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id),
+                resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
                 ctx.output_owner(kv_cache_id),
             );
             let third: OutputTarget = (
                 ctx.edge_resource(node.outputs[2].as_str()),
-                resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id),
+                resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
                 ctx.output_owner(kv_cache_id),
             );
             dispatch_three_output_mixer(
@@ -802,7 +803,7 @@ pub(super) fn dispatch_first_native_graph_node(
             let target = |index: usize| -> OutputTarget {
                 (
                     ctx.edge_resource(node.outputs[index].as_str()),
-                    resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id),
+                    resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
                     ctx.output_owner(kv_cache_id),
                 )
             };
@@ -860,7 +861,7 @@ pub(super) fn dispatch_first_native_graph_node(
             let target = |index: usize| -> OutputTarget {
                 (
                     ctx.edge_resource(node.outputs[index].as_str()),
-                    resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id),
+                    resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
                     ctx.output_owner(kv_cache_id),
                 )
             };
@@ -948,7 +949,7 @@ pub(super) fn dispatch_first_native_graph_node(
             let target = |index: usize| -> OutputTarget {
                 (
                     ctx.edge_resource(node.outputs[index].as_str()),
-                    resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id),
+                    resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
                     ctx.output_owner(kv_cache_id),
                 )
             };
@@ -987,7 +988,7 @@ pub(super) fn dispatch_first_native_graph_node(
             }
             let state_target = (
                 ctx.edge_resource(node.outputs[1].as_str()),
-                resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id),
+                resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
                 ctx.output_owner(kv_cache_id),
             );
             dispatch_token_shift(
@@ -1660,7 +1661,7 @@ pub(super) fn dispatch_first_native_graph_node(
                     })?;
             let second_output_target: OutputTarget = (
                 ctx.edge_resource(second_output_edge.as_str()),
-                resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id),
+                resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
                 ctx.output_owner(kv_cache_id),
             );
             dispatch_qwen_split(
@@ -2646,6 +2647,7 @@ pub(super) fn execute_first_native_graph_nodes(
                             None => MemoryAllocationOwner::Session(kv_cache_id.to_string()),
                         };
                         let placement = resolved_output_placement(
+                            dispatch_ctx.runtime,
                             dispatch_ctx.prepared_plan.as_deref(),
                             node_id,
                         );
@@ -2860,6 +2862,7 @@ pub(super) fn execute_first_native_graph_nodes(
                         let concat_output_target: OutputTarget = (
                             pending_resource.clone(),
                             resolved_output_placement(
+                                dispatch_ctx.runtime,
                                 dispatch_ctx.prepared_plan.as_deref(),
                                 node_id,
                             ),
