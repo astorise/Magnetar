@@ -21,6 +21,7 @@
 ## 4. C09 Pinned execution and rollback controls
 
 - [ ] 4.1 Implement C09: Operators SHALL be able to pin kernel/plan generations, disable individual optimizations and roll back at a safe boundary with diagnostic reasons and reproducible evidence.
+  - Note (2026-12-20): `magnetar-runtime/src/execution_pins.rs` adds the pure model: generation pins per (model, device) validated against the Kernel Registry and the Generation Registry, fail-closed resolution, targeted disables with reference-path fallback, and rollback applied only at a boundary after revalidation. Tests are in `magnetar-runtime/src/tests/execution_pins_tests.rs`. Missing: no scheduler, serving or Provider caller, no pinned-mode conformance run on a qualified profile, and no operator surface, so 4.1 stays unticked.
 - [x] 4.2 Add the positive conformance case: when pinned mode runs an identical qualified profile, verify adaptive retuning and noncontractual nondeterminism are disabled and selected identities are reported.
 - [x] 4.3 Add the failure/isolation case: when a selected generation is revoked or fails at runtime, verify new work stops using it and rollback revalidates trust and resources rather than blindly reviving invalid code.
 

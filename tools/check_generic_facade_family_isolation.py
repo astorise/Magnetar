@@ -32,7 +32,10 @@ import re
 import sys
 from pathlib import Path
 
-FAMILY_PATTERN = re.compile(r"(?i)\b\w*(qwen|llama|gemma|mistral|mixtral|phi)\w*\b")
+FAMILY_PATTERN = re.compile(
+    r"(?i)\b(?:[A-Za-z0-9_]*(?:qwen|llama|gemma|deepseek|mistral|mixtral|glm|kimi|olala|olmo|modernbert|nemotron|smollm)[A-Za-z0-9_]*|"
+    r"[A-Za-z0-9_]*(?<![A-Za-z])(?:phi|kev|laya)(?![A-Za-z])[A-Za-z0-9_]*)\b"
+)
 COMMENT_PATTERN = re.compile(r"//.*")
 
 
@@ -130,10 +133,12 @@ def main() -> int:
             allowed=set(),
         )
 
+    # `inference-components/src/lib.rs` carries a pre-existing `#[cfg(feature = "kev")]`
+    # field initializer for the optional `kev` submodule's tokenizer handle.
     errors += check(
         "LoadedInferenceComponent::load",
         extract_body(inference_src, "pub fn load(", 0, "LoadedInferenceComponent::load"),
-        allowed=set(),
+        allowed={"kev"},
     )
 
     # Audit round 3, MAG-01/MAG-02: register_inference_component_artifact
