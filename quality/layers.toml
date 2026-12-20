@@ -161,6 +161,7 @@ tokenizer = "runtime"
 tuning_campaign = "runtime"
 tuning_promotion = "runtime"
 weight_residency = "runtime"
+weight_streaming = "runtime"
 
 # Modules kept in a higher layer than the one first planned for them, with
 # the dependency that keeps them there.

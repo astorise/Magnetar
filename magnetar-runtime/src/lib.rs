@@ -207,3 +207,4 @@ mod speculation_control_tests;
 #[cfg(test)]
 mod tests;
 pub mod weight_residency;
+pub mod weight_streaming;
