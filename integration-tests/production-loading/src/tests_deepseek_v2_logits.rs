@@ -128,6 +128,19 @@ const VARIANTS: [(&str, Format, &str); 6] = [
     ("gguf-qlora", Format::Gguf, "deepseek2"),
 ];
 
+/// Tiny DeepSeek-V3 decoders with sigmoid routing, a selection bias,
+/// routed scaling and FP8 weights. It declares one group, so this fixture
+/// does not exercise a choice between groups. The reference comes from
+/// the pinned upstream DeepseekV3ForCausalLM used by the Kimi fixture.
+#[test]
+fn a_deepseek_v3_bundle_matches_upstream() {
+    for variant in ["tiny-top1", "tiny-top2"] {
+        let difference =
+            compare_with_reference("deepseek_v3", variant, Format::HuggingFace, "deepseek_v3");
+        eprintln!("deepseek_v3 {variant}: max |logit difference| {difference:.3e}");
+    }
+}
+
 /// Every checkpoint above on CUDA: the CUDA Kernels for the latent
 /// attention's forms, YaRN and the routed experts, reading the GGUF files'
 /// packed `Q8_0` and `Q4_0` weights, against the same references. Run with
