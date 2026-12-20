@@ -78,9 +78,11 @@ use std::{
 };
 
 mod artifacts_tests;
+mod draft_model_source_tests;
 mod generation_routing_tests;
 mod inference_api_tests;
 mod instance_routing_tests;
+mod kernel_generation_leases_tests;
 mod kernels_tests;
 mod kv_cache_tests;
 mod kv_format_planning_tests;
@@ -96,6 +98,7 @@ mod providers_tests;
 mod scheduling_tests;
 mod speculation_wiring_tests;
 mod tensors_tests;
+mod tuning_promotion_tests;
 
 pub(crate) struct TestProvider {
     pub(crate) metadata: ProviderMetadata,

@@ -1,10 +1,11 @@
-Status: **Proposed (RFC lot 1).** No task is implemented yet. Requires lot 0.
+Status: **In progress (RFC lot 1).** The cold-path contracts are additive.
+Runtime activation requires lot 0. No Provider enables external loading.
 
 ## 1. Contracts
 
-- [ ] 1.1 `magnetar-kernel`: `KernelPreparationCapability`, `KernelPreparationRequest`, `PreparedKernelHandle`, `KernelPreparationError` (incompatible target, missing symbol, invalid launch descriptor, resource limit, in use, Provider failure).
-- [ ] 1.2 `magnetar-provider-api`: `Provider::kernel_preparation_api()` defaulting to `None`; `ProviderKernelPreparationApi` (`capability`, `prepare`, `release`).
-- [ ] 1.3 `magnetar:cuda-launch@1`: parsing into `LaunchDescriptor` and validation against the semantic binding, the specialization and Device limits (design D2), with structured errors.
+- [x] 1.1 `magnetar-kernel`: `KernelPreparationCapability`, `KernelPreparationRequest`, `PreparedKernelHandle`, `KernelPreparationError` (incompatible target, missing symbol, invalid launch descriptor, resource limit, in use, Provider failure).
+- [x] 1.2 `magnetar-provider-api`: `Provider::kernel_preparation_api()` defaulting to `None`; `ProviderKernelPreparationApi` (`capability`, `prepare`, `release`).
+- [x] 1.3 `magnetar:cuda-launch@1`: parsing into `LaunchDescriptor` and validation against the semantic binding, the specialization and Device limits (design D2), with structured errors.
 
 ## 2. Runtime
 
@@ -40,7 +41,7 @@ Status: **Proposed (RFC lot 1).** No task is implemented yet. Requires lot 0.
 ## 6. Documentation
 
 - [ ] 6.1 `docs/architecture/kernel-artifact-sources.md`: preparation, the launch descriptor, the experiment's evidence.
-- [ ] 6.2 The CUDA Provider README: precompiled kernel preparation, its limits (CUBIN only, declarative launches) and the execution permission it requires.
+- [x] 6.2 The CUDA Provider README: precompiled kernel preparation, its limits (CUBIN only, declarative launches) and the execution permission it requires. See [CUDA Provider PR 93](https://github.com/astorise/Magnetar-provider-CUDA/pull/93).
 - [ ] 6.3 RFC acceptance criteria 4, 5 and 9 (section 13), checked against the recorded evidence.
 
 ## 7. Inherited items
