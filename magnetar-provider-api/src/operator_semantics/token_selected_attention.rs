@@ -3,7 +3,7 @@
 //! Qwen4-Exp's QSA narrows the causal attention. The selection is the output
 //! of `qsa-select`.
 
-use crate::tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode};
+use crate::tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor};
 
 /// Attention reading a token selection
 /// (`attention.token_selection`, `support-qwen38-flash-next`): query row `r`
@@ -25,9 +25,9 @@ pub fn attention_over_selection(
     window_size: Option<u64>,
     causal: bool,
     score_scale: Option<f32>,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let shape_error =
-        |reason: String| ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason);
+        |reason: String| HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason);
     if score_scale.is_some_and(|scale| !scale.is_finite()) {
         return Err(shape_error("attention scale must be finite".into()));
     }

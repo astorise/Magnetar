@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use crate::tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode};
+use crate::tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor};
 
 const MAX_ELEMENTS: u64 = 67_108_864;
 const MASK64: u64 = u64::MAX;
@@ -21,7 +21,7 @@ fn relative_token_ids(
     tensor: &HostTensor,
     origin: i64,
     what: &str,
-) -> Result<Vec<i64>, ReferenceCpuError> {
+) -> Result<Vec<i64>, HostOperatorError> {
     tensor
         .data
         .iter()
@@ -61,8 +61,8 @@ pub struct NgramEmbedding {
     pub gathered_rows: bool,
 }
 
-fn invalid(reason: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason)
+fn invalid(reason: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason)
 }
 
 fn splitmix64(value: u64) -> u64 {
@@ -203,7 +203,7 @@ impl NgramEmbedding {
     }
 }
 
-fn check(tensor: &HostTensor, shape: &[u64], what: &str) -> Result<(), ReferenceCpuError> {
+fn check(tensor: &HostTensor, shape: &[u64], what: &str) -> Result<(), HostOperatorError> {
     let count = shape.iter().try_fold(1u64, |count, &dim| {
         count
             .checked_mul(dim)
@@ -221,7 +221,7 @@ fn check(tensor: &HostTensor, shape: &[u64], what: &str) -> Result<(), Reference
     Ok(())
 }
 
-fn token_ids(tensor: &HostTensor, what: &str) -> Result<Vec<i64>, ReferenceCpuError> {
+fn token_ids(tensor: &HostTensor, what: &str) -> Result<Vec<i64>, HostOperatorError> {
     tensor
         .data
         .iter()
@@ -253,7 +253,7 @@ fn token_ids(tensor: &HostTensor, what: &str) -> Result<Vec<i64>, ReferenceCpuEr
 pub fn ngram_embedding(
     inputs: &[HostTensor],
     config: NgramEmbedding,
-) -> Result<[HostTensor; 2], ReferenceCpuError> {
+) -> Result<[HostTensor; 2], HostOperatorError> {
     let [ids, context, table] = inputs else {
         return Err(invalid("ngram-embedding requires three inputs"));
     };
@@ -390,7 +390,7 @@ fn project(weight: &HostTensor, input: &[f32]) -> Vec<f32> {
 pub fn ngram_ple(
     inputs: &[HostTensor],
     config: NgramPle,
-) -> Result<[HostTensor; 2], ReferenceCpuError> {
+) -> Result<[HostTensor; 2], HostOperatorError> {
     let [
         hidden,
         embeddings,
@@ -477,7 +477,7 @@ pub fn ngram_ple_from_projections(
     conv: &HostTensor,
     state: &HostTensor,
     config: NgramPle,
-) -> Result<[HostTensor; 2], ReferenceCpuError> {
+) -> Result<[HostTensor; 2], HostOperatorError> {
     let [norm_key, norm_query, norm_conv] = norms;
     let hc = config.hc_count;
     if hc < 2

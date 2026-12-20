@@ -772,6 +772,66 @@ pub(super) fn resolved_kernel_memory_class(
     )
 }
 
+/// Resolves the fallback host-capable [`ProviderBinding`] from the providers
+/// registered on `runtime`.
+///
+/// Order of resolution:
+/// 1. [`REFERENCE_CPU_PROVIDER_NAME`] if explicitly registered (preserves
+///    existing behavior when both a custom CPU provider and Reference CPU are
+///    registered).
+/// 2. The first registered provider (in deterministic `BTreeMap` name order)
+///    whose registered devices are all [`DeviceType::Cpu`].
+/// 3. The first registered provider with no registered devices whose active
+///    kernel advertisements declare exclusively host-accessible memory classes.
+/// 4. [`REFERENCE_CPU_PROVIDER_NAME`] when no host-capable provider is
+///    registered (preserving fail-closed diagnostics for GPU-only or empty
+///    runtimes).
+pub(super) fn default_host_provider_binding(runtime: &Runtime) -> ProviderBinding {
+    let providers = runtime.providers();
+    if providers.provider(REFERENCE_CPU_PROVIDER_NAME).is_some() {
+        return ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    }
+
+    let registry = providers.registry();
+    let mut deviceless_providers = Vec::new();
+    for name in providers.provider_names() {
+        let mut device_count = 0usize;
+        let mut all_cpu = true;
+        for device in registry.devices_for_provider(name) {
+            device_count += 1;
+            all_cpu &= device.device_type() == DeviceType::Cpu;
+        }
+        if device_count > 0 {
+            if all_cpu {
+                return ProviderBinding::new(name);
+            }
+        } else {
+            deviceless_providers.push(name);
+        }
+    }
+
+    for name in deviceless_providers {
+        let mut has_host = false;
+        let mut has_non_host = false;
+        for entry in runtime.kernel_registry().entries() {
+            if entry.active && entry.advertisement.id.provider.as_str() == name {
+                for &class in &entry.advertisement.memory_classes {
+                    if is_host_memory_class(class) {
+                        has_host = true;
+                    } else {
+                        has_non_host = true;
+                    }
+                }
+            }
+        }
+        if has_host && !has_non_host {
+            return ProviderBinding::new(name);
+        }
+    }
+
+    ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
+}
+
 /// The `MemoryPlacement` this dispatch's *output* should be pre-admitted
 /// under (`unify-provider-output-admission-and-residency`'s Decision 3):
 /// mirrors whichever placement the resolved Provider's own
@@ -787,14 +847,10 @@ pub(super) fn resolved_output_placement(
     node: &ExecutionNodeId,
 ) -> MemoryPlacement {
     let Some(prepared_plan) = prepared_plan else {
-        return MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(
-            REFERENCE_CPU_PROVIDER_NAME,
-        ));
+        return MemoryPlacement::ProviderOwnedOpaque(default_host_provider_binding(runtime));
     };
     let Some(binding) = prepared_plan.node_binding(node) else {
-        return MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(
-            REFERENCE_CPU_PROVIDER_NAME,
-        ));
+        return MemoryPlacement::ProviderOwnedOpaque(default_host_provider_binding(runtime));
     };
     let memory_class = provider_memory_class(
         runtime,
@@ -821,8 +877,10 @@ pub(super) fn resolved_output_placement(
 /// rather than the previous hardcoded `REFERENCE_CPU_PROVIDER_NAME` --
 /// `dispatch_reference_cpu_operator_multi` no longer has to guess which
 /// Provider a node actually resolved to when the Prepared Plan already
-/// says so.
+/// says so. When no plan binding is present, falls back to the registered
+/// host-capable provider resolved by [`default_host_provider_binding`].
 pub(super) fn resolved_resource_affinity(
+    runtime: &Runtime,
     prepared_plan: Option<&PreparedExecutionPlan>,
     node: &ExecutionNodeId,
     execution_context: ExecutionContextId,
@@ -830,10 +888,10 @@ pub(super) fn resolved_resource_affinity(
     let base =
         ResourceAffinity::new(FallbackClass::Transparent).with_execution_context(execution_context);
     let Some(prepared_plan) = prepared_plan else {
-        return base.with_provider(ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+        return base.with_provider(default_host_provider_binding(runtime));
     };
     let Some(binding) = prepared_plan.node_binding(node) else {
-        return base.with_provider(ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+        return base.with_provider(default_host_provider_binding(runtime));
     };
     let base = base.with_provider(binding.provider.clone());
     match &binding.device {
@@ -1138,6 +1196,7 @@ fn dispatch_reference_cpu_operator_multi_inner(
         node.clone(),
     ));
     let affinity = resolved_resource_affinity(
+        ctx.runtime,
         ctx.prepared_plan.as_deref(),
         &node,
         ctx.runtime.context().id(),
@@ -1818,6 +1877,7 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
 ) -> Result<NodeValue, InferenceApiError> {
     let (output_id, output_descriptor) = output;
     let affinity = resolved_resource_affinity(
+        ctx.runtime,
         ctx.prepared_plan.as_deref(),
         real_node,
         ctx.runtime.context().id(),

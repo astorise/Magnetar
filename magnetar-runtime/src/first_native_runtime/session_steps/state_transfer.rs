@@ -142,7 +142,7 @@ impl ProductionLoadedModel {
         let binding = state
             .provider
             .clone()
-            .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+            .unwrap_or_else(|| default_host_provider_binding(&self.runtime));
         let provider =
             resolve_kernel_execution_provider(&self.runtime, &binding).map_err(|_| {
                 InferenceStateError::CaptureUnsupported {

@@ -5,7 +5,7 @@
 //! with its own weight. The formulas are those of Transformers'
 //! `Qwen4ExpTextGatedResidual` and decoder layer, pinned in design D7.
 
-use crate::tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode};
+use crate::tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor};
 
 const MAX_ELEMENTS: u64 = 67_108_864;
 
@@ -19,8 +19,8 @@ pub struct GatedResidual {
     pub weight_offset: f32,
 }
 
-fn invalid(reason: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason)
+fn invalid(reason: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason)
 }
 
 fn sigmoid(value: f32) -> f32 {
@@ -36,7 +36,7 @@ fn silu(value: f32) -> f32 {
     value * sigmoid(value)
 }
 
-fn check(tensor: &HostTensor, shape: &[u64], what: &str) -> Result<(), ReferenceCpuError> {
+fn check(tensor: &HostTensor, shape: &[u64], what: &str) -> Result<(), HostOperatorError> {
     let count = shape.iter().try_fold(1u64, |count, &dim| {
         count
             .checked_mul(dim)
@@ -60,7 +60,7 @@ pub fn gated_residual_normalize(
     residual: &HostTensor,
     norm_weight: &HostTensor,
     config: GatedResidual,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let hc = config.hc_count;
     let [tokens, width] = residual.shape[..] else {
         return Err(invalid("gated-residual input must be rank two"));
@@ -105,7 +105,7 @@ pub fn gated_residual_mix(
     normed: &HostTensor,
     up: &HostTensor,
     config: GatedResidual,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let hc = config.hc_count;
     let [tokens, width] = normed.shape[..] else {
         return Err(invalid("gated-residual input must be rank two"));
@@ -164,7 +164,7 @@ pub fn gated_residual_write_weights(inject: &HostTensor, config: GatedResidual) 
 pub fn gated_residual(
     inputs: &[HostTensor],
     config: GatedResidual,
-) -> Result<Vec<HostTensor>, ReferenceCpuError> {
+) -> Result<Vec<HostTensor>, HostOperatorError> {
     if !(4..=5).contains(&inputs.len()) {
         return Err(invalid("gated-residual requires four or five inputs"));
     }
@@ -243,7 +243,7 @@ pub fn gated_residual(
 /// `residual + block_output * write_weights` for every stream: the residual
 /// `[T, hc * H]`, the block output `[T, H]` and the write weights `[T, hc]`
 /// give `[T, hc * H]`.
-pub fn gated_residual_inject(inputs: &[HostTensor]) -> Result<HostTensor, ReferenceCpuError> {
+pub fn gated_residual_inject(inputs: &[HostTensor]) -> Result<HostTensor, HostOperatorError> {
     let [residual, block, write] = inputs else {
         return Err(invalid("gated-residual-inject requires three inputs"));
     };
@@ -279,7 +279,7 @@ pub fn gated_residual_inject(inputs: &[HostTensor]) -> Result<HostTensor, Refere
 
 /// `[T, H]` repeated `count` times along the features: `[T, count * H]`
 /// (the embedding becoming the residual's streams).
-pub fn repeat_features(input: &HostTensor, count: usize) -> Result<HostTensor, ReferenceCpuError> {
+pub fn repeat_features(input: &HostTensor, count: usize) -> Result<HostTensor, HostOperatorError> {
     let [tokens, width] = input.shape[..] else {
         return Err(invalid("repeat-features input must be rank two"));
     };

@@ -2,7 +2,7 @@
 //! earlier tokens each query attends. The formulas are those of
 //! Transformers' `Qwen4ExpTextQSAIndexer`, pinned in design D7.
 
-use crate::tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode};
+use crate::tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor};
 
 const MAX_ELEMENTS: u64 = 67_108_864;
 
@@ -33,11 +33,11 @@ impl QsaSelect {
     }
 }
 
-fn invalid(reason: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason)
+fn invalid(reason: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason)
 }
 
-fn check(tensor: &HostTensor, shape: &[u64], what: &str) -> Result<(), ReferenceCpuError> {
+fn check(tensor: &HostTensor, shape: &[u64], what: &str) -> Result<(), HostOperatorError> {
     let count = shape.iter().try_fold(1u64, |count, &dim| {
         count
             .checked_mul(dim)
@@ -87,7 +87,7 @@ fn rotate(row: &mut [f32], position: usize, config: &QsaSelect) {
 pub fn qsa_select(
     inputs: &[HostTensor],
     config: QsaSelect,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let [queries, keys, norm] = inputs else {
         return Err(invalid("qsa-select requires three inputs"));
     };

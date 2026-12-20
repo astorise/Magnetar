@@ -636,8 +636,8 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
             )
             .collect::<Vec<_>>();
         for (cache, provider_binding) in step_caches {
-            let provider_binding = provider_binding
-                .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+            let provider_binding =
+                provider_binding.unwrap_or_else(|| default_host_provider_binding(runtime));
             if let Ok(provider) = resolve_kernel_execution_provider(runtime, &provider_binding) {
                 release_step_edge_resources(runtime, &provider, &cache);
             }
@@ -656,7 +656,7 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
         let provider_binding = committed
             .provider
             .clone()
-            .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+            .unwrap_or_else(|| default_host_provider_binding(runtime));
         let Ok(provider) = resolve_kernel_execution_provider(runtime, &provider_binding) else {
             return Ok(());
         };

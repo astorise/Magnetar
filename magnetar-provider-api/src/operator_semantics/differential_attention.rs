@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 const MAX_ELEMENTS: usize = 67_108_864;
@@ -21,14 +21,14 @@ pub struct DifferentialAttention {
     pub round_bfloat16: bool,
 }
 
-fn invalid(message: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message)
+fn invalid(message: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message)
 }
 
 /// Read the required core attributes without substituting another profile.
 pub fn differential_attention_from_attributes(
     attrs: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<DifferentialAttention, ReferenceCpuError> {
+) -> Result<DifferentialAttention, HostOperatorError> {
     let number = |name: &str, positive: bool| match attrs.get(name) {
         Some(OperatorAttributeValue::Float(value))
             if value.is_finite()
@@ -63,7 +63,7 @@ pub fn differential_attention_from_attributes(
     })
 }
 
-fn product(dims: &[usize]) -> Result<usize, ReferenceCpuError> {
+fn product(dims: &[usize]) -> Result<usize, HostOperatorError> {
     dims.iter()
         .try_fold(1usize, |n, &dim| {
             n.checked_mul(dim).filter(|&size| size <= MAX_ELEMENTS)
@@ -90,7 +90,7 @@ fn bfloat16(value: f32) -> f32 {
 pub fn differential_attention(
     inputs: &[HostTensor],
     config: DifferentialAttention,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let [q, k, v, lambda] = inputs else {
         return Err(invalid("differential-attention requires four inputs"));
     };
