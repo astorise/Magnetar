@@ -1,6 +1,6 @@
 ## Context
 
-Stage A of [`explore-component-kernel-ir-and-device-routing`](../archive/2026-12-19-explore-component-kernel-ir-and-device-routing/design.md) (decisions D9 and D10, recorded on 2026-12-11 with the maintainer). It needs no spike and moves no performance number. It closes a safety gap that round 32 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md) hit, and it gives every later setting (tier size, reserve, layer split, CPU-lane share) one declared place.
+Stage A of [`explore-component-kernel-ir-and-device-routing`](../2026-12-19-explore-component-kernel-ir-and-device-routing/design.md) (decisions D9 and D10, recorded on 2026-12-11 with the maintainer). It needs no spike and moves no performance number. It closes a safety gap that round 32 of [`support-qwen38-flash-next`](../../support-qwen38-flash-next/design.md) hit, and it gives every later setting (tier size, reserve, layer split, CPU-lane share) one declared place.
 
 What the code does today (read on 2026-12-13, Provider checkout `6ab6604`, Magnetar `main` `f9331ede`):
 
