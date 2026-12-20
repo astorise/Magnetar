@@ -100,6 +100,7 @@ tensor_parallel = "provider-api"
 turboquant = "provider-api"
 
 # Runtime orchestration.
+ab_comparison = "runtime"
 adapter = "runtime"
 adapter_slots = "runtime"
 affinity = "runtime"

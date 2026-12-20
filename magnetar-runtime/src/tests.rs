@@ -77,6 +77,7 @@ use std::{
     },
 };
 
+mod ab_comparison_tests;
 mod artifacts_tests;
 mod draft_model_source_tests;
 mod execution_pins_tests;

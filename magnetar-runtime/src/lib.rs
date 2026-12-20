@@ -4,6 +4,7 @@
 //! architectural modules so the future Component engine and AI domains can be
 //! added through dedicated contracts instead of expanding this file again.
 
+pub mod ab_comparison;
 pub mod adapter;
 pub mod adapter_slots;
 pub mod affinity;
