@@ -82,6 +82,7 @@ mod draft_model_source_tests;
 mod execution_pins_tests;
 mod generation_routing_tests;
 mod inference_api_tests;
+mod inference_state_recurrent_tests;
 mod instance_routing_tests;
 mod kernel_generation_leases_tests;
 mod kernels_tests;
