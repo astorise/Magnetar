@@ -80,7 +80,9 @@ use std::{
 mod ab_comparison_tests;
 mod artifacts_tests;
 mod draft_model_source_tests;
+mod dtype_planning_tests;
 mod execution_pins_tests;
+mod fusion_qualification_tests;
 mod generation_routing_tests;
 mod inference_api_tests;
 mod inference_state_recurrent_tests;
@@ -99,6 +101,7 @@ mod moe_expert_placement_tests;
 mod multiplex_conformance_tests;
 mod output_grammar_tests;
 mod providers_tests;
+mod quantized_weight_admission_tests;
 mod scheduling_tests;
 mod speculation_wiring_tests;
 mod tensors_tests;

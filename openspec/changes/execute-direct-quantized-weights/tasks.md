@@ -9,12 +9,14 @@
 - [ ] 2.1 Implement B03: Providers SHALL compute directly from validated Q8_0 and then Q4_K/Q5_K packed weights, preserving block scales, zero conventions and layouts without mandatory whole-model F32 dequantization.
 - [x] 2.2 (Q8_0, Q4_K, Q5_K and Q6_K on CUDA and the optimized CPU Provider) Add the positive conformance case: when a real checkpoint in a supported quantized profile generates multiple tokens, verify kernel and residency evidence proves packed-weight computation and quality passes.
 - [ ] 2.3 Add the failure/isolation case: when a block is truncated or quantization metadata is incompatible, verify ingestion or preparation rejects it before dispatch and does not silently relabel dequantized execution as direct.
+  - Note (2026-12-20): left unticked. `magnetar-runtime/src/quantized_weight_admission.rs` adds a pure admission rule with named refusals and an explicit fallback marker, but it is not wired into any ingestion or preparation path. The loader path (`packed_weight_from_raw_bytes` to `PackedWeight::new`) already rejects truncated bytes, but has no test for it, and no GPTQ or AWQ loader exists.
 
 ## 3. B04 Direct GPTQ and AWQ matrix execution
 
 - [ ] 3.1 Implement B04: Qualified GPTQ/AWQ profiles SHALL validate packing, group sizes, scales, zeros and calibration provenance and execute direct matrix kernels on real checkpoints.
 - [ ] 3.2 Add the positive conformance case: when a declared GPTQ or AWQ checkpoint completes generation, verify logits, downstream quality and memory are compared against its calibrated reference.
 - [ ] 3.3 Add the failure/isolation case: when a group layout or calibration profile is unsupported, verify the loader or planner returns an explicit incompatibility and any dequantized fallback is opt-in and separately measured.
+  - Note (2026-12-20): left unticked. `magnetar-runtime/src/quantized_weight_admission.rs` adds a pure admission rule with named refusals and an explicit fallback marker, but it is not wired into any ingestion or preparation path. The loader path (`packed_weight_from_raw_bytes` to `PackedWeight::new`) already rejects truncated bytes, but has no test for it, and no GPTQ or AWQ loader exists.
 
 ## 4. Qualification, rollout and documentation
 
