@@ -100,6 +100,14 @@ fn provider_roadmap_reference_cpu_remains_correctness_baseline() {
         ProviderRoadmapFallbackEdge::QnnToReferenceCpu
     );
     assert_eq!(
+        ProviderRoadmapHardwareFamily::Rocm.primary_fallback_edge(),
+        ProviderRoadmapFallbackEdge::RocmToReferenceCpu
+    );
+    assert_eq!(
+        ProviderRoadmapHardwareFamily::Tpu.primary_fallback_edge(),
+        ProviderRoadmapFallbackEdge::TpuToReferenceCpu
+    );
+    assert_eq!(
         ProviderRoadmapHardwareFamily::WebGpu.primary_fallback_edge(),
         ProviderRoadmapFallbackEdge::WebGpuToBrowserCpuLike
     );
@@ -112,6 +120,8 @@ fn provider_roadmap_denies_native_handle_exposure_for_every_hardware_family() {
         ProviderRoadmapHardwareFamily::Metal,
         ProviderRoadmapHardwareFamily::OpenVino,
         ProviderRoadmapHardwareFamily::Qnn,
+        ProviderRoadmapHardwareFamily::Rocm,
+        ProviderRoadmapHardwareFamily::Tpu,
     ] {
         assert!(
             !family.native_handle_kinds().is_empty(),
@@ -220,8 +230,10 @@ fn provider_roadmap_cli_may_pass_policy_preference_without_authority() {
 #[test]
 fn provider_roadmap_conformance_profiles_are_declared_without_implying_readiness() {
     let ids = provider_roadmap_conformance_profile_ids();
-    assert_eq!(ids.len(), 9);
+    assert_eq!(ids.len(), 11);
     assert!(ids.values().all(|required| !required));
+    assert!(ids.contains_key(ProviderConformanceProfile::Rocm.id()));
+    assert!(ids.contains_key(ProviderConformanceProfile::Tpu.id()));
     assert!(ids.contains_key(ProviderConformanceProfile::Quantized.id()));
     assert!(ids.contains_key(ProviderConformanceProfile::AdvancedAttention.id()));
     assert!(ids.contains_key(ProviderConformanceProfile::FusedKernel.id()));
@@ -329,12 +341,18 @@ fn provider_roadmap_device_metadata_templates_carry_family_memory_classes() {
         ProviderRoadmapHardwareFamily::Metal,
         ProviderRoadmapHardwareFamily::OpenVino,
         ProviderRoadmapHardwareFamily::Qnn,
+        ProviderRoadmapHardwareFamily::Rocm,
+        ProviderRoadmapHardwareFamily::Tpu,
         ProviderRoadmapHardwareFamily::WebGpu,
     ] {
         let device = family.device_metadata_template();
         assert_eq!(device.memory_class_support, family.memory_classes());
         assert!(!device.vendor.is_empty());
         assert!(!device.architecture.is_empty());
+        assert_eq!(
+            family.conformance_profile().id(),
+            format!("provider-hardware-{}", family.id())
+        );
     }
 }
 
@@ -434,6 +452,8 @@ fn provider_roadmap_allows_hardware_and_optimized_provider_names() {
         "MetalProvider",
         "OpenVinoProvider",
         "QnnProvider",
+        "RocmProvider",
+        "TpuProvider",
         "WebGpuProvider",
         "OptimizedCpuProvider",
         "ReferenceCpuProvider",
