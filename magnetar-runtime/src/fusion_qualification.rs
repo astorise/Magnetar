@@ -675,17 +675,22 @@ fn evaluate(
             ));
         };
         let node = pending.remove(position);
-        let name = node.operator.name();
+        // The graph's own operator identity (namespace, name, version and
+        // family) selects the advertisement and the catalog entry. A name-only
+        // match would run the built-in Reference CPU implementation for a
+        // custom-namespace or unsupported-version operator and report
+        // `Qualified` without executing what the graph declares.
+        let name = node.operator.to_string();
         let advertisement = advertisements
             .iter()
-            .find(|advertisement| advertisement.id.name == name)
+            .find(|advertisement| advertisement.implemented_operator == node.operator)
             .ok_or_else(|| HarnessError::NoAdvertisement {
-                operator: name.to_string(),
+                operator: name.clone(),
             })?;
         let operator = catalog
-            .get(&advertisement.implemented_operator)
+            .get(&node.operator)
             .map_err(|_| HarnessError::NoAdvertisement {
-                operator: name.to_string(),
+                operator: name.clone(),
             })?;
         let mut invocation = KernelInvocation::new(
             KernelInvocationId::new(node.id.as_str()),

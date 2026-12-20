@@ -653,3 +653,38 @@ fn tensors_of_different_shapes_are_not_compared() {
         Err(TensorMismatch::Shape)
     );
 }
+
+/// Replaces the whole Operator identity of `node`, so a test can give a
+/// built-in name a foreign namespace or an unsupported version.
+fn set_operator_id(graph: &mut ExecutionGraph, node: &str, operator: OperatorId) {
+    graph
+        .nodes
+        .get_mut(&ExecutionNodeId::new(node))
+        .expect("the node exists")
+        .operator = operator;
+}
+
+#[test]
+fn a_foreign_namespace_or_unsupported_version_is_not_run_as_the_built_in_operator() {
+    let unfused = FusionPattern::SiluMul.unfused_graph(SHAPE);
+    let (fused, fusions) = FusionPattern::SiluMul.fuse(&unfused);
+    let inputs = BTreeMapInputs::for_graph(&unfused, 1.0);
+    let honest = qualify_case(&unfused, &fused, fusions, &inputs.0, &policy());
+    assert!(honest.is_ok(), "the untouched graphs still run");
+
+    for operator in [
+        OperatorId::new("acme", "mul", 1, OperatorFamily::Tensor),
+        OperatorId::magnetar("mul", 99, OperatorFamily::Tensor),
+    ] {
+        let mut tampered = unfused.clone();
+        set_operator_id(&mut tampered, "act", operator.clone());
+        let error = qualify_case(&tampered, &fused, fusions, &inputs.0, &policy())
+            .expect_err("an operator the Provider does not advertise must not run");
+        assert_eq!(
+            error,
+            HarnessError::NoAdvertisement {
+                operator: operator.to_string()
+            }
+        );
+    }
+}
