@@ -155,6 +155,9 @@ pub enum GenerationLeaseError {
     },
     AlreadyRevoked(GenerationRef),
     CounterOverflow,
+    /// A capture's generation was revoked under a policy that interrupts
+    /// in-flight work, so the capture must not be replayed.
+    Interrupted(InFlightInterruption),
 }
 
 /// The state of one generation, held under the registry lock.
@@ -748,13 +751,21 @@ impl CaptureTable {
     }
 
     /// Replays the capture under `key`, or records one that leases every
-    /// generation in the key.
+    /// generation in the key. A replay is refused with
+    /// [`GenerationLeaseError::Interrupted`] when a generation of the capture was
+    /// revoked under a policy that interrupts in-flight work.
     pub fn replay_or_record(
         &mut self,
         registry: &GenerationRegistry,
         key: CaptureKey,
     ) -> Result<CaptureOutcome, GenerationLeaseError> {
-        if self.captures.contains_key(&key) {
+        if let Some(leases) = self.captures.get(&key) {
+            // A revocation that interrupts in-flight work applies to a cached
+            // capture as it does to a plan: refuse the replay and let the holder
+            // decide when to drop the capture. `AllowToComplete` still replays.
+            leases
+                .check_step_boundary()
+                .map_err(GenerationLeaseError::Interrupted)?;
             return Ok(CaptureOutcome::Replayed);
         }
         let leases = registry.acquire(key.generations().cloned())?;

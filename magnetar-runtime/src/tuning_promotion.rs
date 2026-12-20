@@ -495,6 +495,12 @@ pub enum RejectReason {
     RePromotionBarred,
     /// The candidate is already the active generation.
     AlreadyActive,
+    /// The evidence was measured against a generation other than the active
+    /// one, so it says nothing about the gain over what is serving.
+    IncumbentMismatch {
+        active: PreparedKernelGeneration,
+        measured_against: PreparedKernelGeneration,
+    },
 }
 
 /// The outcome of a promotion decision.
@@ -778,6 +784,11 @@ impl TargetPromotionController {
         ) {
             if candidate == self.active {
                 record.decision = PromotionDecision::Reject(RejectReason::AlreadyActive);
+            } else if evidence.incumbent != self.active {
+                record.decision = PromotionDecision::Reject(RejectReason::IncumbentMismatch {
+                    active: self.active,
+                    measured_against: evidence.incumbent,
+                });
             } else if self.barred.contains(&candidate)
                 && self.presented_evidence.contains(&evidence.evidence_id)
             {

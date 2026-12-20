@@ -621,3 +621,58 @@ fn hundred_promote_cycles_with_in_flight_holders_leave_nothing_behind() {
     );
     assert_eq!(reg.take_events().len(), 100);
 }
+
+#[test]
+fn a_cached_capture_is_not_replayed_after_a_policy_that_interrupts() {
+    for (policy, expected) in [
+        (
+            RevocationInFlightPolicy::CancelIfSafe,
+            InFlightInterruption::Cancelled(g(1)),
+        ),
+        (
+            RevocationInFlightPolicy::FailClosed,
+            InFlightInterruption::FailedClosed(g(1)),
+        ),
+        (
+            RevocationInFlightPolicy::ProviderSpecific,
+            InFlightInterruption::ProviderDecides(g(1)),
+        ),
+    ] {
+        let reg = registry();
+        promoted(&reg, 1);
+        let mut captures = CaptureTable::new();
+        let key = CaptureKey::new("decode-graph", [g(1)]);
+        captures
+            .replay_or_record(&reg, key.clone())
+            .expect("record");
+
+        reg.revoke(&g(1), policy).expect("revoke");
+
+        assert_eq!(
+            captures.replay_or_record(&reg, key.clone()),
+            Err(GenerationLeaseError::Interrupted(expected)),
+            "policy {policy:?}"
+        );
+        // The capture still holds its lease: the holder decides when to drop it.
+        assert_eq!(reg.leases(&g(1)), Some(1));
+    }
+}
+
+#[test]
+fn a_cached_capture_is_still_replayed_when_the_policy_lets_work_complete() {
+    let reg = registry();
+    promoted(&reg, 1);
+    let mut captures = CaptureTable::new();
+    let key = CaptureKey::new("decode-graph", [g(1)]);
+    captures
+        .replay_or_record(&reg, key.clone())
+        .expect("record");
+
+    reg.revoke(&g(1), RevocationInFlightPolicy::AllowToComplete)
+        .expect("revoke");
+
+    assert_eq!(
+        captures.replay_or_record(&reg, key),
+        Ok(CaptureOutcome::Replayed)
+    );
+}

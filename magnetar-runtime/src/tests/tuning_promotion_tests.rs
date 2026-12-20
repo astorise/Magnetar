@@ -1073,3 +1073,37 @@ fn a_recommendation_with_a_malformed_payload_digest_is_rejected() {
         }
     );
 }
+
+#[test]
+fn evidence_measured_against_another_generation_is_refused() {
+    let mut c = controller();
+    // Generation 2 is promoted over generation 1.
+    assert_eq!(
+        c.submit(evidence(120, 40), false),
+        PromotionDecision::AutoPromote
+    );
+    assert_eq!(c.active(), generation(2));
+
+    // Generation 3 measured against generation 1 says nothing about the gain
+    // over generation 2, which is the one serving.
+    let mut stale = evidence(120, 40);
+    stale.evidence_id = "ev-2".to_owned();
+    stale.candidate = generation(3);
+    stale.incumbent = generation(1);
+    assert_eq!(
+        c.submit(stale, true),
+        PromotionDecision::Reject(RejectReason::IncumbentMismatch {
+            active: generation(2),
+            measured_against: generation(1),
+        })
+    );
+    assert_eq!(c.active(), generation(2), "the active generation is kept");
+
+    // The same candidate measured against the active generation promotes.
+    let mut current = evidence(120, 40);
+    current.evidence_id = "ev-3".to_owned();
+    current.candidate = generation(3);
+    current.incumbent = generation(2);
+    assert_eq!(c.submit(current, false), PromotionDecision::AutoPromote);
+    assert_eq!(c.active(), generation(3));
+}
