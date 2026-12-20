@@ -39,6 +39,7 @@ pub use magnetar_provider_api::execution;
 pub mod execution_pins;
 pub mod first_native_implementation_cut;
 pub mod first_native_runtime;
+pub mod fusion_qualification;
 pub mod generation;
 pub use magnetar_engine::graph_builder_capability;
 pub use magnetar_graph::graph_fusion;
