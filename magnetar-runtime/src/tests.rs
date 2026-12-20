@@ -96,6 +96,7 @@ mod model_scope_keys_tests;
 mod moe_expert_cache_tests;
 mod moe_expert_placement_tests;
 mod multiplex_conformance_tests;
+mod output_grammar_tests;
 mod providers_tests;
 mod scheduling_tests;
 mod speculation_wiring_tests;

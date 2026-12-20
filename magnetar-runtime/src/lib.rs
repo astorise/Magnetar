@@ -85,6 +85,7 @@ pub mod moe_expert_placement;
 pub mod multi_device_placement;
 pub mod observability;
 pub mod output_constraints;
+pub mod output_grammar;
 pub mod overlap_scheduling;
 pub mod prefill_admission;
 pub use magnetar_core::operator;
