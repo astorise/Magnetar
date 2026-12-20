@@ -4,6 +4,9 @@ Status: written on 2026-12-16 in the worktree of branch `worktree-agent-a106a03b
 which merges `claude/eager-babbage-qa4su4` (owner decisions in `docs/owner-decisions.md`).
 No code of any `MAGNETAR_*` variable is migrated here: this document decides where each
 value belongs (owner decision F10) and records what the code does today.
+Since then, the CUDA Provider's 14 policy values were declared to the Runtime by
+astorise/Magnetar-provider-CUDA#90 (2026-12-19), each variable kept as its override; the design's
+section "Evidence (tasks 4.1 to 4.3)" lists them.
 
 Rule applied (F10): a variable that sets a memory or performance budget becomes a field of
 `RuntimeConfig::tuning` (`magnetar-runtime/src/tuning_policy.rs`); a diagnostic stays an

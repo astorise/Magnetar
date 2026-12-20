@@ -186,7 +186,7 @@ Stay environment: `MAGNETAR_CUDA_MULTI_CAPTURE`, `_TENSOR_CORES`, `_PACKED_WEIGH
 
 ## What this design does not establish
 
-- Whether a bound on pinned memory changes any measured number. It is expected not to, since the defaults are kept, and one two-GPU run of the protocol checks it. It is one run on one pod.
+- Whether a bound on pinned memory changes any measured number. It is expected not to, since the defaults are kept, and one two-GPU run of the protocol checks it. It is one run on one pod. Run on 2026-12-20 with the defaults: nothing moved (section "Evidence (tasks 4.1 to 4.3)").
 - The right node share. The 60 % is today's constant.
 - That the Provider's three allocation sites are the only ones that page-lock. Task 1.2 greps for the others (the CPU Provider, the loader).
 
