@@ -40,9 +40,11 @@
 
 ## 4. Evidence
 
-- [ ] 4.1 `fmt`, `clippy -D warnings` and the tests of each touched crate pass; OpenSpec validates strictly.
-  - Raison: Reste ouvert: fmt, clippy et tests des crates touchés passent ; OpenSpec n'est pas validé ici (outil non lancé dans ce tour).
-- [ ] 4.2 One two-GPU run of the protocol on the implementation branch, with the defaults, run once and compared with a run of the same protocol on `main`: decode, first token, the arena and tier lines and the new line must match within the noise of a single run. It checks that nothing moved and is not a performance claim. A GPU job, one at a time on the node, after 3.x is done.
-  - Raison: Reste ouvert: exige une exécution GPU sur le runner.
-- [ ] 4.3 Record the result and its limits (one run, one pod) in the design, and list the variables that moved to the policy.
-  - Raison: Reste ouvert: dépend de 4.2.
+- [x] 4.1 `fmt`, `clippy -D warnings` and the tests of each touched crate pass; OpenSpec validates strictly.
+  - Done on 2026-12-20, on `main` at `15daf4db` with the CUDA Provider at `f3c33bb`: `fmt`, `clippy -D warnings` and `cargo test --locked` pass on `magnetar-runtime`, `magnetar-provider-api` and `magnetar-graph` (2155 passed, 0 failed, 2 ignored) and on the CUDA Provider (225 passed, 0 failed, 15 ignored, the ignored ones need a GPU). `openspec validate govern-provider-tuning-and-host-memory --strict` passes (OpenSpec 1.2.0).
+  - The Provider's GPU tests ran in the `module / gpu` jobs of astorise/Magnetar-provider-CUDA#89 (207 tests, including the two quota tests) and #90 (231).
+- [x] 4.2 One two-GPU run of the protocol on the implementation branch, with the defaults, run once and compared with a run of the same protocol on `main`: decode, first token, the arena and tier lines and the new line must match within the noise of a single run. It checks that nothing moved and is not a performance claim. A GPU job, one at a time on the node, after 3.x is done.
+  - Done on 2026-12-20: two runs of `qwen4exp-cuda.yml` with the same inputs and the defaults. A is run 50594151213 on `main` at `15daf4db` (Provider `f3c33bb`); B is run 50599087047 on `claude/track-a-baseline-pin` at `686b5736` (same Magnetar commit, Provider pin back at `4a6b05a`, before Track A).
+  - Nothing moved: on two GPUs the expert cache counts match to the unit (run 1: 90.8 % hits, 6259 misses; runs 2 and 3: 91.3 %, 5961 misses), the decode medians match (0.055 to 0.058 s), the first tokens match (3.45 s, then 1.67 to 1.68 s) and the 4K prompt is within 1 %. The arena line is the same. One run each, one pod: not a performance claim.
+- [x] 4.3 Record the result and its limits (one run, one pod) in the design, and list the variables that moved to the policy.
+  - Done on 2026-12-20: the result, its limits (one run each, one pod, quota unbounded, tier and routed mode off) and the 14 values that moved to the policy, each with its environment override, are in `design.md`, section "Evidence (tasks 4.1 to 4.3)".
