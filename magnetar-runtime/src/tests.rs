@@ -98,6 +98,7 @@ mod providers_tests;
 mod scheduling_tests;
 mod speculation_wiring_tests;
 mod tensors_tests;
+mod tuning_campaign_tests;
 mod tuning_promotion_tests;
 
 pub(crate) struct TestProvider {

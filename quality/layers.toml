@@ -158,6 +158,7 @@ serving_loop = "runtime"
 serving_routing = "runtime"
 session = "runtime"
 tokenizer = "runtime"
+tuning_campaign = "runtime"
 tuning_promotion = "runtime"
 weight_residency = "runtime"
 
