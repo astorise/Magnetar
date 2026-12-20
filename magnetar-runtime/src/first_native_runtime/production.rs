@@ -2829,7 +2829,7 @@ pub(super) fn expect_single_string_invocation_result(
         [ComponentValue::String(value)] => Ok(value.clone()),
         values => Err(E2eConformanceError::GraphValidationFailed {
             reason: format!(
-                "Qwen Component export '{operation}' returned {values:?}, expected a single string"
+                "Model Component export '{operation}' returned {values:?}, expected a single string"
             ),
         }),
     }
