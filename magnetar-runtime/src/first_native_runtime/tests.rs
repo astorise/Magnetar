@@ -4070,7 +4070,7 @@ pub(super) fn forward_logits_with_weights(
 /// counterpart (`add-real-multi-device-model-instance-placement`): loads a
 /// segment-only Model Instance for decoder layer range `[start_layer,
 /// end_layer)` (`filter_manifest_for_layer_range`/
-/// `qwen_weight_name_in_layer_range`), builds its real prefill-segment
+/// `first_native_weight_name_in_layer_range`), builds its real prefill-segment
 /// graph through the real Qwen Component
 /// (`build_first_native_prefill_graph_segment_for_config`), and runs it
 /// with `boundary_hidden` bound to `input.hidden_states_in` when
@@ -4102,7 +4102,7 @@ pub(super) fn forward_segment_logits_with_weights(
     let mut segment_weights = weights.clone();
     qwen_weights_with_derived_lm_head(fixture, &mut segment_weights)?;
     segment_weights.retain(|name, _| {
-        qwen_weight_name_in_layer_range(name, start_layer, end_layer, num_hidden_layers)
+        first_native_weight_name_in_layer_range(name, start_layer, end_layer, num_hidden_layers)
     });
 
     let mut runtime = build_runtime_trusting_fixture(fixture);
@@ -4457,7 +4457,9 @@ pub(super) fn check_two_segment_split_decode_step_matches_full_graph_decode()
         &segment_cache,
         &prompt,
         mid,
-        Some(QwenSegmentBoundaryInput::Host(segment_one_prefill_hidden)),
+        Some(FirstNativeSegmentBoundaryInput::Host(
+            segment_one_prefill_hidden,
+        )),
         None,
         Some(0),
     )?;
@@ -4508,7 +4510,9 @@ pub(super) fn check_two_segment_split_decode_step_matches_full_graph_decode()
         &segment_cache,
         &[admitted],
         mid,
-        Some(QwenSegmentBoundaryInput::Host(segment_one_decode_hidden)),
+        Some(FirstNativeSegmentBoundaryInput::Host(
+            segment_one_decode_hidden,
+        )),
         Some(&segment_two_prefill_outcome.layer_kv),
         Some(prompt_len),
     )?;

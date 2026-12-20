@@ -1,6 +1,6 @@
 ## Why
 
-Round 32 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md) killed a GPU job: two host tiers of 12 GiB, each sized for one Device, pinned 24 GiB in a container limited to 24 GiB. Three facts of the code explain it and none of them is specific to that run (read on 2026-12-13, Provider checkout `6ab6604`):
+Round 32 of [`support-qwen38-flash-next`](../../support-qwen38-flash-next/design.md) killed a GPU job: two host tiers of 12 GiB, each sized for one Device, pinned 24 GiB in a container limited to 24 GiB. Three facts of the code explain it and none of them is specific to that run (read on 2026-12-13, Provider checkout `6ab6604`):
 
 - **The Provider's cap counts one tier, never the node.** `safe_limit` in `providers/cuda/src/kernels/host_tier.rs` caps a tier at 60 % of the smaller of the host's `MemTotal` and the container's `memory.max`. Each Device has its own cache and its own tier, so two tiers can together reach 1.2 times the container's limit.
 - **The Runtime already has a bound, and the Provider does not draw from it.** `MemoryManagerConfig` (`magnetar-graph/src/memory.rs`) carries `max_pinned_host_bytes` (0 means unbounded) and `allow_native_pinned_memory`. The CUDA Provider page-locks memory by calling `alloc_pinned` (the arena's ring slots, the host tier) and `cuMemHostAlloc` (the host signal words) itself. None of it goes through the manager, so the Runtime neither limits nor sees it.
@@ -8,7 +8,7 @@ Round 32 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md
 
 The layer placement is the pattern to follow: the Runtime decides it and hands it to the Provider through `ProviderExecutionApi::apply_layer_placement` before any weight is written, and `MAGNETAR_LAYER_PLACEMENT_SHARES` is a Runtime-side override, not a Provider's private variable.
 
-The maintainer decided on 2026-12-11 (D9 and D10 of [`explore-component-kernel-ir-and-device-routing`](../archive/2026-12-19-explore-component-kernel-ir-and-device-routing/design.md)) that the Runtime owns the host-memory budget, that a configuration declares it, and that an optimizer of the declared values, if any, comes after the configuration. That exploration names this work "stage A, a change of its own". This is that change.
+The maintainer decided on 2026-12-11 (D9 and D10 of [`explore-component-kernel-ir-and-device-routing`](../2026-12-19-explore-component-kernel-ir-and-device-routing/design.md)) that the Runtime owns the host-memory budget, that a configuration declares it, and that an optimizer of the declared values, if any, comes after the configuration. That exploration names this work "stage A, a change of its own". This is that change.
 
 ## What Changes
 

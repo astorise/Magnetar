@@ -1,6 +1,7 @@
 //! Per-operator dispatch through the Kernel Registry and prepared plans.
 
 use super::*;
+use crate::device::DeviceType;
 
 /// A row-wise reference projection and the dispatches that produced it.
 ///
@@ -546,17 +547,214 @@ pub(super) fn node_input_resource(
     }
 }
 
+/// Whether a [`KernelMemoryClass`] is host-accessible (matching
+/// [`TensorMemoryClass::is_host_accessible`]).
+const fn is_host_memory_class(class: KernelMemoryClass) -> bool {
+    matches!(
+        class,
+        KernelMemoryClass::Host
+            | KernelMemoryClass::PinnedHost
+            | KernelMemoryClass::Unified
+            | KernelMemoryClass::Shared
+    )
+}
+
+/// Bitmask helper for collecting advertised [`KernelMemoryClass`] values
+/// without heap allocation on the per-node dispatch path.
+#[derive(Clone, Copy, Default)]
+struct MemoryClassFlags(u8);
+
+impl MemoryClassFlags {
+    const fn bit(class: KernelMemoryClass) -> u8 {
+        match class {
+            KernelMemoryClass::Host => 1 << 0,
+            KernelMemoryClass::PinnedHost => 1 << 1,
+            KernelMemoryClass::Device => 1 << 2,
+            KernelMemoryClass::Unified => 1 << 3,
+            KernelMemoryClass::Shared => 1 << 4,
+            KernelMemoryClass::ProviderOwned => 1 << 5,
+            KernelMemoryClass::BrowserLinearMemory => 1 << 6,
+            KernelMemoryClass::FutureWebGpuBuffer => 1 << 7,
+        }
+    }
+
+    fn extend(&mut self, classes: &BTreeSet<KernelMemoryClass>) {
+        for &class in classes {
+            self.0 |= Self::bit(class);
+        }
+    }
+
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    const fn contains(self, class: KernelMemoryClass) -> bool {
+        (self.0 & Self::bit(class)) != 0
+    }
+
+    /// Selects the preferred memory class from this non-empty set.
+    ///
+    /// When `prefers_host` is true (e.g. a CPU device), host-accessible
+    /// classes take precedence over `Device`; otherwise `Device` wins over
+    /// host-accessible classes so multi-class GPU accelerators (such as Metal
+    /// advertising `{Device, Unified}` or CUDA advertising
+    /// `{Device, PinnedHost}`) remain device-resident.
+    const fn preferred(self, prefers_host: bool) -> Option<KernelMemoryClass> {
+        if self.is_empty() {
+            return None;
+        }
+        let order = if prefers_host {
+            [
+                KernelMemoryClass::Host,
+                KernelMemoryClass::Unified,
+                KernelMemoryClass::Shared,
+                KernelMemoryClass::PinnedHost,
+                KernelMemoryClass::Device,
+                KernelMemoryClass::ProviderOwned,
+                KernelMemoryClass::BrowserLinearMemory,
+                KernelMemoryClass::FutureWebGpuBuffer,
+            ]
+        } else {
+            [
+                KernelMemoryClass::Device,
+                KernelMemoryClass::Host,
+                KernelMemoryClass::Unified,
+                KernelMemoryClass::Shared,
+                KernelMemoryClass::PinnedHost,
+                KernelMemoryClass::ProviderOwned,
+                KernelMemoryClass::BrowserLinearMemory,
+                KernelMemoryClass::FutureWebGpuBuffer,
+            ]
+        };
+        let mut index = 0;
+        while index < order.len() {
+            let class = order[index];
+            if self.contains(class) {
+                return Some(class);
+            }
+            index += 1;
+        }
+        None
+    }
+}
+
+fn preferred_memory_class(
+    classes: &BTreeSet<KernelMemoryClass>,
+    prefers_host: bool,
+) -> Option<KernelMemoryClass> {
+    let mut flags = MemoryClassFlags::default();
+    flags.extend(classes);
+    flags.preferred(prefers_host)
+}
+
+/// Resolves the [`KernelMemoryClass`] for a `(provider, device, kernel)`
+/// combination from contractual capability metadata registered on `runtime`,
+/// rather than matching hardcoded provider names:
+///
+/// 1. The bound kernel's active [`KernelAdvertisement::memory_classes`], if
+///    non-empty.
+/// 2. The bound device's [`DeviceMetadata::memory_class_support`], if
+///    non-empty; otherwise its [`DeviceType`] (`Cpu` -> `Host`, else
+///    `Device`).
+/// 3. The provider's registered devices: the union of their
+///    `memory_class_support`, else `Host` iff every registered device is
+///    [`DeviceType::Cpu`].
+/// 4. The provider's active kernel advertisements (for providers that
+///    register kernel advertisements without registering a device descriptor).
+/// 5. [`KernelMemoryClass::Device`] when no capability metadata is registered
+///    for `provider` (fail-safe for unregistered device-bound plans).
+pub(super) fn provider_memory_class(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+    device: Option<&DeviceBinding>,
+    kernel: Option<&KernelId>,
+) -> KernelMemoryClass {
+    let bound_device = device.and_then(|binding| runtime.device(binding.id()));
+    let device_prefers_host = bound_device.map(|dev| dev.device_type() == DeviceType::Cpu);
+
+    let mut scan_cache: Option<(MemoryClassFlags, usize, bool)> = None;
+    let mut scan_provider_devices = || -> (MemoryClassFlags, usize, bool) {
+        if let Some(summary) = scan_cache {
+            return summary;
+        }
+        let mut flags = MemoryClassFlags::default();
+        let mut count = 0usize;
+        let mut all_cpu = true;
+        for dev in runtime
+            .providers()
+            .registry()
+            .devices_for_provider(provider.as_str())
+        {
+            count += 1;
+            all_cpu &= dev.device_type() == DeviceType::Cpu;
+            flags.extend(&dev.metadata().memory_class_support);
+        }
+        let summary = (flags, count, all_cpu);
+        scan_cache = Some(summary);
+        summary
+    };
+
+    if let Some(kernel_id) = kernel
+        && let Some(advertisement) = runtime.kernel_registry().active_advertisement(kernel_id)
+        && !advertisement.memory_classes.is_empty()
+    {
+        let prefers_host = device_prefers_host.unwrap_or_else(|| {
+            let (_flags, count, all_cpu) = scan_provider_devices();
+            count > 0 && all_cpu
+        });
+        if let Some(class) = preferred_memory_class(&advertisement.memory_classes, prefers_host) {
+            return class;
+        }
+    }
+
+    if let Some(dev) = bound_device {
+        let prefers_host = dev.device_type() == DeviceType::Cpu;
+        if let Some(class) =
+            preferred_memory_class(&dev.metadata().memory_class_support, prefers_host)
+        {
+            return class;
+        }
+        return if prefers_host {
+            KernelMemoryClass::Host
+        } else {
+            KernelMemoryClass::Device
+        };
+    }
+
+    let (provider_device_flags, provider_device_count, provider_devices_all_cpu) =
+        scan_provider_devices();
+    if provider_device_count > 0 {
+        if let Some(class) = provider_device_flags.preferred(provider_devices_all_cpu) {
+            return class;
+        }
+        return if provider_devices_all_cpu {
+            KernelMemoryClass::Host
+        } else {
+            KernelMemoryClass::Device
+        };
+    }
+
+    let mut ad_flags = MemoryClassFlags::default();
+    for entry in runtime.kernel_registry().entries() {
+        if entry.active && entry.advertisement.id.provider == *provider {
+            ad_flags.extend(&entry.advertisement.memory_classes);
+        }
+    }
+    if let Some(class) = ad_flags.preferred(false) {
+        return class;
+    }
+
+    KernelMemoryClass::Device
+}
+
 /// The `KernelMemoryClass` this dispatch's resources should advertise:
-/// derived from the Prepared Plan's own resolved Provider binding for this
-/// node when one exists, defaulting to `Host` (Reference CPU's class, and
-/// the safe default for the no-Prepared-Plan fallback/test-oracle path).
-/// Every real Provider other than Reference CPU advertises `Device`
-/// (`providers/cuda`'s own Kernel advertisements do) -- hardcoding `Host`
-/// unconditionally here made every CUDA Kernel invocation through this
-/// dispatch loop fail `KernelMemoryClassUnsupported` at
-/// `validate_invocation`, independent of residency
-/// (`enable-device-resident-kernel-chaining`'s discovered prerequisite fix).
+/// derived from the Prepared Plan's resolved binding and the contractual
+/// capability metadata registered on `runtime` (kernel advertisement
+/// `memory_classes`, device `memory_class_support` / `DeviceType`),
+/// defaulting to `Host` when no Prepared Plan binding exists (the fallback /
+/// test-oracle path).
 pub(super) fn resolved_kernel_memory_class(
+    runtime: &Runtime,
     prepared_plan: Option<&PreparedExecutionPlan>,
     node: &ExecutionNodeId,
 ) -> KernelMemoryClass {
@@ -566,23 +764,25 @@ pub(super) fn resolved_kernel_memory_class(
     let Some(binding) = prepared_plan.node_binding(node) else {
         return KernelMemoryClass::Host;
     };
-    if crate::reference_cpu::host_memory_provider(binding.provider.as_str()) {
-        KernelMemoryClass::Host
-    } else {
-        KernelMemoryClass::Device
-    }
+    provider_memory_class(
+        runtime,
+        &binding.provider,
+        binding.device.as_ref(),
+        Some(&binding.kernel),
+    )
 }
 
 /// The `MemoryPlacement` this dispatch's *output* should be pre-admitted
 /// under (`unify-provider-output-admission-and-residency`'s Decision 3):
 /// mirrors whichever placement the resolved Provider's own
 /// `execute_invocation_with_memory_manager` would otherwise have chosen
-/// itself (`ProviderOwnedOpaque` for Reference CPU, `Device` for any other
-/// Provider bound to a Device) -- same lookup pattern as
-/// `resolved_kernel_memory_class`, kept separate rather than merged since
-/// the two describe different things (`KernelMemoryClass` is
-/// Kernel-selection-facing, `MemoryPlacement` is Memory-Manager-facing).
+/// itself (`ProviderOwnedOpaque` for host-accessible / unified memory classes,
+/// `Device` for device-memory bindings) -- same capability lookup as
+/// [`resolved_kernel_memory_class`], kept separate since the two describe
+/// different things (`KernelMemoryClass` is Kernel-selection-facing,
+/// `MemoryPlacement` is Memory-Manager-facing).
 pub(super) fn resolved_output_placement(
+    runtime: &Runtime,
     prepared_plan: Option<&PreparedExecutionPlan>,
     node: &ExecutionNodeId,
 ) -> MemoryPlacement {
@@ -596,15 +796,21 @@ pub(super) fn resolved_output_placement(
             REFERENCE_CPU_PROVIDER_NAME,
         ));
     };
-    if crate::reference_cpu::host_memory_provider(binding.provider.as_str()) {
+    let memory_class = provider_memory_class(
+        runtime,
+        &binding.provider,
+        binding.device.as_ref(),
+        Some(&binding.kernel),
+    );
+    if is_host_memory_class(memory_class) {
         return MemoryPlacement::ProviderOwnedOpaque(binding.provider.clone());
     }
     match &binding.device {
         Some(device) => MemoryPlacement::Device(device.clone()),
-        // A non-CPU Provider binding with no Device named is not expected
-        // in practice (Device-executing Kernels always bind a Device), but
-        // fails safe to the same opaque placement Reference CPU uses
-        // rather than fabricating a placeholder Device identity.
+        // A non-host-memory Provider binding with no Device named is not
+        // expected in practice (Device-executing Kernels always bind a
+        // Device), but fails safe to the same opaque placement Reference CPU
+        // uses rather than fabricating a placeholder Device identity.
         None => MemoryPlacement::ProviderOwnedOpaque(binding.provider.clone()),
     }
 }
@@ -772,7 +978,7 @@ impl PerNodeCausalEvent {
 /// prefill counterpart) and a trailing `".head{N}"` suffix (RoPE dispatches
 /// once per attention head against a single whole-tensor `rope` graph node,
 /// so every per-head sub-dispatch shares that node's one binding).
-pub(super) fn qwen_plan_node_id(operation_id: &str) -> ExecutionNodeId {
+pub(super) fn first_native_plan_node_id(operation_id: &str) -> ExecutionNodeId {
     let node_id = operation_id.strip_prefix("decode.").unwrap_or(operation_id);
     let node_id = match node_id.rsplit_once(".head") {
         Some((base, suffix))
@@ -791,7 +997,7 @@ pub(super) fn prepared_candidate_for_operation(
     operation_id: &str,
     operator: &OperatorId,
 ) -> Result<KernelCandidate, InferenceApiError> {
-    let node_id = qwen_plan_node_id(operation_id);
+    let node_id = first_native_plan_node_id(operation_id);
     let binding = prepared_plan
         .node_bindings
         .iter()
@@ -926,7 +1132,7 @@ fn dispatch_reference_cpu_operator_multi_inner(
     // pushes, so the whole chain correlates to the same `ExecutionNodeId`
     // regardless of which selection arm (published Plan, synthetic
     // candidate, or live selection) this dispatch actually takes.
-    let node = qwen_plan_node_id(operation_id);
+    let node = first_native_plan_node_id(operation_id);
     ctx.node_events.push(PerNodeCausalEvent::new(
         InferenceApiObservationKind::GraphNodeReady,
         node.clone(),
@@ -936,7 +1142,8 @@ fn dispatch_reference_cpu_operator_multi_inner(
         &node,
         ctx.runtime.context().id(),
     );
-    let memory_class = resolved_kernel_memory_class(ctx.prepared_plan.as_deref(), &node);
+    let memory_class =
+        resolved_kernel_memory_class(ctx.runtime, ctx.prepared_plan.as_deref(), &node);
     let output_resources: Vec<TensorResourceDescriptor> = outputs
         .into_iter()
         .map(|(id, descriptor)| TensorResourceDescriptor::new(id, descriptor, affinity.clone()))
@@ -1615,7 +1822,8 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
         real_node,
         ctx.runtime.context().id(),
     );
-    let memory_class = resolved_kernel_memory_class(ctx.prepared_plan.as_deref(), real_node);
+    let memory_class =
+        resolved_kernel_memory_class(ctx.runtime, ctx.prepared_plan.as_deref(), real_node);
     let output_resource =
         TensorResourceDescriptor::new(output_id.clone(), output_descriptor, affinity.clone());
     let mut selection_request = KernelSelectionRequest::new(

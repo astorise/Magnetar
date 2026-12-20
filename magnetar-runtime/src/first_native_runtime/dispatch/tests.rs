@@ -5,6 +5,7 @@
 use super::super::tests::*;
 use super::*;
 use crate::ExecutionGraphSemanticFingerprint;
+use crate::device::{DeviceDescriptor, DeviceMetadata, DeviceType};
 
 #[test]
 fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
@@ -748,4 +749,275 @@ fn e2e_incremental_decode_rejects_missing_layer_kv() {
     let fixture = e2e_fixture().expect("fixture builds");
     check_incremental_decode_rejects_missing_layer_kv(&fixture)
         .expect("decode requires existing layer KV state");
+}
+
+fn plan_with_single_binding(
+    node: &ExecutionNodeId,
+    provider_name: &str,
+    kernel_name: &str,
+    device: Option<DeviceBinding>,
+) -> PreparedExecutionPlan {
+    let mut plan = PreparedExecutionPlan::new(
+        PreparedExecutionPlanId::new("capability-memory-plan").unwrap(),
+        PreparedExecutionPlanGeneration::new(1),
+        ExecutionGraphSemanticFingerprint::new("sha256:capability-memory").unwrap(),
+        PreparedExecutionPlanScope::for_phase(PreparedExecutionPhase::Prefill),
+    )
+    .unwrap();
+    let mut binding = PlanNodeBinding::new(
+        [node.clone()],
+        test_kernel_id(provider_name, kernel_name),
+        ProviderBinding::new(provider_name),
+    )
+    .unwrap();
+    if let Some(device) = device {
+        binding = binding.with_device(device);
+    }
+    plan.add_node_binding(binding).unwrap();
+    plan
+}
+
+fn register_custom_provider(
+    runtime: &mut Runtime,
+    provider_name: &str,
+    device: Option<(DeviceId, DeviceType, &[KernelMemoryClass])>,
+    kernel_name: Option<&str>,
+    kernel_memory_classes: &[KernelMemoryClass],
+) {
+    let mut provider = crate::tests::TestProvider::new(provider_name);
+    let mut device_binding = None;
+    if let Some((device_id, device_type, support)) = device {
+        let mut metadata =
+            DeviceMetadata::new(device_id.clone(), "custom", device_type, provider_name);
+        metadata
+            .memory_class_support
+            .extend(support.iter().copied());
+        provider
+            .devices
+            .push(Arc::new(DeviceDescriptor::new(metadata)));
+        device_binding = Some(DeviceBinding::new(device_id));
+    }
+    if let Some(kernel_name) = kernel_name {
+        let mut advertisement =
+            KernelAdvertisement::new(test_kernel_id(provider_name, kernel_name))
+                .with_memory_classes(kernel_memory_classes.iter().copied());
+        if let Some(binding) = device_binding {
+            advertisement = advertisement.with_devices([binding]);
+        }
+        provider.kernel_advertisements.push(advertisement);
+    }
+    runtime.register_provider(Arc::new(provider)).unwrap();
+}
+
+#[test]
+fn resolved_memory_class_and_placement_use_capabilities_not_provider_name() {
+    let node = ExecutionNodeId::new("op.matmul");
+
+    // 1. Custom host-memory provider with an arbitrary name advertising CPU + Host.
+    {
+        let provider_name = "magnetar:provider/custom-host";
+        let device_id = DeviceId::new("custom-host:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((
+                device_id.clone(),
+                DeviceType::Cpu,
+                &[KernelMemoryClass::Host],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        let plan = plan_with_single_binding(
+            &node,
+            provider_name,
+            "matmul",
+            Some(DeviceBinding::new(device_id)),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 2. Custom CPU provider with empty memory_class_support and no kernel classes.
+    {
+        let provider_name = "magnetar:provider/custom-cpu-minimal";
+        let device_id = DeviceId::new("custom-cpu:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((device_id.clone(), DeviceType::Cpu, &[])),
+            None,
+            &[],
+        );
+        let plan = plan_with_single_binding(
+            &node,
+            provider_name,
+            "matmul",
+            Some(DeviceBinding::new(device_id)),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 3. Custom host provider with no registered devices, only a Host kernel ad.
+    {
+        let provider_name = "magnetar:provider/custom-host-no-device";
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            None,
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        let plan = plan_with_single_binding(&node, provider_name, "matmul", None);
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 4. Unified-memory-only provider resolves to Unified and host-accessible opaque placement.
+    {
+        let provider_name = "magnetar:provider/custom-unified";
+        let device_id = DeviceId::new("custom-unified:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((
+                device_id.clone(),
+                DeviceType::Gpu,
+                &[KernelMemoryClass::Unified],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Unified],
+        );
+        let plan = plan_with_single_binding(
+            &node,
+            provider_name,
+            "matmul",
+            Some(DeviceBinding::new(device_id)),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Unified
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 5. Multi-class GPU provider ({Device, Unified}) stays device-resident.
+    {
+        let provider_name = "magnetar:provider/custom-metal-like";
+        let device_id = DeviceId::new("custom-metal:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((
+                device_id.clone(),
+                DeviceType::Gpu,
+                &[KernelMemoryClass::Device, KernelMemoryClass::Unified],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Device, KernelMemoryClass::Unified],
+        );
+        let device_binding = DeviceBinding::new(device_id);
+        let plan =
+            plan_with_single_binding(&node, provider_name, "matmul", Some(device_binding.clone()));
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Device
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::Device(device_binding)
+        );
+    }
+
+    // 6. Multi-class CPU provider ({Device, Host}) prefers Host.
+    {
+        let provider_name = "magnetar:provider/custom-openvino-like";
+        let device_id = DeviceId::new("custom-openvino:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((
+                device_id.clone(),
+                DeviceType::Cpu,
+                &[KernelMemoryClass::Device, KernelMemoryClass::Host],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Device, KernelMemoryClass::Host],
+        );
+        let plan = plan_with_single_binding(
+            &node,
+            provider_name,
+            "matmul",
+            Some(DeviceBinding::new(device_id)),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 7. Unregistered provider with a device binding preserves fail-safe Device default.
+    {
+        let runtime = Runtime::builder().build().unwrap();
+        let device_binding = DeviceBinding::new(DeviceId::new("cuda:0"));
+        let plan = plan_with_single_binding(
+            &node,
+            "magnetar:provider/unregistered-cuda",
+            "matmul",
+            Some(device_binding.clone()),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Device
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::Device(device_binding)
+        );
+    }
+
+    // 8. Missing plan or missing node binding falls back to Host / Reference CPU.
+    {
+        let runtime = Runtime::builder().build().unwrap();
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, None, &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, None, &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME))
+        );
+    }
 }

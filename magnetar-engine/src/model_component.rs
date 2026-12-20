@@ -892,15 +892,25 @@ pub fn browser_feature_supported(
     }
 }
 
+const FORBIDDEN_BACKEND_OPERATOR_PREFIXES: &[&str] = &[
+    "cuda", "metal", "openvino", "qnn", "rocm", "hip", "tpu", "webgpu", "wgpu", "vulkan",
+    "directml",
+];
+
+fn has_forbidden_backend_prefix(name: &str) -> bool {
+    FORBIDDEN_BACKEND_OPERATOR_PREFIXES.iter().any(|prefix| {
+        name.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
+}
+
 fn validate_portable_operator(operator: &OperatorId) -> Result<(), ModelComponentError> {
     let namespace = operator.namespace();
     let name = operator.name();
     if namespace != crate::OPERATOR_NAMESPACE
         || name.contains('.')
-        || name.starts_with("cuda")
-        || name.starts_with("metal")
-        || name.starts_with("openvino")
-        || name.starts_with("qnn")
+        || has_forbidden_backend_prefix(name)
     {
         return Err(ModelComponentError::OperatorCatalogIncompatible);
     }
@@ -951,3 +961,6 @@ fn is_forbidden_authority(value: &str) -> bool {
             | "external-service"
     )
 }
+
+#[cfg(test)]
+mod tests;

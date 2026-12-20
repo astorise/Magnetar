@@ -2559,3 +2559,191 @@ fn a_component_that_never_reads_a_declared_1_7_0_feature_is_refused() {
     };
     build(&yarn).expect_err("a YaRN checkpoint is refused to a Component predating it");
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn generic_decoder_namespace_and_compatibility_key_follow_component_identity() {
+    let version = ModelComponentVersion::new(2, 1, 0);
+    let kind = ModelComponentImplementationKind::WebAssemblyComponent;
+
+    // Legacy single-family Qwen fixture keeps "qwen" unchanged.
+    let qwen_identity = e2e_fixture_identity();
+    let qwen_ns = first_native_component_kv_namespace(&qwen_identity);
+    assert_eq!(qwen_ns, "qwen");
+    assert_eq!(
+        first_native_component_compatibility_key(&qwen_identity, &qwen_ns),
+        qwen_component_compatibility_key(&qwen_identity)
+    );
+
+    // Single non-Qwen family uses its own normalized family name.
+    let llama_identity = ModelComponentIdentity::new(
+        ModelComponentId::new("llama-component").unwrap(),
+        version,
+        kind,
+    )
+    .with_architecture_family("Llama_3");
+    let llama_ns = first_native_component_kv_namespace(&llama_identity);
+    assert_eq!(llama_ns, "llama_3");
+    assert_eq!(
+        first_native_component_compatibility_key(&llama_identity, &llama_ns),
+        "llama_3.llama-component.2.1.0"
+    );
+
+    // Empty or multi-family identity falls back to "decoder" (matching "encoder").
+    let unspecified = ModelComponentIdentity::new(
+        ModelComponentId::new("generic-decoder").unwrap(),
+        version,
+        kind,
+    );
+    let unspecified_ns = first_native_component_kv_namespace(&unspecified);
+    assert_eq!(unspecified_ns, "decoder");
+    assert_eq!(
+        first_native_component_compatibility_key(&unspecified, &unspecified_ns),
+        "decoder.generic-decoder.2.1.0"
+    );
+
+    let multi = unspecified
+        .with_architecture_family("llama")
+        .with_architecture_family("mistral");
+    assert_eq!(first_native_component_kv_namespace(&multi), "decoder");
+
+    // Dotted family names are sanitized so they cannot confuse ".layer" parsing.
+    let dotted = ModelComponentIdentity::new(
+        ModelComponentId::new("deepseek-component").unwrap(),
+        version,
+        kind,
+    )
+    .with_architecture_family("deepseek.v3");
+    assert_eq!(first_native_component_kv_namespace(&dotted), "deepseek-v3");
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn non_qwen_named_component_does_not_receive_qwen_kv_namespace_or_compatibility_key() {
+    let bytes = include_bytes!("../../../fixtures/components/kv-history-probe.component.wasm");
+    let digest = ComponentDigest::sha256(bytes);
+    let manifest =
+        include_str!("../../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml")
+            .replace(
+                "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+                &digest.value,
+            )
+            .replace("magnetar.qwen.real", "magnetar.llama.namespace-probe")
+            .replace("1.14.0", "1.16.0");
+    register_inference_component_artifact(
+        bytes.to_vec(),
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    )
+    .unwrap();
+
+    let fixture = e2e_fixture().unwrap();
+    let config = architecture_config_from_first_native_model_config(&fixture.config);
+    let llama_identity = ModelComponentIdentity::new(
+        ModelComponentId::new("llama-namespace-probe").unwrap(),
+        ModelComponentVersion::new(1, 0, 0),
+        ModelComponentImplementationKind::WebAssemblyComponent,
+    )
+    .trusted()
+    .with_architecture_family("llama");
+
+    let (graphs, _, _) =
+        build_first_native_graphs_from_named_component_for_artifact_at_decode_position(
+            &digest,
+            &config,
+            &fixture.manifest.tensors,
+            &llama_identity,
+            4,
+            4,
+        )
+        .unwrap();
+
+    let histories = graphs.decode.kv_history_bindings().unwrap();
+    assert!(!histories.is_empty());
+    for history in histories {
+        assert!(
+            history.cache_id.starts_with("llama.layer"),
+            "unexpected cache_id: {}",
+            history.cache_id
+        );
+        assert!(
+            !history.cache_id.contains("qwen"),
+            "cache_id leaked qwen namespace: {}",
+            history.cache_id
+        );
+        assert_eq!(
+            history.compatibility_key,
+            "llama.llama-namespace-probe.1.0.0"
+        );
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn weight_name_in_layer_range_retains_unknown_top_level_weights() {
+    assert!(first_native_weight_name_in_layer_range(
+        "layers.0.attn.q",
+        0,
+        1,
+        2
+    ));
+    assert!(!first_native_weight_name_in_layer_range(
+        "layers.1.attn.q",
+        0,
+        1,
+        2
+    ));
+    assert!(!first_native_weight_name_in_layer_range(
+        "layers.invalid.attn.q",
+        0,
+        2,
+        2
+    ));
+    assert!(first_native_weight_name_in_layer_range(
+        "token_embedding",
+        0,
+        1,
+        2
+    ));
+    assert!(!first_native_weight_name_in_layer_range(
+        "token_embedding",
+        1,
+        2,
+        2
+    ));
+    assert!(first_native_weight_name_in_layer_range(
+        "final_norm",
+        1,
+        2,
+        2
+    ));
+    assert!(!first_native_weight_name_in_layer_range(
+        "final_norm",
+        0,
+        1,
+        2
+    ));
+    assert!(first_native_weight_name_in_layer_range("lm_head", 1, 2, 2));
+    assert!(first_native_weight_name_in_layer_range(
+        "final_hyper.norm",
+        1,
+        2,
+        2
+    ));
+    // Non-layer top-level weights from other architectures are kept rather than
+    // silently dropped from every segment.
+    for top_level in [
+        "rotary_emb.inv_freq",
+        "global_output_scale",
+        "embedding_norm",
+    ] {
+        assert!(
+            first_native_weight_name_in_layer_range(top_level, 0, 1, 2),
+            "top-level weight {top_level} should be retained"
+        );
+        assert!(
+            first_native_weight_name_in_layer_range(top_level, 1, 2, 2),
+            "top-level weight {top_level} should be retained"
+        );
+    }
+}
