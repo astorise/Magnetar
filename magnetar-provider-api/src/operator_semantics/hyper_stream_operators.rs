@@ -1,6 +1,6 @@
-//! The Qwen4-Exp Operators' attribute parsing and shared entry point
-//! (`support-qwen38-flash-next`): every Provider runs these through
-//! [`hyper_stream_operator`], so each reads its attributes the same way.
+//! Hyper-stream Operators' attribute parsing and shared entry point:
+//! every Provider runs these through [`hyper_stream_operator`], so each
+//! reads its attributes the same way.
 
 use std::collections::BTreeMap;
 
@@ -175,11 +175,11 @@ pub fn hyper_stream_output_shapes(
             };
             vec![shape(0)?.clone(), vec![width, config.state_len() as u64]]
         }
-        other => return Err(invalid(format!("{other} is not a Qwen4-Exp Operator"))),
+        other => return Err(invalid(format!("{other} is not a hyper-stream Operator"))),
     })
 }
 
-/// Runs one Qwen4-Exp Operator on host tensors and returns its outputs in
+/// Runs one hyper-stream Operator on host tensors and returns its outputs in
 /// order.
 pub fn hyper_stream_operator(
     name: &str,
@@ -213,6 +213,6 @@ pub fn hyper_stream_operator(
             Ok(ngram_embedding(inputs, ngram_embedding_from_attributes(attributes)?)?.into())
         }
         "ngram-ple" => Ok(ngram_ple(inputs, ngram_ple_from_attributes(attributes)?)?.into()),
-        other => Err(invalid(format!("{other} is not a Qwen4-Exp Operator"))),
+        other => Err(invalid(format!("{other} is not a hyper-stream Operator"))),
     }
 }
