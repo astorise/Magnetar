@@ -34,6 +34,7 @@
 use crate::binding::ProviderBinding;
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::tuning_policy::PREFILL_FREE_MEMORY_BUDGET_PERCENT;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -942,11 +943,45 @@ pub struct ExternalRecommendation {
     pub generation: PreparedKernelGeneration,
     /// The generation the campaign was run against.
     pub based_on_generation: PreparedKernelGeneration,
-    /// The digest of the canonical payload, as `sha256:<hex>`.
+    /// The digest of the canonical payload, as `sha256:<hex>`. Admission
+    /// recomputes it with [`ExternalRecommendation::canonical_digest`] and
+    /// refuses a recommendation whose fields do not hash to it, so a signature
+    /// over this digest covers the fields that admission acts on.
     pub payload_digest: String,
     pub signature: Option<DetachedSignature>,
     /// Execution privileges the recommendation asks for. Must be empty.
     pub requested_privileges: BTreeSet<String>,
+}
+
+impl ExternalRecommendation {
+    /// The digest of the fields admission acts on, as `sha256:<hex>`: the
+    /// recommendation id, the hardware target, the candidate and base
+    /// generations and the requested privileges. Every field is length-prefixed
+    /// under a domain tag, so two different payloads never share an encoding,
+    /// and the privileges are hashed in sorted order. The digest and the
+    /// signature are not part of the payload.
+    pub fn canonical_digest(&self) -> String {
+        fn field(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        }
+        let mut hasher = Sha256::new();
+        field(&mut hasher, b"magnetar.external-recommendation.v1");
+        field(&mut hasher, self.recommendation_id.as_bytes());
+        field(&mut hasher, self.target.key().as_bytes());
+        field(&mut hasher, &self.generation.value().to_be_bytes());
+        field(&mut hasher, &self.based_on_generation.value().to_be_bytes());
+        hasher.update((self.requested_privileges.len() as u64).to_be_bytes());
+        for privilege in &self.requested_privileges {
+            field(&mut hasher, privilege.as_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut text = String::from("sha256:");
+        for byte in digest {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        text
+    }
 }
 
 /// What admission checks against.
@@ -972,6 +1007,9 @@ pub enum AdmissionRejection {
     Malformed { field: &'static str },
     /// The recommendation id is revoked.
     RecommendationRevoked,
+    /// The payload digest is not the digest of the recommendation's fields, so
+    /// the signature does not cover what admission would act on.
+    PayloadDigestMismatch,
     /// The recommendation carries no signature.
     Unsigned,
     /// The signer key is revoked.
@@ -1100,6 +1138,11 @@ fn check_admission(
             based_on: recommendation.based_on_generation,
             current: context.current_generation,
         });
+    }
+    // Last, so a tampered field is still named by its own check when it has one.
+    // A signature is trusted only over the digest of the fields acted on.
+    if recommendation.canonical_digest() != recommendation.payload_digest {
+        return Err(AdmissionRejection::PayloadDigestMismatch);
     }
     Ok(())
 }

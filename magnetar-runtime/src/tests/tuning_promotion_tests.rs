@@ -877,19 +877,25 @@ impl Fixture {
         }
     }
 
+    /// A recommendation whose payload digest is the digest of its own fields,
+    /// signed over that digest.
     fn recommendation(&self) -> ExternalRecommendation {
-        ExternalRecommendation {
+        let mut rec = ExternalRecommendation {
             recommendation_id: "rec-1".to_owned(),
             target: self.target.clone(),
             generation: generation(3),
             based_on_generation: self.current,
             payload_digest: PAYLOAD_DIGEST.to_owned(),
-            signature: Some(DetachedSignature {
-                signer_key_id: SIGNER.to_owned(),
-                signed_digest: PAYLOAD_DIGEST.to_owned(),
-            }),
+            signature: None,
             requested_privileges: BTreeSet::new(),
-        }
+        };
+        let digest = rec.canonical_digest();
+        rec.payload_digest = digest.clone();
+        rec.signature = Some(DetachedSignature {
+            signer_key_id: SIGNER.to_owned(),
+            signed_digest: digest,
+        });
+        rec
     }
 }
 
@@ -1106,4 +1112,74 @@ fn evidence_measured_against_another_generation_is_refused() {
     current.incumbent = generation(2);
     assert_eq!(c.submit(current, false), PromotionDecision::AutoPromote);
     assert_eq!(c.active(), generation(3));
+}
+
+// A signature is trusted only over the digest of the fields admission acts on.
+
+#[test]
+fn a_digest_that_does_not_hash_the_fields_is_rejected_whatever_the_signature_says() {
+    let f = Fixture::new();
+    let check = Accepting(true);
+
+    // A genuine signed digest for one recommendation, reattached to another.
+    let genuine = f.recommendation();
+    let mut generation_swapped = genuine.clone();
+    generation_swapped.generation = generation(9);
+    let mut id_swapped = genuine.clone();
+    id_swapped.recommendation_id = "rec-2".to_owned();
+
+    for forged in [generation_swapped, id_swapped] {
+        let (reason, continuing) = rejection(admit_recommendation(&forged, &f.context(&check)));
+        assert_eq!(reason, AdmissionRejection::PayloadDigestMismatch);
+        assert_eq!(continuing, generation(2), "the pinned generation continues");
+    }
+}
+
+#[test]
+fn the_canonical_digest_follows_every_field_and_has_the_documented_shape() {
+    let f = Fixture::new();
+    let base = f.recommendation();
+    let digest = base.canonical_digest();
+    let hex = digest.strip_prefix("sha256:").expect("sha256 prefix");
+    assert_eq!(hex.len(), 64);
+    assert!(
+        hex.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    assert_eq!(digest, base.clone().canonical_digest(), "deterministic");
+
+    let mut changed = Vec::new();
+    let mut with_id = base.clone();
+    with_id.recommendation_id = "rec-2".to_owned();
+    changed.push(with_id);
+    let mut with_generation = base.clone();
+    with_generation.generation = generation(4);
+    changed.push(with_generation);
+    let mut with_base = base.clone();
+    with_base.based_on_generation = generation(7);
+    changed.push(with_base);
+    let mut with_privilege = base.clone();
+    with_privilege
+        .requested_privileges
+        .insert("exec".to_owned());
+    changed.push(with_privilege);
+    let mut with_target = base.clone();
+    with_target.target =
+        HardwareTarget::new("other-provider", accelerator("sm_90"), 550).expect("target");
+    changed.push(with_target);
+    for other in changed {
+        assert_ne!(other.canonical_digest(), digest, "{other:?}");
+    }
+}
+
+#[test]
+fn the_canonical_encoding_is_unambiguous_across_adjacent_privileges() {
+    // Two privilege sets whose sorted members concatenate to the same bytes
+    // ("abc") must not share a digest: only the length prefixes tell them apart.
+    let f = Fixture::new();
+    let mut left = f.recommendation();
+    left.requested_privileges = BTreeSet::from(["a".to_owned(), "bc".to_owned()]);
+    let mut right = f.recommendation();
+    right.requested_privileges = BTreeSet::from(["ab".to_owned(), "c".to_owned()]);
+    assert_ne!(left.canonical_digest(), right.canonical_digest());
 }
