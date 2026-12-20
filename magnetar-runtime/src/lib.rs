@@ -24,6 +24,7 @@ pub use magnetar_core::compute_types;
 pub use magnetar_provider_api::compute_support;
 pub mod conformance;
 pub mod decision;
+pub mod draft_model_source;
 pub mod draft_source;
 pub use magnetar_core::device;
 #[allow(dead_code)]
@@ -53,6 +54,7 @@ pub use magnetar_kernel::kernel_cache;
 pub use magnetar_kernel::kernel_compilation;
 pub use magnetar_kernel::kernel_dispatch;
 pub use magnetar_kernel::kernel_execution_plan;
+pub mod kernel_generation_leases;
 pub use magnetar_kernel::kernel_measured_selection;
 pub use magnetar_kernel::kernel_preparation;
 pub mod kernel_optimization_orchestration;
@@ -117,6 +119,7 @@ pub use magnetar_provider_api::turboquant;
 pub use magnetar_provider_api::{KvStorePrecision, kv_store_round_trip};
 pub mod tokenizer;
 pub mod tuning_policy;
+pub mod tuning_promotion;
 pub use magnetar_core::trace_id;
 
 pub use adapter::*;

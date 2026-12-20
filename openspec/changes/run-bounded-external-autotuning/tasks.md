@@ -13,8 +13,10 @@
 ## 3. C08 External optimization campaign boundary
 
 - [ ] 3.1 Implement C08: The external Optimization Plane SHALL produce benchmark evidence, signed artifacts and recommendations; Runtime SHALL verify admission and control promotion without granting the plane inference resource or decode-loop compilation authority.
+  - Note: not ticked. `admit_recommendation` in `magnetar-runtime/src/tuning_promotion.rs` is the Runtime half of admission only. No Optimization Plane produces evidence or signed artifacts, the signature check is an injected trait with no real verifier wired, and an accepted recommendation is not connected to a registry promotion.
 - [ ] 3.2 Add the positive conformance case: when a signed campaign result is proposed, verify Runtime verifies provenance, qualification and current compatibility before accepting a new generation.
 - [ ] 3.3 Add the failure/isolation case: when a recommendation is unsigned, stale, revoked or requests execution privileges, verify Runtime rejects it and continues the qualified pinned generation.
+  - Note: `admit_recommendation` returns a named `AdmissionRejection` and the current generation as `continuing`, tested per violation in `magnetar-runtime/src/tests/tuning_promotion_tests.rs`. The continuation is a returned value; no live registry is exercised, so the task stays unticked.
 
 ## 4. Qualification, rollout and documentation
 
