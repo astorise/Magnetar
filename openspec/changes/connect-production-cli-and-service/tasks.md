@@ -7,8 +7,11 @@
 ## 2. A05 Production CLI and minimal service
 
 - [ ] 2.1 Implement A05: The CLI and an external minimal service SHALL use the existing Runtime Inference API for authorized real local models, token streaming and concurrent requests, without introducing transport into Runtime Core.
+  - Moved: the service side lives in astorise/Magnetar-server, change `qualify-magnetar-runtime-through-service` (the server uses the Runtime Inference API; transport stays out of Runtime Core). Not ticked: the CLI (`astorise/Magnetar-cli`) has no inference path yet, and the service runs the Reference CPU fixture only.
 - [ ] 2.2 Add the positive conformance case: when N authorized requests load a real model and generate through the CLI or service, verify each stream and cancellation is attributed to its Runtime session and results match the API reference.
+  - Partly covered in astorise/Magnetar-server, change `qualify-magnetar-runtime-through-service` 2.1: 4 concurrent requests each complete with their own id and in-flight accounting settles. Not covered: a real model, per-session attribution of streams and cancellation (its 2.4 and 2.5).
 - [ ] 2.3 Add the failure/isolation case: when a client requests an unauthorized model path or exceeds admission limits, verify the boundary rejects it without granting filesystem, network, tool or shell authority to Components.
+  - Partly covered in astorise/Magnetar-server, change `qualify-magnetar-runtime-through-service` 2.2: path, `file://` and `https://` model references are rejected and never loaded. Not covered: admission limits (its 2.3, the server has no bound yet).
 
 ## 3. Qualification, rollout and documentation
 
