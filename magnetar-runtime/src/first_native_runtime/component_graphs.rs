@@ -608,12 +608,15 @@ pub fn build_first_native_history_prefill_graph_from_named_component(
         runtime
             .model_config_capability
             .bind_config(&key, request.architecture.clone());
+        let kv_namespace = first_native_component_kv_namespace(request.identity);
+        let compatibility_key =
+            first_native_component_compatibility_key(request.identity, &kv_namespace);
         runtime.capability.prepare_session(
             &key,
             SessionContext {
                 component_id: request.identity.id.as_str().to_string(),
-                compatibility_key: qwen_component_compatibility_key(request.identity),
-                kv_namespace: "qwen".into(),
+                compatibility_key,
+                kv_namespace,
                 weight_shapes: request.weight_shapes.clone(),
                 output_edge_name: "logits".into(),
             },
@@ -1141,11 +1144,12 @@ fn build_first_native_graphs_with_runtime_at_decode_position(
             "magnetar:model-component-graph/model-component-graph-producer",
             "1.0.0",
         );
-        let compatibility_key = qwen_component_compatibility_key(identity);
+        let kv_namespace = first_native_component_kv_namespace(identity);
+        let compatibility_key = first_native_component_compatibility_key(identity, &kv_namespace);
         let session_context = |weight_shapes: BTreeMap<String, Vec<u64>>| SessionContext {
             component_id: identity.id.as_str().to_string(),
             compatibility_key: compatibility_key.clone(),
-            kv_namespace: "qwen".to_string(),
+            kv_namespace: kv_namespace.clone(),
             weight_shapes,
             output_edge_name: "logits".to_string(),
         };
@@ -1349,11 +1353,12 @@ pub(super) fn build_first_native_prefill_graph_segment_with_runtime(
             }
         })?;
         let weight_shapes = weight_shapes_for_architecture_config(&architecture_config);
-        let compatibility_key = qwen_component_compatibility_key(identity);
+        let kv_namespace = first_native_component_kv_namespace(identity);
+        let compatibility_key = first_native_component_compatibility_key(identity, &kv_namespace);
         let session_context = SessionContext {
             component_id: identity.id.as_str().to_string(),
             compatibility_key,
-            kv_namespace: "qwen".to_string(),
+            kv_namespace,
             weight_shapes,
             output_edge_name: "logits".to_string(),
         };
@@ -1479,11 +1484,12 @@ pub(super) fn build_first_native_decode_graph_segment_with_runtime(
             }
         })?;
         let weight_shapes = weight_shapes_for_architecture_config(&architecture_config);
-        let compatibility_key = qwen_component_compatibility_key(identity);
+        let kv_namespace = first_native_component_kv_namespace(identity);
+        let compatibility_key = first_native_component_compatibility_key(identity, &kv_namespace);
         let session_context = SessionContext {
             component_id: identity.id.as_str().to_string(),
             compatibility_key,
-            kv_namespace: "qwen".to_string(),
+            kv_namespace,
             weight_shapes,
             output_edge_name: "logits".to_string(),
         };
@@ -1561,20 +1567,70 @@ pub fn build_first_native_decode_graph_segment_for_config(
     )
 }
 
+/// Derive a normalized KV/state namespace for a decoder Component session
+/// from its own identity. When the Component declares a single architecture
+/// family, that normalized family is used (so legacy single-family Qwen
+/// fixtures keep `"qwen"` while Llama/Gemma/etc. get their own family);
+/// otherwise it falls back to `"decoder"`, matching the `"encoder"`
+/// convention used by encoder graph construction.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn first_native_component_kv_namespace(identity: &ModelComponentIdentity) -> String {
+    let raw = if identity.supported_architecture_families.len() == 1 {
+        identity
+            .supported_architecture_families
+            .iter()
+            .next()
+            .map(String::as_str)
+            .unwrap_or("decoder")
+    } else {
+        "decoder"
+    };
+    let normalized: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = normalized.trim_matches('-');
+    if trimmed.is_empty() {
+        "decoder".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Build a generic Component compatibility key from the resolved namespace,
+/// component ID, and version (`"{namespace}.{id}.{version}"`), matching the
+/// `"encoder.{id}.{version}"` convention and keeping legacy single-family Qwen
+/// fixtures on `"qwen.{id}.{version}"`.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn first_native_component_compatibility_key(
+    identity: &ModelComponentIdentity,
+    namespace: &str,
+) -> String {
+    format!("{namespace}.{}.{}", identity.id, identity.version.0)
+}
+
 /// True when `tensor_name` (a manifest tensor's logical name, matching the
-/// real Qwen Component's own `weight-edge` naming convention -- see
-/// `components/qwen/src/lib.rs`'s `weight_tensor_name`) is one
-/// `build-prefill-graph-segment`/`build-decode-graph-segment` actually
-/// references for decoder layer range `[start_layer, end_layer)`: either a
-/// `"layers.{n}."`-prefixed per-layer weight with `start_layer <= n <
-/// end_layer`, the token embedding (only when `start_layer == 0`, matching
-/// the segment's `token_ids`-vs-`hidden_states_in` starting edge), or the
-/// final norm/lm-head projection (only when `end_layer ==
-/// num_hidden_layers`) -- see `model-component-graph.wit` 1.3.0's doc
-/// comment for the same boundary semantics on the Component side.
+/// Component `weight-edge` naming convention) belongs in decoder layer range
+/// `[start_layer, end_layer)`: either a `"layers.{n}."`-prefixed per-layer
+/// weight with `start_layer <= n < end_layer`, the token embedding (only when
+/// `start_layer == 0`, matching the segment's `token_ids`-vs-
+/// `hidden_states_in` starting edge), or the final norm/lm-head/final
+/// residual-stream mix (only when `end_layer == num_hidden_layers`) -- see
+/// `model-component-graph.wit` 1.3.0's doc comment for the same boundary
+/// semantics on the Component side. Unrecognized non-layer top-level weights
+/// (for example architecture-specific global tensors such as rotary tables or
+/// shared norms) are retained rather than silently dropped from every segment.
 ///
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-pub(super) fn qwen_weight_name_in_layer_range(
+pub(super) fn first_native_weight_name_in_layer_range(
     tensor_name: &str,
     start_layer: u32,
     end_layer: u32,
@@ -1590,11 +1646,11 @@ pub(super) fn qwen_weight_name_in_layer_range(
     match tensor_name {
         "token_embedding" => start_layer == 0,
         "final_norm" | "lm_head" => end_layer == num_hidden_layers,
-        // Qwen4-Exp's final mix of its residual streams.
+        // Final residual-stream mix (for example hyper-connection architectures).
         "final_hyper.norm" | "final_hyper.down" | "final_hyper.up" => {
             end_layer == num_hidden_layers
         }
-        _ => false,
+        _ => true,
     }
 }
 
@@ -1602,7 +1658,7 @@ pub(super) fn qwen_weight_name_in_layer_range(
 /// layer range `[start_layer, end_layer)` (`add-real-multi-device-model-
 /// instance-placement`, the "two `ModelInstance`s + explicit movement"
 /// design): filters `manifest`'s own tensor inventory
-/// (`qwen_weight_name_in_layer_range`) down to exactly the weights that
+/// (`first_native_weight_name_in_layer_range`) down to the weights that
 /// range's segment graph references, so this Model Instance's readiness
 /// (`ModelInstanceDefinition::required_weight_names`, derived from
 /// whatever manifest `load_model` receives) reflects only its own real
@@ -1618,7 +1674,12 @@ pub(super) fn filter_manifest_for_layer_range(
 ) -> ModelManifest {
     let mut filtered = manifest.clone();
     filtered.tensors.retain(|tensor| {
-        qwen_weight_name_in_layer_range(&tensor.name, start_layer, end_layer, num_hidden_layers)
+        first_native_weight_name_in_layer_range(
+            &tensor.name,
+            start_layer,
+            end_layer,
+            num_hidden_layers,
+        )
     });
     filtered
 }

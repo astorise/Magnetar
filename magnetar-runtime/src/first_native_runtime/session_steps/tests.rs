@@ -360,3 +360,46 @@ fn serving_adapter() -> AdapterSetId {
         digest,
     )])
 }
+
+#[test]
+fn first_native_prefix_cache_compatibility_uses_component_identity_namespace() {
+    let fixture = e2e_fixture().unwrap();
+    let model = GenerationModelReference::ModelArtifact(fixture.manifest.id.clone());
+    let tokenizer = fixture.tokenizer.metadata().id.clone();
+
+    // Legacy single-family Qwen fixture preserves the exact legacy revision prefix.
+    let qwen_compat = prefix::first_native_prefix_cache_compatibility(
+        &fixture.identity,
+        &fixture.config,
+        model.clone(),
+        tokenizer.clone(),
+        Some("r1".into()),
+        None,
+    );
+    assert!(
+        qwen_compat
+            .model_revision
+            .as_deref()
+            .unwrap()
+            .starts_with("qwen.e2e-qwen-fixture.1.0.0|cfg=")
+    );
+
+    // Non-Qwen component gets its own architecture family namespace.
+    let gemma_identity = ModelComponentIdentity::new(
+        ModelComponentId::new("gemma-component").unwrap(),
+        ModelComponentVersion::new(1, 2, 3),
+        ModelComponentImplementationKind::WebAssemblyComponent,
+    )
+    .with_architecture_family("gemma");
+    let gemma_compat = prefix::first_native_prefix_cache_compatibility(
+        &gemma_identity,
+        &fixture.config,
+        model,
+        tokenizer,
+        Some("r1".into()),
+        None,
+    );
+    let rev = gemma_compat.model_revision.as_deref().unwrap();
+    assert!(rev.starts_with("gemma.gemma-component.1.2.3|cfg="), "{rev}");
+    assert!(!rev.contains("qwen"), "{rev}");
+}

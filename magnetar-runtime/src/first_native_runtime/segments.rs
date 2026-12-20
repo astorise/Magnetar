@@ -346,7 +346,7 @@ pub(super) fn load_fixture_instance_segment_with_weights_for_provider(
     let mut segment_weights = weights.clone();
     qwen_weights_with_derived_lm_head(fixture, &mut segment_weights)?;
     segment_weights.retain(|name, _| {
-        qwen_weight_name_in_layer_range(name, start_layer, end_layer, num_hidden_layers)
+        first_native_weight_name_in_layer_range(name, start_layer, end_layer, num_hidden_layers)
     });
     materialize_model_instance_weights(
         runtime,
@@ -363,7 +363,7 @@ pub(super) fn load_fixture_instance_segment_with_weights_for_provider(
 /// graph.wit` 1.3.0) -- `add-real-multi-device-model-instance-placement`'s
 /// real, zero-Host-round-trip counterpart of the original Host-only
 /// boundary.
-pub enum QwenSegmentBoundaryInput {
+pub enum FirstNativeSegmentBoundaryInput {
     /// A Host-resident tensor, written into this segment's own Provider
     /// storage the same way any other graph input is -- a real, explicit
     /// data movement step, but one that stages through the Host.
@@ -380,13 +380,16 @@ pub enum QwenSegmentBoundaryInput {
     },
 }
 
+/// Backwards-compatible alias for [`FirstNativeSegmentBoundaryInput`].
+pub type QwenSegmentBoundaryInput = FirstNativeSegmentBoundaryInput;
+
 /// `run_first_native_graph_dispatch`, restricted to decoder layer range
 /// `[start_layer, end_layer)` (`add-real-multi-device-model-instance-
 /// placement`): binds `token_ids` to `input.token_ids` when `start_layer
 /// == 0` (a segment's own first, leftmost range), exactly like a full
 /// graph; otherwise binds `boundary_input` (the *previous* segment's own
 /// real output, either Host-staged or already Device-resident -- see
-/// [`QwenSegmentBoundaryInput`]) to `input.hidden_states_in`, matching
+/// [`FirstNativeSegmentBoundaryInput`]) to `input.hidden_states_in`, matching
 /// `model-component-graph.wit` 1.3.0's segment boundary semantics.
 /// `kv_history` is this SAME segment's own prior-step KV state (`None` for
 /// a prefill-segment graph, `Some` for a decode-segment graph continuing a
@@ -407,7 +410,7 @@ pub fn run_first_native_graph_segment_dispatch(
     kv_cache_id: &KvCacheId,
     token_ids: &[u32],
     start_layer: u32,
-    boundary_input: Option<QwenSegmentBoundaryInput>,
+    boundary_input: Option<FirstNativeSegmentBoundaryInput>,
     kv_history: Option<&LayerKvMap>,
     absolute_position_override: Option<u64>,
 ) -> Result<FirstNativeProviderRunOutcome, E2eConformanceError> {
@@ -424,8 +427,8 @@ pub fn run_first_native_graph_segment_dispatch(
         token_ids.len() as u64
     } else {
         let shape = match &boundary_input {
-            Some(QwenSegmentBoundaryInput::Host(tensor)) => Some(&tensor.shape),
-            Some(QwenSegmentBoundaryInput::Resident { shape, .. }) => Some(shape),
+            Some(FirstNativeSegmentBoundaryInput::Host(tensor)) => Some(&tensor.shape),
+            Some(FirstNativeSegmentBoundaryInput::Resident { shape, .. }) => Some(shape),
             None => None,
         };
         shape
@@ -461,11 +464,11 @@ pub fn run_first_native_graph_segment_dispatch(
         match boundary_input.ok_or_else(|| E2eConformanceError::FixtureInvalid {
             reason: "segment starting mid-stack requires a boundary hidden-state tensor".into(),
         })? {
-            QwenSegmentBoundaryInput::Host(hidden) => (
+            FirstNativeSegmentBoundaryInput::Host(hidden) => (
                 BTreeMap::from([(TensorEdgeId::new("input.hidden_states_in"), hidden)]),
                 BTreeMap::new(),
             ),
-            QwenSegmentBoundaryInput::Resident { resource_id, shape } => (
+            FirstNativeSegmentBoundaryInput::Resident { resource_id, shape } => (
                 BTreeMap::new(),
                 BTreeMap::from([(
                     TensorEdgeId::new("input.hidden_states_in"),
@@ -530,7 +533,7 @@ pub fn run_first_native_graph_segment_dispatch(
 /// (`CudaExecutor::copy_tensor_from_peer_admitted`, `add-real-peer-to-
 /// peer-gpu-movement`) for this boundary instead should call
 /// [`run_first_native_graph_segment_dispatch`] directly with
-/// [`QwenSegmentBoundaryInput::Resident`], after writing the peer-copied
+/// [`FirstNativeSegmentBoundaryInput::Resident`], after writing the peer-copied
 /// data into this segment's own Provider storage themselves -- the
 /// generalization this wrapper's own single-`HostTensor` shape does not
 /// expose.
@@ -573,7 +576,7 @@ pub fn run_first_native_graph_segment_with_provider_and_weights(
         kv_cache_id,
         token_ids,
         start_layer,
-        boundary_input.map(QwenSegmentBoundaryInput::Host),
+        boundary_input.map(FirstNativeSegmentBoundaryInput::Host),
         None,
         Some(0),
     )

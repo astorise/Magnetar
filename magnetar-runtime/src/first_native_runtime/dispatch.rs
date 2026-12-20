@@ -772,7 +772,7 @@ impl PerNodeCausalEvent {
 /// prefill counterpart) and a trailing `".head{N}"` suffix (RoPE dispatches
 /// once per attention head against a single whole-tensor `rope` graph node,
 /// so every per-head sub-dispatch shares that node's one binding).
-pub(super) fn qwen_plan_node_id(operation_id: &str) -> ExecutionNodeId {
+pub(super) fn first_native_plan_node_id(operation_id: &str) -> ExecutionNodeId {
     let node_id = operation_id.strip_prefix("decode.").unwrap_or(operation_id);
     let node_id = match node_id.rsplit_once(".head") {
         Some((base, suffix))
@@ -791,7 +791,7 @@ pub(super) fn prepared_candidate_for_operation(
     operation_id: &str,
     operator: &OperatorId,
 ) -> Result<KernelCandidate, InferenceApiError> {
-    let node_id = qwen_plan_node_id(operation_id);
+    let node_id = first_native_plan_node_id(operation_id);
     let binding = prepared_plan
         .node_bindings
         .iter()
@@ -926,7 +926,7 @@ fn dispatch_reference_cpu_operator_multi_inner(
     // pushes, so the whole chain correlates to the same `ExecutionNodeId`
     // regardless of which selection arm (published Plan, synthetic
     // candidate, or live selection) this dispatch actually takes.
-    let node = qwen_plan_node_id(operation_id);
+    let node = first_native_plan_node_id(operation_id);
     ctx.node_events.push(PerNodeCausalEvent::new(
         InferenceApiObservationKind::GraphNodeReady,
         node.clone(),

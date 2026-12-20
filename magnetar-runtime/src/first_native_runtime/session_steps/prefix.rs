@@ -3,11 +3,68 @@
 use super::*;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use super::super::component_graphs::{
+    first_native_component_compatibility_key, first_native_component_kv_namespace,
+};
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 use super::super::engine::model_instance_cache_scope;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-use crate::qwen_model_component::qwen_prefix_cache_compatibility;
-#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 use crate::{AdapterSetId, PrefixCacheCompatibility, PrefixCacheError, PrefixCacheFingerprint};
+
+/// Generic prefix-cache compatibility derived from a loaded Component's own
+/// identity and architecture configuration (replacing the hardcoded Qwen
+/// compatibility prefix for non-Qwen decoder families while keeping legacy
+/// single-family Qwen fixtures on `"qwen.{id}.{version}"`).
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn first_native_prefix_cache_compatibility(
+    identity: &ModelComponentIdentity,
+    config: &FirstNativeModelConfig,
+    model: crate::GenerationModelReference,
+    tokenizer: crate::TokenizerId,
+    tokenizer_revision: Option<String>,
+    adapter_set: Option<&AdapterSetId>,
+) -> PrefixCacheCompatibility {
+    let mut compatibility = PrefixCacheCompatibility::new(model, tokenizer);
+    let adapter_tag = adapter_set
+        .map(|set| set.as_str().to_string())
+        .unwrap_or_else(|| "none".into());
+    let namespace = first_native_component_kv_namespace(identity);
+    let a = &config.architecture;
+    let config_fingerprint = format!(
+        "h{}-l{}-a{}-kv{}-d{}-i{}-v{}-c{}-rope{}",
+        a.hidden_size,
+        a.layer_count,
+        a.attention_head_count,
+        a.kv_head_count,
+        a.head_dimension,
+        a.intermediate_size,
+        a.vocabulary_size,
+        a.context_length,
+        config.rope.dimension
+    );
+    compatibility.model_revision = Some(format!(
+        "{}|cfg={config_fingerprint}|adapter={adapter_tag}",
+        first_native_component_compatibility_key(identity, &namespace),
+    ));
+    compatibility.tokenizer_revision = tokenizer_revision;
+    compatibility.position_encoding = Some(match config.architecture.position_encoding {
+        PositionEncodingKind::None => "none".into(),
+        kind => format!(
+            "{kind:?}:base={}:dim={}:scale={:?}:frequency={:?}:layers={:?}",
+            config.rope.base,
+            config.rope.dimension,
+            config.rope.scale,
+            config.rope.frequency_scaling,
+            config.rope_layers
+        ),
+    });
+    compatibility.attention_implementation = Some(match config.architecture.attention {
+        crate::AttentionVariant::MultiHead => "multi-head".into(),
+        crate::AttentionVariant::MultiQuery => "multi-query".into(),
+        crate::AttentionVariant::GroupedQuery => "grouped-query".into(),
+    });
+    compatibility
+}
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 impl ProductionLoadedModel {
@@ -256,7 +313,7 @@ impl ProductionLoadedModel {
         adapter_set: Option<&AdapterSetId>,
     ) -> PrefixCacheCompatibility {
         let request = &session.request;
-        let mut compatibility = qwen_prefix_cache_compatibility(
+        let mut compatibility = first_native_prefix_cache_compatibility(
             &self.fixture.identity,
             &self.fixture.config,
             request.model.clone(),
