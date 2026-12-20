@@ -4,7 +4,7 @@ Implemented and verified: a precompiled, budgeted, opt-in output constraint (`Ge
 
 NOT supported (each refused with a structured error, never silently ignored):
 
-- grammar (EBNF/CFG) constraints: the grammar kind is not implemented;
+- grammar (EBNF/CFG) constraints: `magnetar-runtime/src/output_grammar.rs` compiles a small EBNF (rules, alternation, concatenation, grouping, `? * +`, classes, literals, rule references) into the same byte automaton that `ConstraintRuntime` serves (2026-12-20). Recursion is accepted only where it is regular (tail position); left and non-tail recursion, undefined or unused-cyclic rules, empty languages and budget overflow are refused by name. The grammar is not yet a request kind (`OutputGrammar` has no grammar variant) and is not wired into generation;
 - GPU/Device masking: masking is host-side on the Reference CPU only; a constrained step never uses Device-side greedy selection;
 - prefix reuse, speculation and step-session selection (`session_steps`, serving): the constraint state cannot be rolled back, so the request is refused at validation (`GenerationParameters::validate`), at step selection (`loop_selected_token`) and at the production step branches;
 - WIT, Tachyon, session-bound identities and checkpoint/quality/performance qualification (tasks 1.2, 3.x) are out of this change.
@@ -25,7 +25,7 @@ NOT supported (each refused with a structured error, never silently ignored):
 ## 2. E10 Precompiled constrained generation
 
 - [ ] 2.1 Implement E10: JSON Schema, regex and grammar constraints SHALL compile outside token dispatch into bounded validated state and preserve allowed-token, EOS and failure semantics with qualified GPU masking when useful.
-  - Open: the grammar (EBNF/CFG) kind and GPU masking are not implemented (see Status). The regex and JSON Schema subsets are implemented as recorded in 1.1.
+  - Open: GPU masking and the wiring of the grammar kind into generation requests are not implemented (see Status). The regex and JSON Schema subsets are implemented as recorded in 1.1. 2026-12-20: the EBNF grammar compiler and its tests exist (`output_grammar.rs`, `tests/output_grammar_tests.rs`); 2.1 stays unticked until the grammar kind is wired and GPU masking is decided.
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
 - [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
 

@@ -4,6 +4,7 @@
 //! architectural modules so the future Component engine and AI domains can be
 //! added through dedicated contracts instead of expanding this file again.
 
+pub mod ab_comparison;
 pub mod adapter;
 pub mod adapter_slots;
 pub mod affinity;
@@ -44,6 +45,7 @@ pub use magnetar_graph::graph_fusion;
 pub use magnetar_graph::graph_passes;
 pub mod inference_api;
 pub mod inference_state;
+pub mod inference_state_recurrent;
 pub mod instance_routing;
 pub use magnetar_kernel::kernel;
 pub use magnetar_kernel::kernel_artifact;
@@ -84,6 +86,7 @@ pub mod moe_expert_placement;
 pub mod multi_device_placement;
 pub mod observability;
 pub mod output_constraints;
+pub mod output_grammar;
 pub mod overlap_scheduling;
 pub mod prefill_admission;
 pub use magnetar_core::operator;

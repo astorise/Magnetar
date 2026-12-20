@@ -75,6 +75,7 @@ fn envelope_with(envelope_id: &str) -> InferenceStateEnvelope {
         authorization: authorization(envelope_id),
         blobs: blobs(),
         token_digest: None,
+        recurrent: None,
     }
 }
 
@@ -175,7 +176,7 @@ fn bad_magic_is_rejected() {
 
 #[test]
 fn unsupported_format_versions_are_rejected_even_with_a_valid_checksum() {
-    for found in [0u16, 3, 0xffff] {
+    for found in [0u16, 4, 0xffff] {
         let mut body_bytes = encoded();
         body_bytes[8..10].copy_from_slice(&found.to_le_bytes());
         let split = body_bytes.len() - CHECKSUM_BYTES;

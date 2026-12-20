@@ -12,6 +12,11 @@
 //!   appends an optional token digest ([`token_identity_digest`]) to the body.
 //!   Version 1 envelopes have no such field and decode with no token identity,
 //!   which a restore refuses unless its destination opts in.
+//! - Format version [`RECURRENT_STATE_FORMAT_VERSION`] (3) is written only when
+//!   an envelope carries a recurrent state section
+//!   ([`crate::inference_state_recurrent`]). Envelopes without one are written
+//!   as version 2, byte for byte as before. A reader that stops at version 2
+//!   refuses a version 3 envelope with `UnsupportedFormatVersion`.
 //! - Schema [`KV_DENSE_F32_SCHEMA`]: dense, contiguous, Float32 K and V blobs
 //!   for every layer of one KV cache, the committed token count and position
 //!   range, and the sampling RNG state when the source exposes it.
@@ -32,6 +37,10 @@
 //! from the identity and layout checks. Authentication and encryption in
 //! transit belong to the transport adapter, outside this module.
 
+use crate::inference_state_recurrent::{
+    RECURRENT_STATE_FORMAT_VERSION, RecurrentLayerSpec, RecurrentSection, RecurrentSlotSource,
+    admit_recurrent, capture_recurrent_section, read_section, write_section,
+};
 use crate::tensor::HostTensor;
 use crate::{
     AdapterSetId, ComputeDType, DTypeDescriptor, GenerationModelReference, InferenceSessionId,
@@ -55,7 +64,7 @@ pub const STATE_ENVELOPE_MAGIC: [u8; 8] = *b"MGSTATE\x01";
 pub const STATE_FORMAT_VERSION: u16 = 2;
 /// The format versions this build can read. Widening this range is a public
 /// compatibility change and needs its own migration note.
-pub const SUPPORTED_STATE_FORMAT_VERSIONS: RangeInclusive<u16> = 1..=2;
+pub const SUPPORTED_STATE_FORMAT_VERSIONS: RangeInclusive<u16> = 1..=3;
 /// The first format version that carries the optional token digest.
 const TOKEN_DIGEST_FORMAT_VERSION: u16 = 2;
 /// Domain tag of the token identity digest, so it cannot collide with another
@@ -64,8 +73,8 @@ const TOKEN_IDENTITY_DOMAIN: &[u8] = b"magnetar-token-identity-v1";
 /// Schema identifier of the dense Float32 KV payload.
 pub const KV_DENSE_F32_SCHEMA: &str = "kv-dense-f32/1";
 
-const HEADER_BYTES: usize = 8 + 2 + 2 + 8;
-const CHECKSUM_BYTES: usize = 32;
+pub(crate) const HEADER_BYTES: usize = 8 + 2 + 2 + 8;
+pub(crate) const CHECKSUM_BYTES: usize = 32;
 const DTYPE_TAG_FLOAT32: u8 = 1;
 const MAX_DESTINATIONS: u32 = 1024;
 
@@ -169,12 +178,24 @@ pub struct InferenceStateEnvelope {
     /// no token identity: every version 1 envelope, and any capture that was
     /// not given the tokens.
     pub token_digest: Option<String>,
+    /// The recurrent state section, present only in a format version 3
+    /// envelope. `None` for KV-only state, which is the existing shape.
+    pub recurrent: Option<RecurrentSection>,
 }
 
 impl InferenceStateEnvelope {
-    /// Total payload bytes (K and V blobs only).
+    /// Total payload bytes: the K and V blobs, plus any recurrent state.
     pub fn payload_bytes(&self) -> u64 {
-        self.blobs.iter().map(|blob| blob.bytes.len() as u64).sum()
+        let kv = self
+            .blobs
+            .iter()
+            .map(|blob| blob.bytes.len() as u64)
+            .sum::<u64>();
+        kv.saturating_add(
+            self.recurrent
+                .as_ref()
+                .map_or(0, RecurrentSection::payload_bytes),
+        )
     }
 }
 
@@ -234,6 +255,11 @@ pub enum InferenceStateError {
     /// captured without its tokens), and the restore did not opt in to such
     /// state. Nothing is admitted or published.
     TokenIdentityAbsent,
+    /// A recurrent layer's payload does not match its content digest, so the
+    /// payload was altered or corrupted. Nothing is admitted or published.
+    RecurrentDigestMismatch {
+        layer: u32,
+    },
 }
 
 impl fmt::Display for InferenceStateError {
@@ -294,6 +320,10 @@ impl fmt::Display for InferenceStateError {
             ),
             Self::TokenIdentityAbsent => f.write_str(
                 "inference state carries no token identity and the restore did not opt in",
+            ),
+            Self::RecurrentDigestMismatch { layer } => write!(
+                f,
+                "recurrent state for layer {layer} does not match its content digest"
             ),
         }
     }
@@ -431,33 +461,43 @@ impl InferenceStateEnvelope {
                 return Err(InferenceStateError::Malformed { field: "blob_size" });
             }
         }
+        if let Some(section) = &self.recurrent {
+            section.validate(
+                self.layout.layer_count,
+                self.position.committed_tokens,
+                limits,
+            )?;
+        }
         Ok(())
     }
 }
 
-struct Writer {
-    bytes: Vec<u8>,
+pub(crate) struct Writer {
+    pub(crate) bytes: Vec<u8>,
 }
 
 impl Writer {
-    fn u8(&mut self, value: u8) {
+    pub(crate) fn u8(&mut self, value: u8) {
         self.bytes.push(value);
     }
-    fn u16(&mut self, value: u16) {
+    pub(crate) fn u16(&mut self, value: u16) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
-    fn u32(&mut self, value: u32) {
+    pub(crate) fn u32(&mut self, value: u32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
-    fn u64(&mut self, value: u64) {
+    pub(crate) fn u64(&mut self, value: u64) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
-    fn text(&mut self, value: &str) {
+    pub(crate) fn text(&mut self, value: &str) {
         self.u16(value.len() as u16);
         self.bytes.extend_from_slice(value.as_bytes());
     }
-    fn blob(&mut self, value: &[u8]) {
+    pub(crate) fn blob(&mut self, value: &[u8]) {
         self.u64(value.len() as u64);
+        self.bytes.extend_from_slice(value);
+    }
+    pub(crate) fn raw(&mut self, value: &[u8]) {
         self.bytes.extend_from_slice(value);
     }
     fn optional_text(&mut self, value: Option<&str>) {
@@ -471,13 +511,17 @@ impl Writer {
     }
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, count: usize, field: &'static str) -> Result<&'a [u8], InferenceStateError> {
+    pub(crate) fn take(
+        &mut self,
+        count: usize,
+        field: &'static str,
+    ) -> Result<&'a [u8], InferenceStateError> {
         let end = self
             .position
             .checked_add(count)
@@ -487,31 +531,31 @@ impl<'a> Reader<'a> {
         self.position = end;
         Ok(slice)
     }
-    fn u8(&mut self, field: &'static str) -> Result<u8, InferenceStateError> {
+    pub(crate) fn u8(&mut self, field: &'static str) -> Result<u8, InferenceStateError> {
         Ok(self.take(1, field)?[0])
     }
-    fn u16(&mut self, field: &'static str) -> Result<u16, InferenceStateError> {
+    pub(crate) fn u16(&mut self, field: &'static str) -> Result<u16, InferenceStateError> {
         let raw = self.take(2, field)?;
         Ok(u16::from_le_bytes([raw[0], raw[1]]))
     }
-    fn u32(&mut self, field: &'static str) -> Result<u32, InferenceStateError> {
+    pub(crate) fn u32(&mut self, field: &'static str) -> Result<u32, InferenceStateError> {
         let raw = self.take(4, field)?;
         Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
     }
-    fn u64(&mut self, field: &'static str) -> Result<u64, InferenceStateError> {
+    pub(crate) fn u64(&mut self, field: &'static str) -> Result<u64, InferenceStateError> {
         let raw = self.take(8, field)?;
         let mut array = [0u8; 8];
         array.copy_from_slice(raw);
         Ok(u64::from_le_bytes(array))
     }
-    fn flag(&mut self, field: &'static str) -> Result<bool, InferenceStateError> {
+    pub(crate) fn flag(&mut self, field: &'static str) -> Result<bool, InferenceStateError> {
         match self.u8(field)? {
             0 => Ok(false),
             1 => Ok(true),
             _ => Err(InferenceStateError::Malformed { field }),
         }
     }
-    fn text(
+    pub(crate) fn text(
         &mut self,
         field: &'static str,
         limits: &StateCodecLimits,
@@ -523,7 +567,11 @@ impl<'a> Reader<'a> {
         let raw = self.take(length, field)?;
         String::from_utf8(raw.to_vec()).map_err(|_| InferenceStateError::Malformed { field })
     }
-    fn blob(&mut self, field: &'static str, max: u64) -> Result<Vec<u8>, InferenceStateError> {
+    pub(crate) fn blob(
+        &mut self,
+        field: &'static str,
+        max: u64,
+    ) -> Result<Vec<u8>, InferenceStateError> {
         let length = self.u64(field)?;
         if length > max {
             return Err(InferenceStateError::LimitExceeded { field });
@@ -532,7 +580,7 @@ impl<'a> Reader<'a> {
             usize::try_from(length).map_err(|_| InferenceStateError::LimitExceeded { field })?;
         Ok(self.take(length, field)?.to_vec())
     }
-    fn optional_text(
+    pub(crate) fn optional_text(
         &mut self,
         field: &'static str,
         limits: &StateCodecLimits,
@@ -545,7 +593,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn checksum(bytes: &[u8]) -> [u8; CHECKSUM_BYTES] {
+pub(crate) fn checksum(bytes: &[u8]) -> [u8; CHECKSUM_BYTES] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher.finalize().into()
@@ -598,6 +646,15 @@ pub fn encode_envelope(
         body.blob(&blob.bytes);
     }
     body.optional_text(envelope.token_digest.as_deref());
+    // Only a recurrent section raises the version. Without one the bytes are
+    // the version 2 layout they always were.
+    let version = match &envelope.recurrent {
+        Some(section) => {
+            write_section(&mut body, section);
+            RECURRENT_STATE_FORMAT_VERSION
+        }
+        None => STATE_FORMAT_VERSION,
+    };
 
     let total = (HEADER_BYTES as u64)
         .checked_add(body.bytes.len() as u64)
@@ -609,7 +666,7 @@ pub fn encode_envelope(
 
     let mut out = Vec::with_capacity(total as usize);
     out.extend_from_slice(&STATE_ENVELOPE_MAGIC);
-    out.extend_from_slice(&STATE_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&(body.bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(&body.bytes);
@@ -626,6 +683,17 @@ pub fn decode_envelope(
     bytes: &[u8],
     limits: &StateCodecLimits,
 ) -> Result<InferenceStateEnvelope, InferenceStateError> {
+    decode_envelope_within(bytes, limits, SUPPORTED_STATE_FORMAT_VERSIONS)
+}
+
+/// [`decode_envelope`] for a reader that accepts only the format versions in
+/// `supported`. A build that stops at version 2 passes `1..=2`, so a version 3
+/// envelope is refused with `UnsupportedFormatVersion`.
+pub fn decode_envelope_within(
+    bytes: &[u8],
+    limits: &StateCodecLimits,
+    supported: RangeInclusive<u16>,
+) -> Result<InferenceStateEnvelope, InferenceStateError> {
     if bytes.len() as u64 > limits.max_envelope_bytes {
         return Err(InferenceStateError::LimitExceeded { field: "envelope" });
     }
@@ -636,7 +704,7 @@ pub fn decode_envelope(
         return Err(InferenceStateError::BadMagic);
     }
     let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-    if !SUPPORTED_STATE_FORMAT_VERSIONS.contains(&version) {
+    if !supported.contains(&version) {
         return Err(InferenceStateError::UnsupportedFormatVersion { found: version });
     }
     if bytes[10] != 0 || bytes[11] != 0 {
@@ -721,6 +789,11 @@ pub fn decode_envelope(
     } else {
         None
     };
+    let recurrent = if version >= RECURRENT_STATE_FORMAT_VERSION {
+        Some(read_section(&mut reader, limits)?)
+    } else {
+        None
+    };
     if reader.position != reader.bytes.len() {
         return Err(InferenceStateError::Malformed { field: "body" });
     }
@@ -755,6 +828,7 @@ pub fn decode_envelope(
         },
         blobs,
         token_digest,
+        recurrent,
     };
     envelope.validate(limits)?;
     Ok(envelope)
@@ -962,6 +1036,24 @@ pub fn capture_kv_state(
     authorization: StateAuthorization,
     limits: &StateCodecLimits,
 ) -> Result<InferenceStateEnvelope, InferenceStateError> {
+    capture_kv_state_with_recurrent(provider, cache, rng, authorization, limits, &[])
+}
+
+/// [`capture_kv_state`] that also captures the cache's recurrent state.
+///
+/// `recurrent` names every committed recurrent slot and its layer. With an
+/// empty list, a cache that holds recurrent state is refused, which is the
+/// behavior of [`capture_kv_state`]: an envelope never silently drops state.
+/// With a non-empty list the envelope carries a recurrent section and is
+/// written as format version 3.
+pub fn capture_kv_state_with_recurrent(
+    provider: &dyn ProviderExecutionApi,
+    cache: &KvCache,
+    rng: &SamplingRngState,
+    authorization: StateAuthorization,
+    limits: &StateCodecLimits,
+    recurrent: &[RecurrentSlotSource<'_>],
+) -> Result<InferenceStateEnvelope, InferenceStateError> {
     if !matches!(
         cache.lifecycle,
         KvCacheLifecycleState::Ready
@@ -972,11 +1064,21 @@ pub fn capture_kv_state(
             reason: "cache is not at a committed boundary",
         });
     }
-    if !cache.pending_recurrent_resources.is_empty() || !cache.recurrent_resources.is_empty() {
-        return Err(InferenceStateError::CaptureUnsupported {
-            reason: "recurrent state is outside schema v1",
-        });
-    }
+    let recurrent_section = if recurrent.is_empty() {
+        if !cache.pending_recurrent_resources.is_empty() || !cache.recurrent_resources.is_empty() {
+            return Err(InferenceStateError::CaptureUnsupported {
+                reason: "recurrent state is outside schema v1",
+            });
+        }
+        None
+    } else {
+        Some(capture_recurrent_section(
+            provider,
+            cache,
+            recurrent,
+            cache.layout.current_token_length,
+        )?)
+    };
     let identity = identity_from_cache(cache)?;
     let layout = &cache.layout;
     let geometry = state_layout_of(layout)?;
@@ -1038,6 +1140,7 @@ pub fn capture_kv_state(
         authorization,
         blobs,
         token_digest: None,
+        recurrent: recurrent_section,
     };
     envelope.validate(limits)?;
     Ok(envelope)
@@ -1075,6 +1178,21 @@ pub fn admit_state(
     limits: &StateCodecLimits,
     expectation: &ImportExpectation,
     consumed: &BTreeSet<String>,
+) -> Result<InferenceStateEnvelope, InferenceStateError> {
+    admit_state_with_recurrent(bytes, limits, expectation, consumed, &[])
+}
+
+/// [`admit_state`] for a destination that expects the recurrent layers in
+/// `recurrent` (strictly ascending by layer). An envelope whose recurrent
+/// section does not list exactly those layers, with the same dtype and shape,
+/// is refused. An envelope with a section is refused by [`admit_state`], which
+/// passes no expected layers.
+pub fn admit_state_with_recurrent(
+    bytes: &[u8],
+    limits: &StateCodecLimits,
+    expectation: &ImportExpectation,
+    consumed: &BTreeSet<String>,
+    recurrent: &[RecurrentLayerSpec],
 ) -> Result<InferenceStateEnvelope, InferenceStateError> {
     let envelope = decode_envelope(bytes, limits)?;
     let auth = &envelope.authorization;
@@ -1134,6 +1252,7 @@ pub fn admit_state(
     if envelope.layout != expectation.layout {
         return Err(InferenceStateError::IncompatibleState { field: "layout" });
     }
+    admit_recurrent(envelope.recurrent.as_ref(), recurrent)?;
 
     if envelope.position.committed_tokens > expectation.max_committed_tokens {
         return Err(InferenceStateError::QuotaExceeded {
@@ -1178,10 +1297,25 @@ impl InferenceStateStore {
         limits: &StateCodecLimits,
         expectation: &ImportExpectation,
     ) -> Result<(), InferenceStateError> {
+        self.import_with_recurrent(session, bytes, limits, expectation, &[])
+    }
+
+    /// [`InferenceStateStore::import`] for a destination that expects the
+    /// recurrent layers in `recurrent`. Refused, and nothing is published or
+    /// consumed, unless the envelope's recurrent section matches them.
+    pub fn import_with_recurrent(
+        &mut self,
+        session: InferenceSessionId,
+        bytes: &[u8],
+        limits: &StateCodecLimits,
+        expectation: &ImportExpectation,
+        recurrent: &[RecurrentLayerSpec],
+    ) -> Result<(), InferenceStateError> {
         if self.sessions.contains_key(&session) {
             return Err(InferenceStateError::SessionAlreadyPresent);
         }
-        let envelope = admit_state(bytes, limits, expectation, &self.consumed)?;
+        let envelope =
+            admit_state_with_recurrent(bytes, limits, expectation, &self.consumed, recurrent)?;
         let size = envelope.payload_bytes();
         let reserved = self
             .reserved_bytes

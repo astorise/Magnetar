@@ -254,14 +254,14 @@ impl From<OutputConstraintError> for InferenceApiError {
     }
 }
 
-type ParseResult<T> = Result<T, OutputConstraintError>;
+pub(crate) type ParseResult<T> = Result<T, OutputConstraintError>;
 
 /// A byte set as a 256-bit bitmap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ByteSet([u64; 4]);
+pub(crate) struct ByteSet([u64; 4]);
 
 impl ByteSet {
-    fn insert(&mut self, byte: u8) {
+    pub(crate) fn insert(&mut self, byte: u8) {
         self.0[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
     }
 
@@ -273,13 +273,13 @@ impl ByteSet {
         self.0[usize::from(byte >> 6)] & (1u64 << (byte & 63)) != 0
     }
 
-    fn insert_range(&mut self, low: u8, high: u8) {
+    pub(crate) fn insert_range(&mut self, low: u8, high: u8) {
         for byte in low..=high {
             self.insert(byte);
         }
     }
 
-    fn union_with(&mut self, other: &ByteSet) {
+    pub(crate) fn union_with(&mut self, other: &ByteSet) {
         for (word, other_word) in self.0.iter_mut().zip(other.0.iter()) {
             *word |= other_word;
         }
@@ -293,7 +293,7 @@ impl ByteSet {
         set
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.iter().all(|word| *word == 0)
     }
 }
@@ -301,7 +301,7 @@ impl ByteSet {
 /// The grammar as a tree over bytes. Both front ends (regex and JSON Schema)
 /// produce this, and one builder compiles it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Node {
+pub(crate) enum Node {
     Empty,
     Literal(Vec<u8>),
     Class(ByteSet),
@@ -320,7 +320,7 @@ enum Node {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Member {
+pub(crate) struct Member {
     /// The JSON key with its quotes and the following colon.
     key: Vec<u8>,
     value: Node,
@@ -337,13 +337,13 @@ fn range_class(low: u8, high: u8) -> Node {
     Node::Class(set)
 }
 
-fn digit_set() -> ByteSet {
+pub(crate) fn digit_set() -> ByteSet {
     let mut set = ByteSet::default();
     set.insert_range(b'0', b'9');
     set
 }
 
-fn word_set() -> ByteSet {
+pub(crate) fn word_set() -> ByteSet {
     let mut set = ByteSet::default();
     set.insert_range(b'a', b'z');
     set.insert_range(b'A', b'Z');
@@ -352,7 +352,7 @@ fn word_set() -> ByteSet {
     set
 }
 
-fn space_set() -> ByteSet {
+pub(crate) fn space_set() -> ByteSet {
     ByteSet::of(b" \t\n\r\x0b\x0c")
 }
 
@@ -373,7 +373,7 @@ enum ClassItem {
 struct RegexParser<'a> {
     chars: Vec<char>,
     pos: usize,
-    budgets: &'a ConstraintBudgets,
+    pub(crate) budgets: &'a ConstraintBudgets,
 }
 
 impl RegexParser<'_> {
@@ -1068,8 +1068,8 @@ fn json_number_node() -> Node {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct NfaState {
-    epsilon: Vec<u32>,
+pub(crate) struct NfaState {
+    pub(crate) epsilon: Vec<u32>,
     edges: Vec<(ByteSet, u32)>,
 }
 
@@ -1077,13 +1077,13 @@ struct NfaState {
 /// of a machine that matches `node` and then continues at `next`. Shared
 /// continuations are referenced, never copied, which keeps optional object
 /// members and array loops linear in size.
-struct NfaBuilder<'a> {
-    states: Vec<NfaState>,
-    budgets: &'a ConstraintBudgets,
+pub(crate) struct NfaBuilder<'a> {
+    pub(crate) states: Vec<NfaState>,
+    pub(crate) budgets: &'a ConstraintBudgets,
 }
 
 impl NfaBuilder<'_> {
-    fn state(&mut self) -> ParseResult<u32> {
+    pub(crate) fn state(&mut self) -> ParseResult<u32> {
         if self.states.len() >= self.budgets.max_nfa_states {
             return Err(OutputConstraintError::BudgetExceeded {
                 budget: "nfa states",
@@ -1112,7 +1112,7 @@ impl NfaBuilder<'_> {
         Ok(current)
     }
 
-    fn build(&mut self, node: &Node, next: u32) -> ParseResult<u32> {
+    pub(crate) fn build(&mut self, node: &Node, next: u32) -> ParseResult<u32> {
         match node {
             Node::Empty => Ok(next),
             Node::Literal(bytes) => self.literal(bytes, next),
@@ -1269,7 +1269,7 @@ impl CompiledConstraint {
     }
 }
 
-fn determinize(
+pub(crate) fn determinize(
     nfa: &[NfaState],
     start: u32,
     accept: u32,
@@ -1348,7 +1348,10 @@ fn determinize(
 
 /// Drops states that cannot reach an accepting state, so that every remaining
 /// state has a continuation and a missing transition means "leaves the grammar".
-fn prune(transitions: Vec<u32>, accepting: Vec<bool>) -> ParseResult<CompiledConstraint> {
+pub(crate) fn prune(
+    transitions: Vec<u32>,
+    accepting: Vec<bool>,
+) -> ParseResult<CompiledConstraint> {
     let count = accepting.len();
     let mut reverse: Vec<Vec<u32>> = vec![Vec::new(); count];
     for state in 0..count {
