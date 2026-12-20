@@ -1,9 +1,10 @@
-Status: **Proposed (RFC lot 1).** No task is implemented yet. Requires lot 0.
+Status: **In progress (RFC lot 1).** The cold-path contracts are additive.
+Runtime activation requires lot 0. No Provider enables external loading.
 
 ## 1. Contracts
 
-- [ ] 1.1 `magnetar-kernel`: `KernelPreparationCapability`, `KernelPreparationRequest`, `PreparedKernelHandle`, `KernelPreparationError` (incompatible target, missing symbol, invalid launch descriptor, resource limit, in use, Provider failure).
-- [ ] 1.2 `magnetar-provider-api`: `Provider::kernel_preparation_api()` defaulting to `None`; `ProviderKernelPreparationApi` (`capability`, `prepare`, `release`).
+- [x] 1.1 `magnetar-kernel`: `KernelPreparationCapability`, `KernelPreparationRequest`, `PreparedKernelHandle`, `KernelPreparationError` (incompatible target, missing symbol, invalid launch descriptor, resource limit, in use, Provider failure).
+- [x] 1.2 `magnetar-provider-api`: `Provider::kernel_preparation_api()` defaulting to `None`; `ProviderKernelPreparationApi` (`capability`, `prepare`, `release`).
 - [ ] 1.3 `magnetar:cuda-launch@1`: parsing into `LaunchDescriptor` and validation against the semantic binding, the specialization and Device limits (design D2), with structured errors.
 
 ## 2. Runtime

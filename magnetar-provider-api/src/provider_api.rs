@@ -19,6 +19,21 @@ use std::{
 
 pub const PROVIDER_API_VERSION: u32 = 1;
 
+#[test]
+fn providers_do_not_accept_precompiled_images_by_default() {
+    struct ExistingProvider;
+    impl Provider for ExistingProvider {
+        fn metadata(&self) -> ProviderMetadata {
+            ProviderMetadata::new("test", "1", "test", "no binary loading")
+        }
+        fn register(&self, _: &mut ProviderRegistry) -> Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+    let provider: &dyn Provider = &ExistingProvider;
+    assert!(provider.kernel_preparation_api().is_none());
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderMetadata {
     pub name: String,
@@ -129,6 +144,13 @@ pub trait Provider: Send + Sync {
     fn kernel_compilation_api(
         &self,
     ) -> Option<&dyn crate::kernel_compilation::ProviderKernelCompilationApi> {
+        None
+    }
+    /// Optional cold-path API for precompiled artifacts. Neither execution
+    /// nor source compilation implies that a Provider accepts binary code.
+    fn kernel_preparation_api(
+        &self,
+    ) -> Option<&dyn crate::kernel_preparation::ProviderKernelPreparationApi> {
         None
     }
     /// Whether this Provider can service a generation request needing more

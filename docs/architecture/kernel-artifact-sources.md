@@ -126,6 +126,42 @@ the missing stage. Staging does not imply preparation, and preparation does not
 imply activation. The record is derived: `stage_from_ingestion` maps ingestion
 state onto it, and the authoritative state stays in ingestion and the registry.
 
+## Preparation contracts
+
+The optional `Provider::kernel_preparation_api` defaults to absent. It is
+independent of source compilation. The Runtime must authorize and qualify a
+bundle before a Provider may prepare it. A request carries the selected
+Device, bundle identity, staged bytes and digest, operator binding,
+specialization, format, architecture and launch descriptor. The target check
+looks for the blob in the bundle, recomputes its digest and matches a Device,
+format and architecture together. A prepared handle pairs a Provider ID with
+its advertisement. A Provider must refuse release while a capture uses it.
+
+The required `magnetar:cuda-launch@1` extension is data. The parser accepts
+one catalog operator with contiguous f32 or bf16 tensors. It checks parameter
+indices, typed constants, block dimensions and product, each grid axis and
+dynamic shared memory. A single grid expression sets X and defaults Y and Z
+to one. The three-axis form is an array. A derived axis uses ceil division
+by a positive integer. For example, a flat grid can use
+`{"ceil_div":{"element_count":{"input":0}},"by":256}`.
+
+Derived sizes use exact specialization dimensions. Matmul binds its two
+inputs to `[m,k]` and `[k,n]`, silu-mul to two `[rows,width]` tensors and
+rmsnorm to `[rows,width]` and a weight of length `width` when required.
+Other derived shapes, optional inputs and unbounded i32 attributes are
+rejected. The Provider still needs to enforce invocation shapes and the
+actual Device limits before use.
+
+The `magnetar:cpu-elf@1` metadata models the feature mask of the CPU
+Provider's C table. Target and host architecture must match. Only a subset
+of the host's usable, policy-capped features is eligible. Unknown bits and
+bits for another architecture fail closed. Native code would run in process
+without isolation.
+
+These are contract checks. No external image is loaded, pinned, launched or
+benchmarked by this path. Hardware qualification and capture lifetime tests
+remain pending.
+
 ## Non-goals
 
 - Executing an external kernel (lot 1), the `kernel-package` WIT world and
