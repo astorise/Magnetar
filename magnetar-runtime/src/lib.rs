@@ -27,6 +27,7 @@ pub mod conformance;
 pub mod decision;
 pub mod draft_model_source;
 pub mod draft_source;
+pub mod dtype_planning;
 pub use magnetar_core::device;
 #[allow(dead_code)]
 mod e2e_conformance;

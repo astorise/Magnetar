@@ -8,13 +8,13 @@
 
 - [ ] 2.1 Implement B01: Validated profiles SHALL preserve F16/BF16 weights, activations, intermediates and KV across ingestion, graph descriptors, preparation and execution, with explicitly declared F32 accumulation or conversion points.
 - [ ] 2.2 Add the positive conformance case: when a qualified half-precision checkpoint generates multiple tokens, verify residency and copy traces demonstrate no mandatory global F32 weight expansion.
-- [ ] 2.3 Add the failure/isolation case: when a required operator lacks the selected dtype, verify planning returns Unsupported or selects an explicitly authorized conversion/fallback before execution.
+- [ ] 2.3 Add the failure/isolation case: when a required operator lacks the selected dtype, verify planning returns Unsupported or selects an explicitly authorized conversion/fallback before execution. Planner `magnetar-runtime::dtype_planning` implemented and unit-tested (2026-12-20), but it has no production callers and is not wired into planning, so the end-to-end case is not proven; left unticked.
 
 ## 3. B02 CUDA Tensor Core matrix execution
 
 - [ ] 3.1 Implement B02: The CUDA Provider SHALL implement qualified FP16/BF16 MatMul/GEMM using supported Tensor Core paths with declared accumulation, alignment and epilogues and a verified Reference CPU fallback.
 - [ ] 3.2 Add the positive conformance case: when aligned and tail-shaped matrices execute on supported CUDA hardware, verify results meet dtype tolerances and end-to-end gains and memory are measured.
-- [ ] 3.3 Add the failure/isolation case: when the Device SM, alignment or precision is unsupported, verify eligibility rejects that candidate and uses a policy-approved baseline without advertising Tensor Core execution.
+- [ ] 3.3 Add the failure/isolation case: when the Device SM, alignment or precision is unsupported, verify eligibility rejects that candidate and uses a policy-approved baseline without advertising Tensor Core execution. Planner `magnetar-runtime::dtype_planning` implemented and unit-tested (2026-12-20), but it has no production callers and is not wired into planning, so the end-to-end case is not proven; left unticked.
 
 ## 4. Qualification, rollout and documentation
 

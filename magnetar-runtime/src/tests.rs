@@ -80,6 +80,7 @@ use std::{
 mod ab_comparison_tests;
 mod artifacts_tests;
 mod draft_model_source_tests;
+mod dtype_planning_tests;
 mod execution_pins_tests;
 mod fusion_qualification_tests;
 mod generation_routing_tests;
