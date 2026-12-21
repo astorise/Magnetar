@@ -17,3 +17,17 @@ sigmoid expert scoring, selection bias, routed scaling and mixed FP8 weights.
 They cover top-one and top-two routing. Each declares one group, so neither
 exercises a choice between groups. The test is in
 `src/tests_deepseek_v2_logits.rs`.
+
+## The multi-group fixture
+
+`tiny-multigroup` closes that gap: `make_multigroup.py` generates it with
+`transformers` 5.23's native `DeepseekV3ForCausalLM` (whose router is V3's
+sigmoid/noaux_tc group-limited one), declaring `n_group = 2` with
+`topk_group = 1` -- only the best-scoring group's experts are eligible. The
+generator refuses to write the fixture unless the group-limited selection
+differs from a plain top-k at least once over the prompt, so a router that
+ignored the groups would diverge. It injects `topk_method = "noaux_tc"` and
+`scoring_func = "sigmoid"` into `config.json`, which the native config does
+not declare but the loader reads to select that router. No FP8 here: the
+single-group fixtures already cover it, and this one isolates the group
+choice.
