@@ -17,9 +17,10 @@ name: Real Checkpoint Logits
 # It is manual: the downloads are 10 to 48 GB, so this is not a PR check.
 # Started with
 #   gh workflow run real-checkpoint-logits.yml -f target=all
-# (GitHub dispatches only a workflow on the default branch). The push
-# trigger below exists only while the introducing branch is open, so the
-# campaign can be validated before merging; it is removed with the merge.
+# (GitHub dispatches only a workflow on the default branch, so this becomes
+# dispatchable once merged). The campaign was validated on the introducing
+# branch (run 50777780926, green) before the temporary push trigger was
+# removed.
 
 on:
   workflow_dispatch:
@@ -28,13 +29,6 @@ on:
         description: "gemma4-e2b, deepseek-v2-lite, or all"
         required: false
         default: all
-  push:
-    branches: [qualification/real-checkpoint-logits]
-    paths:
-      - "tools/qualification/**"
-      - "tools/inference-qualification/**"
-      - "integration-tests/production-loading/**"
-      - ".github/workflows/real-checkpoint-logits.yml"
 
 # Its own group: the daily GPU smoke run must not be queued behind or
 # replaced by this one.
