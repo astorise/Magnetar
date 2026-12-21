@@ -1,8 +1,16 @@
 ## 1. Scope and compatibility
 
 - [ ] 1.1 Reconcile D02, D03, D04, D05, D11 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+  - (a) Read proposal.md, design.md, specs/weight-residency-planning/spec.md and openspec/specs/{memory,model-loading,device-memory-pool,execution-stream}/spec.md; resource-affinity by heading only. Key: memory "Memory Admission"; model-loading "Model Residency Plan" and "Model Residency"; device-memory-pool "Pending Reclaim Is Not Free"; execution-stream "Source Remains Alive During Transfer".
+  - (b) Implemented on main, tests found by grep, not run: weight_residency.rs (buffer_walks_empty_inflight_ready_leased_reclaim); weight_streaming.rs (model_larger_than_device_budget_streams_within_budget); Runtime::enable_weight_residency in runtime/memory_planning.rs (weight_residency_is_off_unless_enabled).
+  - (b, not supported) Only the test fixture "test-streaming" declares streaming. No Provider sets streaming or host_to_device. I/O is simulated and synchronous. weight_streaming is called only by its tests. enable_weight_residency has no non-test caller. No real checkpoint or GPU run.
+  - (c) Contradictions: proposal.md says "All tasks are future work" and "No runtime code changed", but main has this code (ebee6171, 69ecd0a1, 53c1c9fe, 94724271). design.md and roadmap D04 require asynchronous prefetch; weight_streaming.rs is synchronous. 4.2 is ticked on the test-only profile.
+  - Not recorded: the exact initial supported profile (hardware, checkpoint, Provider) is an owner decision (design.md Open questions; Implementation status), so this task stays open.
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+  - No WIT change was made by this change. `git diff origin/main -- magnetar-runtime/wit` is empty (HEAD 14dfecef), and the residency commits (ebee6171, 69ecd0a1, 53c1c9fe, 94724271) touch no .wit file. proposal.md and design.md say "No WIT change is assumed".
+  - The only WIT-touching commit found is 73341c0b (model-component-graph.wit), which belongs to serve-expert-popularity-from-components, not to this change.
+  - Any future extension is governed by docs/owner-decisions.md C1 (line 154): reuse current WIT first; an additive, versioned change with negotiation, an Unsupported path and a migration test, written before implementation.
 
 ## 2. D02 Explicit weight residency planning
 
