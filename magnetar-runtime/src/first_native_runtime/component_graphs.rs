@@ -47,19 +47,31 @@ pub(super) fn qwen_real_component_runtime()
     // `model-config` shape, itself additive over `1.0.0`'s
     // `graph-builder`-only world. `1.5.0` (`execute-and-cache-moe-experts`)
     // adds `model-config.mixture-of-experts`, and the Component also checks
-    // `rope-scaling` (`1.4.0`).
-    let graph_builder_interface =
-        WitInterface::new("magnetar:model-component-graph/graph-builder", "1.5.0");
-    manager.provide_capability(
-        graph_builder_interface,
-        capability.clone() as Arc<dyn HostCapability>,
-    );
-    let model_config_interface =
-        WitInterface::new("magnetar:model-component-graph/model-config", "1.5.0");
-    manager.provide_capability(
-        model_config_interface,
-        model_config_capability.clone() as Arc<dyn HostCapability>,
-    );
+    // `rope-scaling` (`1.4.0`). The current Component also verifies the
+    // checkpoint activation exposed by `1.8.0`. `1.13.0`
+    // (`support-qwen38-flash-next`): Qwen3.5's hybrid decoder, through
+    // `linear-attention`, `decoder-variants` and recurrent resources;
+    // `1.14.0`: Qwen4-Exp's residual streams, token selection and linear
+    // gate.
+    // `1.20.0` (`serve-expert-popularity-from-components`): the checked-in
+    // Component is built against the 1.20.0 contract, so it imports
+    // `graph-builder` and `model-config` at that version and the types-only
+    // `expert-popularity`, which has no function to serve and is only
+    // declared provided.
+    for version in ["1.14.0", "1.20.0"] {
+        manager.provide_capability(
+            WitInterface::new("magnetar:model-component-graph/graph-builder", version),
+            capability.clone() as Arc<dyn HostCapability>,
+        );
+        manager.provide_capability(
+            WitInterface::new("magnetar:model-component-graph/model-config", version),
+            model_config_capability.clone() as Arc<dyn HostCapability>,
+        );
+    }
+    manager.provide_interface(WitInterface::new(
+        "magnetar:model-component-graph/expert-popularity",
+        "1.20.0",
+    ));
     let definition = manager
         .prepare_pushed_package(qwen_real_component_package()?)
         .map_err(|error| E2eConformanceError::ModelComponentFailed {
@@ -153,6 +165,14 @@ pub(super) struct RegisteredComponentRuntime {
     pub(super) capability: Arc<GraphBuilderCapability>,
     pub(super) model_config_capability: Arc<ModelConfigCapability>,
     pub(super) definition: ComponentDefinitionId,
+    /// Captured from the manifest whose imports were validated against the
+    /// prepared artifact, not from a later registration of the same bytes.
+    pub(super) history_prefill_contract: bool,
+    /// Whether the validated imports name the types-only `expert-popularity`
+    /// interface at `1.20.0` or later: a Component compiled against that
+    /// contract exports `expert-priors`, one compiled against an earlier
+    /// contract does not and is never asked.
+    pub(super) expert_priors_contract: bool,
     /// This Component's own declared [`ComponentManifest::
     /// supported_architecture_families`] (astorise/Magnetar#83 steps 6-7),
     /// captured at registration time so a later caller holding only this
@@ -187,6 +207,18 @@ pub(super) static REGISTERED_COMPONENT_RUNTIMES: std::sync::OnceLock<
 pub struct RegisteredInferenceComponent {
     pub digest: ComponentDigest,
     pub manifest: ComponentManifest,
+}
+
+/// Whether `version` (`major.minor.patch`) is at least `minimum`. A version
+/// that does not parse is never at least anything.
+fn version_is_at_least(version: &str, minimum: [u64; 3]) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>());
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) => {
+            [major, minor, patch] >= minimum
+        }
+        _ => false,
+    }
 }
 
 /// Registers an arbitrary Component artifact for generic first-native graph
@@ -293,7 +325,22 @@ pub fn register_inference_component_artifact(
     // `1.6.0` (`add-layer-layout-model-config`) adds `model-config`'s
     // `layer-layout` and `options`; Components compiled against an earlier
     // version keep linking.
-    for version in ["1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0"] {
+    // `1.7.0` (`express-latent-attention-forms`) adds latent attention,
+    // mixed expert layers, expert routing and the YaRN RoPE case.
+    // `1.13.0` (`support-qwen38-flash-next`) adds `linear-attention` and
+    // `decoder-variants`; `1.14.0` adds `hyper-connections`,
+    // `ngram-embeddings`, `token-selection` and `linear-attention-gate`;
+    // `1.15.0` adds an explicit ordered Mamba-2 hybrid configuration;
+    // `1.16.0` adds Runtime-bound copy-based KV history tensors.
+    // `1.17.0` adds finite-window copy-based histories.
+    // `1.18.0` adds explicit geodesic hybrid configuration.
+    // `1.19.0` adds history-aware prefill exports.
+    // `1.20.0` adds the optional `expert-priors` export and the types-only
+    // `expert-popularity` interface it returns.
+    for version in [
+        "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.11.0",
+        "1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0", "1.19.0", "1.20.0",
+    ] {
         manager.provide_capability(
             WitInterface::new("magnetar:model-component-graph/graph-builder", version),
             capability.clone() as Arc<dyn HostCapability>,
@@ -303,6 +350,12 @@ pub fn register_inference_component_artifact(
             model_config_capability.clone() as Arc<dyn HostCapability>,
         );
     }
+    // A types-only interface has no function to serve, so it is declared
+    // provided (and so authorized) without a capability behind it.
+    manager.provide_interface(WitInterface::new(
+        "magnetar:model-component-graph/expert-popularity",
+        "1.20.0",
+    ));
     let package = ComponentArtifactPackage::new(
         component_bytes,
         manifest_bytes,
@@ -317,6 +370,17 @@ pub fn register_inference_component_artifact(
             reason: error.to_string(),
         }
     })?;
+    let history_prefill_contract = ["graph-builder", "model-config"].iter().all(|interface| {
+        let name = format!("magnetar:model-component-graph/{interface}");
+        manifest
+            .imports
+            .iter()
+            .any(|import| import.name == name && version_is_at_least(&import.version, [1, 19, 0]))
+    });
+    let expert_priors_contract = manifest.imports.iter().any(|import| {
+        import.name == "magnetar:model-component-graph/expert-popularity"
+            && version_is_at_least(&import.version, [1, 20, 0])
+    });
     let mut registry = registry.lock().unwrap();
     // A racing caller may have finished registering the same digest first
     // while this thread was compiling -- keep whichever won, exactly like
@@ -327,6 +391,8 @@ pub fn register_inference_component_artifact(
             capability,
             model_config_capability,
             definition,
+            history_prefill_contract,
+            expert_priors_contract,
             supported_architecture_families: manifest.supported_architecture_families.clone(),
             supported_artifact_formats: manifest.supported_artifact_formats.clone(),
         })
@@ -348,6 +414,17 @@ pub(super) fn named_component_runtime(
                 digest.value
             ),
         })
+}
+
+/// Whether a registered Component's validated imports target the 1.19
+/// history-prefill contract. This is a capability selection hint, not proof
+/// that its exports or generated graphs are correct: an invocation failure
+/// must still be reported, not silently treated as an older Component.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn registered_component_targets_history_prefill_contract(
+    digest: &ComponentDigest,
+) -> Result<bool, E2eConformanceError> {
+    Ok(named_component_runtime(digest)?.history_prefill_contract)
 }
 
 /// [`build_first_native_graphs_from_real_qwen_component`]'s generic
@@ -386,9 +463,448 @@ pub fn build_first_native_graphs_from_named_component(
         &runtime.model_config_capability,
         runtime.definition,
         config,
+        weight_shapes_for_architecture_config(config),
         identity,
         prompt_token_count,
     )
+}
+
+/// [`build_first_native_graphs_from_named_component`] for a loaded Model
+/// Artifact: the graph-builder offers the actual tensor inventory and its
+/// declared shapes (`weight_shapes_for_artifact`), so missing or mismatched
+/// weights cannot be hidden by inferred baseline-decoder shapes.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn build_first_native_graphs_from_named_component_for_artifact(
+    digest: &ComponentDigest,
+    config: &ModelArchitectureConfig,
+    tensors: &[ModelTensorMetadata],
+    identity: &ModelComponentIdentity,
+    prompt_token_count: u64,
+) -> Result<
+    (
+        FirstNativeComponentGraphs,
+        ComponentDefinitionId,
+        ComponentInstanceId,
+    ),
+    E2eConformanceError,
+> {
+    build_first_native_graphs_from_named_component_for_artifact_at_decode_position(
+        digest,
+        config,
+        tensors,
+        identity,
+        prompt_token_count,
+        prompt_token_count.max(1),
+    )
+}
+
+/// Builds the prompt graph and a decode graph for a particular committed
+/// history length. The caller must prepare a new plan for the resulting
+/// decode graph; this function does not replace or execute a published plan.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn build_first_native_graphs_from_named_component_for_artifact_at_decode_position(
+    digest: &ComponentDigest,
+    config: &ModelArchitectureConfig,
+    tensors: &[ModelTensorMetadata],
+    identity: &ModelComponentIdentity,
+    prompt_token_count: u64,
+    cached_token_count: u64,
+) -> Result<
+    (
+        FirstNativeComponentGraphs,
+        ComponentDefinitionId,
+        ComponentInstanceId,
+    ),
+    E2eConformanceError,
+> {
+    let runtime = named_component_runtime(digest)?;
+    build_first_native_graphs_with_runtime_at_decode_position(
+        &runtime.manager,
+        &runtime.capability,
+        &runtime.model_config_capability,
+        runtime.definition,
+        config,
+        weight_shapes_for_artifact(config, tensors),
+        identity,
+        prompt_token_count,
+        cached_token_count,
+    )
+}
+
+/// Inputs for building a prefill graph at a committed token boundary. Weight
+/// shapes must come from the caller's validated graph-facing tensor inventory.
+/// This request builds a graph only; it does not bind or commit session state.
+#[derive(Clone, Debug)]
+pub struct FirstNativeHistoryPrefillGraphRequest<'a> {
+    pub architecture: &'a ModelArchitectureConfig,
+    pub weight_shapes: &'a BTreeMap<String, Vec<u64>>,
+    pub identity: &'a ModelComponentIdentity,
+    pub sequence_length: u64,
+    pub cached_token_count: u64,
+    /// Validated context limit of the active Model Instance.
+    pub max_positions: u64,
+    pub segment: Option<(u32, u32)>,
+}
+
+/// Build and validate an explicit history-aware prefill graph from a trusted,
+/// registered 1.19 Component. Earlier Components or trapped/malformed exports
+/// return an error; callers must not treat a failed invocation as a fallback.
+/// The execution path must separately bind compatible committed history and
+/// recurrent state, and commit their updates together.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn build_first_native_history_prefill_graph_from_named_component(
+    digest: &ComponentDigest,
+    request: &FirstNativeHistoryPrefillGraphRequest<'_>,
+) -> Result<ExecutionGraph, E2eConformanceError> {
+    let invalid = |reason: &str| E2eConformanceError::ModelComponentFailed {
+        reason: reason.into(),
+    };
+    request
+        .architecture
+        .validate()
+        .map_err(|error| E2eConformanceError::ModelComponentFailed {
+            reason: format!("invalid model architecture configuration: {error}"),
+        })?;
+    let end_position = request
+        .cached_token_count
+        .checked_add(request.sequence_length)
+        .filter(|_| request.sequence_length > 0)
+        .ok_or_else(|| invalid("history prefill length is zero or its position overflows"))?;
+    if request.max_positions == 0
+        || end_position > request.max_positions
+        || request
+            .architecture
+            .decoder_extensions
+            .geodesic_hybrid
+            .as_ref()
+            .is_some_and(|hybrid| end_position > hybrid.max_positions)
+    {
+        return Err(invalid(
+            "history prefill exceeds the model's position limit",
+        ));
+    }
+    let length = i64::try_from(request.sequence_length)
+        .map_err(|_| invalid("history prefill length exceeds the Component argument limit"))?;
+    let position = i64::try_from(request.cached_token_count)
+        .map_err(|_| invalid("history prefill position exceeds the Component argument limit"))?;
+    let layers = request.architecture.num_hidden_layers;
+    let (start, end) = request.segment.unwrap_or((0, layers));
+    if start > end || end > layers {
+        return Err(invalid(
+            "history prefill segment is outside the model's layer range",
+        ));
+    }
+
+    let runtime = named_component_runtime(digest)?;
+    let mut manager = runtime.manager.lock().unwrap();
+    let instance = manager
+        .instantiate_prepared_component(runtime.definition)
+        .map_err(|error| invalid(&error.to_string()))?;
+    let Some(key) = manager.engine_instance_key(instance).map(str::to_string) else {
+        let _ = manager.destroy_instance(instance);
+        return Err(invalid("component instance has no engine key"));
+    };
+    let result = (|| {
+        runtime
+            .model_config_capability
+            .bind_config(&key, request.architecture.clone());
+        let kv_namespace = first_native_component_kv_namespace(request.identity);
+        let compatibility_key =
+            first_native_component_compatibility_key(request.identity, &kv_namespace);
+        runtime.capability.prepare_session(
+            &key,
+            SessionContext {
+                component_id: request.identity.id.as_str().to_string(),
+                compatibility_key,
+                kv_namespace,
+                weight_shapes: request.weight_shapes.clone(),
+                output_edge_name: "logits".into(),
+            },
+        );
+        if !runtime.capability.expect_graph_bounds(
+            &key,
+            ExecutionGraphPhase::Prefill,
+            request.sequence_length,
+            request.cached_token_count,
+        ) {
+            return Err(invalid(
+                "could not bind the requested history prefill bounds",
+            ));
+        }
+        runtime.capability.set_node_attribute_defaults(
+            &key,
+            checkpoint_node_attributes(&request.architecture.decoder_extensions),
+        );
+        let operation = if request.segment.is_some() {
+            "build-prefill-graph-segment-with-history"
+        } else {
+            "build-prefill-graph-with-history"
+        };
+        let mut arguments = vec![ComponentValue::S64(length), ComponentValue::S64(position)];
+        if request.segment.is_some() {
+            arguments.extend([ComponentValue::U32(start), ComponentValue::U32(end)]);
+        }
+        let result = manager
+            .invoke(
+                ComponentInvocation::new(
+                    instance,
+                    WitInterface::new(
+                        "magnetar:model-component-graph/model-component-graph-producer",
+                        "1.0.0",
+                    ),
+                    operation,
+                )
+                .with_arguments(arguments),
+            )
+            .map_err(|error| invalid(&error.to_string()))?;
+        let handle = expect_single_string_invocation_result(&result, operation)?;
+        let graph = runtime
+            .capability
+            .take_graph(&key, &handle)
+            .ok_or_else(|| invalid("history prefill handle did not resolve to a finished graph"))?;
+        require_declared_features_read(&runtime.model_config_capability, &key, operation)?;
+        validate_first_scope_graph(&graph)?;
+        validate_segment_recurrent_scope(&graph, ExecutionGraphPhase::Prefill, start, end)?;
+        validate_rope_frequency_scaling(&graph, request.architecture)?;
+        graph
+            .validate(&initial_operator_catalog())
+            .map_err(|error| invalid(&error.to_string()))?;
+        super::history_decode_planning::validate_history_prefill_graph(
+            &graph,
+            request.cached_token_count,
+            request.sequence_length,
+        )
+        .map_err(|error| invalid(&error.to_string()))?;
+        let (input, expected_input) = if start == 0 {
+            ("input.token_ids", vec![request.sequence_length])
+        } else {
+            (
+                "input.hidden_states_in",
+                vec![request.sequence_length, request.architecture.hidden_size],
+            )
+        };
+        let output_width = if end == layers {
+            request.architecture.vocab_size
+        } else {
+            request.architecture.hidden_size
+        };
+        if graph
+            .edges
+            .get(&TensorEdgeId::new(input))
+            .is_none_or(|edge| edge.descriptor.shape.dimensions != expected_input)
+            || graph
+                .edges
+                .get(&TensorEdgeId::new("logits"))
+                .is_none_or(|edge| {
+                    edge.descriptor.shape.dimensions != [request.sequence_length, output_width]
+                })
+        {
+            return Err(invalid(
+                "history prefill graph has incompatible boundary tensor shapes",
+            ));
+        }
+        Ok(graph)
+    })();
+    runtime.capability.clear_session(&key);
+    runtime.model_config_capability.clear_config(&key);
+    let _ = manager.destroy_instance(instance);
+    result
+}
+
+/// Inputs needed to request a single-sequence encoder graph from a registered
+/// Component. Weight shapes are the caller's actual, normalized graph-facing
+/// tensor inventory; this API does not load checkpoint weights.
+#[derive(Clone, Debug)]
+pub struct FirstNativeEncoderGraphRequest {
+    pub architecture: ModelArchitectureConfig,
+    pub encoder: crate::model_config_capability::EncoderGraphConfig,
+    pub weight_shapes: BTreeMap<String, Vec<u64>>,
+    pub identity: ModelComponentIdentity,
+    pub sequence_length: u64,
+}
+
+/// Builds an encoder graph using a trusted, registered Component. The graph
+/// takes f32 `input.token_ids` and `input.attention_mask` tensors of length T
+/// and produces f32 `hidden_states` of shape `[T, hidden_size]`. This only
+/// constructs and validates a graph; it does not load weights or execute it.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn build_first_native_encoder_graph_from_named_component(
+    digest: &ComponentDigest,
+    request: &FirstNativeEncoderGraphRequest,
+) -> Result<ExecutionGraph, E2eConformanceError> {
+    request
+        .architecture
+        .validate()
+        .map_err(|error| E2eConformanceError::ModelComponentFailed {
+            reason: format!("invalid model architecture configuration: {error}"),
+        })?;
+    if request.sequence_length == 0 || request.sequence_length > request.encoder.max_positions {
+        return Err(E2eConformanceError::ModelComponentFailed {
+            reason: "encoder sequence length is outside the declared position limit".into(),
+        });
+    }
+    let runtime = named_component_runtime(digest)?;
+    let mut manager = runtime.manager.lock().unwrap();
+    let instance = manager
+        .instantiate_prepared_component(runtime.definition)
+        .map_err(|error| E2eConformanceError::ModelComponentFailed {
+            reason: error.to_string(),
+        })?;
+    let Some(key) = manager.engine_instance_key(instance).map(str::to_string) else {
+        let _ = manager.destroy_instance(instance);
+        return Err(E2eConformanceError::ModelComponentFailed {
+            reason: "component instance has no engine key".into(),
+        });
+    };
+    let result = (|| {
+        runtime
+            .model_config_capability
+            .bind_config(&key, request.architecture.clone());
+        runtime
+            .model_config_capability
+            .bind_encoder_config(&key, request.encoder.clone())
+            .map_err(|error| E2eConformanceError::ModelComponentFailed {
+                reason: error.to_string(),
+            })?;
+        runtime.capability.prepare_session(
+            &key,
+            SessionContext {
+                component_id: request.identity.id.as_str().to_string(),
+                compatibility_key: format!(
+                    "encoder.{}.{}",
+                    request.identity.id, request.identity.version.0
+                ),
+                kv_namespace: "encoder".into(),
+                weight_shapes: request.weight_shapes.clone(),
+                output_edge_name: "hidden_states".into(),
+            },
+        );
+        let invocation = ComponentInvocation::new(
+            instance,
+            WitInterface::new(
+                "magnetar:model-component-graph/encoder-component-graph-producer",
+                "1.12.0",
+            ),
+            "build-encoder-graph",
+        )
+        .with_arguments(vec![ComponentValue::S64(request.sequence_length as i64)]);
+        let result = manager.invoke(invocation).map_err(|error| {
+            E2eConformanceError::ModelComponentFailed {
+                reason: error.to_string(),
+            }
+        })?;
+        let handle = expect_single_string_invocation_result(&result, "build-encoder-graph")?;
+        let graph = runtime
+            .capability
+            .take_graph(&key, &handle)
+            .ok_or_else(|| E2eConformanceError::ModelComponentFailed {
+                reason: "build-encoder-graph handle did not resolve to a finished graph".into(),
+            })?;
+        require_declared_features_read(
+            &runtime.model_config_capability,
+            &key,
+            "build-encoder-graph",
+        )?;
+        validate_first_scope_graph(&graph)?;
+        validate_encoder_graph_boundary(&graph, request)?;
+        Ok(graph)
+    })();
+    // Host capability state must be retired on traps and validation failures
+    // as well as on success; a trapped Wasm instance is never reused.
+    runtime.capability.clear_session(&key);
+    runtime.model_config_capability.clear_config(&key);
+    let destroyed = manager.destroy_instance(instance).map_err(|error| {
+        E2eConformanceError::ModelComponentFailed {
+            reason: error.to_string(),
+        }
+    });
+    match result {
+        Ok(graph) => {
+            destroyed?;
+            Ok(graph)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn validate_encoder_graph_boundary(
+    graph: &ExecutionGraph,
+    request: &FirstNativeEncoderGraphRequest,
+) -> Result<(), E2eConformanceError> {
+    let invalid = || E2eConformanceError::ModelComponentFailed {
+        reason: "encoder Component produced an incompatible graph boundary".into(),
+    };
+    if graph.phase != ExecutionGraphPhase::Encode {
+        return Err(invalid());
+    }
+    for (name, shape) in [
+        ("input.token_ids", vec![request.sequence_length]),
+        ("input.attention_mask", vec![request.sequence_length]),
+        (
+            "hidden_states",
+            vec![request.sequence_length, request.architecture.hidden_size],
+        ),
+    ] {
+        let id = TensorEdgeId::new(name);
+        let edge = graph.edges.get(&id).ok_or_else(invalid)?;
+        if edge.descriptor != f32_tensor_descriptor_from_shape(&shape) {
+            return Err(invalid());
+        }
+        let used = if name == "hidden_states" {
+            graph.nodes.values().any(|node| node.outputs.contains(&id))
+        } else {
+            graph.nodes.values().any(|node| node.inputs.contains(&id))
+        };
+        if !used {
+            return Err(invalid());
+        }
+    }
+    if graph.edges.keys().any(|id| {
+        id.as_str().starts_with("input.")
+            && !matches!(id.as_str(), "input.token_ids" | "input.attention_mask")
+    }) {
+        return Err(invalid());
+    }
+    // Merely consuming an input in some node is insufficient: a Component
+    // could use token IDs or the mask only in a disconnected branch while
+    // producing hidden states independently. Walk backwards from the
+    // declared output through authoritative node inputs and outputs.
+    let producers: BTreeMap<_, _> = graph
+        .nodes
+        .values()
+        .flat_map(|node| node.outputs.iter().map(move |edge| (edge, node)))
+        .collect();
+    let output = TensorEdgeId::new("hidden_states");
+    let mut reachable = BTreeSet::new();
+    let mut pending = vec![&output];
+    while let Some(edge) = pending.pop() {
+        if !reachable.insert(edge) {
+            continue;
+        }
+        if let Some(node) = producers.get(edge) {
+            pending.extend(node.inputs.iter());
+        }
+    }
+    if ["input.token_ids", "input.attention_mask"]
+        .iter()
+        .any(|required| !reachable.iter().any(|edge| edge.as_str() == *required))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Encoder graph construction fails closed when no Component engine is
+/// available; no unattested native fallback graph is synthesized.
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine")))]
+pub fn build_first_native_encoder_graph_from_named_component(
+    _digest: &ComponentDigest,
+    _request: &FirstNativeEncoderGraphRequest,
+) -> Result<ExecutionGraph, E2eConformanceError> {
+    Err(E2eConformanceError::ModelComponentFailed {
+        reason: "no Component engine is available on this build target".into(),
+    })
 }
 
 /// No Component Engine exists on this build target/feature combination
@@ -418,6 +934,46 @@ pub fn build_first_native_graphs_from_named_component(
                  Component cannot be used here"
             .into(),
     })
+}
+
+/// No Component Engine exists on this build target/feature combination:
+/// fails closed like [`build_first_native_graphs_from_named_component`].
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine")))]
+pub fn build_first_native_graphs_from_named_component_for_artifact(
+    digest: &ComponentDigest,
+    config: &ModelArchitectureConfig,
+    _tensors: &[ModelTensorMetadata],
+    identity: &ModelComponentIdentity,
+    prompt_token_count: u64,
+) -> Result<
+    (
+        FirstNativeComponentGraphs,
+        ComponentDefinitionId,
+        ComponentInstanceId,
+    ),
+    E2eConformanceError,
+> {
+    build_first_native_graphs_from_named_component(digest, config, identity, prompt_token_count)
+}
+
+/// Fails closed when this build has no Component engine.
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine")))]
+pub fn build_first_native_graphs_from_named_component_for_artifact_at_decode_position(
+    digest: &ComponentDigest,
+    config: &ModelArchitectureConfig,
+    _tensors: &[ModelTensorMetadata],
+    identity: &ModelComponentIdentity,
+    prompt_token_count: u64,
+    _cached_token_count: u64,
+) -> Result<
+    (
+        FirstNativeComponentGraphs,
+        ComponentDefinitionId,
+        ComponentInstanceId,
+    ),
+    E2eConformanceError,
+> {
+    build_first_native_graphs_from_named_component(digest, config, identity, prompt_token_count)
 }
 
 /// Builds prefill and decode Execution Graphs by instantiating the real
@@ -486,6 +1042,7 @@ pub(super) fn build_first_native_graphs_for_config(
         &runtime.model_config_capability,
         runtime.definition,
         &architecture_config,
+        weight_shapes_for_architecture_config(&architecture_config),
         identity,
         prompt_token_count,
     )
@@ -511,6 +1068,7 @@ pub(super) fn build_first_native_graphs_with_runtime(
     model_config_capability: &ModelConfigCapability,
     definition: ComponentDefinitionId,
     config: &ModelArchitectureConfig,
+    weight_shapes: BTreeMap<String, Vec<u64>>,
     identity: &ModelComponentIdentity,
     prompt_token_count: u64,
 ) -> Result<
@@ -521,6 +1079,53 @@ pub(super) fn build_first_native_graphs_with_runtime(
     ),
     E2eConformanceError,
 > {
+    build_first_native_graphs_with_runtime_at_decode_position(
+        manager,
+        capability,
+        model_config_capability,
+        definition,
+        config,
+        weight_shapes,
+        identity,
+        prompt_token_count,
+        prompt_token_count.max(1),
+    )
+}
+
+/// As above, but the decode Component receives the independently supplied
+/// committed history length instead of the prefill length.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[allow(clippy::too_many_arguments)]
+fn build_first_native_graphs_with_runtime_at_decode_position(
+    manager: &Mutex<ComponentManager>,
+    capability: &GraphBuilderCapability,
+    model_config_capability: &ModelConfigCapability,
+    definition: ComponentDefinitionId,
+    config: &ModelArchitectureConfig,
+    weight_shapes: BTreeMap<String, Vec<u64>>,
+    identity: &ModelComponentIdentity,
+    prompt_token_count: u64,
+    cached_token_count: u64,
+) -> Result<
+    (
+        FirstNativeComponentGraphs,
+        ComponentDefinitionId,
+        ComponentInstanceId,
+    ),
+    E2eConformanceError,
+> {
+    config
+        .validate()
+        .map_err(|error| E2eConformanceError::ModelComponentFailed {
+            reason: format!("invalid model architecture configuration: {error}"),
+        })?;
+    let argument = |count: u64| {
+        i64::try_from(count).map_err(|_| E2eConformanceError::ModelComponentFailed {
+            reason: "graph sequence length exceeds the Component argument limit".into(),
+        })
+    };
+    let prompt_argument = argument(prompt_token_count.max(1))?;
+    let cached_argument = argument(cached_token_count)?;
     let mut manager = manager.lock().unwrap();
 
     let instance = manager
@@ -528,24 +1133,23 @@ pub(super) fn build_first_native_graphs_with_runtime(
         .map_err(|error| E2eConformanceError::ModelComponentFailed {
             reason: error.to_string(),
         })?;
+    let Some(engine_key) = manager.engine_instance_key(instance).map(str::to_string) else {
+        let _ = manager.destroy_instance(instance);
+        return Err(E2eConformanceError::ModelComponentFailed {
+            reason: "component instance has no engine key".into(),
+        });
+    };
     let result = (|| {
-        let engine_key = manager
-            .engine_instance_key(instance)
-            .ok_or_else(|| E2eConformanceError::ModelComponentFailed {
-                reason: "component instance has no engine key".into(),
-            })?
-            .to_string();
-
         let export_interface = WitInterface::new(
             "magnetar:model-component-graph/model-component-graph-producer",
             "1.0.0",
         );
-        let weight_shapes = weight_shapes_for_architecture_config(config);
-        let compatibility_key = qwen_component_compatibility_key(identity);
+        let kv_namespace = first_native_component_kv_namespace(identity);
+        let compatibility_key = first_native_component_compatibility_key(identity, &kv_namespace);
         let session_context = |weight_shapes: BTreeMap<String, Vec<u64>>| SessionContext {
             component_id: identity.id.as_str().to_string(),
             compatibility_key: compatibility_key.clone(),
-            kv_namespace: "qwen".to_string(),
+            kv_namespace: kv_namespace.clone(),
             weight_shapes,
             output_edge_name: "logits".to_string(),
         };
@@ -553,10 +1157,14 @@ pub(super) fn build_first_native_graphs_with_runtime(
         model_config_capability.bind_config(&engine_key, config.clone());
 
         capability.prepare_session(&engine_key, session_context(weight_shapes.clone()));
+        capability.set_node_attribute_defaults(
+            &engine_key,
+            checkpoint_node_attributes(&config.decoder_extensions),
+        );
         let prefill_result = manager
             .invoke(
                 ComponentInvocation::new(instance, export_interface.clone(), "build-prefill-graph")
-                    .with_arguments(vec![ComponentValue::S64(prompt_token_count.max(1) as i64)]),
+                    .with_arguments(vec![ComponentValue::S64(prompt_argument)]),
             )
             .map_err(|error| E2eConformanceError::ModelComponentFailed {
                 reason: error.to_string(),
@@ -568,13 +1176,22 @@ pub(super) fn build_first_native_graphs_with_runtime(
             .ok_or_else(|| E2eConformanceError::ModelComponentFailed {
                 reason: "build-prefill-graph handle did not resolve to a finished graph".into(),
             })?;
+        require_declared_features_read(
+            model_config_capability,
+            &engine_key,
+            "build-prefill-graph",
+        )?;
 
         model_config_capability.bind_config(&engine_key, config.clone());
         capability.prepare_session(&engine_key, session_context(weight_shapes));
+        capability.set_node_attribute_defaults(
+            &engine_key,
+            checkpoint_node_attributes(&config.decoder_extensions),
+        );
         let decode_result = manager
             .invoke(
                 ComponentInvocation::new(instance, export_interface, "build-decode-graph")
-                    .with_arguments(vec![ComponentValue::S64(prompt_token_count.max(1) as i64)]),
+                    .with_arguments(vec![ComponentValue::S64(cached_argument)]),
             )
             .map_err(|error| E2eConformanceError::ModelComponentFailed {
                 reason: error.to_string(),
@@ -586,13 +1203,13 @@ pub(super) fn build_first_native_graphs_with_runtime(
             .ok_or_else(|| E2eConformanceError::ModelComponentFailed {
                 reason: "build-decode-graph handle did not resolve to a finished graph".into(),
             })?;
+        require_declared_features_read(model_config_capability, &engine_key, "build-decode-graph")?;
 
         validate_first_scope_graph(&prefill)?;
         validate_first_scope_graph(&decode)?;
+        validate_recurrent_graph_pair(&prefill, &decode, config.num_hidden_layers)?;
         validate_rope_frequency_scaling(&prefill, config)?;
         validate_rope_frequency_scaling(&decode, config)?;
-        capability.clear_session(&engine_key);
-        model_config_capability.clear_config(&engine_key);
         Ok(FirstNativeComponentGraphs {
             prefill_node_count: prefill.nodes.len(),
             decode_node_count: decode.nodes.len(),
@@ -600,8 +1217,85 @@ pub(super) fn build_first_native_graphs_with_runtime(
             decode,
         })
     })();
+    capability.clear_session(&engine_key);
+    model_config_capability.clear_config(&engine_key);
     let _ = manager.destroy_instance(instance);
     result.map(|graphs| (graphs, definition, instance))
+}
+
+/// Both phases must describe the same fixed-size slots before they can ever
+/// share a session. Graph-local edge names need not match between phases.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn validate_recurrent_graph_pair(
+    prefill: &ExecutionGraph,
+    decode: &ExecutionGraph,
+    layer_count: u32,
+) -> Result<(), E2eConformanceError> {
+    let incompatible = || E2eConformanceError::ModelComponentFailed {
+        reason: "prefill and decode graphs have incompatible recurrent state schemas or phases"
+            .into(),
+    };
+    let prefill_states = prefill
+        .recurrent_state_bindings()
+        .map_err(|_| incompatible())?;
+    let decode_states = decode
+        .recurrent_state_bindings()
+        .map_err(|_| incompatible())?;
+    if prefill.phase != ExecutionGraphPhase::Prefill
+        || decode.phase != ExecutionGraphPhase::Decode
+        || !prefill_states
+            .iter()
+            .map(|binding| &binding.layout)
+            .eq(decode_states.iter().map(|binding| &binding.layout))
+        || prefill_states
+            .iter()
+            .any(|binding| binding.layout.layer >= layer_count)
+    {
+        return Err(incompatible());
+    }
+    Ok(())
+}
+
+/// A segment may only read or produce state belonging to its own layers.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn validate_segment_recurrent_scope(
+    graph: &ExecutionGraph,
+    phase: ExecutionGraphPhase,
+    start: u32,
+    end: u32,
+) -> Result<(), E2eConformanceError> {
+    if graph.phase != phase
+        || graph.edges.values().any(|edge| {
+            edge.recurrent_state
+                .as_ref()
+                .is_some_and(|state| state.layer < start || state.layer >= end)
+        })
+    {
+        return Err(E2eConformanceError::ModelComponentFailed {
+            reason:
+                "segment graph has an incompatible phase or recurrent state outside its layer range"
+                    .into(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate the WIT segment precondition before invoking a Component.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn validate_segment_bounds(
+    config: &FirstNativeModelConfig,
+    start: u32,
+    end: u32,
+) -> Result<(), E2eConformanceError> {
+    if start > end || u64::from(end) > config.architecture.layer_count {
+        return Err(E2eConformanceError::ModelComponentFailed {
+            reason: format!(
+                "invalid decoder segment {start}..{end} for {} layers",
+                config.architecture.layer_count
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// [`build_first_native_graphs_with_runtime`]'s per-Device pipeline-
@@ -633,6 +1327,7 @@ pub(super) fn build_first_native_prefill_graph_segment_with_runtime(
     start_layer: u32,
     end_layer: u32,
 ) -> Result<(ExecutionGraph, ComponentDefinitionId, ComponentInstanceId), E2eConformanceError> {
+    validate_segment_bounds(config, start_layer, end_layer)?;
     let mut manager = manager.lock().unwrap();
 
     let instance = manager
@@ -640,32 +1335,39 @@ pub(super) fn build_first_native_prefill_graph_segment_with_runtime(
         .map_err(|error| E2eConformanceError::ModelComponentFailed {
             reason: error.to_string(),
         })?;
+    let Some(engine_key) = manager.engine_instance_key(instance).map(str::to_string) else {
+        let _ = manager.destroy_instance(instance);
+        return Err(E2eConformanceError::ModelComponentFailed {
+            reason: "component instance has no engine key".into(),
+        });
+    };
     let result = (|| {
-        let engine_key = manager
-            .engine_instance_key(instance)
-            .ok_or_else(|| E2eConformanceError::ModelComponentFailed {
-                reason: "component instance has no engine key".into(),
-            })?
-            .to_string();
-
         let export_interface = WitInterface::new(
             "magnetar:model-component-graph/model-component-graph-producer",
             "1.0.0",
         );
         let architecture_config = architecture_config_from_first_native_model_config(config);
+        architecture_config.validate().map_err(|error| {
+            E2eConformanceError::ModelComponentFailed {
+                reason: format!("invalid model architecture configuration: {error}"),
+            }
+        })?;
         let weight_shapes = weight_shapes_for_architecture_config(&architecture_config);
-        let compatibility_key = qwen_component_compatibility_key(identity);
+        let kv_namespace = first_native_component_kv_namespace(identity);
+        let compatibility_key = first_native_component_compatibility_key(identity, &kv_namespace);
         let session_context = SessionContext {
             component_id: identity.id.as_str().to_string(),
             compatibility_key,
-            kv_namespace: "qwen".to_string(),
+            kv_namespace,
             weight_shapes,
             output_edge_name: "logits".to_string(),
         };
 
         let expected_scaling = architecture_config.clone();
+        let node_attributes = checkpoint_node_attributes(&architecture_config.decoder_extensions);
         model_config_capability.bind_config(&engine_key, architecture_config);
         capability.prepare_session(&engine_key, session_context);
+        capability.set_node_attribute_defaults(&engine_key, node_attributes);
         let segment_result = manager
             .invoke(
                 ComponentInvocation::new(instance, export_interface, "build-prefill-graph-segment")
@@ -686,13 +1388,24 @@ pub(super) fn build_first_native_prefill_graph_segment_with_runtime(
                 reason: "build-prefill-graph-segment handle did not resolve to a finished graph"
                     .into(),
             })?;
+        require_declared_features_read(
+            model_config_capability,
+            &engine_key,
+            "build-prefill-graph-segment",
+        )?;
 
         validate_first_scope_graph(&segment)?;
+        validate_segment_recurrent_scope(
+            &segment,
+            ExecutionGraphPhase::Prefill,
+            start_layer,
+            end_layer,
+        )?;
         validate_rope_frequency_scaling(&segment, &expected_scaling)?;
-        capability.clear_session(&engine_key);
-        model_config_capability.clear_config(&engine_key);
         Ok(segment)
     })();
+    capability.clear_session(&engine_key);
+    model_config_capability.clear_config(&engine_key);
     let _ = manager.destroy_instance(instance);
     result.map(|graph| (graph, definition, instance))
 }
@@ -745,6 +1458,7 @@ pub(super) fn build_first_native_decode_graph_segment_with_runtime(
     start_layer: u32,
     end_layer: u32,
 ) -> Result<(ExecutionGraph, ComponentDefinitionId, ComponentInstanceId), E2eConformanceError> {
+    validate_segment_bounds(config, start_layer, end_layer)?;
     let mut manager = manager.lock().unwrap();
 
     let instance = manager
@@ -752,32 +1466,39 @@ pub(super) fn build_first_native_decode_graph_segment_with_runtime(
         .map_err(|error| E2eConformanceError::ModelComponentFailed {
             reason: error.to_string(),
         })?;
+    let Some(engine_key) = manager.engine_instance_key(instance).map(str::to_string) else {
+        let _ = manager.destroy_instance(instance);
+        return Err(E2eConformanceError::ModelComponentFailed {
+            reason: "component instance has no engine key".into(),
+        });
+    };
     let result = (|| {
-        let engine_key = manager
-            .engine_instance_key(instance)
-            .ok_or_else(|| E2eConformanceError::ModelComponentFailed {
-                reason: "component instance has no engine key".into(),
-            })?
-            .to_string();
-
         let export_interface = WitInterface::new(
             "magnetar:model-component-graph/model-component-graph-producer",
             "1.0.0",
         );
         let architecture_config = architecture_config_from_first_native_model_config(config);
+        architecture_config.validate().map_err(|error| {
+            E2eConformanceError::ModelComponentFailed {
+                reason: format!("invalid model architecture configuration: {error}"),
+            }
+        })?;
         let weight_shapes = weight_shapes_for_architecture_config(&architecture_config);
-        let compatibility_key = qwen_component_compatibility_key(identity);
+        let kv_namespace = first_native_component_kv_namespace(identity);
+        let compatibility_key = first_native_component_compatibility_key(identity, &kv_namespace);
         let session_context = SessionContext {
             component_id: identity.id.as_str().to_string(),
             compatibility_key,
-            kv_namespace: "qwen".to_string(),
+            kv_namespace,
             weight_shapes,
             output_edge_name: "logits".to_string(),
         };
 
         let expected_scaling = architecture_config.clone();
+        let node_attributes = checkpoint_node_attributes(&architecture_config.decoder_extensions);
         model_config_capability.bind_config(&engine_key, architecture_config);
         capability.prepare_session(&engine_key, session_context);
+        capability.set_node_attribute_defaults(&engine_key, node_attributes);
         let segment_result = manager
             .invoke(
                 ComponentInvocation::new(instance, export_interface, "build-decode-graph-segment")
@@ -798,13 +1519,24 @@ pub(super) fn build_first_native_decode_graph_segment_with_runtime(
                 reason: "build-decode-graph-segment handle did not resolve to a finished graph"
                     .into(),
             })?;
+        require_declared_features_read(
+            model_config_capability,
+            &engine_key,
+            "build-decode-graph-segment",
+        )?;
 
         validate_first_scope_graph(&segment)?;
+        validate_segment_recurrent_scope(
+            &segment,
+            ExecutionGraphPhase::Decode,
+            start_layer,
+            end_layer,
+        )?;
         validate_rope_frequency_scaling(&segment, &expected_scaling)?;
-        capability.clear_session(&engine_key);
-        model_config_capability.clear_config(&engine_key);
         Ok(segment)
     })();
+    capability.clear_session(&engine_key);
+    model_config_capability.clear_config(&engine_key);
     let _ = manager.destroy_instance(instance);
     result.map(|graph| (graph, definition, instance))
 }
@@ -835,20 +1567,70 @@ pub fn build_first_native_decode_graph_segment_for_config(
     )
 }
 
+/// Derive a normalized KV/state namespace for a decoder Component session
+/// from its own identity. When the Component declares a single architecture
+/// family, that normalized family is used (so legacy single-family Qwen
+/// fixtures keep `"qwen"` while Llama/Gemma/etc. get their own family);
+/// otherwise it falls back to `"decoder"`, matching the `"encoder"`
+/// convention used by encoder graph construction.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn first_native_component_kv_namespace(identity: &ModelComponentIdentity) -> String {
+    let raw = if identity.supported_architecture_families.len() == 1 {
+        identity
+            .supported_architecture_families
+            .iter()
+            .next()
+            .map(String::as_str)
+            .unwrap_or("decoder")
+    } else {
+        "decoder"
+    };
+    let normalized: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = normalized.trim_matches('-');
+    if trimmed.is_empty() {
+        "decoder".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Build a generic Component compatibility key from the resolved namespace,
+/// component ID, and version (`"{namespace}.{id}.{version}"`), matching the
+/// `"encoder.{id}.{version}"` convention and keeping legacy single-family Qwen
+/// fixtures on `"qwen.{id}.{version}"`.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn first_native_component_compatibility_key(
+    identity: &ModelComponentIdentity,
+    namespace: &str,
+) -> String {
+    format!("{namespace}.{}.{}", identity.id, identity.version.0)
+}
+
 /// True when `tensor_name` (a manifest tensor's logical name, matching the
-/// real Qwen Component's own `weight-edge` naming convention -- see
-/// `components/qwen/src/lib.rs`'s `weight_tensor_name`) is one
-/// `build-prefill-graph-segment`/`build-decode-graph-segment` actually
-/// references for decoder layer range `[start_layer, end_layer)`: either a
-/// `"layers.{n}."`-prefixed per-layer weight with `start_layer <= n <
-/// end_layer`, the token embedding (only when `start_layer == 0`, matching
-/// the segment's `token_ids`-vs-`hidden_states_in` starting edge), or the
-/// final norm/lm-head projection (only when `end_layer ==
-/// num_hidden_layers`) -- see `model-component-graph.wit` 1.3.0's doc
-/// comment for the same boundary semantics on the Component side.
+/// Component `weight-edge` naming convention) belongs in decoder layer range
+/// `[start_layer, end_layer)`: either a `"layers.{n}."`-prefixed per-layer
+/// weight with `start_layer <= n < end_layer`, the token embedding (only when
+/// `start_layer == 0`, matching the segment's `token_ids`-vs-
+/// `hidden_states_in` starting edge), or the final norm/lm-head/final
+/// residual-stream mix (only when `end_layer == num_hidden_layers`) -- see
+/// `model-component-graph.wit` 1.3.0's doc comment for the same boundary
+/// semantics on the Component side. Unrecognized non-layer top-level weights
+/// (for example architecture-specific global tensors such as rotary tables or
+/// shared norms) are retained rather than silently dropped from every segment.
 ///
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-pub(super) fn qwen_weight_name_in_layer_range(
+pub(super) fn first_native_weight_name_in_layer_range(
     tensor_name: &str,
     start_layer: u32,
     end_layer: u32,
@@ -864,7 +1646,11 @@ pub(super) fn qwen_weight_name_in_layer_range(
     match tensor_name {
         "token_embedding" => start_layer == 0,
         "final_norm" | "lm_head" => end_layer == num_hidden_layers,
-        _ => false,
+        // Final residual-stream mix (for example hyper-connection architectures).
+        "final_hyper.norm" | "final_hyper.down" | "final_hyper.up" => {
+            end_layer == num_hidden_layers
+        }
+        _ => true,
     }
 }
 
@@ -872,7 +1658,7 @@ pub(super) fn qwen_weight_name_in_layer_range(
 /// layer range `[start_layer, end_layer)` (`add-real-multi-device-model-
 /// instance-placement`, the "two `ModelInstance`s + explicit movement"
 /// design): filters `manifest`'s own tensor inventory
-/// (`qwen_weight_name_in_layer_range`) down to exactly the weights that
+/// (`first_native_weight_name_in_layer_range`) down to the weights that
 /// range's segment graph references, so this Model Instance's readiness
 /// (`ModelInstanceDefinition::required_weight_names`, derived from
 /// whatever manifest `load_model` receives) reflects only its own real
@@ -888,7 +1674,12 @@ pub(super) fn filter_manifest_for_layer_range(
 ) -> ModelManifest {
     let mut filtered = manifest.clone();
     filtered.tensors.retain(|tensor| {
-        qwen_weight_name_in_layer_range(&tensor.name, start_layer, end_layer, num_hidden_layers)
+        first_native_weight_name_in_layer_range(
+            &tensor.name,
+            start_layer,
+            end_layer,
+            num_hidden_layers,
+        )
     });
     filtered
 }
@@ -947,5 +1738,62 @@ pub(super) fn inference_component_runtime_limits() -> ComponentResourceLimits {
     }
 }
 
+/// Refuses a graph built while the bound configuration declares a
+/// per-layer layout, architecture option, or other feature that the
+/// Model Component never read (`express-latent-attention-forms`): a
+/// Component compiled against an earlier version cannot know of it, and a
+/// graph that ignores it computes another model.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn require_declared_features_read(
+    model_config: &ModelConfigCapability,
+    instance_key: &str,
+    export: &str,
+) -> Result<(), E2eConformanceError> {
+    let unread = model_config.unread_declared_features(instance_key);
+    if unread.is_empty() {
+        return Ok(());
+    }
+    Err(E2eConformanceError::ModelComponentFailed {
+        reason: format!(
+            "{export}: the Model Component never read required model-config values {}; \
+             it cannot safely implement this model",
+            unread.join(", ")
+        ),
+    })
+}
+
+/// Attributes the Runtime puts on the nodes a Component builds, from what the
+/// checkpoint declares and the Component's graph does not carry: a llama.cpp
+/// export's value heads are tiled (`DecoderExtensions::tiled_value_heads`),
+/// which the `gated-delta-mixer` reads as `value_head_order`.
+fn checkpoint_node_attributes(
+    extensions: &DecoderExtensions,
+) -> BTreeMap<String, Vec<(String, OperatorAttributeValue)>> {
+    let mut attributes = BTreeMap::new();
+    if extensions.tiled_value_heads {
+        attributes.insert(
+            "gated-delta-mixer".to_string(),
+            vec![(
+                "value_head_order".to_string(),
+                OperatorAttributeValue::String("tiled".into()),
+            )],
+        );
+    }
+    attributes
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine"
+))]
+mod nemotron_tests;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine"
+))]
+mod olala_tests;

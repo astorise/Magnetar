@@ -4,10 +4,10 @@ artifact:
   kind: component
   digest:
     algorithm: sha256
-    value: "sha256:b09b2dcc852ef4f2010f6e98c8f156043679e2349155abb4ac54b16b56152d3a"
+    value: "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616"
 component:
   name: "magnetar.qwen.real"
-  version: "0.4.2"
+  version: "0.6.0"
   description: "The configurable, production Qwen Model Component"
   role: "qwen-model-component"
 runtime:
@@ -18,6 +18,12 @@ compatibility:
     - qwen2
     - qwen2moe
     - qwen2_moe
+    - qwen3_5
+    - qwen3_5_text
+    - qwen4_exp
+    - qwen4_exp_text
+    # llama.cpp's architecture name for Qwen4-Exp (the GGUF family).
+    - qwen4exp
   artifact_formats:
     - huggingface
     - gguf
@@ -25,10 +31,13 @@ wit:
   imports:
     - package: "magnetar:model-component-graph"
       interface: "graph-builder"
-      version: "1.5.0"
+      version: "1.20.0"
     - package: "magnetar:model-component-graph"
       interface: "model-config"
-      version: "1.5.0"
+      version: "1.20.0"
+    - package: "magnetar:model-component-graph"
+      interface: "expert-popularity"
+      version: "1.20.0"
   exports: []
 capabilities:
   requires: []

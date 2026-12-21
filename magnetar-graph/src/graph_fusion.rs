@@ -23,10 +23,17 @@
 //! produces bit-identical results. A pass only runs when the executing
 //! Provider advertises its fused Operator; otherwise the graph is left
 //! untouched.
+//!
+//! A fusion is refused, and its nodes left unfused, when any node it folds
+//! touches an aliased tensor, or when the tensors it combines differ in
+//! shape, dtype, layout or view. A pass with no accepted fusion returns the
+//! graph it was given, byte for byte.
 
 use std::collections::BTreeMap;
 
-use crate::execution_graph::{ExecutionGraph, ExecutionNodeId, TensorEdgeId};
+use crate::execution_graph::{
+    ExecutionGraph, ExecutionNodeId, TensorAliasing, TensorEdge, TensorEdgeId,
+};
 use crate::operator::{OperatorFamily, OperatorId};
 
 /// `matmul(a, b) + bias`, `bias` one row broadcast to every output row.
@@ -42,6 +49,23 @@ pub const SILU_MUL_OPERATOR: &str = "silu-mul";
 
 /// `silu(matmul(a, gate)) * matmul(a, up)`, inputs `[a, gate, up]`.
 pub const GATED_MATMUL_OPERATOR: &str = "gated-matmul";
+
+/// The version of the Runtime's fusion passes (`prepare-compiled-graph-artifacts`
+/// C6, `docs/owner-decisions.md`). A compiled graph's segment signature
+/// records it, so a change to the fusion passes makes every compiled graph
+/// built for the previous passes ineligible: the match fails closed.
+/// Bump it with any change to what a fusion pass emits.
+pub const FUSION_PASSES_VERSION: u32 = 1;
+
+/// The closed list of fused node names the Runtime emits (C10,
+/// `docs/owner-decisions.md`). A Provider or a compiled graph may not announce
+/// a fused node name outside this list: a name that is not here is refused.
+pub const FUSED_NODE_NAMES: [&str; 4] = [
+    MATMUL_BIAS_OPERATOR,
+    MATMUL_RESIDUAL_OPERATOR,
+    SILU_MUL_OPERATOR,
+    GATED_MATMUL_OPERATOR,
+];
 
 /// The `matmul-bias` Operator id.
 pub fn matmul_bias_operator() -> OperatorId {
@@ -114,7 +138,8 @@ impl<'g> EdgeIndex<'g> {
             && producer.outputs.len() == 1
             && self.consumers.get(intermediate) == Some(&1)
             && edge.kv_cache.is_none()
-            && edge.prefix_cache.is_none())
+            && edge.prefix_cache.is_none()
+            && edge.recurrent_state.is_none())
         .then_some(producer_id)
     }
 }
@@ -150,6 +175,39 @@ fn apply(graph: &ExecutionGraph, fusions: &[Fusion], fused_operator: OperatorId)
         }
     }
     fused
+}
+
+/// Whether every node in `nodes` touches only unaliased tensors. A fused
+/// node reads and writes what its folded nodes did, so an aliased tensor
+/// anywhere in the fusion would move a write the aliasing depends on. A
+/// missing edge also refuses the fusion.
+fn unaliased(graph: &ExecutionGraph, nodes: &[&ExecutionNodeId]) -> bool {
+    nodes.iter().all(|node_id| {
+        let node = &graph.nodes[*node_id];
+        node.inputs.iter().chain(&node.outputs).all(|edge| {
+            graph
+                .edges
+                .get(edge)
+                .is_some_and(|edge| edge.aliasing == TensorAliasing::None)
+        })
+    })
+}
+
+/// Whether two tensors share dtype, layout, view and storage/compute dtypes.
+/// The fused Operator reads and writes all its tensors in one type, so a
+/// mismatch would change the arithmetic it replaces.
+fn same_storage(a: &TensorEdge, b: &TensorEdge) -> bool {
+    let (a, b) = (&a.descriptor, &b.descriptor);
+    a.dtype == b.dtype
+        && a.layout == b.layout
+        && a.view == b.view
+        && a.storage_dtype == b.storage_dtype
+        && a.compute_dtype == b.compute_dtype
+}
+
+/// Whether two tensors have the same shape and the same storage.
+fn same_tensor(a: &TensorEdge, b: &TensorEdge) -> bool {
+    a.descriptor.shape == b.descriptor.shape && same_storage(a, b)
 }
 
 /// Whether `node` is a matmul its Component declared row-parallel: when
@@ -218,6 +276,15 @@ fn fuse_matmul_bias_with(
         if bias_dimensions.len() != 1 || Some(&bias_dimensions[0]) != output_columns {
             continue;
         }
+        let Some(output_edge) = graph.edges.get(&add.outputs[0]) else {
+            continue;
+        };
+        if !same_storage(intermediate_edge, bias_edge)
+            || !same_tensor(intermediate_edge, output_edge)
+            || !unaliased(graph, &[matmul_id, add_id])
+        {
+            continue;
+        }
         fusions.push(Fusion {
             producer: matmul_id.clone(),
             consumer: add_id.clone(),
@@ -277,8 +344,12 @@ fn fuse_matmul_residual_with(
         else {
             continue;
         };
-        if intermediate_edge.descriptor.shape.dimensions
-            != residual_edge.descriptor.shape.dimensions
+        let Some(output_edge) = graph.edges.get(&add.outputs[0]) else {
+            continue;
+        };
+        if !same_tensor(intermediate_edge, residual_edge)
+            || !same_tensor(intermediate_edge, output_edge)
+            || !unaliased(graph, &[matmul_id, add_id])
         {
             continue;
         }
@@ -316,12 +387,22 @@ pub fn fuse_silu_mul(graph: &ExecutionGraph) -> (ExecutionGraph, usize) {
         if intermediate == up {
             continue;
         }
-        let (Some(intermediate_edge), Some(up_edge)) =
-            (graph.edges.get(intermediate), graph.edges.get(up))
-        else {
+        let (Some(intermediate_edge), Some(up_edge), Some(output_edge)) = (
+            graph.edges.get(intermediate),
+            graph.edges.get(up),
+            graph.edges.get(&mul.outputs[0]),
+        ) else {
             continue;
         };
-        if intermediate_edge.descriptor.shape.dimensions != up_edge.descriptor.shape.dimensions {
+        let silu_input = &graph.nodes[silu_id].inputs[0];
+        let Some(silu_input_edge) = graph.edges.get(silu_input) else {
+            continue;
+        };
+        if !same_tensor(intermediate_edge, up_edge)
+            || !same_tensor(intermediate_edge, output_edge)
+            || !same_tensor(silu_input_edge, intermediate_edge)
+            || !unaliased(graph, &[silu_id, mul_id])
+        {
             continue;
         }
         fusions.push(Fusion {
@@ -361,14 +442,25 @@ pub fn fuse_gated_matmul(graph: &ExecutionGraph) -> (ExecutionGraph, usize) {
             continue;
         };
         let (gate, up) = (&graph.nodes[gate_id], &graph.nodes[up_id]);
-        let (Some(gate_shape), Some(up_shape)) =
-            (graph.edges.get(gate_edge), graph.edges.get(up_edge))
-        else {
+        let (Some(gate_out), Some(up_out), Some(output_edge)) = (
+            graph.edges.get(gate_edge),
+            graph.edges.get(up_edge),
+            graph.edges.get(&silu_mul.outputs[0]),
+        ) else {
+            continue;
+        };
+        let (Some(gate_weight), Some(up_weight)) = (
+            graph.edges.get(&gate.inputs[1]),
+            graph.edges.get(&up.inputs[1]),
+        ) else {
             continue;
         };
         if gate.inputs[0] != up.inputs[0]
             || gate.attributes != up.attributes
-            || gate_shape.descriptor.shape != up_shape.descriptor.shape
+            || !same_tensor(gate_out, up_out)
+            || !same_tensor(gate_out, output_edge)
+            || !same_tensor(gate_weight, up_weight)
+            || !unaliased(graph, &[gate_id, up_id, silu_mul_id])
         {
             continue;
         }
@@ -418,3 +510,6 @@ pub fn fuse_gated_matmul(graph: &ExecutionGraph) -> (ExecutionGraph, usize) {
     }
     (fused, 2 * fusions.len())
 }
+
+#[cfg(test)]
+mod tests;

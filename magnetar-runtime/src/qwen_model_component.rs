@@ -343,7 +343,7 @@ impl FirstNativeRopeConfig {
     }
 
     pub fn validate(&self, head_dimension: u64) -> Result<(), QwenComponentError> {
-        if self.base <= 0.0 {
+        if !self.base.is_finite() || self.base <= 0.0 {
             return Err(QwenComponentError::RopeUnsupported {
                 reason: "RoPE base must be positive".into(),
             });
@@ -370,6 +370,10 @@ impl FirstNativeRopeConfig {
 pub struct FirstNativeModelConfig {
     pub architecture: ModelComponentArchitectureMetadata,
     pub rope: FirstNativeRopeConfig,
+    /// The checkpoint's declared or format-defined MLP activation.
+    pub hidden_activation: Option<String>,
+    /// Explicit per-layer Q/K rotary selection, when the artifact declares it.
+    pub rope_layers: Option<Vec<bool>>,
     pub rmsnorm_epsilon: f32,
     pub tied_embeddings: bool,
     /// Whether `self_attn.{q,k,v}_proj` carry an additive bias term -- see
@@ -378,6 +382,28 @@ pub struct FirstNativeModelConfig {
     /// The routed mixture of experts every layer's MLP is -- see
     /// [`crate::ModelArchitectureConfig::mixture_of_experts`].
     pub mixture_of_experts: Option<crate::MixtureOfExpertsConfig>,
+    /// Each decoder layer's geometry when the layers differ -- see
+    /// [`crate::ModelArchitectureConfig::layer_layout`]. `None` when every
+    /// layer has `architecture`'s KV heads and head width.
+    pub layer_layout: Option<Vec<crate::LayerSpec>>,
+    /// See [`crate::ModelArchitectureConfig::final_logit_softcapping`].
+    pub final_logit_softcapping: Option<f64>,
+    /// See [`crate::ModelArchitectureConfig::per_layer_input_size`].
+    pub per_layer_input_size: Option<u32>,
+    /// See [`crate::ModelArchitectureConfig::latent_attention`].
+    pub latent_attention: Option<crate::LatentAttentionConfig>,
+    /// See [`crate::ModelArchitectureConfig::linear_attention`].
+    pub linear_attention: Option<crate::LinearAttentionConfig>,
+    /// See [`crate::ModelArchitectureConfig::norm_weight_offset`].
+    pub norm_weight_offset: Option<f64>,
+    /// See [`crate::ModelArchitectureConfig::attention_output_gate`].
+    pub attention_output_gate: bool,
+    /// See [`crate::ModelArchitectureConfig::decoder_extensions`].
+    pub decoder_extensions: crate::DecoderExtensions,
+    /// See [`crate::ModelArchitectureConfig::moe_layers`].
+    pub moe_layers: Option<Vec<bool>>,
+    /// See [`crate::ModelArchitectureConfig::expert_routing`].
+    pub expert_routing: Option<crate::ExpertRoutingConfig>,
     /// Whether tokenizer compatibility SHALL require a BOS special token.
     pub require_bos: bool,
     /// Whether tokenizer compatibility SHALL require a pad special token.
@@ -397,14 +423,195 @@ impl FirstNativeModelConfig {
         Self {
             architecture,
             rope,
+            hidden_activation: None,
+            rope_layers: None,
             rmsnorm_epsilon: 1e-6,
             tied_embeddings: false,
             attention_bias: false,
             mixture_of_experts: None,
+            layer_layout: None,
+            final_logit_softcapping: None,
+            per_layer_input_size: None,
+            latent_attention: None,
+            linear_attention: None,
+            norm_weight_offset: None,
+            attention_output_gate: false,
+            decoder_extensions: crate::DecoderExtensions::default(),
+            moe_layers: None,
+            expert_routing: None,
             require_bos: false,
             require_pad: false,
             expected_added_tokens: None,
             chat_template_required: false,
+        }
+    }
+
+    /// Each decoder layer's V row width: [`Self::kv_row_widths`], except
+    /// under multi-head latent attention, whose layers keep no V rows: the
+    /// latent history's rows hold the values (`cache-latent-attention-history`).
+    pub fn kv_value_row_widths(&self) -> Vec<Option<u64>> {
+        let mut widths = self.kv_row_widths();
+        if self.latent_attention.is_some() {
+            widths = widths.into_iter().map(|width| width.map(|_| 0)).collect();
+        }
+        // An index store holds keys only.
+        for width in widths
+            .iter_mut()
+            .skip(self.architecture.layer_count as usize)
+        {
+            *width = width.map(|_| 0);
+        }
+        widths
+    }
+
+    /// The full-attention layers whose token indexer keeps a key history, in
+    /// order (`support-qwen38-flash-next`): every full-attention layer when
+    /// the model declares a token selection, none otherwise.
+    pub fn indexed_layers(&self) -> Vec<usize> {
+        if self.decoder_extensions.token_selection.is_none() {
+            return Vec::new();
+        }
+        (0..self.architecture.layer_count as usize)
+            .filter(|&layer| {
+                !self
+                    .linear_attention
+                    .as_ref()
+                    .is_some_and(|linear| linear.is_linear(layer))
+            })
+            .collect()
+    }
+
+    /// How many KV layers a cache holds: the decoder layers, then one index
+    /// store per indexed layer (`support-qwen38-flash-next`). The stores
+    /// are numbered after the decoder layers, in [`Self::indexed_layers`]
+    /// order, and keep keys of the indexer's head width and no values.
+    pub fn kv_layer_count(&self) -> usize {
+        self.architecture.layer_count as usize + self.indexed_layers().len()
+    }
+
+    /// The groups a quantized latent history is stored in
+    /// (`turboquant-kv-history`): the greatest common divisor of
+    /// `kv_lora_rank` and `qk_rope_head_dim`, so that no group mixes the
+    /// latent with the rotated key (64 in DeepSeek-V2 and V3, whose
+    /// 576-value rows are no power of two). `None` without latent attention.
+    pub fn latent_quantization_group(&self) -> Option<u64> {
+        let mla = self.latent_attention.as_ref()?;
+        let (mut a, mut b) = (u64::from(mla.kv_lora_rank), mla.qk_rope_head_dim);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        Some(a)
+    }
+
+    /// A latent-attention layer's KV history row: the normalized latent and
+    /// the shared rotated key, `kv_lora_rank + qk_rope_head_dim` values, one
+    /// key head (`cache-latent-attention-history`).
+    pub fn latent_history_width(&self) -> Option<u64> {
+        self.latent_attention
+            .as_ref()
+            .map(|mla| u64::from(mla.kv_lora_rank).saturating_add(mla.qk_rope_head_dim))
+    }
+
+    /// Each decoder layer's K and V head widths, `None` for a layer that
+    /// keeps no K/V of its own (`turboquant-kv-history`): its row widths
+    /// over its KV head count.
+    pub fn kv_head_dimensions(&self) -> Vec<Option<(u64, u64)>> {
+        // A latent history is one key head, which also holds the values; a
+        // quantized store splits its rows into groups of
+        // [`Self::latent_quantization_group`] values (`turboquant-kv-history`).
+        if let Some(width) = self.latent_history_width() {
+            let group = self.latent_quantization_group().unwrap_or(width);
+            return self
+                .kv_row_widths()
+                .into_iter()
+                .map(|row| row.map(|_| (group, group)))
+                .collect();
+        }
+        let mut heads: Vec<u64> = match &self.layer_layout {
+            Some(layout) => layout
+                .iter()
+                .map(|layer| layer.num_key_value_heads as u64)
+                .collect(),
+            None => vec![self.architecture.kv_head_count; self.architecture.layer_count as usize],
+        };
+        // An index store is one key head.
+        heads.resize(self.kv_layer_count(), 1);
+        self.kv_row_widths()
+            .into_iter()
+            .zip(self.kv_value_row_widths())
+            .zip(heads)
+            .map(|((key, value), heads)| {
+                key.zip(value)
+                    .filter(|_| heads > 0)
+                    .map(|(key, value)| (key / heads, value / heads))
+            })
+            .collect()
+    }
+
+    /// Each decoder layer's K (and, without latent attention, V) row width,
+    /// `kv_head_count * head_dimension` of that layer, or `None` for a layer
+    /// that attends over an earlier layer's K/V and keeps none of its own
+    /// (`per-layer-kv-geometry`). Under latent attention, the latent
+    /// history's width ([`Self::latent_history_width`]).
+    pub fn kv_row_widths(&self) -> Vec<Option<u64>> {
+        let mut widths = self.attention_kv_row_widths();
+        // A linear-attention layer keeps recurrent state, not KV history
+        // (`support-qwen38-flash-next`).
+        if let Some(linear) = &self.linear_attention {
+            for (layer, width) in widths.iter_mut().enumerate() {
+                if linear.is_linear(layer) {
+                    *width = None;
+                }
+            }
+        }
+        // In an ordered Mamba-2 hybrid, only attention blocks keep KV
+        // history. Mixer state is accounted separately as recurrent state;
+        // dense and expert blocks have no sequence history of their own.
+        if let Some(hybrid) = &self.decoder_extensions.mamba2_hybrid {
+            for (layer, width) in widths.iter_mut().enumerate() {
+                if !matches!(
+                    hybrid.layers.get(layer),
+                    Some(crate::HybridDecoderBlock::Attention)
+                ) {
+                    *width = None;
+                }
+            }
+        }
+        // The index stores follow the decoder layers.
+        if let Some(selection) = self.decoder_extensions.token_selection {
+            widths.extend(
+                self.indexed_layers()
+                    .iter()
+                    .map(|_| Some(selection.head_dim)),
+            );
+        }
+        widths
+    }
+
+    /// [`Self::kv_row_widths`] as if every layer were an attention layer.
+    fn attention_kv_row_widths(&self) -> Vec<Option<u64>> {
+        let layers = self.architecture.layer_count as usize;
+        if let Some(width) = self.latent_history_width() {
+            return vec![Some(width); layers];
+        }
+        match &self.layer_layout {
+            Some(layout) => layout
+                .iter()
+                .map(|layer| {
+                    layer
+                        .kv_source_layer
+                        .is_none()
+                        .then(|| (layer.num_key_value_heads as u64).saturating_mul(layer.head_dim))
+                })
+                .collect(),
+            None => vec![
+                Some(
+                    self.architecture
+                        .kv_head_count
+                        .saturating_mul(self.architecture.head_dimension)
+                );
+                layers
+            ],
         }
     }
 
@@ -421,6 +628,14 @@ impl FirstNativeModelConfig {
         // and wrongly rejected every other real family for callers whose
         // `identity` does not (the generic production path's own identity).
         self.architecture.validate(identity)?;
+        if let Some(layers) = &self.rope_layers
+            && layers.len() != self.architecture.layer_count as usize
+        {
+            return Err(QwenComponentError::ConfigInvalid {
+                field: "rope_layers",
+                reason: "the per-layer RoPE selection must match the layer count".into(),
+            });
+        }
         if self.architecture.model_type != ModelComponentModelType::CausalLanguageModel {
             return Err(QwenComponentError::ConfigInvalid {
                 field: "model_type",
@@ -439,19 +654,62 @@ impl FirstNativeModelConfig {
                 reason: "Qwen baseline requires SiLU".into(),
             });
         }
-        if self.architecture.position_encoding != PositionEncodingKind::Rotary {
-            return Err(QwenComponentError::ConfigInvalid {
-                field: "position_encoding",
-                reason: "Qwen baseline requires RoPE".into(),
-            });
-        }
         if self.rmsnorm_epsilon <= 0.0 {
             return Err(QwenComponentError::ConfigInvalid {
                 field: "rmsnorm_epsilon",
                 reason: "must be positive".into(),
             });
         }
-        self.rope.validate(self.architecture.head_dimension)?;
+        match self.architecture.position_encoding {
+            PositionEncodingKind::Rotary => {
+                // The native Qwen test oracle always inserts RoPE. A real
+                // Component can instead inspect the per-layer selection.
+                if identity.implementation == ModelComponentImplementationKind::RuntimeNative
+                    && self
+                        .rope_layers
+                        .as_ref()
+                        .is_some_and(|layers| layers.iter().any(|enabled| !enabled))
+                {
+                    return Err(QwenComponentError::ConfigInvalid {
+                        field: "rope_layers",
+                        reason: "the native Qwen baseline requires RoPE on every layer".into(),
+                    });
+                }
+                self.rope.validate(self.architecture.head_dimension)?;
+            }
+            PositionEncodingKind::None => {
+                if identity.implementation != ModelComponentImplementationKind::WebAssemblyComponent
+                    || self
+                        .rope_layers
+                        .as_ref()
+                        .is_none_or(|layers| layers.iter().any(|enabled| *enabled))
+                {
+                    return Err(QwenComponentError::ConfigInvalid {
+                        field: "position_encoding",
+                        reason:
+                            "a Component and an explicit all-disabled RoPE selection are required"
+                                .into(),
+                    });
+                }
+                if !self.rope.base.is_finite()
+                    || self.rope.base < 0.0
+                    || self.rope.scale.is_some()
+                    || self.rope.frequency_scaling.is_some()
+                {
+                    return Err(QwenComponentError::RopeUnsupported {
+                        reason: "a non-RoPE model cannot use rotary scaling or an invalid base"
+                            .into(),
+                    });
+                }
+            }
+            _ => {
+                return Err(QwenComponentError::ConfigInvalid {
+                    field: "position_encoding",
+                    reason: "the native baseline supports RoPE or an explicitly non-RoPE Component"
+                        .into(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -759,6 +1017,27 @@ pub fn validate_first_native_tensor_inventory(
         if expected.ends_with("mlp.gate_up_proj") {
             continue;
         }
+        // A layer reusing an earlier layer's K/V (`per-layer-kv-geometry`)
+        // has no K/V projections, and one deriving V from K no V projection.
+        // Latent attention replaces the query and key projections
+        // (`express-latent-attention-forms`); its own are required below.
+        if config.latent_attention.is_some()
+            && (expected.ends_with(".self_attn.q_proj") || expected.ends_with(".self_attn.k_proj"))
+        {
+            continue;
+        }
+        if let Some((layer, rest)) = expected
+            .strip_prefix("layers.")
+            .and_then(|rest| rest.split_once('.'))
+            && let Some(spec) = layer_spec(config, layer)
+        {
+            let shares_kv = spec.kv_source_layer.is_some();
+            if (rest == "self_attn.k_proj" && shares_kv)
+                || (rest == "self_attn.v_proj" && (shares_kv || spec.value_from_key))
+            {
+                continue;
+            }
+        }
         // A mixture-of-experts layer (`execute-and-cache-moe-experts` F02)
         // has a router and stacked experts instead of the dense MLP.
         if let Some((layer, mlp)) = expected
@@ -783,7 +1062,68 @@ pub fn validate_first_native_tensor_inventory(
             return Err(QwenComponentError::TensorInventoryMissing { tensor: expected });
         }
     }
+    if let Some(mla) = &config.latent_attention {
+        let a = &config.architecture;
+        for layer in 0..a.layer_count {
+            for (projection, _) in
+                latent_attention_projection_shapes(a.hidden_size, a.attention_head_count, mla)
+            {
+                let name = format!("layers.{layer}.{projection}");
+                if !present.contains(name.as_str()) {
+                    return Err(QwenComponentError::TensorInventoryMissing { tensor: name });
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// A latent-attention layer's projections and norms (`express-latent-
+/// attention-forms`), each name relative to `layers.N.` with its shape,
+/// projections as `[in, out]`. The loaders split the checkpoint's fused
+/// projections by rows into these (issue #198, decision 2): the query's
+/// position-independent and rotated parts, the latent and the shared rotated
+/// key from the hidden state, and the keys' position-independent part and
+/// the values from the normalized latent.
+pub fn latent_attention_projection_shapes(
+    hidden_size: u64,
+    attention_heads: u64,
+    mla: &crate::LatentAttentionConfig,
+) -> Vec<(&'static str, Vec<u64>)> {
+    let nope = attention_heads * mla.qk_nope_head_dim;
+    let rope = attention_heads * mla.qk_rope_head_dim;
+    let values = attention_heads * mla.v_head_dim;
+    let latent = u64::from(mla.kv_lora_rank);
+    let query_input = mla.q_lora_rank.map_or(hidden_size, u64::from);
+    let mut shapes = Vec::with_capacity(12);
+    if let Some(rank) = mla.q_lora_rank {
+        shapes.push(("self_attn.q_a_proj", vec![hidden_size, u64::from(rank)]));
+        shapes.push(("self_attn.q_a_norm", vec![u64::from(rank)]));
+    }
+    shapes.extend([
+        ("self_attn.q_nope_proj", vec![query_input, nope]),
+        ("self_attn.q_rope_proj", vec![query_input, rope]),
+        ("self_attn.kv_a_proj", vec![hidden_size, latent]),
+        ("self_attn.kv_a_norm", vec![latent]),
+        (
+            "self_attn.k_rope_proj",
+            vec![hidden_size, mla.qk_rope_head_dim],
+        ),
+        ("self_attn.k_nope_proj", vec![latent, nope]),
+        ("self_attn.v_proj", vec![latent, values]),
+        ("self_attn.o_proj", vec![values, hidden_size]),
+        // The absorbed decode's tables (`cache-latent-attention-history`):
+        // the up-projection's key and value rows, `[out, in]` as stored.
+        ("self_attn.k_absorb", vec![nope, latent]),
+        ("self_attn.v_absorb", vec![values, latent]),
+    ]);
+    shapes
+}
+
+/// `layer`'s entry in `config`'s layer layout, when it declares one.
+fn layer_spec<'a>(config: &'a FirstNativeModelConfig, layer: &str) -> Option<&'a crate::LayerSpec> {
+    let index = layer.parse::<usize>().ok()?;
+    config.layer_layout.as_ref()?.get(index)
 }
 
 /// Expected shape for a Qwen logical tensor name, if the baseline declares
@@ -801,7 +1141,25 @@ pub fn first_native_expected_tensor_shape(
         "lm_head" => return Some(vec![a.hidden_size, a.vocabulary_size]),
         _ => {}
     }
-    let rest = name.strip_prefix("layers.")?.split_once('.')?.1;
+    let (layer, rest) = name.strip_prefix("layers.")?.split_once('.')?;
+    if let Some(mla) = &config.latent_attention
+        && let Some((_, shape)) =
+            latent_attention_projection_shapes(a.hidden_size, a.attention_head_count, mla)
+                .into_iter()
+                .find(|(projection, _)| *projection == rest)
+    {
+        return Some(shape);
+    }
+    // Each layer's own geometry when the layers differ
+    // (`per-layer-kv-geometry`).
+    let (q_dim, kv_dim, intermediate_size) = match layer_spec(config, layer) {
+        Some(spec) => (
+            a.attention_head_count * spec.head_dim,
+            u64::from(spec.num_key_value_heads) * spec.head_dim,
+            spec.intermediate_size,
+        ),
+        None => (q_dim, kv_dim, a.intermediate_size),
+    };
     match rest {
         "input_norm" | "post_attn_norm" => Some(vec![a.hidden_size]),
         "self_attn.q_proj" => Some(vec![a.hidden_size, q_dim]),
@@ -814,7 +1172,7 @@ pub fn first_native_expected_tensor_shape(
         "self_attn.q_bias" => Some(vec![q_dim]),
         "self_attn.k_bias" | "self_attn.v_bias" => Some(vec![kv_dim]),
         "self_attn.o_proj" => Some(vec![q_dim, a.hidden_size]),
-        "mlp.gate_proj" | "mlp.up_proj" => Some(vec![a.hidden_size, a.intermediate_size]),
+        "mlp.gate_proj" | "mlp.up_proj" => Some(vec![a.hidden_size, intermediate_size]),
         // Fused gate/up projection (`define-provider-prepared-kernel-
         // execution-contract` task group 3): additional to (not a
         // replacement for) the standalone shapes above -- see
@@ -824,8 +1182,8 @@ pub fn first_native_expected_tensor_shape(
         // than two separate matmuls -- a genuine real-world LLM-serving
         // fusion, and the one graph shape that recipe exercises a
         // two-output Kernel with.
-        "mlp.gate_up_proj" => Some(vec![a.hidden_size, 2 * a.intermediate_size]),
-        "mlp.down_proj" => Some(vec![a.intermediate_size, a.hidden_size]),
+        "mlp.gate_up_proj" => Some(vec![a.hidden_size, 2 * intermediate_size]),
+        "mlp.down_proj" => Some(vec![intermediate_size, a.hidden_size]),
         _ => None,
     }
 }
@@ -914,7 +1272,16 @@ pub fn qwen_adapter_architecture_compatibility(
         implementation: implementation.into(),
         hidden_size: Some(a.hidden_size),
         layer_count: Some(a.layer_count as u32),
-        position_encoding: Some("rotary".into()),
+        position_encoding: Some(
+            match a.position_encoding {
+                PositionEncodingKind::None => "none",
+                PositionEncodingKind::Learned => "learned",
+                PositionEncodingKind::Rotary => "rotary",
+                PositionEncodingKind::Alibi => "alibi",
+                PositionEncodingKind::Relative => "relative",
+            }
+            .into(),
+        ),
         target_modules: QWEN_TARGET_MODULE_ROLES
             .iter()
             .map(|role| role.canonical_name().to_string())
@@ -1238,9 +1605,8 @@ pub fn qwen_config_fingerprint(config: &FirstNativeModelConfig) -> String {
 
 /// Build [`crate::KvCacheCompatibility`] carrying Qwen Component identity and
 /// version metadata (via [`qwen_component_compatibility_key`]) in its
-/// `model_architecture` field, so that Qwen Component changes are visible in
-/// KV Cache compatibility metadata even though the base contract does not yet
-/// enforce it in `validate_reuse`.
+/// `model_architecture` field, so `validate_reuse` rejects a different
+/// Component identity or version.
 pub fn qwen_kv_cache_compatibility(
     identity: &ModelComponentIdentity,
     model: crate::GenerationModelReference,
@@ -1275,10 +1641,17 @@ pub fn qwen_prefix_cache_compatibility(
         qwen_config_fingerprint(config)
     ));
     compatibility.tokenizer_revision = tokenizer_revision;
-    compatibility.position_encoding = Some(format!(
-        "rope:base={}:dim={}",
-        config.rope.base, config.rope.dimension
-    ));
+    compatibility.position_encoding = Some(match config.architecture.position_encoding {
+        PositionEncodingKind::None => "none".into(),
+        kind => format!(
+            "{kind:?}:base={}:dim={}:scale={:?}:frequency={:?}:layers={:?}",
+            config.rope.base,
+            config.rope.dimension,
+            config.rope.scale,
+            config.rope.frequency_scaling,
+            config.rope_layers
+        ),
+    });
     compatibility.attention_implementation = Some(qwen_attention_implementation_tag(config));
     compatibility
 }

@@ -1066,6 +1066,7 @@ fn expected_storage_bytes(
         ModelDType::F32 => element_count.checked_mul(4).ok_or_else(overflow),
         ModelDType::F16 | ModelDType::Bf16 => element_count.checked_mul(2).ok_or_else(overflow),
         ModelDType::Q8 => block_based(Q8_0_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, "Q8_0"),
+        ModelDType::Q4 => block_based(Q8_0_BLOCK_ELEMENTS, Q4_0_BLOCK_BYTES, "Q4_0"),
         ModelDType::Q4K => block_based(QK_BLOCK_ELEMENTS, Q4_K_BLOCK_BYTES, "Q4_K"),
         ModelDType::Q5K => block_based(QK_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES, "Q5_K"),
         ModelDType::Q6K => block_based(QK_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES, "Q6_K"),
@@ -1078,12 +1079,14 @@ fn expected_storage_bytes(
         ModelDType::Iq2S => block_based(QK_BLOCK_ELEMENTS, IQ2_S_BLOCK_BYTES, "IQ2_S"),
         ModelDType::Iq3Xxs => block_based(QK_BLOCK_ELEMENTS, IQ3_XXS_BLOCK_BYTES, "IQ3_XXS"),
         ModelDType::Iq3S => block_based(QK_BLOCK_ELEMENTS, IQ3_S_BLOCK_BYTES, "IQ3_S"),
+        ModelDType::Iq1M => block_based(QK_BLOCK_ELEMENTS, IQ1_M_BLOCK_BYTES, "IQ1_M"),
+        ModelDType::Q2 => block_based(Q2_0_BLOCK_ELEMENTS, Q2_0_BLOCK_BYTES, "Q2_0"),
         other => Err(ModelLoadingError::new(
             ModelLoadingErrorCode::StorageDTypeUnsupported,
             Some(ModelLoadingPhase::MaterializeWeights),
             format!(
                 "tensor '{}' declares unsupported storage dtype {other:?} (only F32, F16, BF16, \
-                 Q8_0, the k-quants and the IQ2, IQ3 and IQ4 i-quants are supported)",
+                 Q8_0, Q2_0, the k-quants and the IQ1, IQ2, IQ3 and IQ4 i-quants are supported)",
                 tensor.name
             ),
         )),
@@ -1257,6 +1260,7 @@ pub fn tensor_from_raw_bytes(
             .map(|chunk| bf16_to_f32(u16::from_le_bytes(*chunk)))
             .collect(),
         ModelDType::Q8 => dequantize_q8_0(raw),
+        ModelDType::Q4 => dequantize_q4_0(raw),
         ModelDType::Q4K => dequantize_q4_k(raw),
         ModelDType::Q5K => dequantize_q5_k(raw),
         ModelDType::Q6K => dequantize_q6_k(raw),
@@ -1269,6 +1273,8 @@ pub fn tensor_from_raw_bytes(
         ModelDType::Iq2S => dequantize_iq2_s(raw),
         ModelDType::Iq3Xxs => dequantize_iq3_xxs(raw),
         ModelDType::Iq3S => dequantize_iq3_s(raw),
+        ModelDType::Iq1M => dequantize_iq1_m(raw),
+        ModelDType::Q2 => dequantize_q2_0(raw),
         other => {
             return Err(ModelLoadingError::new(
                 ModelLoadingErrorCode::StorageDTypeUnsupported,
@@ -1368,6 +1374,7 @@ pub fn packed_weight_format(
 ) -> Result<Option<crate::packed_weight::PackedWeightFormat>, ModelLoadingError> {
     let format = match tensor.storage_dtype {
         ModelDType::Q8 => crate::packed_weight::PackedWeightFormat::Q8_0,
+        ModelDType::Q4 => crate::packed_weight::PackedWeightFormat::Q4_0,
         ModelDType::Q4K => crate::packed_weight::PackedWeightFormat::Q4K,
         ModelDType::Q5K => crate::packed_weight::PackedWeightFormat::Q5K,
         ModelDType::Q6K => crate::packed_weight::PackedWeightFormat::Q6K,
@@ -1380,18 +1387,19 @@ pub fn packed_weight_format(
         ModelDType::Iq2S => crate::packed_weight::PackedWeightFormat::Iq2S,
         ModelDType::Iq3Xxs => crate::packed_weight::PackedWeightFormat::Iq3Xxs,
         ModelDType::Iq3S => crate::packed_weight::PackedWeightFormat::Iq3S,
+        ModelDType::Iq1M => crate::packed_weight::PackedWeightFormat::Iq1M,
+        ModelDType::Q2 => crate::packed_weight::PackedWeightFormat::Q2_0,
         _ => return Ok(None),
     };
     let [rows, cols] = tensor.shape.as_slice() else {
         return Ok(None);
     };
     let transposed = stored_transposed_dims(tensor)?.is_some();
-    // Packed k-quants and i-quants serve projections (transposed storage, read by the
-    // decode matmul); an untransposed one, such as an embedding table, is
-    // read row by row, which is only cheap dequantized once at load.
-    if format != crate::packed_weight::PackedWeightFormat::Q8_0 && !transposed {
-        return Ok(None);
-    }
+    // A transposed-storage matrix is a projection, read by the matmul; an
+    // untransposed one is a table, such as an embedding table, whose rows
+    // the embedding Kernels read in its packed encoding
+    // (`keep-quantized-embedding-tables-packed`). A Provider that cannot
+    // read one declines it and receives it dequantized, as before.
     let stored_cols = if transposed { *rows } else { *cols };
     // Stored rows that are not whole blocks (a block spanning two rows)
     // have no packed matrix form; such a tensor is only ever dequantized.

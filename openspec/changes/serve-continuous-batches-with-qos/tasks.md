@@ -7,33 +7,83 @@
 ## 2. E01 Production continuous batching loop
 
 - [ ] 2.1 Implement E01: Runtime SHALL admit real production sessions into mixed decode steps with isolated KV, stop conditions, token commits and stream attribution through existing batching contracts.
-- [ ] 2.2 Add the positive conformance case: when requests enter and leave a running batch, verify each result matches its per-session reference and released slots are reused only after completion.
-- [ ] 2.3 Add the failure/isolation case: when one session cancels or errors during a submitted step, verify only its future work stops and other sessions retain their correct state and outputs.
+- [x] 2.2 Add the positive conformance case: when requests enter and leave a running batch, verify each result matches its per-session reference and released slots are reused only after completion.
+- [x] 2.3 Add the failure/isolation case: when one session cancels or errors during a submitted step, verify only its future work stops and other sessions retain their correct state and outputs.
 
 ## 3. E02 Fair chunked prefill
 
-- [ ] 3.1 Implement E02: The scheduler SHALL split supported long prefills by token/time budgets while preserving absolute positions and fair access for active decode work.
-- [ ] 3.2 Add the positive conformance case: when long prompts arrive during decode traffic, verify bounded prefill chunks produce the reference logits and report TTFT/TPOT fairness.
-- [ ] 3.3 Add the failure/isolation case: when a chunk would exceed memory or the model does not support segmentation, verify admission defers or explicitly rejects chunking without publishing partial invalid KV.
+- [x] 3.1 Implement E02: The scheduler SHALL split supported long prefills by token/time budgets while preserving absolute positions and fair access for active decode work.
+- [x] 3.2 Add the positive conformance case: when long prompts arrive during decode traffic, verify bounded prefill chunks produce the reference logits and report TTFT/TPOT fairness.
+- [x] 3.3 Add the failure/isolation case: when a chunk would exceed memory or the model does not support segmentation, verify admission defers or explicitly rejects chunking without publishing partial invalid KV.
 
 ## 4. E05 Local cost aware request routing
 
 - [ ] 4.1 Implement E05: Runtime SHALL route locally among eligible Model Instances using context length, occupied KV, FLOP quota, pressure and TTFT/TPOT objectives after affinity and admission validation.
-- [ ] 4.2 Add the positive conformance case: when several compatible local execution candidates are available, verify routing records its costs and preserves session-affine placement unless movement is explicitly authorized.
-- [ ] 4.3 Add the failure/isolation case: when the lowest-cost candidate conflicts with active KV affinity, verify it is excluded rather than causing implicit session migration.
+- [x] 4.2 Add the positive conformance case: when several compatible local execution candidates are available, verify routing records its costs and preserves session-affine placement unless movement is explicitly authorized.
+- [x] 4.3 Add the failure/isolation case: when the lowest-cost candidate conflicts with active KV affinity, verify it is excluded rather than causing implicit session migration.
 
 ## 5. E06 Serving QoS and bounded streaming
 
 - [ ] 5.1 Implement E06: Serving SHALL enforce profile-defined priority, deadlines, fairness, starvation protection, backpressure, per-session cancellation and request budgets.
-- [ ] 5.2 Add the positive conformance case: when sessions at concurrency 1, 4, 16 or 32 run when capacity permits, verify tail latency, starvation and cancellation behavior are measured under the declared policy.
-- [ ] 5.3 Add the failure/isolation case: when a slow stream consumer or expired deadline exhausts its budget, verify bounded buffering and policy-driven cancellation protect other sessions and preserve completion safety.
+- [x] 5.2 Add the positive conformance case: when sessions at concurrency 1, 4, 16 or 32 run when capacity permits, verify tail latency, starvation and cancellation behavior are measured under the declared policy.
+- [x] 5.3 Add the failure/isolation case: when a slow stream consumer or expired deadline exhausts its budget, verify bounded buffering and policy-driven cancellation protect other sessions and preserve completion safety.
 
 ## 6. Qualification, rollout and documentation
 
-- [ ] 6.1 Run affected cargo fmt/check/clippy/tests and conformance in both relevant workspaces and affected extension repositories; keep baseline F32 tests passing.
-- [ ] 6.2 Validate any changed WIT and old/new linking, OpenSpec deltas and native/wasm boundaries; test Linux, Windows/macOS and ARM where applicable, with explicit hardware skips.
-- [ ] 6.3 Exercise cancellation, failure, memory pressure, invalid artifact/state reuse and tenant/session isolation; prove lease retirement waits for completion.
-- [ ] 6.4 Execute versioned before/after real-checkpoint campaigns on appropriate real hardware using shared V0 evidence, recording tail latency, total memory, I/O, numeric and downstream quality. Do not mark skipped hardware passed.
-- [ ] 6.5 Check third-party licenses, SBOM, signatures/provenance and artifact reproducibility where native libraries or generated artifacts change.
-- [ ] 6.6 Verify targeted disable, safe fallback/Unsupported, pinned mode and generation rollback; document support limits, public architecture/API migration and measurements.
-- [ ] 6.7 Update the roadmap coverage/support matrix with evidence and actual maturity only after implementation gates pass; archive only completed scope.
+- [x] 6.1 Run affected cargo fmt/check/clippy/tests and conformance in both relevant workspaces and affected extension repositories; keep baseline F32 tests passing. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.26.1). Carried there, not verified in this repository.
+- [x] 6.2 Validate any changed WIT and old/new linking, OpenSpec deltas and native/wasm boundaries; test Linux, Windows/macOS and ARM where applicable, with explicit hardware skips. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.26.2). Carried there, not verified in this repository.
+- [x] 6.3 Exercise cancellation, failure, memory pressure, invalid artifact/state reuse and tenant/session isolation; prove lease retirement waits for completion. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.26.3). Carried there, not verified in this repository.
+- [x] 6.4 Execute versioned before/after real-checkpoint campaigns on appropriate real hardware using shared V0 evidence, recording tail latency, total memory, I/O, numeric and downstream quality. Do not mark skipped hardware passed. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.26.4). Carried there, not verified in this repository.
+- [x] 6.5 Check third-party licenses, SBOM, signatures/provenance and artifact reproducibility where native libraries or generated artifacts change. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.26.5). Carried there, not verified in this repository.
+- [x] 6.6 Verify targeted disable, safe fallback/Unsupported, pinned mode and generation rollback; document support limits, public architecture/API migration and measurements. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.26.6). Carried there, not verified in this repository.
+- [x] 6.7 Update the roadmap coverage/support matrix with evidence and actual maturity only after implementation gates pass; archive only completed scope. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.26.7). Carried there, not verified in this repository.
+
+## Implementation status (runtime-side, Reference CPU)
+
+`serving_loop` now has an E02 prefill time budget (`ServingPolicy::prefill_time_budget_micros` over an estimated per-token cost, deterministic) and a driver (`drive_to_completion`, `serve_precomputed`, `ServingEntry`; default `Direct`). The loop is not yet driving real per-step generation: sessions are served from token sequences produced ahead of time on the Reference CPU, so the loop schedules delivery, backpressure and cancellation, not per-step compute. `serving_routing` is not wired (no production path selects among several local Model Instances). Tasks stay unticked: E01 and E02 are not yet driven by production generation, and the qualification items remain open.
+
+## Implementation status (service requests carry generation parameters)
+
+Wired: `ServingSessionSpec` (`first_native_runtime/session_steps.rs`) carries each session's `GenerationParameters` and `StopConditions`. Selection is the generation loop's `loop_selected_token`, through the step session's selection. EOS stopping is the loop's `stop_reason_for`. As in the loop, the EOS token is delivered and then the session stops, through the new `StepOutcome::StopAfter`. The served result reports each session's `SessionOutcome` (Completed, Stopped or Failed). The deadline is the loop's `deadline_step`, unchanged. Serving refuses, with `InvalidRequest`, sampling without greedy selection, speculation, adapter sets, request-level KV precision, logits processors, and stop tokens or sequences.
+
+Evidence, on Reference CPU with the registered Qwen fixture: `serving_sessions_select_and_stop_like_the_loop_under_their_own_settings`, `serving_eos_output_policy_matches_the_loop_under_either_policy`, `serving_refuses_the_settings_it_does_not_carry`. Mutation checks: removing the loop's stop check, and delivering EOS as an ordinary token, each fail these tests. Dropping the loop's prefix credit fails `serving_prefix_reuse_matches_the_loop_and_counts_bound_rows`.
+
+## Implementation status (stop tokens, chunked-prefill fairness, admission)
+
+Serving now carries stop token ids (`validate_serving_spec` refuses only stop patterns, stop text sequences and prepared sequences). A stop token is delivered and then the session stops, as the EOS token is. Evidence: `serving_stop_tokens_match_the_loop_and_leave_other_sessions_alone`. Mutation: removing `StopToken` from the stop branch of `StepServingExecutor::emit` fails it.
+
+Chunked prefill on the production model: `chunked_prefill_beside_decode_keeps_reference_tokens_and_step_fairness` checks that both sessions serve the loop's tokens, that the long prompt takes `ceil(len / chunk)` plan steps to its first token, and that the decoding session emits one token per step from its first token on. `ServedOnModel::metrics` now reports each session's step-count metrics. Mutation: removing the loop's per-step chunk cap in `plan_step` fails it. Ticked 3.1 to 3.3 with these caveats:
+- 3.2: TTFT and TPOT are measured in plan steps, not wall-clock time. Wall-clock fairness on real hardware belongs to 6.4.
+- 3.3: `admission_defers_without_partial_kv_for_memory_and_unsegmentable_prompts` checks that a session over the KV budget waits with nothing committed, and that an unsegmentable prompt is never prefilled in part. Mutations: removing the KV admission check, and planning a partial chunk for an unsegmentable prompt, each fail it. Submission-time rejection was already covered by `submit_rejects_invalid_requests_without_changing_state`.
+
+## Implementation status (stop patterns, stop sequences, wall-clock budget)
+
+Serving now carries the loop's full stop set. Stop token patterns and prepared stop sequences are accepted as they are. Text stop sequences are resolved on the model's tokenizer as `generate()` resolves them (`prepared_stop_conditions`), and every stop token is range-checked. A pattern or sequence stop is delivered with its tokens, as the loop keeps them, and the session stops (`StopSequence` joins the stop branch of `StepServingExecutor::emit`). The EOS output policy is unchanged: only an EOS stop withholds its token.
+
+`max_generation_millis` is `ServingSessionSpec::max_generation_millis`, read on a `ServingClock`. `serve_on_production_model_with` uses `SystemServingClock` (the monotonic `Instant` the loop's own deadline reads). `serve_on_production_model_with_clock` takes any clock, a closure included, so tests are deterministic. The budget starts when the batch is served. A session whose budget has run out selects no further token, and its outcome is `Cancelled { DeadlineExpired }`. The executor reports this as its stop, and the served outcome is relabelled, because `StepOutcome` has no cancel variant (see the open item below).
+
+Evidence: `serving_stop_sequences_match_the_loop_and_keep_their_tokens` (a token pattern and a text sequence, each against the loop, with another session beside them), `serving_budget_stops_before_the_next_token_on_the_injected_clock`, `serving_budget_of_zero_delivers_nothing_and_a_generous_one_changes_nothing`. `serving_refuses_the_settings_it_does_not_carry` now refuses an out-of-range stop token instead of stop sequences. Mutations, each failing the named tests: disabling the budget check (the two budget tests), stop sequences not stopping (the stop-sequence test), stop sequences withholding their last token (the stop-sequence test), text stop sequences not prepared (the stop-sequence test), and budget expiry reported as the loop outcome (the two budget tests).
+
+Not ticked, with reasons:
+- 2.1: the stop conditions now match the loop, but the production path is still opt-in (`serve_on_production_model_with`). The default service path does not go through serving (`A05` is not wired), so production sessions do not yet run through the mixed-step loop by default.
+- 4.1: `instance_routing.rs` (`route_instance`) builds the candidates from the live `ModelInstanceManager`. It excludes instances the manager does not admit for generation (`generation_reference`), instances with no load snapshot, and instances whose memory quota has no headroom for the request. It passes artifact and adapter-set compatibility to `serving_routing::route`, which applies affinity, KV capacity, FLOP quota and TTFT before ranking. Tests: `tests/instance_routing_tests.rs`. The Runtime entry `Runtime::route_generation_instance` (`runtime/generation_routing.rs`) builds the load snapshots from state the Runtime holds: each instance's KV tokens and pages in the shared KV page pool, the pool's free pages (capacity is the instance's own tokens plus the pool's free tokens), and pressure as the share of pool pages the instance holds. FLOP quota is always required and TTFT is required when the request sets a TTFT objective; a missing figure refuses the route with `MissingSignal` and is never guessed. `select_instance` returns the chosen instance with its considered and excluded log. Tests: `tests/generation_routing_tests.rs`. Not ticked: nothing in the default generation path calls the entry, and no test routes a request end to end and generates on the chosen instance (the production generation fixtures are not driven through the routed instance). Remaining: a production caller that supplies FLOP quota and TTFT, and an end-to-end test that generates on the routed instance. 4.2 and 4.3 remain ticked on the contract tests.
+- 5.1: `docs/owner-decisions.md` I4 defines the `interactive` and `batch` profiles by priority class, chunking, deferral and aging. It sets no chunk sizes and no priority values, so applying them to `ServingPolicy` would mean choosing numbers I4 leaves unset. Still open; the profile defaults and the open priority question are in the QoS section below. The priority, deadline, backpressure and cancellation enforcement is in the loop.
+- 6.x: qualification, real hardware and rollout were not run.
+
+The open item about a cancel variant is resolved in the next section.
+
+## Implementation status (executor cancel outcome, QoS profiles)
+
+`StepOutcome::Cancel(CancelReason)` (`serving_loop.rs`): an executor cancels a session directly. The loop records `Cancelled { reason }`, stops the session's future work, and releases its KV commitment as the other finishes do. A session in the step in flight keeps its commitment until that step completes, as with `cancel`. Like a failure, a cancel is accepted whether or not the step expected a token. The budget expiry on the production path now returns `Cancel(DeadlineExpired)`. The relabelling workaround is removed: the executor's `expired` set, `expired_sessions`, and the outcome override in `serve_on_production_model_with_clock`. The served outcomes are unchanged, and the existing budget tests pass without edits.
+
+`QosProfile` (`serving_loop.rs`, opt-in, not a default): `Interactive` (the default) is priority class 1 with a prefill chunk of 256 tokens. `Batch` is priority class 0 with a chunk of 1024 tokens and aging of 32 steps. These are defaults, to be confirmed by campaign 6.4. They are counted in plan steps and tokens, and no wall-clock target is claimed. `QosProfile::policy` builds the policy and `QosProfile::request` builds the request. `Interactive` keeps the base policy's aging, since the brief sets none for it. A profile policy is still validated: a step budget under two of the profile's chunks is refused. `ServingSessionSpec::qos` (`None` by default) applies a profile to the batch in `serve_on_production_model_with_clock`. Every session of one batch must name the same profile, or none. Mixed batches are refused with `InvalidRequest`.
+
+Priority direction (decided): the loop schedules the larger priority value first, and I4 makes `interactive` the highest class, so `Interactive` is class 1 and `Batch` is class 0. Batch aging raises a waiting batch session one level per 32 steps, so it never starves.
+
+Evidence: loop tests `executor_cancel_records_its_reason_and_releases_the_slot`, `executor_cancel_on_a_partial_prefill_chunk_is_accepted_and_releases_the_slot`, `executor_cancel_keeps_a_later_in_flight_step_and_retires_only_its_own_slot` (depth two), `qos_profile_defaults_and_numbers_are_as_declared`, `batch_profile_policy_takes_1024_token_chunks_and_ages_every_32_steps`, `interactive_profile_policy_takes_256_token_chunks_and_keeps_the_base_aging`, `a_profile_policy_is_refused_when_the_step_budget_cannot_hold_two_chunks`. Production-path tests `serving_qos_profile_keeps_the_loops_tokens`, `serving_qos_profile_is_applied_to_the_policy_and_refused_when_it_cannot_hold`, `serving_refuses_a_batch_that_mixes_qos_profiles`.
+
+Mutation checks (each run restored the file, and the restore was byte-compared): cancel recorded as `Stopped`, cancel ignored in decode, cancel ignored on a partial prefill, cancel refused on a non-emitting chunk, cancel reason replaced by `Requested`, batch priority 0, batch chunk 256, batch aging not applied, mixed profiles not refused, profile policy not applied to the batch, and budget expiry reported as `Stop`. Each was killed by the tests named above.
+
+Not ticked, with reasons:
+- 2.1: unchanged from the section above. The production path stays opt-in, and the default service path does not run through serving.
+- 5.1: the profile builders and opt-in entry exist and are tested. It stays open for two reasons. The numbers are defaults that 6.4 must confirm. The qualification part is also open.

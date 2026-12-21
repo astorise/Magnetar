@@ -4,10 +4,15 @@
 //! token IDs. It does not own tokenization, chat rendering, Provider or Device
 //! selection, sampling implementation, or KV cache internals.
 
+use crate::sampling_plan::{
+    DeviceSamplingOptIn, FallbackPolicy, ProviderSamplingCapability, SamplingPlan,
+    SamplingPlanError, SamplingPlanRequest, SamplingStep, plan_sampling, selection_mode,
+};
+use crate::speculative_generation::{SpeculationSettings, SpeculationStats};
 use crate::{
-    CorrelationId, InferenceSessionId, MemoryAdmissionDecision, MemoryAdmissionRequest,
-    MemoryAllocationClass, MemoryAllocationOwner, MemoryAllocationRequest, MemoryManager,
-    MemoryPlacement, ModelArtifactId, ModelInstanceId, ProviderExecutionErrorCode,
+    AdapterSetId, CorrelationId, InferenceSessionId, MemoryAdmissionDecision,
+    MemoryAdmissionRequest, MemoryAllocationClass, MemoryAllocationOwner, MemoryAllocationRequest,
+    MemoryManager, MemoryPlacement, ModelArtifactId, ModelInstanceId, ProviderExecutionErrorCode,
     RuntimeTokenizer, SamplingPolicy, SamplingRequest, SamplingRequestId, SamplingResult,
     SamplingRngState, SamplingStopMetadata, StreamingDecodeState, TokenId, TokenStopPattern,
     Tokenizer, TokenizerError, TokenizerId, TokenizerMetadata, TraceId,
@@ -138,6 +143,9 @@ impl GenerationRequest {
     }
 }
 
+/// Longest prefix sharing scope key accepted by validation.
+pub const MAX_PREFIX_SCOPE_BYTES: usize = 128;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GenerationParameters {
     pub temperature: f32,
@@ -155,6 +163,41 @@ pub struct GenerationParameters {
     pub banned_token_ids: Vec<TokenId>,
     pub allowed_token_ids: Option<Vec<TokenId>>,
     pub logits_processors: Vec<LogitsProcessorReference>,
+    /// Speculative decoding controls (`verify-speculative-and-mtp-generation`).
+    /// Disabled by default.
+    pub speculation: SpeculationSettings,
+    /// The KV storage precisions this request's stores use, overriding the
+    /// model's (`quantize-kv-history` 1.1). `None` for the model's own.
+    pub kv_precisions: Option<crate::first_native_runtime::KvPrecisions>,
+    /// Opt-in prefix reuse (`reuse-compatible-prefixes-in-batches`): the
+    /// sharing scope key under which this request may reuse a prefix the
+    /// model registered under the same key. `None` (the default) never
+    /// shares. The adapter set is part of the lookup key too.
+    pub prefix_scope: Option<String>,
+    /// The active adapter set the request's K/V are computed under
+    /// (`KvCacheCompatibility.adapter`). `None` is the base model, the same
+    /// scope as the empty set.
+    pub adapter_set: Option<AdapterSetId>,
+    /// Precompiled output constraint (`enforce-precompiled-output-constraints`):
+    /// every emitted token follows the grammar. `None` (the default) is
+    /// unconstrained generation, byte-identical to before.
+    pub output_constraint: Option<crate::output_constraints::OutputConstraint>,
+    /// Opt-in Device sampling (`keep-sampling-on-device`). `None` (the
+    /// default) keeps the production sampler's path unchanged. `Some` builds
+    /// a sampling plan before the first step and decides every token with it.
+    pub device_sampling: Option<DeviceSamplingSettings>,
+}
+
+/// The opt-in for planned sampling of one request. Setting it is the opt-in;
+/// the default is off.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceSamplingSettings {
+    /// The processors and selection modes the resolved Device supports.
+    pub capability: ProviderSamplingCapability,
+    /// What the planner does when the Device cannot run the request:
+    /// `Reject` fails the request before it starts, `AllowReference` runs the
+    /// Reference plan and records the reason.
+    pub fallback: FallbackPolicy,
 }
 
 impl Default for GenerationParameters {
@@ -175,6 +218,12 @@ impl Default for GenerationParameters {
             banned_token_ids: Vec::new(),
             allowed_token_ids: None,
             logits_processors: Vec::new(),
+            speculation: SpeculationSettings::default(),
+            kv_precisions: None,
+            prefix_scope: None,
+            adapter_set: None,
+            output_constraint: None,
+            device_sampling: None,
         }
     }
 }
@@ -187,6 +236,41 @@ impl GenerationParameters {
             sampling_enabled: false,
             ..Self::default()
         }
+    }
+
+    /// These parameters with speculative decoding enabled under `settings`
+    /// (`verify-speculative-and-mtp-generation`). Greedy requests only.
+    pub fn with_speculation(mut self, settings: SpeculationSettings) -> Self {
+        self.speculation = settings;
+        self
+    }
+
+    /// These parameters with prefix reuse under the sharing scope `scope`.
+    pub fn with_prefix_scope(mut self, scope: impl Into<String>) -> Self {
+        self.prefix_scope = Some(scope.into());
+        self
+    }
+
+    /// These parameters computed under the adapter set `adapter`.
+    pub fn with_adapter_set(mut self, adapter: AdapterSetId) -> Self {
+        self.adapter_set = Some(adapter);
+        self
+    }
+
+    /// Whether these parameters need the per-session step path (prefix reuse
+    /// or speculation) rather than the plain generation loop.
+    pub fn uses_step_path(&self) -> bool {
+        self.prefix_scope.is_some() || self.speculation.enabled
+    }
+
+    /// These parameters with the KV storage precisions this request's
+    /// stores use (`quantize-kv-history` 1.1).
+    pub fn with_kv_precisions(
+        mut self,
+        precisions: crate::first_native_runtime::KvPrecisions,
+    ) -> Self {
+        self.kv_precisions = Some(precisions);
+        self
     }
 
     pub fn validate(&self) -> Result<(), GenerationError> {
@@ -233,6 +317,51 @@ impl GenerationParameters {
             return Err(GenerationError::ParameterInvalid {
                 parameter: "greedy",
                 message: "greedy mode cannot also enable sampling".into(),
+            });
+        }
+        if self.output_constraint.is_some() && self.uses_step_path() {
+            return Err(GenerationError::ParameterInvalid {
+                parameter: "output constraint",
+                message: "an output constraint cannot be combined with prefix reuse or \
+                          speculation (the constraint state cannot be rolled back)"
+                    .into(),
+            });
+        }
+        if self.device_sampling.is_some() && self.uses_step_path() {
+            return Err(GenerationError::ParameterInvalid {
+                parameter: "device sampling",
+                message: "device sampling cannot be combined with prefix reuse or \
+                          speculation (the step path does not build a sampling plan)"
+                    .into(),
+            });
+        }
+        self.speculation
+            .validate()
+            .map_err(|error| GenerationError::ParameterInvalid {
+                parameter: "speculation",
+                message: error.to_string(),
+            })?;
+        // Speculative verification is exact only for greedy selection: a
+        // stochastic request would be verified against the greedy choice and
+        // emit different tokens than its own sampling. Refused, not run
+        // target-only, so the caller learns the setting does not apply.
+        let greedy = self.greedy || !self.sampling_enabled;
+        if self.speculation.enabled && !greedy {
+            return Err(GenerationError::ParameterInvalid {
+                parameter: "speculation",
+                message: "speculative decoding requires greedy selection; stochastic sampling \
+                          is not supported with speculation enabled"
+                    .into(),
+            });
+        }
+        if let Some(scope) = &self.prefix_scope
+            && (scope.is_empty() || scope.len() > MAX_PREFIX_SCOPE_BYTES)
+        {
+            return Err(GenerationError::ParameterInvalid {
+                parameter: "prefix scope",
+                message: format!(
+                    "prefix scope must be between 1 and {MAX_PREFIX_SCOPE_BYTES} bytes"
+                ),
             });
         }
         Ok(())
@@ -323,6 +452,18 @@ pub enum EosMode {
 pub enum EosOutputPolicy {
     Include,
     Exclude,
+}
+
+impl EosOutputPolicy {
+    /// Whether the token that ends a run with `finish_reason` is withheld from
+    /// the run's output: its returned tokens and its stream events. Only the
+    /// EOS token that stops a run is withheld, and only under `Exclude`. The
+    /// token is still committed to the KV (it is part of the sequence), and the
+    /// finish reason stays `FinishReason::EosToken`. Every generation path asks
+    /// this one rule, so they agree on which token is withheld.
+    pub fn withholds(self, finish_reason: Option<FinishReason>) -> bool {
+        self == Self::Exclude && finish_reason == Some(FinishReason::EosToken)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -488,6 +629,8 @@ pub struct GenerationUsage {
     pub decode_duration_millis: Option<u64>,
     pub tokens_per_second: Option<u64>,
     pub finish_reason: FinishReason,
+    /// Drafted/accepted counts when the request ran speculatively.
+    pub speculation: Option<SpeculationStats>,
 }
 
 impl GenerationUsage {
@@ -500,6 +643,7 @@ impl GenerationUsage {
             decode_duration_millis: None,
             tokens_per_second: None,
             finish_reason,
+            speculation: None,
         }
     }
 }
@@ -633,9 +777,191 @@ pub(crate) fn decode_step_from_device_greedy(
     Ok((sampling_result, step))
 }
 
+/// The sampling plan of `request` when its parameters opt in to planned
+/// sampling, `None` when they do not. Built once, before the first step.
+///
+/// The planner's rejections come back as [`GenerationError`] before any
+/// Runtime work starts. Requests the planner cannot reproduce exactly are
+/// refused here too: a non-zero token id range start (the planner addresses
+/// logits by index), an external-authority processor (production refuses it),
+/// and stochastic selection without an explicit seed (production would draw
+/// its origin from the scores, which the planner does not model).
+pub(crate) fn sampling_plan_for_request(
+    request: &GenerationRequest,
+) -> Result<Option<SamplingPlan>, GenerationError> {
+    let parameters = &request.parameters;
+    let Some(settings) = &parameters.device_sampling else {
+        return Ok(None);
+    };
+    if request.tokenizer.metadata.token_id_range.start != 0 {
+        return Err(GenerationError::ParameterInvalid {
+            parameter: "device sampling",
+            message: "the sampling plan addresses logits by index, so the tokenizer's token id range must start at 0".into(),
+        });
+    }
+    if parameters.logits_processors.iter().any(|reference| {
+        crate::LogitsProcessorConfig::from_generation(reference)
+            .authority
+            .has_external_authority()
+    }) {
+        return Err(GenerationError::SamplingModeUnsupported {
+            message: "a logits processor requests external authority, which the sampling plan cannot honour".into(),
+        });
+    }
+    let seed = match (selection_mode(parameters), parameters.seed) {
+        (crate::sampling_plan::SelectionMode::Stochastic, None) => {
+            return Err(GenerationError::ParameterInvalid {
+                parameter: "seed",
+                message: "device sampling needs an explicit seed for stochastic selection".into(),
+            });
+        }
+        (_, seed) => seed.unwrap_or(0),
+    };
+    let mut plan_request =
+        SamplingPlanRequest::from_generation_parameters(parameters.clone(), seed)
+            .map_err(sampling_plan_error)?;
+    plan_request.opt_in = DeviceSamplingOptIn::On;
+    plan_request.fallback = settings.fallback;
+    plan_sampling(&plan_request, &settings.capability)
+        .map(Some)
+        .map_err(sampling_plan_error)
+}
+
+fn sampling_plan_error(error: SamplingPlanError) -> GenerationError {
+    GenerationError::SamplingModeUnsupported {
+        message: error.to_string(),
+    }
+}
+
+/// The decode step `plan` selects for `logits` after `generated_so_far`,
+/// threading `rng_state` the way the generation loop threads
+/// `SamplingResult::updated_rng_state`.
+///
+/// The planner does not model the token-table exclusions production applies
+/// (special, pad, unknown, beginning-of-sequence, additional-special and banned
+/// tokens, under `policy`). They are computed by the same function production
+/// uses and set on the logits before the plan runs, so the planner sees the
+/// candidates production sees.
+pub(crate) fn decode_step_from_plan(
+    request: &GenerationRequest,
+    plan: &SamplingPlan,
+    generated_so_far: &[TokenId],
+    mut logits: Vec<f32>,
+    policy: SamplingPolicy,
+    rng_state: Option<SamplingRngState>,
+) -> Result<PlannedStep, GenerationError> {
+    let sampling_request =
+        sampling_request_for(request, generated_so_far, Vec::new(), policy, None)?;
+    let exclusions = crate::sampling::excluded_candidate_positions(&sampling_request, logits.len())
+        .map_err(|error| GenerationError::SamplingModeUnsupported {
+            message: error.to_string(),
+        })?;
+    for range in exclusions {
+        for value in &mut logits[range] {
+            *value = f32::NEG_INFINITY;
+        }
+    }
+    let step = SamplingStep {
+        logits: &logits,
+        step_index: generated_so_far.len() as u64,
+        token_history: &sampling_request.token_history,
+        rng_state: rng_state.as_ref(),
+    };
+    let (token_id, updated_rng_state) = match plan {
+        SamplingPlan::Reference(plan) => {
+            let decision = plan.decide(&step).map_err(sampling_plan_error)?;
+            (decision.token_id, decision.updated_rng_state)
+        }
+        SamplingPlan::Device(plan) => {
+            let decision = plan.decide(&step).map_err(sampling_plan_error)?.decision;
+            (decision.token_id, decision.updated_rng_state)
+        }
+    };
+    let step = decode_step(request, generated_so_far, token_id)?;
+    Ok(PlannedStep {
+        updated_rng_state,
+        step,
+        plan: plan_label(plan),
+    })
+}
+
+/// One decode step decided by a sampling plan.
+pub(crate) struct PlannedStep {
+    /// The RNG state to thread into the next step.
+    pub(crate) updated_rng_state: Option<SamplingRngState>,
+    pub(crate) step: DecodeStepOutput,
+    /// `device`, or `reference: <reason>`, for the loop's observation.
+    pub(crate) plan: String,
+}
+
+fn plan_label(plan: &SamplingPlan) -> String {
+    match plan {
+        SamplingPlan::Device(_) => "device".to_string(),
+        SamplingPlan::Reference(reference) => format!("reference: {:?}", reference.reason),
+    }
+}
+
+/// The token the generation loop selects for `logits` after `generated_so_far`
+/// under `parameters`, with the loop's own sampling policy. The step path
+/// selects through this function, so its exclusions (special, pad, unknown,
+/// additional-special and beginning-of-sequence tokens) are the loop's.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(crate) fn loop_selected_token(
+    request: &GenerationRequest,
+    parameters: &GenerationParameters,
+    generated_so_far: &[TokenId],
+    logits: Vec<f32>,
+) -> Result<TokenId, GenerationError> {
+    // Output constraints are applied by the generation loop only. A step
+    // session selecting here would drop the constraint silently, so it is
+    // refused instead.
+    if parameters.output_constraint.is_some() {
+        return Err(GenerationError::ParameterInvalid {
+            parameter: "output constraint",
+            message: "output constraints are applied by the generation loop only; \
+                      step-session selection refuses them"
+                .into(),
+        });
+    }
+    let sampling_request = sampling_request_for_parameters(
+        request,
+        parameters,
+        generated_so_far,
+        logits,
+        SamplingPolicy::default(),
+        None,
+    )?;
+    let selected = crate::select_next_token(&sampling_request).map_err(|error| {
+        GenerationError::SamplingModeUnsupported {
+            message: error.to_string(),
+        }
+    })?;
+    Ok(selected.selected_token_id)
+}
+
 /// The sampling request a generation step's `logits` are selected with.
 pub(crate) fn sampling_request_for(
     request: &GenerationRequest,
+    generated_so_far: &[TokenId],
+    logits: Vec<f32>,
+    policy: SamplingPolicy,
+    rng_state: Option<SamplingRngState>,
+) -> Result<SamplingRequest, GenerationError> {
+    sampling_request_for_parameters(
+        request,
+        &request.parameters,
+        generated_so_far,
+        logits,
+        policy,
+        rng_state,
+    )
+}
+
+/// [`sampling_request_for`] under `parameters` rather than the request's own:
+/// a step session selects under the parameters of the request it serves.
+pub(crate) fn sampling_request_for_parameters(
+    request: &GenerationRequest,
+    parameters: &GenerationParameters,
     generated_so_far: &[TokenId],
     logits: Vec<f32>,
     policy: SamplingPolicy,
@@ -660,17 +986,16 @@ pub(crate) fn sampling_request_for(
         .chain(generated_so_far.iter())
         .copied()
         .collect();
-    sampling_request.parameters = request.parameters.clone();
-    sampling_request.processors = request
-        .parameters
+    sampling_request.parameters = parameters.clone();
+    sampling_request.processors = parameters
         .logits_processors
         .iter()
         .map(crate::LogitsProcessorConfig::from_generation)
         .collect();
-    sampling_request.rng_seed = request.parameters.seed;
+    sampling_request.rng_seed = parameters.seed;
     sampling_request.rng_state = rng_state;
-    sampling_request.deterministic = request.parameters.deterministic;
-    sampling_request.banned_token_ids = request.parameters.banned_token_ids.clone();
+    sampling_request.deterministic = parameters.deterministic;
+    sampling_request.banned_token_ids = parameters.banned_token_ids.clone();
     sampling_request.stop = SamplingStopMetadata {
         eos_token_ids: request.stop_conditions.eos.eos_token_ids.clone(),
         stop_token_ids: request.stop_conditions.stop_token_ids.clone(),

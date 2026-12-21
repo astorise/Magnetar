@@ -970,3 +970,234 @@ fn sealed_creation_browser_policy_rejects_native_or_oversized_instance_features(
         Err(ModelInstanceError::ModelInstanceBrowserFeatureUnsupported)
     );
 }
+
+#[test]
+fn memory_quota_is_off_by_default_and_refuses_enabling_after_an_instance_exists() {
+    let definition = sealed_creation_definition();
+    let bytes = definition.usage.residency_bytes;
+    let mut manager = ModelInstanceManager::new();
+    assert!(manager.memory_quota().is_none());
+    manager.create(definition.clone()).unwrap();
+    assert_eq!(
+        manager.enable_memory_quota(bytes),
+        Err(ModelInstanceQuotaError::InstancesPresent { count: 1 })
+    );
+    assert!(manager.memory_quota().is_none());
+}
+
+#[test]
+fn memory_quota_charges_on_create_and_credits_on_unload_and_reload() {
+    let definition = sealed_creation_definition();
+    let bytes = definition.usage.residency_bytes;
+    assert!(bytes > 0, "the fixture must have residency to account");
+
+    // Room for exactly one instance of this size.
+    let mut manager = ModelInstanceManager::new();
+    manager.enable_memory_quota(bytes * 2 - 1).unwrap();
+    let first = manager.create(definition.clone()).unwrap();
+    assert_eq!(
+        manager.memory_quota().unwrap().charged_of(&first).unwrap(),
+        bytes
+    );
+
+    // The second instance does not fit and is refused without touching the first.
+    assert_eq!(
+        manager.create(definition.clone()),
+        Err(ModelInstanceError::ModelInstanceMemoryPressure)
+    );
+    let ledger = manager.memory_quota().unwrap();
+    assert_eq!(ledger.reserved_bytes(), bytes);
+    assert_eq!(ledger.charged_of(&first).unwrap(), bytes);
+
+    // Unload credits the charge and releases the reservation.
+    manager.instance_mut(&first).unwrap().lifecycle = ModelInstanceLifecycleState::Ready;
+    manager
+        .unload(&first, ModelInstanceUnloadPolicy::DrainActiveUse)
+        .unwrap();
+    let ledger = manager.memory_quota().unwrap();
+    assert!(!ledger.is_registered(&first));
+    assert_eq!(ledger.reserved_bytes(), 0);
+
+    // Reload releases the old reservation, then registers the replacement.
+    let second = manager.create(definition.clone()).unwrap();
+    manager.instance_mut(&second).unwrap().lifecycle = ModelInstanceLifecycleState::Ready;
+    let replacement = manager
+        .reload(
+            &second,
+            ModelInstanceReloadRequest {
+                replacement: definition.clone(),
+                migrate_sessions: false,
+                allow_active_semantic_mutation: false,
+            },
+        )
+        .unwrap();
+    let ledger = manager.memory_quota().unwrap();
+    assert!(!ledger.is_registered(&second));
+    assert_eq!(ledger.charged_of(&replacement).unwrap(), bytes);
+    assert_eq!(ledger.reserved_bytes(), bytes);
+}
+
+#[test]
+fn adapter_slot_pool_follows_instance_lifecycle_and_blocks_unload_while_leased() {
+    let mut manager = ModelInstanceManager::new();
+    let id = manager.create(sealed_creation_definition()).unwrap();
+    let adapter = crate::adapter::tests::artifact();
+    let session = InferenceSessionId::new("session-1").unwrap();
+    let config = AdapterSlotPoolConfig {
+        max_slots: 2,
+        adapter_byte_budget: None,
+    };
+    assert!(manager.adapter_slots(&id).is_none());
+    manager
+        .enable_adapter_slots(&id, crate::adapter::tests::base(), config)
+        .unwrap();
+    assert!(
+        manager
+            .enable_adapter_slots(&id, crate::adapter::tests::base(), config)
+            .is_err()
+    );
+
+    // A Loading instance takes no adapters.
+    assert_eq!(
+        manager.attach_adapter(&id, &adapter, 16, &session),
+        Err(AdapterSlotError::ModelNotServing(id.clone()))
+    );
+
+    manager.instance_mut(&id).unwrap().lifecycle = ModelInstanceLifecycleState::Ready;
+    let lease = manager.attach_adapter(&id, &adapter, 16, &session).unwrap();
+    assert_eq!(manager.adapter_slots(&id).unwrap().active_lease_count(), 1);
+
+    // Unload is refused while a lease is held, and the instance stays Ready.
+    assert!(matches!(
+        manager.unload(&id, ModelInstanceUnloadPolicy::DrainActiveUse),
+        Err(ModelInstanceError::ModelInstanceActive)
+    ));
+    assert_eq!(
+        manager.instance(&id).unwrap().lifecycle,
+        ModelInstanceLifecycleState::Ready
+    );
+
+    manager.release_adapter_lease(&id, lease.id).unwrap();
+    manager.retire_adapter(&id, &adapter.id).unwrap();
+    assert!(!manager.adapter_slots(&id).unwrap().is_resident(&adapter.id));
+
+    // Unload drops the pool; a later attach cannot reach an unloaded instance.
+    manager
+        .unload(&id, ModelInstanceUnloadPolicy::DrainActiveUse)
+        .unwrap();
+    assert!(manager.adapter_slots(&id).is_none());
+    assert_eq!(
+        manager.attach_adapter(&id, &adapter, 16, &session),
+        Err(AdapterSlotError::ModelNotServing(id))
+    );
+}
+
+/// Adapter bytes are charged to the owning instance's quota: an attach that
+/// would push the pool past the quota is refused with nothing attached, a
+/// release keeps the bytes (the adapter stays resident), and retire or unload
+/// credits them back.
+#[test]
+fn adapter_bytes_charge_the_owning_instance_and_refuse_past_its_quota() {
+    let definition = sealed_creation_definition();
+    let residency = definition.usage.residency_bytes;
+    let mut manager = ModelInstanceManager::new();
+    manager.enable_memory_quota(residency * 4).unwrap();
+    let id = manager.create(definition).unwrap();
+    manager.reserve_model_quota(&id, 100).unwrap();
+    let charged =
+        |manager: &ModelInstanceManager| manager.memory_quota().unwrap().charged_of(&id).unwrap();
+    assert_eq!(charged(&manager), residency);
+
+    manager
+        .enable_adapter_slots(
+            &id,
+            crate::adapter::tests::base(),
+            AdapterSlotPoolConfig {
+                max_slots: 2,
+                adapter_byte_budget: None,
+            },
+        )
+        .unwrap();
+    manager.instance_mut(&id).unwrap().lifecycle = ModelInstanceLifecycleState::Ready;
+    let first = crate::adapter::tests::artifact();
+    let mut second = crate::adapter::tests::artifact();
+    second.id.name = AdapterName::new("other-lora").unwrap();
+    let session_a = InferenceSessionId::new("session-a").unwrap();
+    let session_b = InferenceSessionId::new("session-b").unwrap();
+
+    let lease_a = manager.attach_adapter(&id, &first, 60, &session_a).unwrap();
+    assert_eq!(charged(&manager), residency + 60);
+
+    // 110 adapter bytes do not fit the 100 bytes of headroom: refused, and the
+    // pool is exactly as it was.
+    assert_eq!(
+        manager.attach_adapter(&id, &second, 50, &session_b),
+        Err(AdapterSlotError::ModelQuotaExceeded {
+            model: id.clone(),
+            required: 110,
+            remaining: 100,
+        })
+    );
+    assert_eq!(manager.adapter_slots(&id).unwrap().resident_count(), 1);
+    assert!(!manager.adapter_slots(&id).unwrap().is_resident(&second.id));
+    assert_eq!(charged(&manager), residency + 60);
+
+    // A released adapter is still resident, so its bytes stay charged.
+    manager.release_adapter_lease(&id, lease_a.id).unwrap();
+    assert_eq!(charged(&manager), residency + 60);
+
+    // Retiring it credits the bytes; the second adapter then fits.
+    manager.retire_adapter(&id, &first.id).unwrap();
+    assert_eq!(charged(&manager), residency);
+    let lease_b = manager
+        .attach_adapter(&id, &second, 50, &session_b)
+        .unwrap();
+    assert_eq!(charged(&manager), residency + 50);
+
+    // Unload releases the instance's residency and adapter bytes together.
+    manager.release_adapter_lease(&id, lease_b.id).unwrap();
+    manager
+        .unload(&id, ModelInstanceUnloadPolicy::DrainActiveUse)
+        .unwrap();
+    let ledger = manager.memory_quota().unwrap();
+    assert!(!ledger.is_registered(&id));
+    assert_eq!(ledger.reserved_bytes(), 0);
+}
+
+/// An adapter attach that evicts an idle adapter to make room credits the
+/// evicted adapter's bytes, so the charge tracks what is resident.
+#[test]
+fn eviction_on_attach_credits_the_evicted_adapter_bytes() {
+    let definition = sealed_creation_definition();
+    let residency = definition.usage.residency_bytes;
+    let mut manager = ModelInstanceManager::new();
+    manager.enable_memory_quota(residency + 100).unwrap();
+    let id = manager.create(definition).unwrap();
+    manager.reserve_model_quota(&id, 100).unwrap();
+    manager
+        .enable_adapter_slots(
+            &id,
+            crate::adapter::tests::base(),
+            AdapterSlotPoolConfig {
+                max_slots: 1,
+                adapter_byte_budget: None,
+            },
+        )
+        .unwrap();
+    manager.instance_mut(&id).unwrap().lifecycle = ModelInstanceLifecycleState::Ready;
+    let first = crate::adapter::tests::artifact();
+    let mut second = crate::adapter::tests::artifact();
+    second.id.name = AdapterName::new("other-lora").unwrap();
+    let session = InferenceSessionId::new("session-1").unwrap();
+
+    let lease = manager.attach_adapter(&id, &first, 60, &session).unwrap();
+    manager.release_adapter_lease(&id, lease.id).unwrap();
+    let lease = manager.attach_adapter(&id, &second, 40, &session).unwrap();
+
+    assert!(!manager.adapter_slots(&id).unwrap().is_resident(&first.id));
+    assert_eq!(
+        manager.memory_quota().unwrap().charged_of(&id).unwrap(),
+        residency + 40
+    );
+    manager.release_adapter_lease(&id, lease.id).unwrap();
+}

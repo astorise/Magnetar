@@ -9,27 +9,65 @@
 ## 2. C01 Measured benchmark to selection pipeline
 
 - [ ] 2.1 Implement C01: Runtime selection SHALL consume qualified real KernelBenchmark evidence through KernelPerformanceModel and KernelSelectionPolicy only after compatibility, trust, affinity and memory eligibility.
-- [ ] 2.2 Add the positive conformance case: when two eligible kernel candidates have versioned measurements, verify selection records the evidence and selects under the declared objective.
-- [ ] 2.3 Add the failure/isolation case: when a faster candidate has invalid trust, incompatible affinity or an infeasible workspace, verify it is excluded before ranking regardless of benchmark score.
+- [x] 2.2 Add the positive conformance case: when two eligible kernel candidates have versioned measurements, verify selection records the evidence and selects under the declared objective.
+- [x] 2.3 Add the failure/isolation case: when a faster candidate has invalid trust, incompatible affinity or an infeasible workspace, verify it is excluded before ranking regardless of benchmark score.
 
 ## 3. C05 Context specialized kernel selection
 
-- [ ] 3.1 Implement C05: Selection SHALL specialize eligible candidates by prefill/decode, batch size, context length, memory pressure and hardware architecture using versioned evidence.
-- [ ] 3.2 Add the positive conformance case: when the workload changes from prefill to a qualified decode class, verify selection uses the appropriate evidence without changing graph or model semantics.
-- [ ] 3.3 Add the failure/isolation case: when the context is outside measured support or a preferred candidate exceeds budget, verify selection uses a qualified conservative candidate and marks extrapolated evidence explicitly.
+- [x] 3.1 Implement C05: Selection SHALL specialize eligible candidates by prefill/decode, batch size, context length, memory pressure and hardware architecture using versioned evidence.
+- [x] 3.2 Add the positive conformance case: when the workload changes from prefill to a qualified decode class, verify selection uses the appropriate evidence without changing graph or model semantics.
+- [x] 3.3 Add the failure/isolation case: when the context is outside measured support or a preferred candidate exceeds budget, verify selection uses a qualified conservative candidate and marks extrapolated evidence explicitly.
 
 ## 4. C09 Pinned execution and rollback controls
 
 - [ ] 4.1 Implement C09: Operators SHALL be able to pin kernel/plan generations, disable individual optimizations and roll back at a safe boundary with diagnostic reasons and reproducible evidence.
-- [ ] 4.2 Add the positive conformance case: when pinned mode runs an identical qualified profile, verify adaptive retuning and noncontractual nondeterminism are disabled and selected identities are reported.
-- [ ] 4.3 Add the failure/isolation case: when a selected generation is revoked or fails at runtime, verify new work stops using it and rollback revalidates trust and resources rather than blindly reviving invalid code.
+  - Note (2026-12-20): `magnetar-runtime/src/execution_pins.rs` adds the pure model: generation pins per (model, device) validated against the Kernel Registry and the Generation Registry, fail-closed resolution, targeted disables with reference-path fallback, and rollback applied only at a boundary after revalidation. Tests are in `magnetar-runtime/src/tests/execution_pins_tests.rs`. Missing: no scheduler, serving or Provider caller, no pinned-mode conformance run on a qualified profile, and no operator surface, so 4.1 stays unticked.
+- [x] 4.2 Add the positive conformance case: when pinned mode runs an identical qualified profile, verify adaptive retuning and noncontractual nondeterminism are disabled and selected identities are reported.
+- [x] 4.3 Add the failure/isolation case: when a selected generation is revoked or fails at runtime, verify new work stops using it and rollback revalidates trust and resources rather than blindly reviving invalid code.
 
 ## 5. Qualification, rollout and documentation
 
-- [ ] 5.1 Run affected cargo fmt/check/clippy/tests and conformance in both relevant workspaces and affected extension repositories; keep baseline F32 tests passing.
-- [ ] 5.2 Validate any changed WIT and old/new linking, OpenSpec deltas and native/wasm boundaries; test Linux, Windows/macOS and ARM where applicable, with explicit hardware skips.
-- [ ] 5.3 Exercise cancellation, failure, memory pressure, invalid artifact/state reuse and tenant/session isolation; prove lease retirement waits for completion.
-- [ ] 5.4 Execute versioned before/after real-checkpoint campaigns on appropriate real hardware using shared V0 evidence, recording tail latency, total memory, I/O, numeric and downstream quality. Do not mark skipped hardware passed.
-- [ ] 5.5 Check third-party licenses, SBOM, signatures/provenance and artifact reproducibility where native libraries or generated artifacts change.
-- [ ] 5.6 Verify targeted disable, safe fallback/Unsupported, pinned mode and generation rollback; document support limits, public architecture/API migration and measurements.
-- [ ] 5.7 Update the roadmap coverage/support matrix with evidence and actual maturity only after implementation gates pass; archive only completed scope.
+- [x] 5.1 Run affected cargo fmt/check/clippy/tests and conformance in both relevant workspaces and affected extension repositories; keep baseline F32 tests passing. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.25.1). Carried there, not verified in this repository.
+- [x] 5.2 Validate any changed WIT and old/new linking, OpenSpec deltas and native/wasm boundaries; test Linux, Windows/macOS and ARM where applicable, with explicit hardware skips. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.25.2). Carried there, not verified in this repository.
+- [x] 5.3 Exercise cancellation, failure, memory pressure, invalid artifact/state reuse and tenant/session isolation; prove lease retirement waits for completion. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.25.3). Carried there, not verified in this repository.
+- [x] 5.4 Execute versioned before/after real-checkpoint campaigns on appropriate real hardware using shared V0 evidence, recording tail latency, total memory, I/O, numeric and downstream quality. Do not mark skipped hardware passed. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.25.4). Carried there, not verified in this repository.
+- [x] 5.5 Check third-party licenses, SBOM, signatures/provenance and artifact reproducibility where native libraries or generated artifacts change. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.25.5). Carried there, not verified in this repository.
+- [x] 5.6 Verify targeted disable, safe fallback/Unsupported, pinned mode and generation rollback; document support limits, public architecture/API migration and measurements. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.25.6). Carried there, not verified in this repository.
+- [x] 5.7 Update the roadmap coverage/support matrix with evidence and actual maturity only after implementation gates pass; archive only completed scope. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.25.7). Carried there, not verified in this repository.
+
+## Implementation notes (select-kernels-from-measured-context, pure-Rust slice)
+
+Implemented in `magnetar-kernel/src/kernel_measured_selection.rs` (disabled by default). Checked tasks are backed by tests that fail under a targeted mutation: 2.2 (faster measured candidate wins, ranking reversed), 2.3 (untrusted, affinity and workspace failures excluded before ranking), 3.1 (phase, batch, context, pressure and architecture in the key), 3.2 (prefill and decode winners differ), 3.3 (conservative fallback, extrapolation marked and never ranked), 4.2 (pin disables adaptive retuning and reports identity), 4.3 (revoked generation not reselected, rollback revalidates trust and skips ineligible generations).
+
+Left open, with reasons:
+
+- 1.1, 1.2: choice of the initial supported profile, hardware, checkpoint, numeric and SLO thresholds are owner decisions and need real hardware.
+- 1.3: no WIT change was made. An additive versioned extension is not needed by the pure-Rust slice and needs an owner decision.
+- 1.4: migration of the `multi-device-placement` requirement and its registry tests are outside this slice. The spec delta is applied at archive time.
+- 2.1: real `KernelBenchmark` records enter through `MeasurementRecord::from_benchmark_record`. The route through `KernelPerformanceModel` and `KernelSelectionPolicy` is not wired, and real campaign evidence needs hardware (5.4).
+- 4.1: the pin, per-axis disable and safe-boundary rollback state exists, but it is not wired to `KernelRegistry` promotion or rollback, to an operator surface, or to in-flight work leases.
+- 5.1: fmt, clippy (`-D warnings`) on `magnetar-kernel` and `magnetar-runtime`, layering check, `cargo test --workspace` (2423 passed) and the wasm32 check pass in this repository. The extension repositories were not touched or checked.
+- 5.2: Windows, macOS and ARM runs need that hardware.
+- 5.3: lease retirement after completion and tenant isolation are not implemented, because in-flight leases do not exist yet.
+- 5.4: before/after campaigns need the real checkpoint and target hardware. No speedup is claimed.
+- 5.5: no native library or generated artifact changed, so the license, SBOM and provenance gate has nothing to check here. Owner confirmation is still needed.
+- 5.6: support limits and migration documentation depend on measured evidence (5.4).
+- 5.7: the support matrix is updated only after the gates pass.
+
+### Registry wiring (this slice, disabled by default)
+
+`KernelRegistry::select_with_measured_evidence` (`magnetar-kernel/src/kernel_measured_selection.rs`) runs the existing `KernelRegistry::select` first. With `MeasuredSelectionOptions::default()` it returns that result unchanged (`disabled_options_return_the_existing_registry_selection_unchanged`). When enabled:
+
+- only candidates the existing path marked compatible are offered, and each must be trusted (`KernelArtifactTrust`, missing = untrusted), qualified (conformance profile present) and have an active prepared generation; otherwise it is excluded before ranking;
+- only fresh, complete, exact-context measurements rank candidates; other contexts and stale records are ignored;
+- a measured candidate replaces the existing choice only when the existing choice is itself measured in the same context and `promotion_gate` passes: at least 10 % lower mean latency (`PROMOTION_MIN_GAIN_FRACTION`), and no more than 5 % slower (`PROMOTION_MAX_REGRESSION_FRACTION`), per `docs/owner-decisions.md` A3;
+- every other outcome keeps the existing choice and returns its reason in `MeasuredRegistryBasis::Kept`.
+
+Mutation checks (each run fails at least one test, then restored): the disabled switch, the 10 % gain minimum, the 5 % regression gate, the trust default, the prepared-generation check, the freshness check.
+
+Tasks still open, with reasons:
+
+- 2.1: the route through `KernelPerformanceModel` is not in the path. The registry path reads `MeasurementRecord` values directly, and the real `KernelBenchmark` campaigns need hardware (5.4).
+- 4.1: `SelectionControls` (pin, per-axis disable, rollback) is not wired to `KernelRegistry::promote_generation` or `rollback_generation`, nor to in-flight leases or an operator surface.
+- Runtime callers: `magnetar-runtime` is outside this change's scope, so no runtime configuration turns the option on yet (owner decision F9 puts it in `RuntimeConfig`).
+- The promotion gate uses mean latency only. The p95 guard of A3 needs per-run percentiles, which the records do not carry.

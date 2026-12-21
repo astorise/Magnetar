@@ -377,7 +377,7 @@ impl SamplingRngState {
     }
 
     /// Encodes a stream position produced by this module.
-    fn from_stream(state: u64) -> Self {
+    pub(crate) fn from_stream(state: u64) -> Self {
         Self::opaque(state.to_le_bytes().to_vec())
     }
 
@@ -387,7 +387,7 @@ impl SamplingRngState {
     /// round-trip losslessly, which is what lets a caller resume a stream
     /// rather than restart it. A state of any other length came from
     /// somewhere else, so it is folded down to a starting position instead.
-    fn stream_position(&self) -> u64 {
+    pub(crate) fn stream_position(&self) -> u64 {
         match <[u8; 8]>::try_from(self.bytes.as_slice()) {
             Ok(bytes) => u64::from_le_bytes(bytes),
             Err(_) => self.bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
@@ -673,17 +673,17 @@ pub fn sampling_workspace_requests(
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Candidate {
-    token_id: TokenId,
-    score: f32,
-    eligible: bool,
+pub(crate) struct Candidate {
+    pub(crate) token_id: TokenId,
+    pub(crate) score: f32,
+    pub(crate) eligible: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ProbabilityCandidate {
-    token_id: TokenId,
+pub(crate) struct ProbabilityCandidate {
+    pub(crate) token_id: TokenId,
     score: f32,
-    probability: f32,
+    pub(crate) probability: f32,
 }
 
 fn validate_logits_shape(
@@ -789,7 +789,7 @@ fn apply_token_constraints(
 /// (`token_id_range.start` plus position, see `select_next_token`), so a
 /// rule naming token ids marks exactly those positions instead of every
 /// candidate of the vocabulary looking itself up in every rule's set.
-fn excluded_candidate_positions(
+pub(crate) fn excluded_candidate_positions(
     request: &SamplingRequest,
     len: usize,
 ) -> Result<Vec<std::ops::Range<usize>>, SamplingError> {
@@ -1227,7 +1227,7 @@ fn greedy_selection(
     })
 }
 
-fn softmax(candidates: &[&Candidate]) -> Vec<ProbabilityCandidate> {
+pub(crate) fn softmax(candidates: &[&Candidate]) -> Vec<ProbabilityCandidate> {
     let max = candidates
         .iter()
         .map(|candidate| candidate.score)
@@ -1282,15 +1282,29 @@ fn resolve_stream_state(request: &SamplingRequest, probabilities: &[ProbabilityC
     let origin = request
         .rng_seed
         .unwrap_or_else(|| deterministic_seed_from_scores(probabilities));
-    // Distinct steps must start at distinct positions; mixing the counter
-    // through the finalizer keeps consecutive steps uncorrelated.
-    let mut state = origin ^ (request.step_index as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    stream_position(origin, request.step_index as u64)
+}
+
+/// The stream position of step `step_index` in the stream seeded by `origin`.
+///
+/// Distinct steps must start at distinct positions; mixing the counter
+/// through the finalizer keeps consecutive steps uncorrelated. Shared with
+/// `sampling_plan`, which must draw exactly the same numbers.
+pub(crate) fn stream_position(origin: u64, step_index: u64) -> u64 {
+    let mut state = origin ^ step_index.wrapping_mul(0x9e3779b97f4a7c15);
     splitmix64(&mut state);
     state
 }
 
-fn sample_index(candidates: &[ProbabilityCandidate], state: &mut u64) -> usize {
-    let threshold = unit_interval(splitmix64(state));
+/// Selects the candidate whose cumulative probability first exceeds the
+/// draw taken from `state`, advancing `state` by one SplitMix64 step.
+pub(crate) fn sample_index(candidates: &[ProbabilityCandidate], state: &mut u64) -> usize {
+    index_for_threshold(candidates, unit_interval(splitmix64(state)))
+}
+
+/// The first candidate whose running probability sum exceeds `threshold`,
+/// or the last one when rounding leaves the sum just short of it.
+pub(crate) fn index_for_threshold(candidates: &[ProbabilityCandidate], threshold: f32) -> usize {
     let mut cumulative = 0.0;
     for (index, candidate) in candidates.iter().enumerate() {
         cumulative += candidate.probability;
@@ -1313,7 +1327,7 @@ fn deterministic_seed_from_scores(candidates: &[ProbabilityCandidate]) -> u64 {
 /// finalized output. Chosen over the previous single-round xorshift because a
 /// counter plus a strong finalizer decorrelates adjacent seeds, which is
 /// exactly the property a per-step sampling stream needs.
-fn splitmix64(state: &mut u64) -> u64 {
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -1323,7 +1337,7 @@ fn splitmix64(state: &mut u64) -> u64 {
 
 /// Maps a draw onto `[0, 1)` using the top 53 bits, the exactly
 /// representable range of an `f64` mantissa.
-fn unit_interval(draw: u64) -> f32 {
+pub(crate) fn unit_interval(draw: u64) -> f32 {
     ((draw >> 11) as f64 / (1_u64 << 53) as f64) as f32
 }
 

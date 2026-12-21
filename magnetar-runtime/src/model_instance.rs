@@ -7,10 +7,20 @@
 //! weights, native handles, Device handles, Provider handles, memory pointers,
 //! prompts, and cache contents stay behind Runtime-owned boundaries.
 
+use crate::adapter::{AdapterArtifact, AdapterArtifactId, AdapterBaseModelCompatibility};
+use crate::adapter_slots::{
+    AdapterLeaseId, AdapterSetInvalidation, AdapterSlotError, AdapterSlotLease, AdapterSlotPool,
+    AdapterSlotPoolConfig,
+};
 pub use crate::kernel_selection_policy::{KernelSelectionPolicy, PinnedKernelSelection};
 pub use crate::model_identity::{
     ModelInstanceError, ModelInstanceId, ModelInstanceLifecycleState, ModelInstanceWarmupPlan,
     ModelInstanceWarmupPolicy, ModelInstanceWarmupStep,
+};
+use crate::model_instance_quota::{ModelCharge, ModelInstanceQuotaError, ModelInstanceQuotaLedger};
+use crate::model_warmup::{
+    ModelBoundIdentity, ModelWarmupError, ModelWarmupState, ModelWarmupTracker, SharedWarmupClock,
+    WarmupAttempt, WarmupClock,
 };
 use crate::{
     AdapterSetId, CorrelationId, DeviceBinding, GenerationModelReference, InferenceSessionId,
@@ -348,6 +358,12 @@ pub struct ModelInstanceResourceBindings {
     /// through this Model Instance rather than a private side-channel
     /// keeping its own copy of tensor bytes.
     pub(crate) weights: BTreeMap<String, TensorResourceId>,
+    /// Tables read by row and never staged (`support-qwen38-flash-next`,
+    /// design D8), by canonical tensor name: Qwen4-Exp's n-gram embedding
+    /// tables. They are not weight resources, hold no Memory Manager
+    /// allocation and have no Provider copy; the first-native executor reads
+    /// the rows a step names from them.
+    pub(crate) row_tables: BTreeMap<String, crate::RowTableHandle>,
     pub(crate) memory_allocations: BTreeSet<MemoryAllocationId>,
     pub(crate) released_memory_allocations: BTreeSet<MemoryAllocationId>,
     pub(crate) released_provider_resources: BTreeSet<ProviderBinding>,
@@ -671,6 +687,16 @@ impl ModelInstance {
             .resource_bindings
             .memory_allocations
             .insert(allocation);
+    }
+
+    /// The table `name` read by row instead of staged, if this instance has
+    /// one (`support-qwen38-flash-next`, design D8).
+    pub fn row_table(&self, name: &str) -> Option<&std::sync::Arc<crate::RowTable>> {
+        self.definition
+            .resource_bindings
+            .row_tables
+            .get(name)
+            .map(|handle| &handle.0)
     }
 
     /// Current readiness state. Read-only: see the struct-level doc comment
@@ -1150,6 +1176,20 @@ pub struct ModelInstanceManager {
     instances: BTreeMap<ModelInstanceId, ModelInstance>,
     observations: Vec<ModelInstanceObservation>,
     materialization_evidence: BTreeMap<ModelInstanceId, MaterializationEvidence>,
+    /// Off unless enabled with [`Self::enable_memory_quota`]. When on, each
+    /// created instance reserves and charges its residency bytes, and unload
+    /// credits them back, so `reload` (unload then create) re-admits through
+    /// the same ledger.
+    memory_quota: Option<ModelInstanceQuotaLedger>,
+    /// One bounded adapter slot pool per Model Instance that has enabled
+    /// adapter slots. Dropped on unload; unload is refused while leases are
+    /// held.
+    adapter_pools: BTreeMap<ModelInstanceId, AdapterSlotPool>,
+    /// Off unless enabled with [`Self::enable_warmup_tracking`]. When on,
+    /// every created instance has a warmup record, the warmup call drives
+    /// it through `begin` and `complete`/`fail`, unload removes it, and
+    /// serving requires it to be `Ready`.
+    warmup_tracker: Option<ModelWarmupTracker<SharedWarmupClock>>,
 }
 
 impl ModelInstanceManager {
@@ -1159,6 +1199,284 @@ impl ModelInstanceManager {
             instances: BTreeMap::new(),
             observations: Vec::new(),
             materialization_evidence: BTreeMap::new(),
+            memory_quota: None,
+            adapter_pools: BTreeMap::new(),
+            warmup_tracker: None,
+        }
+    }
+
+    /// Enables warmup tracking with `clock` as the only time source. Must be
+    /// called before any instance is created, so every live instance has a
+    /// record from its creation. Warmup latency is the clock difference the
+    /// caller controls; no wall-clock time is read here.
+    pub fn enable_warmup_tracking(
+        &mut self,
+        clock: impl WarmupClock + 'static,
+    ) -> Result<(), ModelWarmupError> {
+        if self.warmup_tracker.is_some() {
+            return Err(ModelWarmupError::TrackingAlreadyEnabled);
+        }
+        if !self.instances.is_empty() {
+            return Err(ModelWarmupError::InstancesPresent {
+                count: self.instances.len(),
+            });
+        }
+        self.warmup_tracker = Some(ModelWarmupTracker::new(SharedWarmupClock::new(clock)));
+        Ok(())
+    }
+
+    /// The warmup tracker, when enabled. Read-only.
+    pub fn warmup_tracker(&self) -> Option<&ModelWarmupTracker<SharedWarmupClock>> {
+        self.warmup_tracker.as_ref()
+    }
+
+    /// Test-only mutable view of the tracker, so a test can hold a real
+    /// `WarmupAttempt` across a reload. Production paths reach the tracker
+    /// only through the warmup, unload and invalidation methods above.
+    #[cfg(test)]
+    pub(crate) fn warmup_tracker_mut(
+        &mut self,
+    ) -> Option<&mut ModelWarmupTracker<SharedWarmupClock>> {
+        self.warmup_tracker.as_mut()
+    }
+
+    /// The cache identity of `id` for serving: its kernel-compatibility and
+    /// cache scope at its current generation. Callers scope KV and prefix
+    /// keys with [`ModelBoundIdentity::cache_scope`]. Refused unless tracking
+    /// is on and the model is serving (`Ready`); a reload or invalidation
+    /// makes the identity from before it stale.
+    pub fn serving_identity(
+        &self,
+        id: &ModelInstanceId,
+    ) -> Result<ModelBoundIdentity, ModelWarmupError> {
+        let tracker = self
+            .warmup_tracker
+            .as_ref()
+            .ok_or(ModelWarmupError::TrackingDisabled)?;
+        let instance = self
+            .instances
+            .get(id)
+            .ok_or_else(|| ModelWarmupError::UnknownModel(id.clone()))?;
+        // Also checks the instance's own lifecycle, so a model that failed or
+        // was suspended is not served even if its last warmup succeeded.
+        self.generation_reference(id)
+            .map_err(|_| ModelWarmupError::NotReady {
+                model: id.clone(),
+                state: "not-serving",
+            })?;
+        let digest = &instance.definition.artifact.digest;
+        let policy = match &instance.definition.kernel_selection_policy {
+            Some(policy) => format!("policy:{}", policy.as_str()),
+            None => "policy-absent".to_owned(),
+        };
+        let kernel_profile = format!(
+            "arch:{}|{policy}",
+            instance.definition.architecture.architecture.identifier
+        );
+        tracker.identity(
+            id,
+            &format!("{}:{}", digest.algorithm, digest.value),
+            &kernel_profile,
+        )
+    }
+
+    /// Enables per-model memory quotas with a shared `budget_bytes`. Must be
+    /// called before any instance is created, so every live instance is
+    /// accounted from its creation.
+    pub fn enable_memory_quota(
+        &mut self,
+        budget_bytes: u64,
+    ) -> Result<(), ModelInstanceQuotaError> {
+        if !self.instances.is_empty() {
+            return Err(ModelInstanceQuotaError::InstancesPresent {
+                count: self.instances.len(),
+            });
+        }
+        self.memory_quota = Some(ModelInstanceQuotaLedger::new(budget_bytes)?);
+        Ok(())
+    }
+
+    /// The quota ledger, when enabled.
+    pub fn memory_quota(&self) -> Option<&ModelInstanceQuotaLedger> {
+        self.memory_quota.as_ref()
+    }
+
+    /// The quota ledger for keyed charges (KV pages, adapters). Crate-private
+    /// so that only Runtime paths that reconcile a charge with the resource
+    /// it describes can change it.
+    pub(crate) fn memory_quota_mut(&mut self) -> Option<&mut ModelInstanceQuotaLedger> {
+        self.memory_quota.as_mut()
+    }
+
+    /// Enables a bounded adapter slot pool for `id`. `base` must describe the
+    /// base model this instance runs.
+    pub fn enable_adapter_slots(
+        &mut self,
+        id: &ModelInstanceId,
+        base: AdapterBaseModelCompatibility,
+        config: AdapterSlotPoolConfig,
+    ) -> Result<(), AdapterSlotError> {
+        self.instance(id)
+            .map_err(|_| AdapterSlotError::UnknownModel(id.clone()))?;
+        if self.adapter_pools.contains_key(id) {
+            return Err(AdapterSlotError::InvalidConfig {
+                reason: "adapter slots are already enabled for this model".into(),
+            });
+        }
+        let pool = AdapterSlotPool::new(
+            GenerationModelReference::ModelInstance(id.clone()),
+            base,
+            config,
+        )?;
+        self.adapter_pools.insert(id.clone(), pool);
+        Ok(())
+    }
+
+    /// The adapter slot pool of `id`, when enabled.
+    pub fn adapter_slots(&self, id: &ModelInstanceId) -> Option<&AdapterSlotPool> {
+        self.adapter_pools.get(id)
+    }
+
+    /// Attaches an adapter for `session` on `id`'s pool. Only a Ready or Idle
+    /// instance takes adapters. When the instance is quota-accounted, the
+    /// pool's resident bytes (the adapter charge) must fit its quota after the
+    /// attach, which may evict idle adapters; a refused attach changes nothing.
+    pub fn attach_adapter(
+        &mut self,
+        id: &ModelInstanceId,
+        artifact: &AdapterArtifact,
+        estimated_bytes: u64,
+        session: &InferenceSessionId,
+    ) -> Result<AdapterSlotLease, AdapterSlotError> {
+        let lifecycle = self
+            .instance(id)
+            .map_err(|_| AdapterSlotError::UnknownModel(id.clone()))?
+            .lifecycle;
+        if !matches!(
+            lifecycle,
+            ModelInstanceLifecycleState::Ready | ModelInstanceLifecycleState::Idle
+        ) {
+            return Err(AdapterSlotError::ModelNotServing(id.clone()));
+        }
+        let pool = self
+            .adapter_pools
+            .get(id)
+            .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?;
+        // Attach on a copy, so a quota refusal leaves the pool untouched.
+        let mut next = pool.clone();
+        let lease = next.attach(artifact, estimated_bytes, session)?;
+        let adapter_bytes = next.resident_bytes();
+        if let Some(ledger) = self.memory_quota.as_mut() {
+            ledger
+                .set_charge(id, ModelCharge::AdapterPool, adapter_bytes)
+                .map_err(|error| {
+                    // An instance without a reservation (zero residency) has no
+                    // headroom at all, so its adapters are refused.
+                    let (required, remaining) = match error {
+                        ModelInstanceQuotaError::QuotaExceeded {
+                            requested,
+                            remaining,
+                            ..
+                        } => (requested, remaining),
+                        _ => (adapter_bytes, 0),
+                    };
+                    AdapterSlotError::ModelQuotaExceeded {
+                        model: id.clone(),
+                        required,
+                        remaining,
+                    }
+                })?;
+        }
+        self.adapter_pools.insert(id.clone(), next);
+        Ok(lease)
+    }
+
+    /// Releases a lease previously returned by [`Self::attach_adapter`].
+    pub fn release_adapter_lease(
+        &mut self,
+        id: &ModelInstanceId,
+        lease: AdapterLeaseId,
+    ) -> Result<(), AdapterSlotError> {
+        self.adapter_pools
+            .get_mut(id)
+            .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?
+            .release(lease)?;
+        self.sync_adapter_charge(id);
+        Ok(())
+    }
+
+    /// Retires an idle adapter from `id`'s pool and returns the adapter set
+    /// whose dependent caches the caller must invalidate.
+    pub fn retire_adapter(
+        &mut self,
+        id: &ModelInstanceId,
+        adapter: &AdapterArtifactId,
+    ) -> Result<AdapterSetInvalidation, AdapterSlotError> {
+        let invalidation = self
+            .adapter_pools
+            .get_mut(id)
+            .ok_or_else(|| AdapterSlotError::UnknownModel(id.clone()))?
+            .retire(adapter)?;
+        self.sync_adapter_charge(id);
+        Ok(invalidation)
+    }
+
+    /// Sets the adapter charge of `id` to its pool's resident bytes. A
+    /// decrease cannot be refused, so this is safe after a release or retire.
+    fn sync_adapter_charge(&mut self, id: &ModelInstanceId) {
+        let Some(bytes) = self.adapter_pools.get(id).map(|pool| pool.resident_bytes()) else {
+            return;
+        };
+        if let Some(ledger) = self.memory_quota.as_mut() {
+            let _ = ledger.set_charge(id, ModelCharge::AdapterPool, bytes);
+        }
+    }
+
+    /// Charges a newly created instance's residency bytes to its quota and
+    /// reserves that quota. Zero residency is not accounted.
+    fn charge_new_instance(
+        &mut self,
+        id: &ModelInstanceId,
+        residency_bytes: u64,
+    ) -> Result<(), ModelInstanceError> {
+        let Some(ledger) = self.memory_quota.as_mut() else {
+            return Ok(());
+        };
+        if residency_bytes == 0 {
+            return Ok(());
+        }
+        ledger
+            .can_reserve(residency_bytes)
+            .and_then(|()| ledger.register(id.clone(), residency_bytes))
+            .and_then(|()| ledger.charge(id, residency_bytes))
+            .map_err(|_| ModelInstanceError::ModelInstanceMemoryPressure)
+    }
+
+    /// Releases everything `id` holds in the quota ledger (residency, KV page
+    /// and adapter charges) with its reservation, and drops its adapter pool.
+    /// Only called once the instance has reached Unloaded.
+    fn release_instance_accounting(&mut self, id: &ModelInstanceId) {
+        if let Some(ledger) = self.memory_quota.as_mut() {
+            let _ = ledger.unregister_releasing(id);
+        }
+        self.adapter_pools.remove(id);
+        // Unregistering retires the model's generation, so every identity
+        // issued for it (and any attempt still held) is stale from now on.
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.unregister(id);
+        }
+    }
+
+    /// Grows `id`'s quota by `bytes` out of the unreserved budget, for the
+    /// KV pages and adapters the instance will hold beyond its residency.
+    pub fn reserve_model_quota(
+        &mut self,
+        id: &ModelInstanceId,
+        bytes: u64,
+    ) -> Result<(), ModelInstanceQuotaError> {
+        match self.memory_quota.as_mut() {
+            Some(ledger) => ledger.reserve_more(id, bytes),
+            None => Err(ModelInstanceQuotaError::QuotaDisabled),
         }
     }
 
@@ -1258,6 +1576,18 @@ impl ModelInstanceManager {
         );
         let mut instance = ModelInstance::new(id.clone(), definition);
         instance.transition_to(ModelInstanceLifecycleState::Loading)?;
+        let residency_bytes = instance.definition.usage.residency_bytes;
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            tracker
+                .register(&id)
+                .map_err(|_| ModelInstanceError::ModelInstanceFailed)?;
+        }
+        if let Err(error) = self.charge_new_instance(&id, residency_bytes) {
+            if let Some(tracker) = self.warmup_tracker.as_mut() {
+                let _ = tracker.unregister(&id);
+            }
+            return Err(error);
+        }
         self.instances.insert(id.clone(), instance);
         self.observe(
             ModelInstanceObservationKind::Created,
@@ -1300,7 +1630,7 @@ impl ModelInstanceManager {
     /// instance).
     /// Crate-internal only -- see `ModelInstance::mark_ready` above.
     pub(crate) fn mark_ready(&mut self, id: &ModelInstanceId) -> Result<(), ModelInstanceError> {
-        let result = self.instance_mut(id)?.mark_ready();
+        let result = self.mark_ready_tracked(id);
         self.observe(
             if result.is_ok() {
                 ModelInstanceObservationKind::Ready
@@ -1325,7 +1655,7 @@ impl ModelInstanceManager {
         plan: &ModelInstanceWarmupPlan,
         checks: &ModelInstanceReadinessChecks,
     ) -> Result<(), ModelInstanceError> {
-        let result = self.instance_mut(id)?.warmup(plan, checks);
+        let result = self.warm_tracked(id, plan, checks);
         self.observe(
             if result.is_ok() {
                 ModelInstanceObservationKind::Ready
@@ -1341,6 +1671,105 @@ impl ModelInstanceManager {
             None,
         );
         result
+    }
+
+    /// Marks `id` Ready. With tracking off this is exactly
+    /// `ModelInstance::mark_ready`. With tracking on, the transition is a
+    /// warmup attempt: `begin`, then `complete` once the instance serves, or
+    /// `fail` otherwise. So a loaded instance that becomes Ready here has a
+    /// tracked serving identity, as one warmed through [`Self::warmup`] does.
+    /// A tracked instance already serving stays as it is; one whose tracked
+    /// warmup is Ready but whose lifecycle is not serving is invalidated first.
+    fn mark_ready_tracked(&mut self, id: &ModelInstanceId) -> Result<(), ModelInstanceError> {
+        let Some(tracker) = self.warmup_tracker.as_mut() else {
+            return self.instance_mut(id)?.mark_ready();
+        };
+        let Some(instance) = self.instances.get_mut(id) else {
+            return Err(ModelInstanceError::ModelInstanceNotFound);
+        };
+        let tracked_ready = matches!(tracker.state(id), Ok(ModelWarmupState::Ready { .. }));
+        if tracked_ready && instance.lifecycle == ModelInstanceLifecycleState::Ready {
+            return instance.mark_ready();
+        }
+        if tracked_ready {
+            tracker
+                .invalidate(id)
+                .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        }
+        let attempt: WarmupAttempt = tracker
+            .begin(id)
+            .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        match instance.mark_ready() {
+            Ok(())
+                if instance.lifecycle.supports_inference_use()
+                    && instance.readiness.accepts_generation() =>
+            {
+                tracker
+                    .complete(id, attempt)
+                    .map(|_| ())
+                    .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)
+            }
+            Ok(()) => {
+                let _ = tracker.fail(id, attempt, "mark-ready did not reach a serving readiness");
+                Err(ModelInstanceError::ModelInstanceNotReady)
+            }
+            Err(error) => {
+                let _ = tracker.fail(id, attempt, format!("{error:?}"));
+                Err(error)
+            }
+        }
+    }
+
+    /// Runs the instance warmup. With tracking off this is exactly
+    /// `ModelInstance::warmup`. With tracking on, the attempt is `begin`,
+    /// then `complete` on a Ready instance or `fail` otherwise, using the
+    /// attempt token. Re-warming a Ready model first invalidates it, so the
+    /// identities issued before are stale.
+    fn warm_tracked(
+        &mut self,
+        id: &ModelInstanceId,
+        plan: &ModelInstanceWarmupPlan,
+        checks: &ModelInstanceReadinessChecks,
+    ) -> Result<(), ModelInstanceError> {
+        let Some(tracker) = self.warmup_tracker.as_mut() else {
+            return self.instance_mut(id)?.warmup(plan, checks);
+        };
+        let Some(instance) = self.instances.get_mut(id) else {
+            return Err(ModelInstanceError::ModelInstanceNotFound);
+        };
+        let tracked_ready = matches!(tracker.state(id), Ok(ModelWarmupState::Ready { .. }));
+        if tracked_ready && instance.lifecycle == ModelInstanceLifecycleState::Ready {
+            // Already warmed and serving: the instance answers for itself and
+            // the identities stay valid, so the tracker is left unchanged.
+            return instance.warmup(plan, checks);
+        }
+        if tracked_ready {
+            tracker
+                .invalidate(id)
+                .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        }
+        let attempt: WarmupAttempt = tracker
+            .begin(id)
+            .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)?;
+        match instance.warmup(plan, checks) {
+            Ok(())
+                if instance.lifecycle.supports_inference_use()
+                    && instance.readiness.accepts_generation() =>
+            {
+                tracker
+                    .complete(id, attempt)
+                    .map(|_| ())
+                    .map_err(|_| ModelInstanceError::ModelInstanceWarmupFailed)
+            }
+            Ok(()) => {
+                let _ = tracker.fail(id, attempt, "warmup did not reach a serving readiness");
+                Err(ModelInstanceError::ModelInstanceNotReady)
+            }
+            Err(error) => {
+                let _ = tracker.fail(id, attempt, format!("{error:?}"));
+                Err(error)
+            }
+        }
     }
 
     pub fn acquire_usage(
@@ -1378,6 +1807,14 @@ impl ModelInstanceManager {
         {
             return Err(readiness_error(instance.lifecycle, instance.readiness));
         }
+        // With tracking on, a model that was never warmed (or whose warmup
+        // failed or was invalidated) is refused even if its lifecycle says
+        // Ready. With tracking off this check does not exist.
+        if let Some(tracker) = self.warmup_tracker.as_ref() {
+            tracker
+                .require_ready(id)
+                .map_err(|_| ModelInstanceError::ModelInstanceNotReady)?;
+        }
         Ok(GenerationModelReference::ModelInstance(id.clone()))
     }
 
@@ -1387,6 +1824,13 @@ impl ModelInstanceManager {
         policy: ModelInstanceUnloadPolicy,
     ) -> Result<ModelInstanceUnloadReport, ModelInstanceError> {
         if !self.instance(id)?.can_unload(policy) {
+            return Err(ModelInstanceError::ModelInstanceActive);
+        }
+        if self
+            .adapter_pools
+            .get(id)
+            .is_some_and(|pool| pool.active_lease_count() > 0)
+        {
             return Err(ModelInstanceError::ModelInstanceActive);
         }
         let report = self.prepare_unload_report(id)?;
@@ -1407,6 +1851,7 @@ impl ModelInstanceManager {
             }
             instance.transition_to(ModelInstanceLifecycleState::Unloading)?;
             instance.transition_to(ModelInstanceLifecycleState::Unloaded)?;
+            self.release_instance_accounting(id);
             self.observe(
                 ModelInstanceObservationKind::Unloaded,
                 Some(id.clone()),
@@ -1450,6 +1895,11 @@ impl ModelInstanceManager {
         let report = self
             .instance_mut(id)?
             .activate_adapters(adapter_set, scope, merged);
+        // The adapter change alters the model's semantics: identities issued
+        // before it no longer scope new cache entries.
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.advance_generation(id);
+        }
         self.observe(
             ModelInstanceObservationKind::CacheInvalidation,
             Some(id.clone()),
@@ -1467,6 +1917,9 @@ impl ModelInstanceManager {
         let instance = self.instance_mut(id)?;
         instance.record_mutation(kind);
         let report = instance.invalidate_cache_dependencies();
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.advance_generation(id);
+        }
         self.observe(
             ModelInstanceObservationKind::CacheInvalidation,
             Some(id.clone()),
@@ -1497,6 +1950,11 @@ impl ModelInstanceManager {
         error: ModelInstanceError,
     ) -> Result<(), ModelInstanceError> {
         self.instance_mut(id)?.invalidate(error);
+        // Invalidation advances the model's generation: identities issued
+        // before it no longer scope new cache entries.
+        if let Some(tracker) = self.warmup_tracker.as_mut() {
+            let _ = tracker.invalidate(id);
+        }
         self.observe(
             ModelInstanceObservationKind::Invalidated,
             Some(id.clone()),

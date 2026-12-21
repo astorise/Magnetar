@@ -989,8 +989,8 @@ fn first_native_dispatch_source_contains_no_provider_downcast() {
 /// `FirstNativeChatSession::turn`, and -- since
 /// `wire-inference-component-to-generic-registry` --
 /// `build_first_native_graphs_from_named_component`'s own no-engine
-/// fallback, the same fail-closed guarantee extended to a caller-registered
-/// Component instead of only the CLI's hardcoded singleton).
+/// fallback, plus the corresponding encoder graph entry point. These extend
+/// the same fail-closed guarantee to caller-registered Components.
 #[test]
 fn first_native_dispatch_has_no_production_fallback_and_fails_closed_instead() {
     let source = FIRST_NATIVE_SOURCE;
@@ -1004,10 +1004,11 @@ fn first_native_dispatch_has_no_production_fallback_and_fails_closed_instead() {
         .matches("no Component engine is available on this build target")
         .count();
     assert_eq!(
-        fail_closed_occurrences, 4,
-        "expected exactly the four documented production fail-closed stubs \
+        fail_closed_occurrences, 5,
+        "expected exactly the five documented production fail-closed stubs \
          (first_native_component_graphs_for_prompt, run_success_path_with_prompt, \
-         FirstNativeChatSession::turn, build_first_native_graphs_from_named_component) to share \
+         FirstNativeChatSession::turn, build_first_native_graphs_from_named_component, \
+         build_first_native_encoder_graph_from_named_component) to share \
          this exact structured error message when no strict Component engine is available; \
          found {fail_closed_occurrences}. If a call site was added or removed, update this count."
     );
@@ -1328,7 +1329,15 @@ impl crate::production_model_ingestion::ProductionArtifactPayloadSource
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) fn production_shaped_canonical_fixture()
 -> (E2eFixture, ProductionIntegrationPayloadSource) {
-    let mut config = e2e_fixture_config();
+    production_shaped_fixture(e2e_fixture_config())
+}
+
+/// [`production_shaped_canonical_fixture`] for `config` (an untied
+/// `lm_head`).
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn production_shaped_fixture(
+    mut config: FirstNativeModelConfig,
+) -> (E2eFixture, ProductionIntegrationPayloadSource) {
     config.tied_embeddings = false;
     let weights = e2e_fixture_weights(&config).expect("synthetic weights build");
     let tensors = e2e_fixture_weight_inventory(&config).expect("tensor inventory builds");
@@ -1823,6 +1832,7 @@ pub(super) fn dispatch_qwen_oracle_mlp_gate_up(
         &format!("{layer_id}.split"),
         gate_up,
         [None, None],
+        BTreeMap::new(),
     )?;
     let [gate, up]: [NodeValue; 2] =
         split_outputs
@@ -1873,6 +1883,7 @@ pub(super) fn execute_qwen_prefill_hidden_states_through_dispatch(
     let mut node_events = Vec::new();
     let mut dispatch_ctx = FirstNativeDispatchContext {
         resource_namespace: None,
+        private_input_resources: None,
         runtime,
         provider: provider.clone(),
         prepared_plan: Some(prepared_plan),
@@ -2027,6 +2038,9 @@ pub(super) fn execute_qwen_prefill_hidden_states_through_dispatch(
             k: k_resource,
             v: v_resource,
             rows: None,
+            history_schema: None,
+            history_owner: None,
+            history_position: None,
         });
         let (_dispatch, attention_out) = dispatch_qwen_attention(
             &mut dispatch_ctx,
@@ -2035,6 +2049,7 @@ pub(super) fn execute_qwen_prefill_hidden_states_through_dispatch(
             NodeValue::Host(k),
             NodeValue::Host(v),
             architecture,
+            &BTreeMap::new(),
             None,
             None,
         )?;
@@ -2149,6 +2164,7 @@ pub(super) fn execute_qwen_decode_hidden_states_through_dispatch(
     let mut node_events = Vec::new();
     let mut dispatch_ctx = FirstNativeDispatchContext {
         resource_namespace: None,
+        private_input_resources: None,
         runtime,
         provider: provider.clone(),
         prepared_plan: Some(prepared_plan),
@@ -2322,6 +2338,9 @@ pub(super) fn execute_qwen_decode_hidden_states_through_dispatch(
             k: k_resource,
             v: v_resource,
             rows: None,
+            history_schema: None,
+            history_owner: None,
+            history_position: None,
         });
         let (_dispatch, attention_out) = dispatch_qwen_attention(
             &mut dispatch_ctx,
@@ -2330,6 +2349,7 @@ pub(super) fn execute_qwen_decode_hidden_states_through_dispatch(
             NodeValue::Host(k),
             NodeValue::Host(v),
             architecture,
+            &BTreeMap::new(),
             None,
             None,
         )?;
@@ -2463,6 +2483,7 @@ pub(super) fn build_runtime_with_model_execution_engine_and_forced_token(
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: None,
             forced_token,
             graph_cache: None,
@@ -4049,7 +4070,7 @@ pub(super) fn forward_logits_with_weights(
 /// counterpart (`add-real-multi-device-model-instance-placement`): loads a
 /// segment-only Model Instance for decoder layer range `[start_layer,
 /// end_layer)` (`filter_manifest_for_layer_range`/
-/// `qwen_weight_name_in_layer_range`), builds its real prefill-segment
+/// `first_native_weight_name_in_layer_range`), builds its real prefill-segment
 /// graph through the real Qwen Component
 /// (`build_first_native_prefill_graph_segment_for_config`), and runs it
 /// with `boundary_hidden` bound to `input.hidden_states_in` when
@@ -4081,7 +4102,7 @@ pub(super) fn forward_segment_logits_with_weights(
     let mut segment_weights = weights.clone();
     qwen_weights_with_derived_lm_head(fixture, &mut segment_weights)?;
     segment_weights.retain(|name, _| {
-        qwen_weight_name_in_layer_range(name, start_layer, end_layer, num_hidden_layers)
+        first_native_weight_name_in_layer_range(name, start_layer, end_layer, num_hidden_layers)
     });
 
     let mut runtime = build_runtime_trusting_fixture(fixture);
@@ -4178,6 +4199,7 @@ pub(super) fn forward_segment_logits_with_weights(
 pub(super) fn two_layer_segment_test_fixture() -> Result<E2eFixture, E2eConformanceError> {
     let architecture = first_native_architecture_metadata(4, 2, 2, 2, 2, 8, 258, 32);
     let mut config = FirstNativeModelConfig::new(architecture, FirstNativeRopeConfig::standard(2));
+    config.hidden_activation = Some("silu".into());
     config.tied_embeddings = true;
     let identity = first_native_component_identity(
         ModelComponentId::new("segment-split-fixture").expect("static id is valid"),
@@ -4435,7 +4457,9 @@ pub(super) fn check_two_segment_split_decode_step_matches_full_graph_decode()
         &segment_cache,
         &prompt,
         mid,
-        Some(QwenSegmentBoundaryInput::Host(segment_one_prefill_hidden)),
+        Some(FirstNativeSegmentBoundaryInput::Host(
+            segment_one_prefill_hidden,
+        )),
         None,
         Some(0),
     )?;
@@ -4486,7 +4510,9 @@ pub(super) fn check_two_segment_split_decode_step_matches_full_graph_decode()
         &segment_cache,
         &[admitted],
         mid,
-        Some(QwenSegmentBoundaryInput::Host(segment_one_decode_hidden)),
+        Some(FirstNativeSegmentBoundaryInput::Host(
+            segment_one_decode_hidden,
+        )),
         Some(&segment_two_prefill_outcome.layer_kv),
         Some(prompt_len),
     )?;
@@ -4835,6 +4861,9 @@ pub(super) fn check_incremental_decode_matches_full_sequence_oracle(
             GenerationModelReference::LoadedModelContext("qwen-test".into()),
             TokenizerId::new("qwen-test-tokenizer")?,
         ),
+        session: None,
+        tokenizer: generation_tokenizer_reference(fixture),
+        generated: FirstNativeCommittedTokens::default(),
         // The hand-rolled decode oracle's own return is a plain, densely
         // 0-indexed `Vec` (it processes every layer unconditionally, never
         // a segment), so its Vec index already equals the real layer
@@ -5451,6 +5480,7 @@ pub(super) fn check_graph_dispatch_ignores_kernel_registry_preference_change_aft
     let mut node_events = Vec::new();
     let mut dispatch_ctx = FirstNativeDispatchContext {
         resource_namespace: None,
+        private_input_resources: None,
         runtime: &mut runtime,
         provider: provider.clone(),
         prepared_plan: Some(&mut plan),
@@ -5680,6 +5710,9 @@ pub(super) fn check_incremental_decode_rejects_missing_layer_kv(
             GenerationModelReference::LoadedModelContext("qwen-test".into()),
             TokenizerId::new("qwen-test-tokenizer")?,
         ),
+        session: None,
+        tokenizer: generation_tokenizer_reference(fixture),
+        generated: FirstNativeCommittedTokens::default(),
         layer_kv: LayerKvMap::new(),
         provider: None,
     };
@@ -5717,6 +5750,7 @@ pub(super) fn new_kv_lifecycle_engine(fixture: &E2eFixture) -> E2eRuntimeModelEx
         fixture: fixture.clone(),
         kv_states: Arc::new(Mutex::new(BTreeMap::new())),
         pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+        model_bound_instance: Arc::new(Mutex::new(None)),
         component_digest: None,
         forced_token: None,
         graph_cache: None,
@@ -6137,6 +6171,18 @@ pub(super) fn check_kv_partial_layer_failure_during_commit_rolls_back_cleanly(
     .map_err(E2eConformanceError::from)?;
     let _ = provider.release_tensor(&pending_v);
 
+    let active_owned_by_cache = |runtime: &Runtime| {
+        runtime
+            .memory()
+            .allocations()
+            .filter(|allocation| {
+                allocation.state == MemoryAllocationState::Active
+                    && allocation.request.owner == MemoryAllocationOwner::Session(cache.to_string())
+            })
+            .count()
+    };
+    let allocations_before_failed_commit = active_owned_by_cache(&runtime);
+
     match engine.commit_generation_step(&mut runtime, &request, &generated, 2, &decode_step) {
         Err(InferenceApiError::KvCacheUnavailable { .. }) => {}
         Err(error) => {
@@ -6149,6 +6195,15 @@ pub(super) fn check_kv_partial_layer_failure_during_commit_rolls_back_cleanly(
                 reason: "commit succeeded despite a missing pending resource for one layer".into(),
             });
         }
+    }
+
+    let allocations_after_failed_commit = active_owned_by_cache(&runtime);
+    if allocations_after_failed_commit != allocations_before_failed_commit {
+        return Err(E2eConformanceError::MemoryValidationFailed {
+            reason: format!(
+                "a failed KV commit leaked an active allocation: before {allocations_before_failed_commit}, after {allocations_after_failed_commit}"
+            ),
+        });
     }
 
     let committed_after_failed_commit = runtime.kv_cache(&cache)?.layer_resources.clone();
@@ -6321,6 +6376,12 @@ pub(super) fn check_kv_stale_pending_state_does_not_survive_a_failed_retry(
     {
         return Err(E2eConformanceError::GenerationFailed {
             reason: "retry with an unregistered provider unexpectedly succeeded".into(),
+        });
+    }
+
+    if runtime.kv_caches().caches().next().is_some() {
+        return Err(E2eConformanceError::GenerationFailed {
+            reason: "failed prefill retry left an abandoned KV cache".into(),
         });
     }
 
@@ -6702,6 +6763,10 @@ pub(super) struct ReplayingExecutor {
     /// Test hooks.
     pub(super) fail_capture: AtomicBool,
     pub(super) invalidate_next_replay: AtomicBool,
+    /// Refuses to begin a capture for lack of memory, as a Provider that
+    /// cannot reserve the memory a capture needs.
+    pub(super) refuse_capture_memory: AtomicBool,
+    pub(super) capture_attempts: AtomicU64,
     /// Selects greedy tokens "on the Device" (`select_greedy_column`).
     pub(super) select_greedy: AtomicBool,
     pub(super) greedy_selections: AtomicU64,
@@ -6737,6 +6802,8 @@ impl ReplayingExecutor {
             state: Mutex::new(ReplayingState::default()),
             fail_capture: AtomicBool::new(false),
             invalidate_next_replay: AtomicBool::new(false),
+            refuse_capture_memory: AtomicBool::new(false),
+            capture_attempts: AtomicU64::new(0),
             select_greedy: AtomicBool::new(false),
             greedy_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
@@ -6945,6 +7012,16 @@ impl ProviderExecutionApi for ReplayingExecutor {
         &self,
         request: &StepCaptureRequest,
     ) -> Result<(), ProviderExecutionError> {
+        self.capture_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.refuse_capture_memory.load(Ordering::SeqCst) {
+            return Err(ProviderExecutionError::new(
+                ProviderExecutionErrorCode::OutOfMemory,
+                ProviderExecutionPhase::Submit,
+                ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+                None,
+                "the memory a capture needs could not be reserved",
+            ));
+        }
         let mut state = self.state.lock().unwrap();
         if state.recording.is_some() {
             return Err(Self::failure("a capture is already in progress"));
@@ -7176,4 +7253,580 @@ pub(super) fn run_replaying_decode_on(
             .unwrap();
     }
     (steps, executor, runtime)
+}
+
+/// Several requests on one engine and one [`ReplayingExecutor`] Runtime,
+/// for the captures' lifecycle (`capture-and-replay-cuda-graphs` 3.3).
+pub(super) struct ReplayingLifecycle {
+    pub(super) runtime: Runtime,
+    pub(super) fixture: E2eFixture,
+    pub(super) instance: ModelInstanceId,
+    pub(super) engine: E2eRuntimeModelExecutionEngine,
+    pub(super) executor: Arc<ReplayingExecutor>,
+}
+
+/// One request of a [`ReplayingLifecycle`]: its decode steps so far.
+pub(super) struct ReplayingRequest {
+    pub(super) request: GenerationRequest,
+    plans: FirstNativePreparedPlans,
+    generated: Vec<TokenId>,
+    /// Each step's logits bits, the prefill's first.
+    pub(super) steps: Vec<Vec<u32>>,
+}
+
+impl ReplayingLifecycle {
+    pub(super) fn new() -> Self {
+        let fixture = e2e_fixture().expect("fixture builds");
+        let executor = Arc::new(ReplayingExecutor::new());
+        let provider = Arc::new(ReplayingProvider {
+            inner: ReferenceCpuProvider::new(),
+            executor: executor.clone(),
+        });
+        let mut runtime =
+            build_runtime_with_model_execution_engine_and_provider(&fixture, provider).unwrap();
+        let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+        let engine = new_kv_lifecycle_engine(&fixture);
+        engine.step_replay.set_enabled(true);
+        Self {
+            runtime,
+            fixture,
+            instance,
+            engine,
+            executor,
+        }
+    }
+
+    /// A request over the prompt `[1, 2]`, prefilled and committed.
+    pub(super) fn start(
+        &mut self,
+        id: &str,
+        session: Option<InferenceSessionId>,
+    ) -> ReplayingRequest {
+        let tokenized = tokenize_prompt_input(
+            &self.fixture.tokenizer,
+            TokenizationRequest::new(PromptInput::TokenIds(vec![1, 2])),
+            None,
+        )
+        .unwrap();
+        let request = prepare_generation(
+            &self.runtime,
+            build_generation_request(
+                GenerationRequestId::new(id).unwrap(),
+                session,
+                GenerationModelReference::ModelInstance(self.instance.clone()),
+                generation_tokenizer_reference(&self.fixture),
+                tokenized,
+                16,
+                GenerationParameters::greedy(),
+                StopConditions::default(),
+                StreamingMode::Disabled,
+            ),
+        )
+        .unwrap();
+        let mut plans = first_native_plans_for_prompt(
+            &self.runtime,
+            &self.fixture,
+            &self.instance,
+            request.input_token_ids.len() as u64,
+        )
+        .unwrap();
+        let prefill = self
+            .engine
+            .execute_generation_step(&mut self.runtime, &request, &[], Some(&mut plans.prefill))
+            .unwrap();
+        self.engine
+            .commit_generation_step(&mut self.runtime, &request, &[], 1, &prefill)
+            .unwrap();
+        let bits = prefill.logits.iter().map(|value| value.to_bits()).collect();
+        ReplayingRequest {
+            request,
+            plans,
+            generated: vec![1],
+            steps: vec![bits],
+        }
+    }
+
+    /// `count` more decode steps of `request`.
+    pub(super) fn decode(&mut self, request: &mut ReplayingRequest, count: usize) {
+        for _ in 0..count {
+            let index = request.generated.len();
+            let step = self
+                .engine
+                .execute_generation_step(
+                    &mut self.runtime,
+                    &request.request,
+                    &request.generated,
+                    Some(&mut request.plans.decode),
+                )
+                .unwrap();
+            request
+                .steps
+                .push(step.logits.iter().map(|value| value.to_bits()).collect());
+            let token = (index % 3 + 1) as TokenId;
+            self.engine
+                .commit_generation_step(
+                    &mut self.runtime,
+                    &request.request,
+                    &request.generated,
+                    token,
+                    &step,
+                )
+                .unwrap();
+            request.generated.push(token);
+        }
+    }
+
+    /// One more decode step of `request`, run but never committed: what a
+    /// request cancelled mid-decode leaves behind. Returns the step's error.
+    pub(super) fn decode_uncommitted(
+        &mut self,
+        request: &mut ReplayingRequest,
+    ) -> Result<(), InferenceApiError> {
+        self.engine
+            .execute_generation_step(
+                &mut self.runtime,
+                &request.request,
+                &request.generated,
+                Some(&mut request.plans.decode),
+            )
+            .map(|_| ())
+    }
+
+    /// The prefill of a new request over the prompt `[1, 2]`, run but never
+    /// committed. Returns the request with the step's outcome.
+    pub(super) fn prefill_uncommitted(
+        &mut self,
+        id: &str,
+        session: Option<InferenceSessionId>,
+    ) -> (GenerationRequest, Result<(), InferenceApiError>) {
+        let tokenized = tokenize_prompt_input(
+            &self.fixture.tokenizer,
+            TokenizationRequest::new(PromptInput::TokenIds(vec![1, 2])),
+            None,
+        )
+        .unwrap();
+        let request = prepare_generation(
+            &self.runtime,
+            build_generation_request(
+                GenerationRequestId::new(id).unwrap(),
+                session,
+                GenerationModelReference::ModelInstance(self.instance.clone()),
+                generation_tokenizer_reference(&self.fixture),
+                tokenized,
+                16,
+                GenerationParameters::greedy(),
+                StopConditions::default(),
+                StreamingMode::Disabled,
+            ),
+        )
+        .unwrap();
+        let mut plans = first_native_plans_for_prompt(
+            &self.runtime,
+            &self.fixture,
+            &self.instance,
+            request.input_token_ids.len() as u64,
+        )
+        .unwrap();
+        let outcome = self
+            .engine
+            .execute_generation_step(&mut self.runtime, &request, &[], Some(&mut plans.prefill))
+            .map(|_| ());
+        (request, outcome)
+    }
+
+    /// Makes the next decode step of any request fail: the weight of its
+    /// second layer's MLP is released from the Provider.
+    pub(super) fn break_a_decode_weight(&mut self) {
+        let weight = self
+            .runtime
+            .model_instances()
+            .instance(&self.instance)
+            .unwrap()
+            .definition()
+            .resource_bindings
+            .weights["layers.0.mlp.down_proj"]
+            .clone();
+        let provider = resolve_kernel_execution_provider(
+            &self.runtime,
+            &ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+        )
+        .unwrap();
+        assert!(provider.release_tensor(&weight).unwrap());
+    }
+}
+
+/// Loads the copy-history probe Component (the plain or the windowed one) over
+/// a fixture whose attention reads the committed history. Returns the model
+/// with its prefill buckets disabled, and the token-embedding and LM-head
+/// tensors its logits are checked against.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn copy_history_probe_model(
+    windowed: bool,
+) -> (ProductionLoadedModel, Vec<f32>, Vec<f32>) {
+    let bytes: &[u8] = if windowed {
+        include_bytes!("../../fixtures/components/windowed-kv-history-probe.component.wasm")
+    } else {
+        include_bytes!("../../fixtures/components/kv-history-generation-probe.component.wasm")
+    };
+    let digest = ComponentDigest::sha256(bytes);
+    let manifest =
+        include_str!("../../fixtures/components/qwen-1.14.0-template.magnetar-component.yaml")
+            .replace(
+                "sha256:321b42b83773544e1ba553cc7196d3d742cd9ef1e2af3f04da72b66e402a730f",
+                &digest.value,
+            )
+            .replace("magnetar.qwen.real", "magnetar.history.generation-probe")
+            .replace("1.14.0", if windowed { "1.17.0" } else { "1.16.0" });
+    register_inference_component_artifact(
+        bytes.to_vec(),
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    )
+    .unwrap();
+
+    let (mut fixture, mut payload) = production_shaped_canonical_fixture();
+    let template = fixture.manifest.tensors[0].clone();
+    let mut offset = fixture
+        .manifest
+        .tensors
+        .iter()
+        .filter_map(|tensor| tensor.offset_bytes.zip(tensor.size_bytes))
+        .map(|(start, length)| start + length)
+        .max()
+        .unwrap_or(0);
+    for (name, shape) in [
+        ("probe.q", vec![4, 8]),
+        ("probe.a_key", vec![4, 4]),
+        ("probe.b_key", vec![4, 4]),
+        ("probe.a_value", vec![4, 4]),
+        ("probe.b_value", vec![4, 4]),
+        ("probe.shift_key", vec![4, 2]),
+        ("probe.shift_value", vec![4, 2]),
+        ("probe.lambda", vec![4, 2]),
+        ("probe.q_norm", vec![2]),
+        ("probe.k_norm", vec![2]),
+        ("probe.scaler", vec![4]),
+    ] {
+        let count = shape.iter().product::<u64>() as usize;
+        let values: Vec<f32> = (0..count)
+            .map(|index| {
+                if name.ends_with("_norm") {
+                    1.0
+                } else {
+                    ((index * 3 % 11) as f32 - 5.0) * 0.02
+                }
+            })
+            .collect();
+        let bytes: Vec<_> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let mut tensor = template.clone();
+        tensor.name = name.into();
+        tensor.shape = shape;
+        tensor.offset_bytes = Some(offset);
+        tensor.size_bytes = Some(bytes.len() as u64);
+        tensor.digest = Some(ModelDigest::sha256(&bytes));
+        offset += bytes.len() as u64;
+        fixture.manifest.tensors.push(tensor);
+        payload.bytes_by_name.insert(name.into(), bytes);
+    }
+    let floats = |name: &str| {
+        let (chunks, remainder) = payload.bytes_by_name[name].as_chunks::<4>();
+        assert!(remainder.is_empty());
+        chunks
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .collect::<Vec<_>>()
+    };
+    let embedding = floats("token_embedding");
+    let head = floats("lm_head");
+    let trust = ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone());
+    let mut model = ProductionLoadedModel::load_with_component(
+        fixture,
+        &payload,
+        trust,
+        Arc::new(ReferenceCpuProvider::new()),
+        Some(digest),
+    )
+    .unwrap();
+    model.set_prefill_buckets(Vec::new());
+    (model, embedding, head)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_pinned_host_quota_reaches_the_provider_before_it_pins_and_a_bad_one_never_does() {
+    // govern-provider-tuning-and-host-memory, tasks 2.3 and 2.5: the Runtime's
+    // quota is handed over through the production call point, and a quota the
+    // policy refuses is refused before the Provider sees any of it.
+    use crate::tests::{TestProvider, TestProviderExecutionApi};
+    use crate::tuning_policy::MIN_DEVICE_SHARE_BYTES as PAGE;
+
+    let execution = Arc::new(TestProviderExecutionApi::new());
+    let as_dyn: Arc<dyn ProviderExecutionApi> = execution.clone();
+    let mut provider = TestProvider::new("cuda");
+    provider.execution_api = Some(as_dyn);
+    let config = |shares: &[(&str, u64)]| {
+        let mut config = RuntimeConfig {
+            memory: MemoryManagerConfig {
+                max_pinned_host_bytes: 2 * PAGE,
+                ..MemoryManagerConfig::default()
+            },
+            ..RuntimeConfig::default()
+        };
+        for (device, bytes) in shares {
+            config
+                .tuning
+                .host_memory
+                .device_shares
+                .insert(DeviceId::new(*device), *bytes);
+        }
+        config
+    };
+
+    let runtime = Runtime::builder().config(config(&[])).build().unwrap();
+    super::production::apply_production_host_memory_quota(&runtime, &provider).unwrap();
+    let handed = execution.host_quota.lock().unwrap().clone();
+    assert_eq!(
+        handed.expect("the quota is handed over").bound(),
+        Some(2 * PAGE)
+    );
+
+    // A share for a Device the Provider does not expose is refused at load,
+    // and the Provider receives no quota at all.
+    let fresh = Arc::new(TestProviderExecutionApi::new());
+    let fresh_dyn: Arc<dyn ProviderExecutionApi> = fresh.clone();
+    provider.execution_api = Some(fresh_dyn);
+    let runtime = Runtime::builder()
+        .config(config(&[("gpu7", PAGE)]))
+        .build()
+        .unwrap();
+    let error =
+        super::production::apply_production_host_memory_quota(&runtime, &provider).unwrap_err();
+    assert!(error.to_string().contains("gpu7"));
+    assert!(fresh.host_quota.lock().unwrap().is_none());
+
+    // A Provider with no execution API pins nothing and is unaffected.
+    provider.execution_api = None;
+    let runtime = Runtime::builder().config(config(&[])).build().unwrap();
+    super::production::apply_production_host_memory_quota(&runtime, &provider).unwrap();
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_provider_minimum_share_and_the_declared_node_share_shape_the_production_quota() {
+    // govern-provider-tuning-and-host-memory, tasks 2.2 and 1: the floor a
+    // share must reach is the Provider's signal (one page by default), and a
+    // declared node share derives the bound from the host, not from the
+    // container's `max_pinned_host_bytes`. A bad share is refused before the
+    // Provider receives any quota.
+    use crate::tests::{TestProvider, TestProviderExecutionApi};
+    use crate::tuning_policy::{MIN_DEVICE_SHARE_BYTES as PAGE, SystemHostMemoryFiles};
+    use magnetar_core::{DeviceDescriptor, DeviceId, DeviceMetadata, DeviceType};
+    use magnetar_provider_api::{HostMemoryQuota, ProviderExecutionApi};
+    // One page written as a literal, so that a changed default is caught.
+    const ONE_PAGE: u64 = 4096;
+    assert_eq!(PAGE, ONE_PAGE);
+
+    // Returns the outcome of the hand-off and the quota the Provider received.
+    let hand_off = |min_share: Option<u64>,
+                    device_shares: &[(&str, u64)],
+                    node_share: Option<u32>|
+     -> (Result<(), InferenceApiError>, Option<HostMemoryQuota>) {
+        let mut execution = TestProviderExecutionApi::new();
+        execution.min_device_share = min_share;
+        let execution = Arc::new(execution);
+        let as_dyn: Arc<dyn ProviderExecutionApi> = execution.clone();
+        let mut provider = TestProvider::new("cuda");
+        provider
+            .devices
+            .push(Arc::new(DeviceDescriptor::new(DeviceMetadata::new(
+                DeviceId::new("gpu0"),
+                "GPU",
+                DeviceType::Gpu,
+                "test",
+            ))));
+        provider.execution_api = Some(as_dyn);
+        let mut config = RuntimeConfig {
+            memory: MemoryManagerConfig {
+                max_pinned_host_bytes: 2 * PAGE,
+                ..MemoryManagerConfig::default()
+            },
+            ..RuntimeConfig::default()
+        };
+        config.tuning.host_memory.node_share_percent = node_share;
+        for (device, bytes) in device_shares {
+            config
+                .tuning
+                .host_memory
+                .device_shares
+                .insert(DeviceId::new(*device), *bytes);
+        }
+        let runtime = Runtime::builder().config(config).build().unwrap();
+        let result = super::production::apply_production_host_memory_quota(&runtime, &provider);
+        let handed = execution.host_quota.lock().unwrap().clone();
+        (result, handed)
+    };
+
+    // A Provider signalling a floor of two pages refuses a one-page share,
+    // naming the Device and the floor it signalled.
+    let (result, handed) = hand_off(Some(2 * ONE_PAGE), &[("gpu0", ONE_PAGE)], None);
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("gpu0") && message.contains(&(2 * ONE_PAGE).to_string()));
+    assert!(handed.is_none());
+
+    // A Provider signalling a half-page floor accepts a half-page share, which
+    // the one-page default would refuse.
+    let (result, handed) = hand_off(Some(ONE_PAGE / 2), &[("gpu0", ONE_PAGE / 2)], None);
+    result.unwrap();
+    assert_eq!(
+        handed.unwrap().share(&DeviceId::new("gpu0")),
+        Some(ONE_PAGE / 2)
+    );
+    let (result, handed) = hand_off(None, &[("gpu0", ONE_PAGE / 2)], None);
+    assert!(result.is_err() && handed.is_none());
+
+    // A declared node share of zero is refused before the Provider sees a quota.
+    let (result, handed) = hand_off(None, &[], Some(0));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("between 1 and 100")
+    );
+    assert!(handed.is_none());
+
+    // A declared node share derives the bound from the host files, and the
+    // quota handed over carries that bound rather than `max_pinned_host_bytes`.
+    let mut declared = RuntimeConfig::default();
+    declared.tuning.host_memory.node_share_percent = Some(100);
+    let derived = declared
+        .tuning
+        .node_pinned_bound(&SystemHostMemoryFiles)
+        .unwrap()
+        .unwrap_or(0);
+    let (result, handed) = hand_off(None, &[], Some(100));
+    result.unwrap();
+    assert_eq!(
+        handed.unwrap().bound(),
+        if derived == 0 { None } else { Some(derived) }
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn declared_tuning_values_are_resolved_at_load_and_a_refused_one_stops_it() {
+    // govern-provider-tuning-and-host-memory, task 3.4 (design P8): the values a Provider
+    // declares are resolved at load, the configuration before the environment and the default,
+    // and a value the resolution refuses stops the load before the Provider gets any of them.
+    use crate::tests::{TestProvider, TestProviderExecutionApi};
+    use magnetar_provider_api::{
+        ProviderTuningDeclaration, ProviderTuningKind, ProviderTuningSource, ProviderTuningValue,
+    };
+
+    let ring = ProviderTuningDeclaration {
+        name: "expert_ring",
+        // Unset in every test process: the environment never decides here.
+        environment: Some("MAGNETAR_TEST_TUNING_RING_NEVER_SET"),
+        kind: ProviderTuningKind::Count {
+            unit: "buffers",
+            min: 16,
+            max: 4096,
+        },
+        default: Some(ProviderTuningValue::Integer(64)),
+    };
+    let provider_declaring = |declarations: Vec<ProviderTuningDeclaration>| {
+        let mut fake = TestProviderExecutionApi::new();
+        fake.tuning_declarations = declarations;
+        let execution = Arc::new(fake);
+        let as_dyn: Arc<dyn ProviderExecutionApi> = execution.clone();
+        let mut provider = TestProvider::new("cuda");
+        provider.execution_api = Some(as_dyn);
+        (provider, execution)
+    };
+    let runtime_with = |values: &[(&str, ProviderTuningValue)]| {
+        let mut config = RuntimeConfig::default();
+        if !values.is_empty() {
+            config.tuning.provider_values.insert(
+                "cuda".to_owned(),
+                values
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                    .collect(),
+            );
+        }
+        Runtime::builder().config(config).build().unwrap()
+    };
+
+    // Nothing configured: the default, with its source.
+    let (provider, execution) = provider_declaring(vec![ring.clone()]);
+    super::production::apply_production_tuning(&runtime_with(&[]), &provider).unwrap();
+    let tuning = execution
+        .tuning
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("handed over");
+    assert_eq!(tuning.integer("expert_ring"), Some(64));
+    assert_eq!(
+        tuning.source("expert_ring"),
+        Some(ProviderTuningSource::Default)
+    );
+
+    // A configured value comes first.
+    let (provider, execution) = provider_declaring(vec![ring.clone()]);
+    let runtime = runtime_with(&[("expert_ring", ProviderTuningValue::Integer(128))]);
+    super::production::apply_production_tuning(&runtime, &provider).unwrap();
+    let tuning = execution
+        .tuning
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("handed over");
+    assert_eq!(tuning.integer("expert_ring"), Some(128));
+    assert_eq!(
+        tuning.source("expert_ring"),
+        Some(ProviderTuningSource::Configuration)
+    );
+
+    // Out of its bounds, or a name the Provider does not declare: refused, naming the value and
+    // its source, and the Provider gets nothing.
+    for (values, expected) in [
+        (
+            vec![("expert_ring", ProviderTuningValue::Integer(8))],
+            "tuning value 'expert_ring' of provider 'cuda' from configuration: '8' is outside 16 \
+             to 4096 buffers",
+        ),
+        (
+            vec![("expert_rings", ProviderTuningValue::Integer(64))],
+            "tuning value 'expert_rings' of provider 'cuda' from configuration: '64' is not a \
+             value this Provider declares",
+        ),
+    ] {
+        let (provider, execution) = provider_declaring(vec![ring.clone()]);
+        let error = super::production::apply_production_tuning(&runtime_with(&values), &provider)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            InferenceApiError::ModelLoadingFailed {
+                reason: expected.to_owned()
+            }
+        );
+        assert!(execution.tuning.lock().unwrap().is_none());
+    }
+
+    // A Provider that declares nothing, with nothing configured for it, is not called.
+    let (provider, execution) = provider_declaring(Vec::new());
+    super::production::apply_production_tuning(&runtime_with(&[]), &provider).unwrap();
+    assert!(execution.tuning.lock().unwrap().is_none());
+
+    // A value configured for a Provider with no execution API is refused.
+    let provider = TestProvider::new("cuda");
+    let error = super::production::apply_production_tuning(
+        &runtime_with(&[("expert_ring", ProviderTuningValue::Integer(64))]),
+        &provider,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no execution API"), "{error}");
 }

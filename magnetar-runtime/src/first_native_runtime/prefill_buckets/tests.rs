@@ -85,11 +85,52 @@ fn run(
     run_with(prompt, buckets, true, decode_steps)
 }
 
+/// `graph` with `cap * tanh(x / cap)` applied to its LM head's output,
+/// which becomes `"logits"` (a logit softcap, as layered models declare).
+fn append_logit_softcap(graph: &mut ExecutionGraph, cap: f64) {
+    let logits = TensorEdgeId::new("logits");
+    let raw = TensorEdgeId::new("edge.lm_head_raw");
+    let softcap = ExecutionNodeId::new("logit_softcap");
+    let mut edge = graph.edges.remove(&logits).unwrap();
+    let head = edge.producer.clone().unwrap();
+    edge.id = raw.clone();
+    edge.consumers = BTreeSet::from([softcap.clone()]);
+    let mut capped =
+        TensorEdge::new(logits.clone(), edge.descriptor.clone()).with_producer(softcap.clone());
+    capped.consumers = BTreeSet::new();
+    graph.edges.insert(raw.clone(), edge);
+    graph.edges.insert(logits.clone(), capped);
+    graph.nodes.get_mut(&head).unwrap().outputs = vec![raw.clone()];
+    graph.nodes.insert(
+        softcap.clone(),
+        ExecutionNode::new(
+            softcap,
+            OperatorId::magnetar("activation", 1, OperatorFamily::Activation),
+        )
+        .with_input(raw)
+        .with_output(logits)
+        .with_attribute("kind", OperatorAttributeValue::String("softcap".into()))
+        .with_attribute("cap", OperatorAttributeValue::Float(cap)),
+    );
+}
+
 /// [`run`]; without `gather`, a bucket's graph keeps every row's logits.
 fn run_with(
     prompt: &[TokenId],
     buckets: Option<Vec<u64>>,
     gather: bool,
+    decode_steps: usize,
+) -> (Vec<Vec<f32>>, Vec<Option<u64>>) {
+    run_capped(prompt, buckets, gather, None, decode_steps)
+}
+
+/// [`run_with`]; with `softcap`, the bucket's graphs cap their logits
+/// ([`append_logit_softcap`]).
+fn run_capped(
+    prompt: &[TokenId],
+    buckets: Option<Vec<u64>>,
+    gather: bool,
+    softcap: Option<f64>,
     decode_steps: usize,
 ) -> (Vec<Vec<f32>>, Vec<Option<u64>>) {
     let fixture = e2e_fixture().expect("fixture builds");
@@ -123,13 +164,20 @@ fn run_with(
             let cache = ComponentGraphCache::default();
             cache.set_prefill_buckets(buckets);
             let length = cache.prefill_graph_length(prompt_tokens);
-            let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
+            let mut graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
+            if let Some(cap) = softcap {
+                append_logit_softcap(&mut graphs.prefill, cap);
+                append_logit_softcap(&mut graphs.decode, cap);
+                graphs.prefill_node_count += 1;
+                graphs.decode_node_count += 1;
+            }
             let graphs = Arc::new(if gather {
                 cache.prepare(&runtime, graphs, length)
             } else {
                 CachedGraphs::new(graphs)
             });
-            assert_eq!(graphs.logits_row, gather && cache.is_prefill_bucket(length));
+            // Every prefill graph takes the gather, a bucket's or not.
+            assert_eq!(graphs.logits_row, gather);
             let plans = graphs
                 .prepared_plans(
                     &runtime,
@@ -221,6 +269,60 @@ fn a_bucketed_prefill_matches_the_exact_length_prefill() {
     }
 }
 
+/// `select-logits-row-through-elementwise-ops`: the gather reaches an LM
+/// head behind a logit softcap, and only that one row is computed.
+#[test]
+fn the_logits_row_gather_reaches_the_head_behind_a_softcap() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut prefill = first_native_component_graphs_for_prompt(&fixture, 8)
+        .unwrap()
+        .prefill;
+    append_logit_softcap(&mut prefill, 2.0);
+    let gathered = insert_logits_row_gather(&prefill).expect("the softcap is row-wise");
+    let raw = &gathered.edges[&TensorEdgeId::new("edge.lm_head_raw")];
+    assert_eq!(raw.descriptor.shape.dimensions, vec![1, E2E_FIXTURE_VOCAB]);
+    let logits = &gathered.edges[&TensorEdgeId::new("logits")];
+    assert_eq!(
+        logits.descriptor.shape.dimensions,
+        vec![1, E2E_FIXTURE_VOCAB]
+    );
+    let head = &gathered.nodes[raw.producer.as_ref().unwrap()];
+    assert_eq!(head.inputs[0].as_str(), LOGITS_ROW_HIDDEN);
+    first_native_graph_execution_order(&gathered).expect("the rewritten graph is acyclic");
+    // Another reader of the head's output keeps every row: no gather.
+    let mut shared = prefill.clone();
+    shared
+        .edges
+        .get_mut(&TensorEdgeId::new("edge.lm_head_raw"))
+        .unwrap()
+        .consumers
+        .insert(ExecutionNodeId::new("another_reader"));
+    assert!(insert_logits_row_gather(&shared).is_none());
+}
+
+/// A softcapped bucket graph's logits, gathered or not, are the plain
+/// graph's logits capped, prefill and decode alike.
+#[test]
+fn a_softcapped_bucketed_prefill_matches_its_capped_plain_logits() {
+    let cap = 2.0;
+    let prompt = [3, 9, 4];
+    let (plain, _) = run_capped(&prompt, Some(vec![8]), true, None, 3);
+    for gather in [true, false] {
+        let (capped, _) = run_capped(&prompt, Some(vec![8]), gather, Some(cap), 3);
+        assert_eq!(capped.len(), plain.len());
+        for (step, (capped, plain)) in capped.iter().zip(&plain).enumerate() {
+            assert_eq!(capped.len(), plain.len());
+            for (capped, plain) in capped.iter().zip(plain) {
+                let expected = (cap as f32) * (plain / cap as f32).tanh();
+                assert!(
+                    (capped - expected).abs() <= 1e-5,
+                    "gather {gather}, step {step}: {capped} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
 /// A prompt longer than the largest bucket runs at its exact length.
 #[test]
 fn a_prompt_above_the_largest_bucket_runs_at_its_exact_length() {
@@ -303,7 +405,8 @@ impl ReplayHarness {
             build_runtime_with_model_execution_engine_and_provider(&fixture, provider).unwrap();
         let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
         let mut engine = new_kv_lifecycle_engine(&fixture);
-        // Decode steps run per node: only prefills are captured here.
+        // Decode steps run per node: only prefills are captured here
+        // (see `with_decode_replay`).
         engine.step_replay.set_enabled(false);
         let cache = ComponentGraphCache::default();
         cache.set_prefill_buckets(vec![8, 16]);
@@ -392,6 +495,22 @@ impl ReplayHarness {
             .release_request_state(&mut self.runtime, &request)
             .unwrap();
         steps
+    }
+
+    /// [`Self::new`] with decode steps captured and replayed too.
+    fn with_decode_replay() -> Self {
+        let harness = Self::new();
+        harness.engine.step_replay.set_enabled(true);
+        harness
+    }
+
+    /// The resources the pool's decode namespaces hold.
+    fn decode_namespace_resources(&self) -> usize {
+        self.runtime
+            .memory()
+            .tensor_residencies()
+            .filter(|residency| residency.tensor.as_str().starts_with("decode"))
+            .count()
     }
 
     fn captured_and_replayed(&self) -> (u64, u64) {
@@ -576,4 +695,113 @@ fn closing_a_session_keeps_the_pooled_stores_admitted() {
     assert_eq!(generate(&mut model), first);
     assert_eq!(allocation(&model), held);
     assert!(model.runtime.memory().is_live_allocation(held));
+}
+
+/// `reuse-decode-captures-across-requests`: the decode step of a pooled
+/// store set is captured once for every request the set serves. The first
+/// request runs its first decode step per node and captures its second;
+/// the second request's first step, one position earlier, captures again;
+/// every later step of every request replays, each request getting its own
+/// prompt's results.
+#[test]
+fn pooled_decode_steps_are_recorded_once_for_their_store_set() {
+    let decode_steps = 4;
+    let prompt: &[TokenId] = &[3, 9, 4];
+    let (expected, _) = run(prompt, None, decode_steps);
+    let mut harness = ReplayHarness::with_decode_replay();
+    let mut counts = Vec::new();
+    for index in 0..4 {
+        let steps = harness.generate(&format!("request-{index}"), prompt, decode_steps);
+        assert_close(&steps, &expected, &format!("request {index}"));
+        counts.push(harness.captured_and_replayed());
+    }
+    // (captures, replays): the first request captures its second decode
+    // step and replays two; the second captures its prefill and its first
+    // decode step and replays three; later ones replay all five steps.
+    assert_eq!(counts, vec![(1, 2), (3, 5), (3, 10), (3, 15)]);
+    assert_eq!(harness.engine.step_replay.pooled_decode_recordings(), 1);
+    // Everything a recording writes belongs to the set: its decode
+    // namespace, the prefill bucket's, or its stores.
+    let state = harness.executor.state.lock().unwrap();
+    let written: BTreeSet<String> = state
+        .captures
+        .values()
+        .flat_map(|capture| &capture.invocations)
+        .flat_map(|(_, _, invocation)| &invocation.outputs)
+        .map(|output| output.resource.id.as_str().to_string())
+        .collect();
+    assert!(written.iter().any(|id| id.starts_with("decode")));
+    for id in &written {
+        assert!(
+            id.starts_with("decode") || id.starts_with("prefill8.") || id.starts_with("kv.pool"),
+            "a recording writes '{id}'"
+        );
+    }
+}
+
+/// A pooled set's recorded decode step replays at later positions (a
+/// longer prompt) and is captured again at an earlier one (a shorter
+/// prompt), with every request's own results.
+#[test]
+fn a_shorter_prompt_captures_its_store_set_decode_step_again() {
+    let decode_steps = 4;
+    let prompts: [&[TokenId]; 3] = [&[5, 2, 7, 7, 1], &[3, 9, 4], &[8, 1, 3, 2, 2, 5]];
+    let mut harness = ReplayHarness::with_decode_replay();
+    let mut counts = Vec::new();
+    for (index, prompt) in prompts.iter().enumerate() {
+        let steps = harness.generate(&format!("request-{index}"), prompt, decode_steps);
+        assert_close(
+            &steps,
+            &run(prompt, None, decode_steps).0,
+            &format!("prompt {prompt:?}"),
+        );
+        counts.push(harness.captured_and_replayed());
+    }
+    // The 3-token prompt's first decode step (position 3) precedes the
+    // recorded one (position 6): captured again. The 6-token prompt's
+    // steps all follow it: replayed.
+    assert_eq!(counts, vec![(1, 2), (3, 5), (3, 10)]);
+}
+
+/// A failed decode capture declines the set's key: its requests run their
+/// steps as unpooled requests do, with correct results.
+#[test]
+fn a_failed_pooled_decode_capture_falls_back_to_the_request() {
+    let decode_steps = 3;
+    let prompt: &[TokenId] = &[3, 9, 4];
+    let (expected, _) = run(prompt, None, decode_steps);
+    let mut harness = ReplayHarness::with_decode_replay();
+    harness
+        .executor
+        .fail_capture
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for index in 0..3 {
+        let steps = harness.generate(&format!("declined-{index}"), prompt, decode_steps);
+        assert_close(&steps, &expected, &format!("request {index}"));
+    }
+    assert_eq!(harness.captured_and_replayed(), (0, 0));
+    assert_eq!(harness.engine.step_replay.pooled_decode_recordings(), 0);
+}
+
+/// A pooled set's decode namespace outlives its requests, and is released
+/// with its recording when the pool drops the set.
+#[test]
+fn dropping_a_store_set_releases_its_decode_recording_and_namespace() {
+    let mut harness = ReplayHarness::with_decode_replay();
+    harness.generate("first", &[3, 9, 4], 3);
+    assert!(
+        harness.decode_namespace_resources() > 0,
+        "kept past the request"
+    );
+    assert_eq!(harness.engine.step_replay.pooled_decode_recordings(), 1);
+    let dropped = harness.engine.kv_pool.drain_free();
+    assert!(!dropped.is_empty());
+    harness
+        .engine
+        .release_pooled_kv_sets(&mut harness.runtime, &dropped);
+    assert_eq!(harness.decode_namespace_resources(), 0);
+    assert_eq!(harness.engine.step_replay.pooled_decode_recordings(), 0);
+    // A new set starts its sequence again, with correct results.
+    let steps = harness.generate("again", &[3, 9, 4], 3);
+    assert_close(&steps, &run(&[3, 9, 4], None, 3).0, "after the set dropped");
 }

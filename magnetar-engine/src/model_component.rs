@@ -202,6 +202,9 @@ pub enum ModelComponentModelType {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PositionEncodingKind {
+    /// No positional embedding is applied to attention queries or keys.
+    /// Individual operators may still depend on position in other ways.
+    None,
     Learned,
     Rotary,
     Alibi,
@@ -284,12 +287,11 @@ impl ModelComponentArchitectureMetadata {
                 reason: "must divide attention head count".into(),
             });
         }
-        if self.hidden_size != self.attention_head_count * self.head_dimension {
-            return Err(ModelComponentError::ArchitectureMetadataInvalid {
-                field: "head dimension",
-                reason: "hidden size must equal attention heads times head dimension".into(),
-            });
-        }
+        // The hidden size need not equal `attention_head_count *
+        // head_dimension`: a checkpoint that declares its head width
+        // (Qwen3, Gemma 4, DeepSeek-V2's latent attention) projects the
+        // hidden state to its heads and back, and the query and output
+        // projections' expected shapes carry both widths.
         Ok(())
     }
 }
@@ -890,15 +892,25 @@ pub fn browser_feature_supported(
     }
 }
 
+const FORBIDDEN_BACKEND_OPERATOR_PREFIXES: &[&str] = &[
+    "cuda", "metal", "openvino", "qnn", "rocm", "hip", "tpu", "webgpu", "wgpu", "vulkan",
+    "directml",
+];
+
+fn has_forbidden_backend_prefix(name: &str) -> bool {
+    FORBIDDEN_BACKEND_OPERATOR_PREFIXES.iter().any(|prefix| {
+        name.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
+}
+
 fn validate_portable_operator(operator: &OperatorId) -> Result<(), ModelComponentError> {
     let namespace = operator.namespace();
     let name = operator.name();
     if namespace != crate::OPERATOR_NAMESPACE
         || name.contains('.')
-        || name.starts_with("cuda")
-        || name.starts_with("metal")
-        || name.starts_with("openvino")
-        || name.starts_with("qnn")
+        || has_forbidden_backend_prefix(name)
     {
         return Err(ModelComponentError::OperatorCatalogIncompatible);
     }
@@ -949,3 +961,6 @@ fn is_forbidden_authority(value: &str) -> bool {
             | "external-service"
     )
 }
+
+#[cfg(test)]
+mod tests;

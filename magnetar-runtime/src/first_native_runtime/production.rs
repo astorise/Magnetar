@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// The tokenization of a production generation's prompt
+/// (`encode-plain-text-prompts-with-special-tokens`). A plain-text prompt is
+/// encoded with the tokenizer's special tokens -- the beginning-of-sequence
+/// token of a model whose tokenizer declares one -- as `transformers`'
+/// `tokenizer(text)` and llama.cpp encode it. Chat messages are rendered by
+/// their template, which writes those tokens itself, so the rendered text
+/// is encoded as is; token ids are used as given.
+pub(crate) fn prompt_tokenization_request(prompt: PromptInput) -> TokenizationRequest {
+    let add_special_tokens = matches!(prompt, PromptInput::PlainText(_));
+    TokenizationRequest {
+        add_special_tokens,
+        ..TokenizationRequest::new(prompt)
+    }
+}
+
 /// The first real, minimal Qwen Model Component (task 11.4/11.5,
 /// `model-component-graph-contract`): a compiled `components/qwen`
 /// Component binary, built via `cargo build --target wasm32-unknown-unknown
@@ -25,7 +40,7 @@ pub(super) const QWEN_REAL_COMPONENT_NAME: &str = "magnetar.qwen.real";
 /// structurally, not just by convention.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) const QWEN_REAL_COMPONENT_DIGEST: &str =
-    "sha256:b09b2dcc852ef4f2010f6e98c8f156043679e2349155abb4ac54b16b56152d3a";
+    "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616";
 
 /// A Component artifact an embedder (e.g. `magnetar-cli`, the "deployment /
 /// CLI / Component source adapter" layer in this task's own design) has
@@ -193,88 +208,367 @@ pub(super) fn resolve_qwen_component_from_lookup(
 pub(super) fn weight_shapes_for_architecture_config(
     config: &ModelArchitectureConfig,
 ) -> BTreeMap<String, Vec<u64>> {
-    let q_dim = config.num_attention_heads as u64 * config.head_dim;
-    let kv_dim = config.num_key_value_heads as u64 * config.head_dim;
     let mut shapes = BTreeMap::new();
     shapes.insert(
         "token_embedding".to_string(),
         vec![config.vocab_size, config.hidden_size],
     );
-    shapes.insert("final_norm".to_string(), vec![config.hidden_size]);
+    // With residual streams (`support-qwen38-flash-next`) the final mix of
+    // the streams replaces the final norm.
+    let hyper = config.decoder_extensions.hyper_connections;
+    match hyper {
+        None => {
+            shapes.insert("final_norm".to_string(), vec![config.hidden_size]);
+        }
+        Some(connections) => insert_hyper_shapes(
+            &mut shapes,
+            "final_hyper",
+            config.hidden_size,
+            connections,
+            false,
+        ),
+    }
     shapes.insert(
         "lm_head".to_string(),
         vec![config.hidden_size, config.vocab_size],
     );
     for layer in 0..config.num_hidden_layers {
         let prefix = format!("layers.{layer}");
-        shapes.insert(format!("{prefix}.input_norm"), vec![config.hidden_size]);
-        shapes.insert(
-            format!("{prefix}.self_attn.q_proj"),
-            vec![config.hidden_size, q_dim],
-        );
+        // Each layer's own geometry when the layers differ
+        // (`per-layer-kv-geometry`): a layer reusing an earlier layer's K/V
+        // has no K/V projections, and one deriving V from K no V projection.
+        let spec = config
+            .layer_layout
+            .as_ref()
+            .and_then(|layout| layout.get(layer as usize));
+        let head_dim = spec.map_or(config.head_dim, |spec| spec.head_dim);
+        let kv_heads = spec.map_or(config.num_key_value_heads, |spec| spec.num_key_value_heads);
+        let intermediate_size =
+            spec.map_or(config.intermediate_size, |spec| spec.intermediate_size);
+        let own_kv = spec.is_none_or(|spec| spec.kv_source_layer.is_none());
+        let own_v = own_kv && spec.is_none_or(|spec| !spec.value_from_key);
+        let q_dim = config.num_attention_heads as u64 * head_dim;
+        let kv_dim = kv_heads as u64 * head_dim;
+        match hyper {
+            None => {
+                shapes.insert(format!("{prefix}.input_norm"), vec![config.hidden_size]);
+                shapes.insert(format!("{prefix}.post_attn_norm"), vec![config.hidden_size]);
+            }
+            // Each block reads its own mix of the streams and writes back
+            // to every stream.
+            Some(connections) => {
+                for block in ["attn_hyper", "mlp_hyper"] {
+                    insert_hyper_shapes(
+                        &mut shapes,
+                        &format!("{prefix}.{block}"),
+                        config.hidden_size,
+                        connections,
+                        true,
+                    );
+                }
+            }
+        }
+        // An n-gram embedding added before the layer's first block.
+        if let (Some(ngram), Some(connections)) =
+            (config.decoder_extensions.ngram_embeddings.as_ref(), hyper)
+            && ngram.layers.get(layer as usize).copied().unwrap_or(false)
+        {
+            insert_ngram_shapes(&mut shapes, &prefix, config, connections, layer);
+        }
+        // A gated-delta linear-attention layer (`support-qwen38-flash-next`):
+        // the mixer's projections in checkpoint `[out, in]` order.
+        if let Some(linear) = config
+            .linear_attention
+            .as_ref()
+            .filter(|linear| linear.is_linear(layer as usize))
+        {
+            let hidden = config.hidden_size;
+            let keys = u64::from(linear.key_heads) * linear.key_head_dim;
+            let value_heads = u64::from(linear.value_heads);
+            let values = value_heads * linear.value_head_dim;
+            let channels = 2 * keys + values;
+            for (name, shape) in [
+                ("in_qkv", vec![channels, hidden]),
+                ("in_z", vec![values, hidden]),
+                ("in_a", vec![value_heads, hidden]),
+                ("in_b", vec![value_heads, hidden]),
+                ("conv1d", vec![channels, u64::from(linear.conv_kernel)]),
+                ("a_log", vec![value_heads]),
+                ("dt_bias", vec![value_heads]),
+                ("norm", vec![linear.value_head_dim]),
+                ("out", vec![hidden, values]),
+            ] {
+                shapes.insert(format!("{prefix}.linear_attn.{name}"), shape);
+            }
+            insert_mlp_shapes(&mut shapes, &prefix, config, layer, intermediate_size);
+            continue;
+        }
+        if let Some(mla) = &config.latent_attention {
+            // `express-latent-attention-forms`: the split latent-attention
+            // projections replace q/k/v/o.
+            for (projection, shape) in
+                crate::qwen_model_component::latent_attention_projection_shapes(
+                    config.hidden_size,
+                    u64::from(config.num_attention_heads),
+                    mla,
+                )
+            {
+                shapes.insert(format!("{prefix}.{projection}"), shape);
+            }
+        } else {
+            insert_attention_projection_shapes(
+                &mut shapes,
+                &prefix,
+                config,
+                (q_dim, kv_dim),
+                (own_kv, own_v),
+            );
+            // Qwen3.5's gated attention: each head's query is followed by
+            // its gate, and both query and key are normalized per head.
+            if config.attention_output_gate {
+                shapes.insert(
+                    format!("{prefix}.self_attn.q_proj"),
+                    vec![config.hidden_size, 2 * q_dim],
+                );
+                shapes.insert(format!("{prefix}.self_attn.q_norm"), vec![head_dim]);
+                shapes.insert(format!("{prefix}.self_attn.k_norm"), vec![head_dim]);
+            }
+            // A token indexer reads the layer's input through one
+            // projection for its queries and one for its single key head
+            // (the loaders split the checkpoint's fused `index_qk_proj`).
+            if let Some(selection) = config.decoder_extensions.token_selection {
+                shapes.insert(
+                    format!("{prefix}.self_attn.index_q_proj"),
+                    vec![
+                        config.hidden_size,
+                        u64::from(selection.heads) * selection.head_dim,
+                    ],
+                );
+                shapes.insert(
+                    format!("{prefix}.self_attn.index_k_proj"),
+                    vec![
+                        config.hidden_size,
+                        u64::from(selection.key_heads) * selection.head_dim,
+                    ],
+                );
+                shapes.insert(
+                    format!("{prefix}.self_attn.index_q_norm"),
+                    vec![selection.head_dim],
+                );
+                shapes.insert(
+                    format!("{prefix}.self_attn.index_k_norm"),
+                    vec![selection.head_dim],
+                );
+            }
+        }
+        insert_mlp_shapes(&mut shapes, &prefix, config, layer, intermediate_size);
+    }
+    shapes
+}
+
+/// One gated residual's weights, in checkpoint `[out, in]` order: its
+/// norm over the streams, the low-rank input mixer and, for a block's
+/// (not the final mix's), the injection weights.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn insert_hyper_shapes(
+    shapes: &mut BTreeMap<String, Vec<u64>>,
+    prefix: &str,
+    hidden: u64,
+    connections: crate::HyperConnectionConfig,
+    inject: bool,
+) {
+    let streams = u64::from(connections.streams);
+    let width = streams * hidden;
+    let rank = u64::from(connections.lowrank);
+    shapes.insert(format!("{prefix}.norm"), vec![width]);
+    shapes.insert(format!("{prefix}.down"), vec![rank, width]);
+    shapes.insert(format!("{prefix}.up"), vec![width, rank]);
+    if inject {
+        shapes.insert(format!("{prefix}.inject"), vec![streams, width]);
+    }
+}
+
+/// A layer's n-gram embedding: the hashed table (the heads' vocabularies
+/// one after another, padded to the declared multiple), the projections of
+/// the embedding into the streams' gate and the value, the three norms and
+/// the depthwise convolution, in checkpoint `[out, in]` order.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn insert_ngram_shapes(
+    shapes: &mut BTreeMap<String, Vec<u64>>,
+    prefix: &str,
+    config: &ModelArchitectureConfig,
+    connections: crate::HyperConnectionConfig,
+    layer: u32,
+) {
+    let Some(ngram) = config.decoder_extensions.ngram_embeddings.as_ref() else {
+        return;
+    };
+    let hash = crate::operator_semantics::NgramEmbedding {
+        ngram_size: ngram.ngram_size as usize,
+        heads_per_ngram: ngram.heads_per_ngram as usize,
+        vocab_size: config.vocab_size,
+        vocab_base: ngram.vocabulary_base,
+        layer_index: ngram.layers[..layer as usize]
+            .iter()
+            .filter(|layer| **layer)
+            .count() as u64,
+        seed: ngram.seed,
+        eos_token_id: 0,
+        gathered_rows: false,
+    };
+    let heads = hash.heads() as u64;
+    let head_dim = ngram.embedding_dim / heads;
+    let rows = hash
+        .head_vocab_sizes()
+        .iter()
+        .sum::<u64>()
+        .next_multiple_of(u64::from(ngram.vocabulary_multiple));
+    let hidden = config.hidden_size;
+    let width = u64::from(connections.streams) * hidden;
+    for (name, shape) in [
+        ("table", vec![rows, head_dim]),
+        ("key", vec![width, ngram.embedding_dim]),
+        ("value", vec![hidden, ngram.embedding_dim]),
+        ("norm_key", vec![width]),
+        ("norm_query", vec![width]),
+        ("norm_conv", vec![width]),
+        ("conv1d", vec![width, u64::from(ngram.conv_kernel)]),
+    ] {
+        shapes.insert(format!("{prefix}.ple.{name}"), shape);
+    }
+}
+
+/// A layer's ordinary query, key, value and output projections (and biases).
+fn insert_attention_projection_shapes(
+    shapes: &mut BTreeMap<String, Vec<u64>>,
+    prefix: &str,
+    config: &ModelArchitectureConfig,
+    (q_dim, kv_dim): (u64, u64),
+    (own_kv, own_v): (bool, bool),
+) {
+    shapes.insert(
+        format!("{prefix}.self_attn.q_proj"),
+        vec![config.hidden_size, q_dim],
+    );
+    if own_kv {
         shapes.insert(
             format!("{prefix}.self_attn.k_proj"),
             vec![config.hidden_size, kv_dim],
         );
+    }
+    if own_v {
         shapes.insert(
             format!("{prefix}.self_attn.v_proj"),
             vec![config.hidden_size, kv_dim],
         );
-        if config.attention_bias {
-            shapes.insert(format!("{prefix}.self_attn.q_bias"), vec![q_dim]);
+    }
+    if config.attention_bias {
+        shapes.insert(format!("{prefix}.self_attn.q_bias"), vec![q_dim]);
+        if own_kv {
             shapes.insert(format!("{prefix}.self_attn.k_bias"), vec![kv_dim]);
+        }
+        if own_v {
             shapes.insert(format!("{prefix}.self_attn.v_bias"), vec![kv_dim]);
         }
+    }
+    shapes.insert(
+        format!("{prefix}.self_attn.o_proj"),
+        vec![q_dim, config.hidden_size],
+    );
+}
+
+/// A layer's MLP: the routed experts (and shared expert) when the layer is
+/// one of the mixture of experts' (`moe_layers`, every layer when unset),
+/// the dense MLP otherwise.
+fn insert_mlp_shapes(
+    shapes: &mut BTreeMap<String, Vec<u64>>,
+    prefix: &str,
+    config: &ModelArchitectureConfig,
+    layer: u32,
+    intermediate_size: u64,
+) {
+    let routed = config
+        .moe_layers
+        .as_ref()
+        .is_none_or(|layers| layers.get(layer as usize).copied().unwrap_or(true));
+    if let Some(moe) = config.mixture_of_experts.as_ref().filter(|_| routed) {
+        // `execute-and-cache-moe-experts` F02: stacked expert weights,
+        // each expert a column range (see the `moe-experts` Operator).
+        let hidden = config.hidden_size;
+        let experts = u64::from(moe.experts);
+        let intermediate = moe.expert_intermediate_size;
+        shapes.insert(format!("{prefix}.moe.router_proj"), vec![hidden, experts]);
         shapes.insert(
-            format!("{prefix}.self_attn.o_proj"),
-            vec![q_dim, config.hidden_size],
+            format!("{prefix}.moe.experts_gate_proj"),
+            vec![hidden, experts * intermediate],
         );
-        shapes.insert(format!("{prefix}.post_attn_norm"), vec![config.hidden_size]);
-        if let Some(moe) = &config.mixture_of_experts {
-            // `execute-and-cache-moe-experts` F02: stacked expert weights,
-            // each expert a column range (see the `moe-experts` Operator).
-            let hidden = config.hidden_size;
-            let experts = u64::from(moe.experts);
-            let intermediate = moe.expert_intermediate_size;
-            shapes.insert(format!("{prefix}.moe.router_proj"), vec![hidden, experts]);
+        shapes.insert(
+            format!("{prefix}.moe.experts_up_proj"),
+            vec![hidden, experts * intermediate],
+        );
+        shapes.insert(
+            format!("{prefix}.moe.experts_down_proj"),
+            vec![intermediate, experts * hidden],
+        );
+        if let Some(shared) = moe.shared_expert_intermediate_size {
             shapes.insert(
-                format!("{prefix}.moe.experts_gate_proj"),
-                vec![hidden, experts * intermediate],
+                format!("{prefix}.moe.shared_gate_proj"),
+                vec![hidden, shared],
             );
+            shapes.insert(format!("{prefix}.moe.shared_up_proj"), vec![hidden, shared]);
             shapes.insert(
-                format!("{prefix}.moe.experts_up_proj"),
-                vec![hidden, experts * intermediate],
+                format!("{prefix}.moe.shared_down_proj"),
+                vec![shared, hidden],
             );
-            shapes.insert(
-                format!("{prefix}.moe.experts_down_proj"),
-                vec![intermediate, experts * hidden],
-            );
-            if let Some(shared) = moe.shared_expert_intermediate_size {
-                shapes.insert(
-                    format!("{prefix}.moe.shared_gate_proj"),
-                    vec![hidden, shared],
-                );
-                shapes.insert(format!("{prefix}.moe.shared_up_proj"), vec![hidden, shared]);
-                shapes.insert(
-                    format!("{prefix}.moe.shared_down_proj"),
-                    vec![shared, hidden],
-                );
+            // An ungated shared expert has no gate
+            // (`express-latent-attention-forms`).
+            if config
+                .expert_routing
+                .is_none_or(|routing| routing.shared_expert_gated)
+            {
                 shapes.insert(format!("{prefix}.moe.shared_expert_gate"), vec![hidden, 1]);
             }
-            continue;
         }
-        shapes.insert(
-            format!("{prefix}.mlp.gate_proj"),
-            vec![config.hidden_size, config.intermediate_size],
-        );
-        shapes.insert(
-            format!("{prefix}.mlp.up_proj"),
-            vec![config.hidden_size, config.intermediate_size],
-        );
-        shapes.insert(
-            format!("{prefix}.mlp.down_proj"),
-            vec![config.intermediate_size, config.hidden_size],
-        );
+        // A selection-only bias per expert.
+        if config
+            .expert_routing
+            .is_some_and(|routing| routing.selection_bias)
+        {
+            shapes.insert(format!("{prefix}.moe.selection_bias"), vec![experts]);
+        }
+        return;
+    }
+    shapes.insert(
+        format!("{prefix}.mlp.gate_proj"),
+        vec![config.hidden_size, intermediate_size],
+    );
+    shapes.insert(
+        format!("{prefix}.mlp.up_proj"),
+        vec![config.hidden_size, intermediate_size],
+    );
+    shapes.insert(
+        format!("{prefix}.mlp.down_proj"),
+        vec![intermediate_size, config.hidden_size],
+    );
+}
+
+/// The shapes actually present in a Model Artifact's inventory. A Component
+/// can request any declared tensor; an absent weight must fail graph building
+/// rather than receiving a fabricated baseline-decoder shape. A tied output
+/// projection may be aliased to the declared token embedding by the Component.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn weight_shapes_for_artifact(
+    config: &ModelArchitectureConfig,
+    tensors: &[ModelTensorMetadata],
+) -> BTreeMap<String, Vec<u64>> {
+    let mut shapes: BTreeMap<_, _> = tensors
+        .iter()
+        .map(|tensor| (tensor.name.clone(), tensor.shape.clone()))
+        .collect();
+    if config.tie_word_embeddings && shapes.contains_key("token_embedding") {
+        shapes
+            .entry("lm_head".into())
+            .or_insert_with(|| vec![config.hidden_size, config.vocab_size]);
     }
     shapes
 }
@@ -314,12 +608,21 @@ pub(super) fn architecture_config_from_first_native_model_config(
         rope_theta: config.rope.base,
         rope_scaling_factor: config.rope.scale.map(|value| value as f32),
         rope_frequency_scaling: config.rope.frequency_scaling,
+        rope_layers: config.rope_layers.clone(),
+        hidden_activation: config.hidden_activation.clone(),
         tie_word_embeddings: config.tied_embeddings,
         attention_bias: config.attention_bias,
         mixture_of_experts: config.mixture_of_experts,
-        layer_layout: None,
-        final_logit_softcapping: None,
-        per_layer_input_size: None,
+        layer_layout: config.layer_layout.clone(),
+        final_logit_softcapping: config.final_logit_softcapping,
+        per_layer_input_size: config.per_layer_input_size,
+        latent_attention: config.latent_attention,
+        linear_attention: config.linear_attention.clone(),
+        norm_weight_offset: config.norm_weight_offset,
+        attention_output_gate: config.attention_output_gate,
+        decoder_extensions: config.decoder_extensions.clone(),
+        moe_layers: config.moe_layers.clone(),
+        expert_routing: config.expert_routing,
         bos_token_id: None,
         eos_token_id: None,
     }
@@ -357,6 +660,13 @@ pub(super) fn first_native_model_config_from_architecture_config(
         context_length,
     );
     architecture.family = family.into();
+    if config
+        .rope_layers
+        .as_ref()
+        .is_some_and(|layers| !layers.is_empty() && layers.iter().all(|enabled| !enabled))
+    {
+        architecture.position_encoding = crate::PositionEncodingKind::None;
+    }
     FirstNativeModelConfig {
         architecture,
         rope: FirstNativeRopeConfig {
@@ -367,10 +677,22 @@ pub(super) fn first_native_model_config_from_architecture_config(
             dynamic_scaling_supported: false,
             frequency_scaling: config.rope_frequency_scaling,
         },
+        hidden_activation: config.hidden_activation.clone(),
+        rope_layers: config.rope_layers.clone(),
         rmsnorm_epsilon: config.rms_norm_eps,
         tied_embeddings: config.tie_word_embeddings,
         attention_bias: config.attention_bias,
         mixture_of_experts: config.mixture_of_experts,
+        layer_layout: config.layer_layout.clone(),
+        final_logit_softcapping: config.final_logit_softcapping,
+        per_layer_input_size: config.per_layer_input_size,
+        latent_attention: config.latent_attention,
+        linear_attention: config.linear_attention.clone(),
+        norm_weight_offset: config.norm_weight_offset,
+        attention_output_gate: config.attention_output_gate,
+        decoder_extensions: config.decoder_extensions.clone(),
+        moe_layers: config.moe_layers.clone(),
+        expert_routing: config.expert_routing,
         require_bos: false,
         require_pad: false,
         expected_added_tokens: None,
@@ -457,8 +779,21 @@ pub fn production_model_fixture(
     };
     let descriptor = first_native_component_descriptor(identity.clone(), &config)
         .map_err(E2eConformanceError::from)?;
-    validate_first_native_model_artifact(&descriptor, &config, &manifest)
-        .map_err(E2eConformanceError::from)?;
+    // A real Component owns its graph and weight requirements. The baseline
+    // decoder's inventory is not valid for every architecture, so admission
+    // checks the generic artifact contract here and lets graph construction
+    // verify each requested tensor against the actual inventory.
+    manifest.validate().map_err(E2eConformanceError::from)?;
+    descriptor
+        .validate_model_artifact(&manifest)
+        .map_err(|error| E2eConformanceError::ModelComponentFailed {
+            reason: error.to_string(),
+        })?;
+    if config.chat_template_required && manifest.chat_template.is_none() {
+        return Err(E2eConformanceError::ModelComponentFailed {
+            reason: "chat template metadata required but not present in Model Artifact".into(),
+        });
+    }
     Ok(E2eFixture {
         config,
         identity,
@@ -510,6 +845,52 @@ pub fn load_production_model_instance_for_provider(
     payload_source: &dyn crate::production_model_ingestion::ProductionArtifactPayloadSource,
     provider_binding: &ProviderBinding,
 ) -> Result<ModelInstanceId, InferenceApiError> {
+    load_production_model_instance_for_provider_with_row_tables(
+        runtime,
+        manifest,
+        payload_source,
+        provider_binding,
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+/// Load a production instance with additional explicitly row-addressed
+/// tensors, alongside the tables selected from its architecture config.
+/// Each additional name must identify a supported matrix in the manifest
+/// and must not also be selected as an expert table. The caller must ensure
+/// the graph consumer supports the table's stored orientation: a mapped
+/// transposed table is not a dense graph weight. If a source cannot map a
+/// table, normal dense staging remains the fallback; a caller requiring
+/// bounded reads must supply a source that refuses whole-tensor reads.
+pub fn load_production_model_instance_for_provider_with_row_tables(
+    runtime: &mut Runtime,
+    manifest: &ModelManifest,
+    payload_source: &dyn crate::production_model_ingestion::ProductionArtifactPayloadSource,
+    provider_binding: &ProviderBinding,
+    additional_row_tables: &std::collections::BTreeSet<String>,
+) -> Result<ModelInstanceId, InferenceApiError> {
+    let expert_tables = expert_tables(manifest.architecture_config.as_ref());
+    for name in additional_row_tables {
+        let Some(tensor) = manifest.tensors.iter().find(|tensor| &tensor.name == name) else {
+            return Err(InferenceApiError::ModelLoadingFailed {
+                reason: format!("row-addressed tensor '{name}' is absent from the manifest"),
+            });
+        };
+        if expert_tables.contains_key(name)
+            || tensor.shape.len() != 2
+            || crate::RowTableDType::from_model(tensor.storage_dtype).is_none()
+            || !matches!(
+                tensor.layout.as_deref(),
+                None | Some(crate::packed_weight::TRANSPOSED_STORAGE_LAYOUT)
+            )
+        {
+            return Err(InferenceApiError::ModelLoadingFailed {
+                reason: format!("tensor '{name}' cannot be requested as a row table"),
+            });
+        }
+    }
+    let mut row_tables = row_addressed_tables(manifest.architecture_config.as_ref());
+    row_tables.extend(additional_row_tables.iter().cloned());
     let mut coordinator = ModelLoadingCoordinator::new();
     let architecture_implementation = ModelArchitectureImplementation {
         architecture: manifest.architecture.clone(),
@@ -534,14 +915,75 @@ pub fn load_production_model_instance_for_provider(
         architecture_implementation,
         ResourceAffinity::new(FallbackClass::Transparent).with_provider(provider_binding.clone()),
     )?;
-    stream_materialize_model_instance_weights(
+    stream_materialize_model_instance_weights_with_tables(
         runtime,
         &instance,
         manifest.id.name.as_str(),
         &manifest.tensors,
         payload_source,
+        &row_tables,
+        &expert_tables,
     )?;
     Ok(instance)
+}
+
+/// Tensors a model can keep in its artifact and read by row: the n-gram
+/// tables of declared layers and the token embedding of a geodesic hybrid.
+/// A source that cannot map a table still stages it whole; only a source that
+/// maps (`map_payload`) makes it a row table.
+pub fn row_addressed_tables(
+    config: Option<&crate::ModelArchitectureConfig>,
+) -> std::collections::BTreeSet<String> {
+    let Some(config) = config else {
+        return std::collections::BTreeSet::new();
+    };
+    let mut tables = std::collections::BTreeSet::new();
+    if let Some(ngram) = &config.decoder_extensions.ngram_embeddings {
+        tables.extend(
+            ngram
+                .layers
+                .iter()
+                .enumerate()
+                .filter(|(_, has_embedding)| **has_embedding)
+                .map(|(layer, _)| format!("layers.{layer}.ple.table")),
+        );
+    }
+    if config.decoder_extensions.geodesic_hybrid.is_some() {
+        tables.insert("token_embedding".to_string());
+    }
+    tables
+}
+
+/// The tensors a model's artifact offers its Provider as expert tables
+/// instead of staging (`support-qwen38-flash-next`, design D11), with the
+/// number of experts each stacks: the gate, up and down projections of every
+/// layer's routed experts. A Provider that reads experts from tables, and a
+/// source that maps, keep them in the artifact; any other stages them whole.
+pub fn expert_tables(
+    config: Option<&crate::ModelArchitectureConfig>,
+) -> std::collections::BTreeMap<String, u64> {
+    let Some((config, moe)) = config.and_then(|config| {
+        config
+            .mixture_of_experts
+            .as_ref()
+            .map(|moe| (config, u64::from(moe.experts)))
+    }) else {
+        return std::collections::BTreeMap::new();
+    };
+    (0..config.num_hidden_layers as usize)
+        .filter(|layer| {
+            config
+                .moe_layers
+                .as_ref()
+                .is_none_or(|routed| routed.get(*layer).copied().unwrap_or(true))
+        })
+        .flat_map(|layer| {
+            ["gate", "up", "down"]
+                .into_iter()
+                .map(move |projection| format!("layers.{layer}.moe.experts_{projection}_proj"))
+        })
+        .map(|name| (name, moe))
+        .collect()
 }
 
 /// [`load_production_model_instance_for_provider`], restricted to decoder
@@ -604,12 +1046,14 @@ pub fn load_production_model_instance_segment_for_provider(
         architecture_implementation,
         ResourceAffinity::new(FallbackClass::Transparent).with_provider(provider_binding.clone()),
     )?;
-    stream_materialize_model_instance_weights(
+    stream_materialize_model_instance_weights_with_tables(
         runtime,
         &instance,
         segment_manifest.id.name.as_str(),
         &segment_manifest.tensors,
         payload_source,
+        &row_addressed_tables(segment_manifest.architecture_config.as_ref()),
+        &expert_tables(segment_manifest.architecture_config.as_ref()),
     )?;
     Ok(instance)
 }
@@ -831,11 +1275,12 @@ pub(super) fn prepare_production_generation(
 ) -> Result<PreparedProductionGeneration, InferenceApiError> {
     let ProductionGenerationRequest {
         prompt,
-        parameters,
+        mut parameters,
         mut stop_conditions,
         max_new_tokens,
         max_generation_millis,
     } = request;
+    crate::output_constraints::bind_vocabulary(&mut parameters, &fixture.tokenizer)?;
 
     let max_tokens = max_new_tokens.unwrap_or_else(|| {
         fixture
@@ -857,11 +1302,13 @@ pub(super) fn prepare_production_generation(
 
     let provider_binding = ProviderBinding::new(provider.metadata().name.clone());
     let mut runtime = Runtime::builder()
+        .config(production_runtime_config())
         .register_provider(provider.clone())
         .model_execution_engine(std::sync::Arc::new(E2eRuntimeModelExecutionEngine {
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: None,
             forced_token: None,
             graph_cache: None,
@@ -902,7 +1349,7 @@ pub(super) fn prepare_production_generation(
 
     let tokenized = tokenize_prompt_input(
         &fixture.tokenizer,
-        TokenizationRequest::new(prompt),
+        prompt_tokenization_request(prompt),
         chat_formatter,
     )?;
     stop_conditions.prepared_stop_sequences = stop_conditions
@@ -1011,6 +1458,22 @@ pub(super) fn finish_production_generation(
     })
 }
 
+/// Opt-in settings for [`ProductionLoadedModel::load_with_options`]. The
+/// default is the behaviour of [`ProductionLoadedModel::load_with_component`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub struct ProductionLoadOptions {
+    /// Enables warmup tracking before the instance is created
+    /// (`ModelInstanceManager::enable_warmup_tracking`). Off by default.
+    /// With it on, the production load's transition to `Ready` (the
+    /// materialization commit, `ModelInstanceManager::mark_ready`) is a tracked
+    /// warmup attempt, so the loaded instance has a serving identity and its
+    /// model-bound scopes are non-empty. Limit: the tracker's clock is the
+    /// fixed [`crate::ManualWarmupClock`] at zero, not a wall clock, so the
+    /// recorded warmup latency is always zero.
+    pub warmup_tracking: bool,
+}
+
 /// Production model state loaded once into a Magnetar [`Runtime`].
 /// Embedders with an external model registry keep this object behind their
 /// own `LoadedModel` lifecycle and create per-request sessions on top of the
@@ -1054,6 +1517,19 @@ pub struct ProductionLoadedModel {
     /// Pooled in-place KV stores of bucketed prefills, shared with the
     /// engine (`replay-bucketed-prefill`).
     pub(super) kv_pool: KvStorePool,
+    /// What the Component's `expert-priors` export returned, asked once when
+    /// the instance was loaded and checked against its `model-config`
+    /// (`serve-expert-popularity-from-components`). Advisory: no request,
+    /// step or Device asks again, and a Provider that ignores it computes the
+    /// same tokens.
+    pub(super) expert_ranking: ExpertRankingOutcome,
+    /// The concrete engine this instance's Runtime executes through, kept
+    /// beside it so the step API (`session_steps`) can reach the engine's
+    /// own KV state. Shares every map with the registered executor.
+    pub(super) execution_engine: E2eRuntimeModelExecutionEngine,
+    /// Prefixes registered for reuse under a sharing scope
+    /// (`reuse-compatible-prefixes-in-batches`), with the reuse counters.
+    pub(super) prefix_store: PrefixStore,
 }
 
 /// `enforce-local-multigpu-and-expert-placement` tensor parallelism: with
@@ -1086,8 +1562,14 @@ pub(super) fn apply_production_tensor_parallel(
     };
     let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
     let (graphs, _definition, _instance) =
-        build_first_native_graphs_from_named_component(digest, config, &fixture.identity, 2)
-            .map_err(|error| failed(format!("tensor parallelism: {error}")))?;
+        build_first_native_graphs_from_named_component_for_artifact(
+            digest,
+            config,
+            &fixture.manifest.tensors,
+            &fixture.identity,
+            2,
+        )
+        .map_err(|error| failed(format!("tensor parallelism: {error}")))?;
     let plan = crate::tensor_parallel::TensorParallelPlan::from_graphs(
         [&graphs.prefill, &graphs.decode],
         devices,
@@ -1108,10 +1590,158 @@ pub(super) fn apply_production_tensor_parallel(
 /// the rest holds activations, KV history and Kernel workspace.
 pub(super) const LAYER_PLACEMENT_WEIGHT_SHARE: (u64, u64) = (85, 100);
 
+/// What [`apply_production_layer_placement`] places: each weight's
+/// resident bytes by layer, every layer reusing an earlier layer's K/V
+/// (`per-layer-kv-geometry`) kept on that layer's Device. The tensors in
+/// `mapped_tables` (the experts a Provider reads from tables, [`expert_tables`],
+/// and the embedding tables read by row, [`row_addressed_tables`]: both stay in
+/// the artifact) take no Device memory and are not counted.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn layer_placement_bytes(
+    layer_count: u32,
+    tensors: &[ModelTensorMetadata],
+    layout: Option<&[crate::LayerSpec]>,
+    mapped_tables: &std::collections::BTreeMap<String, u64>,
+) -> crate::layer_placement::LayerWeightBytes {
+    let mut bytes = crate::layer_placement::LayerWeightBytes::from_weights(
+        layer_count,
+        tensors
+            .iter()
+            .filter(|tensor| !mapped_tables.contains_key(&tensor.name))
+            .map(|tensor| {
+                // What each weight occupies on its Device, not its checkpoint
+                // bytes: an F16 or a dequantized quantized weight is larger.
+                (
+                    tensor.name.as_str(),
+                    crate::model_loading::resident_weight_bytes(tensor),
+                )
+            }),
+    );
+    if let Some(layout) = layout {
+        bytes.keep_kv_sources_together(
+            layout.iter().enumerate().filter_map(|(layer, spec)| {
+                spec.kv_source_layer.map(|source| (layer as u32, source))
+            }),
+        );
+    }
+    bytes
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+/// Resolves the tuning values `provider` declares (`govern-provider-tuning-and-host-memory`, P4
+/// and P8): the Runtime's configuration first, then each value's environment variable, then its
+/// default. A value the resolution refuses, or a configured value for a Provider with no
+/// execution API, stops the load with an error naming the value and its source; otherwise the
+/// Provider gets what was resolved before its quota and its first weight. A Provider that
+/// declares nothing, with nothing configured for it, is not called.
+pub(super) fn apply_production_tuning(
+    runtime: &Runtime,
+    provider: &dyn Provider,
+) -> Result<(), InferenceApiError> {
+    let name = provider.metadata().name.clone();
+    let configured = runtime
+        .runtime_config()
+        .tuning
+        .provider_values
+        .get(&name)
+        .cloned()
+        .unwrap_or_default();
+    let Some(execution) = provider.execution_api() else {
+        return match configured.keys().next() {
+            None => Ok(()),
+            Some(value) => Err(InferenceApiError::ModelLoadingFailed {
+                reason: format!(
+                    "tuning value '{value}' is configured for provider '{name}', which has no \
+                     execution API to take it"
+                ),
+            }),
+        };
+    };
+    let declarations = execution.tuning_declarations();
+    if declarations.is_empty() && configured.is_empty() {
+        return Ok(());
+    }
+    let tuning = magnetar_provider_api::ProviderTuning::resolve(
+        &name,
+        &declarations,
+        &configured,
+        &|variable| std::env::var(variable).ok(),
+    )
+    .map_err(|error| InferenceApiError::ModelLoadingFailed {
+        reason: error.to_string(),
+    })?;
+    execution
+        .apply_tuning(&tuning)
+        .map_err(|error| InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        })
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+/// Hands `provider` its pinned host memory quota, computed by the Runtime's
+/// tuning policy from the node bound and the Provider's Devices. With the
+/// default policy the quota is unbounded and a Provider that pins nothing
+/// ignores it.
+pub(super) fn apply_production_host_memory_quota(
+    runtime: &Runtime,
+    provider: &dyn Provider,
+) -> Result<(), InferenceApiError> {
+    let config = runtime.runtime_config();
+    let metadata = provider.metadata();
+    let devices: Vec<_> = provider
+        .devices()
+        .iter()
+        .map(|device| device.id().clone())
+        .collect();
+    let execution = provider.execution_api();
+    // The floor each share must reach is the Provider's own signal, one page
+    // by default (`min_device_host_memory_share_bytes`).
+    let minimum_share = execution
+        .as_ref()
+        .map_or(crate::tuning_policy::MIN_DEVICE_SHARE_BYTES, |execution| {
+            execution.min_device_host_memory_share_bytes()
+        });
+    let node_bound = production_node_pinned_bound(config)?;
+    let quota = config
+        .tuning
+        .host_memory_quota_with_minimum(&metadata.name, node_bound, &devices, minimum_share)
+        .map_err(|error| InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        })?;
+    let Some(execution) = execution else {
+        return Ok(());
+    };
+    execution.apply_host_memory_quota(&quota).map_err(|error| {
+        InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        }
+    })
+}
+
+/// The node bound the production quota is derived from. With no node share
+/// declared it is `RuntimeConfig::memory.max_pinned_host_bytes`, as before. With
+/// a share declared on the Runtime's tuning policy it is computed by
+/// [`crate::tuning_policy::node_pinned_host_bound`] from the real host files;
+/// no readable figure gives zero, which is unbounded.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn production_node_pinned_bound(config: &crate::RuntimeConfig) -> Result<u64, InferenceApiError> {
+    if config.tuning.host_memory.node_share_percent.is_none() {
+        return Ok(config.memory.max_pinned_host_bytes);
+    }
+    let bound = config
+        .tuning
+        .node_pinned_bound(&crate::tuning_policy::SystemHostMemoryFiles)
+        .map_err(|error| InferenceApiError::ModelLoadingFailed {
+            reason: error.to_string(),
+        })?;
+    Ok(bound.unwrap_or(0))
+}
+
 /// `enforce-local-multigpu-and-expert-placement` G05: when `provider`
 /// exposes several Devices, the Runtime places the Model Instance's decoder
 /// layers across them ([`crate::layer_placement::LayerPlacement::plan`],
-/// policy from [`crate::layer_placement::LayerPlacementPolicy::from_env`])
+/// policy from [`crate::layer_placement::LayerPlacementPolicy::from_env`], its
+/// spread weighted by `MAGNETAR_LAYER_PLACEMENT_SHARES` when set)
 /// and hands the plan to the Provider before any weight is written. A
 /// single-Device Provider gets no plan.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -1119,7 +1749,7 @@ pub(super) fn apply_production_layer_placement(
     provider: &dyn Provider,
     manifest: &ModelManifest,
 ) -> Result<(), InferenceApiError> {
-    use crate::layer_placement::{LayerPlacement, LayerPlacementPolicy, LayerWeightBytes};
+    use crate::layer_placement::{LayerPlacement, LayerPlacementPolicy};
     let devices: Vec<_> = provider
         .devices()
         .iter()
@@ -1140,26 +1770,44 @@ pub(super) fn apply_production_layer_placement(
     else {
         return Ok(());
     };
-    let bytes = LayerWeightBytes::from_weights(
-        layer_count,
-        manifest
-            .tensors
-            .iter()
-            // What each weight occupies on its Device, not its checkpoint
-            // bytes: an F16 or a dequantized quantized weight is larger.
-            .map(|tensor| {
-                (
-                    tensor.name.as_str(),
-                    crate::model_loading::resident_weight_bytes(tensor),
-                )
-            }),
-    );
     let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
-    let placement = LayerPlacement::plan(&bytes, &devices, LayerPlacementPolicy::from_env())
-        .map_err(|error| failed(format!("layer placement: {error}")))?;
     let execution = provider.execution_api().ok_or_else(|| {
         failed("a multi-Device Provider exposes no execution API to place layers on".into())
     })?;
+    // What stays in the artifact is not placed (`support-qwen38-flash-next`,
+    // D12): the experts a Provider reads from tables, and the n-gram tables
+    // read by row on the host (28.8 GB for the real export).
+    let mut mapped_tables = if execution.reads_expert_tables() {
+        expert_tables(manifest.architecture_config.as_ref())
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    mapped_tables.extend(
+        row_addressed_tables(manifest.architecture_config.as_ref())
+            .into_iter()
+            // Mapping availability is not known at placement time. Keep
+            // the geodesic token table in the budget in case it is staged.
+            .filter(|name| name != "token_embedding")
+            .map(|name| (name, 0)),
+    );
+    let bytes = layer_placement_bytes(
+        layer_count,
+        &manifest.tensors,
+        manifest
+            .architecture_config
+            .as_ref()
+            .and_then(|config| config.layer_layout.as_deref()),
+        &mapped_tables,
+    );
+    let shares = LayerPlacementPolicy::shares_from_env(devices.len())
+        .map_err(|error| failed(format!("layer placement: {error}")))?;
+    let placement = LayerPlacement::plan_with_shares(
+        &bytes,
+        &devices,
+        LayerPlacementPolicy::from_env(),
+        shares.as_deref(),
+    )
+    .map_err(|error| failed(format!("layer placement: {error}")))?;
     execution
         .apply_layer_placement(&placement)
         .map_err(|error| failed(format!("layer placement: {error}")))
@@ -1191,6 +1839,26 @@ impl ProductionLoadedModel {
         trust_store: ModelTrustStore,
         provider: Arc<dyn Provider>,
         component_digest: Option<ComponentDigest>,
+    ) -> Result<Self, InferenceApiError> {
+        Self::load_with_options(
+            fixture,
+            payload_source,
+            trust_store,
+            provider,
+            component_digest,
+            ProductionLoadOptions::default(),
+        )
+    }
+
+    /// [`Self::load_with_component`], with explicit [`ProductionLoadOptions`].
+    /// The default options reproduce [`Self::load_with_component`] exactly.
+    pub fn load_with_options(
+        fixture: E2eFixture,
+        payload_source: &dyn crate::production_model_ingestion::ProductionArtifactPayloadSource,
+        trust_store: ModelTrustStore,
+        provider: Arc<dyn Provider>,
+        component_digest: Option<ComponentDigest>,
+        options: ProductionLoadOptions,
     ) -> Result<Self, InferenceApiError> {
         // astorise/Magnetar#83 steps 6-7: the real Component-vs-family
         // compatibility gate. `None` (the pre-existing hardcoded-singleton
@@ -1238,23 +1906,40 @@ impl ProductionLoadedModel {
         let provider_binding = ProviderBinding::new(provider.metadata().name.clone());
         let provider_supports_multi_step_decode = provider.supports_multi_step_decode();
         let graph_cache = ComponentGraphCache::default();
+        let history_prefill = if provider_binding.as_str() == REFERENCE_CPU_PROVIDER_NAME
+            && fixture.config.architecture.context_length > 0
+        {
+            match &component_digest {
+                Some(digest) => registered_component_targets_history_prefill_contract(digest)
+                    .map_err(|error| InferenceApiError::ModelComponentUnavailable {
+                        reason: error.to_string(),
+                    })?,
+                None => false,
+            }
+        } else {
+            false
+        };
+        graph_cache.set_history_prefill_contract(history_prefill);
         let step_replay = StepReplay::default();
         step_replay
             .set_prefill_enabled(std::env::var("MAGNETAR_PREFILL_REPLAY").as_deref() != Ok("0"));
         let kv_pool = KvStorePool::default();
+        let execution_engine = E2eRuntimeModelExecutionEngine {
+            fixture: fixture.clone(),
+            kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
+            component_digest: component_digest.clone(),
+            forced_token: None,
+            graph_cache: Some(graph_cache.clone()),
+            copy_based_kv: false,
+            step_replay: step_replay.clone(),
+            kv_pool: kv_pool.clone(),
+        };
         let mut runtime = Runtime::builder()
+            .config(production_runtime_config())
             .register_provider(provider.clone())
-            .model_execution_engine(std::sync::Arc::new(E2eRuntimeModelExecutionEngine {
-                fixture: fixture.clone(),
-                kv_states: Arc::new(Mutex::new(BTreeMap::new())),
-                pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
-                component_digest: component_digest.clone(),
-                forced_token: None,
-                graph_cache: Some(graph_cache.clone()),
-                copy_based_kv: false,
-                step_replay: step_replay.clone(),
-                kv_pool: kv_pool.clone(),
-            }))
+            .model_execution_engine(std::sync::Arc::new(execution_engine.clone()))
             .trust_store(trust_store)
             .build()
             .map_err(|error| InferenceApiError::InferenceApiUnavailable {
@@ -1267,6 +1952,10 @@ impl ProductionLoadedModel {
         })?;
         let tensor_parallel =
             apply_production_tensor_parallel(&*provider, &fixture, component_digest.as_ref())?;
+        // The pinned host memory quota is handed over before any placement
+        // or allocation (`govern-provider-tuning-and-host-memory`, F8).
+        apply_production_tuning(&runtime, &*provider)?;
+        apply_production_host_memory_quota(&runtime, &*provider)?;
         if !tensor_parallel {
             apply_production_layer_placement(&*provider, &fixture.manifest)?;
         }
@@ -1275,6 +1964,17 @@ impl ProductionLoadedModel {
             super::prefill_buckets::prefill_buckets_from_env(),
             fixture.config.architecture.context_length,
         ));
+        // Warmup tracking must be on before the first instance exists: the
+        // manager refuses to enable it later. Off by default, so the instance
+        // and its cache scopes are unchanged unless the caller asked.
+        if options.warmup_tracking {
+            runtime
+                .model_instances_mut()
+                .enable_warmup_tracking(crate::ManualWarmupClock::new(0))
+                .map_err(|error| InferenceApiError::ModelLoadingFailed {
+                    reason: error.to_string(),
+                })?;
+        }
         let instance = load_production_model_instance_for_provider(
             &mut runtime,
             &fixture.manifest,
@@ -1282,11 +1982,29 @@ impl ProductionLoadedModel {
             &provider_binding,
         )?;
         require_ready_first_native_instance(&runtime, &instance)?;
+        // Asked once, now that the instance is ready. A ranking that cannot
+        // be had or kept is dropped with its diagnostic and the instance runs
+        // as if the export were absent.
+        let expert_ranking = match &component_digest {
+            Some(digest) => request_expert_ranking_from_named_component(
+                digest,
+                &architecture_config_from_first_native_model_config(&fixture.config),
+            )
+            .unwrap_or_else(|error| {
+                ExpertRankingOutcome::Dropped(ExpertRankingRejection::InvocationFailed(
+                    error.to_string(),
+                ))
+            }),
+            None => ExpertRankingOutcome::NotServed,
+        };
         graph_cache.set_fusion_provider(Some(provider_binding.clone()));
-        // A Provider that keeps no KV history in place would append a
-        // bucketed prefill's padding rows to the history.
+        // Copy-history chunking is experimental and starts disabled. A
+        // caller must opt in explicitly via `set_prefill_chunk`. Existing
+        // in-place paths retain their configured default.
         if !in_place_kv_supported(&runtime, &provider_binding) {
             graph_cache.set_prefill_buckets(Vec::new());
+        } else if !graph_cache.supports_history_prefill() {
+            graph_cache.set_prefill_chunk(super::prefill_chunks::prefill_chunk_from_env());
         }
         Ok(Self {
             fixture,
@@ -1299,7 +2017,16 @@ impl ProductionLoadedModel {
             graph_cache,
             step_replay,
             kv_pool,
+            expert_ranking,
+            execution_engine,
+            prefix_store: PrefixStore::default(),
         })
+    }
+
+    /// The expert ranking the Model Component served for this instance, if
+    /// any (asked once at load, never per request).
+    pub fn expert_ranking(&self) -> &ExpertRankingOutcome {
+        &self.expert_ranking
     }
 
     pub fn model_instance_id(&self) -> &ModelInstanceId {
@@ -1358,6 +2085,35 @@ impl ProductionLoadedModel {
         });
     }
 
+    /// Sets the chunk length of later prefills (`chunk-long-prefills`): a
+    /// longer prompt runs in passes of this many rows, each continuing the
+    /// KV history the passes before it wrote, so a pass's activations are
+    /// bounded by the chunk instead of the prompt. `0` runs every prompt in
+    /// one pass. For in-place history, defaults to `MAGNETAR_PREFILL_CHUNK`
+    /// (2048 when unset). Copy-history Components targeting 1.19 can also
+    /// use unpadded chunks on the Reference CPU Provider, but start disabled
+    /// until this method explicitly sets a nonzero length. Other Providers
+    /// without in-place KV, or tensor parallelism, run every prompt in one
+    /// pass, as does a model whose prefill cannot continue a history (an
+    /// attention reading K or V other than its KV history's), from its first
+    /// long prompt on.
+    pub fn set_prefill_chunk(&mut self, chunk: u64) {
+        let chunk = if in_place_kv_supported(&self.runtime, &self.provider_binding)
+            || self.graph_cache.supports_history_prefill()
+        {
+            chunk
+        } else {
+            0
+        };
+        self.graph_cache.set_prefill_chunk(chunk);
+    }
+
+    /// The chunk length of later prefills, `0` when every prompt runs in
+    /// one pass (`chunk-long-prefills`).
+    pub fn prefill_chunk(&self) -> u64 {
+        self.graph_cache.prefill_chunk()
+    }
+
     /// Bytes the pooled KV store sets hold, free or in use
     /// (`replay-bucketed-prefill`).
     pub fn kv_pool_bytes(&self) -> u64 {
@@ -1369,6 +2125,55 @@ impl ProductionLoadedModel {
     /// instance's Provider supports step capture.
     pub fn set_step_replay(&mut self, enabled: bool) {
         self.step_replay.set_enabled(enabled);
+    }
+
+    /// Turns decode programs (`compile-decode-programs-at-load`) on or off
+    /// for later steps. On by default unless `MAGNETAR_DECODE_PROGRAM=0`; a
+    /// request whose steps cannot be a program's runs every step per node.
+    pub fn set_decode_program(&mut self, enabled: bool) {
+        self.step_replay.set_program_enabled(enabled);
+    }
+
+    /// What the decode programs did since this model was loaded.
+    pub fn decode_program_stats(&self) -> super::engine::DecodeProgramStats {
+        self.step_replay.program_stats()
+    }
+
+    /// Asks for KV stores in `precisions` instead of what
+    /// `MAGNETAR_KV_PRECISION` names (`turboquant-kv-history`). Takes
+    /// effect at the next prefill that creates stores, before any
+    /// resolution.
+    pub fn request_kv_precisions(&mut self, precisions: KvPrecisions) {
+        self.kv_pool.request_precisions(precisions);
+    }
+
+    /// The bytes one token of KV history takes on this model, in the
+    /// precisions its stores use (f32 until a prefill resolved them;
+    /// `turboquant-kv-history`).
+    pub fn kv_bytes_per_token(&self) -> u64 {
+        let precisions = self
+            .kv_pool
+            .precision_resolution()
+            .map(|resolution| resolution.resolved)
+            .unwrap_or_default();
+        kv_bytes_per_token(&self.fixture.config, precisions)
+    }
+
+    /// The tokens of KV history that fit `budget_bytes` at this model's
+    /// stored size per token (`quantize-kv-history` 1.4): the longest context
+    /// a KV budget admits in the precisions the stores use. `None` when a
+    /// token takes no KV bytes.
+    pub fn kv_context_tokens_within(&self, budget_bytes: u64) -> Option<u64> {
+        match self.kv_bytes_per_token() {
+            0 => None,
+            bytes_per_token => Some(budget_bytes / bytes_per_token),
+        }
+    }
+
+    /// The precisions this model's KV stores use and why a requested one
+    /// was not used, once a prefill resolved them.
+    pub fn kv_precision_resolution(&self) -> Option<KvPrecisionResolution> {
+        self.kv_pool.precision_resolution()
     }
 
     /// Starts attributing every later generation step's host time to its
@@ -1392,6 +2197,15 @@ impl ProductionLoadedModel {
         request: ProductionGenerationRequest,
         chat_formatter: Option<&dyn ChatTemplateFormatter>,
     ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
+        if request.parameters.uses_step_path() {
+            if let Some(refusal) = crate::output_constraints::step_path_refusal(&request.parameters)
+            {
+                return Err(refusal);
+            }
+            return self.generate_by_steps(request, chat_formatter, &mut |_| {
+                std::ops::ControlFlow::Continue(())
+            });
+        }
         let mut prepared = self.prepare_generation(request, chat_formatter)?;
         let mut execution_plans = RuntimeGenerationExecutionPlans {
             prefill: &mut prepared.prepared_plans.prefill,
@@ -1412,7 +2226,17 @@ impl ProductionLoadedModel {
             },
             &mut prepared.observer,
             &mut execution_plans,
-        )?;
+        );
+        let generation_result = match generation_result {
+            Ok(result) => result,
+            Err(error) => {
+                return Err(self.cleanup_failed_request(
+                    &prepared.session,
+                    Some(&prepared.generation_request),
+                    error,
+                ));
+            }
+        };
         self.finish_generation(
             prepared.session,
             &prepared.generation_request,
@@ -1453,6 +2277,20 @@ impl ProductionLoadedModel {
         on_event: &mut dyn FnMut(GenerationStreamEvent) -> std::ops::ControlFlow<()>,
         on_logits: Option<LogitsObserver<'_>>,
     ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
+        if request.parameters.uses_step_path() {
+            if let Some(refusal) = crate::output_constraints::step_path_refusal(&request.parameters)
+            {
+                return Err(refusal);
+            }
+            if on_logits.is_some() {
+                return Err(InferenceApiError::Unsupported {
+                    reason: "per-step logits are not observable on the prefix-reuse and \
+                             speculation path"
+                        .into(),
+                });
+            }
+            return self.generate_streaming_by_steps(request, chat_formatter, on_event);
+        }
         let mut prepared = self.prepare_generation(request, chat_formatter)?;
         let prepared_tokenizer = self.fixture.tokenizer.clone();
         let mut generated_so_far: Vec<TokenId> = Vec::new();
@@ -1503,7 +2341,7 @@ impl ProductionLoadedModel {
                     &mut execution_plans,
                     &mut on_token,
                     on_logits,
-                )?
+                )
             }
             None => run_generation_loop_with_execution_plans_streaming(
                 &mut self.runtime,
@@ -1514,7 +2352,17 @@ impl ProductionLoadedModel {
                 &mut prepared.observer,
                 &mut execution_plans,
                 &mut on_token,
-            )?,
+            ),
+        };
+        let generation_result = match generation_result {
+            Ok(result) => result,
+            Err(error) => {
+                return Err(self.cleanup_failed_request(
+                    &prepared.session,
+                    Some(&prepared.generation_request),
+                    error,
+                ));
+            }
         };
         let _ = on_event(GenerationStreamEvent::Finished {
             finish_reason: generation_result.output.finish_reason,
@@ -1529,6 +2377,7 @@ impl ProductionLoadedModel {
     }
 
     pub fn unload(mut self) -> Result<(), InferenceApiError> {
+        self.clear_registered_prefixes()?;
         unload_model_instance(
             &mut self.runtime,
             &self.instance,
@@ -1544,11 +2393,12 @@ impl ProductionLoadedModel {
     ) -> Result<PreparedResidentProductionGeneration, InferenceApiError> {
         let ProductionGenerationRequest {
             prompt,
-            parameters,
+            mut parameters,
             mut stop_conditions,
             max_new_tokens,
             max_generation_millis,
         } = request;
+        crate::output_constraints::bind_vocabulary(&mut parameters, &self.fixture.tokenizer)?;
         let max_tokens = max_new_tokens.unwrap_or_else(|| {
             self.fixture
                 .manifest
@@ -1579,122 +2429,218 @@ impl ProductionLoadedModel {
             .phase_ledger_mut()
             .begin_step(StepKind::RequestPreparation);
         let clock = self.runtime.phase_ledger().clock();
-        let session = create_inference_session(&mut self.runtime, session_request)?;
-        self.runtime
-            .phase_ledger_mut()
-            .record(clock, StepPhase::SessionCreate);
-        let clock = self.runtime.phase_ledger().clock();
-        let tokenized = tokenize_prompt_input(
-            &self.fixture.tokenizer,
-            TokenizationRequest::new(prompt),
-            chat_formatter,
-        )?;
-        stop_conditions.prepared_stop_sequences = stop_conditions
-            .stop_text_sequences
-            .iter()
-            .map(|text| self.fixture.tokenizer.resolve_stop_sequence(text))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(
-                |error: TokenizerError| InferenceApiError::TokenizationFailed {
-                    reason: error.to_string(),
-                },
-            )?;
-        self.runtime
-            .phase_ledger_mut()
-            .record(clock, StepPhase::Tokenize);
-        let observer = InferenceApiObserver::new();
-        let prompt_token_count = tokenized.token_ids.len() as u64;
-        // A bucketed prefill's graph and plan have its bucket's length
-        // (`replay-bucketed-prefill`), as the engine's step expects.
-        let clock = self.runtime.phase_ledger().clock();
-        let (graph_length, component_graphs) = loop {
-            let graph_length = self.graph_cache.prefill_graph_length(prompt_token_count);
-            let component_graphs = match self.graph_cache.get(graph_length) {
-                Some(graphs) => graphs,
-                None => {
-                    let graphs = Arc::new(
-                        match &self.component_digest {
-                            Some(digest) => build_first_native_graphs_from_named_component(
-                                digest,
-                                &architecture_config_from_first_native_model_config(
-                                    &self.fixture.config,
-                                ),
-                                &self.fixture.identity,
-                                graph_length,
-                            )
-                            .map(|(graphs, _definition, _instance)| graphs),
-                            None => build_first_native_graphs_from_real_qwen_component(
-                                &self.fixture,
-                                graph_length,
-                            )
-                            .map(|(graphs, _definition, _instance)| graphs),
-                        }
-                        .map_err(|error| InferenceApiError::GraphPlanningFailed {
-                            reason: error.to_string(),
-                        })
-                        .map(|graphs| {
-                            self.graph_cache
-                                .prepare(&self.runtime, graphs, graph_length)
-                        })?,
-                    );
-                    self.graph_cache.insert(graph_length, Arc::clone(&graphs));
-                    graphs
-                }
-            };
-            // Padding rows are only invisible to KV history kept in place,
-            // where attention reads the first `key_count` rows: a graph whose
-            // KV edges have other readers runs at the prompt's exact length.
-            if (graph_length != prompt_token_count || component_graphs.logits_row)
-                && !component_graphs
-                    .prefill_memo
-                    .kv_edges_feed_only_attention(&component_graphs.prefill)
-            {
-                self.graph_cache.set_prefill_buckets(Vec::new());
-                continue;
+        let session = match create_inference_session(&mut self.runtime, session_request) {
+            Ok(session) => session,
+            Err(error) => {
+                self.runtime.phase_ledger_mut().end_step();
+                return Err(error);
             }
-            break (graph_length, component_graphs);
         };
         self.runtime
             .phase_ledger_mut()
-            .record(clock, StepPhase::GraphBuild);
-        let clock = self.runtime.phase_ledger().clock();
-        let prepared_plans = component_graphs
-            .prepared_plans(
-                &self.runtime,
-                &self.instance,
-                graph_length,
-                &self.provider_binding,
-            )
-            .map_err(|error| InferenceApiError::GraphPlanningFailed {
-                reason: error.to_string(),
-            })?;
-        let generation_request = build_generation_request(
-            GenerationRequestId::new("production-generation")?,
-            Some(session.clone()),
-            GenerationModelReference::ModelInstance(self.instance.clone()),
-            generation_tokenizer_reference(&self.fixture),
-            tokenized,
-            max_tokens,
-            parameters,
-            stop_conditions,
-            StreamingMode::TokenIds,
-        );
-        self.runtime
-            .phase_ledger_mut()
-            .record(clock, StepPhase::PlanPrepare);
-        let clock = self.runtime.phase_ledger().clock();
-        let generation_request = prepare_generation(&self.runtime, generation_request)?;
-        self.runtime
-            .phase_ledger_mut()
-            .record(clock, StepPhase::RequestValidate);
+            .record(clock, StepPhase::SessionCreate);
+        let result = (|| {
+            let clock = self.runtime.phase_ledger().clock();
+            let tokenized = tokenize_prompt_input(
+                &self.fixture.tokenizer,
+                prompt_tokenization_request(prompt),
+                chat_formatter,
+            )?;
+            stop_conditions.prepared_stop_sequences = stop_conditions
+                .stop_text_sequences
+                .iter()
+                .map(|text| self.fixture.tokenizer.resolve_stop_sequence(text))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(
+                    |error: TokenizerError| InferenceApiError::TokenizationFailed {
+                        reason: error.to_string(),
+                    },
+                )?;
+            self.runtime
+                .phase_ledger_mut()
+                .record(clock, StepPhase::Tokenize);
+            let observer = InferenceApiObserver::new();
+            let prompt_token_count = tokenized.token_ids.len() as u64;
+            // A bucketed prefill's graph and plan have its bucket's length
+            // (`replay-bucketed-prefill`), as the engine's step expects.
+            let clock = self.runtime.phase_ledger().clock();
+            let (graph_length, component_graphs) = loop {
+                let graph_length = self.graph_cache.prefill_graph_length(prompt_token_count);
+                let component_graphs = match self.graph_cache.get(graph_length) {
+                    Some(graphs) => graphs,
+                    None => {
+                        let graphs = Arc::new(
+                            match &self.component_digest {
+                                Some(digest) => {
+                                    build_first_native_graphs_from_named_component_for_artifact(
+                                        digest,
+                                        &architecture_config_from_first_native_model_config(
+                                            &self.fixture.config,
+                                        ),
+                                        &self.fixture.manifest.tensors,
+                                        &self.fixture.identity,
+                                        graph_length,
+                                    )
+                                }
+                                .map(|(graphs, _definition, _instance)| graphs),
+                                None => build_first_native_graphs_from_real_qwen_component(
+                                    &self.fixture,
+                                    graph_length,
+                                )
+                                .map(|(graphs, _definition, _instance)| graphs),
+                            }
+                            .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                                reason: error.to_string(),
+                            })
+                            .map(|graphs| {
+                                self.graph_cache
+                                    .prepare(&self.runtime, graphs, graph_length)
+                            })?,
+                        );
+                        self.graph_cache.insert(graph_length, Arc::clone(&graphs));
+                        graphs
+                    }
+                };
+                if component_graphs.history_input
+                    && (graph_length != prompt_token_count
+                        || self.graph_cache.is_prefill_bucket(graph_length))
+                {
+                    self.graph_cache.set_prefill_buckets(Vec::new());
+                    self.graph_cache.set_prefill_chunk(0);
+                    continue;
+                }
+                if component_graphs.history_input {
+                    super::history_decode_planning::validate_history_graph_pair(
+                        &component_graphs.prefill,
+                        &component_graphs.decode,
+                        prompt_token_count,
+                    )?;
+                }
+                // A chunked prefill's later passes read the earlier passes' rows
+                // through the KV history alone (`chunk-long-prefills`): a graph
+                // whose attention reads K or V from elsewhere runs every prompt
+                // in one pass.
+                if graph_length < prompt_token_count
+                    && !super::prefill_chunks::prefill_continues_history(&component_graphs.prefill)
+                {
+                    self.graph_cache.set_prefill_chunk(0);
+                    continue;
+                }
+                // Padding rows are only invisible to KV history kept in place,
+                // where attention reads the first `key_count` rows: a graph whose
+                // KV edges have other readers runs at the prompt's exact length,
+                // outside every bucket and the chunk.
+                if (graph_length != prompt_token_count
+                    || self.graph_cache.is_prefill_bucket(graph_length))
+                    && !component_graphs
+                        .prefill_memo
+                        .kv_edges_feed_only_attention(&component_graphs.prefill)
+                {
+                    self.graph_cache.set_prefill_buckets(Vec::new());
+                    self.graph_cache.set_prefill_chunk(0);
+                    continue;
+                }
+                // Padding rows would advance recurrent state past the prompt.
+                // A chunked prefill is safe when every pass is full: the
+                // executor stages each pass's state for the next one. Keep
+                // non-divisible prompts and padded buckets at exact length.
+                let full_recurrent_chunks = graph_length > 0
+                    && graph_length < prompt_token_count
+                    && prompt_token_count.is_multiple_of(graph_length)
+                    && super::prefill_chunks::recurrent_prefill_continues_history(
+                        &component_graphs.prefill,
+                    );
+                if component_graphs.recurrent
+                    && graph_length != prompt_token_count
+                    && !full_recurrent_chunks
+                {
+                    self.graph_cache.set_prefill_buckets(Vec::new());
+                    self.graph_cache.set_prefill_chunk(0);
+                    continue;
+                }
+                break (graph_length, component_graphs);
+            };
+            self.runtime
+                .phase_ledger_mut()
+                .record(clock, StepPhase::GraphBuild);
+            let clock = self.runtime.phase_ledger().clock();
+            let prepared_plans = component_graphs
+                .prepared_plans(
+                    &self.runtime,
+                    &self.instance,
+                    graph_length,
+                    &self.provider_binding,
+                )
+                .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                })?;
+            let generation_request = build_generation_request(
+                GenerationRequestId::new("production-generation")?,
+                Some(session.clone()),
+                GenerationModelReference::ModelInstance(self.instance.clone()),
+                generation_tokenizer_reference(&self.fixture),
+                tokenized,
+                max_tokens,
+                parameters,
+                stop_conditions,
+                StreamingMode::TokenIds,
+            );
+            self.runtime
+                .phase_ledger_mut()
+                .record(clock, StepPhase::PlanPrepare);
+            let clock = self.runtime.phase_ledger().clock();
+            let generation_request = prepare_generation(&self.runtime, generation_request)?;
+            self.runtime
+                .phase_ledger_mut()
+                .record(clock, StepPhase::RequestValidate);
+            self.runtime.phase_ledger_mut().end_step();
+            Ok(PreparedResidentProductionGeneration {
+                session: session.clone(),
+                generation_request,
+                prepared_plans,
+                observer,
+                max_generation_millis,
+            })
+        })();
+        match result {
+            Ok(prepared) => Ok(prepared),
+            Err(error) => Err(self.cleanup_failed_request(&session, None, error)),
+        }
+    }
+
+    /// Retire request-owned state even when the generation loop returns early.
+    /// Preserve the original error unless cleanup itself also fails.
+    pub(super) fn cleanup_failed_request(
+        &mut self,
+        session: &InferenceSessionId,
+        request: Option<&GenerationRequest>,
+        original: InferenceApiError,
+    ) -> InferenceApiError {
         self.runtime.phase_ledger_mut().end_step();
-        Ok(PreparedResidentProductionGeneration {
-            session,
-            generation_request,
-            prepared_plans,
-            observer,
-            max_generation_millis,
-        })
+        let release = match (self.runtime.model_execution_engine().cloned(), request) {
+            (Some(engine), Some(request)) => {
+                engine.release_request_state(&mut self.runtime, request)
+            }
+            _ => Ok(()),
+        };
+        let close = close_inference_session(&mut self.runtime, session);
+        let forget = if close.is_ok() {
+            self.runtime
+                .forget_closed_inference_session(session)
+                .map_err(InferenceApiError::from)
+        } else {
+            Ok(())
+        };
+        match release
+            .err()
+            .or_else(|| close.err())
+            .or_else(|| forget.err())
+        {
+            Some(cleanup) => InferenceApiError::GenerationFailed {
+                reason: format!("generation failed: {original}; cleanup failed: {cleanup}"),
+            },
+            None => original,
+        }
     }
 
     pub(super) fn finish_generation(
@@ -1883,7 +2829,7 @@ pub(super) fn expect_single_string_invocation_result(
         [ComponentValue::String(value)] => Ok(value.clone()),
         values => Err(E2eConformanceError::GraphValidationFailed {
             reason: format!(
-                "Qwen Component export '{operation}' returned {values:?}, expected a single string"
+                "Model Component export '{operation}' returned {values:?}, expected a single string"
             ),
         }),
     }

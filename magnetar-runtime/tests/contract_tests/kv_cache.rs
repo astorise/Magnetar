@@ -3,14 +3,14 @@ use magnetar_runtime::{
     GenerationParameters, GenerationTokenizerReference, KvCache, KvCacheCompatibility,
     KvCacheError, KvCacheId, KvCacheLayoutMetadata, KvCacheLifecycleState, KvCacheObservationKind,
     KvCachePageMetadata, KvCachePolicy, KvCacheResidency, KvCacheRetentionPolicy, KvCacheScope,
-    KvCacheSharingPolicy, MemoryAllocationClass, MemoryAllocationState, MemoryManagerConfig,
-    MemoryPlacement, ModelArtifactId, ModelArtifactKind, ModelDigest, ModelInstanceId, ModelName,
-    ModelRevision, PrefixCacheBackingKvCache, PrefixCacheCompatibility, PrefixCacheEntry,
-    PrefixCacheEntryId, PrefixCacheFingerprint, PrefixCacheLifecycleState, PrefixCachePolicy,
-    PrefixCacheSharingPolicy, PrefixFingerprint, ProviderBinding, ResourceAffinity, Runtime,
-    RuntimeConfig, SessionCreationRequest, SessionMemoryBudget, SessionPolicy, SpecialToken,
-    SpecialTokenKind, TokenIdRange, TokenizerArtifactId, TokenizerFamily, TokenizerId,
-    TokenizerMetadata, TokenizerRevision,
+    KvCacheSharingPolicy, KvTenantId, MemoryAllocationClass, MemoryAllocationState,
+    MemoryManagerConfig, MemoryPlacement, ModelArtifactId, ModelArtifactKind, ModelDigest,
+    ModelInstanceId, ModelName, ModelRevision, PrefixCacheBackingKvCache, PrefixCacheCompatibility,
+    PrefixCacheEntry, PrefixCacheEntryId, PrefixCacheFingerprint, PrefixCacheLifecycleState,
+    PrefixCachePolicy, PrefixCacheSharingPolicy, PrefixFingerprint, ProviderBinding,
+    ResourceAffinity, Runtime, RuntimeConfig, SessionCreationRequest, SessionMemoryBudget,
+    SessionPolicy, SpecialToken, SpecialTokenKind, TokenIdRange, TokenizerArtifactId,
+    TokenizerFamily, TokenizerId, TokenizerMetadata, TokenizerRevision,
 };
 use std::collections::BTreeSet;
 
@@ -223,6 +223,86 @@ fn kv_cache_reuse_validates_model_tokenizer_prompt_and_affinity() {
 }
 
 #[test]
+fn kv_cache_reuse_rejects_incompatible_declared_model_and_attention_metadata() {
+    let mut declared = compatibility();
+    declared.model_architecture = Some("component-v1".into());
+    declared.model_revision = Some("revision-1".into());
+    declared.tokenizer_vocabulary_size = 512;
+    declared.attention_implementation = Some("attention-a".into());
+    let mut created = cache(KvCacheScope::RuntimeCache);
+    created.compatibility = declared.clone();
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let id = runtime.create_kv_cache(created).unwrap();
+    runtime.prefill_kv_cache_completed(&id, 1).unwrap();
+    runtime
+        .validate_kv_cache_reuse(&id, &declared, None)
+        .unwrap();
+
+    for (name, requested, expected) in [
+        (
+            "architecture",
+            {
+                let mut value = declared.clone();
+                value.model_architecture = Some("component-v2".into());
+                value
+            },
+            KvCacheError::CacheModelMismatch,
+        ),
+        (
+            "missing architecture",
+            {
+                let mut value = declared.clone();
+                value.model_architecture = None;
+                value
+            },
+            KvCacheError::CacheModelMismatch,
+        ),
+        (
+            "revision",
+            {
+                let mut value = declared.clone();
+                value.model_revision = Some("revision-2".into());
+                value
+            },
+            KvCacheError::CacheModelMismatch,
+        ),
+        (
+            "vocabulary",
+            {
+                let mut value = declared.clone();
+                value.tokenizer_vocabulary_size = 513;
+                value
+            },
+            KvCacheError::CacheTokenizerMismatch,
+        ),
+        (
+            "unknown vocabulary",
+            {
+                let mut value = declared.clone();
+                value.tokenizer_vocabulary_size = 0;
+                value
+            },
+            KvCacheError::CacheTokenizerMismatch,
+        ),
+        (
+            "attention",
+            {
+                let mut value = declared.clone();
+                value.attention_implementation = Some("attention-b".into());
+                value
+            },
+            KvCacheError::CacheLayoutMismatch,
+        ),
+    ] {
+        assert_eq!(
+            runtime.validate_kv_cache_reuse(&id, &requested, None),
+            Err(expected),
+            "accepted {name}"
+        );
+    }
+}
+
+#[test]
 fn kv_cache_memory_uses_memory_manager_kv_class_and_tracks_allocation() {
     let mut runtime = Runtime::initialize(RuntimeConfig {
         memory: MemoryManagerConfig {
@@ -288,8 +368,7 @@ fn kv_cache_policy_redacts_observability_and_denies_sharing_by_default() {
     ));
     assert!(
         runtime
-            .kv_caches()
-            .observations()
+            .kv_cache_observations()
             .iter()
             .all(|event| !event.raw_prompt_available
                 && !event.raw_cache_available
@@ -297,8 +376,7 @@ fn kv_cache_policy_redacts_observability_and_denies_sharing_by_default() {
     );
     assert!(
         runtime
-            .kv_caches()
-            .observations()
+            .kv_cache_observations()
             .iter()
             .any(|event| event.kind == KvCacheObservationKind::SharingDenied)
     );
@@ -315,6 +393,82 @@ fn kv_cache_session_policy_can_release_or_retain_on_close() {
         cache.policy.retention,
         KvCacheRetentionPolicy::ReleaseOnSessionClose
     );
+}
+
+/// A session-scoped source that releases with its session, forked for a
+/// tenant. Returns the source and its fork.
+fn session_source_with_fork(
+    runtime: &mut Runtime,
+    session: &magnetar_runtime::InferenceSessionId,
+) -> (KvCacheId, KvCacheId) {
+    let tenant = KvTenantId::new("tenant-a").unwrap();
+    let mut source = cache(KvCacheScope::Session).with_session(session.clone());
+    source.policy = KvCachePolicy {
+        retention: KvCacheRetentionPolicy::ReleaseOnSessionClose,
+        sharing: KvCacheSharingPolicy::AllowReadOnlySealed,
+        ..KvCachePolicy::default()
+    };
+    let source_id = runtime.create_kv_cache_for_tenant(&tenant, source).unwrap();
+    runtime.prefill_kv_cache_completed(&source_id, 3).unwrap();
+    let fork_id = runtime
+        .fork_kv_prefix_for_tenant(
+            &tenant,
+            &source_id,
+            &compatibility(),
+            magnetar_runtime::kv_page_pool::KvForkScope::SealedPrefix,
+        )
+        .unwrap();
+    (source_id, fork_id)
+}
+
+/// A fork of a session-scoped cache belongs to that session, so closing the
+/// session releases the fork and its shared pages with the source.
+#[test]
+fn closing_the_source_session_releases_its_prefix_fork() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let session = runtime
+        .create_inference_session(session_creation_request())
+        .unwrap();
+    let (source, fork) = session_source_with_fork(&mut runtime, &session);
+    assert_eq!(
+        runtime.kv_cache(&fork).unwrap().session,
+        Some(session.clone())
+    );
+
+    runtime.close_inference_session(&session).unwrap();
+
+    assert_eq!(
+        runtime.kv_cache(&source).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(
+        runtime.kv_cache(&fork).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 0);
+}
+
+/// Expiring the source session releases its fork too.
+#[test]
+fn expiring_the_source_session_releases_its_prefix_fork() {
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let mut request = session_creation_request();
+    request.policy.total_ttl_millis = Some(100);
+    request.created_at_millis = 1;
+    let session = runtime.create_inference_session(request).unwrap();
+    let (source, fork) = session_source_with_fork(&mut runtime, &session);
+
+    assert_eq!(runtime.expire_inference_sessions(200), vec![session]);
+
+    assert_eq!(
+        runtime.kv_cache(&source).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(
+        runtime.kv_cache(&fork).unwrap().lifecycle,
+        KvCacheLifecycleState::Released
+    );
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 0);
 }
 
 #[test]
@@ -417,10 +571,7 @@ fn kv_cache_releases_model_instance_state_on_unload() {
     let cache_id = runtime.create_kv_cache(model_cache).unwrap();
     runtime.prefill_kv_cache_completed(&cache_id, 1).unwrap();
 
-    runtime
-        .kv_caches_mut()
-        .release_model_instance_caches(&instance)
-        .unwrap();
+    runtime.release_model_instance_kv_caches(&instance).unwrap();
 
     assert_eq!(
         runtime.kv_cache(&cache_id).unwrap().lifecycle,
@@ -478,4 +629,146 @@ fn inference_api_kv_cache_policy_covers_enabled_scope_budget_reuse_eviction_priv
     assert!(policy.prefix_reuse_allowed);
     assert!(policy.privacy_redaction_required);
     assert_eq!(policy.sharing, KvCacheSharingPolicy::AllowWithinSession);
+}
+
+/// `per-layer-kv-geometry`: with per-layer row widths, the estimate sums
+/// the K and V rows of each layer that keeps its own, at its width.
+#[test]
+fn per_layer_row_widths_replace_the_uniform_kv_estimate() {
+    let uniform = KvCacheLayoutMetadata::contiguous(3, 2, 4, 10, ComputeDType::Float32);
+    assert_eq!(
+        uniform.estimated_storage_bytes().unwrap(),
+        3 * 2 * 2 * 4 * 10 * 4
+    );
+    let layered = uniform.with_layer_row_widths(vec![Some(4), Some(6), None]);
+    assert_eq!(
+        layered.estimated_storage_bytes().unwrap(),
+        (4 + 6) * 2 * 10 * 4
+    );
+}
+
+/// `express-latent-attention-forms`: V rows narrower than K rows (expanded
+/// latent attention) are counted at their own width.
+#[test]
+fn per_layer_value_row_widths_size_v_apart_from_k() {
+    let layered = KvCacheLayoutMetadata::contiguous(2, 2, 4, 10, ComputeDType::Float32)
+        .with_layer_row_widths(vec![Some(12), Some(12)])
+        .with_layer_value_row_widths(vec![Some(8), Some(8)]);
+    assert_eq!(
+        layered.estimated_storage_bytes().unwrap(),
+        2 * (12 + 8) * 10 * 4
+    );
+}
+
+/// A history is continued and reused only in the KV precisions it was
+/// written in (`quantize-kv-history` 1.3): K and V precisions are both part
+/// of the compatibility key, so `f32` never matches a quantized history, a
+/// K-only quantization never matches a V-only one, and an identical pair
+/// reuses.
+#[test]
+fn kv_cache_reuse_rejects_a_different_kv_precision() {
+    let f32_history = compatibility();
+    let mut k_tq4 = compatibility();
+    k_tq4.quantization_mode = Some("turboquant-kv:k=tq4,v=f32".into());
+    let mut v_tq4 = compatibility();
+    v_tq4.quantization_mode = Some("turboquant-kv:k=f32,v=tq4".into());
+    let mut both_tq4 = compatibility();
+    both_tq4.quantization_mode = Some("turboquant-kv:k=tq4,v=tq4".into());
+
+    assert_eq!(
+        f32_history.validate_reuse(&both_tq4),
+        Err(KvCacheError::CacheDTypeMismatch)
+    );
+    assert_eq!(
+        both_tq4.validate_reuse(&f32_history),
+        Err(KvCacheError::CacheDTypeMismatch)
+    );
+    assert_eq!(
+        k_tq4.validate_reuse(&v_tq4),
+        Err(KvCacheError::CacheDTypeMismatch)
+    );
+    assert_eq!(both_tq4.validate_reuse(&both_tq4.clone()), Ok(()));
+
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let mut created = cache(KvCacheScope::RuntimeCache);
+    created.policy.sharing = KvCacheSharingPolicy::AllowReadOnlySealed;
+    created.compatibility = both_tq4.clone();
+    let id = runtime.create_kv_cache(created).unwrap();
+    runtime.prefill_kv_cache_completed(&id, 3).unwrap();
+    runtime
+        .validate_kv_cache_reuse(&id, &both_tq4, None)
+        .unwrap();
+    assert!(
+        runtime
+            .validate_kv_cache_reuse(&id, &f32_history, None)
+            .is_err()
+    );
+}
+
+/// Tenant A's cache is reachable only through the tenant-scoped Runtime
+/// methods, and tenant B gets the same `CacheNotFound` an unknown id gets for
+/// every one of them. B's refused calls change nothing, and A still works.
+#[test]
+fn runtime_tenant_methods_refuse_another_tenants_kv_cache() {
+    use magnetar_runtime::kv_page_pool::KvForkScope;
+
+    let mut runtime = Runtime::initialize(RuntimeConfig::default());
+    let owner = KvTenantId::new("tenant-a").unwrap();
+    let other = KvTenantId::new("tenant-b").unwrap();
+    let mut source = cache(KvCacheScope::RuntimeCache);
+    source.policy = KvCachePolicy {
+        sharing: KvCacheSharingPolicy::AllowWithinSession,
+        ..KvCachePolicy::default()
+    };
+    let id = runtime.create_kv_cache_for_tenant(&owner, source).unwrap();
+    runtime.prefill_kv_cache_completed(&id, 3).unwrap();
+
+    let refused = Err(KvCacheError::CacheNotFound);
+    assert_eq!(
+        runtime.kv_cache_for_tenant(&other, &id).map(|_| ()),
+        refused
+    );
+    assert_eq!(
+        runtime
+            .kv_cache_page_metadata_for_tenant(&other, &id)
+            .map(|_| ()),
+        refused
+    );
+    assert_eq!(
+        runtime.validate_kv_cache_reuse_for_tenant(&other, &id, &compatibility(), None),
+        refused
+    );
+    assert_eq!(
+        runtime
+            .fork_kv_prefix_for_tenant(&other, &id, &compatibility(), KvForkScope::SealedPrefix)
+            .map(|_| ()),
+        refused
+    );
+    assert_eq!(
+        runtime.truncate_kv_cache_for_tenant(&other, &id, 1),
+        refused
+    );
+    assert_eq!(runtime.release_kv_cache_for_tenant(&other, &id), refused);
+    assert_eq!(runtime.evict_kv_cache_for_tenant(&other, &id), refused);
+
+    // Nothing B attempted changed A's cache or its pages.
+    let kept = runtime.kv_cache_for_tenant(&owner, &id).unwrap();
+    assert_eq!(kept.lifecycle, KvCacheLifecycleState::Ready);
+    assert_eq!(kept.layout.current_token_length, 3);
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 1);
+    assert_eq!(runtime.kv_page_pool_stats().shared_pages, 0);
+
+    // The owner's own operations still work.
+    runtime
+        .truncate_kv_cache_for_tenant(&owner, &id, 1)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .kv_cache_page_metadata_for_tenant(&owner, &id)
+            .unwrap()
+            .page_count,
+        1
+    );
+    runtime.release_kv_cache_for_tenant(&owner, &id).unwrap();
+    assert_eq!(runtime.kv_page_pool_stats().live_pages, 0);
 }

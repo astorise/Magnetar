@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "magnetar-windowed-kv-history-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+magnetar-component-api = { git = "https://github.com/astorise/magnetar-component-api", rev = "3cbed16264a49dadc800a952d11e5fe3f0a5dcad", features = ["v1_17"] }

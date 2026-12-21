@@ -1,0 +1,51 @@
+schema: magnetar-component-artifact
+schema_version: 1
+artifact:
+  kind: component
+  digest:
+    algorithm: sha256
+    value: "sha256:0176a5835761c6136ba4ed5460bcba8a4dff9d676326830bc8a555e92115b8e1"
+component:
+  name: "magnetar.deepseek.real"
+  version: "0.1.0"
+  description: "The DeepSeek Model Component (DeepSeekMoE, DeepSeek-V2 latent attention)"
+  role: "deepseek-model-component"
+runtime:
+  magnetar:
+    min_version: "0.1.2"
+compatibility:
+  architecture_families:
+    - deepseek
+    - deepseek_v2
+    - deepseek_v3
+    - deepseek2
+    - glm4_moe_lite
+    - kimi_k2
+  artifact_formats:
+    - huggingface
+    - gguf
+wit:
+  imports:
+    - package: "magnetar:model-component-graph"
+      interface: "graph-builder"
+      version: "1.10.0"
+    - package: "magnetar:model-component-graph"
+      interface: "model-config"
+      version: "1.10.0"
+  exports: []
+capabilities:
+  requires: []
+authority:
+  requires: []
+engine:
+  profile: "native"
+  features:
+    - component-model
+    - resource-limits
+publisher:
+  id: "local-dev"
+  name: "Local Development"
+source:
+  kind: "local"
+  uri: "./fixtures/components/deepseek-real.component.wasm"
+signatures: []

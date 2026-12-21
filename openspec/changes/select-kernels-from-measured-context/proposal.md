@@ -36,7 +36,7 @@ Existing contracts to reuse:
 
 - `A01`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
 - `A06`: [`attribute-redacted-inference-costs`](../attribute-redacted-inference-costs/proposal.md).
-- `C02`: [`cache-and-optimize-prepared-graphs`](../cache-and-optimize-prepared-graphs/proposal.md).
+- `C02`: [`cache-and-optimize-prepared-graphs`](../cache-and-optimize-prepared-graphs/proposal.md), for `C05` and `C09` only. `C01` does not depend on it: `C01` comes first, `C02` and `C03` depend on `C01`, and `C05` and `C09` follow `C02`.
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 

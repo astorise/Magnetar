@@ -7,9 +7,9 @@
 ## 2. Verification and n-gram drafts (stage 1)
 
 - [ ] 2.1 Implement the verify step: extend graph over the last committed token plus `k` drafts, greedy acceptance, the target's correction, KV commit of accepted rows only.
-- [ ] 2.2 Implement the n-gram draft source over the request's prompt and generated tokens.
+- [x] 2.2 Implement the n-gram draft source over the request's prompt and generated tokens.
 - [ ] 2.3 Add `GenerationParameters` speculation settings, the instance default, the disable control and drafted/accepted usage counts.
-- [ ] 2.4 Capture and replay verify steps for a small set of draft lengths; adaptive length within the bound; per-request fallback to target-only steps.
+- [ ] 2.4 Capture and replay verify steps for a small set of draft lengths; adaptive length within the bound; per-request fallback to target-only steps. (Note: adaptive length and per-request fallback now run on the production step path through `SpeculationController`; capture and replay of verify steps is still open and needs a device.)
 - [ ] 2.5 Tests: greedy identity with target-only generation (tiny bundle on Reference CPU, real checkpoint on CUDA); all-rejected and all-accepted steps; cancellation during verification leaves committed KV unchanged; no cross-request draft input.
 - [ ] 2.6 Campaign: Qwen2.5 and Mistral 7B (`Q8_0`, `Q4_K_M`) on the RTX 3060, code and prose prompts: acceptance rate, tokens per step, TPOT with and without speculation.
 
@@ -30,4 +30,70 @@
 
 - [ ] 5.1 cargo fmt/clippy/tests in the Runtime, affected Providers and Components; WIT validation; native and `wasm32` builds.
 - [ ] 5.2 Document the controls, the exactness guarantee, the measured gains per prompt class and the limits (no prefill effect, acceptance-dependent).
-- [ ] 5.3 Update the roadmap coverage index (E08 for stages 1-2, F03 and E09 for stage 3) only with qualified evidence.
+- [x] 5.3 Update the roadmap coverage index (E08 for stages 1-2, F03 and E09 for stage 3) only with qualified evidence. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.27.1). Carried there, not verified in this repository.
+
+## Implementation status (runtime slice, Reference CPU not yet driven)
+
+Ticked: 2.2 (n-gram source, earlier change). Changed without ticking: `GenerationUsage.speculation` is populated from `SpeculativeSession` stats via `SpeculativeOutput::usage` (2.3 part); the env disable mirror `MAGNETAR_DISABLE_SPECULATION` is applied in `SpeculativeSession::new`. The commit rule was reviewed: the spec and design now both state that the pending token and accepted drafts are committed by a step, and the correction becomes the next pending token (measured: the rule does not change verify passes per token).
+
+Not ticked, with reasons:
+- 2.1: the verify step over an extend graph is not implemented; `build-extend-graph` (1.1) and the multi-row attention check (1.2) are open.
+- 2.3: the per-Model-Instance default is not added; no real generation path consumes it yet.
+- 2.4, 2.5, 2.6: no adaptive captured lengths, no real-Component identity tests, no campaign.
+- 3.x, 4.x, 5.x: not started.
+
+## Implementation status (engine slice 2: variable commit and multi-row verify, Reference CPU)
+
+Implemented on the step API, not on the generation loop: `step_verify` runs the Component's history-prefill graph over the pending token and drafts at length `k+1`, without the last-row logits gather, and returns every row's logits; `step_commit_verified` adopts the pending row and the accepted drafts' rows only (`j+1`), and the correction becomes the pending token; `ProductionVerifyTarget` drives `SpeculativeSession` through these passes. The design is recorded in design.md ("Engine design"). The `build-extend-graph` export (1.1) is out of scope for this slice, so the verify pass uses the existing history-prefill graph.
+
+Verified on Reference CPU (real Qwen Component fixture): greedy identity with non-speculative generation for k in {1, 2, 4} on three prompts, one of them repetitive so the n-gram source drafts (`speculative_greedy_matches_generation_for_k_1_2_4`); scripted all-accepted and all-rejected verification steps for k in {1, 2, 4} (`scripted_all_accepted_and_all_rejected_verify_steps_match_generation`); verification protocol refusals (`verify_pass_commits_as_a_whole_and_refuses_out_of_order_calls`); cancellation of a pending pass (`cancelled_verify_pass_leaves_no_state_for_the_next_session`); bf16 stores are Unsupported (`verification_under_bf16_kv_is_unsupported_and_changes_nothing`); the commit contract on the toy target (`commit_receives_exactly_the_accepted_drafts_and_the_correction`).
+
+Not ticked, with reasons:
+- 2.1: the verify step exists, but it uses the history-prefill graph, not an extend graph export (1.1, out of scope here), and the real generation loop does not run it.
+- 2.3: no `GenerationParameters` speculation setting and no per-instance default; no usage counts reach `GenerationUsage` from the production path.
+- 2.4: no captured verify lengths and no adaptive length on the production path.
+- 2.5: the Reference CPU identity, all-accepted, all-rejected and protocol tests exist. Missing: the real-checkpoint CUDA identity test, a test that committed KV is unchanged while a live session holds a pending pass (cancel closes the session), and a test that drafts never see another request's history.
+- 1.3: speculation is not reported Unsupported for Components without the export (the step API has no export check).
+- 2.6, 3.x, 4.x, 5.x: not started or need hardware and checkpoints.
+
+## Implementation status (production path slice: settings and identity on the real generation call)
+
+Wired: `GenerationParameters::speculation` now drives the production generation path. A request with speculation enabled runs through the step API (`magnetar-runtime/src/first_native_runtime/reuse.rs`): the first token comes from the step prefill, then `SpeculativeSession` verifies n-gram drafts through `ProductionVerifyTarget`. Usage reports the drafted and accepted counts (`GenerationUsage.speculation`). Refused, not run: stochastic selection (`GenerationParameters::validate`), and recurrent models (`prompt_graphs_recurrent`). Quantized KV stores (bf16, q8_0) keep the plain target-only loop on the step path, because verification is f32-only; no drafts are proposed there and the stats are absent. The env disable (`MAGNETAR_DISABLE_SPECULATION`) is honored. Verified on Reference CPU, real Qwen Component fixture: `greedy_tokens_are_identical_with_and_without_reuse_and_speculation_on_f32` (k = 1, 2, 4), `greedy_tokens_are_identical_under_bf16_and_q8_0_kv`, `speculation_accepts_correct_drafts_and_rejects_wrong_ones`, `streaming_with_reuse_and_speculation_delivers_the_loop_tokens`, `speculation_is_refused_for_stochastic_selection`. Mutation checks: each of drafts dropped, quantized guard removed, and stochastic refusal removed is caught by a failing test.
+
+Ticked in this pass: none. Not ticked, with reasons:
+- 2.1: the verify step runs on the production path, but over the history-prefill graph, not an extend graph export (1.1 is open).
+- 2.3: the `GenerationParameters` settings, the disable control and usage counts exist; the per-Model-Instance default does not.
+- 2.4: no captured verify lengths and no adaptive length on the production path; the fallback is per-model (quantized stores), not per-request.
+- 2.5: missing the real-checkpoint CUDA identity test, a cancellation-during-verification test (cancellation is checked between steps only), and a test that drafts never see another request's history (the history is built per request, not tested).
+- 1.3: no export check; speculation is not reported Unsupported for Components without the export.
+- 2.6, 3.x, 4.x, 5.x: not started, or need hardware and checkpoints.
+
+## Implementation status (speculation control and draft-source slice, pure logic)
+
+New modules, no device and no generation-path change: `magnetar-runtime/src/speculation_control.rs` (acceptance window, draft-length ladder, per-request fallback state machine) and `magnetar-runtime/src/draft_source.rs` (`DraftSource` trait, `TokenizerIdentity` check, `DraftModelSource` over a `DraftDecoder` with KV rows counted in a ledger `KvPagePool`, trimmed to the accepted prefix with `KvPagePool::truncate`). Tests: `speculation_control_tests.rs` and `draft_source_tests.rs` (32 tests, deterministic toy models). Mutation checks: trim off by one row, family check removed, fallback at equality, ladder down at exactly half: each fails a test.
+
+Ticked in this pass: none. Not ticked, with reasons:
+- 2.4: the adaptive length (a ladder of 1, 2, 4 and the bound, one rung per step, never above the bound) and the per-request fallback to target-only exist as pure logic in `speculation_control.rs`, with unit tests. They are not wired into the production path: `SpeculativeSession::adapt` in `speculative_generation.rs` still keeps its own inline rule, and the session's `step` takes only the n-gram source. Wiring needs an edit to `speculative_generation.rs`, which was outside this change's file zone. Capture and replay of verify steps for lengths 1, 2, 4 is not done: it needs a device and the extend-graph export (1.1).
+- 3.1: the source abstraction, the tokenizer identity check and the KV advance and trim are implemented and tested against a toy decoder. Missing: the second Model Instance itself (no loader path builds a draft `DraftDecoder` from a trust-verified instance; trust verification is not re-checked in this module), and no production caller uses `DraftModelSource`. Wiring needs the same `speculative_generation.rs` edit (a `step` that takes `&mut dyn DraftSource`), and a `DraftDecoder` implementation over a Model Instance.
+- 3.3: the tokenizer mismatch rejection and greedy identity through `SpeculativeSession::step_with_drafts` with a draft-model source are tested on toy models. Not done: the real-checkpoint identity test, and the statistical test under stochastic sampling (3.2 is open).
+- 2.5 and 2.3: unchanged; the cancellation-during-verification and per-request draft isolation tests remain open.
+
+## Implementation status (wiring slice: controller and draft source inside SpeculativeSession, toy models)
+
+Wired, opt-in, defaults unchanged: `SpeculativeSession::with_controller` hands the draft length and the target-only fallback to a `SpeculationController` and replaces the inline `adapt` rule; `SpeculativeSession::step_with_source` and `run_with_source` take any `&mut dyn DraftSource` (the n-gram drafter path through `step`/`run` is unchanged and still byte-identical); the source is told the accepted count after the target commits (`sync_after_verify`); a finished session proposes nothing. `SpeculationError::Draft` carries draft-source failures. Tests: `magnetar-runtime/src/tests/speculation_wiring_tests.rs` (11 tests: n-gram path equals the source path, all-accepted and all-rejected draft-model steps with KV checked after every step, mixed acceptance, usage counts from the steps and from `run_with_source`, controller ladder replaces the inline rule, controller fallback mid-request, finished session does not feed the source, failing source leaves the session unchanged, boxed `DraftModelSource` end to end with a mismatched tokenizer refused at construction, controller bound above the session bound refused). Mutation checks: source sync removed, controller ignored, fallback not applied, draft KV trim off by one: each makes a test fail. Gates: fmt, layering-check, clippy `-D warnings` (workspace, all targets), no-default-features check, wasm32 all-features check, `cargo test -p magnetar-runtime --lib` (1622 passed, 1 ignored).
+
+Ticked in this pass: none. Not ticked, with reasons:
+- 2.4: the adaptive ladder and the per-request fallback now run in `SpeculativeSession` (opt-in). Still open: capture and replay of verify steps for lengths 1, 2 and 4 (needs a device and the extend-graph export of 1.1), and the production generation path (`first_native_runtime/reuse.rs`) does not attach a controller yet (that file is outside this change's zone).
+- 3.1: `DraftModelSource` is used by `SpeculativeSession` end to end with the tokenizer identity enforced at construction. Still open from the task text: the draft decoder is not built from a trust-verified Model Instance (no loader path yields one; trust is not re-checked in `draft_source.rs`), and no production caller passes a draft model.
+- 2.5, 2.3, 3.2, 3.3: unchanged. Cancellation during verification and per-request draft isolation remain untested; the stochastic acceptance test needs 3.2.
+- Note on draft KV: after a step where every draft is accepted, the draft decoder's row for the last accepted draft is fed by the next proposal (lazy catch-up), so the draft KV is at most one row behind the committed prefix; it equals the committed prefix after any step with a rejected draft.
+- Outside the file zone: one line `mod speculation_wiring_tests;` added to `magnetar-runtime/src/tests.rs` to register the new test module.
+
+## Implementation status (production speculation controller slice, task 2.4)
+
+Wired: `first_native_runtime/reuse.rs` (`run_speculative`) now builds a `SpeculationController` with `for_request` over the effective settings (kill switch applied) and greedy parameters. Each step draws its draft length from the controller and feeds the step's drafted and accepted counts back with `observe_step`. Adaptive length stays on the ladder within the bound, and after a low-acceptance window the request runs target-only steps (empty drafts) for the rest of its life. The controller attaches in `reuse.rs` rather than in `SpeculativeSession`: a `with_controller` constructor does not exist and `speculative_generation.rs` is outside this slice's file zone, so the session keeps its own inline adaptation, which the production path no longer reads. Tests: `first_native_runtime/reuse/speculation_controller_tests.rs` (5 tests on the Reference CPU Qwen fixture): greedy identity with usage counts for all-accepted and all-rejected drafts; draft length trajectory `4, 2, 1, ...` then zero after the window; low-acceptance fallback after eight drafted steps (11 steps, 3 target-only); kill-switch values keep every step target-only with no draft requested; unset or falsy values keep speculation on. Mutation checks: session length instead of controller, observations dropped, kill switch ignored; each fails a test.
+
+Ticked in this pass: none. Not ticked, with reasons:
+- 2.4: the adaptive length and per-request fallback are on the production path and tested. Capture and replay of verify steps for lengths 1, 2, 4 is not done: it needs a device and the extend-graph export (1.1).
+- The kill switch is tested through its pure mapping (`speculation_for_request`), not by setting `MAGNETAR_DISABLE_SPECULATION` in the process: the test binary runs in parallel and the environment is shared, so the env read itself is covered only by code review.
+- 2.5: the cancellation-during-verification test and the per-request draft isolation test remain open.

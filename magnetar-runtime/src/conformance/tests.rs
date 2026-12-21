@@ -174,6 +174,9 @@ fn provider_conformance_profile_ids_mark_hardware_profiles_optional() {
         ProviderConformanceProfile::Metal,
         ProviderConformanceProfile::OpenVino,
         ProviderConformanceProfile::Qnn,
+        ProviderConformanceProfile::Rocm,
+        ProviderConformanceProfile::Tpu,
+        ProviderConformanceProfile::WebGpu,
     ]);
 
     assert!(profile_ids["provider-core"]);
@@ -181,6 +184,9 @@ fn provider_conformance_profile_ids_mark_hardware_profiles_optional() {
     assert!(!profile_ids["provider-hardware-metal"]);
     assert!(!profile_ids["provider-hardware-openvino"]);
     assert!(!profile_ids["provider-hardware-qnn"]);
+    assert!(!profile_ids["provider-hardware-rocm"]);
+    assert!(!profile_ids["provider-hardware-tpu"]);
+    assert!(!profile_ids["provider-hardware-webgpu"]);
 }
 
 #[test]

@@ -226,7 +226,7 @@ impl fmt::Display for FirstScopeError {
 impl Error for FirstScopeError {}
 
 pub fn first_operator_scope() -> &'static [OperatorScopeEntry] {
-    &FIRST_OPERATOR_SCOPE
+    FIRST_OPERATOR_SCOPE
 }
 
 pub fn future_optimized_operators() -> &'static [FutureOptimizedOperator] {
@@ -434,6 +434,19 @@ fn validate_first_scope_attributes(
             }
             Ok(())
         }
+        // A graph joins heads (`express-latent-attention-forms`); joining KV
+        // history rows is the Runtime's own.
+        "concat" => {
+            if crate::operator::concat_axis(attributes) != Some(crate::operator::ConcatAxis::Heads)
+            {
+                return Err(FirstScopeError::new(
+                    FirstScopeErrorCode::AttributeUnsupported,
+                    "a graph's concat must join heads (axis 'heads')",
+                )
+                .with_operator(operator.clone()));
+            }
+            Ok(())
+        }
         "rope" => {
             if let Some(OperatorAttributeValue::String(position_mode)) =
                 attributes.get("position_mode")
@@ -451,7 +464,7 @@ fn validate_first_scope_attributes(
     }
 }
 
-const FIRST_OPERATOR_SCOPE: [OperatorScopeEntry; 35] = [
+const FIRST_OPERATOR_SCOPE: &[OperatorScopeEntry] = &[
     required_now("embedding", OperatorFamily::Tensor, true),
     required_now("matmul", OperatorFamily::LinearAlgebra, true),
     required_now("rmsnorm", OperatorFamily::Normalization, true),
@@ -468,9 +481,45 @@ const FIRST_OPERATOR_SCOPE: [OperatorScopeEntry; 35] = [
     // `execute-and-cache-moe-experts` F02: a routed mixture-of-experts MLP
     // and its shared expert's sigmoid-scaled output.
     first_decoder_optional("moe-experts", OperatorFamily::LinearAlgebra),
+    first_decoder_optional("mamba2-mixer", OperatorFamily::LinearAlgebra),
+    first_decoder_optional("gated-delta-mixer", OperatorFamily::LinearAlgebra),
+    // `support-qwen38-flash-next` lot 3: Qwen4-Exp's blocks.
+    first_decoder_optional("gated-residual", OperatorFamily::LinearAlgebra),
+    first_decoder_optional("gated-residual-final", OperatorFamily::LinearAlgebra),
+    first_decoder_optional("gated-residual-inject", OperatorFamily::Tensor),
+    first_decoder_optional("repeat-features", OperatorFamily::Tensor),
+    first_decoder_optional("qsa-select", OperatorFamily::Tensor),
+    first_decoder_optional("ngram-embedding", OperatorFamily::Tensor),
+    first_decoder_optional("ngram-ple", OperatorFamily::LinearAlgebra),
+    first_decoder_optional("mamba3-mimo", OperatorFamily::LinearAlgebra),
+    first_decoder_optional("mamba3-mixer", OperatorFamily::LinearAlgebra),
+    first_decoder_optional("remainder-scalar", OperatorFamily::Tensor),
+    first_decoder_optional("add-scalar", OperatorFamily::Tensor),
+    first_decoder_optional("token-shift", OperatorFamily::Tensor),
+    first_decoder_optional("position-range", OperatorFamily::Tensor),
+    first_decoder_optional("flatten-heads", OperatorFamily::Tensor),
+    first_decoder_optional("l2-normalize", OperatorFamily::Normalization),
+    first_decoder_optional("differential-attention", OperatorFamily::Attention),
+    first_decoder_optional(
+        "projected-differential-attention",
+        OperatorFamily::Attention,
+    ),
+    first_decoder_optional(
+        "windowed-projected-differential-attention",
+        OperatorFamily::Attention,
+    ),
+    first_decoder_optional("affine-layernorm", OperatorFamily::Normalization),
+    first_decoder_optional("gelu-exact", OperatorFamily::Activation),
+    first_decoder_optional("slice-last", OperatorFamily::Tensor),
     first_decoder_optional("row-scale", OperatorFamily::Tensor),
+    first_decoder_optional("geodesic-residual", OperatorFamily::Tensor),
+    first_decoder_optional("encoder-attention", OperatorFamily::Attention),
+    // `express-latent-attention-forms`: queries and keys joined head by head.
+    first_decoder_optional("concat", OperatorFamily::Tensor),
     first_decoder_optional("activation", OperatorFamily::Activation),
-    placeholder("batched-matmul", OperatorFamily::LinearAlgebra),
+    // `cache-latent-attention-history`: absorbed latent-attention queries
+    // and outputs, head by head.
+    first_decoder_optional("batched-matmul", OperatorFamily::LinearAlgebra),
     placeholder("layernorm", OperatorFamily::Normalization),
     first_decoder_optional("gelu", OperatorFamily::Activation),
     placeholder("dequantize", OperatorFamily::Quantization),

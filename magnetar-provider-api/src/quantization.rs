@@ -43,6 +43,10 @@ pub const Q2_K_BLOCK_BYTES: u64 = 84;
 #[doc(hidden)]
 pub const Q3_K_BLOCK_BYTES: u64 = 110;
 
+/// `block_q4_0`: `2 (d) + 16 (qs) = 18` bytes for 32 values.
+#[doc(hidden)]
+pub const Q4_0_BLOCK_BYTES: u64 = 18;
+
 /// `block_iq4_nl`: `2 (d) + 16 (qs) = 18` bytes for 32 values.
 #[doc(hidden)]
 pub const IQ4_NL_BLOCK_BYTES: u64 = 18;
@@ -72,11 +76,32 @@ pub const IQ3_XXS_BLOCK_BYTES: u64 = 98;
 #[doc(hidden)]
 pub const IQ3_S_BLOCK_BYTES: u64 = 110;
 
+/// `block_iq1_m`: `32 (qs) + 16 (qh) + 8 (scales) = 56` bytes for 256 values.
+#[doc(hidden)]
+pub const IQ1_M_BLOCK_BYTES: u64 = 56;
+
+/// `IQ1S_DELTA`: the offset a 1-bit-grid group's sign bit adds or subtracts.
+const IQ1S_DELTA: f32 = 0.125;
+
+/// Strata's `block_q2_0` (GGML type 42): 64 values in 18 bytes -- an `f16`
+/// `d`, then 16 bytes of 2-bit codes, value `j` in byte `j / 4` at bit
+/// `2 * (j % 4)`; `value = d * (code - 1)`.
+#[doc(hidden)]
+pub const Q2_0_BLOCK_ELEMENTS: u64 = 64;
+
+#[doc(hidden)]
+pub const Q2_0_BLOCK_BYTES: u64 = 18;
+
 /// `kvalues_iq4nl`: the non-linear values the `IQ4_NL`/`IQ4_XS` 4-bit
 /// indices select.
 pub const IQ4_NL_VALUES: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
+
+/// The values `Q4_0`'s 4-bit quants stand for, `q - 8`, as a 16-entry
+/// table: a `Q4_0` block is laid out like an `IQ4_NL` one, so it decodes
+/// with the same code and this table in place of [`IQ4_NL_VALUES`].
+pub const Q4_0_VALUES: [i8; 16] = [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7];
 
 /// Both K-quant formats' shared 12-byte packed 6-bit scale/min encoding.
 #[doc(hidden)]
@@ -271,14 +296,34 @@ pub fn dequantize_iq4_nl(raw: &[u8]) -> Vec<f32> {
     out
 }
 
+/// Dequantizes `block_q4_0` blocks (`raw.len()` a multiple of 18 bytes),
+/// porting `ggml-quants.c`'s `dequantize_row_q4_0`: value `j` and `j + 16`
+/// of a block are the low and high nibbles `q` of `qs[j]`, each
+/// `d * (q - 8)`.
+#[doc(hidden)]
+pub fn dequantize_q4_0(raw: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(raw.len() / Q4_0_BLOCK_BYTES as usize * 32);
+    for block in raw.as_chunks::<{ Q4_0_BLOCK_BYTES as usize }>().0 {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        nibble_values(d, &block[2..18], &Q4_0_VALUES, &mut out);
+    }
+    out
+}
+
 /// One 32-value `IQ4_NL`-encoded run: `qs[j]`'s low nibble is value `j`,
 /// its high nibble value `j + 16`.
 #[doc(hidden)]
 pub fn iq4_values(scale: f32, qs: &[u8], out: &mut Vec<f32>) {
+    nibble_values(scale, qs, &IQ4_NL_VALUES, out);
+}
+
+/// One 32-value run of 4-bit indices into `table`: `qs[j]`'s low nibble is
+/// value `j`, its high nibble value `j + 16`.
+fn nibble_values(scale: f32, qs: &[u8], table: &[i8; 16], out: &mut Vec<f32>) {
     for shift in [0, 4] {
         out.extend(
             qs.iter()
-                .map(|&q| scale * f32::from(IQ4_NL_VALUES[usize::from((q >> shift) & 0xF)])),
+                .map(|&q| scale * f32::from(table[usize::from((q >> shift) & 0xF)])),
         );
     }
 }
@@ -436,6 +481,109 @@ pub fn dequantize_iq3_s(raw: &[u8]) -> Vec<f32> {
                 let high = iq_grids::IQ3S_GRID[index(2 * l + 1)];
                 let grid = u64::from(low) | (u64::from(high) << 32);
                 push_signed_grid(db, grid, block[74 + 4 * ib + l], &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Dequantizes `block_iq1_m` super-blocks (`raw.len()` a multiple of 56
+/// bytes), porting `ggml-quants.c`'s `dequantize_row_iq1_m`. The `f16`
+/// scale is split over the four top nibbles of the block's `u16` scale
+/// words; each 32-value sub-block has two 3-bit scales (`d * (2 s + 1)`,
+/// one per 16 values) and four 8-value groups, each an 11-bit index (`qs`
+/// byte plus three bits of `qh`) into [`iq_grids::IQ1S_GRID`] and a sign bit
+/// choosing `+-0.125` added to every grid value.
+#[doc(hidden)]
+pub fn dequantize_iq1_m(raw: &[u8]) -> Vec<f32> {
+    let mut out =
+        Vec::with_capacity(raw.len() / IQ1_M_BLOCK_BYTES as usize * QK_BLOCK_ELEMENTS as usize);
+    for block in raw.as_chunks::<{ IQ1_M_BLOCK_BYTES as usize }>().0 {
+        let (qs, rest) = block.split_at(32);
+        let (qh, scales) = rest.split_at(16);
+        let word = |i: usize| u16::from_le_bytes([scales[2 * i], scales[2 * i + 1]]);
+        let d_bits = (word(0) >> 12)
+            | ((word(1) >> 8) & 0x00f0)
+            | ((word(2) >> 4) & 0x0f00)
+            | (word(3) & 0xf000);
+        let d = f16_to_f32(d_bits);
+        for ib in 0..8 {
+            let scale_word = word(ib / 2) >> (6 * (ib % 2));
+            let dl = [
+                d * f32::from(2 * (scale_word & 7) + 1),
+                d * f32::from(2 * ((scale_word >> 3) & 7) + 1),
+            ];
+            let qs = &qs[4 * ib..4 * ib + 4];
+            let qh = &qh[2 * ib..2 * ib + 2];
+            let index = [
+                u16::from(qs[0]) | ((u16::from(qh[0]) << 8) & 0x700),
+                u16::from(qs[1]) | ((u16::from(qh[0]) << 4) & 0x700),
+                u16::from(qs[2]) | ((u16::from(qh[1]) << 8) & 0x700),
+                u16::from(qs[3]) | ((u16::from(qh[1]) << 4) & 0x700),
+            ];
+            let delta = [
+                iq1s_delta(qh[0] & 0x08),
+                iq1s_delta(qh[0] & 0x80),
+                iq1s_delta(qh[1] & 0x08),
+                iq1s_delta(qh[1] & 0x80),
+            ];
+            for l in 0..4 {
+                let grid = iq_grids::IQ1S_GRID[usize::from(index[l])];
+                for j in 0..8 {
+                    let value = f32::from((grid >> (8 * j)) as u8 as i8);
+                    out.push(dl[l / 2] * (value + delta[l]));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn iq1s_delta(sign_bit: u8) -> f32 {
+    if sign_bit == 0 {
+        IQ1S_DELTA
+    } else {
+        -IQ1S_DELTA
+    }
+}
+
+/// Dequantizes Strata `block_q2_0` blocks (`raw.len()` a multiple of 18
+/// bytes): `value = d * (code - 1)` for the 2-bit codes `0..=3`, value `j`
+/// of a block in byte `2 + j / 4` at bit `2 * (j % 4)`. It is `Q4_0` with
+/// the codes stored in two bits: a block is exactly two `Q4_0` blocks with
+/// nibble `code + 7`.
+#[doc(hidden)]
+pub fn dequantize_q2_0(raw: &[u8]) -> Vec<f32> {
+    let mut out =
+        Vec::with_capacity(raw.len() / Q2_0_BLOCK_BYTES as usize * Q2_0_BLOCK_ELEMENTS as usize);
+    for block in raw.as_chunks::<{ Q2_0_BLOCK_BYTES as usize }>().0 {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for j in 0..Q2_0_BLOCK_ELEMENTS as usize {
+            let code = (block[2 + j / 4] >> (2 * (j % 4))) & 3;
+            out.push(d * (f32::from(code) - 1.0));
+        }
+    }
+    out
+}
+
+/// Strata `block_q2_0` blocks (`raw.len()` a multiple of 18 bytes) as
+/// `Q4_0` blocks with the same values, twice as many: a `Q2_0` block of 64
+/// values is two `Q4_0` blocks of 32 with the same `d`, nibble `code + 7`
+/// (`d * (nibble - 8)` is `d * (code - 1)`), the first block's low nibbles
+/// the values `0..16` and its high nibbles `16..32`, the second's `32..48`
+/// and `48..64`. A Kernel with no `Q2_0` decoder reads the weight as `Q4_0`
+/// at the cost of twice the bytes, with every value exact (Strata's
+/// `repack_q2_0_to_q4_0`).
+pub fn expand_q2_0_to_q4_0(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() * 2);
+    let code = |block: &[u8], j: usize| (block[2 + j / 4] >> (2 * (j % 4))) & 3;
+    for block in raw.as_chunks::<{ Q2_0_BLOCK_BYTES as usize }>().0 {
+        for half in 0..2 {
+            out.extend_from_slice(&block[..2]);
+            for i in 0..16 {
+                let low = code(block, 32 * half + i) + 7;
+                let high = code(block, 32 * half + i + 16) + 7;
+                out.push(low | (high << 4));
             }
         }
     }
@@ -688,3 +836,6 @@ pub fn f32_to_bf16(value: f32) -> u16 {
     let rounded = bits.wrapping_add(rounding_bias);
     (rounded >> 16) as u16
 }
+
+#[cfg(test)]
+mod tests;

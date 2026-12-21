@@ -698,6 +698,82 @@ fn valid_minimal_config_builds_descriptor() {
 }
 
 #[test]
+fn nonrotary_component_requires_an_explicit_disabled_selection() {
+    let mut component = small_identity();
+    component.implementation = ModelComponentImplementationKind::WebAssemblyComponent;
+    let mut config = small_config();
+    config.architecture.position_encoding = PositionEncodingKind::None;
+    config.rope_layers = Some(vec![false; config.architecture.layer_count as usize]);
+    config.rope.base = 0.0;
+    config.validate(&component).unwrap();
+    let descriptor = first_native_component_descriptor(component.clone(), &config).unwrap();
+    assert_eq!(
+        descriptor.architecture.position_encoding,
+        PositionEncodingKind::None
+    );
+    assert!(config.validate(&small_identity()).is_err());
+
+    let mut missing = config.clone();
+    missing.rope_layers = None;
+    assert!(missing.validate(&component).is_err());
+    let mut mixed = config.clone();
+    mixed.rope_layers.as_mut().unwrap()[0] = true;
+    assert!(mixed.validate(&component).is_err());
+    let mut scaling = config.clone();
+    scaling.rope.scale = Some(2.0);
+    assert!(scaling.validate(&component).is_err());
+    for base in [f64::NAN, f64::INFINITY, -1.0] {
+        let mut invalid = config.clone();
+        invalid.rope.base = base;
+        assert!(invalid.validate(&component).is_err());
+    }
+
+    let mut rotary = small_config();
+    rotary.rope.base = f64::NAN;
+    assert!(rotary.validate(&component).is_err());
+    rotary.rope.base = 10_000.0;
+    rotary.rope_layers = Some(vec![true, false]);
+    assert!(rotary.validate(&small_identity()).is_err());
+    assert!(rotary.validate(&component).is_ok());
+}
+
+#[test]
+fn prefix_cache_distinguishes_nonrotary_and_per_layer_rope() {
+    let identity = small_identity();
+    let model = GenerationModelReference::LoadedModelContext("ctx".into());
+    let tokenizer = TokenizerId::new("tokenizer").unwrap();
+    let compatibility = |config: &FirstNativeModelConfig| {
+        qwen_prefix_cache_compatibility(
+            &identity,
+            config,
+            model.clone(),
+            tokenizer.clone(),
+            None,
+            None,
+        )
+    };
+    let rotary = small_config();
+    let mut without_rope = rotary.clone();
+    without_rope.architecture.position_encoding = PositionEncodingKind::None;
+    without_rope.rope_layers = Some(vec![false, false]);
+    without_rope.rope.base = 0.0;
+    assert!(
+        compatibility(&rotary)
+            .validate_reuse(&compatibility(&without_rope))
+            .is_err()
+    );
+    let mut mixed = rotary.clone();
+    mixed.rope_layers = Some(vec![true, false]);
+    let mut other_mixed = rotary;
+    other_mixed.rope_layers = Some(vec![false, true]);
+    assert!(
+        compatibility(&mixed)
+            .validate_reuse(&compatibility(&other_mixed))
+            .is_err()
+    );
+}
+
+#[test]
 fn invalid_architecture_family_is_rejected() {
     let mut architecture = small_architecture();
     architecture.family = "llama".into();
@@ -708,10 +784,17 @@ fn invalid_architecture_family_is_rejected() {
     );
 }
 
+/// A declared head width need not tile the hidden size: the query and
+/// output projections map between the two (`register-deepseek-model-
+/// component`). Zero and indivisible head counts are still refused.
 #[test]
-fn invalid_hidden_head_configuration_is_rejected() {
+fn a_hidden_size_apart_from_the_head_widths_is_accepted() {
     let mut architecture = small_architecture();
     architecture.hidden_size = 9; // not attention_head_count * head_dimension
+    let config = FirstNativeModelConfig::new(architecture, FirstNativeRopeConfig::standard(4));
+    assert_eq!(config.validate(&small_identity()), Ok(()));
+    let mut architecture = small_architecture();
+    architecture.head_dimension = 0;
     let config = FirstNativeModelConfig::new(architecture, FirstNativeRopeConfig::standard(4));
     assert!(matches!(
         config.validate(&small_identity()),
@@ -883,10 +966,15 @@ fn adapter_target_validation_exposes_expected_modules() {
     let config = small_config();
     let compatibility = qwen_adapter_architecture_compatibility(&config, "qwen-baseline");
     assert!(compatibility.target_modules.contains("q_proj"));
+    assert_eq!(compatibility.position_encoding.as_deref(), Some("rotary"));
     assert_eq!(
         compatibility.hidden_size,
         Some(config.architecture.hidden_size)
     );
+    let mut nonrotary = config;
+    nonrotary.architecture.position_encoding = PositionEncodingKind::None;
+    let compatibility = qwen_adapter_architecture_compatibility(&nonrotary, "component");
+    assert_eq!(compatibility.position_encoding.as_deref(), Some("none"));
 }
 
 #[test]
@@ -1351,6 +1439,10 @@ fn kv_cache_compatibility_embeds_component_version() {
         compatibility_v1.model_architecture,
         compatibility_v2.model_architecture
     );
+    assert!(matches!(
+        compatibility_v1.validate_reuse(&compatibility_v2),
+        Err(crate::KvCacheError::CacheModelMismatch)
+    ));
 }
 
 #[test]
@@ -1579,5 +1671,334 @@ fn qwen_component_integrates_with_model_loading_and_instance_and_graph_execution
     assert_eq!(
         kv_cache_compatibility.model_architecture,
         Some(qwen_component_compatibility_key(&identity))
+    );
+}
+
+/// `per-layer-kv-geometry`: a uniform configuration's layers all keep K/V of
+/// `kv_head_count * head_dimension`; a layout gives each layer its own, and
+/// none to a layer reusing an earlier layer's K/V.
+#[test]
+fn kv_row_widths_follow_the_layer_layout() {
+    let mut config = small_config();
+    let uniform = config.architecture.kv_head_count * config.architecture.head_dimension;
+    assert_eq!(
+        config.kv_row_widths(),
+        vec![Some(uniform); config.architecture.layer_count as usize]
+    );
+    let layer = |kv_heads: u32, head_dim: u64, kv_source_layer: Option<u32>| crate::LayerSpec {
+        sliding_window: None,
+        head_dim,
+        num_key_value_heads: kv_heads,
+        rope_theta: 10_000.0,
+        partial_rotary_factor: None,
+        value_from_key: false,
+        kv_source_layer,
+        intermediate_size: 8,
+    };
+    config.layer_layout = Some(vec![
+        layer(1, 4, None),
+        layer(2, 8, None),
+        layer(1, 4, Some(0)),
+    ]);
+    assert_eq!(config.kv_row_widths(), vec![Some(4), Some(16), None]);
+}
+
+/// `support-qwen38-flash-next`: a linear-attention layer keeps recurrent
+/// state, never KV history.
+#[test]
+fn linear_attention_layers_keep_no_kv_rows() {
+    let mut config = small_config();
+    let layers = config.architecture.layer_count as usize;
+    let uniform = config.architecture.kv_head_count * config.architecture.head_dimension;
+    config.linear_attention = Some(crate::LinearAttentionConfig {
+        layers: (0..layers).map(|layer| layer + 1 != layers).collect(),
+        key_heads: 1,
+        value_heads: 1,
+        key_head_dim: 2,
+        value_head_dim: 2,
+        conv_kernel: 2,
+    });
+    let mut expected = vec![None; layers];
+    expected[layers - 1] = Some(uniform);
+    assert_eq!(config.kv_row_widths(), expected);
+    assert_eq!(config.kv_value_row_widths(), expected);
+}
+
+#[test]
+fn ordered_mamba2_hybrid_reserves_kv_only_for_attention_blocks() {
+    let mut config = FirstNativeModelConfig::new(
+        first_native_architecture_metadata(8, 4, 4, 2, 2, 12, 24, 64),
+        FirstNativeRopeConfig::standard(2),
+    );
+    config.decoder_extensions.mamba2_hybrid = Some(crate::Mamba2HybridConfig {
+        layers: vec![
+            crate::HybridDecoderBlock::Mamba2,
+            crate::HybridDecoderBlock::Attention,
+            crate::HybridDecoderBlock::DenseMlp,
+            crate::HybridDecoderBlock::RoutedMoe,
+        ],
+        heads: 4,
+        head_dim: 2,
+        groups: 2,
+        state_dim: 3,
+        conv_kernel: 3,
+        epsilon: 1e-5,
+        dt_min: 0.0,
+        dt_max: None,
+        conv_bias: true,
+        linear_bias: false,
+    });
+    assert_eq!(config.kv_layer_count(), 4);
+    assert_eq!(config.kv_row_widths(), vec![None, Some(4), None, None]);
+    assert_eq!(
+        config.kv_value_row_widths(),
+        vec![None, Some(4), None, None]
+    );
+    assert_eq!(
+        config.kv_head_dimensions(),
+        vec![None, Some((2, 2)), None, None]
+    );
+    let layout = crate::KvCacheLayoutMetadata::contiguous(4, 2, 2, 64, ComputeDType::Float32)
+        .with_layer_row_widths(config.kv_row_widths())
+        .with_layer_value_row_widths(config.kv_value_row_widths());
+    assert_eq!(layout.estimated_storage_bytes().unwrap(), 64 * (4 + 4) * 4);
+    // A malformed short layout must not accidentally reserve KV for an
+    // unknown block before the architecture validator rejects it.
+    config
+        .decoder_extensions
+        .mamba2_hybrid
+        .as_mut()
+        .unwrap()
+        .layers
+        .truncate(2);
+    assert_eq!(config.kv_row_widths(), vec![None, Some(4), None, None]);
+}
+
+/// `support-qwen38-flash-next`: each full-attention layer of a model with a
+/// token indexer keeps its raw index keys in a KV store of its own, numbered
+/// after the decoder layers, holding keys of the indexer's head width and no
+/// values.
+#[test]
+fn indexed_layers_keep_their_index_keys_in_stores_after_the_decoder_layers() {
+    let mut config = small_config();
+    let layers = config.architecture.layer_count as usize;
+    let uniform = config.architecture.kv_head_count * config.architecture.head_dimension;
+    // No indexer: no stores.
+    assert_eq!(config.kv_layer_count(), layers);
+    assert!(config.indexed_layers().is_empty());
+    config.linear_attention = Some(crate::LinearAttentionConfig {
+        layers: (0..layers).map(|layer| layer % 2 == 0).collect(),
+        key_heads: 1,
+        value_heads: 1,
+        key_head_dim: 2,
+        value_head_dim: 2,
+        conv_kernel: 2,
+    });
+    config.decoder_extensions.token_selection = Some(crate::TokenSelectionConfig {
+        heads: 2,
+        key_heads: 1,
+        head_dim: 8,
+        budget: 8,
+        compress_ratio: 2,
+    });
+    // The odd layers are full attention.
+    let indexed: Vec<usize> = (0..layers).filter(|layer| layer % 2 == 1).collect();
+    assert_eq!(config.indexed_layers(), indexed);
+    assert_eq!(config.kv_layer_count(), layers + indexed.len());
+    let mut keys: Vec<Option<u64>> = (0..layers)
+        .map(|layer| (layer % 2 == 1).then_some(uniform))
+        .collect();
+    let mut values = keys.clone();
+    keys.extend(indexed.iter().map(|_| Some(8)));
+    values.extend(indexed.iter().map(|_| Some(0)));
+    assert_eq!(config.kv_row_widths(), keys);
+    assert_eq!(config.kv_value_row_widths(), values);
+    // One key head each.
+    let dimensions = config.kv_head_dimensions();
+    assert_eq!(dimensions.len(), config.kv_layer_count());
+    assert!(
+        dimensions[layers..]
+            .iter()
+            .all(|dims| *dims == Some((8, 0)))
+    );
+}
+
+/// `per-layer-kv-geometry`: a layered artifact's tensor inventory and shapes
+/// are checked against each layer's own geometry. A layer reusing an earlier
+/// layer's K/V has no K/V projections and one deriving V from K no V
+/// projection, while a layer computing its own K/V still needs both.
+#[test]
+fn a_layered_inventory_follows_each_layers_geometry() {
+    let mut config = FirstNativeModelConfig::new(
+        first_native_architecture_metadata(8, 3, 2, 2, 4, 16, 32, 64),
+        FirstNativeRopeConfig::standard(4),
+    );
+    let layer = |head_dim: u64,
+                 kv_heads: u32,
+                 intermediate_size: u64,
+                 value_from_key: bool,
+                 kv_source_layer: Option<u32>| crate::LayerSpec {
+        sliding_window: None,
+        head_dim,
+        num_key_value_heads: kv_heads,
+        rope_theta: 10_000.0,
+        partial_rotary_factor: None,
+        value_from_key,
+        kv_source_layer,
+        intermediate_size,
+    };
+    config.layer_layout = Some(vec![
+        layer(4, 2, 16, false, None),
+        // Wider heads, one KV head, V derived from K, a wider MLP.
+        layer(8, 1, 32, true, None),
+        layer(4, 2, 16, false, Some(0)),
+    ]);
+    let absent = [
+        "layers.1.self_attn.v_proj",
+        "layers.2.self_attn.k_proj",
+        "layers.2.self_attn.v_proj",
+    ];
+    let tensors: Vec<ModelTensorMetadata> =
+        first_native_expected_tensor_names(3, config.tied_embeddings)
+            .into_iter()
+            .filter(|name| !name.ends_with("mlp.gate_up_proj") && !absent.contains(&name.as_str()))
+            .map(|name| ModelTensorMetadata {
+                shape: first_native_expected_tensor_shape(&name, &config).unwrap(),
+                name,
+                storage_dtype: ModelDType::F32,
+                layout: None,
+                shard: None,
+                offset_bytes: None,
+                size_bytes: None,
+                quantization: None,
+                expected_compute_dtype: None,
+                digest: None,
+            })
+            .collect();
+    validate_first_native_tensor_inventory(&config, &tensors).unwrap();
+    validate_first_native_tensor_shapes(&config, &tensors).unwrap();
+
+    let shape = |name: &str| first_native_expected_tensor_shape(name, &config);
+    assert_eq!(shape("layers.0.self_attn.q_proj"), Some(vec![8, 8]));
+    assert_eq!(shape("layers.1.self_attn.q_proj"), Some(vec![8, 16]));
+    assert_eq!(shape("layers.1.self_attn.k_proj"), Some(vec![8, 8]));
+    assert_eq!(shape("layers.1.self_attn.o_proj"), Some(vec![16, 8]));
+    assert_eq!(shape("layers.1.mlp.down_proj"), Some(vec![32, 8]));
+
+    // Layer 1 sized with the architecture-wide head width is refused.
+    let mut uniform = tensors.clone();
+    uniform
+        .iter_mut()
+        .find(|tensor| tensor.name == "layers.1.self_attn.q_proj")
+        .unwrap()
+        .shape = vec![8, 8];
+    assert!(matches!(
+        validate_first_native_tensor_shapes(&config, &uniform),
+        Err(QwenComponentError::TensorShapeMismatch { tensor, .. })
+            if tensor == "layers.1.self_attn.q_proj"
+    ));
+    // Layer 0 computes its own V, so its V projection stays required.
+    let without_v: Vec<_> = tensors
+        .iter()
+        .filter(|tensor| tensor.name != "layers.0.self_attn.v_proj")
+        .cloned()
+        .collect();
+    assert!(matches!(
+        validate_first_native_tensor_inventory(&config, &without_v),
+        Err(QwenComponentError::TensorInventoryMissing { tensor })
+            if tensor == "layers.0.self_attn.v_proj"
+    ));
+}
+
+/// `express-latent-attention-forms`: under latent attention the inventory
+/// needs the split projections instead of q/k, each at its shape; the
+/// expanded K/V widths size K and V apart.
+#[test]
+fn a_latent_attention_inventory_needs_the_split_projections() {
+    // hidden 8, 3 layers, 2 heads, 2 KV heads, head width 4.
+    let mut config = FirstNativeModelConfig::new(
+        first_native_architecture_metadata(8, 3, 2, 2, 4, 16, 32, 64),
+        FirstNativeRopeConfig::standard(4),
+    );
+    let mla = crate::LatentAttentionConfig {
+        q_lora_rank: None,
+        kv_lora_rank: 8,
+        qk_nope_head_dim: 2,
+        qk_rope_head_dim: 2,
+        v_head_dim: 3,
+        norm_eps: None,
+    };
+    config.latent_attention = Some(mla);
+    let metadata = |name: String, shape: Vec<u64>| ModelTensorMetadata {
+        shape,
+        name,
+        storage_dtype: ModelDType::F32,
+        layout: None,
+        shard: None,
+        offset_bytes: None,
+        size_bytes: None,
+        quantization: None,
+        expected_compute_dtype: None,
+        digest: None,
+    };
+    let mut tensors: Vec<ModelTensorMetadata> =
+        first_native_expected_tensor_names(3, config.tied_embeddings)
+            .into_iter()
+            .filter(|name| {
+                !name.ends_with("mlp.gate_up_proj")
+                    && !["q_proj", "k_proj", "v_proj", "o_proj"]
+                        .iter()
+                        .any(|projection| name.ends_with(&format!("self_attn.{projection}")))
+            })
+            .map(|name| {
+                let shape = first_native_expected_tensor_shape(&name, &config).unwrap();
+                metadata(name, shape)
+            })
+            .collect();
+    for layer in 0..3 {
+        for (projection, shape) in latent_attention_projection_shapes(8, 2, &mla) {
+            tensors.push(metadata(format!("layers.{layer}.{projection}"), shape));
+        }
+    }
+    validate_first_native_tensor_inventory(&config, &tensors).unwrap();
+    validate_first_native_tensor_shapes(&config, &tensors).unwrap();
+    // Expected shapes follow the latent geometry, V and the output included.
+    let shape = |name: &str| first_native_expected_tensor_shape(name, &config);
+    assert_eq!(shape("layers.0.self_attn.v_proj"), Some(vec![8, 2 * 3]));
+    assert_eq!(shape("layers.0.self_attn.o_proj"), Some(vec![2 * 3, 8]));
+    assert_eq!(shape("layers.0.self_attn.k_rope_proj"), Some(vec![8, 2]));
+    // A missing split projection is reported.
+    let without: Vec<_> = tensors
+        .iter()
+        .filter(|tensor| tensor.name != "layers.1.self_attn.k_nope_proj")
+        .cloned()
+        .collect();
+    assert!(matches!(
+        validate_first_native_tensor_inventory(&config, &without),
+        Err(QwenComponentError::TensorInventoryMissing { tensor })
+            if tensor == "layers.1.self_attn.k_nope_proj"
+    ));
+    // The KV history is the latent row `[c_kv | k_pe]`, kv_lora_rank +
+    // rope wide, one key head that also holds the values: no V rows
+    // (`cache-latent-attention-history`).
+    assert_eq!(config.latent_history_width(), Some(10));
+    assert_eq!(config.kv_row_widths(), vec![Some(10); 3]);
+    assert_eq!(config.kv_value_row_widths(), vec![Some(0); 3]);
+    // A quantized latent history is stored in groups of gcd(8, 2) = 2
+    // values, which TurboQuant (8 or more) refuses: such a model keeps f32.
+    assert_eq!(config.latent_quantization_group(), Some(2));
+    assert_eq!(config.kv_head_dimensions(), vec![Some((2, 2)); 3]);
+    // DeepSeek-V2's 512 + 64 = 576-value rows: groups of 64.
+    let mut v2 = config.clone();
+    if let Some(latent) = v2.latent_attention.as_mut() {
+        latent.kv_lora_rank = 512;
+        latent.qk_rope_head_dim = 64;
+    }
+    assert_eq!(v2.latent_history_width(), Some(576));
+    assert_eq!(v2.latent_quantization_group(), Some(64));
+    assert_eq!(
+        v2.kv_head_dimensions(),
+        vec![Some((64, 64)); 3],
+        "nine groups of 64 per row"
     );
 }

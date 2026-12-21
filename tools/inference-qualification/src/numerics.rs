@@ -213,8 +213,35 @@ pub fn compare_logit_references(
     candidate: &LogitReference,
     profile: &NumericalProfile,
 ) -> LogitComparison {
+    compare_logit_references_inner(reference, candidate, profile, true)
+}
+
+/// Compares `candidate` against `reference` under `profile` when the two
+/// sides run different checkpoint formats of the same model -- a quantized
+/// GGUF candidate against a reference computed on the original Hugging Face
+/// weights, for example. Unlike [`compare_logit_references`], the two sides
+/// may be bound to different weight digests; the profile's tolerance must
+/// then account for the format's rounding, and both checkpoint identities
+/// stay recorded in the two documents. Every other check (prompt token ids,
+/// step count, per-step tokens and logits) is identical.
+pub fn compare_logit_references_across_formats(
+    reference: &LogitReference,
+    candidate: &LogitReference,
+    profile: &NumericalProfile,
+) -> LogitComparison {
+    compare_logit_references_inner(reference, candidate, profile, false)
+}
+
+fn compare_logit_references_inner(
+    reference: &LogitReference,
+    candidate: &LogitReference,
+    profile: &NumericalProfile,
+    require_same_checkpoint_digest: bool,
+) -> LogitComparison {
     let mut failures = Vec::new();
-    if reference.checkpoint.weights_digest != candidate.checkpoint.weights_digest {
+    if require_same_checkpoint_digest
+        && reference.checkpoint.weights_digest != candidate.checkpoint.weights_digest
+    {
         failures.push("reference and candidate are bound to different checkpoint digests".into());
     }
     if reference.prompt_token_ids != candidate.prompt_token_ids {

@@ -1,0 +1,775 @@
+//! Per-model cache of Component graphs, prepared plans and what each cached graph is known to be.
+
+use super::*;
+
+/// How many prompt lengths' graphs one loaded model keeps.
+pub(crate) const COMPONENT_GRAPH_CACHE_CAPACITY: usize = 8;
+
+/// The execution graphs one loaded model's Component built, by prompt
+/// length. A loaded model's Component, architecture and identity never
+/// change, so the prompt length is the only input left that the graphs
+/// depend on. Plans are prepared against these exact graphs and every step
+/// dispatches them, so a step can never execute a graph other than the one
+/// its plan was fingerprinted against. Bounded, least recently used first
+/// out.
+#[derive(Clone, Default)]
+pub(crate) struct ComponentGraphCache {
+    pub(in crate::first_native_runtime) entries: Arc<Mutex<VecDeque<CachedComponentGraphs>>>,
+    /// The Provider graphs are fused for (`graph_fusion`), or `None` to
+    /// keep every graph exactly as its Component built it.
+    pub(in crate::first_native_runtime) fusion: Arc<Mutex<Option<ProviderBinding>>>,
+    /// Whether the Provider splits the model by tensor parallelism, so
+    /// row-parallel matmuls must keep their addends unfused.
+    pub(in crate::first_native_runtime) tensor_parallel: Arc<std::sync::atomic::AtomicBool>,
+    /// The prompt buckets of a bucketed prefill (`replay-bucketed-prefill`),
+    /// ascending; empty when prefills run at the prompt's exact length.
+    pub(in crate::first_native_runtime) prefill_buckets: Arc<Mutex<Vec<u64>>>,
+    /// The chunk length of a chunked prefill (`chunk-long-prefills`): a
+    /// longer prompt runs in passes of this many rows. `0` runs every
+    /// prompt in one pass.
+    pub(in crate::first_native_runtime) prefill_chunk: Arc<std::sync::atomic::AtomicU64>,
+    /// A validated 1.19 Component on the qualified Reference CPU path.
+    pub(in crate::first_native_runtime) history_prefill_contract:
+        Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the validated graph passes (`graph_passes::optimize_graph`)
+    /// run on every built graph. Off by default; `MAGNETAR_GRAPH_PASSES=1`
+    /// turns them on as well.
+    pub(in crate::first_native_runtime) graph_passes: Arc<std::sync::atomic::AtomicBool>,
+    /// How many candidate rewrites the graph gate rejected. A rejected
+    /// rewrite leaves its graph unoptimized; this counter is the only
+    /// trace of it.
+    pub(in crate::first_native_runtime) rejected_rewrites: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Publishes `candidate`, the output of one rewrite of `graph`, only if the
+/// graph gate accepts it. A rejected candidate keeps `graph` (and counts
+/// as no fusion) and is counted in `rejected`.
+pub(crate) fn publish_or_keep(
+    graph: &ExecutionGraph,
+    candidate: ExecutionGraph,
+    fused: usize,
+    catalog: &OperatorCatalog,
+    rejected: &std::sync::atomic::AtomicU64,
+) -> (ExecutionGraph, usize) {
+    match crate::graph_passes::publish_rewrite(graph, candidate, catalog) {
+        Ok(published) => (published, fused),
+        Err(_) => {
+            rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (graph.clone(), 0)
+        }
+    }
+}
+
+/// One graph length's graphs.
+pub(in crate::first_native_runtime) type CachedComponentGraphs = (u64, Arc<CachedGraphs>);
+
+/// The cache key of an all-rows graph of `length` rows: the top bit set, so
+/// it never equals a prompt length.
+pub(super) const ALL_ROWS_KEY_BIT: u64 = 1 << 63;
+
+pub(super) fn all_rows_cache_key(length: u64) -> u64 {
+    length | ALL_ROWS_KEY_BIT
+}
+
+/// What every step derives from a graph alone: its plan fingerprint and
+/// its execution order. A cached graph never changes, so each is computed
+/// at most once instead of on every step.
+#[derive(Default)]
+pub(crate) struct GraphExecutionMemo {
+    pub(in crate::first_native_runtime) fingerprint:
+        std::sync::OnceLock<ExecutionGraphSemanticFingerprint>,
+    pub(in crate::first_native_runtime) order: std::sync::OnceLock<Vec<ExecutionNodeId>>,
+    pub(in crate::first_native_runtime) kv_edges_feed_only_attention: std::sync::OnceLock<bool>,
+}
+
+impl GraphExecutionMemo {
+    pub(in crate::first_native_runtime) fn fingerprint(
+        &self,
+        graph: &ExecutionGraph,
+    ) -> &ExecutionGraphSemanticFingerprint {
+        self.fingerprint
+            .get_or_init(|| semantic_graph_fingerprint(graph))
+    }
+
+    pub(in crate::first_native_runtime) fn kv_edges_feed_only_attention(
+        &self,
+        graph: &ExecutionGraph,
+    ) -> bool {
+        *self
+            .kv_edges_feed_only_attention
+            .get_or_init(|| kv_edges_feed_only_attention(graph))
+    }
+
+    pub(in crate::first_native_runtime) fn order(
+        &self,
+        graph: &ExecutionGraph,
+    ) -> Result<&[ExecutionNodeId], InferenceApiError> {
+        if let Some(order) = self.order.get() {
+            return Ok(order);
+        }
+        let order = first_native_graph_execution_order(graph)?;
+        Ok(self.order.get_or_init(|| order))
+    }
+}
+
+/// A loaded model's graphs for one prompt length, with each graph's
+/// [`GraphExecutionMemo`]. Only ever shared behind an `Arc`, so the graphs
+/// cannot change after a memo was filled.
+pub(crate) struct CachedGraphs {
+    pub(in crate::first_native_runtime) graphs: FirstNativeComponentGraphs,
+    /// Whether the prefill graph takes `input.logits_row` and produces the
+    /// logits of that one row (`prefill_buckets::insert_logits_row_gather`).
+    pub(crate) logits_row: bool,
+    /// Whether the prefill graph is the chunk's (`chunk-long-prefills`): its
+    /// plan serves every longer prompt, which runs in passes of it.
+    pub(crate) serves_longer_prompts: bool,
+    /// Whether the graphs carry recurrent state (`support-qwen38-flash-next`):
+    /// their steps are neither captured nor replayed, and their prefills
+    /// are never padded.
+    pub(crate) recurrent: bool,
+    /// A copy-based history needs the normal executor on every step, too.
+    pub(crate) history_input: bool,
+    pub(crate) prefill_memo: GraphExecutionMemo,
+    pub(crate) decode_memo: GraphExecutionMemo,
+    /// Digest of the graphs' content (`graph_content_fingerprint`), taken
+    /// once when they were built. Part of every plan's cache key.
+    pub(in crate::first_native_runtime) fingerprint: u64,
+    /// The Prepared Execution Plans last prepared for these graphs, with
+    /// what they were prepared against: one plan generation, replaced as
+    /// soon as its key or its bindings stop matching. A request whose key
+    /// matches and whose bindings still validate starts from a copy instead
+    /// of selecting a Kernel for every node again.
+    pub(in crate::first_native_runtime) plans:
+        std::sync::Mutex<Option<(FirstNativePlanCacheKey, FirstNativePreparedPlans)>>,
+    /// How many times `prepared_plans` had to prepare (tests).
+    pub(in crate::first_native_runtime) preparations: std::sync::atomic::AtomicU64,
+    /// How many cached plan generations were dropped as stale (tests).
+    pub(in crate::first_native_runtime) invalidations: std::sync::atomic::AtomicU64,
+}
+
+/// A stable digest of a graph's content: operators, attributes, edges with
+/// their descriptors and cache metadata. Two graphs with the same digest
+/// are prepared identically. Computed once per graph build, not per request.
+pub(crate) fn graph_content_fingerprint(graphs: &FirstNativeComponentGraphs) -> u64 {
+    use std::hash::Hasher;
+    pub(super) struct Digest(std::collections::hash_map::DefaultHasher);
+    impl std::fmt::Write for Digest {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0.write(text.as_bytes());
+            Ok(())
+        }
+    }
+    let mut digest = Digest(std::collections::hash_map::DefaultHasher::new());
+    std::fmt::Write::write_fmt(
+        &mut digest,
+        format_args!("{:?}|{:?}", graphs.prefill, graphs.decode),
+    )
+    .expect("hashing never fails");
+    digest.0.finish()
+}
+
+/// Whether every node binding of `plans` still names the Prepared Kernel
+/// the registry has active for it, at the same generation and Device, and
+/// whose Kernel is not revoked (trust). A binding without a Prepared Kernel
+/// has nothing else to check.
+pub(crate) fn plan_bindings_current(
+    registry: &KernelRegistry,
+    plans: &FirstNativePreparedPlans,
+) -> bool {
+    [&plans.prefill, &plans.decode].into_iter().all(|plan| {
+        plan.node_bindings.iter().all(|binding| {
+            if registry.is_kernel_revoked(&binding.kernel) {
+                return false;
+            }
+            match (
+                &binding.prepared_kernel,
+                &binding.prepared_kernel_generation,
+            ) {
+                (None, None) => true,
+                (Some(id), Some(generation)) => registry
+                    .active_prepared_kernel(&binding.kernel)
+                    .is_some_and(|active| {
+                        &active.id == id
+                            && &active.generation == generation
+                            && active.provider == binding.provider
+                            && binding
+                                .device
+                                .as_ref()
+                                .is_none_or(|device| *device == active.device)
+                    }),
+                _ => false,
+            }
+        })
+    })
+}
+
+/// Everything a first-native plan preparation depends on besides its
+/// graphs: the Model Instance and its revision, the Provider and the
+/// Kernel Registry's state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FirstNativePlanCacheKey {
+    pub(in crate::first_native_runtime) instance: ModelInstanceId,
+    pub(in crate::first_native_runtime) mutation_version: u64,
+    pub(in crate::first_native_runtime) provider: ProviderBinding,
+    /// The Devices of `provider` and their availability when the plans were
+    /// prepared (`provider_device_states`): a plan bound to a Device is not
+    /// reused once that Device's state changed. Every Device of the Provider
+    /// is keyed, not only the ones a plan uses: a change of an unused Device
+    /// prepares the plans again (they are then accepted), which keeps the key
+    /// simple and conservative.
+    pub(in crate::first_native_runtime) devices: Vec<(DeviceId, DeviceAvailability)>,
+    pub(in crate::first_native_runtime) registry_revision: u64,
+    /// `CachedGraphs::fingerprint`: the graphs the plans were prepared for.
+    pub(in crate::first_native_runtime) graph_fingerprint: u64,
+    /// The prompt length the plans were prepared for.
+    pub(in crate::first_native_runtime) prompt_token_count: u64,
+}
+
+/// The Devices `provider` exposes and their availability now, in Device ID
+/// order.
+pub(crate) fn provider_device_states(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+) -> Vec<(DeviceId, DeviceAvailability)> {
+    let mut states: Vec<_> = runtime
+        .devices()
+        .filter(|device| device.metadata().provider == provider.as_str())
+        .map(|device| (device.id().clone(), device.availability()))
+        .collect();
+    states.sort();
+    states
+}
+
+/// Whether the runtime's memory admits the workspace `plan` declares on
+/// `provider`, now (`MemoryManager::admit`, no queueing). A plan declaring
+/// no workspace is admitted unless the runtime's memory is saturated.
+pub(crate) fn plan_workspace_admitted(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+    plan: &PreparedExecutionPlan,
+) -> bool {
+    let bytes = plan
+        .memory_requirements
+        .workspace_upper_bound_bytes
+        .unwrap_or(0);
+    let allocation = MemoryAllocationRequest::new(
+        MemoryAllocationClass::TemporaryWorkspace,
+        bytes,
+        MemoryPlacement::ProviderOwnedOpaque(provider.clone()),
+        MemoryAllocationOwner::Provider(provider.clone()),
+    );
+    matches!(
+        runtime.memory().admit(MemoryAdmissionRequest {
+            allocation,
+            pressure: runtime.memory().pressure_snapshot(),
+            queue_allowed: false,
+        }),
+        MemoryAdmissionDecision::Admit { .. }
+    )
+}
+
+/// Whether every plan of `plans` still passes its guards against the live
+/// state of the runtime (`live_first_native_plan_context`): readiness of the
+/// Devices each plan is bound to, and memory feasibility, and whether the
+/// memory admits each plan's declared workspace (`plan_workspace_admitted`).
+/// Checked on a copy, so the cached plans record nothing.
+fn plans_pass_live_guards(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+    plans: &FirstNativePreparedPlans,
+    prompt_token_count: u64,
+) -> bool {
+    let mut prefill = plans.prefill.clone();
+    let mut decode = plans.decode.clone();
+    let prefill_devices = plan_device_ids(&plans.prefill);
+    let decode_devices = plan_device_ids(&plans.decode);
+    prefill
+        .execute_ready_path(&live_first_native_plan_context(
+            runtime,
+            provider,
+            &prefill_devices,
+            PreparedExecutionPhase::Prefill,
+            prompt_token_count,
+        ))
+        .is_ok()
+        && decode
+            .execute_ready_path(&live_first_native_plan_context(
+                runtime,
+                provider,
+                &decode_devices,
+                PreparedExecutionPhase::Decode,
+                1,
+            ))
+            .is_ok()
+        && plan_workspace_admitted(runtime, provider, &plans.prefill)
+        && plan_workspace_admitted(runtime, provider, &plans.decode)
+}
+
+impl CachedGraphs {
+    pub(crate) fn new(graphs: FirstNativeComponentGraphs) -> Self {
+        let recurrent = super::super::recurrent_state::has_recurrent_state(&graphs.prefill)
+            || super::super::recurrent_state::has_recurrent_state(&graphs.decode);
+        let history_input = super::super::kv_history_inputs::has_history_inputs(&graphs.prefill)
+            || super::super::kv_history_inputs::has_history_inputs(&graphs.decode);
+        let fingerprint = graph_content_fingerprint(&graphs);
+        Self {
+            graphs,
+            logits_row: false,
+            serves_longer_prompts: false,
+            recurrent,
+            history_input,
+            prefill_memo: GraphExecutionMemo::default(),
+            decode_memo: GraphExecutionMemo::default(),
+            fingerprint,
+            plans: std::sync::Mutex::new(None),
+            preparations: std::sync::atomic::AtomicU64::new(0),
+            invalidations: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Prepared plans for these graphs: a copy of the cached ones when
+    /// they were prepared against exactly `runtime`'s current instance
+    /// revision, `provider` and registry revision, freshly prepared (and
+    /// cached) otherwise. A plan is never shared: every request mutates
+    /// its own copy.
+    pub(crate) fn prepared_plans(
+        &self,
+        runtime: &Runtime,
+        instance: &ModelInstanceId,
+        prompt_token_count: u64,
+        provider: &ProviderBinding,
+    ) -> Result<FirstNativePreparedPlans, E2eConformanceError> {
+        let status = require_ready_first_native_instance(runtime, instance)?;
+        let key = FirstNativePlanCacheKey {
+            instance: instance.clone(),
+            mutation_version: status.status().mutation_version,
+            provider: provider.clone(),
+            devices: provider_device_states(runtime, provider),
+            registry_revision: runtime.kernel_registry().revision(),
+            graph_fingerprint: self.fingerprint,
+            prompt_token_count,
+        };
+        // Validated on every reuse: the key must match, each cached binding
+        // must still name the active Prepared Kernel at its generation and
+        // Device, and the plans' guards must still pass against the live
+        // Provider, Device and memory state. A generation that fails a check
+        // is dropped before anything is submitted, and the plans are prepared
+        // again below, where a state that is still not ready or feasible
+        // fails the request instead of being cached.
+        {
+            let mut slot = self.plans.lock().unwrap();
+            match slot.as_ref() {
+                Some((cached_key, plans))
+                    if *cached_key == key
+                        && plan_bindings_current(runtime.kernel_registry(), plans)
+                        && plans_pass_live_guards(runtime, provider, plans, prompt_token_count) =>
+                {
+                    return Ok(plans.clone());
+                }
+                Some(_) => {
+                    *slot = None;
+                    self.invalidations
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                None => {}
+            }
+        }
+        let plans = prepare_first_native_execution_plans_serving(
+            runtime,
+            instance,
+            FirstNativeComponentGraphs::clone(&self.graphs),
+            prompt_token_count,
+            if self.serves_longer_prompts {
+                u64::MAX
+            } else {
+                prompt_token_count
+            },
+            provider,
+        )?;
+        self.preparations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self.plans.lock().unwrap() = Some((key, plans.clone()));
+        Ok(plans)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preparations(&self) -> u64 {
+        self.preparations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidations(&self) -> u64 {
+        self.invalidations
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::ops::Deref for CachedGraphs {
+    type Target = FirstNativeComponentGraphs;
+
+    fn deref(&self) -> &FirstNativeComponentGraphs {
+        &self.graphs
+    }
+}
+
+/// Whether `provider` has an active, prepared Kernel for `operator`.
+pub(in crate::first_native_runtime) fn provider_advertises_operator(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+    operator: &str,
+) -> bool {
+    let registry = runtime.kernel_registry();
+    registry.entries().any(|entry| {
+        entry.active
+            && &entry.advertisement.id.provider == provider
+            && entry.advertisement.implemented_operator.name() == operator
+            && registry
+                .active_prepared_kernel(&entry.advertisement.id)
+                .is_some()
+    })
+}
+
+impl ComponentGraphCache {
+    pub(crate) fn get(&self, prompt_token_count: u64) -> Option<Arc<CachedGraphs>> {
+        let mut entries = self.entries.lock().unwrap();
+        let index = entries
+            .iter()
+            .position(|(count, _)| *count == prompt_token_count)?;
+        let entry = entries.remove(index)?;
+        let graphs = Arc::clone(&entry.1);
+        entries.push_back(entry);
+        Some(graphs)
+    }
+
+    /// The all-rows verification graphs of `length` rows, cached beside the
+    /// prompt graphs under a key no prompt length can take.
+    pub(crate) fn get_all_rows(&self, length: u64) -> Option<Arc<CachedGraphs>> {
+        self.get(all_rows_cache_key(length))
+    }
+
+    pub(crate) fn insert_all_rows(&self, length: u64, graphs: Arc<CachedGraphs>) {
+        self.insert(all_rows_cache_key(length), graphs);
+    }
+
+    pub(crate) fn insert(&self, prompt_token_count: u64, graphs: Arc<CachedGraphs>) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|(count, _)| *count != prompt_token_count);
+        if entries.len() == COMPONENT_GRAPH_CACHE_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back((prompt_token_count, graphs));
+    }
+
+    /// Fuses graphs for `provider` from now on, or stops fusing with
+    /// `None`. Forgets every cached graph so plans and steps never mix
+    /// fused and unfused graphs.
+    pub(crate) fn set_fusion_provider(&self, provider: Option<ProviderBinding>) {
+        *self.fusion.lock().unwrap() = provider;
+        self.entries.lock().unwrap().clear();
+    }
+
+    pub(crate) fn tensor_parallel(&self) -> bool {
+        self.tensor_parallel
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records whether the Provider splits the model by tensor parallelism.
+    /// Forgets every cached graph, like [`Self::set_fusion_provider`].
+    pub(crate) fn set_tensor_parallel(&self, enabled: bool) {
+        self.tensor_parallel
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.entries.lock().unwrap().clear();
+    }
+
+    pub(crate) fn set_history_prefill_contract(&self, enabled: bool) {
+        self.history_prefill_contract
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.entries.lock().unwrap().clear();
+    }
+
+    pub(crate) fn supports_history_prefill(&self) -> bool {
+        self.history_prefill_contract
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !self.tensor_parallel()
+    }
+
+    pub(crate) fn history_prefill_enabled(&self) -> bool {
+        self.supports_history_prefill() && self.prefill_chunk() > 0
+    }
+
+    /// The prefill graph length for a prompt of `prompt_tokens` tokens:
+    /// its bucket when bucketing applies, the prompt's own length
+    /// otherwise. A bucket length is never the exact length of an
+    /// unbucketed prompt (those are longer than every bucket), so graphs
+    /// stay keyed by this length alone.
+    pub(crate) fn prefill_graph_length(&self, prompt_tokens: u64) -> u64 {
+        if self.tensor_parallel() || self.history_prefill_enabled() {
+            return prompt_tokens;
+        }
+        // A prompt longer than the chunk runs in passes of the chunk's
+        // graph (`chunk-long-prefills`).
+        let chunk = self.prefill_chunk();
+        if chunk > 0 && prompt_tokens > chunk {
+            return chunk;
+        }
+        crate::first_native_runtime::prefill_buckets::prefill_bucket(
+            &self.prefill_buckets.lock().unwrap(),
+            prompt_tokens,
+        )
+        .unwrap_or(prompt_tokens)
+    }
+
+    /// Whether a prefill graph of `graph_length` rows is a bucket's or the
+    /// chunk's: one whose last rows may be padding.
+    pub(crate) fn is_prefill_bucket(&self, graph_length: u64) -> bool {
+        !self.tensor_parallel()
+            && !self.history_prefill_enabled()
+            && (self.prefill_buckets.lock().unwrap().contains(&graph_length)
+                || self.prefill_chunk() == graph_length)
+    }
+
+    /// Whether `graph_length` is one of the prompt buckets
+    /// (`replay-bucketed-prefill`), the chunk's length aside: only a
+    /// bucket's prefills are pooled and recorded.
+    pub(crate) fn is_bucket_length(&self, graph_length: u64) -> bool {
+        !self.tensor_parallel()
+            && !self.history_prefill_enabled()
+            && self.prefill_buckets.lock().unwrap().contains(&graph_length)
+    }
+
+    /// The chunk length of a chunked prefill (`chunk-long-prefills`), `0`
+    /// when every prompt runs in one pass.
+    pub(crate) fn prefill_chunk(&self) -> u64 {
+        self.prefill_chunk
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the chunk length of later prefills; `0` turns chunking off.
+    /// Forgets every cached graph, like [`Self::set_prefill_buckets`].
+    pub(crate) fn set_prefill_chunk(&self, chunk: u64) {
+        self.prefill_chunk
+            .store(chunk, std::sync::atomic::Ordering::Relaxed);
+        self.entries.lock().unwrap().clear();
+    }
+
+    /// Sets the prompt buckets; empty turns bucketing off. Forgets every
+    /// cached graph, like [`Self::set_fusion_provider`].
+    pub(crate) fn set_prefill_buckets(&self, buckets: Vec<u64>) {
+        *self.prefill_buckets.lock().unwrap() = buckets;
+        self.entries.lock().unwrap().clear();
+    }
+
+    /// Freshly built graphs of `graph_length` prefill rows, ready to cache:
+    /// fused ([`Self::optimize`]) and with the logits row gather, outside
+    /// tensor parallelism. Every prefill samples one row (a bucket's, a
+    /// chunked prefill's passes, a prompt run in one pass at its own
+    /// length), so the LM head runs on that row only: a long prompt's
+    /// prefill never holds every row's logits. A graph whose LM head cannot
+    /// take the gather keeps every row's logits; the engine then reads row
+    /// `n - 1`.
+    pub(crate) fn prepare(
+        &self,
+        runtime: &Runtime,
+        graphs: FirstNativeComponentGraphs,
+        graph_length: u64,
+    ) -> CachedGraphs {
+        self.prepare_with_gather(runtime, graphs, graph_length, true)
+    }
+
+    /// As [`Self::prepare`], but the prefill keeps every row's logits: a
+    /// verification pass selects a choice per drafted row, so no row is
+    /// left to the logits gather.
+    pub(crate) fn prepare_all_rows(
+        &self,
+        runtime: &Runtime,
+        graphs: FirstNativeComponentGraphs,
+        graph_length: u64,
+    ) -> CachedGraphs {
+        self.prepare_with_gather(runtime, graphs, graph_length, false)
+    }
+
+    pub(super) fn prepare_with_gather(
+        &self,
+        runtime: &Runtime,
+        graphs: FirstNativeComponentGraphs,
+        graph_length: u64,
+        gather_logits_row: bool,
+    ) -> CachedGraphs {
+        let mut graphs = self.optimize(runtime, graphs);
+        let gathered = (gather_logits_row && !self.tensor_parallel())
+            .then(|| {
+                crate::first_native_runtime::prefill_buckets::insert_logits_row_gather(
+                    &graphs.prefill,
+                )
+            })
+            .flatten();
+        let logits_row = gathered.is_some();
+        if let Some(prefill) = gathered {
+            graphs.prefill = prefill;
+            graphs.prefill_node_count += 1;
+        }
+        let mut cached = CachedGraphs::new(graphs);
+        cached.logits_row = logits_row;
+        cached.serves_longer_prompts = !self.tensor_parallel()
+            && !self.history_prefill_enabled()
+            && self.prefill_chunk() == graph_length;
+        cached
+    }
+
+    /// Applies every fusion the fusion Provider currently advertises to
+    /// freshly built graphs; graphs are returned unchanged otherwise.
+    pub(crate) fn optimize(
+        &self,
+        runtime: &Runtime,
+        mut graphs: FirstNativeComponentGraphs,
+    ) -> FirstNativeComponentGraphs {
+        if let Some(provider) = self.fusion.lock().unwrap().clone() {
+            graphs = self.fuse(runtime, &provider, graphs);
+        }
+        if self.graph_passes_enabled() {
+            let (prefill, removed) = self.run_graph_passes(&graphs.prefill);
+            graphs.prefill = prefill;
+            graphs.prefill_node_count -= removed;
+            let (decode, removed) = self.run_graph_passes(&graphs.decode);
+            graphs.decode = decode;
+            graphs.decode_node_count -= removed;
+        }
+        graphs
+    }
+
+    /// Whether the validated graph passes run on built graphs.
+    pub(crate) fn graph_passes_enabled(&self) -> bool {
+        self.graph_passes.load(std::sync::atomic::Ordering::Relaxed)
+            || std::env::var("MAGNETAR_GRAPH_PASSES").as_deref() == Ok("1")
+    }
+
+    /// Turns the validated graph passes on or off for graphs built from now
+    /// on. Forgets every cached graph, like [`Self::set_fusion_provider`].
+    #[cfg(test)]
+    pub(crate) fn set_graph_passes(&self, enabled: bool) {
+        self.graph_passes
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.entries.lock().unwrap().clear();
+    }
+
+    /// How many candidate rewrites the graph gate has rejected.
+    #[cfg(test)]
+    pub(crate) fn rejected_rewrites(&self) -> u64 {
+        self.rejected_rewrites
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Runs constant folding and dead computation removal on `graph`
+    /// (`graph_passes::optimize_graph`). The graph declares no outputs, so
+    /// the roots are every edge no node reads: a node whose output nobody
+    /// reads is kept, so this rule removes nothing from a Component graph
+    /// unless the graph declares its outputs. A rejected result keeps
+    /// `graph` whole: nothing partial is published. Returns the graph and
+    /// how many nodes it removed or folded.
+    pub(crate) fn run_graph_passes(&self, graph: &ExecutionGraph) -> (ExecutionGraph, usize) {
+        let read: std::collections::BTreeSet<&TensorEdgeId> =
+            graph.nodes.values().flat_map(|node| &node.inputs).collect();
+        let roots: std::collections::BTreeSet<TensorEdgeId> = graph
+            .nodes
+            .values()
+            .flat_map(|node| &node.outputs)
+            .filter(|edge| !read.contains(edge))
+            .cloned()
+            .collect();
+        let no_evaluator = |_: &ExecutionNode, _: &[&crate::graph_passes::ConstantValue]| None;
+        let evaluate: &crate::graph_passes::ConstantEvaluator<'_> = &no_evaluator;
+        match crate::graph_passes::optimize_graph(
+            graph,
+            &std::collections::BTreeMap::new(),
+            &roots,
+            evaluate,
+            shared_initial_operator_catalog(),
+        ) {
+            Ok(optimized) => (
+                optimized.graph,
+                optimized.folded_nodes + optimized.removed_nodes,
+            ),
+            Err(_) => {
+                self.rejected_rewrites
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (graph.clone(), 0)
+            }
+        }
+    }
+
+    /// Applies the fusions `provider` advertises to `graphs`.
+    fn fuse(
+        &self,
+        runtime: &Runtime,
+        provider: &ProviderBinding,
+        mut graphs: FirstNativeComponentGraphs,
+    ) -> FirstNativeComponentGraphs {
+        let is_weight = |edge: &TensorEdgeId| weight_tensor_name_from_edge(edge.as_str()).is_some();
+        let tensor_parallel = self
+            .tensor_parallel
+            .load(std::sync::atomic::Ordering::Relaxed);
+        type Pass<'a> = Box<dyn Fn(&ExecutionGraph) -> (ExecutionGraph, usize) + 'a>;
+        let passes: [(&str, Pass<'_>); 4] = [
+            (
+                crate::graph_fusion::MATMUL_BIAS_OPERATOR,
+                Box::new(move |graph| {
+                    if tensor_parallel {
+                        crate::graph_fusion::fuse_matmul_bias_tensor_parallel(graph, is_weight)
+                    } else {
+                        crate::graph_fusion::fuse_matmul_bias(graph, is_weight)
+                    }
+                }),
+            ),
+            (
+                crate::graph_fusion::MATMUL_RESIDUAL_OPERATOR,
+                Box::new(move |graph| {
+                    if tensor_parallel {
+                        crate::graph_fusion::fuse_matmul_residual_tensor_parallel(graph)
+                    } else {
+                        crate::graph_fusion::fuse_matmul_residual(graph)
+                    }
+                }),
+            ),
+            (
+                crate::graph_fusion::SILU_MUL_OPERATOR,
+                Box::new(crate::graph_fusion::fuse_silu_mul),
+            ),
+            // After `silu-mul`, whose nodes it folds with both matmuls.
+            (
+                crate::graph_fusion::GATED_MATMUL_OPERATOR,
+                Box::new(crate::graph_fusion::fuse_gated_matmul),
+            ),
+        ];
+        // Each rewrite is published only if the graph gate accepts it
+        // (`graph_passes::publish_rewrite`: valid, KV writes and aliasing
+        // unchanged, outputs kept). A rejected rewrite leaves the graph and
+        // its node count as they were.
+        let catalog = shared_initial_operator_catalog();
+        let gated = |graph: &ExecutionGraph, pass: &Pass<'_>| {
+            let (candidate, fused) = pass(graph);
+            publish_or_keep(graph, candidate, fused, catalog, &self.rejected_rewrites)
+        };
+        for (operator, pass) in passes {
+            if !provider_advertises_operator(runtime, provider, operator) {
+                continue;
+            }
+            let (prefill, prefill_fused) = gated(&graphs.prefill, &pass);
+            let (decode, decode_fused) = gated(&graphs.decode, &pass);
+            graphs.prefill = prefill;
+            graphs.prefill_node_count -= prefill_fused;
+            graphs.decode = decode;
+            graphs.decode_node_count -= decode_fused;
+        }
+        graphs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prompt_lengths(&self) -> Vec<u64> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(count, _)| *count)
+            .collect()
+    }
+}

@@ -1,6 +1,7 @@
 //! Weight binding and transactional weight materialization for a Model Instance.
 
 use super::*;
+use crate::{ProductionPayloadRange, RowTable, RowTableDType, RowTableHandle};
 
 /// Rejects a weight payload whose bytes do not match the known-correct
 /// digest (task 6.5: artifact byte changes / digest rejection) before this
@@ -176,8 +177,98 @@ pub fn stream_materialize_model_instance_weights(
     tensors: &[ModelTensorMetadata],
     payload_source: &dyn ProductionArtifactPayloadSource,
 ) -> Result<(), InferenceApiError> {
+    stream_materialize_model_instance_weights_with_row_tables(
+        runtime,
+        instance,
+        artifact_owner,
+        tensors,
+        payload_source,
+        &BTreeSet::new(),
+    )
+}
+
+/// [`stream_materialize_model_instance_weights`], reading the tensors named
+/// in `row_addressed` by row instead of staging them
+/// (`support-qwen38-flash-next`, design D8): each is mapped through the
+/// payload source (`map_payload`, which verifies its digest in bounded
+/// chunks) and registered as a [`RowTable`] on the instance, with no Provider
+/// copy and no Memory Manager allocation. A source that cannot map a tensor
+/// stages it as usual, so a bundle loads through any source; whether that
+/// is acceptable for a table too large to hold is the caller's call. Ordinary
+/// `embedding` nodes can read such a table when their ids are the graph's
+/// host `input.token_ids`; n-gram embeddings also support row tables.
+pub fn stream_materialize_model_instance_weights_with_row_tables(
+    runtime: &mut Runtime,
+    instance: &ModelInstanceId,
+    artifact_owner: &str,
+    tensors: &[ModelTensorMetadata],
+    payload_source: &dyn ProductionArtifactPayloadSource,
+    row_addressed: &BTreeSet<String>,
+) -> Result<(), InferenceApiError> {
+    stream_materialize_model_instance_weights_with_tables(
+        runtime,
+        instance,
+        artifact_owner,
+        tensors,
+        payload_source,
+        row_addressed,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`stream_materialize_model_instance_weights_with_row_tables`], also
+/// offering the tensors named in `expert_tables` (name to the number of
+/// experts it stacks) to the Provider as expert tables instead of staging
+/// them (`support-qwen38-flash-next`, design D11): a Provider that reads
+/// experts from a table keeps the artifact's mapping; any other, or a source
+/// that cannot map, stages the tensor whole as usual.
+pub fn stream_materialize_model_instance_weights_with_tables(
+    runtime: &mut Runtime,
+    instance: &ModelInstanceId,
+    artifact_owner: &str,
+    tensors: &[ModelTensorMetadata],
+    payload_source: &dyn ProductionArtifactPayloadSource,
+    row_addressed: &BTreeSet<String>,
+    expert_tables: &BTreeMap<String, u64>,
+) -> Result<(), InferenceApiError> {
     let mut transaction = WeightMaterializationTransaction::begin(runtime, instance)?;
     for tensor in tensors {
+        if let Some(&experts) = expert_tables.get(&tensor.name) {
+            match stage_expert_table(
+                &mut transaction,
+                runtime,
+                instance,
+                artifact_owner,
+                tensor,
+                experts,
+                payload_source,
+            ) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    transaction.abort(runtime);
+                    if let Ok(model_instance) = runtime.model_instances_mut().instance_mut(instance)
+                    {
+                        let _ = model_instance.transition_to(ModelInstanceLifecycleState::Failed);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if row_addressed.contains(&tensor.name) {
+            match stage_row_table(&mut transaction, tensor, payload_source) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    transaction.abort(runtime);
+                    if let Ok(model_instance) = runtime.model_instances_mut().instance_mut(instance)
+                    {
+                        let _ = model_instance.transition_to(ModelInstanceLifecycleState::Failed);
+                    }
+                    return Err(error);
+                }
+            }
+        }
         let stage_result = stream_stage_tensor(
             &mut transaction,
             runtime,
@@ -239,6 +330,174 @@ pub(super) fn stream_stage_tensor(
     )
 }
 
+/// The bytes the Memory Manager accounts for an expert table: it holds no
+/// weight bytes (the Provider reads experts from the artifact's mapping), but
+/// an allocation cannot be empty, so one page stands for its descriptor.
+const EXPERT_TABLE_ACCOUNTED_BYTES: u64 = 4096;
+
+/// The mapping of an artifact's tensor, as an [`ExpertBytes`] a Provider reads
+/// experts from.
+#[derive(Debug)]
+struct MappedExpertBytes(Arc<dyn crate::MappedPayload>);
+
+impl magnetar_provider_api::ExpertBytes for MappedExpertBytes {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        self.0
+            .read_at(offset, out)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn prefetch(&self, spans: &[(u64, u64)]) {
+        self.0.prefetch(spans);
+    }
+}
+
+/// Registers `tensor`, one projection of a layer's `experts` routed experts,
+/// as an expert table on the Provider (design D11): `Ok(true)` when the
+/// Provider reads experts from tables and the source mapped the tensor,
+/// `Ok(false)` when either cannot (the caller stages the tensor whole, as
+/// before). The Provider is asked first, so a Provider that stages whole never
+/// makes the loader map and hash 36 GB.
+fn stage_expert_table(
+    transaction: &mut WeightMaterializationTransaction,
+    runtime: &mut Runtime,
+    instance: &ModelInstanceId,
+    artifact_owner: &str,
+    tensor: &ModelTensorMetadata,
+    experts: u64,
+    payload_source: &dyn ProductionArtifactPayloadSource,
+) -> Result<bool, InferenceApiError> {
+    let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
+    if !transaction.executor.reads_expert_tables() {
+        return Ok(false);
+    }
+    let (Some(format), Some(offset), Some(length)) = (
+        crate::model_loading::packed_weight_format(tensor)
+            .map_err(|error| failed(error.to_string()))?,
+        tensor.offset_bytes,
+        tensor.size_bytes,
+    ) else {
+        return Ok(false);
+    };
+    // A projection stored transposed: the logical `[in, experts * out]` is
+    // `experts * out` stored rows of `in` values, an expert's `out` rows
+    // contiguous.
+    let ([inner, stacked], true) = (
+        tensor.shape.as_slice(),
+        tensor.layout.as_deref() == Some(crate::packed_weight::TRANSPOSED_STORAGE_LAYOUT),
+    ) else {
+        return Ok(false);
+    };
+    if experts == 0 || !stacked.is_multiple_of(experts) {
+        return Err(failed(format!(
+            "expert tensor '{}' has {stacked} stored rows for {experts} experts",
+            tensor.name
+        )));
+    }
+    let range = ProductionPayloadRange {
+        identity: tensor.name.clone(),
+        offset,
+        length,
+        digest: tensor.digest.clone(),
+    };
+    let Some(mapped) = payload_source.map_payload(&range).map_err(|error| {
+        failed(format!(
+            "expert tensor '{}' could not be mapped: {error:?}",
+            tensor.name
+        ))
+    })?
+    else {
+        return Ok(false);
+    };
+    let table = magnetar_provider_api::ExpertTable::new(
+        Arc::new(MappedExpertBytes(mapped)),
+        format,
+        experts,
+        stacked / experts,
+        *inner,
+    )
+    .map_err(|reason| failed(format!("expert tensor '{}': {reason}", tensor.name)))?;
+    transaction.admit_and_write(
+        runtime,
+        instance,
+        artifact_owner,
+        &tensor.name,
+        EXPERT_TABLE_ACCOUNTED_BYTES,
+        |executor, resource_id| {
+            executor
+                .write_expert_table(resource_id, table)
+                .map(|written| written == magnetar_provider_api::ExpertTableWrite::Stored)
+        },
+    )
+}
+
+/// Registers `tensor` as a table of stored rows on `transaction`: `Ok(true)`
+/// when the source mapped it, `Ok(false)` when it cannot (the caller stages
+/// the tensor the usual way). Transposed storage retains its orientation so
+/// only consumers that explicitly support it can use those rows.
+fn stage_row_table(
+    transaction: &mut WeightMaterializationTransaction,
+    tensor: &ModelTensorMetadata,
+    payload_source: &dyn ProductionArtifactPayloadSource,
+) -> Result<bool, InferenceApiError> {
+    let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
+    let (offset, length) = match (tensor.offset_bytes, tensor.size_bytes) {
+        (Some(offset), Some(length)) => (offset, length),
+        _ => {
+            return Err(failed(format!(
+                "table '{}' has no declared byte range to map",
+                tensor.name
+            )));
+        }
+    };
+    let (Some(dtype), [rows, columns]) = (
+        RowTableDType::from_model(tensor.storage_dtype),
+        tensor.shape.as_slice(),
+    ) else {
+        // Not a plain `[rows, columns]` table: only a dense stage reads it.
+        return Ok(false);
+    };
+    let transposed = match tensor.layout.as_deref() {
+        None => false,
+        Some(crate::packed_weight::TRANSPOSED_STORAGE_LAYOUT) => true,
+        Some(other) => {
+            return Err(failed(format!(
+                "table '{}' declares unsupported storage layout '{other}'",
+                tensor.name
+            )));
+        }
+    };
+    let range = ProductionPayloadRange {
+        identity: tensor.name.clone(),
+        offset,
+        length,
+        digest: tensor.digest.clone(),
+    };
+    let mapped = payload_source.map_payload(&range).map_err(|error| {
+        failed(format!(
+            "table '{}' could not be mapped: {error:?}",
+            tensor.name
+        ))
+    })?;
+    let Some(mapped) = mapped else {
+        return Ok(false);
+    };
+    let table = if transposed {
+        RowTable::new_transposed_storage(mapped, *rows, *columns, dtype)
+    } else {
+        RowTable::new(mapped, *rows, *columns, dtype)
+    }
+    .map_err(|error| failed(format!("table '{}': {error}", tensor.name)))?;
+    transaction
+        .row_tables
+        .push((tensor.name.clone(), RowTableHandle(Arc::new(table))));
+    Ok(true)
+}
+
 /// Stages weight materialization one resource at a time -- Memory Manager
 /// admission, then Provider write, then residency registration, each
 /// step's error propagated rather than discarded -- and either rolls back
@@ -252,6 +511,10 @@ pub(super) struct WeightMaterializationTransaction {
     pub(super) provider_binding: ProviderBinding,
     pub(super) executor: Arc<dyn ProviderExecutionApi>,
     pub(super) staged: Vec<StagedWeight>,
+    /// Tables registered to be read by row instead of staged
+    /// (`support-qwen38-flash-next`, design D8); published by `commit`,
+    /// dropped by `abort`.
+    pub(super) row_tables: Vec<(String, RowTableHandle)>,
 }
 
 pub(super) struct StagedWeight {
@@ -279,12 +542,13 @@ impl WeightMaterializationTransaction {
             .placement
             .provider
             .clone()
-            .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+            .unwrap_or_else(|| default_host_provider_binding(runtime));
         let executor = resolve_kernel_execution_provider(runtime, &provider_binding)?;
         Ok(Self {
             provider_binding,
             executor,
             staged: Vec::new(),
+            row_tables: Vec::new(),
         })
     }
 
@@ -327,6 +591,7 @@ impl WeightMaterializationTransaction {
                         | ModelDType::F16
                         | ModelDType::Bf16
                         | ModelDType::Q8
+                        | ModelDType::Q4
                         | ModelDType::Q2K
                         | ModelDType::Q3K
                         | ModelDType::Iq4Nl
@@ -336,6 +601,8 @@ impl WeightMaterializationTransaction {
                         | ModelDType::Iq2S
                         | ModelDType::Iq3Xxs
                         | ModelDType::Iq3S
+                        | ModelDType::Iq1M
+                        | ModelDType::Q2
                         | ModelDType::Q4K
                         | ModelDType::Q5K
                         | ModelDType::Q6K
@@ -597,6 +864,13 @@ impl WeightMaterializationTransaction {
                 .model_instances_mut()
                 .instance_mut(instance)
                 .map_err(InferenceApiError::from)?;
+            for (name, table) in &self.row_tables {
+                model_instance
+                    .definition
+                    .resource_bindings
+                    .row_tables
+                    .insert(name.clone(), table.clone());
+            }
             for staged in &self.staged {
                 model_instance
                     .definition

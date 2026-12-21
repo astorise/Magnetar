@@ -138,6 +138,73 @@ pub fn run_first_native_graph_with_provider(
     )
 }
 
+/// Run a graph against the conformance fixture with explicitly supplied input
+/// edge values, including any test weights, and return selected output edges.
+///
+/// This is a conformance helper, not a trusted model-loading path: input
+/// bindings may supply weight edges directly and are not authenticated by the
+/// fixture's model artifact. The graph's `input.token_ids` determines the
+/// sequence length used for planning and must be a nonempty rank-one tensor.
+pub fn run_first_native_graph_with_provider_and_bindings(
+    provider: Arc<dyn Provider>,
+    fixture: &E2eFixture,
+    graph: &ExecutionGraph,
+    kv_cache_id: &KvCacheId,
+    bindings: BTreeMap<TensorEdgeId, HostTensor>,
+    output_edges: &[&str],
+) -> Result<FirstNativeProviderRunOutcome, E2eConformanceError> {
+    let tokens = bindings
+        .get(&TensorEdgeId::new("input.token_ids"))
+        .and_then(|tensor| match tensor.shape.as_slice() {
+            [tokens] if *tokens > 0 => Some(*tokens),
+            _ => None,
+        })
+        .ok_or_else(|| E2eConformanceError::GenerationFailed {
+            reason: "conformance graph requires nonempty rank-one input.token_ids".into(),
+        })?;
+    let provider_binding = ProviderBinding::new(provider.metadata().name.clone());
+    let mut runtime = build_runtime_with_model_execution_engine_and_provider(fixture, provider)?;
+    let (instance, _) =
+        load_fixture_instance_for_provider(fixture, &mut runtime, &provider_binding)?;
+    let revision = require_ready_first_native_instance(&runtime, &instance)?
+        .status()
+        .mutation_version;
+    let mut plan = prepare_first_native_plan_for_graph(
+        &runtime,
+        graph,
+        &instance,
+        revision,
+        tokens,
+        PreparedExecutionPlanGeneration::new(1),
+        &provider_binding,
+    )?;
+    let (dispatch, bindings, layer_kv, resolved_provider) =
+        execute_first_native_graph_materializing(
+            &mut runtime,
+            fixture,
+            &instance,
+            kv_cache_id,
+            graph,
+            &mut plan,
+            bindings,
+            None,
+            Some(0),
+            &mut Vec::new(),
+            MaterializedEdges::Only(output_edges),
+            None,
+            None,
+        )
+        .map_err(E2eConformanceError::from)?;
+    Ok(FirstNativeProviderRunOutcome {
+        runtime,
+        instance,
+        dispatch,
+        bindings,
+        resolved_provider,
+        layer_kv,
+    })
+}
+
 /// [`run_first_native_graph_with_provider`], generalized to materialize
 /// caller-supplied `weights` (through
 /// `load_fixture_instance_with_weights_for_provider`) instead of the one
@@ -279,7 +346,7 @@ pub(super) fn load_fixture_instance_segment_with_weights_for_provider(
     let mut segment_weights = weights.clone();
     qwen_weights_with_derived_lm_head(fixture, &mut segment_weights)?;
     segment_weights.retain(|name, _| {
-        qwen_weight_name_in_layer_range(name, start_layer, end_layer, num_hidden_layers)
+        first_native_weight_name_in_layer_range(name, start_layer, end_layer, num_hidden_layers)
     });
     materialize_model_instance_weights(
         runtime,
@@ -296,7 +363,7 @@ pub(super) fn load_fixture_instance_segment_with_weights_for_provider(
 /// graph.wit` 1.3.0) -- `add-real-multi-device-model-instance-placement`'s
 /// real, zero-Host-round-trip counterpart of the original Host-only
 /// boundary.
-pub enum QwenSegmentBoundaryInput {
+pub enum FirstNativeSegmentBoundaryInput {
     /// A Host-resident tensor, written into this segment's own Provider
     /// storage the same way any other graph input is -- a real, explicit
     /// data movement step, but one that stages through the Host.
@@ -313,13 +380,16 @@ pub enum QwenSegmentBoundaryInput {
     },
 }
 
+/// Backwards-compatible alias for [`FirstNativeSegmentBoundaryInput`].
+pub type QwenSegmentBoundaryInput = FirstNativeSegmentBoundaryInput;
+
 /// `run_first_native_graph_dispatch`, restricted to decoder layer range
 /// `[start_layer, end_layer)` (`add-real-multi-device-model-instance-
 /// placement`): binds `token_ids` to `input.token_ids` when `start_layer
 /// == 0` (a segment's own first, leftmost range), exactly like a full
 /// graph; otherwise binds `boundary_input` (the *previous* segment's own
 /// real output, either Host-staged or already Device-resident -- see
-/// [`QwenSegmentBoundaryInput`]) to `input.hidden_states_in`, matching
+/// [`FirstNativeSegmentBoundaryInput`]) to `input.hidden_states_in`, matching
 /// `model-component-graph.wit` 1.3.0's segment boundary semantics.
 /// `kv_history` is this SAME segment's own prior-step KV state (`None` for
 /// a prefill-segment graph, `Some` for a decode-segment graph continuing a
@@ -340,18 +410,25 @@ pub fn run_first_native_graph_segment_dispatch(
     kv_cache_id: &KvCacheId,
     token_ids: &[u32],
     start_layer: u32,
-    boundary_input: Option<QwenSegmentBoundaryInput>,
+    boundary_input: Option<FirstNativeSegmentBoundaryInput>,
     kv_history: Option<&LayerKvMap>,
     absolute_position_override: Option<u64>,
 ) -> Result<FirstNativeProviderRunOutcome, E2eConformanceError> {
+    // A segment's steps are not committed through the KV transaction that
+    // commits recurrent state (`support-qwen38-flash-next`).
+    if super::recurrent_state::has_recurrent_state(graph) {
+        return Err(E2eConformanceError::KernelCoverageMissing {
+            reason: "recurrent state across layer segments is not implemented".into(),
+        });
+    }
     let status = require_ready_first_native_instance(&runtime, &instance)?;
     let mutation_version = status.status().mutation_version;
     let sequence_length = if start_layer == 0 {
         token_ids.len() as u64
     } else {
         let shape = match &boundary_input {
-            Some(QwenSegmentBoundaryInput::Host(tensor)) => Some(&tensor.shape),
-            Some(QwenSegmentBoundaryInput::Resident { shape, .. }) => Some(shape),
+            Some(FirstNativeSegmentBoundaryInput::Host(tensor)) => Some(&tensor.shape),
+            Some(FirstNativeSegmentBoundaryInput::Resident { shape, .. }) => Some(shape),
             None => None,
         };
         shape
@@ -387,11 +464,11 @@ pub fn run_first_native_graph_segment_dispatch(
         match boundary_input.ok_or_else(|| E2eConformanceError::FixtureInvalid {
             reason: "segment starting mid-stack requires a boundary hidden-state tensor".into(),
         })? {
-            QwenSegmentBoundaryInput::Host(hidden) => (
+            FirstNativeSegmentBoundaryInput::Host(hidden) => (
                 BTreeMap::from([(TensorEdgeId::new("input.hidden_states_in"), hidden)]),
                 BTreeMap::new(),
             ),
-            QwenSegmentBoundaryInput::Resident { resource_id, shape } => (
+            FirstNativeSegmentBoundaryInput::Resident { resource_id, shape } => (
                 BTreeMap::new(),
                 BTreeMap::from([(
                     TensorEdgeId::new("input.hidden_states_in"),
@@ -417,6 +494,8 @@ pub fn run_first_native_graph_segment_dispatch(
             MaterializedEdges::All,
             None,
             None,
+            None,
+            false,
             None,
         )
         .map_err(E2eConformanceError::from)?;
@@ -454,7 +533,7 @@ pub fn run_first_native_graph_segment_dispatch(
 /// (`CudaExecutor::copy_tensor_from_peer_admitted`, `add-real-peer-to-
 /// peer-gpu-movement`) for this boundary instead should call
 /// [`run_first_native_graph_segment_dispatch`] directly with
-/// [`QwenSegmentBoundaryInput::Resident`], after writing the peer-copied
+/// [`FirstNativeSegmentBoundaryInput::Resident`], after writing the peer-copied
 /// data into this segment's own Provider storage themselves -- the
 /// generalization this wrapper's own single-`HostTensor` shape does not
 /// expose.
@@ -497,7 +576,7 @@ pub fn run_first_native_graph_segment_with_provider_and_weights(
         kv_cache_id,
         token_ids,
         start_layer,
-        boundary_input.map(QwenSegmentBoundaryInput::Host),
+        boundary_input.map(FirstNativeSegmentBoundaryInput::Host),
         None,
         Some(0),
     )
@@ -521,6 +600,7 @@ pub fn load_first_native_segment_with_provider_and_weights(
     start_layer: u32,
     end_layer: u32,
 ) -> Result<(Runtime, ModelInstanceId, ProviderBinding), E2eConformanceError> {
+    super::component_graphs::validate_segment_bounds(&fixture.config, start_layer, end_layer)?;
     let provider_binding = ProviderBinding::new(provider.metadata().name.clone());
     let mut runtime = build_runtime_with_model_execution_engine_and_provider(fixture, provider)?;
     let instance = load_fixture_instance_segment_with_weights_for_provider(

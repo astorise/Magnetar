@@ -73,11 +73,6 @@ fn placeholder_cli_logits_are_removed_from_the_normal_path() {
 
 #[test]
 fn cli_and_public_runtime_surface_do_not_export_e2e_harness_generation() {
-    let cli_pipeline = read_workspace_file("magnetar-cli/src/pipeline.rs");
-    assert!(!cli_pipeline.contains("e2e_conformance"));
-    assert!(!cli_pipeline.contains("run_first_native_fixture_generation"));
-    assert!(cli_pipeline.contains("run_first_native_generation"));
-
     let runtime_lib = read_workspace_file("magnetar-runtime/src/lib.rs");
     assert!(!runtime_lib.contains("pub mod e2e_conformance"));
     assert!(!runtime_lib.contains("pub use e2e_conformance::*"));
@@ -135,14 +130,7 @@ fn public_logits_bypass_inventory_is_cleared_after_engine_cutover() {
 
 #[test]
 fn production_callers_cannot_reach_model_execution_engine_or_logits_step() {
-    let forbidden = [
-        "magnetar-cli/src/agent.rs",
-        "magnetar-cli/src/commands.rs",
-        "magnetar-cli/src/main.rs",
-        "magnetar-cli/src/pipeline.rs",
-        "magnetar-cli/src/serve.rs",
-        "magnetar-runtime/src/lib.rs",
-    ];
+    let forbidden = ["magnetar-runtime/src/lib.rs"];
 
     for path in forbidden {
         let source = read_workspace_file(path);

@@ -1,6 +1,7 @@
 //! Execution of first-native prefill and decode graphs, node by node.
 
 use super::*;
+use crate::RowTableHandle;
 
 // ---------------------------------------------------------------------
 // Generic graph executor
@@ -55,6 +56,69 @@ pub(super) fn parse_kv_cache_id(cache_id: &str) -> Result<(usize, KvRole), Infer
 /// Returns `None` for a non-weight edge id.
 pub(super) fn weight_tensor_name_from_edge(edge_id: &str) -> Option<String> {
     edge_id.strip_prefix("weight.").map(str::to_string)
+}
+
+/// A small transposed mapped matrix can be materialized within this bound and
+/// dispatched using the graph's unchanged matrix shape and prepared kernel.
+/// Larger matrices need a separately authorized tiled execution plan.
+const MAX_MAPPED_PROJECTION_ELEMENTS: u64 = 1_048_576;
+
+fn plan_mapped_projections(
+    order: &[ExecutionNodeId],
+    graph: &ExecutionGraph,
+    weights: &BTreeMap<String, TensorResourceId>,
+    row_tables: &BTreeMap<String, RowTableHandle>,
+    initial: &BTreeMap<TensorEdgeId, HostTensor>,
+    resident: &BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
+    plan: &PreparedExecutionPlan,
+) -> Result<BTreeMap<ExecutionNodeId, Arc<crate::RowTable>>, InferenceApiError> {
+    let mut projections = BTreeMap::new();
+    for node in order.iter().filter_map(|id| graph.nodes.get(id)) {
+        if node.operator.name() != "matmul" {
+            continue;
+        }
+        let Some(edge) = node.inputs.get(1) else {
+            continue;
+        };
+        let Some(name) = weight_tensor_name_from_edge(edge.as_str()) else {
+            continue;
+        };
+        if let Some(table) = row_tables.get(&name)
+            && !weights.contains_key(&name)
+            && !initial.contains_key(edge)
+            && !resident.contains_key(edge)
+            && !graph
+                .nodes
+                .values()
+                .any(|producer| producer.outputs.contains(edge))
+        {
+            let descriptor = graph.edges.get(edge).map(|edge| &edge.descriptor);
+            let cpu = plan.node_binding(&node.id).is_some_and(|binding| {
+                binding.provider == ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
+            });
+            let bounded = table
+                .0
+                .rows()
+                .checked_mul(table.0.columns())
+                .is_some_and(|elements| elements <= MAX_MAPPED_PROJECTION_ELEMENTS);
+            let matching = descriptor.is_some_and(|descriptor| {
+                descriptor.shape.dimensions.as_slice() == [table.0.columns(), table.0.rows()]
+                    && descriptor.dtype == DTypeDescriptor::portable(ComputeDType::Float32)
+                    && descriptor.layout == LayoutDescriptor::Contiguous
+                    && descriptor.view.is_none()
+            });
+            if !cpu || !bounded || !matching || !table.0.has_transposed_storage() {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{}' cannot execute mapped row-table projection '{name}' through its prepared plan",
+                        node.id
+                    ),
+                });
+            }
+            projections.insert(node.id.clone(), table.0.clone());
+        }
+    }
+    Ok(projections)
 }
 
 /// Resolves a graph weight edge to its tensor value by looking up its
@@ -220,25 +284,45 @@ pub(super) fn node_attribute_u64(
 // declared checksum, and no production build has a second, unattested
 // graph source to fall back to.
 
-/// Dispatches one graph node's Operator through the published prepared plan,
-/// reading structural parameters (epsilon, RoPE base/dimension/mode,
-/// attention head geometry) from the node's own graph attributes rather than
-/// fixture configuration, so the graph is the authoritative recipe. The one
-/// deliberate exception is RoPE's absolute position: the same published
-/// decode plan/graph is reused across every decode step (so its baked-in
-/// `position_offset` attribute reflects only the first step), so the caller
-/// supplies the true per-step position via `absolute_position_override`
-/// instead.
+/// Only the execution geometry needed by the generic graph dispatcher.
+/// Encoder graphs can provide this without pretending to be decoder models.
+#[derive(Clone)]
+pub(super) struct NativeGraphExecutionProfile {
+    pub(super) hidden_size: u64,
+    pub(super) attention: super::dispatch::AttentionGeometry,
+    pub(super) rope: FirstNativeRopeConfig,
+    pub(super) kv_layer_count: usize,
+    pub(super) decoder_layer_count: usize,
+    pub(super) kv_head_dimensions: Vec<Option<(u64, u64)>>,
+    pub(super) has_latent_attention: bool,
+}
+
+impl From<&E2eFixture> for NativeGraphExecutionProfile {
+    fn from(fixture: &E2eFixture) -> Self {
+        Self {
+            hidden_size: fixture.config.architecture.hidden_size,
+            attention: super::dispatch::AttentionGeometry::from(&fixture.config.architecture),
+            rope: fixture.config.rope.clone(),
+            kv_layer_count: fixture.config.kv_layer_count(),
+            decoder_layer_count: fixture.config.architecture.layer_count as usize,
+            kv_head_dimensions: fixture.config.kv_head_dimensions(),
+            has_latent_attention: fixture.config.latent_attention.is_some(),
+        }
+    }
+}
+
+/// Dispatches one graph node's Operator through the published prepared plan.
+/// The graph declares the operator's structural attributes; the caller
+/// supplies an absolute position when a decode graph is reused.
 pub(super) fn dispatch_first_native_graph_node(
     ctx: &mut FirstNativeDispatchContext<'_>,
-    fixture: &E2eFixture,
+    profile: &NativeGraphExecutionProfile,
     node: &ExecutionNode,
     mut inputs: Vec<NodeValue>,
     absolute_position_override: Option<u64>,
     kv_cache_id: &KvCacheId,
 ) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
     let node_id = node.id.as_str();
-    let architecture = &fixture.config.architecture;
     // Resolved once, before dispatch: this node's output edge's own final
     // resource identity, and the placement/owner it should be pre-admitted
     // under (`unify-provider-output-admission-and-residency`'s Decision 3).
@@ -255,10 +339,36 @@ pub(super) fn dispatch_first_native_graph_node(
                     reason: format!("graph node '{node_id}' has no output edge"),
                 })?;
         let output_resource_id = ctx.edge_resource(output_edge.as_str());
-        let placement = resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id);
+        let placement =
+            resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id);
         let owner = ctx.output_owner(kv_cache_id);
         (output_resource_id, placement, owner)
     };
+    // Optional operator forms a Kernel could ignore reach only Providers
+    // whose every Kernel for the operator declares them
+    // (`dispatch-layered-model-forms`).
+    if let Some(provider) = ctx
+        .prepared_plan
+        .as_ref()
+        .and_then(|plan| plan.node_bindings.first())
+        .map(|binding| binding.provider.clone())
+    {
+        for feature in crate::operator::required_kernel_features(
+            node.operator.name(),
+            &node.attributes,
+            node.inputs.len(),
+        ) {
+            if !provider_kernels_declare(ctx.runtime, &provider, node.operator.name(), feature) {
+                return Err(InferenceApiError::KernelUnavailable {
+                    reason: format!(
+                        "graph node '{node_id}' needs the '{feature}' form of operator '{}', \
+                         which Provider {provider:?} does not advertise",
+                        node.operator.name()
+                    ),
+                });
+            }
+        }
+    }
     match node.operator.name() {
         "embedding" => {
             if inputs.len() != 2 {
@@ -272,8 +382,11 @@ pub(super) fn dispatch_first_native_graph_node(
             let ids = inputs.remove(0);
             let table = inputs.remove(0);
             let sequence_length = ids.shape().first().copied().unwrap_or(0);
+            // The table's own row width: the hidden size for token
+            // embeddings, another width for e.g. per-layer input tables.
+            let width = table.shape().get(1).copied().unwrap_or(profile.hidden_size);
             let output_descriptor = TensorDescriptor::new(
-                ShapeDescriptor::new([sequence_length, architecture.hidden_size]),
+                ShapeDescriptor::new([sequence_length, width]),
                 DTypeDescriptor::portable(ComputeDType::Float32),
                 LayoutDescriptor::Contiguous,
             );
@@ -287,14 +400,16 @@ pub(super) fn dispatch_first_native_graph_node(
                 ],
                 output_descriptor,
                 Some(output_target),
-                BTreeMap::new(),
+                // `scale` (`dispatch-layered-model-forms`).
+                node.attributes.clone(),
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
         }
         "rmsnorm" => {
-            if inputs.len() != 2 {
+            // One input for a scale-less RMSNorm (`dispatch-layered-model-forms`).
+            if !(1..=2).contains(&inputs.len()) {
                 return Err(InferenceApiError::GraphPlanningFailed {
-                    reason: format!("graph node '{node_id}' expects 2 rmsnorm inputs"),
+                    reason: format!("graph node '{node_id}' expects 1 or 2 rmsnorm inputs"),
                 });
             }
             // Both inputs are eligible for Resident passthrough now
@@ -306,10 +421,18 @@ pub(super) fn dispatch_first_native_graph_node(
             // materialization). Its output still targets the edge's final
             // identity directly, same as every other operator here.
             let input = inputs.remove(0);
-            let weight = inputs.remove(0);
+            let weight = inputs.pop();
             let epsilon = node_attribute_f64(node, "epsilon")? as f32;
-            dispatch_qwen_rmsnorm(ctx, node_id, input, weight, epsilon, Some(output_target))
-                .map(|(dispatch, value)| (dispatch, vec![value]))
+            dispatch_rmsnorm_node(
+                ctx,
+                node_id,
+                input,
+                weight,
+                epsilon,
+                &node.attributes,
+                Some(output_target),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
         }
         "matmul" => {
             if inputs.len() != 2 {
@@ -442,18 +565,25 @@ pub(super) fn dispatch_first_native_graph_node(
             // Per-frequency scaling is model-family
             // semantics: the Model Component declares it on the node and the
             // Runtime forwards it unchanged, never deriving it itself.
-            let frequency_scaling =
-                crate::operator::RopeBandedFrequencyScaling::from_attributes(&node.attributes)
-                    .map_err(|reason| InferenceApiError::GraphPlanningFailed {
-                        reason: format!("graph node '{node_id}': {reason}"),
-                    })?;
+            let planning = |reason: String| InferenceApiError::GraphPlanningFailed {
+                reason: format!("graph node '{node_id}': {reason}"),
+            };
+            let yarn = crate::operator::RopeYarnFrequencyScaling::from_attributes(&node.attributes)
+                .map_err(planning)?;
+            let frequency_scaling = match yarn {
+                Some(_) => None,
+                None => {
+                    crate::operator::RopeBandedFrequencyScaling::from_attributes(&node.attributes)
+                        .map_err(planning)?
+                }
+            };
             let rope_config = FirstNativeRopeConfig {
                 base,
-                scale: fixture.config.rope.scale,
+                scale: profile.rope.scale,
                 dimension: head_dimension,
-                position_mode: fixture.config.rope.position_mode,
-                dynamic_scaling_supported: fixture.config.rope.dynamic_scaling_supported,
-                frequency_scaling: fixture.config.rope.frequency_scaling,
+                position_mode: profile.rope.position_mode,
+                dynamic_scaling_supported: profile.rope.dynamic_scaling_supported,
+                frequency_scaling: profile.rope.frequency_scaling,
             };
             // `output_target` is not passed when RoPE's output edge carries
             // KV-cache semantics (`rope_k`): `execute_first_native_graph_nodes`
@@ -474,7 +604,18 @@ pub(super) fn dispatch_first_native_graph_node(
                         .is_none_or(|edge| edge.kv_cache.is_some())
                 })
             });
-            dispatch_qwen_rope(
+            let partial_rotary_factor = match node.attributes.get("partial_rotary_factor") {
+                None => None,
+                Some(OperatorAttributeValue::Float(factor)) => Some(*factor),
+                Some(_) => {
+                    return Err(InferenceApiError::GraphPlanningFailed {
+                        reason: format!(
+                            "graph node '{node_id}' attribute 'partial_rotary_factor' is not a float"
+                        ),
+                    });
+                }
+            };
+            dispatch_rope_node(
                 ctx,
                 node_id,
                 input,
@@ -482,46 +623,787 @@ pub(super) fn dispatch_first_native_graph_node(
                 &rope_config,
                 pairing,
                 frequency_scaling.as_ref(),
+                yarn.as_ref(),
+                partial_rotary_factor,
                 position_offset,
                 (!output_has_kv_semantics).then_some(output_target),
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
         }
-        "attention" => {
-            if inputs.len() != 3 {
+        // `express-latent-attention-forms`: the only `concat` a graph
+        // declares joins heads; KV-history concatenation is the Runtime's own.
+        "concat" => {
+            if inputs.len() != 2
+                || crate::operator::concat_axis(&node.attributes)
+                    != Some(crate::operator::ConcatAxis::Heads)
+            {
                 return Err(InferenceApiError::GraphPlanningFailed {
-                    reason: format!("graph node '{node_id}' expects 3 attention inputs"),
+                    reason: format!(
+                        "graph node '{node_id}' must be a two-input concat with axis 'heads'"
+                    ),
+                });
+            }
+            let head_count = node_attribute_u64(node, "head_count")?;
+            let second_head_count = match node.attributes.get("second_head_count") {
+                None => head_count,
+                Some(_) => node_attribute_u64(node, "second_head_count")?,
+            };
+            let first = inputs.remove(0);
+            let second = inputs.remove(0);
+            dispatch_concat_heads(
+                ctx,
+                node_id,
+                first,
+                second,
+                head_count,
+                second_head_count,
+                Some(output_target),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        // Qwen4-Exp's blocks (`support-qwen38-flash-next` lot 3). Their output
+        // shapes follow from their inputs and attributes.
+        name @ ("gated-residual"
+        | "gated-residual-final"
+        | "gated-residual-inject"
+        | "repeat-features"
+        | "qsa-select"
+        | "ngram-embedding"
+        | "ngram-ple") => {
+            let input_shapes: Vec<Vec<u64>> =
+                inputs.iter().map(|value| value.shape().to_vec()).collect();
+            let shapes = crate::operator_semantics::hyper_stream_output_shapes(
+                name,
+                &input_shapes,
+                &node.attributes,
+            )
+            .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                reason: format!("graph node '{node_id}' ({name}): {error}"),
+            })?;
+            if node.outputs.len() != shapes.len() {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' ({name}) declares {} output edge(s), not {}",
+                        node.outputs.len(),
+                        shapes.len()
+                    ),
+                });
+            }
+            if let Some(graph) = ctx.graph.as_ref() {
+                for (index, (edge_id, shape)) in node.outputs.iter().zip(&shapes).enumerate() {
+                    let edge = graph.graph().edges.get(edge_id).ok_or_else(|| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{node_id}' has a missing output edge"),
+                        }
+                    })?;
+                    if &edge.descriptor.shape.dimensions != shape {
+                        return Err(InferenceApiError::GraphPlanningFailed {
+                            reason: format!(
+                                "graph node '{node_id}' output {index} has the wrong shape"
+                            ),
+                        });
+                    }
+                }
+            }
+            let mut targets = vec![output_target];
+            for edge_id in &node.outputs[1..] {
+                targets.push((
+                    ctx.edge_resource(edge_id.as_str()),
+                    resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
+                    ctx.output_owner(kv_cache_id),
+                ));
+            }
+            let family = if matches!(
+                name,
+                "gated-residual" | "gated-residual-final" | "ngram-ple"
+            ) {
+                OperatorFamily::LinearAlgebra
+            } else {
+                OperatorFamily::Tensor
+            };
+            dispatch_pure_operator_outputs(
+                ctx,
+                node_id,
+                dispatch_operator_id(name, family),
+                inputs,
+                targets,
+                &shapes,
+                node.attributes.clone(),
+            )
+        }
+        name @ ("mamba2-mixer" | "gated-delta-mixer") => {
+            let valid_inputs = if name == "mamba2-mixer" {
+                (10..=13).contains(&inputs.len())
+            } else {
+                // The token mask is optional.
+                (12..=13).contains(&inputs.len())
+            };
+            if !valid_inputs || node.outputs.len() != 3 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has invalid {name} arity"),
+                });
+            }
+            if let Some(graph) = ctx.graph.as_ref() {
+                for (index, edge_id) in node.outputs.iter().enumerate() {
+                    let edge = graph.graph().edges.get(edge_id).ok_or_else(|| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{node_id}' has a missing output edge"),
+                        }
+                    })?;
+                    if edge.descriptor.shape.dimensions != inputs[index].shape() {
+                        return Err(InferenceApiError::GraphPlanningFailed {
+                            reason: format!(
+                                "graph node '{node_id}' output {index} has the wrong shape"
+                            ),
+                        });
+                    }
+                }
+            }
+            let second: OutputTarget = (
+                ctx.edge_resource(node.outputs[1].as_str()),
+                resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
+                ctx.output_owner(kv_cache_id),
+            );
+            let third: OutputTarget = (
+                ctx.edge_resource(node.outputs[2].as_str()),
+                resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
+                ctx.output_owner(kv_cache_id),
+            );
+            dispatch_three_output_mixer(
+                ctx,
+                node_id,
+                dispatch_operator_id(name, OperatorFamily::LinearAlgebra),
+                inputs,
+                [output_target, second, third],
+                node.attributes.clone(),
+            )
+        }
+        "mamba3-mimo" => {
+            if inputs.len() != 18 || node.outputs.len() != 5 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects 18 inputs and 5 outputs"),
+                });
+            }
+            if let Some(graph) = ctx.graph.as_ref() {
+                for (edge_id, input_index) in node.outputs.iter().zip([2, 8, 9, 10, 11]) {
+                    let edge = graph.graph().edges.get(edge_id).ok_or_else(|| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{node_id}' has a missing output edge"),
+                        }
+                    })?;
+                    if edge.descriptor.shape.dimensions != inputs[input_index].shape() {
+                        return Err(InferenceApiError::GraphPlanningFailed {
+                            reason: format!(
+                                "graph node '{node_id}' has an output with the wrong shape"
+                            ),
+                        });
+                    }
+                }
+            }
+            let target = |index: usize| -> OutputTarget {
+                (
+                    ctx.edge_resource(node.outputs[index].as_str()),
+                    resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
+                    ctx.output_owner(kv_cache_id),
+                )
+            };
+            let targets = [output_target, target(1), target(2), target(3), target(4)];
+            dispatch_mamba3_mimo(ctx, node_id, inputs, targets, node.attributes.clone())
+        }
+        "mamba3-mixer" => {
+            if inputs.len() != 16 || node.outputs.len() != 5 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects 16 inputs and 5 outputs"),
+                });
+            }
+            let config = crate::operator_semantics::mamba3_mixer_from_attributes(&node.attributes)
+                .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                })?;
+            let [tokens, hidden] = inputs[0].shape() else {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects rank-two hidden states"),
+                });
+            };
+            let width = config
+                .geometry
+                .heads
+                .checked_mul(config.geometry.head_dim)
+                .and_then(|width| u64::try_from(width).ok())
+                .filter(|&width| hidden.checked_mul(2) == Some(width) && *tokens > 0 && *hidden > 0)
+                .ok_or_else(|| InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has invalid hidden geometry"),
+                })?;
+            let output_shape = [*tokens, width];
+            if let Some(graph) = ctx.graph.as_ref() {
+                let expected: [&[u64]; 5] = [
+                    &output_shape,
+                    inputs[1].shape(),
+                    inputs[2].shape(),
+                    inputs[3].shape(),
+                    inputs[4].shape(),
+                ];
+                for (edge_id, shape) in node.outputs.iter().zip(expected) {
+                    let edge = graph.graph().edges.get(edge_id).ok_or_else(|| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{node_id}' has a missing output edge"),
+                        }
+                    })?;
+                    if edge.descriptor.shape.dimensions != shape {
+                        return Err(InferenceApiError::GraphPlanningFailed {
+                            reason: format!(
+                                "graph node '{node_id}' has an output with the wrong shape"
+                            ),
+                        });
+                    }
+                }
+            }
+            let target = |index: usize| -> OutputTarget {
+                (
+                    ctx.edge_resource(node.outputs[index].as_str()),
+                    resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
+                    ctx.output_owner(kv_cache_id),
+                )
+            };
+            let targets = [output_target, target(1), target(2), target(3), target(4)];
+            dispatch_mamba3_mixer(
+                ctx,
+                node_id,
+                inputs,
+                targets,
+                node.attributes.clone(),
+                output_shape,
+            )
+        }
+        name @ ("projected-differential-attention"
+        | "windowed-projected-differential-attention") => {
+            if inputs.len() != 17 || node.outputs.len() != 5 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects 17 inputs and 5 outputs"),
+                });
+            }
+            let config =
+                crate::operator_semantics::projected_differential_attention_from_attributes(
+                    &node.attributes,
+                )
+                .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                })?;
+            let [tokens, _hidden] = inputs[0].shape() else {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects rank-two hidden states"),
+                });
+            };
+            let total = u64::try_from(config.past_length)
+                .ok()
+                .and_then(|n| n.checked_add(*tokens))
+                .filter(|&n| n > 0 && *tokens > 0)
+                .ok_or_else(|| InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid sequence length"),
+                })?;
+            let output_shape = [
+                *tokens,
+                (config.query_heads - config.kv_heads) as u64,
+                config.head_dim as u64,
+            ];
+            let retained = if name == "windowed-projected-differential-attention" {
+                let window = config.attention.window_left.ok_or_else(|| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: format!("graph node '{node_id}' requires a finite window"),
+                    }
+                })?;
+                total
+                    .min(u64::try_from(window).map_err(|_| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{node_id}' has a window too large"),
+                        }
+                    })?)
+                    .max(1)
+            } else {
+                total
+            };
+            let history_shape = [retained, config.kv_heads as u64, config.head_dim as u64];
+            if let Some(graph) = ctx.graph.as_ref() {
+                let shapes: [&[u64]; 5] = [
+                    &output_shape,
+                    inputs[1].shape(),
+                    inputs[2].shape(),
+                    &history_shape,
+                    &history_shape,
+                ];
+                for (edge_id, shape) in node.outputs.iter().zip(shapes) {
+                    let edge = graph.graph().edges.get(edge_id).ok_or_else(|| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{node_id}' has a missing output edge"),
+                        }
+                    })?;
+                    if edge.descriptor.shape.dimensions != shape {
+                        return Err(InferenceApiError::GraphPlanningFailed {
+                            reason: format!(
+                                "graph node '{node_id}' has an output with the wrong shape"
+                            ),
+                        });
+                    }
+                }
+            }
+            let target = |index: usize| -> OutputTarget {
+                (
+                    ctx.edge_resource(node.outputs[index].as_str()),
+                    resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
+                    ctx.output_owner(kv_cache_id),
+                )
+            };
+            let targets = [output_target, target(1), target(2), target(3), target(4)];
+            dispatch_projected_differential_attention(
+                ctx,
+                node_id,
+                name,
+                inputs,
+                targets,
+                node.attributes.clone(),
+                (output_shape, history_shape),
+            )
+        }
+        "token-shift" => {
+            if inputs.len() != 4 || node.outputs.len() != 2 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects 4 inputs and 2 outputs"),
+                });
+            }
+            if let Some(graph) = ctx.graph.as_ref() {
+                for (edge_id, input_index) in node.outputs.iter().zip([0, 3]) {
+                    let edge = graph.graph().edges.get(edge_id).ok_or_else(|| {
+                        InferenceApiError::GraphPlanningFailed {
+                            reason: format!("graph node '{node_id}' has a missing output edge"),
+                        }
+                    })?;
+                    if edge.descriptor.shape.dimensions != inputs[input_index].shape() {
+                        return Err(InferenceApiError::GraphPlanningFailed {
+                            reason: format!(
+                                "graph node '{node_id}' has an output with the wrong shape"
+                            ),
+                        });
+                    }
+                }
+            }
+            let state_target = (
+                ctx.edge_resource(node.outputs[1].as_str()),
+                resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
+                ctx.output_owner(kv_cache_id),
+            );
+            dispatch_token_shift(
+                ctx,
+                node_id,
+                inputs,
+                [output_target, state_target],
+                node.attributes.clone(),
+            )
+        }
+        "affine-layernorm" => {
+            if !(2..=3).contains(&inputs.len()) {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' expects input, scale and optional bias"
+                    ),
+                });
+            }
+            let shape = inputs[0].shape().to_vec();
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' has an invalid affine-layernorm output shape"
+                    ),
+                });
+            }
+            let resources = inputs
+                .into_iter()
+                .enumerate()
+                .map(|(index, value)| node_input_resource(node_id, &format!("input{index}"), value))
+                .collect();
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                dispatch_operator_id("affine-layernorm", OperatorFamily::Normalization),
+                resources,
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "flatten-heads" => {
+            if inputs.len() != 1 || node.outputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' expects one attention tensor and output"
+                    ),
+                });
+            }
+            let input = inputs.remove(0);
+            let shape =
+                crate::operator_semantics::flatten_heads_shape(input.shape()).map_err(|error| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: error.to_string(),
+                    }
+                })?;
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid flattened output shape"),
+                });
+            }
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                node.operator.clone(),
+                vec![node_input_resource(node_id, "input", input)],
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "l2-normalize" => {
+            if inputs.len() != 1 || node.outputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects one input and output"),
+                });
+            }
+            crate::operator_semantics::l2_normalize_epsilon(&node.attributes).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            let input = inputs.remove(0);
+            crate::operator_semantics::l2_normalize_validate(input.shape()).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            let shape = input.shape().to_vec();
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid normalized output"),
+                });
+            }
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                node.operator.clone(),
+                vec![node_input_resource(node_id, "input", input)],
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "position-range" => {
+            if inputs.len() != 1 || node.outputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' expects one position anchor and output"
+                    ),
+                });
+            }
+            let declared_offset = crate::operator_semantics::position_range_offset(
+                &node.attributes,
+            )
+            .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                reason: error.to_string(),
+            })?;
+            let offset = absolute_position_override.unwrap_or(declared_offset);
+            let input = inputs.remove(0);
+            let tokens = crate::operator_semantics::position_range_validate(input.shape(), offset)
+                .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                })?;
+            let shape = [tokens];
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid position output shape"),
+                });
+            }
+            let mut attributes = node.attributes.clone();
+            attributes.insert(
+                "position_offset".into(),
+                OperatorAttributeValue::Integer(offset as i64),
+            );
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                node.operator.clone(),
+                vec![node_input_resource(node_id, "anchor", input)],
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                attributes,
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "slice-last" => {
+            if inputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects one slice input"),
+                });
+            }
+            let input = inputs.remove(0);
+            let (rows, columns) = input.rows_cols()?;
+            let (start, width) = crate::operator_semantics::slice_last_attributes(&node.attributes)
+                .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                })?;
+            if rows == 0 || start.checked_add(width).is_none_or(|end| end > columns) {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid slice range"),
+                });
+            }
+            let shape = [rows, width];
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' has an invalid slice output shape"),
+                });
+            }
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                dispatch_operator_id("slice-last", OperatorFamily::Tensor),
+                vec![node_input_resource(node_id, "input", input)],
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "differential-attention" => {
+            if inputs.len() != 4 || node.outputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects q, k, v and lambda logits"),
+                });
+            }
+            crate::operator_semantics::differential_attention_from_attributes(&node.attributes)
+                .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                })?;
+            let ([tokens, query_heads, width], [keys, kv_heads, key_width]) =
+                (inputs[0].shape(), inputs[1].shape())
+            else {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects rank-three q and k"),
+                });
+            };
+            if *tokens == 0
+                || *keys < *tokens
+                || *kv_heads == 0
+                || *width == 0
+                || *key_width != *width
+                || query_heads / kv_heads < 2
+                || !query_heads.is_multiple_of(*kv_heads)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' has invalid differential attention geometry"
+                    ),
+                });
+            }
+            let shape = [*tokens, query_heads - kv_heads, *width];
+            if let Some(graph) = ctx.graph.as_ref()
+                && graph
+                    .graph()
+                    .edges
+                    .get(&node.outputs[0])
+                    .is_none_or(|edge| edge.descriptor.shape.dimensions != shape)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' has an invalid differential attention output shape"
+                    ),
+                });
+            }
+            let resources = inputs
+                .into_iter()
+                .enumerate()
+                .map(|(index, value)| node_input_resource(node_id, &format!("input{index}"), value))
+                .collect();
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                dispatch_operator_id("differential-attention", OperatorFamily::Attention),
+                resources,
+                f32_tensor_descriptor_from_shape(&shape),
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "encoder-attention" => {
+            if inputs.len() != 4 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects q, k, v and a key mask"),
+                });
+            }
+            let output_descriptor = f32_tensor_descriptor_from_shape(inputs[0].shape());
+            let resources = ["q", "k", "v", "key_mask"]
+                .into_iter()
+                .zip(inputs)
+                .map(|(role, value)| node_input_resource(node_id, role, value))
+                .collect();
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                dispatch_operator_id("encoder-attention", OperatorFamily::Attention),
+                resources,
+                output_descriptor,
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "attention" => {
+            // Five inputs: latent K and V and their key and value
+            // projections (`latent_kv_width`, `chunk-latent-prefills`); four
+            // with `token_selection`: the key positions each query reads
+            // (`support-qwen38-flash-next`).
+            let selection_form = matches!(
+                node.attributes.get("token_selection"),
+                Some(OperatorAttributeValue::Boolean(true))
+            );
+            let expected: &[usize] = if selection_form { &[4] } else { &[3, 5] };
+            if !expected.contains(&inputs.len()) {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' expects {} attention inputs",
+                        if selection_form {
+                            "4 (with token_selection)"
+                        } else {
+                            "3 or 5"
+                        }
+                    ),
                 });
             }
             let q = inputs.remove(0);
             let k = inputs.remove(0);
             let v = inputs.remove(0);
+            let extra = if selection_form {
+                super::dispatch::AttentionExtraInputs::Selection(inputs.remove(0))
+            } else if inputs.len() == 2 {
+                let w_k = inputs.remove(0);
+                let w_v = inputs.remove(0);
+                super::dispatch::AttentionExtraInputs::LatentWeights([w_k, w_v])
+            } else {
+                super::dispatch::AttentionExtraInputs::None
+            };
             let key_count = node
                 .inputs
                 .get(1)
                 .and_then(|edge| ctx.bounded_kv_edges.get(edge))
                 .copied();
-            dispatch_qwen_attention(
+            super::dispatch::dispatch_attention_with_latent_weights(
                 ctx,
                 node_id,
-                q,
-                k,
-                v,
-                architecture,
+                [q, k, v],
+                extra,
+                &profile.attention,
+                &node.attributes,
                 Some(output_target),
                 key_count,
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
         }
-        "moe-experts" => {
-            if inputs.len() != 5 {
+        "geodesic-residual" => {
+            if inputs.len() != 4 {
                 return Err(InferenceApiError::GraphPlanningFailed {
-                    reason: format!("graph node '{node_id}' expects 5 moe-experts inputs"),
+                    reason: format!("graph node '{node_id}' expects 4 geodesic-residual inputs"),
+                });
+            }
+            let output_descriptor = f32_tensor_descriptor_from_shape(inputs[0].shape());
+            let resources = ["residual", "branch", "scale", "bias"]
+                .into_iter()
+                .zip(inputs)
+                .map(|(role, value)| node_input_resource(node_id, role, value))
+                .collect();
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                dispatch_operator_id("geodesic-residual", OperatorFamily::Tensor),
+                resources,
+                output_descriptor,
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "moe-experts" => {
+            // The sigmoid form adds a selection bias before the optional
+            // per-expert scale. The baseline sixth input remains the scale.
+            let sigmoid_form = matches!(
+                node.attributes.get("routing_scoring"),
+                Some(OperatorAttributeValue::String(scoring)) if scoring == "sigmoid"
+            );
+            let ungated = matches!(
+                node.attributes.get("activation"),
+                Some(OperatorAttributeValue::String(name)) if name == "relu_squared"
+            );
+            if ungated && !sigmoid_form {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' requires sigmoid routing for ungated relu_squared experts"
+                    ),
+                });
+            }
+            let valid_inputs = if ungated {
+                5..=6
+            } else if sigmoid_form {
+                6..=7
+            } else {
+                5..=6
+            };
+            if !valid_inputs.contains(&inputs.len()) {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{node_id}' has the wrong number of moe-experts inputs"
+                    ),
                 });
             }
             let (rows, cols) = inputs[0].rows_cols()?;
             let output_descriptor = f32_tensor_descriptor_from_shape(&[rows, cols]);
-            let resources = ["h", "logits", "gate", "up", "down"]
+            let mut roles = vec!["h", "logits", "gate"];
+            if !ungated {
+                roles.push("up");
+            }
+            roles.push("down");
+            if sigmoid_form {
+                roles.push("selection_bias");
+            }
+            roles.push("per_expert_scale");
+            let resources = roles
                 .into_iter()
                 .zip(inputs)
                 .map(|(role, value)| node_input_resource(node_id, role, value))
@@ -530,6 +1412,48 @@ pub(super) fn dispatch_first_native_graph_node(
                 ctx,
                 node_id,
                 dispatch_operator_id("moe-experts", OperatorFamily::LinearAlgebra),
+                resources,
+                output_descriptor,
+                Some(output_target),
+                node.attributes.clone(),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        // `cache-latent-attention-history`: per-group products, the
+        // weight's row groups matching the input's column groups.
+        "batched-matmul" => {
+            if inputs.len() != 2 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects 2 batched-matmul inputs"),
+                });
+            }
+            let groups = match node.attributes.get("group_count") {
+                Some(OperatorAttributeValue::Integer(groups)) if *groups > 0 => *groups as u64,
+                _ => {
+                    return Err(InferenceApiError::GraphPlanningFailed {
+                        reason: format!(
+                            "graph node '{node_id}' needs a positive batched-matmul group_count"
+                        ),
+                    });
+                }
+            };
+            let (rows, _) = inputs[0].rows_cols()?;
+            let (b_rows, b_cols) = inputs[1].rows_cols()?;
+            // Each group's block is `[K, N]`, or `[N, K]` with `transpose_b`.
+            let n = match node.attributes.get("transpose_b") {
+                Some(OperatorAttributeValue::Boolean(true)) => b_rows / groups,
+                _ => b_cols,
+            };
+            let output_descriptor = f32_tensor_descriptor_from_shape(&[rows, groups * n]);
+            let resources = ["a", "b"]
+                .into_iter()
+                .zip(inputs)
+                .map(|(role, value)| node_input_resource(node_id, role, value))
+                .collect();
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                dispatch_operator_id("batched-matmul", OperatorFamily::LinearAlgebra),
                 resources,
                 output_descriptor,
                 Some(output_target),
@@ -567,6 +1491,69 @@ pub(super) fn dispatch_first_native_graph_node(
                 ctx,
                 node_id,
                 "activation",
+                OperatorFamily::Activation,
+                input,
+                node.attributes.clone(),
+                Some(output_target),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "remainder-scalar" => {
+            if inputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects one remainder input"),
+                });
+            }
+            crate::operator_semantics::remainder_scalar_divisor(&node.attributes).map_err(
+                |error| InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                },
+            )?;
+            dispatch_qwen_unary(
+                ctx,
+                node_id,
+                "remainder-scalar",
+                OperatorFamily::Tensor,
+                inputs.remove(0),
+                node.attributes.clone(),
+                Some(output_target),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "add-scalar" => {
+            if inputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects one add-scalar input"),
+                });
+            }
+            crate::operator_semantics::add_scalar_value(&node.attributes).map_err(|error| {
+                InferenceApiError::GraphPlanningFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            dispatch_qwen_unary(
+                ctx,
+                node_id,
+                "add-scalar",
+                OperatorFamily::Tensor,
+                inputs.remove(0),
+                node.attributes.clone(),
+                Some(output_target),
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        "gelu" | "gelu-exact" => {
+            if inputs.len() != 1 {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!("graph node '{node_id}' expects 1 gelu input"),
+                });
+            }
+            let input = inputs.remove(0);
+            // `approximate` (`dispatch-layered-model-forms`).
+            dispatch_qwen_unary(
+                ctx,
+                node_id,
+                node.operator.name(),
                 OperatorFamily::Activation,
                 input,
                 node.attributes.clone(),
@@ -674,7 +1661,7 @@ pub(super) fn dispatch_first_native_graph_node(
                     })?;
             let second_output_target: OutputTarget = (
                 ctx.edge_resource(second_output_edge.as_str()),
-                resolved_output_placement(ctx.prepared_plan.as_deref(), &node.id),
+                resolved_output_placement(ctx.runtime, ctx.prepared_plan.as_deref(), &node.id),
                 ctx.output_owner(kv_cache_id),
             );
             dispatch_qwen_split(
@@ -682,6 +1669,7 @@ pub(super) fn dispatch_first_native_graph_node(
                 node_id,
                 input,
                 [Some(output_target), Some(second_output_target)],
+                node.attributes.clone(),
             )
         }
         other => Err(InferenceApiError::OperatorUnsupported {
@@ -823,6 +1811,7 @@ pub(super) fn execute_first_native_graph_materializing(
         memo,
         kv_stores,
         None,
+        false,
     )
 }
 
@@ -845,6 +1834,7 @@ pub(super) fn execute_first_native_graph_namespaced(
     memo: Option<&GraphExecutionMemo>,
     kv_stores: Option<KvStoreSpec>,
     resource_namespace: Option<&str>,
+    cleanup_on_failure: bool,
 ) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError> {
     execute_first_native_graph_with_resident_input(
         runtime,
@@ -862,6 +1852,8 @@ pub(super) fn execute_first_native_graph_namespaced(
         memo,
         kv_stores,
         resource_namespace,
+        cleanup_on_failure,
+        None,
     )
 }
 
@@ -925,6 +1917,49 @@ pub(super) fn execute_first_native_graph_with_resident_input(
     memo: Option<&GraphExecutionMemo>,
     kv_stores: Option<KvStoreSpec>,
     resource_namespace: Option<&str>,
+    cleanup_on_failure: bool,
+    private_kv_namespace: Option<&str>,
+) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError> {
+    execute_first_native_graph_with_profile(
+        runtime,
+        &NativeGraphExecutionProfile::from(fixture),
+        model_instance,
+        kv_cache_id,
+        graph,
+        prepared_plan,
+        initial_bindings,
+        resident_bindings,
+        kv_history,
+        absolute_position_override,
+        node_events,
+        materialized,
+        memo,
+        kv_stores,
+        resource_namespace,
+        cleanup_on_failure,
+        private_kv_namespace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_first_native_graph_with_profile(
+    runtime: &mut Runtime,
+    profile: &NativeGraphExecutionProfile,
+    model_instance: &ModelInstanceId,
+    kv_cache_id: &KvCacheId,
+    graph: &ExecutionGraph,
+    prepared_plan: &mut PreparedExecutionPlan,
+    initial_bindings: BTreeMap<TensorEdgeId, HostTensor>,
+    resident_bindings: BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
+    kv_history: Option<&LayerKvMap>,
+    absolute_position_override: Option<u64>,
+    node_events: &mut Vec<PerNodeCausalEvent>,
+    materialized: MaterializedEdges<'_>,
+    memo: Option<&GraphExecutionMemo>,
+    kv_stores: Option<KvStoreSpec>,
+    resource_namespace: Option<&str>,
+    cleanup_on_failure: bool,
+    private_kv_namespace: Option<&str>,
 ) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError> {
     let prepare_clock = runtime.phase_ledger().clock();
     let computed_order;
@@ -964,13 +1999,14 @@ pub(super) fn execute_first_native_graph_with_resident_input(
     // immutable borrow and the mutable `memory_mut()` borrow below at once;
     // the actual weight tensors are read from Provider storage through
     // `resolve_first_native_weight_edge`, by resource id, per node (task 6.3/6.4).
-    let weight_bindings = runtime
-        .model_instance(model_instance)
-        .map_err(InferenceApiError::from)?
-        .definition
-        .resource_bindings
-        .weights
-        .clone();
+    let (weight_bindings, row_tables) = {
+        let bindings = &runtime
+            .model_instance(model_instance)
+            .map_err(InferenceApiError::from)?
+            .definition
+            .resource_bindings;
+        (bindings.weights.clone(), bindings.row_tables.clone())
+    };
     runtime
         .phase_ledger_mut()
         .record(prepare_clock, StepPhase::GraphPrepare);
@@ -982,11 +2018,16 @@ pub(super) fn execute_first_native_graph_with_resident_input(
     // concurrent execution. Walking the graph is delegated to a helper
     // (rather than continuing inline) purely for readability now, not to
     // manage a restore point.
-    let (dispatch, bindings, layer_kv) = execute_first_native_graph_nodes(
+    let event_start = node_events.len();
+    let cleanup_failed_resources = cleanup_on_failure && resource_namespace.is_none();
+    let mut written_resources = Vec::new();
+    let mut private_inputs = Vec::new();
+    let result = execute_first_native_graph_nodes(
         order,
         runtime,
-        fixture,
+        profile,
         &weight_bindings,
+        &row_tables,
         kv_cache_id,
         fingerprinted,
         prepared_plan,
@@ -999,7 +2040,25 @@ pub(super) fn execute_first_native_graph_with_resident_input(
         materialized,
         kv_stores,
         resource_namespace,
-    )?;
+        private_kv_namespace,
+        private_kv_namespace.map(|_| &mut private_inputs),
+        cleanup_failed_resources.then_some(&mut written_resources),
+    );
+    if result.is_err() && cleanup_failed_resources {
+        // Only resources actually uploaded or produced by this invocation
+        // are eligible: resident inputs and weights belong to the caller.
+        // Namespaced replay buffers have a separate lifecycle and may be
+        // shared with a recording, so they stay with that namespace.
+        let produced = node_events[event_start..]
+            .iter()
+            .filter(|event| event.kind == InferenceApiObservationKind::TensorResourceProduced)
+            .filter_map(|event| event.resource.clone());
+        let resources: BTreeSet<_> = written_resources.into_iter().chain(produced).collect();
+        for resource in resources {
+            release_pending_kv_resource(runtime, &executor, &resource);
+        }
+    }
+    let (dispatch, bindings, layer_kv) = result?;
     Ok((dispatch, bindings, layer_kv, provider_binding))
 }
 
@@ -1007,8 +2066,9 @@ pub(super) fn execute_first_native_graph_with_resident_input(
 pub(super) fn execute_first_native_graph_nodes(
     order: &[ExecutionNodeId],
     runtime: &mut Runtime,
-    fixture: &E2eFixture,
+    profile: &NativeGraphExecutionProfile,
     weight_bindings: &BTreeMap<String, TensorResourceId>,
+    row_tables: &BTreeMap<String, RowTableHandle>,
     kv_cache_id: &KvCacheId,
     fingerprinted: FingerprintedGraph<'_>,
     prepared_plan: &mut PreparedExecutionPlan,
@@ -1021,21 +2081,95 @@ pub(super) fn execute_first_native_graph_nodes(
     materialized: MaterializedEdges<'_>,
     kv_stores: Option<KvStoreSpec>,
     resource_namespace: Option<&str>,
+    private_kv_namespace: Option<&str>,
+    private_input_resources: Option<&mut Vec<TensorResourceId>>,
+    mut written_resources: Option<&mut Vec<TensorResourceId>>,
 ) -> Result<FirstNativeGraphNodesOutput, InferenceApiError> {
     let graph = fingerprinted.graph();
+    let mapped_projections = plan_mapped_projections(
+        order,
+        graph,
+        weight_bindings,
+        row_tables,
+        &initial_bindings,
+        &resident_bindings,
+        prepared_plan,
+    )?;
+    // Recurrent state inputs read the KV cache's state: pending in this
+    // attempt, else committed, else zeros (`support-qwen38-flash-next`).
+    let recurrent = super::recurrent_state::recurrent_bindings(graph)?;
+    let mut initial_bindings = initial_bindings;
+    let mut resident_bindings = resident_bindings;
+    super::recurrent_state::bind_recurrent_inputs(
+        runtime,
+        kv_cache_id,
+        &recurrent,
+        &mut initial_bindings,
+        &mut resident_bindings,
+    )?;
+    let history_schemas = super::kv_history_inputs::bind_history_inputs(
+        runtime,
+        executor,
+        kv_cache_id,
+        graph,
+        profile.kv_layer_count,
+        kv_history,
+        absolute_position_override,
+        &mut initial_bindings,
+        &mut resident_bindings,
+    )?;
+    // Tables read by row (`support-qwen38-flash-next` task 4.4): each
+    // reading node's rows, named by this step's tokens, are hinted to their
+    // mappings now, every layer's at once, and read when the node runs.
+    let row_gather = super::row_gather::RowGather::plan(graph, row_tables, |node, hash| {
+        super::row_gather::step_tokens(node, hash, &initial_bindings, &resident_bindings, executor)
+    })?;
+    if let Some(gather) = &row_gather {
+        for node in graph
+            .nodes
+            .values()
+            .filter(|node| node.operator.name() == "embedding" && gather.reads(&node.id))
+        {
+            let table_edge = &node.inputs[1];
+            if initial_bindings.contains_key(table_edge)
+                || resident_bindings.contains_key(table_edge)
+            {
+                return Err(InferenceApiError::GraphPlanningFailed {
+                    reason: format!(
+                        "graph node '{}' has both a row table and an explicit table input",
+                        node.id
+                    ),
+                });
+            }
+        }
+        gather.prefetch();
+    }
     // This step's token count, for `PlanGuardContext::sequence_length`
     // (Correctif 4): the same value every dispatched node's Plan guards
     // were built against (`PlanGuard::SequenceRange`), read from the graph
     // input rather than recomputed per node.
-    let token_ids = TensorEdgeId::new("input.token_ids");
+    // A noninitial layer segment receives [tokens, hidden] instead of token
+    // IDs. Resolve its declared boundary even when the caller supplied other
+    // bindings, including token IDs that do not belong to this graph.
+    let boundary = TensorEdgeId::new("input.hidden_states_in");
+    let sequence_input = if graph.edges.contains_key(&boundary) {
+        boundary
+    } else {
+        TensorEdgeId::new("input.token_ids")
+    };
     let sequence_length = initial_bindings
-        .get(&token_ids)
+        .get(&sequence_input)
         .map(|tensor| &tensor.shape)
-        .or_else(|| resident_bindings.get(&token_ids).map(|(_, shape)| shape))
+        .or_else(|| {
+            resident_bindings
+                .get(&sequence_input)
+                .map(|(_, shape)| shape)
+        })
         .and_then(|shape| shape.first().copied());
     let mut dispatch_ctx = FirstNativeDispatchContext {
         runtime,
         resource_namespace: resource_namespace.map(str::to_string),
+        private_input_resources,
         provider: executor.clone(),
         prepared_plan: Some(prepared_plan),
         graph: Some(fingerprinted),
@@ -1045,7 +2179,9 @@ pub(super) fn execute_first_native_graph_nodes(
         bounded_kv_edges: BTreeMap::new(),
         node_events,
     };
-    let layer_count = fixture.config.architecture.layer_count as usize;
+    // KV stores: the decoder layers, then one index store per indexed layer.
+    let layer_count = profile.kv_layer_count;
+    let decoder_layer_count = profile.decoder_layer_count;
     // Resource-based intermediates (Correctif 5): `bindings` never itself
     // holds tensor bytes. Every graph edge's live value lives exclusively in
     // the registered Provider's storage, keyed by `TensorResourceId`; this
@@ -1069,7 +2205,12 @@ pub(super) fn execute_first_native_graph_nodes(
     let mut bindings: BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)> = BTreeMap::new();
     let upload_clock = dispatch_ctx.runtime.phase_ledger().clock();
     for (edge_id, tensor) in initial_bindings {
-        let resource_id = TensorResourceId::new(edge_id.as_str());
+        // A private observation also initializes recurrent inputs here. Keep
+        // them separate from another request using the same Component graph.
+        let resource_id = TensorResourceId::new(match private_kv_namespace {
+            Some(namespace) => format!("{namespace}.input.{}", edge_id.as_str()),
+            None => edge_id.as_str().to_string(),
+        });
         let shape = tensor.shape.clone();
         dispatch_ctx
             .provider
@@ -1096,6 +2237,9 @@ pub(super) fn execute_first_native_graph_nodes(
                     }
                 }
             })?;
+        if let Some(written) = written_resources.as_mut() {
+            written.push(resource_id.clone());
+        }
         bindings.insert(edge_id, (resource_id, shape));
     }
     dispatch_ctx
@@ -1145,6 +2289,10 @@ pub(super) fn execute_first_native_graph_nodes(
         }
     }
 
+    let last_row_heads = materialized
+        .single_row()
+        .map(|(edges, _)| last_row_heads(graph, edges))
+        .unwrap_or_default();
     for (node_index, node_id) in order.iter().enumerate() {
         let node =
             graph
@@ -1161,29 +2309,106 @@ pub(super) fn execute_first_native_graph_nodes(
         // broadcast and `rope`'s per-head Rust slicing were both removed --
         // neither operator's own dispatch function dereferences raw floats
         // anymore, both take `NodeValue` straight through to their Kernel
-        // dispatch like every operator here.
+        // dispatch like every operator here. So does the head-wise
+        // `concat` (`express-latent-attention-forms`): it reads only its
+        // inputs' shapes. So does `batched-matmul`
+        // (`cache-latent-attention-history`).
         let passthrough_eligible = matches!(
             node.operator.name(),
             "matmul"
+                | "batched-matmul"
                 | "matmul-bias"
                 | "matmul-residual"
                 | "gated-matmul"
                 | "silu-mul"
                 | "moe-experts"
+                | "mamba2-mixer"
+                | "gated-delta-mixer"
+                | "gated-residual"
+                | "gated-residual-final"
+                | "gated-residual-inject"
+                | "repeat-features"
+                | "qsa-select"
+                | "ngram-embedding"
+                | "ngram-ple"
+                | "mamba3-mimo"
+                | "mamba3-mixer"
+                | "token-shift"
+                | "differential-attention"
+                | "projected-differential-attention"
+                | "windowed-projected-differential-attention"
+                | "affine-layernorm"
+                | "slice-last"
+                | "position-range"
+                | "flatten-heads"
+                | "l2-normalize"
+                | "remainder-scalar"
+                | "add-scalar"
                 | "row-scale"
                 | "activation"
                 | "attention"
+                | "encoder-attention"
+                | "gelu"
+                | "gelu-exact"
                 | "silu"
                 | "add"
                 | "mul"
                 | "residual-add"
+                | "geodesic-residual"
                 | "embedding"
                 | "rmsnorm"
                 | "rope"
+                | "concat"
+                // Reads only its input's shape (`support-qwen38-flash-next`).
+                | "split"
         );
         let inputs_clock = dispatch_ctx.runtime.phase_ledger().clock();
         let mut inputs = Vec::with_capacity(node.inputs.len());
-        for edge_id in &node.inputs {
+        // A node reading a row table takes its rows as the table input,
+        // and runs in its gathered form.
+        let gathered_node;
+        let (node, gathers_rows) = match &row_gather {
+            Some(gather) if gather.reads(node_id) => {
+                gathered_node = super::row_gather::gathered_form(node);
+                (&gathered_node, true)
+            }
+            _ => (node, false),
+        };
+        for (input_index, edge_id) in node.inputs.iter().enumerate() {
+            if input_index == 1
+                && let Some(table) = mapped_projections.get(node_id)
+            {
+                let rows: Vec<_> = (0..table.rows()).collect();
+                table.prefetch(&rows);
+                let data = table.read_rows(&rows).map_err(|error| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: format!(
+                            "graph node '{node_id}' cannot read mapped projection: {error}"
+                        ),
+                    }
+                })?;
+                let stored = HostTensor::new([table.rows(), table.columns()], data)
+                    .map_err(runtime_generation_failed)?;
+                let matrix = transpose_rows_cols(&stored).map_err(runtime_generation_failed)?;
+                inputs.push(NodeValue::Host(matrix));
+                continue;
+            }
+            if gathers_rows && let Some(gather) = &row_gather {
+                match (node.operator.name(), input_index) {
+                    // The ordinary embedding kernel reads a small table using
+                    // positional ids; scale and the kernel contract stay intact.
+                    ("embedding", 0) => {
+                        inputs.push(NodeValue::Host(gather.gathered_ids(node_id)?));
+                        continue;
+                    }
+                    ("embedding", 1) | ("ngram-embedding", 2) => {
+                        // The read is part of resolving the node's inputs.
+                        inputs.push(NodeValue::Host(gather.gather(node_id)?));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let value = match bindings.get(edge_id) {
                 Some((resource_id, shape)) => {
                     let value = dispatch_ctx
@@ -1230,10 +2455,53 @@ pub(super) fn execute_first_native_graph_nodes(
             };
             inputs.push(value);
         }
-        if let Some((edges, row)) = materialized.single_row()
-            && last_row_suffices(node, edges)
+        if let Some((_, row)) = materialized.single_row()
+            && last_row_heads.contains(node_id)
         {
             last_row_only(&*dispatch_ctx.provider, &mut inputs[0], row)?;
+        }
+        // Host-visible inputs lose their source resource IDs when converted
+        // to NodeValue::Host. Check the original graph bindings before
+        // admitting these pure operators' outputs, so an edge-derived ID
+        // cannot overwrite a live graph input, intermediate or model weight.
+        if matches!(
+            node.operator.name(),
+            "mamba2-mixer"
+                | "gated-delta-mixer"
+                | "gated-residual"
+                | "gated-residual-final"
+                | "gated-residual-inject"
+                | "repeat-features"
+                | "qsa-select"
+                | "ngram-embedding"
+                | "ngram-ple"
+                | "mamba3-mimo"
+                | "mamba3-mixer"
+                | "token-shift"
+                | "differential-attention"
+                | "projected-differential-attention"
+                | "windowed-projected-differential-attention"
+                | "affine-layernorm"
+                | "gelu-exact"
+                | "slice-last"
+                | "position-range"
+                | "flatten-heads"
+                | "l2-normalize"
+                | "remainder-scalar"
+                | "add-scalar"
+        ) {
+            for edge_id in &node.outputs {
+                let output_id = dispatch_ctx.edge_resource(edge_id.as_str());
+                if bindings.values().any(|(id, _)| id == &output_id)
+                    || weight_bindings.values().any(|id| id == &output_id)
+                {
+                    return Err(InferenceApiError::GraphPlanningFailed {
+                        reason: format!(
+                            "graph node '{node_id}' output aliases a live tensor resource"
+                        ),
+                    });
+                }
+            }
         }
         dispatch_ctx
             .runtime
@@ -1242,7 +2510,7 @@ pub(super) fn execute_first_native_graph_nodes(
         let dispatch_clock = dispatch_ctx.runtime.phase_ledger().clock();
         let (dispatch_result, output_values) = dispatch_first_native_graph_node(
             &mut dispatch_ctx,
-            fixture,
+            profile,
             node,
             inputs,
             absolute_position_override,
@@ -1302,9 +2570,11 @@ pub(super) fn execute_first_native_graph_nodes(
                     KvRole::K => "k",
                     KvRole::V => "v",
                 };
-                let pending_resource = TensorResourceId::new(format!(
-                    "kv.{kv_cache_id}.layer{layer}.{role_str}.pending"
-                ));
+                let pending = format!("kv.{kv_cache_id}.layer{layer}.{role_str}.pending");
+                let pending_resource = TensorResourceId::new(match private_kv_namespace {
+                    Some(namespace) => format!("{namespace}.{pending}"),
+                    None => pending,
+                });
                 // In-place history (`append-kv-history-in-place`): a decode
                 // step continues the stores its history lives in; a prefill
                 // starts new stores when this execution keeps KV in place.
@@ -1317,6 +2587,7 @@ pub(super) fn execute_first_native_graph_nodes(
                         rows: Some(rows),
                         k,
                         v,
+                        ..
                     }) => Some((
                         kv_stores.ok_or_else(|| InferenceApiError::KvCacheUnavailable {
                             reason: format!(
@@ -1375,29 +2646,104 @@ pub(super) fn execute_first_native_graph_nodes(
                             Some(_) => MemoryAllocationOwner::Session(KV_STORE_POOL_OWNER.into()),
                             None => MemoryAllocationOwner::Session(kv_cache_id.to_string()),
                         };
-                        let target: OutputTarget = (
-                            store.clone(),
-                            resolved_output_placement(
-                                dispatch_ctx.prepared_plan.as_deref(),
-                                node_id,
-                            ),
-                            owner,
+                        let placement = resolved_output_placement(
+                            dispatch_ctx.runtime,
+                            dispatch_ctx.prepared_plan.as_deref(),
+                            node_id,
                         );
-                        let (store_id, _) = resolve_output_target(
-                            &mut dispatch_ctx,
-                            &format!("{node_id}.kv-store"),
-                            store_descriptor.clone(),
-                            Some(target),
-                        )?;
-                        // Zeroed where the store lives when the Provider can,
-                        // instead of building and uploading host zeros: at
-                        // prefill, one store per layer and role.
-                        let zeroed = dispatch_ctx
-                            .provider
-                            .write_zeroed_tensor(&store_id, &[capacity, width])
-                            .map_err(|error| InferenceApiError::ProviderTensorWriteFailed {
-                                reason: error.to_string(),
+                        // A store in a TurboQuant precision is admitted at
+                        // the stored size its Provider reports for it, and
+                        // created by the Provider in that precision
+                        // (`turboquant-kv-history`, `quantize-kv-history` 1.2).
+                        let precision = spec.precisions.for_role(role);
+                        let head_dimension = profile
+                            .kv_head_dimensions
+                            .get(layer)
+                            .copied()
+                            .flatten()
+                            .map(|(key, value)| match role {
+                                KvRole::K => key,
+                                KvRole::V => value,
+                            });
+                        // Its first rows kept exact
+                        // (`keep-turboquant-kv-head-exact`).
+                        let exact_rows = spec.precisions.exact_rows;
+                        let compact = match head_dimension {
+                            Some(head) if precision != KvStorePrecision::F32 => Some((
+                                head,
+                                dispatch_ctx.provider.kv_store_stored_bytes(
+                                    precision, capacity, width, head, exact_rows,
+                                ),
+                            )),
+                            _ => None,
+                        };
+                        let zeroed = if let Some((head, stored_bytes)) = compact {
+                            let stored_bytes = stored_bytes.ok_or_else(|| {
+                                InferenceApiError::KvCacheUnavailable {
+                                    reason: format!(
+                                        "layer {layer}: a {} store of {width}-wide rows cannot \
+                                         hold {head}-wide heads",
+                                        precision.as_str()
+                                    ),
+                                }
                             })?;
+                            dispatch_ctx
+                                .runtime
+                                .memory_mut()
+                                .admit_kernel_output_bytes(
+                                    store.clone(),
+                                    stored_bytes,
+                                    placement,
+                                    owner,
+                                    ResourceAffinity::new(FallbackClass::Transparent),
+                                )
+                                .map_err(|error| InferenceApiError::MemoryAdmissionFailed {
+                                    reason: format!(
+                                        "cannot admit the {} KV store {store}: {error:?}",
+                                        precision.as_str()
+                                    ),
+                                })?;
+                            let created = dispatch_ctx
+                                .provider
+                                .write_zeroed_kv_store_with_exact_head(
+                                    &store,
+                                    &[capacity, width],
+                                    precision,
+                                    head,
+                                    exact_rows,
+                                )
+                                .map_err(|error| InferenceApiError::ProviderTensorWriteFailed {
+                                    reason: error.to_string(),
+                                })?;
+                            if !created {
+                                return Err(InferenceApiError::KvCacheUnavailable {
+                                    reason: format!(
+                                        "layer {layer}: the Provider advertises TurboQuant KV \
+                                         stores but declined a {} store",
+                                        precision.as_str()
+                                    ),
+                                });
+                            }
+                            true
+                        } else {
+                            let target: OutputTarget = (store.clone(), placement, owner);
+                            let (store_id, _) = resolve_output_target(
+                                &mut dispatch_ctx,
+                                &format!("{node_id}.kv-store"),
+                                store_descriptor.clone(),
+                                Some(target),
+                            )?;
+                            // Zeroed where the store lives when the Provider
+                            // can, instead of building and uploading host
+                            // zeros: at prefill, one store per layer and role.
+                            dispatch_ctx
+                                .provider
+                                .write_zeroed_tensor(&store_id, &[capacity, width])
+                                .map_err(|error| InferenceApiError::ProviderTensorWriteFailed {
+                                    reason: error.to_string(),
+                                })?
+                        };
+                        let store_id = store.clone();
                         if !zeroed {
                             let zeros = HostTensor::new(
                                 [capacity, width],
@@ -1516,6 +2862,7 @@ pub(super) fn execute_first_native_graph_nodes(
                         let concat_output_target: OutputTarget = (
                             pending_resource.clone(),
                             resolved_output_placement(
+                                dispatch_ctx.runtime,
                                 dispatch_ctx.prepared_plan.as_deref(),
                                 node_id,
                             ),
@@ -1565,17 +2912,24 @@ pub(super) fn execute_first_native_graph_nodes(
                             // Already written under the pending identity (the
                             // KV append above).
                             NodeValue::Resident { id, .. } if *id == pending_resource => Ok(()),
-                            NodeValue::Resident { id, .. } => dispatch_ctx
-                                .provider
-                                .copy_tensor_admitted(
-                                    dispatch_ctx.runtime.memory_mut(),
-                                    id,
-                                    pending_resource.clone(),
-                                    MemoryAllocationClass::Tensor,
-                                    MemoryAllocationOwner::Session(kv_cache_id.to_string()),
-                                )
-                                .map(|_allocation_id| ()),
+                            NodeValue::Resident { id, .. } => {
+                                let owner = MemoryAllocationOwner::Session(kv_cache_id.to_string());
+                                super::decode_program::note_copy(id, &pending_resource, &owner);
+                                dispatch_ctx
+                                    .provider
+                                    .copy_tensor_admitted(
+                                        dispatch_ctx.runtime.memory_mut(),
+                                        id,
+                                        pending_resource.clone(),
+                                        MemoryAllocationClass::Tensor,
+                                        owner,
+                                    )
+                                    .map(|_allocation_id| ())
+                            }
                             NodeValue::Host(_) => {
+                                super::decode_program::note_unsupported(format!(
+                                    "'{pending_resource}' is written from the host"
+                                ));
                                 let pending_tensor =
                                     output_tensor.clone().into_host(&dispatch_ctx.provider)?;
                                 dispatch_ctx.provider.write_tensor_value_admitted(
@@ -1642,6 +2996,9 @@ pub(super) fn execute_first_native_graph_nodes(
             // the value is explicitly (re-)written exactly as before.
             let output_shape = output_tensor.shape().to_vec();
             if needs_explicit_edge_write {
+                super::decode_program::note_unsupported(format!(
+                    "'{output_resource_id}' is written from the host"
+                ));
                 let edge_clock = dispatch_ctx.runtime.phase_ledger().clock();
                 let output_tensor = output_tensor.into_host(&dispatch_ctx.provider)?;
                 dispatch_ctx
@@ -1669,6 +3026,9 @@ pub(super) fn execute_first_native_graph_nodes(
                         }
                     }
                 })?;
+                if let Some(written) = written_resources.as_mut() {
+                    written.push(output_resource_id.clone());
+                }
                 dispatch_ctx.runtime.phase_ledger_mut().record_operator(
                     edge_clock,
                     StepPhase::EdgeWrite,
@@ -1685,10 +3045,9 @@ pub(super) fn execute_first_native_graph_nodes(
             for edge_id in &node.inputs {
                 if last_reader.get(edge_id) != Some(&node_index)
                     || kept_edges.contains(&edge_id.as_str())
-                    || graph
-                        .edges
-                        .get(edge_id)
-                        .is_none_or(|edge| edge.kv_cache.is_some())
+                    || graph.edges.get(edge_id).is_none_or(|edge| {
+                        edge.kv_cache.is_some() || edge.recurrent_state.is_some()
+                    })
                 {
                     continue;
                 }
@@ -1704,6 +3063,16 @@ pub(super) fn execute_first_native_graph_nodes(
             }
         }
         last_dispatch = Some(dispatch_result);
+        // An isolated observation needs only the requested intermediate, not
+        // later nodes such as the full-vocabulary generation head. It does
+        // not commit KV or recurrent state, so it can stop as soon as the
+        // requested producer has finished all its outputs.
+        if private_kv_namespace.is_some()
+            && let MaterializedEdges::Only([target]) = materialized
+            && node.outputs.iter().any(|edge| edge.as_str() == *target)
+        {
+            break;
+        }
     }
 
     // `0..layer_count` (the *full architecture's* layer count, `fixture`'s
@@ -1720,7 +3089,12 @@ pub(super) fn execute_first_native_graph_nodes(
     // necessarily sparse result stays correctly addressable by whichever
     // real layer a later decode step actually asks for.
     let mut updated_layer_kv = LayerKvMap::new();
-    for layer in 0..layer_count {
+    let kv_layers_to_collect = if private_kv_namespace.is_some() {
+        0
+    } else {
+        layer_count
+    };
+    for layer in 0..kv_layers_to_collect {
         let touched = layer_k[layer].is_some() || layer_v[layer].is_some();
         if !touched {
             continue;
@@ -1730,23 +3104,47 @@ pub(super) fn execute_first_native_graph_nodes(
             .ok_or_else(|| InferenceApiError::KvCacheUnavailable {
                 reason: format!("first-native graph produced no K state for layer {layer}"),
             })?;
-        let v = layer_v[layer]
-            .take()
-            .ok_or_else(|| InferenceApiError::KvCacheUnavailable {
-                reason: format!("first-native graph produced no V state for layer {layer}"),
-            })?;
+        // A latent history's rows hold the values too: its layer writes K
+        // only (`cache-latent-attention-history`); so does an index store,
+        // which keeps keys alone.
+        let v = match layer_v[layer].take() {
+            Some(v) => v,
+            None if profile.has_latent_attention || layer >= decoder_layer_count => k.clone(),
+            None => {
+                return Err(InferenceApiError::KvCacheUnavailable {
+                    reason: format!("first-native graph produced no V state for layer {layer}"),
+                });
+            }
+        };
         updated_layer_kv.insert(
             layer,
             FirstNativeLayerKvState {
                 k,
                 v,
                 rows: layer_rows[layer],
+                history_schema: history_schemas
+                    .get(&layer)
+                    .map(|history| history.schema.clone()),
+                history_owner: history_schemas
+                    .contains_key(&layer)
+                    .then(|| kv_cache_id.clone()),
+                history_position: history_schemas
+                    .get(&layer)
+                    .and_then(|history| history.next_position),
             },
         );
     }
     let dispatch_result = last_dispatch.ok_or_else(|| InferenceApiError::GenerationFailed {
         reason: "first-native graph executed no nodes".into(),
     })?;
+    let recurrent_outputs: BTreeMap<_, _> = recurrent
+        .iter()
+        .filter_map(|binding| {
+            bindings
+                .get_key_value(&binding.output_edge)
+                .map(|(edge, value)| (edge.clone(), value.clone()))
+        })
+        .collect();
     let materialize_clock = dispatch_ctx.runtime.phase_ledger().clock();
     if let MaterializedEdges::Only(edges)
     | MaterializedEdges::LastRow(edges)
@@ -1763,6 +3161,18 @@ pub(super) fn execute_first_native_graph_nodes(
         .runtime
         .phase_ledger_mut()
         .record(materialize_clock, StepPhase::OutputMaterialize);
+    // Each recurrent output becomes the cache's pending state, kept under
+    // its own resource: the edge's is overwritten by the next step. Last:
+    // it releases the pending value this step read.
+    if private_kv_namespace.is_none() {
+        super::recurrent_state::stage_recurrent_outputs(
+            dispatch_ctx.runtime,
+            executor,
+            kv_cache_id,
+            &recurrent,
+            &recurrent_outputs,
+        )?;
+    }
     Ok((dispatch_result, materialized_bindings, updated_layer_kv))
 }
 
@@ -1913,4 +3323,28 @@ pub(super) fn materialize_first_native_graph_bindings(
 }
 
 #[cfg(test)]
+mod add_scalar_tests;
+#[cfg(test)]
+mod differential_attention_tests;
+#[cfg(test)]
+mod encoder_ops_tests;
+#[cfg(test)]
+mod gated_delta_mixer_tests;
+#[cfg(test)]
+mod l2_normalize_tests;
+#[cfg(test)]
+mod mamba2_tests;
+#[cfg(test)]
+mod mamba3_mixer_tests;
+#[cfg(test)]
+mod mamba3_tests;
+#[cfg(test)]
+pub(super) mod modernbert_graph_tests;
+#[cfg(test)]
+mod projected_differential_attention_tests;
+#[cfg(test)]
+mod qwen4_exp_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod token_shift_tests;

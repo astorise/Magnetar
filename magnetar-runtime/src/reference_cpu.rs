@@ -140,13 +140,19 @@ use crate::memory::{
     MemoryError, MemoryManager, MemoryPlacement, TensorResidency,
 };
 use crate::operator::{
-    OperatorAttributeValue, OperatorFamily, OperatorId, OperatorSpec,
-    ROPE_BANDED_FREQUENCY_SCALING_FEATURE, RopeBandedFrequencyScaling, TensorLayoutKind,
-    TensorRole,
+    ACTIVATION_RELU_SQUARED_FEATURE, ATTENTION_SCALE_FEATURE,
+    ATTENTION_VALUE_HEAD_DIMENSION_FEATURE, CONCAT_HEADS_FEATURE, ConcatAxis,
+    EMBEDDING_SCALE_FEATURE, MOE_EXPERTS_ACTIVATION_FEATURE, MOE_PER_EXPERT_SCALE_FEATURE,
+    MOE_RELU_SQUARED_FEATURE, MOE_SIGMOID_ROUTING_FEATURE, OperatorAttributeValue, OperatorFamily,
+    OperatorId, OperatorSpec, RMSNORM_PER_HEAD_FEATURE, RMSNORM_WEIGHT_OFFSET_FEATURE,
+    RMSNORM_WITHOUT_WEIGHT_FEATURE, ROPE_BANDED_FREQUENCY_SCALING_FEATURE,
+    ROPE_PARTIAL_ROTARY_FEATURE, ROPE_YARN_FREQUENCY_SCALING_FEATURE, RopeBandedFrequencyScaling,
+    RopeYarnFrequencyScaling, SPLIT_PER_HEAD_FEATURE, TensorLayoutKind, TensorRole, concat_axis,
 };
 pub use crate::operator_semantics::{
     MOE_EXPERT_COUNT_ATTRIBUTE, MOE_EXPERT_FIRST_ATTRIBUTE, MoeRouting, NATIVE_CPU_PROVIDER_NAME,
-    moe_experts, moe_experts_local, moe_local_experts, moe_route, row_scale, sigmoid,
+    batched_matmul, moe_experts, moe_experts_local, moe_local_experts, moe_route, row_scale,
+    sigmoid, value_heads,
 };
 use crate::provider::{
     PROVIDER_API_VERSION, Provider, ProviderError, ProviderExecutionApi, ProviderMetadata,
@@ -161,6 +167,7 @@ use crate::tensor::{
     HostTensor, ReferenceCpuError, ReferenceCpuErrorCode, TensorLifecycleState, TensorReadiness,
     TensorResource,
 };
+use magnetar_provider_api::{KvStorePrecision, TurboQuantStoreState};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -172,8 +179,12 @@ use std::{
 /// Stable, package-qualified Reference CPU Provider identity.
 pub const REFERENCE_CPU_PROVIDER_NAME: &str = "magnetar:provider/reference-cpu";
 
-/// Whether `provider` executes its Kernels on host-resident tensors (the
-/// CPU Providers) rather than on a Device's own memory.
+/// Legacy helper checking whether `provider` matches the built-in Reference
+/// CPU or native CPU provider names.
+///
+/// Runtime dispatch and planning no longer call this helper; they resolve
+/// memory classes from advertised provider, device, and kernel capability
+/// metadata instead. Kept exported for SemVer compatibility.
 pub fn host_memory_provider(provider: &str) -> bool {
     provider == REFERENCE_CPU_PROVIDER_NAME || provider == NATIVE_CPU_PROVIDER_NAME
 }
@@ -521,6 +532,89 @@ pub fn rope_partial(
     frequency_scaling: Option<&RopeBandedFrequencyScaling>,
     partial_rotary_factor: Option<f32>,
 ) -> Result<HostTensor, ReferenceCpuError> {
+    rope_scaled(
+        input,
+        base,
+        scale,
+        dimension,
+        position_offset,
+        head_count,
+        pairing,
+        RopeFrequencies::from_banded(frequency_scaling),
+        partial_rotary_factor,
+    )
+}
+
+/// The per-pair frequency scaling of a `rope` invocation.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum RopeFrequencies<'a> {
+    /// `base^(-2i/dimension)` unchanged.
+    #[default]
+    Unscaled,
+    Banded(&'a RopeBandedFrequencyScaling),
+    /// YaRN (`express-latent-attention-forms`), which also multiplies `cos`
+    /// and `sin` by its `attention_factor`.
+    Yarn(&'a RopeYarnFrequencyScaling),
+}
+
+impl<'a> RopeFrequencies<'a> {
+    pub fn from_banded(scaling: Option<&'a RopeBandedFrequencyScaling>) -> Self {
+        scaling.map_or(Self::Unscaled, Self::Banded)
+    }
+
+    fn validate(&self) -> Result<(), ReferenceCpuError> {
+        let invalid =
+            |reason| ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason);
+        match self {
+            Self::Unscaled => Ok(()),
+            Self::Banded(scaling) => scaling.validate().map_err(invalid),
+            Self::Yarn(scaling) => scaling.validate().map_err(invalid),
+        }
+    }
+
+    /// Each of the `pairs` first rotated pairs' frequency, in `f32` as every
+    /// Kernel computes it.
+    fn table(&self, base: f32, dimension: u64, pairs: usize) -> Vec<f32> {
+        let range = match self {
+            Self::Yarn(scaling) => Some(scaling.correction_range(dimension, base)),
+            _ => None,
+        };
+        (0..pairs)
+            .map(|pair| {
+                let frequency = base.powf(-2.0 * (pair as f32) / dimension as f32);
+                match (self, range) {
+                    (Self::Banded(scaling), _) => scaling.scale_frequency(frequency),
+                    (Self::Yarn(scaling), Some(range)) => {
+                        scaling.scale_frequency(frequency, pair, range)
+                    }
+                    _ => frequency,
+                }
+            })
+            .collect()
+    }
+
+    /// The factor on `cos` and `sin`.
+    fn amplitude(&self) -> f32 {
+        match self {
+            Self::Yarn(scaling) => scaling.attention_factor as f32,
+            _ => 1.0,
+        }
+    }
+}
+
+/// [`rope_partial`] with any [`RopeFrequencies`].
+#[allow(clippy::too_many_arguments)]
+pub fn rope_scaled(
+    input: &HostTensor,
+    base: f32,
+    scale: f32,
+    dimension: u64,
+    position_offset: u64,
+    head_count: u64,
+    pairing: RopePairing,
+    frequencies: RopeFrequencies<'_>,
+    partial_rotary_factor: Option<f32>,
+) -> Result<HostTensor, ReferenceCpuError> {
     if partial_rotary_factor
         .is_some_and(|factor| !(factor.is_finite() && factor > 0.0 && factor <= 1.0))
     {
@@ -529,11 +623,7 @@ pub fn rope_partial(
             "RoPE partial_rotary_factor must lie in (0, 1]",
         ));
     }
-    if let Some(scaling) = frequency_scaling {
-        scaling.validate().map_err(|reason| {
-            ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason)
-        })?;
-    }
+    frequencies.validate()?;
     let (rows, cols) = input.rows_cols()?;
     if head_count == 0 || !cols.is_multiple_of(head_count) {
         return Err(ReferenceCpuError::new(
@@ -570,18 +660,17 @@ pub fn rope_partial(
         (factor as f64 * dimension as f64 / 2.0).floor() as usize
     });
     let head_width = head_width as usize;
+    let table = frequencies.table(base, dimension, rotated_pairs.min(half));
+    let amplitude = frequencies.amplitude();
     for row in 0..rows as usize {
         let position = ((position_offset as usize + row) as f32) * scale;
         let row_start = row * cols as usize;
         for head in 0..head_count as usize {
             let col_base = row_start + head * head_width;
-            for pair in 0..rotated_pairs.min(half) {
-                let mut frequency = base.powf(-2.0 * (pair as f32) / dimension as f32);
-                if let Some(scaling) = frequency_scaling {
-                    frequency = scaling.scale_frequency(frequency);
-                }
+            for (pair, &frequency) in table.iter().enumerate() {
                 let angle = position * frequency;
                 let (sin, cos) = angle.sin_cos();
+                let (sin, cos) = (sin * amplitude, cos * amplitude);
                 let (first, second) = match pairing {
                     RopePairing::Interleaved => (col_base + 2 * pair, col_base + 2 * pair + 1),
                     RopePairing::HalfSplit => (col_base + pair, col_base + pair + half),
@@ -729,15 +818,48 @@ pub fn attention_scaled(
     causal: bool,
     score_scale: Option<f32>,
 ) -> Result<HostTensor, ReferenceCpuError> {
+    attention_with_value_width(
+        q,
+        k,
+        v,
+        head_count,
+        head_dimension,
+        head_dimension,
+        kv_head_count,
+        window_size,
+        causal,
+        score_scale,
+    )
+}
+
+/// [`attention_scaled`] whose V rows and output are `value_head_dimension`
+/// wide per head while Q and K rows are `head_dimension` wide
+/// (`attention.value_head_dimension`, `express-latent-attention-forms`).
+/// The output is `[T, head_count * value_head_dimension]`.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_with_value_width(
+    q: &HostTensor,
+    k: &HostTensor,
+    v: &HostTensor,
+    head_count: u64,
+    head_dimension: u64,
+    value_head_dimension: u64,
+    kv_head_count: Option<u64>,
+    window_size: Option<u64>,
+    causal: bool,
+    score_scale: Option<f32>,
+) -> Result<HostTensor, ReferenceCpuError> {
     if score_scale.is_some_and(|scale| !scale.is_finite()) {
         return Err(ReferenceCpuError::new(
             ReferenceCpuErrorCode::ShapeUnsupported,
             "attention scale must be finite",
         ));
     }
-    same_shape(k, v)?;
+    if value_head_dimension == head_dimension {
+        same_shape(k, v)?;
+    }
     let kv_head_count = kv_head_count.unwrap_or(head_count);
-    if head_count == 0 || head_dimension == 0 || kv_head_count == 0 {
+    if head_count == 0 || head_dimension == 0 || kv_head_count == 0 || value_head_dimension == 0 {
         return Err(ReferenceCpuError::new(
             ReferenceCpuErrorCode::ShapeUnsupported,
             "head_count, kv_head_count, and head_dimension must all be positive",
@@ -792,12 +914,25 @@ pub fn attention_scaled(
             ),
         ));
     }
+    let (v_rows, v_model_dim) = v.rows_cols()?;
+    if v_rows != kv_seq_len || kv_head_count * value_head_dimension != v_model_dim {
+        return Err(ReferenceCpuError::new(
+            ReferenceCpuErrorCode::ShapeUnsupported,
+            format!(
+                "v must be [{kv_seq_len}, {kv_head_count} * {value_head_dimension}], got {:?}",
+                v.shape
+            ),
+        ));
+    }
     let group_size = (head_count / kv_head_count) as usize;
     let seq_len = seq_len as usize;
     let kv_seq_len = kv_seq_len as usize;
     let q_model_dim = q_model_dim as usize;
     let kv_model_dim = kv_model_dim as usize;
     let head_dimension = head_dimension as usize;
+    let value_head_dimension = value_head_dimension as usize;
+    let v_model_dim = v_model_dim as usize;
+    let out_model_dim = head_count as usize * value_head_dimension;
     let scale = score_scale.unwrap_or(1.0 / (head_dimension as f32).sqrt());
     // Queries are the *last* `seq_len` positions of the sequence the keys
     // cover. For prefill the two lengths match and this offset is zero; for a
@@ -805,7 +940,7 @@ pub fn attention_scaled(
     // its true position, so causal masking and the sliding window bound the
     // right keys instead of treating the token as if it were at position 0.
     let query_position_offset = kv_seq_len - seq_len;
-    let mut out = vec![0.0_f32; seq_len * q_model_dim];
+    let mut out = vec![0.0_f32; seq_len * out_model_dim];
     // Both scratch buffers are rewritten from scratch for every (head, query)
     // pair and carry nothing between iterations, so they are allocated once
     // here instead of twice per pair. Only the admitted key window is ever
@@ -842,18 +977,20 @@ pub fn attention_scaled(
             exponentials.clear();
             exponentials.extend(scores.iter().map(|value| (value - max).exp()));
             let sum: f32 = exponentials.iter().sum();
-            for dim in 0..head_dimension {
+            let value_offset = kv_head * value_head_dimension;
+            let out_base = query_index * out_model_dim + head * value_head_dimension;
+            for dim in 0..value_head_dimension {
                 let mut accumulator = 0.0_f32;
                 for (offset, weight) in exponentials.iter().enumerate() {
                     let key_index = key_lower + offset;
                     accumulator +=
-                        (weight / sum) * v.data[key_index * kv_model_dim + kv_offset + dim];
+                        (weight / sum) * v.data[key_index * v_model_dim + value_offset + dim];
                 }
-                out[query_base + dim] = accumulator;
+                out[out_base + dim] = accumulator;
             }
         }
     }
-    HostTensor::new(q.shape.clone(), out)
+    HostTensor::new(vec![seq_len as u64, out_model_dim as u64], out)
 }
 
 /// SiLU activation: `x * sigmoid(x)`.
@@ -1007,6 +1144,61 @@ pub fn residual_add(
 /// (`KernelInvocation.outputs: Vec<..>`, `store_output(invocation, index,
 /// ..)`) end to end -- not because any current graph needs a split
 /// Operator.
+/// `weight + offset`, element by element: the scale of a zero-centered
+/// norm (`rmsnorm.weight_offset`).
+pub fn offset_weight(weight: &HostTensor, offset: f32) -> Result<HostTensor, ReferenceCpuError> {
+    HostTensor::new(
+        weight.shape.clone(),
+        weight
+            .data
+            .iter()
+            .map(|value| value + offset)
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|error| {
+        ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, error.to_string())
+    })
+}
+
+/// [`split_last_dim_in_half`] applied to each of `head_count` equal blocks
+/// of the last dimension (`split.head_count`): the first halves of every
+/// block, in order, then the second halves.
+pub fn split_heads_in_half(
+    input: &HostTensor,
+    head_count: u64,
+) -> Result<(HostTensor, HostTensor), ReferenceCpuError> {
+    let Some((&last, outer)) = input.shape.split_last() else {
+        return split_last_dim_in_half(input);
+    };
+    if head_count <= 1 {
+        return split_last_dim_in_half(input);
+    }
+    if last == 0 || !last.is_multiple_of(2 * head_count) {
+        return Err(ReferenceCpuError::new(
+            ReferenceCpuErrorCode::ShapeUnsupported,
+            format!(
+                "split of width {last} across {head_count} heads needs a multiple of {}",
+                2 * head_count
+            ),
+        ));
+    }
+    // Row-major: one row of `head_count` blocks is `head_count` rows of one.
+    let mut blocks = outer.to_vec();
+    blocks.extend([head_count, last / head_count]);
+    let reshaped = HostTensor::new(blocks, input.data.clone()).map_err(|error| {
+        ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, error.to_string())
+    })?;
+    let (left, right) = split_last_dim_in_half(&reshaped)?;
+    let mut half = outer.to_vec();
+    half.push(last / 2);
+    let back = |tensor: HostTensor| {
+        HostTensor::new(half.clone(), tensor.data).map_err(|error| {
+            ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, error.to_string())
+        })
+    };
+    Ok((back(left)?, back(right)?))
+}
+
 pub fn split_last_dim_in_half(
     input: &HostTensor,
 ) -> Result<(HostTensor, HostTensor), ReferenceCpuError> {
@@ -1316,12 +1508,90 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
     });
     // Honours the `key_count` attribute (`append-kv-history-in-place`).
     attention.id.features.insert(KEY_COUNT_FEATURE.to_string());
-    let embedding = baseline_advertisement("embedding", OperatorFamily::Tensor);
-    // Honours the banded frequency-scaling attributes.
-    let mut rope = baseline_advertisement("rope", OperatorFamily::PositionEncoding);
-    rope.id
+    // Honours the `scale` attribute.
+    attention
+        .id
         .features
-        .insert(ROPE_BANDED_FREQUENCY_SCALING_FEATURE.to_string());
+        .insert(ATTENTION_SCALE_FEATURE.to_string());
+    // Honours `value_head_dimension` (`express-latent-attention-forms`).
+    attention
+        .id
+        .features
+        .insert(ATTENTION_VALUE_HEAD_DIMENSION_FEATURE.to_string());
+    // Honours `value_head_stride` (`cache-latent-attention-history`).
+    attention
+        .id
+        .features
+        .insert(crate::operator::ATTENTION_VALUE_HEAD_STRIDE_FEATURE.to_string());
+    // Honours `latent_kv_width` (`chunk-latent-prefills`).
+    attention
+        .id
+        .features
+        .insert(crate::operator::ATTENTION_LATENT_KV_FEATURE.to_string());
+    // Honours `token_selection` (`support-qwen38-flash-next`).
+    attention
+        .id
+        .features
+        .insert(crate::operator::ATTENTION_TOKEN_SELECTION_FEATURE.to_string());
+    // Reads TurboQuant stores: they hold f32 values (`turboquant-kv-history`).
+    attention
+        .id
+        .features
+        .insert(crate::operator::ATTENTION_TURBOQUANT_KV_FEATURE.to_string());
+    // Reads the block and bf16 stores as their round trip (`quantize-kv-history`).
+    for feature in [
+        crate::operator::ATTENTION_BF16_KV_FEATURE,
+        crate::operator::ATTENTION_Q8_0_KV_FEATURE,
+        crate::operator::ATTENTION_Q4_0_KV_FEATURE,
+        crate::operator::ATTENTION_Q2_0_KV_FEATURE,
+    ] {
+        attention.id.features.insert(feature.to_string());
+    }
+    let with_features = |operator: &str, family: OperatorFamily, features: &[&str]| {
+        let mut advertisement = baseline_advertisement(operator, family);
+        advertisement
+            .id
+            .features
+            .extend(features.iter().map(|feature| feature.to_string()));
+        advertisement
+    };
+    // Honours every optional form of the layered-model attributes
+    // (`dispatch-layered-model-forms`).
+    let embedding = with_features(
+        "embedding",
+        OperatorFamily::Tensor,
+        &[EMBEDDING_SCALE_FEATURE],
+    );
+    let rmsnorm = with_features(
+        "rmsnorm",
+        OperatorFamily::Normalization,
+        &[
+            RMSNORM_PER_HEAD_FEATURE,
+            RMSNORM_WITHOUT_WEIGHT_FEATURE,
+            RMSNORM_WEIGHT_OFFSET_FEATURE,
+        ],
+    );
+    let moe_experts = with_features(
+        "moe-experts",
+        OperatorFamily::LinearAlgebra,
+        &[
+            MOE_EXPERTS_ACTIVATION_FEATURE,
+            MOE_PER_EXPERT_SCALE_FEATURE,
+            MOE_SIGMOID_ROUTING_FEATURE,
+            MOE_RELU_SQUARED_FEATURE,
+        ],
+    );
+    // Honours the banded frequency-scaling attributes and partial rotation.
+    let rope = with_features(
+        "rope",
+        OperatorFamily::PositionEncoding,
+        &[
+            ROPE_BANDED_FREQUENCY_SCALING_FEATURE,
+            ROPE_PARTIAL_ROTARY_FEATURE,
+            ROPE_YARN_FREQUENCY_SCALING_FEATURE,
+        ],
+    );
+    let concat = with_features("concat", OperatorFamily::Tensor, &[CONCAT_HEADS_FEATURE]);
 
     vec![
         baseline_advertisement("matmul", OperatorFamily::LinearAlgebra),
@@ -1329,24 +1599,88 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         baseline_advertisement("matmul-residual", OperatorFamily::LinearAlgebra),
         baseline_advertisement("silu-mul", OperatorFamily::Activation),
         baseline_advertisement("gated-matmul", OperatorFamily::LinearAlgebra),
-        baseline_advertisement("moe-experts", OperatorFamily::LinearAlgebra),
+        baseline_advertisement("batched-matmul", OperatorFamily::LinearAlgebra),
+        moe_experts,
         baseline_advertisement("row-scale", OperatorFamily::Tensor),
         embedding,
-        baseline_advertisement("rmsnorm", OperatorFamily::Normalization),
+        rmsnorm,
         rope,
         attention,
+        baseline_advertisement("encoder-attention", OperatorFamily::Attention),
+        baseline_advertisement("differential-attention", OperatorFamily::Attention),
+        baseline_advertisement(
+            "projected-differential-attention",
+            OperatorFamily::Attention,
+        ),
+        baseline_advertisement(
+            "windowed-projected-differential-attention",
+            OperatorFamily::Attention,
+        ),
+        baseline_advertisement("mamba2-mixer", OperatorFamily::LinearAlgebra),
+        // Honours `output_gate_type` (Qwen4-Exp's sigmoid gate) and
+        // `value_head_order` (the llama.cpp export's tiled value heads).
+        with_features(
+            "gated-delta-mixer",
+            OperatorFamily::LinearAlgebra,
+            &[
+                crate::operator::GATED_DELTA_SIGMOID_GATE_FEATURE,
+                crate::operator::GATED_DELTA_TILED_VALUE_HEADS_FEATURE,
+            ],
+        ),
+        baseline_advertisement("gated-residual", OperatorFamily::LinearAlgebra),
+        baseline_advertisement("gated-residual-final", OperatorFamily::LinearAlgebra),
+        baseline_advertisement("gated-residual-inject", OperatorFamily::Tensor),
+        baseline_advertisement("repeat-features", OperatorFamily::Tensor),
+        baseline_advertisement("qsa-select", OperatorFamily::Tensor),
+        // Honours `gathered_rows` (the n-gram table is read by row).
+        with_features(
+            "ngram-embedding",
+            OperatorFamily::Tensor,
+            &[crate::operator::NGRAM_EMBEDDING_GATHERED_ROWS_FEATURE],
+        ),
+        baseline_advertisement("ngram-ple", OperatorFamily::LinearAlgebra),
+        baseline_advertisement("mamba3-mimo", OperatorFamily::LinearAlgebra),
+        baseline_advertisement("mamba3-mixer", OperatorFamily::LinearAlgebra),
+        baseline_advertisement("token-shift", OperatorFamily::Tensor),
+        baseline_advertisement("affine-layernorm", OperatorFamily::Normalization),
+        baseline_advertisement("gelu-exact", OperatorFamily::Activation),
+        baseline_advertisement("slice-last", OperatorFamily::Tensor),
+        baseline_advertisement("position-range", OperatorFamily::Tensor),
+        baseline_advertisement("flatten-heads", OperatorFamily::Tensor),
+        baseline_advertisement("l2-normalize", OperatorFamily::Normalization),
+        baseline_advertisement("remainder-scalar", OperatorFamily::Tensor),
+        baseline_advertisement("add-scalar", OperatorFamily::Tensor),
         baseline_advertisement("softmax", OperatorFamily::Activation),
         baseline_advertisement("silu", OperatorFamily::Activation),
         baseline_advertisement("gelu", OperatorFamily::Activation),
-        baseline_advertisement("activation", OperatorFamily::Activation),
+        with_features(
+            "activation",
+            OperatorFamily::Activation,
+            &[ACTIVATION_RELU_SQUARED_FEATURE],
+        ),
         baseline_advertisement("add", OperatorFamily::Tensor),
         baseline_advertisement("mul", OperatorFamily::Tensor),
-        baseline_advertisement("concat", OperatorFamily::Tensor),
-        baseline_advertisement("kv-write", OperatorFamily::Tensor),
+        concat,
+        // Creates and writes TurboQuant stores (`turboquant-kv-history`),
+        // with an exact head (`keep-turboquant-kv-head-exact`), and the
+        // bf16 and block stores (`quantize-kv-history`).
+        with_features(
+            "kv-write",
+            OperatorFamily::Tensor,
+            &[
+                crate::operator::KV_WRITE_TURBOQUANT_FEATURE,
+                crate::operator::KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE,
+                crate::operator::KV_WRITE_BF16_FEATURE,
+                crate::operator::KV_WRITE_Q8_0_FEATURE,
+                crate::operator::KV_WRITE_Q4_0_FEATURE,
+                crate::operator::KV_WRITE_Q2_0_FEATURE,
+            ],
+        ),
         baseline_advertisement("residual-add", OperatorFamily::Tensor),
+        baseline_advertisement("geodesic-residual", OperatorFamily::Tensor),
         baseline_advertisement("dtype-conversion", OperatorFamily::Tensor),
         baseline_advertisement("layout-conversion", OperatorFamily::Layout),
-        baseline_advertisement("split", OperatorFamily::Tensor),
+        with_features("split", OperatorFamily::Tensor, &[SPLIT_PER_HEAD_FEATURE]),
     ]
 }
 
@@ -1440,6 +1774,10 @@ pub struct ReferenceCpuExecutor {
     /// plain [`Self::write_tensor`] are never tracked here -- that path
     /// remains genuinely unadmitted, unchanged.
     resource_allocations: Mutex<BTreeMap<TensorResourceId, MemoryAllocationId>>,
+    /// The KV stores created in a TurboQuant precision, with their head
+    /// width and offsets (`turboquant-kv-history`): `kv-write` stores
+    /// their rows as their TurboQuant round trip.
+    turboquant_stores: Mutex<BTreeMap<TensorResourceId, TurboQuantStoreState>>,
     next_execution_ordinal: AtomicU64,
 }
 
@@ -1451,6 +1789,7 @@ impl Default for ReferenceCpuExecutor {
             submitted: Mutex::new(BTreeMap::new()),
             kernel_executions: Mutex::new(BTreeMap::new()),
             resource_allocations: Mutex::new(BTreeMap::new()),
+            turboquant_stores: Mutex::new(BTreeMap::new()),
             next_execution_ordinal: AtomicU64::new(0),
         }
     }
@@ -1484,7 +1823,74 @@ impl ReferenceCpuExecutor {
     }
 
     pub fn release_tensor(&self, id: &TensorResourceId) -> bool {
+        self.turboquant_stores.lock().unwrap().remove(id);
         self.storage.lock().unwrap().remove(id).is_some()
+    }
+
+    /// See [`ProviderExecutionApi::write_zeroed_kv_store`]: an f32 store of
+    /// zeros whose `kv-write` rows are stored as their TurboQuant round trip
+    /// (`turboquant-kv-history`). `false` for a shape that is not
+    /// `[capacity, whole heads]` or an unsupported head width.
+    pub fn write_zeroed_kv_store(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+    ) -> bool {
+        self.write_zeroed_kv_store_with_exact_head(id, shape, precision, head_dimension, 0)
+    }
+
+    /// See [`ProviderExecutionApi::write_zeroed_kv_store_with_exact_head`]:
+    /// [`Self::write_zeroed_kv_store`] whose first `exact_rows` rows stay
+    /// exact (`keep-turboquant-kv-head-exact`).
+    pub fn write_zeroed_kv_store_with_exact_head(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> bool {
+        let [capacity, width] = shape else {
+            return false;
+        };
+        if !precision.supports_head_dimension(head_dimension)
+            || !width.is_multiple_of(head_dimension)
+        {
+            return false;
+        }
+        let Ok(zeros) = HostTensor::new(
+            [*capacity, *width],
+            vec![0.0; (*capacity * *width) as usize],
+        ) else {
+            return false;
+        };
+        self.write_tensor(id.clone(), zeros);
+        let mut stores = self.turboquant_stores.lock().unwrap();
+        match precision {
+            KvStorePrecision::F32 => {
+                stores.remove(id);
+            }
+            _ => {
+                stores.insert(
+                    id.clone(),
+                    TurboQuantStoreState::new(precision, head_dimension, *width)
+                        .with_exact_rows(exact_rows),
+                );
+            }
+        }
+        true
+    }
+
+    /// The precision a KV store was created in, with its head width, when
+    /// it is not f32.
+    pub fn kv_store_precision(&self, id: &TensorResourceId) -> Option<(KvStorePrecision, u64)> {
+        self.turboquant_stores
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|store| (store.precision, store.head_dimension))
     }
 
     /// See [`ProviderExecutionApi::release_admitted_tensor`]: releases the
@@ -1499,6 +1905,7 @@ impl ReferenceCpuExecutor {
         if let Some(allocation) = self.resource_allocations.lock().unwrap().remove(id) {
             let _ = memory.release(allocation);
         }
+        self.turboquant_stores.lock().unwrap().remove(id);
         self.storage.lock().unwrap().remove(id).is_some()
     }
 
@@ -1585,6 +1992,14 @@ impl ReferenceCpuExecutor {
         if let Some(previous) = previous {
             let _ = memory.release(previous);
         }
+        // A copied KV store keeps its precision and offsets.
+        {
+            let mut stores = self.turboquant_stores.lock().unwrap();
+            match stores.get(from).cloned() {
+                Some(store) => stores.insert(to.clone(), store),
+                None => stores.remove(&to),
+            };
+        }
         self.storage.lock().unwrap().insert(to, tensor);
         Ok(allocation.id)
     }
@@ -1605,6 +2020,8 @@ impl ReferenceCpuExecutor {
         value: TensorValue,
     ) -> Result<(), ProviderExecutionError> {
         if let TensorValue::Host(tensor) = value {
+            // A tensor written whole is f32, whatever the id held before.
+            self.turboquant_stores.lock().unwrap().remove(&id);
             self.write_tensor(id, tensor);
         }
         Ok(())
@@ -2246,6 +2663,24 @@ impl ReferenceCpuExecutor {
 
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
         let name = invocation.kernel.name.as_str();
+        if matches!(
+            name,
+            "affine-layernorm"
+                | "gelu-exact"
+                | "slice-last"
+                | "remainder-scalar"
+                | "add-scalar"
+                | "position-range"
+                | "flatten-heads"
+                | "l2-normalize"
+        ) && invocation.outputs.iter().any(|output| {
+            invocation
+                .inputs
+                .iter()
+                .any(|input| input.resource.id == output.resource.id)
+        }) {
+            return Err(KernelError::KernelAliasingUnsupported);
+        }
         let mut result = KernelResult::success(invocation.id.clone());
         let output = match name {
             "matmul" => {
@@ -2312,12 +2747,38 @@ impl ReferenceCpuExecutor {
                 let up = matmul(&a, &up, transpose_a, transpose_b).map_err(KernelError::from)?;
                 mul(&silu(&gate), &up).map_err(KernelError::from)?
             }
+            "geodesic-residual" => {
+                let layer_index = Self::attribute_integer(&invocation.attributes, "layer_index")
+                    .and_then(|index| u32::try_from(index).ok())
+                    .filter(|index| *index != u32::MAX)
+                    .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                        attribute: "layer_index".into(),
+                    })?;
+                crate::operator_semantics::geodesic_residual(
+                    &self.input_tensor(invocation, 0)?,
+                    &self.input_tensor(invocation, 1)?,
+                    &self.input_tensor(invocation, 2)?,
+                    &self.input_tensor(invocation, 3)?,
+                    layer_index,
+                )
+                .map_err(KernelError::from)?
+            }
+            "batched-matmul" => {
+                let a = self.input_tensor(invocation, 0)?;
+                let b = self.input_tensor(invocation, 1)?;
+                let groups = Self::attribute_integer(&invocation.attributes, "group_count")
+                    .filter(|groups| *groups > 0)
+                    .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                        attribute: "group_count".into(),
+                    })?;
+                let transpose_b =
+                    Self::attribute_bool(&invocation.attributes, "transpose_b", false);
+                batched_matmul(&a, &b, groups, transpose_b).map_err(KernelError::from)?
+            }
             "moe-experts" => {
                 let h = self.input_tensor(invocation, 0)?;
                 let logits = self.input_tensor(invocation, 1)?;
                 let gate = self.input_tensor(invocation, 2)?;
-                let up = self.input_tensor(invocation, 3)?;
-                let down = self.input_tensor(invocation, 4)?;
                 let integer = |name: &str| {
                     Self::attribute_integer(&invocation.attributes, name)
                         .filter(|value| *value > 0)
@@ -2347,23 +2808,69 @@ impl ReferenceCpuExecutor {
                         });
                     }
                 };
-                let per_expert_scale = match invocation.inputs.len() {
-                    6 => Some(self.input_tensor(invocation, 5)?),
-                    _ => None,
+                let ungated =
+                    activation == crate::operator_semantics::MoeExpertActivation::ReluSquared;
+                let up = if ungated {
+                    None
+                } else {
+                    Some(self.input_tensor(invocation, 3)?)
                 };
-                crate::operator_semantics::moe_experts_local_with(
-                    &h,
-                    &logits,
-                    [&gate, &up, &down],
-                    routing,
-                    first,
-                    count,
-                    crate::operator_semantics::MoeExpertOptions {
-                        activation,
-                        per_expert_scale: per_expert_scale.as_ref(),
-                    },
+                let down = self.input_tensor(invocation, if ungated { 3 } else { 4 })?;
+                let sigmoid = crate::operator_semantics::sigmoid_routing_from_attributes(
+                    &invocation.attributes,
+                    routing.top_k,
                 )
-                .map_err(KernelError::from)?
+                .map_err(KernelError::from)?;
+                let (bias, per_expert_scale) =
+                    match (ungated, sigmoid.is_some(), invocation.inputs.len()) {
+                        (false, false, 5) => (None, None),
+                        (false, false, 6) => (None, Some(self.input_tensor(invocation, 5)?)),
+                        (false, true, 6) => (Some(self.input_tensor(invocation, 5)?), None),
+                        (false, true, 7) => (
+                            Some(self.input_tensor(invocation, 5)?),
+                            Some(self.input_tensor(invocation, 6)?),
+                        ),
+                        (true, true, 5) => (Some(self.input_tensor(invocation, 4)?), None),
+                        (true, true, 6) => (
+                            Some(self.input_tensor(invocation, 4)?),
+                            Some(self.input_tensor(invocation, 5)?),
+                        ),
+                        _ => {
+                            return Err(KernelError::KernelAttributeUnsupported {
+                                attribute: "moe-experts input count does not match routing".into(),
+                            });
+                        }
+                    };
+                let options = crate::operator_semantics::MoeExpertOptions {
+                    activation,
+                    per_expert_scale: per_expert_scale.as_ref(),
+                };
+                let output = if let (Some(sigmoid), Some(bias)) = (sigmoid, bias.as_ref()) {
+                    crate::operator_semantics::moe_experts_local_sigmoid_with(
+                        &h,
+                        &logits,
+                        [&gate, up.as_ref().unwrap_or(&gate), &down],
+                        routing,
+                        first,
+                        count,
+                        crate::operator_semantics::MoeSigmoidExpertOptions {
+                            experts: options,
+                            routing: sigmoid,
+                            selection_bias: bias,
+                        },
+                    )
+                } else {
+                    crate::operator_semantics::moe_experts_local_with(
+                        &h,
+                        &logits,
+                        [&gate, up.as_ref().unwrap_or(&gate), &down],
+                        routing,
+                        first,
+                        count,
+                        options,
+                    )
+                };
+                output.map_err(KernelError::from)?
             }
             "row-scale" => {
                 let x = self.input_tensor(invocation, 0)?;
@@ -2406,6 +2913,34 @@ impl ReferenceCpuExecutor {
                 let weight = match invocation.inputs.len() {
                     1 => None,
                     _ => Some(self.input_tensor(invocation, 1)?),
+                };
+                if let Some(OperatorAttributeValue::Boolean(with_scale)) =
+                    invocation.attributes.get("with_scale")
+                    && *with_scale != weight.is_some()
+                {
+                    return Err(KernelError::KernelAttributeUnsupported {
+                        attribute: format!(
+                            "rmsnorm with_scale {with_scale} contradicts its {} input(s)",
+                            invocation.inputs.len()
+                        ),
+                    });
+                }
+                // Zero-centered norms scale by `weight_offset + weight`.
+                let weight = match invocation.attributes.get("weight_offset") {
+                    None => weight,
+                    Some(OperatorAttributeValue::Float(offset)) if offset.is_finite() => {
+                        let Some(weight) = weight else {
+                            return Err(KernelError::KernelAttributeUnsupported {
+                                attribute: "rmsnorm weight_offset needs a weight".into(),
+                            });
+                        };
+                        Some(offset_weight(&weight, *offset as f32).map_err(KernelError::from)?)
+                    }
+                    Some(other) => {
+                        return Err(KernelError::KernelAttributeUnsupported {
+                            attribute: format!("rmsnorm weight_offset {other:?}"),
+                        });
+                    }
                 };
                 match (&weight, heads) {
                     // Today's form keeps its own weight shapes.
@@ -2487,11 +3022,19 @@ impl ReferenceCpuExecutor {
                         });
                     }
                 };
-                let frequency_scaling = RopeBandedFrequencyScaling::from_attributes(
-                    &invocation.attributes,
-                )
-                .map_err(|attribute| KernelError::KernelAttributeUnsupported { attribute })?;
-                rope_partial(
+                let unsupported = |attribute| KernelError::KernelAttributeUnsupported { attribute };
+                let yarn = RopeYarnFrequencyScaling::from_attributes(&invocation.attributes)
+                    .map_err(unsupported)?;
+                let banded = match yarn {
+                    Some(_) => None,
+                    None => RopeBandedFrequencyScaling::from_attributes(&invocation.attributes)
+                        .map_err(unsupported)?,
+                };
+                let frequencies = match (&yarn, &banded) {
+                    (Some(yarn), _) => RopeFrequencies::Yarn(yarn),
+                    (None, banded) => RopeFrequencies::from_banded(banded.as_ref()),
+                };
+                rope_scaled(
                     &input,
                     base,
                     scale,
@@ -2499,8 +3042,358 @@ impl ReferenceCpuExecutor {
                     position_offset,
                     head_count,
                     pairing,
-                    frequency_scaling.as_ref(),
+                    frequencies,
                     Self::attribute_float_opt(&invocation.attributes, "partial_rotary_factor"),
+                )
+                .map_err(KernelError::from)?
+            }
+            // Qwen4-Exp's blocks (`support-qwen38-flash-next` lot 3), through
+            // the shared semantics.
+            name @ ("gated-residual"
+            | "gated-residual-final"
+            | "gated-residual-inject"
+            | "repeat-features"
+            | "qsa-select"
+            | "ngram-embedding"
+            | "ngram-ple") => {
+                let outputs = &invocation.outputs;
+                for (i, output) in outputs.iter().enumerate() {
+                    if outputs[..i]
+                        .iter()
+                        .any(|other| other.resource.id == output.resource.id)
+                        || invocation
+                            .inputs
+                            .iter()
+                            .any(|input| input.resource.id == output.resource.id)
+                    {
+                        return Err(KernelError::KernelExecutionFailed {
+                            reason: format!(
+                                "{name} outputs must be distinct from all inputs and outputs"
+                            ),
+                        });
+                    }
+                }
+                let inputs = (0..invocation.inputs.len())
+                    .map(|index| self.input_tensor(invocation, index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let computed = crate::operator_semantics::hyper_stream_operator(
+                    name,
+                    &inputs,
+                    &invocation.attributes,
+                )
+                .map_err(KernelError::from)?;
+                if outputs.len() != computed.len()
+                    || outputs.iter().zip(&computed).any(|(resource, tensor)| {
+                        resource.resource.descriptor.shape.dimensions != tensor.shape
+                    })
+                {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: format!("{name} output descriptor does not match computed shape"),
+                    });
+                }
+                for (index, tensor) in computed.into_iter().enumerate() {
+                    let descriptor = self.store_output(invocation, index, tensor)?;
+                    result
+                        .output_readiness
+                        .insert(descriptor.id.to_string(), true);
+                    result.updated_resources.push(descriptor);
+                }
+                return Ok(result);
+            }
+            name @ ("mamba2-mixer" | "gated-delta-mixer") => {
+                if invocation.outputs.len() != 3 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: format!("{name} requires exactly three outputs"),
+                    });
+                }
+                let outputs = &invocation.outputs;
+                for (i, output) in outputs.iter().enumerate() {
+                    if outputs[..i]
+                        .iter()
+                        .any(|other| other.resource.id == output.resource.id)
+                        || invocation
+                            .inputs
+                            .iter()
+                            .any(|input| input.resource.id == output.resource.id)
+                    {
+                        return Err(KernelError::KernelExecutionFailed {
+                            reason: format!(
+                                "{name} outputs must be distinct from all inputs and outputs"
+                            ),
+                        });
+                    }
+                }
+                let inputs = (0..invocation.inputs.len())
+                    .map(|index| self.input_tensor(invocation, index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let computed = if name == "mamba2-mixer" {
+                    let config = crate::operator_semantics::mamba2_mixer_from_attributes(
+                        &invocation.attributes,
+                    )
+                    .map_err(KernelError::from)?;
+                    crate::operator_semantics::mamba2_mixer(&inputs, config)
+                } else {
+                    let config = crate::operator_semantics::gated_delta_mixer_from_attributes(
+                        &invocation.attributes,
+                    )
+                    .map_err(KernelError::from)?;
+                    crate::operator_semantics::gated_delta_mixer(&inputs, config)
+                }
+                .map_err(KernelError::from)?;
+                if outputs.iter().zip(&computed).any(|(resource, tensor)| {
+                    resource.resource.descriptor.shape.dimensions != tensor.shape
+                }) {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: format!("{name} output descriptor does not match computed shape"),
+                    });
+                }
+                for (index, tensor) in computed.into_iter().enumerate() {
+                    let descriptor = self.store_output(invocation, index, tensor)?;
+                    result
+                        .output_readiness
+                        .insert(descriptor.id.to_string(), true);
+                    result.updated_resources.push(descriptor);
+                }
+                return Ok(result);
+            }
+            name @ ("mamba3-mimo"
+            | "mamba3-mixer"
+            | "projected-differential-attention"
+            | "windowed-projected-differential-attention") => {
+                if invocation.outputs.len() != 5 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: format!("{name} requires exactly five outputs"),
+                    });
+                }
+                let outputs = &invocation.outputs;
+                for (index, output) in outputs.iter().enumerate() {
+                    if outputs[..index]
+                        .iter()
+                        .any(|other| other.resource.id == output.resource.id)
+                        || invocation
+                            .inputs
+                            .iter()
+                            .any(|input| input.resource.id == output.resource.id)
+                    {
+                        return Err(KernelError::KernelExecutionFailed {
+                            reason: format!(
+                                "{name} outputs must be distinct from all inputs and outputs"
+                            ),
+                        });
+                    }
+                }
+                let inputs = (0..invocation.inputs.len())
+                    .map(|index| self.input_tensor(invocation, index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let computed = if name == "mamba3-mimo" {
+                    let config = crate::operator_semantics::mamba3_mimo_from_attributes(
+                        &invocation.attributes,
+                    )
+                    .map_err(KernelError::from)?;
+                    crate::operator_semantics::mamba3_mimo(&inputs, config)
+                } else if name == "mamba3-mixer" {
+                    let config = crate::operator_semantics::mamba3_mixer_from_attributes(
+                        &invocation.attributes,
+                    )
+                    .map_err(KernelError::from)?;
+                    crate::operator_semantics::mamba3_mixer(&inputs, config)
+                } else {
+                    let config = crate::operator_semantics::projected_differential_attention_from_attributes(
+                        &invocation.attributes,
+                    ).map_err(KernelError::from)?;
+                    if name == "windowed-projected-differential-attention" {
+                        crate::operator_semantics::windowed_projected_differential_attention(&inputs, config)
+                    } else {
+                        crate::operator_semantics::projected_differential_attention(&inputs, config)
+                    }
+                }
+                .map_err(KernelError::from)?;
+                if outputs.iter().zip(&computed).any(|(resource, tensor)| {
+                    resource.resource.descriptor.shape.dimensions != tensor.shape
+                }) {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: format!("{name} output descriptor does not match computed shape"),
+                    });
+                }
+                for (index, tensor) in computed.into_iter().enumerate() {
+                    let descriptor = self.store_output(invocation, index, tensor)?;
+                    result
+                        .output_readiness
+                        .insert(descriptor.id.to_string(), true);
+                    result.updated_resources.push(descriptor);
+                }
+                return Ok(result);
+            }
+            "token-shift" => {
+                if invocation.inputs.len() != 4 || invocation.outputs.len() != 2 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "token-shift requires four inputs and two outputs".into(),
+                    });
+                }
+                let outputs = &invocation.outputs;
+                for (index, output) in outputs.iter().enumerate() {
+                    if outputs[..index]
+                        .iter()
+                        .any(|other| other.resource.id == output.resource.id)
+                        || invocation
+                            .inputs
+                            .iter()
+                            .any(|input| input.resource.id == output.resource.id)
+                    {
+                        return Err(KernelError::KernelExecutionFailed {
+                            reason:
+                                "token-shift outputs must be distinct from all inputs and outputs"
+                                    .into(),
+                        });
+                    }
+                }
+                let inputs = (0..invocation.inputs.len())
+                    .map(|index| self.input_tensor(invocation, index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let computed =
+                    crate::operator_semantics::token_shift(&inputs).map_err(KernelError::from)?;
+                if outputs.iter().zip(&computed).any(|(resource, tensor)| {
+                    resource.resource.descriptor.shape.dimensions != tensor.shape
+                }) {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "token-shift output descriptor does not match computed shape"
+                            .into(),
+                    });
+                }
+                for (index, tensor) in computed.into_iter().enumerate() {
+                    let descriptor = self.store_output(invocation, index, tensor)?;
+                    result
+                        .output_readiness
+                        .insert(descriptor.id.to_string(), true);
+                    result.updated_resources.push(descriptor);
+                }
+                return Ok(result);
+            }
+            "affine-layernorm" => {
+                if !(2..=3).contains(&invocation.inputs.len()) {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "affine-layernorm expects scale and optional bias".into(),
+                    });
+                }
+                let epsilon =
+                    crate::operator_semantics::affine_layernorm_epsilon(&invocation.attributes)
+                        .map_err(KernelError::from)?;
+                let input = self.input_tensor(invocation, 0)?;
+                let scale = self.input_tensor(invocation, 1)?;
+                let bias = if invocation.inputs.len() == 3 {
+                    Some(self.input_tensor(invocation, 2)?)
+                } else {
+                    None
+                };
+                crate::operator_semantics::affine_layernorm(&input, &scale, bias.as_ref(), epsilon)
+                    .map_err(KernelError::from)?
+            }
+            "gelu-exact" => {
+                crate::operator_semantics::gelu_exact(&self.input_tensor(invocation, 0)?)
+                    .map_err(KernelError::from)?
+            }
+            "remainder-scalar" => {
+                let divisor =
+                    crate::operator_semantics::remainder_scalar_divisor(&invocation.attributes)
+                        .map_err(KernelError::from)?;
+                crate::operator_semantics::remainder_scalar(
+                    &self.input_tensor(invocation, 0)?,
+                    divisor,
+                )
+                .map_err(KernelError::from)?
+            }
+            "add-scalar" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "add-scalar expects one input and one output".into(),
+                    });
+                }
+                let value = crate::operator_semantics::add_scalar_value(&invocation.attributes)
+                    .map_err(KernelError::from)?;
+                crate::operator_semantics::add_scalar(&self.input_tensor(invocation, 0)?, value)
+                    .map_err(KernelError::from)?
+            }
+            "slice-last" => {
+                let (start, width) =
+                    crate::operator_semantics::slice_last_attributes(&invocation.attributes)
+                        .map_err(KernelError::from)?;
+                crate::operator_semantics::slice_last(
+                    &self.input_tensor(invocation, 0)?,
+                    start,
+                    width,
+                )
+                .map_err(KernelError::from)?
+            }
+            "position-range" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "position-range expects one input and one output".into(),
+                    });
+                }
+                let offset =
+                    crate::operator_semantics::position_range_offset(&invocation.attributes)
+                        .map_err(KernelError::from)?;
+                crate::operator_semantics::position_range(
+                    &self.input_tensor(invocation, 0)?,
+                    offset,
+                )
+                .map_err(KernelError::from)?
+            }
+            "flatten-heads" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "flatten-heads expects one input and one output".into(),
+                    });
+                }
+                crate::operator_semantics::flatten_heads(&self.input_tensor(invocation, 0)?)
+                    .map_err(KernelError::from)?
+            }
+            "l2-normalize" => {
+                if invocation.inputs.len() != 1 || invocation.outputs.len() != 1 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "l2-normalize expects one input and one output".into(),
+                    });
+                }
+                let epsilon =
+                    crate::operator_semantics::l2_normalize_epsilon(&invocation.attributes)
+                        .map_err(KernelError::from)?;
+                crate::operator_semantics::l2_normalize(&self.input_tensor(invocation, 0)?, epsilon)
+                    .map_err(KernelError::from)?
+            }
+            "differential-attention" => {
+                if invocation.inputs.len() != 4
+                    || invocation.outputs.len() != 1
+                    || invocation
+                        .inputs
+                        .iter()
+                        .any(|input| input.resource.id == invocation.outputs[0].resource.id)
+                {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "differential-attention needs four inputs and a distinct output"
+                            .into(),
+                    });
+                }
+                let config = crate::operator_semantics::differential_attention_from_attributes(
+                    &invocation.attributes,
+                )
+                .map_err(KernelError::from)?;
+                let inputs = (0..4)
+                    .map(|index| self.input_tensor(invocation, index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                crate::operator_semantics::differential_attention(&inputs, config)
+                    .map_err(KernelError::from)?
+            }
+            "encoder-attention" => {
+                let config = crate::operator_semantics::encoder_attention_from_attributes(
+                    &invocation.attributes,
+                )
+                .map_err(KernelError::from)?;
+                crate::operator_semantics::encoder_attention(
+                    &self.input_tensor(invocation, 0)?,
+                    &self.input_tensor(invocation, 1)?,
+                    &self.input_tensor(invocation, 2)?,
+                    &self.input_tensor(invocation, 3)?,
+                    config,
                 )
                 .map_err(KernelError::from)?
             }
@@ -2571,18 +3464,105 @@ impl ReferenceCpuExecutor {
                         leading_rows(&v, key_count).map_err(KernelError::from)?,
                     ),
                 };
-                attention_scaled(
-                    &q,
-                    &k,
-                    &v,
-                    head_count,
-                    head_dimension,
-                    kv_head_count,
-                    window_size,
-                    causal,
-                    Self::attribute_float_opt(&invocation.attributes, "scale"),
-                )
-                .map_err(KernelError::from)?
+                // `chunk-latent-prefills`: K and V are latent rows, each
+                // head's keys and values expanded by the fourth and fifth
+                // inputs.
+                let (k, v) = match invocation.attributes.get("latent_kv_width") {
+                    None => (k, v),
+                    Some(OperatorAttributeValue::Integer(width)) if *width > 0 => {
+                        let w_k = self.input_tensor(invocation, 3)?;
+                        let w_v = self.input_tensor(invocation, 4)?;
+                        (
+                            crate::operator_semantics::latent_keys(
+                                &k,
+                                &w_k,
+                                *width as u64,
+                                head_count,
+                            )
+                            .map_err(KernelError::from)?,
+                            crate::operator_semantics::latent_values(&v, &w_v, *width as u64)
+                                .map_err(KernelError::from)?,
+                        )
+                    }
+                    Some(_) => {
+                        return Err(KernelError::KernelAttributeUnsupported {
+                            attribute: "latent_kv_width must be a positive integer".into(),
+                        });
+                    }
+                };
+                // `express-latent-attention-forms`: V rows and the output
+                // may be narrower or wider than Q/K rows.
+                let value_head_dimension = match invocation.attributes.get("value_head_dimension") {
+                    None => head_dimension,
+                    Some(OperatorAttributeValue::Integer(width)) if *width > 0 => *width as u64,
+                    Some(_) => {
+                        return Err(KernelError::KernelAttributeUnsupported {
+                            attribute: "value_head_dimension must be a positive integer".into(),
+                        });
+                    }
+                };
+                // `cache-latent-attention-history`: V's heads may be wider
+                // than the value, which is their leading values.
+                let v = match invocation.attributes.get("value_head_stride") {
+                    None => v,
+                    Some(OperatorAttributeValue::Integer(stride)) if *stride > 0 => value_heads(
+                        &v,
+                        kv_head_count.unwrap_or(head_count),
+                        *stride as u64,
+                        value_head_dimension,
+                    )
+                    .map_err(KernelError::from)?,
+                    Some(_) => {
+                        return Err(KernelError::KernelAttributeUnsupported {
+                            attribute: "value_head_stride must be a positive integer".into(),
+                        });
+                    }
+                };
+                // `support-qwen38-flash-next`: the fourth input lists the
+                // key positions each query reads.
+                if Self::attribute_bool(&invocation.attributes, "token_selection", false) {
+                    for unsupported in [
+                        "latent_kv_width",
+                        "value_head_dimension",
+                        "value_head_stride",
+                    ] {
+                        if invocation.attributes.contains_key(unsupported) {
+                            return Err(KernelError::KernelAttributeUnsupported {
+                                attribute: format!(
+                                    "token_selection does not combine with {unsupported}"
+                                ),
+                            });
+                        }
+                    }
+                    let selection = self.input_tensor(invocation, 3)?;
+                    crate::operator_semantics::attention_over_selection(
+                        &q,
+                        &k,
+                        &v,
+                        &selection,
+                        head_count,
+                        head_dimension,
+                        kv_head_count,
+                        window_size,
+                        causal,
+                        Self::attribute_float_opt(&invocation.attributes, "scale"),
+                    )
+                    .map_err(KernelError::from)?
+                } else {
+                    attention_with_value_width(
+                        &q,
+                        &k,
+                        &v,
+                        head_count,
+                        head_dimension,
+                        value_head_dimension,
+                        kv_head_count,
+                        window_size,
+                        causal,
+                        Self::attribute_float_opt(&invocation.attributes, "scale"),
+                    )
+                    .map_err(KernelError::from)?
+                }
             }
             "softmax" => {
                 let input = self.input_tensor(invocation, 0)?;
@@ -2623,6 +3603,8 @@ impl ReferenceCpuExecutor {
                     "silu" => silu(&input),
                     "gelu" => gelu(&input),
                     "sigmoid" => sigmoid(&input),
+                    "relu_squared" => crate::operator_semantics::relu_squared(&input)
+                        .map_err(KernelError::from)?,
                     "softcap" => crate::operator_semantics::softcap(&input, float("cap")?)
                         .map_err(KernelError::from)?,
                     "scale" => crate::operator_semantics::scale(&input, float("factor")?)
@@ -2647,15 +3629,62 @@ impl ReferenceCpuExecutor {
             "concat" => {
                 let a = self.input_tensor(invocation, 0)?;
                 let b = self.input_tensor(invocation, 1)?;
-                concat(&a, &b).map_err(KernelError::from)?
+                match concat_axis(&invocation.attributes) {
+                    Some(ConcatAxis::Rows) => concat(&a, &b).map_err(KernelError::from)?,
+                    // `express-latent-attention-forms`: head by head.
+                    Some(ConcatAxis::Heads) => {
+                        let head_count =
+                            Self::attribute_integer(&invocation.attributes, "head_count")
+                                .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                                    attribute: "head_count".into(),
+                                })?;
+                        let second_head_count =
+                            Self::attribute_integer(&invocation.attributes, "second_head_count")
+                                .unwrap_or(head_count);
+                        crate::operator_semantics::concat_heads(
+                            &a,
+                            &b,
+                            head_count,
+                            second_head_count,
+                        )
+                        .map_err(KernelError::from)?
+                    }
+                    None => {
+                        return Err(KernelError::KernelAttributeUnsupported {
+                            attribute: "concat axis must be 'rows' or 'heads'".into(),
+                        });
+                    }
+                }
             }
             "kv-write" => {
                 let store = self.input_tensor(invocation, 0)?;
-                let rows = self.input_tensor(invocation, 1)?;
+                let mut rows = self.input_tensor(invocation, 1)?;
                 let row_offset = Self::attribute_integer(&invocation.attributes, "row_offset")
                     .ok_or_else(|| KernelError::KernelAttributeUnsupported {
                         attribute: "row_offset".into(),
                     })?;
+                // A TurboQuant store holds each row as its round trip
+                // (`turboquant-kv-history`); a write at row 0 sets its
+                // offsets.
+                if let Some(store) = invocation.inputs.first().and_then(|store| {
+                    self.turboquant_stores
+                        .lock()
+                        .unwrap()
+                        .get_mut(&store.resource.id)
+                        .map(|state| {
+                            let stored = state.write(&rows.data, row_offset);
+                            (stored, state.precision, state.head_dimension)
+                        })
+                }) {
+                    let (stored, precision, head_dimension) = store;
+                    rows.data = stored.ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                        attribute: format!(
+                            "kv-write rows of {:?} into a {} store of {head_dimension}-wide heads",
+                            rows.shape,
+                            precision.as_str()
+                        ),
+                    })?;
+                }
                 kv_write(&store, &rows, row_offset).map_err(KernelError::from)?
             }
             "residual-add" => {
@@ -2683,7 +3712,17 @@ impl ReferenceCpuExecutor {
             // every other arm relies on.
             "split" => {
                 let input = self.input_tensor(invocation, 0)?;
-                let (left, right) = split_last_dim_in_half(&input).map_err(KernelError::from)?;
+                let head_count = match invocation.attributes.get("head_count") {
+                    None => 1,
+                    Some(OperatorAttributeValue::Integer(value)) if *value > 0 => *value as u64,
+                    Some(other) => {
+                        return Err(KernelError::KernelAttributeUnsupported {
+                            attribute: format!("split head_count {other:?}"),
+                        });
+                    }
+                };
+                let (left, right) =
+                    split_heads_in_half(&input, head_count).map_err(KernelError::from)?;
                 let left_descriptor = self.store_output(invocation, 0, left)?;
                 let right_descriptor = self.store_output(invocation, 1, right)?;
                 result
@@ -2703,6 +3742,26 @@ impl ReferenceCpuExecutor {
                 });
             }
         };
+        if matches!(
+            name,
+            "affine-layernorm"
+                | "gelu-exact"
+                | "slice-last"
+                | "remainder-scalar"
+                | "add-scalar"
+                | "position-range"
+                | "flatten-heads"
+                | "l2-normalize"
+                | "differential-attention"
+        ) && invocation
+            .outputs
+            .first()
+            .is_none_or(|resource| resource.resource.descriptor.shape.dimensions != output.shape)
+        {
+            return Err(KernelError::KernelExecutionFailed {
+                reason: format!("{name} output descriptor does not match computed shape"),
+            });
+        }
         let descriptor = self.store_output(invocation, 0, output)?;
         result
             .output_readiness
@@ -2892,6 +3951,40 @@ impl ProviderExecutionApi for ReferenceCpuExecutor {
         owner: MemoryAllocationOwner,
     ) -> Result<MemoryAllocationId, TensorValueAdmissionError> {
         ReferenceCpuExecutor::copy_tensor_admitted(self, memory, from, to, class, owner)
+    }
+
+    fn write_zeroed_kv_store(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        Ok(ReferenceCpuExecutor::write_zeroed_kv_store(
+            self,
+            id,
+            shape,
+            precision,
+            head_dimension,
+        ))
+    }
+
+    fn write_zeroed_kv_store_with_exact_head(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        Ok(ReferenceCpuExecutor::write_zeroed_kv_store_with_exact_head(
+            self,
+            id,
+            shape,
+            precision,
+            head_dimension,
+            exact_rows,
+        ))
     }
 
     fn allocate_workspace(

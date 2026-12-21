@@ -334,7 +334,21 @@ struct CudaQ8Checkpoint {
     revision: &'static str,
     file: &'static str,
     sha256: &'static str,
+    /// The plain-text prompt, which the Runtime tokenizes with the
+    /// beginning-of-sequence token the file declares.
+    prompt: &'static str,
 }
+
+/// A completion prompt: the checkpoints that continue raw text answer it
+/// with " Paris".
+const DEFAULT_PROMPT: &str = "The capital of France is";
+
+/// Gemma 4 12B instruct only answers inside its chat template (the file's
+/// own `tokenizer.chat_template`: a user turn, then the model's, with the
+/// empty thought channel of a request that does not think). The bare
+/// prompt makes it continue with digits (`0111...`), on CUDA and on the
+/// optimized CPU Provider alike; run 45572734242.
+const GEMMA4_12B_PROMPT: &str = "<|turn>user\nWhat is the capital of France?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
 
 /// `execute-direct-quantized-weights` (B03): a real `Q8_0` export on CUDA,
 /// its quantized matrices stored packed and read packed by the decode
@@ -496,7 +510,7 @@ fn generate_gguf_with(
     }
     let load_ms = load_started.elapsed().as_secs_f64() * 1_000.0;
     let request = |max_new_tokens| ProductionGenerationRequest {
-        prompt: PromptInput::PlainText("The capital of France is".into()),
+        prompt: PromptInput::PlainText(checkpoint.prompt.into()),
         parameters: GenerationParameters::greedy(),
         stop_conditions: StopConditions::default(),
         max_new_tokens: Some(max_new_tokens),
@@ -540,14 +554,26 @@ fn generate_gguf_with(
     );
     let attribution = model.take_phase_attribution();
     model.disable_phase_attribution();
-    if let Some(prefill) =
-        attribution.summary(magnetar_runtime::phase_attribution::StepKind::Prefill)
-    {
-        let mut phases: Vec<_> = prefill.phases.iter().collect();
+    // Where the prefill's and the decode steps' host time goes, largest
+    // leaves first.
+    for (kind, name) in [
+        (
+            magnetar_runtime::phase_attribution::StepKind::Prefill,
+            "prefill",
+        ),
+        (
+            magnetar_runtime::phase_attribution::StepKind::Decode,
+            "decode steps",
+        ),
+    ] {
+        let Some(summary) = attribution.summary(kind) else {
+            continue;
+        };
+        let mut phases: Vec<_> = summary.phases.iter().collect();
         phases.sort_by_key(|(_, total)| std::cmp::Reverse(total.host_micros));
         let phases: Vec<String> = phases
             .into_iter()
-            .take(6)
+            .take(8)
             .map(|(key, total)| {
                 format!(
                     "{:?}{} {:.2} ms",
@@ -561,9 +587,26 @@ fn generate_gguf_with(
             })
             .collect();
         eprintln!(
-            "[{label}] prefill: {:.2} ms, {}",
-            prefill.wall_micros as f64 / 1_000.0,
+            "[{label}] {name} ({}): {:.2} ms, {}",
+            summary.steps,
+            summary.wall_micros as f64 / 1_000.0,
             phases.join(", ")
+        );
+    }
+    if let Some(resolution) = model.kv_precision_resolution() {
+        eprintln!(
+            "[{label}] kv precisions K {} V {}{}{}",
+            resolution.resolved.k.as_str(),
+            resolution.resolved.v.as_str(),
+            match resolution.resolved.exact_rows {
+                0 => String::new(),
+                rows => format!(", exact head {rows} rows"),
+            },
+            if resolution.fallbacks.is_empty() {
+                String::new()
+            } else {
+                format!(" (fallbacks: {})", resolution.fallbacks.join("; "))
+            }
         );
     }
     eprintln!("[{label}] generated token ids {tokens:?}");
@@ -583,6 +626,7 @@ fn real_public_q8_0_gguf_checkpoint_generates_on_native_cpu() {
         revision: CHECKPOINT_REVISION,
         file: "qwen2.5-0.5b-instruct-q8_0.gguf",
         sha256: Q8_0_CHECKPOINT_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -598,6 +642,7 @@ fn real_public_mistral_7b_q4_k_m_gguf_checkpoint_generates_on_native_cpu() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
         sha256: MISTRAL_7B_Q4_K_M_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -612,6 +657,7 @@ fn real_public_q8_0_gguf_checkpoint_generates_on_cuda() {
         revision: CHECKPOINT_REVISION,
         file: "qwen2.5-0.5b-instruct-q8_0.gguf",
         sha256: Q8_0_CHECKPOINT_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -638,6 +684,7 @@ fn real_public_mistral_7b_q8_0_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-Q8_0.gguf",
         sha256: MISTRAL_7B_Q8_0_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -660,6 +707,7 @@ fn real_public_mistral_7b_q4_k_m_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
         sha256: MISTRAL_7B_Q4_K_M_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -681,6 +729,7 @@ fn real_public_mistral_7b_q3_k_m_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-Q3_K_M.gguf",
         sha256: MISTRAL_7B_Q3_K_M_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -696,6 +745,7 @@ fn real_public_mistral_7b_q3_k_m_gguf_checkpoint_generates_on_native_cpu() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-Q3_K_M.gguf",
         sha256: MISTRAL_7B_Q3_K_M_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -718,6 +768,7 @@ fn real_public_mistral_7b_q2_k_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-Q2_K.gguf",
         sha256: MISTRAL_7B_Q2_K_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -739,6 +790,7 @@ fn real_public_mistral_7b_iq4_xs_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ4_XS.gguf",
         sha256: MISTRAL_7B_IQ4_XS_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -754,6 +806,7 @@ fn real_public_mistral_7b_iq4_xs_gguf_checkpoint_generates_on_native_cpu() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ4_XS.gguf",
         sha256: MISTRAL_7B_IQ4_XS_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -775,6 +828,7 @@ fn real_public_mistral_7b_iq4_nl_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ4_NL.gguf",
         sha256: MISTRAL_7B_IQ4_NL_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -796,6 +850,7 @@ fn real_public_mistral_7b_iq3_m_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ3_M.gguf",
         sha256: MISTRAL_7B_IQ3_M_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -811,6 +866,7 @@ fn real_public_mistral_7b_iq3_m_gguf_checkpoint_generates_on_native_cpu() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ3_M.gguf",
         sha256: MISTRAL_7B_IQ3_M_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -832,6 +888,7 @@ fn real_public_mistral_7b_iq3_xxs_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ3_XXS.gguf",
         sha256: MISTRAL_7B_IQ3_XXS_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -853,6 +910,7 @@ fn real_public_mistral_7b_iq2_m_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ2_M.gguf",
         sha256: MISTRAL_7B_IQ2_M_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -868,6 +926,7 @@ fn real_public_mistral_7b_iq2_m_gguf_checkpoint_generates_on_native_cpu() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ2_M.gguf",
         sha256: MISTRAL_7B_IQ2_M_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -889,6 +948,7 @@ fn real_public_mistral_7b_iq2_xs_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ2_XS.gguf",
         sha256: MISTRAL_7B_IQ2_XS_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -910,6 +970,7 @@ fn real_public_mistral_7b_iq2_xxs_gguf_checkpoint_generates_on_cuda() {
         revision: MISTRAL_7B_Q8_0_REVISION,
         file: "Mistral-7B-Instruct-v0.3-IQ2_XXS.gguf",
         sha256: MISTRAL_7B_IQ2_XXS_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }
 
@@ -936,5 +997,129 @@ fn real_public_qwen_moe_a2_7b_q8_0_gguf_checkpoint_generates_on_cuda() {
         revision: QWEN_MOE_Q8_0_REVISION,
         file: "Qwen1.5-MoE-A2.7B-Chat.Q8_0.gguf",
         sha256: QWEN_MOE_Q8_0_SHA256,
+        prompt: DEFAULT_PROMPT,
+    });
+}
+
+/// `legraphista/DeepSeek-V2-Lite-Chat-IMat-GGUF`'s exact pinned commit:
+/// llama.cpp's May 2024 exports of `deepseek-ai/DeepSeek-V2-Lite-Chat`,
+/// whose latent attention's up-projection is one `attn_kv_b` matrix.
+const DEEPSEEK_V2_LITE_REVISION: &str = "b6350f4c672640e949652ae480226b25deb88091";
+/// `DeepSeek-V2-Lite-Chat.Q8_0.gguf`'s sha256 (16,702,517,568 bytes) at
+/// [`DEEPSEEK_V2_LITE_REVISION`], as Hugging Face declares it: every matrix
+/// `Q8_0`.
+const DEEPSEEK_V2_LITE_Q8_0_SHA256: &str =
+    "sha256:458d8dbb5c64109623751f3c7e691f285770a6521bf06bf86172980b995b3bde";
+
+/// DeepSeek-V2-Lite-Chat `Q8_0` on CUDA, through the DeepSeek Model
+/// Component: 27 layers of multi-head latent attention (expanded), YaRN, a
+/// dense first layer, then 64 routed experts (top 6) beside 2 shared ones.
+/// 16.7 GB packed, more than one 12 GB GPU holds, so it runs with
+/// `MAGNETAR_CUDA_DEVICES` listing two, the Runtime placing its layers
+/// across them.
+#[test]
+#[ignore = "downloads/holds a 16.7GB real quantized checkpoint and needs two CUDA Devices"]
+fn real_public_deepseek_v2_lite_q8_0_gguf_checkpoint_generates_on_cuda() {
+    generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
+        label: "cuda deepseek-v2-lite-chat q8_0 gguf",
+        dir_env: "MAGNETAR_DEEPSEEK_V2_LITE_GGUF_Q8_0_REAL_CHECKPOINT_DIR",
+        repository: "legraphista/DeepSeek-V2-Lite-Chat-IMat-GGUF",
+        revision: DEEPSEEK_V2_LITE_REVISION,
+        file: "DeepSeek-V2-Lite-Chat.Q8_0.gguf",
+        sha256: DEEPSEEK_V2_LITE_Q8_0_SHA256,
+        prompt: DEFAULT_PROMPT,
+    });
+}
+
+/// `google/gemma-4-E2B-it-qat-q4_0-gguf`'s exact pinned commit: Google's
+/// quantization-aware-trained `Q4_0` export of Gemma 4 E2B instruct.
+const GEMMA4_E2B_QAT_REVISION: &str = "675cff42a74c774d6cb76f76d8eacb49b48c9b93";
+/// `gemma-4-E2B_q4_0-it.gguf`'s sha256 (3,349,516,256 bytes) at
+/// [`GEMMA4_E2B_QAT_REVISION`], as Hugging Face declares it: `Q4_0`
+/// projections, `Q6_K` token and per-layer input tables, an `F16`
+/// per-layer projection.
+const GEMMA4_E2B_QAT_SHA256: &str =
+    "sha256:fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634";
+
+/// Gemma 4 E2B instruct (QAT `Q4_0`) on CUDA, through the Gemma 4 Model
+/// Component: 35 layers, four sliding-window layers to each full one, each
+/// kind with its own head width; the last 20 read the KV of earlier layers;
+/// per-layer inputs from a 262,144-row `Q6_K` table; the logit soft-cap.
+/// 3.3 GB packed: one 12 GB GPU holds it.
+#[test]
+#[ignore = "downloads/holds a 3.3GB real quantized checkpoint"]
+fn real_public_gemma4_e2b_qat_q4_0_gguf_checkpoint_generates_on_cuda() {
+    generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
+        label: "cuda gemma-4-e2b-it qat q4_0 gguf",
+        dir_env: "MAGNETAR_GEMMA4_E2B_GGUF_QAT_REAL_CHECKPOINT_DIR",
+        repository: "google/gemma-4-E2B-it-qat-q4_0-gguf",
+        revision: GEMMA4_E2B_QAT_REVISION,
+        file: "gemma-4-E2B_q4_0-it.gguf",
+        sha256: GEMMA4_E2B_QAT_SHA256,
+        prompt: DEFAULT_PROMPT,
+    });
+}
+
+/// `ggml-org/gemma-4-12B-it-GGUF`'s exact pinned commit: llama.cpp's
+/// exports of `google/gemma-4-12B-it`, whose Hugging Face bundle declares
+/// `gemma4_unified` (`read-unified-text-decoder`). The GGUF files declare
+/// `gemma4` and leave the vision embedder to the `mmproj` file.
+const GEMMA4_12B_REVISION: &str = "501d13dba70e3c02b1b12c78fd9e6b08ad413960";
+/// `gemma-4-12B-it-Q4_0.gguf`'s sha256 (7,219,673,216 bytes) at
+/// [`GEMMA4_12B_REVISION`], as Hugging Face declares it.
+const GEMMA4_12B_Q4_0_SHA256: &str =
+    "sha256:3712b9bd32cae83a22f67ee7a4466d8d7a4f21646ac8a07d19bf9418e8767a70";
+
+/// Gemma 4 12B instruct (`Q4_0`) on CUDA, through the Gemma 4 Model
+/// Component: five sliding-window layers to each full one, full layers with
+/// one K/V head of width 512 that derives V from K, a quarter of each full
+/// head rotated through `rope_freqs`, no per-layer inputs and no experts.
+/// 7.2 GB packed: one 12 GB GPU holds it.
+#[test]
+#[ignore = "downloads/holds a 7.2GB real quantized checkpoint"]
+fn real_public_gemma4_12b_q4_0_gguf_checkpoint_generates_on_cuda() {
+    generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
+        label: "cuda gemma-4-12b-it q4_0 gguf",
+        dir_env: "MAGNETAR_GEMMA4_12B_GGUF_Q4_0_REAL_CHECKPOINT_DIR",
+        repository: "ggml-org/gemma-4-12B-it-GGUF",
+        revision: GEMMA4_12B_REVISION,
+        file: "gemma-4-12B-it-Q4_0.gguf",
+        sha256: GEMMA4_12B_Q4_0_SHA256,
+        prompt: GEMMA4_12B_PROMPT,
+    });
+}
+
+/// The same Gemma 4 12B checkpoint on the optimized CPU Provider: the
+/// first run on real weights produced a degenerate continuation on CUDA,
+/// and this one says whether the fault is in a CUDA Kernel or in what both
+/// Providers share (the Component's graph, the loader's layout).
+#[test]
+#[ignore = "downloads/holds a 7.2GB real quantized checkpoint"]
+fn real_public_gemma4_12b_q4_0_gguf_checkpoint_generates_on_native_cpu() {
+    generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
+        label: "cpu-native gemma-4-12b-it q4_0 gguf",
+        dir_env: "MAGNETAR_GEMMA4_12B_GGUF_Q4_0_REAL_CHECKPOINT_DIR",
+        repository: "ggml-org/gemma-4-12B-it-GGUF",
+        revision: GEMMA4_12B_REVISION,
+        file: "gemma-4-12B-it-Q4_0.gguf",
+        sha256: GEMMA4_12B_Q4_0_SHA256,
+        prompt: GEMMA4_12B_PROMPT,
+    });
+}
+
+/// The same Gemma 4 E2B checkpoint on the optimized CPU Provider, its
+/// packed `Q4_0`, `Q6_K` and `F16` weights read in their checkpoint
+/// encoding.
+#[test]
+#[ignore = "downloads/holds a 3.3GB real quantized checkpoint"]
+fn real_public_gemma4_e2b_qat_q4_0_gguf_checkpoint_generates_on_native_cpu() {
+    generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
+        label: "cpu-native gemma-4-e2b-it qat q4_0 gguf",
+        dir_env: "MAGNETAR_GEMMA4_E2B_GGUF_QAT_REAL_CHECKPOINT_DIR",
+        repository: "google/gemma-4-E2B-it-qat-q4_0-gguf",
+        revision: GEMMA4_E2B_QAT_REVISION,
+        file: "gemma-4-E2B_q4_0-it.gguf",
+        sha256: GEMMA4_E2B_QAT_SHA256,
+        prompt: DEFAULT_PROMPT,
     });
 }

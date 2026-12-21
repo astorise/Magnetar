@@ -1,4 +1,4 @@
-package magnetar:model-component-graph@1.6.0;
+package magnetar:model-component-graph@1.20.0;
 
 /// Runtime-owned graph-builder Capability (`model-component-graph-contract`):
 /// a Model Component calls these operations to incrementally describe an
@@ -29,6 +29,8 @@ interface graph-builder {
   enum graph-phase {
     prefill,
     decode,
+    /// A bidirectional encoder pass, separate from decoder generation.
+    encode,
   }
 
   enum kv-cache-role {
@@ -95,6 +97,75 @@ interface graph-builder {
   /// `role`, for use in a subsequent `add-node` call's `kv` argument.
   kv-resource: func(layer: u64, role: kv-cache-role) -> string;
 
+  /// Issues an opaque logical identity for a fixed-size recurrent slot at a
+  /// particular layer. Slot names are 1-64 ASCII letters, digits, `_` or `-`;
+  /// shapes have nonzero fixed dimensions and at most 67,108,864 f32 elements.
+  /// The same layer/slot must have the same shape throughout one graph.
+  /// These identities describe state, not Provider handles or KV caches.
+  /// Added in 1.11.0. Since 1.13.0 the first-native Runtime executes such
+  /// graphs: it keeps the state per KV cache, zero for a new sequence, and
+  /// commits it with the accepted token (`support-qwen38-flash-next`).
+  recurrent-resource: func(layer: u64, slot: string, shape: tensor-shape) -> string;
+
+  /// Declares the prior committed value of a resource as an input edge.
+  /// A new sequence starts from zeros. Each resource must have exactly one
+  /// consumed input and one same-shaped output in the graph.
+  recurrent-input: func(resource-id: string) -> string;
+
+  /// Associates a node's output edge with the next value of a resource.
+  /// State is committed only with the accepted token/segment, atomically with
+  /// related KV updates; a failure must preserve the previous generation.
+  recurrent-output: func(resource-id: string, edge-id: string);
+
+  /// Declares a copy-based KV history as an ordinary Runtime-bound tensor,
+  /// not a Provider cache handle. `resource-id` must have been issued by
+  /// `kv-resource` in this graph; up to 8192 identities may be used. The
+  /// nonempty contiguous f32 shape has at least two dimensions and at most
+  /// 67,108,864 elements. At position zero its first dimension is one (an
+  /// ignored zero row); later it equals the exact number of previous tokens.
+  /// An input must be consumed and paired with one complete-history output.
+  /// Added in 1.16.0.
+  kv-history-input: func(resource-id: string, shape: tensor-shape) -> string;
+
+  /// Associates a produced, unaliased node output with the complete updated
+  /// history for an issued identity. Its dimensions after the first match the
+  /// input. The Runtime commits or discards it with the request's other KV and
+  /// recurrent state. This form does not provide paged or in-place KV access.
+  kv-history-output: func(resource-id: string, edge-id: string);
+
+  /// Declares a copy-based, finite-window KV history input for a resource
+  /// issued by kv-resource. max-history-rows is the maximum distance to
+  /// a prior key. At the graph's absolute starting position, the first shape
+  /// dimension is max(1, min(position, max-history-rows)); when the valid
+  /// count is zero the single row is ignored. The shape has at least two
+  /// dimensions; trailing dimensions are fixed and nonzero. The contiguous
+  /// f32 tensor contains at most 67,108,864 elements. The Runtime binds the
+  /// last valid rows of the matching session, never a caller-provided history.
+  /// The identity count and pairing limits of kv-history-input also apply.
+  ///
+  /// The same logical identity has one stable max-history-rows and trailing
+  /// shape for its lifetime. Each input must be consumed and paired with one
+  /// windowed-kv-history-output. A resource cannot switch between windowed
+  /// and complete-history bindings within a session. Added in 1.17.0.
+  windowed-kv-history-input: func(
+    resource-id: string,
+    shape: tensor-shape,
+    max-history-rows: u64,
+  ) -> string;
+
+  /// Associates an unaliased node output with the next windowed history.
+  /// Its first dimension is
+  /// max(1, min(position + sequence-length, max-history-rows)), with the
+  /// same trailing dimensions as the input; position addition must not
+  /// overflow. It contains the last valid rows in chronological order, or an
+  /// ignored zero row when the valid count is zero. The output is staged and
+  /// committed or discarded
+  /// atomically with related recurrent and KV state. Reset starts an empty
+  /// session, and histories from another session or incompatible profile are
+  /// rejected. This copy-based form does not provide in-place or paged KV
+  /// access. Added in 1.17.0.
+  windowed-kv-history-output: func(resource-id: string, edge-id: string);
+
   /// Adds one graph node: `operator`/`family` name a portable Operator
   /// identity (never a Provider-specific Kernel name -- Requirement
   /// "Graph Builder Node and Operator Identity"), `inputs` are edge ids
@@ -114,6 +185,20 @@ interface graph-builder {
     output-shape: tensor-shape,
     kv: option<kv-involvement>,
   ) -> string;
+
+  /// Adds one Operator with 1-16 independently addressable output edges.
+  /// Output shapes are in Operator order; each returned edge may be consumed
+  /// by later nodes or bound as a recurrent output. Unlike `add-node`, this
+  /// additive 1.11.0 form does not attach KV metadata. Arity and shapes are
+  /// validated against the portable Operator catalog at `finish-graph`.
+  add-node-outputs: func(
+    node-id: string,
+    operator: string,
+    family: string,
+    attributes: list<attribute>,
+    inputs: list<string>,
+    output-shapes: list<tensor-shape>,
+  ) -> list<string>;
 
   /// Declares `edge-id` as the graph's output (e.g. "logits"), finalizes
   /// and validates the graph, and returns an opaque graph handle the
@@ -180,10 +265,33 @@ interface model-config {
     original-max-position-embeddings: u64,
   }
 
+  /// YaRN RoPE frequency scaling (Hugging Face `rope_type = "yarn"`). Added
+  /// in `1.7.0`. Each rotated pair blends its frequency `f` with
+  /// `f / factor` along a ramp whose bounds are the pairs completing
+  /// `beta-fast` and `beta-slow` rotations over
+  /// `original-max-position-embeddings` positions (widened to whole pairs
+  /// when `truncate`); `cos` and `sin` are multiplied by `attention-factor`.
+  /// A Component states all of it on its `rope` nodes
+  /// (`frequency_scaling = "yarn"`). `mscale-all-dim` is the checkpoint's
+  /// own value, for a Component whose model also rescales its attention
+  /// softmax by it.
+  record yarn-rope-scaling {
+    factor: f64,
+    original-max-position-embeddings: u64,
+    beta-fast: f64,
+    beta-slow: f64,
+    truncate: bool,
+    attention-factor: f64,
+    mscale-all-dim: option<f64>,
+  }
+
   /// A per-frequency RoPE scaling scheme the checkpoint declares. Added in
-  /// `1.4.0`; new schemes are new cases.
+  /// `1.4.0`; new schemes are new cases (`yarn` in `1.7.0`). A Component
+  /// compiled against an earlier version cannot receive a newer case: the
+  /// call traps instead of returning a scheme it would ignore.
   variant rope-frequency-scaling {
     banded(banded-rope-scaling),
+    yarn(yarn-rope-scaling),
   }
 
   /// Added in `1.4.0`: the per-frequency RoPE scaling the active Model
@@ -263,6 +371,402 @@ interface model-config {
   }
 
   options: func() -> architecture-options;
+
+  /// Multi-head latent attention. Added in `1.7.0`. Queries come from a
+  /// `q-lora-rank`-wide low-rank projection when it is set, else from the
+  /// hidden state directly; keys and values from a `kv-lora-rank`-wide
+  /// latent. Each query/key head is `qk-nope-head-dim` position-independent
+  /// values followed by `qk-rope-head-dim` rotated ones, the rotated key part
+  /// being one head shared by every head; each value head is `v-head-dim`
+  /// wide. `architecture-config.head-dimension` is then
+  /// `qk-nope-head-dim + qk-rope-head-dim`, and its `num-key-value-heads` the
+  /// number of attention heads.
+  record mla-config {
+    q-lora-rank: option<u32>,
+    kv-lora-rank: u32,
+    qk-nope-head-dim: u64,
+    qk-rope-head-dim: u64,
+    v-head-dim: u64,
+  }
+
+  /// Added in `1.7.0`: the latent attention every layer uses, `none` for
+  /// ordinary attention. A Component that does not implement it must refuse
+  /// to build a graph; the Runtime also refuses a graph built without
+  /// reading this function when it is not `none`.
+  multi-head-latent-attention: func() -> option<mla-config>;
+
+  /// Added in `1.7.0`: one entry per decoder layer, `true` where the layer's
+  /// MLP is the declared `mixture-of-experts` and `false` where it is a dense
+  /// MLP of `intermediate-size`; `none` when every layer's MLP is the
+  /// mixture of experts (the `1.5.0` meaning). The Runtime refuses a graph
+  /// built without reading this function when it is not `none`.
+  mixture-of-experts-layers: func() -> option<list<bool>>;
+
+  /// How router logits become expert scores. Added in `1.7.0`.
+  enum expert-scoring {
+    softmax,
+    sigmoid,
+  }
+
+  /// How a group of experts is scored for group-limited routing. Added in
+  /// `1.7.0`.
+  enum expert-group-score {
+    /// Its best expert's score.
+    max,
+    /// The sum of its two best experts' scores.
+    top-two-sum,
+  }
+
+  /// Group-limited routing: the experts form `count` equal groups, and a
+  /// token's experts come from its `per-token` best groups only. Added in
+  /// `1.7.0`.
+  record expert-groups {
+    count: u32,
+    per-token: u32,
+    score: expert-group-score,
+  }
+
+  /// How tokens are routed to the experts. Added in `1.7.0`.
+  record expert-routing-config {
+    scoring: expert-scoring,
+    groups: option<expert-groups>,
+    /// The factor on the chosen experts' combination weights.
+    routed-scaling-factor: f64,
+    /// A per-expert bias is added to the scores to choose the experts, not
+    /// to weight them.
+    selection-bias: bool,
+    /// Whether the shared expert's output passes through a sigmoid gate.
+    shared-expert-gated: bool,
+  }
+
+  /// Added in `1.7.0`: the routing of the declared `mixture-of-experts`.
+  /// `none` keeps the `1.5.0` routing: a softmax over every expert, no
+  /// groups, unscaled weights, no selection bias, and a gated shared expert
+  /// when the mixture declares one. The Runtime refuses a graph built
+  /// without reading this function when it is not `none`.
+  expert-routing: func() -> option<expert-routing-config>;
+
+  /// Added in 1.8.0. The checkpoint's normalized MLP activation; `none`
+  /// means the source did not establish it. A Component must reject an
+  /// unknown value or an activation its graph does not implement.
+  hidden-activation: func() -> option<string>;
+
+  /// Explicit per-layer Q/K rotary selection, added in 1.9.0. Each entry
+  /// is true for RoPE and false for position-independent Q/K; the list has
+  /// exactly num-hidden-layers entries. None uses the Component's baseline.
+  rope-layers: func() -> option<list<bool>>;
+
+  /// Explicit normalization of selected expert scores, added in 1.10.0.
+  /// `multiple-experts` leaves top-1 unnormalized; `always` normalizes it.
+  enum expert-normalization-mode {
+    never,
+    multiple-experts,
+    always,
+  }
+
+  /// `none` keeps the older Component contract's behavior. A Component
+  /// must read a declared value and reject one its graph cannot implement.
+  expert-normalization: func() -> option<expert-normalization-mode>;
+
+  /// Epsilon of the query and KV latent bottleneck normalizations, when
+  /// different from the decoder-wide epsilon. Added in 1.10.0; `none` keeps
+  /// the earlier Component behavior. A declared value must be read.
+  latent-norm-epsilon: func() -> option<f64>;
+
+  /// One bidirectional encoder layer, in checkpoint order. The local radius
+  /// is symmetric and inclusive; none means global attention.
+  record encoder-layer-config {
+    local-radius: option<u32>,
+    rope-theta: f64,
+    attention-normalization: bool,
+  }
+
+  /// Geometry not represented by the decoder architecture record. Token
+  /// positions are physical zero-based indices in this initial profile.
+  record encoder-settings {
+    norm-epsilon: f64,
+    max-positions: u64,
+    norm-bias: bool,
+    attention-bias: bool,
+    mlp-bias: bool,
+    layers: list<encoder-layer-config>,
+  }
+
+  /// Added in 1.12.0. A declared encoder configuration must be read by its
+  /// Component before a graph is accepted; older Components cannot ignore it.
+  encoder-config: func() -> option<encoder-settings>;
+
+  /// The gated-delta linear attention layers of a hybrid decoder (Qwen3.5).
+  /// Added in 1.13.0. A linear layer mixes tokens with a `gated-delta-mixer`
+  /// whose convolution and recurrent states are recurrent resources; it has
+  /// no KV history. The other layers are full attention.
+  record linear-attention-config {
+    /// One entry per decoder layer: true for a linear layer.
+    layers: list<bool>,
+    key-heads: u32,
+    value-heads: u32,
+    key-head-dimension: u64,
+    value-head-dimension: u64,
+    conv-kernel: u32,
+  }
+
+  /// Added in 1.13.0: `none` when every layer is full attention. A declared
+  /// value must be read before a graph is accepted.
+  linear-attention: func() -> option<linear-attention-config>;
+
+  /// Decoder forms `architecture-config` cannot carry. Added in 1.13.0.
+  record decoder-variant-config {
+    /// Every decoder RMSNorm scales by `norm-weight-offset + weight`
+    /// (Qwen3.5's zero-centered norms: 1). The linear-attention mixer's
+    /// gated norm keeps its plain weight.
+    norm-weight-offset: f64,
+    /// Each attention head's query projection is followed by a gate of the
+    /// same width; the attention output is multiplied by its sigmoid.
+    attention-output-gate: bool,
+  }
+
+  /// Added in 1.13.0: `none` keeps the plain forms. A declared value must
+  /// be read before a graph is accepted.
+  decoder-variants: func() -> option<decoder-variant-config>;
+
+  /// Several residual streams mixed by learned gates (Qwen4-Exp's
+  /// hyper-connections). Added in 1.14.0. The embedding is repeated
+  /// `streams` times along the feature axis; each block reads a gated mix
+  /// of the streams and writes back to every stream through its own
+  /// injection weight. There is no input or post-attention norm, and the
+  /// final mix feeds the LM head directly.
+  record hyper-connection-config {
+    streams: u32,
+    /// Rank of the low-rank input mixer.
+    lowrank: u32,
+  }
+
+  /// Added in 1.14.0: `none` keeps a single residual stream. A declared
+  /// value must be read before a graph is accepted.
+  hyper-connections: func() -> option<hyper-connection-config>;
+
+  /// Hashed n-gram embeddings added before some layers' first block
+  /// (Qwen4-Exp's per-layer embeddings). Added in 1.14.0.
+  record ngram-embedding-config {
+    /// One entry per decoder layer: true where the layer adds its
+    /// embedding.
+    layers: list<bool>,
+    /// Width of the concatenated heads' embeddings.
+    embedding-dim: u64,
+    /// Kernel of the dilated depthwise convolution (the dilation is
+    /// `ngram-size`).
+    conv-kernel: u32,
+    /// The largest n-gram order.
+    ngram-size: u32,
+    /// Independently hashed heads per n-gram order.
+    heads-per-ngram: u32,
+    /// Lower bound of each head's prime vocabulary.
+    vocabulary-base: u64,
+    /// The combined vocabulary is padded to a multiple of this.
+    vocabulary-multiple: u32,
+    /// Seed of the hash multipliers.
+    seed: u64,
+    /// The token that delimits segments.
+    eos-token: u32,
+  }
+
+  /// Added in 1.14.0: `none` when no layer adds an n-gram embedding. A
+  /// declared value must be read before a graph is accepted.
+  ngram-embeddings: func() -> option<ngram-embedding-config>;
+
+  /// A token indexer chooses, for each query, the blocks of keys a
+  /// full-attention layer reads (Qwen4-Exp's QSA). Added in 1.14.0.
+  record token-selection-config {
+    /// Indexer query heads.
+    heads: u32,
+    /// Indexer key heads (one).
+    key-heads: u32,
+    /// Width of an indexer head.
+    head-dimension: u64,
+    /// Tokens selected from complete blocks.
+    budget: u32,
+    /// Tokens averaged into one block.
+    compress-ratio: u32,
+  }
+
+  /// Added in 1.14.0: `none` when every full-attention layer reads every
+  /// earlier key. A declared value must be read before a graph is
+  /// accepted.
+  token-selection: func() -> option<token-selection-config>;
+
+  /// The activation of a gate that scales a normalized value.
+  enum gate-activation {
+    silu,
+    sigmoid,
+  }
+
+  /// The activation of the linear-attention layers' output gate. Added in
+  /// 1.14.0: `none` keeps `silu`. A declared value must be read before a
+  /// graph is accepted.
+  linear-attention-gate: func() -> option<gate-activation>;
+
+  /// One ordered residual block. A block is one mixer or MLP, not a
+  /// combined attention-plus-MLP decoder layer.
+  enum hybrid-decoder-block {
+    mamba2,
+    attention,
+    dense-mlp,
+    routed-moe,
+  }
+
+  /// The portable Mamba-2 geometry shared by the declared mixer blocks.
+  /// `dt-min`/`dt-max` are inference-time limits, not initializer bounds;
+  /// no upper limit is represented by `none`. Attention position encoding
+  /// and expert routing are supplied by `rope-layers`, `mixture-of-experts`,
+  /// `mixture-of-experts-layers` and `expert-routing` rather than guessed.
+  record mamba2-hybrid-config {
+    layers: list<hybrid-decoder-block>,
+    heads: u32,
+    head-dimension: u64,
+    groups: u32,
+    state-dimension: u64,
+    conv-kernel: u32,
+    epsilon: f64,
+    dt-min: f64,
+    dt-max: option<f64>,
+    conv-bias: bool,
+    linear-bias: bool,
+  }
+
+  /// Added in 1.15.0: a declared hybrid must be read before its graph is
+  /// accepted. Older Components continue linking but cannot ignore it.
+  mamba2-hybrid: func() -> option<mamba2-hybrid-config>;
+
+  /// One mixer in a decoder where each layer runs a mixer followed by an
+  /// expert MLP, with a separate geodesic residual update after each.
+  enum geodesic-hybrid-mixer {
+    mamba3,
+    differential-tpa,
+  }
+
+  /// Geometry and numerical attributes of the portable `mamba3-mixer@1`
+  /// form. It has four separate recurrent tensors: angle, SSM, previous
+  /// key and previous input. These are not attention KV histories. At a
+  /// prefill boundary the angle state is reduced modulo `2*pi`; an
+  /// incremental decode step leaves its next angle unwrapped. The graph
+  /// expresses that distinction explicitly. This mixer form requires one
+  /// group, `heads * head-dimension = 2 * hidden-size`, an even state
+  /// dimension, and `angles = floor(state-dimension / 4)`.
+  record mamba3-mixer-config {
+    heads: u32,
+    head-dimension: u64,
+    groups: u32,
+    rank: u32,
+    state-dimension: u64,
+    angles: u64,
+    epsilon: f64,
+    decay-floor: f64,
+    zero-centered-norm: bool,
+  }
+
+  /// Geometry and numerical attributes of
+  /// `windowed-projected-differential-attention@1`: biasless low-rank K/V
+  /// projections, token-specific raw K/V shifts, Q/K normalization,
+  /// position-dependent query scaling, causal windowed attention and learned
+  /// noise-head subtraction. This form has no Q/K RoPE or value embedding.
+  /// Raw previous K/V are separate recurrent tensors; normalized K and
+  /// shifted V use bounded chronological KV histories. Query heads comprise
+  /// signal and noise/KV heads; `query-heads = signal-heads + kv-heads` and
+  /// signal heads divide evenly into KV groups. `softcap = 0` disables score
+  /// softcapping.
+  record differential-tpa-config {
+    query-heads: u32,
+    signal-heads: u32,
+    kv-heads: u32,
+    head-dimension: u64,
+    rank: u32,
+    epsilon: f64,
+    zero-centered-norm: bool,
+    score-scale: f64,
+    softcap: f64,
+    window-left: u64,
+    round-bfloat16: bool,
+  }
+
+  /// Elementwise gate applied to differential-attention output before the
+  /// mixer projection. Its projection is biasless; `offset` is added to the
+  /// projected values from the current residual before applying `activation`.
+  record differential-output-gate {
+    activation: gate-activation,
+    offset: f64,
+  }
+
+  /// One ordered, single-sequence decoder form: embeddings divided by
+  /// `max(L2 norm, embedding-l2-epsilon)` along their last axis;
+  /// one Mamba-3 or differential TPA mixer and one routed/shared expert MLP
+  /// per layer; learned geodesic residual updates after both; and an LM head
+  /// without a final normalization. Mixer and MLP projections are biasless.
+  /// The expert MLP's activation, counts and routing are declared separately
+  /// by `hidden-activation`, `mixture-of-experts`, `expert-routing` and
+  /// `expert-normalization`; the Component must read and validate them and
+  /// reject an MLP layer that is not the declared mixture of experts.
+  /// `routed-input-size` is the width after the routed down-projection and
+  /// before each expert, with an up-projection back to hidden size. This form
+  /// does not describe packed documents, value embeddings or other mixer and
+  /// residual variants. `layers` has one entry per architecture layer, and
+  /// each geodesic update uses that layer's zero-based index; remapped or
+  /// pruned layer indices are not represented. A Component must reject any
+  /// unimplemented form or a sequence for which `position + length` exceeds
+  /// `max-positions`. Counts and dimensions must be positive; `window-left`
+  /// may be zero. Epsilon, decay floor and score scale must be finite,
+  /// positive and representable in F32; softcap must be finite,
+  /// nonnegative and representable in F32; gate offset must be finite and
+  /// representable in F32. Oversized or inconsistent geometry is rejected.
+  record geodesic-hybrid-config {
+    layers: list<geodesic-hybrid-mixer>,
+    mamba3: mamba3-mixer-config,
+    attention: differential-tpa-config,
+    attention-gate: option<differential-output-gate>,
+    routed-input-size: u64,
+    embedding-l2-epsilon: f64,
+    max-positions: u64,
+  }
+
+  /// Added in 1.18.0: `none` when this explicit decoder form is absent. A
+  /// declared value must be read and validated before accepting its graph;
+  /// older Components continue linking but cannot silently ignore it.
+  geodesic-hybrid: func() -> option<geodesic-hybrid-config>;
+}
+
+/// Added in `1.20.0` (`serve-expert-popularity-from-components`): what a Model
+/// Component knows, before a single token has been routed, about which routed
+/// experts its model uses most. A Provider that holds only some of a model's
+/// experts in fast memory can start with the hottest instead of with none.
+///
+/// The ranking is advisory: it decides which experts are resident first and
+/// never what a graph computes, so a Runtime may ignore it, and a wrong or
+/// stale one costs speed and nothing else.
+interface expert-popularity {
+  /// The routed experts of one model, hottest first.
+  record expert-ranking {
+    /// The decoder layers, and the routed experts in each one, the ranking
+    /// was made for. A Runtime ignores a ranking that does not match the
+    /// active Model Instance's `model-config`.
+    layers: u32,
+    experts-per-layer: u32,
+    /// The pairs `(layer, expert)`, the most used first, each as
+    /// `layer << 16 | expert` (layers and experts are below 65,536). A pair
+    /// the list leaves out ranks after every pair it holds; a repeated or
+    /// out-of-range pair is ignored.
+    pairs: list<u32>,
+    /// Where the ranking comes from (a calibration and its revision), for a
+    /// trace. It means nothing to the Runtime.
+    source: string,
+  }
+}
+
+/// A separate graph-producing world for one bidirectional encoder pass.
+/// Inputs are token IDs and a binary key mask; the output is per-token
+/// hidden states. It does not expose generation or decoder KV semantics.
+world encoder-component-graph-producer {
+  import graph-builder;
+  import model-config;
+  export build-encoder-graph: func(sequence-length: u64) -> string;
 }
 
 /// World a Model Component satisfies to produce graphs through this
@@ -315,4 +819,40 @@ world model-component-graph-producer {
   /// `build-decode-graph-segment(cached-token-count, 0,
   /// num-hidden-layers)`.
   export build-decode-graph-segment: func(cached-token-count: u64, start-layer: u32, end-layer: u32) -> string;
+
+  /// Builds a prefill graph for `sequence-length` real tokens after exactly
+  /// `cached-token-count` previously committed tokens. The count is the
+  /// absolute first position, even when a finite-window cache retains fewer
+  /// history rows. The graph reads the preceding committed recurrent and KV
+  /// state through their separately declared resources and produces successor
+  /// state at the end of this pass. A zero count has the same semantics as
+  /// `build-prefill-graph(sequence-length)` on a fresh session.
+  ///
+  /// `sequence-length` must be positive, the position plus length must not
+  /// overflow or exceed the active configuration's context limit, and the
+  /// Runtime must reject an incompatible or missing committed history. No
+  /// synthetic padding may advance recurrent state. Invoking a later pass
+  /// after a failed pass uses the last committed boundary, not partial output.
+  /// Added in 1.19.0; earlier Components need not export this function.
+  export build-prefill-graph-with-history: func(sequence-length: u64, cached-token-count: u64) -> string;
+
+  /// The layer-segment counterpart of `build-prefill-graph-with-history`,
+  /// with the same `[start-layer, end-layer)` boundaries and input/output
+  /// semantics as `build-prefill-graph-segment`. Every segment of one pass
+  /// uses the same sequence length and absolute committed-token boundary.
+  /// A whole-stack segment is equivalent to the whole-graph export above.
+  export build-prefill-graph-segment-with-history: func(sequence-length: u64, cached-token-count: u64, start-layer: u32, end-layer: u32) -> string;
+
+  use expert-popularity.{expert-ranking};
+
+  /// Added in `1.20.0` (`serve-expert-popularity-from-components`): the
+  /// ranking of the active Model Instance's routed experts this Component
+  /// ships, hottest first, or `none` when it has none for the instance's
+  /// `model-config` (the layers and experts a ranking is for are part of it).
+  /// The Runtime asks once per Model Instance, after `model-config` is
+  /// available and before the first graph is built, and may ignore the
+  /// answer: the ranking is advisory (see `expert-popularity`). Older
+  /// Components continue linking; the Runtime treats their absence of this
+  /// export as `none`.
+  export expert-priors: func() -> option<expert-ranking>;
 }

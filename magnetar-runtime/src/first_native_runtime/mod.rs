@@ -72,22 +72,59 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(test)]
+mod prefill_admission_tests;
+#[cfg(test)]
 mod tests;
 
 mod chat_session;
 mod component_graphs;
 mod conformance_report;
+mod decode_program;
 mod dispatch;
+use dispatch::default_host_provider_binding;
+pub use dispatch::{
+    ReferenceRowProjection, project_row_table_range_reference_cpu, project_row_table_reference_cpu,
+    project_row_table_tiles_reference_cpu,
+};
 mod engine;
 mod executor;
+mod expert_ranking;
 mod fixture;
 mod graph_execution;
+mod history_decode_planning;
+mod kv_history_inputs;
 mod kv_pool;
+// The KV qualification bench (`quantize-kv-history` task group 4) drives the
+// step API, so it has the same cfg as the step-path users.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub mod kv_qualification;
 mod kv_state;
 mod prefill_buckets;
+mod prefill_chunks;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod prefill_observation;
 mod prepared_plans;
 mod production;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod production_config;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod production_encoder;
+mod recurrent_state;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod reuse;
+mod row_gather;
 mod segments;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+// No production caller yet: the step API and serving executor are reached
+// from the unit tests only, so the non-test build allows dead code here.
+#[allow(dead_code)]
+mod session_steps;
+// The step API's types, nameable by callers that match its outcomes.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use session_steps::{
+    FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, RestoreChoice,
+    SessionOffloadError, SessionOffloadReceipt, SessionRestore, inspectable_rng,
+};
 mod weights;
 
 pub use chat_session::*;
@@ -96,12 +133,26 @@ pub use conformance_report::*;
 pub(crate) use dispatch::*;
 pub use engine::*;
 pub use executor::*;
+pub use expert_ranking::*;
 pub use fixture::*;
 pub use graph_execution::*;
+pub use history_decode_planning::*;
 use kv_pool::*;
+pub use kv_pool::{KvPrecisionResolution, KvPrecisions};
 use kv_state::*;
+use magnetar_provider_api::KvStorePrecision;
 pub use prepared_plans::*;
 pub use production::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use production_config::production_runtime_config;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use production_config::set_production_runtime_config;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use production_encoder::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use reuse::MAX_REGISTERED_PREFIXES;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use reuse::PrefixStore;
 pub use segments::*;
 pub use weights::*;
 

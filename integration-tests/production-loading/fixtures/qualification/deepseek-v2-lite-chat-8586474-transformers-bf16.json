@@ -1,0 +1,1127 @@
+{
+  "schema_version": "magnetar.inference-qualification.logit-reference/v1",
+  "checkpoint": {
+    "name": "deepseek-ai/DeepSeek-V2-Lite-Chat",
+    "revision": "85864749cd611b4353ce1decdb286193298f64c7",
+    "weights_digest": "sha256:622310ecd8c8fcaae85fccd6b54ef3711852cda7431bf56e993c9f3a1a867cd4",
+    "digest_verified": true
+  },
+  "provider": "transformers-bf16",
+  "dtype": "bf16",
+  "prompt_token_ids": [
+    100000,
+    549,
+    6077,
+    280,
+    7239,
+    317
+  ],
+  "generated_token_ids": [
+    8913,
+    13,
+    185,
+    185,
+    40619,
+    317,
+    254,
+    6077
+  ],
+  "steps": [
+    {
+      "step": 0,
+      "sampled_token_id": 8913,
+      "vocab_size": 102400,
+      "top": [
+        {
+          "token_id": 8913,
+          "logit": 27.75
+        },
+        {
+          "token_id": 245,
+          "logit": 25.375
+        },
+        {
+          "token_id": 3185,
+          "logit": 24.75
+        },
+        {
+          "token_id": 254,
+          "logit": 24.625
+        },
+        {
+          "token_id": 441,
+          "logit": 24.25
+        },
+        {
+          "token_id": 634,
+          "logit": 24.125
+        },
+        {
+          "token_id": 274,
+          "logit": 23.375
+        },
+        {
+          "token_id": 6286,
+          "logit": 23.375
+        },
+        {
+          "token_id": 839,
+          "logit": 23.25
+        },
+        {
+          "token_id": 11,
+          "logit": 22.625
+        },
+        {
+          "token_id": 279,
+          "logit": 22.625
+        },
+        {
+          "token_id": 2752,
+          "logit": 22.625
+        },
+        {
+          "token_id": 9679,
+          "logit": 22.625
+        },
+        {
+          "token_id": 46068,
+          "logit": 22.5
+        },
+        {
+          "token_id": 5134,
+          "logit": 22.375
+        },
+        {
+          "token_id": 4171,
+          "logit": 22.25
+        },
+        {
+          "token_id": 4828,
+          "logit": 22.25
+        },
+        {
+          "token_id": 1719,
+          "logit": 22.125
+        },
+        {
+          "token_id": 5249,
+          "logit": 22.125
+        },
+        {
+          "token_id": 21130,
+          "logit": 22.125
+        },
+        {
+          "token_id": 2424,
+          "logit": 22.0
+        },
+        {
+          "token_id": 3264,
+          "logit": 21.875
+        },
+        {
+          "token_id": 30841,
+          "logit": 21.875
+        },
+        {
+          "token_id": 12439,
+          "logit": 21.625
+        },
+        {
+          "token_id": 1132,
+          "logit": 21.5
+        },
+        {
+          "token_id": 1136,
+          "logit": 21.5
+        },
+        {
+          "token_id": 22881,
+          "logit": 21.5
+        },
+        {
+          "token_id": 691,
+          "logit": 21.375
+        },
+        {
+          "token_id": 3148,
+          "logit": 21.375
+        },
+        {
+          "token_id": 3370,
+          "logit": 21.375
+        },
+        {
+          "token_id": 207,
+          "logit": 21.25
+        },
+        {
+          "token_id": 28792,
+          "logit": 21.25
+        }
+      ],
+      "full_digest": "sha256:6701e0230c847d426dab4d44a1178cfd02595fe71681081fb5aeec590530678e",
+      "non_finite_count": 0
+    },
+    {
+      "step": 1,
+      "sampled_token_id": 13,
+      "vocab_size": 102400,
+      "top": [
+        {
+          "token_id": 13,
+          "logit": 29.75
+        },
+        {
+          "token_id": 11,
+          "logit": 29.25
+        },
+        {
+          "token_id": 285,
+          "logit": 27.875
+        },
+        {
+          "token_id": 588,
+          "logit": 25.875
+        },
+        {
+          "token_id": 26,
+          "logit": 25.75
+        },
+        {
+          "token_id": 185,
+          "logit": 25.75
+        },
+        {
+          "token_id": 207,
+          "logit": 25.375
+        },
+        {
+          "token_id": 334,
+          "logit": 25.25
+        },
+        {
+          "token_id": 0,
+          "logit": 25.0
+        },
+        {
+          "token_id": 366,
+          "logit": 24.75
+        },
+        {
+          "token_id": 548,
+          "logit": 24.5
+        },
+        {
+          "token_id": 570,
+          "logit": 24.25
+        },
+        {
+          "token_id": 25,
+          "logit": 23.625
+        },
+        {
+          "token_id": 410,
+          "logit": 23.625
+        },
+        {
+          "token_id": 1477,
+          "logit": 23.625
+        },
+        {
+          "token_id": 2051,
+          "logit": 23.625
+        },
+        {
+          "token_id": 1021,
+          "logit": 23.375
+        },
+        {
+          "token_id": 1373,
+          "logit": 23.375
+        },
+        {
+          "token_id": 3185,
+          "logit": 23.0
+        },
+        {
+          "token_id": 372,
+          "logit": 22.875
+        },
+        {
+          "token_id": 1972,
+          "logit": 22.75
+        },
+        {
+          "token_id": 317,
+          "logit": 22.625
+        },
+        {
+          "token_id": 30,
+          "logit": 22.5
+        },
+        {
+          "token_id": 6286,
+          "logit": 22.5
+        },
+        {
+          "token_id": 8913,
+          "logit": 22.5
+        },
+        {
+          "token_id": 5802,
+          "logit": 22.375
+        },
+        {
+          "token_id": 344,
+          "logit": 22.25
+        },
+        {
+          "token_id": 441,
+          "logit": 22.25
+        },
+        {
+          "token_id": 40619,
+          "logit": 22.25
+        },
+        {
+          "token_id": 12,
+          "logit": 22.0
+        },
+        {
+          "token_id": 279,
+          "logit": 22.0
+        },
+        {
+          "token_id": 526,
+          "logit": 22.0
+        }
+      ],
+      "full_digest": "sha256:55422e351ad57ef16760bd75f3d7dd6a808c594ad189a3aaca04b050144ecae5",
+      "non_finite_count": 0
+    },
+    {
+      "step": 2,
+      "sampled_token_id": 185,
+      "vocab_size": 102400,
+      "top": [
+        {
+          "token_id": 185,
+          "logit": 24.375
+        },
+        {
+          "token_id": 429,
+          "logit": 24.125
+        },
+        {
+          "token_id": 809,
+          "logit": 24.0
+        },
+        {
+          "token_id": 8913,
+          "logit": 24.0
+        },
+        {
+          "token_id": 1002,
+          "logit": 22.625
+        },
+        {
+          "token_id": 9904,
+          "logit": 21.875
+        },
+        {
+          "token_id": 685,
+          "logit": 21.625
+        },
+        {
+          "token_id": 7239,
+          "logit": 21.375
+        },
+        {
+          "token_id": 46025,
+          "logit": 21.25
+        },
+        {
+          "token_id": 1733,
+          "logit": 20.875
+        },
+        {
+          "token_id": 2071,
+          "logit": 20.875
+        },
+        {
+          "token_id": 3159,
+          "logit": 20.875
+        },
+        {
+          "token_id": 100001,
+          "logit": 20.875
+        },
+        {
+          "token_id": 1474,
+          "logit": 20.75
+        },
+        {
+          "token_id": 2991,
+          "logit": 20.75
+        },
+        {
+          "token_id": 4462,
+          "logit": 20.75
+        },
+        {
+          "token_id": 207,
+          "logit": 20.625
+        },
+        {
+          "token_id": 338,
+          "logit": 20.625
+        },
+        {
+          "token_id": 1273,
+          "logit": 20.625
+        },
+        {
+          "token_id": 9495,
+          "logit": 20.625
+        },
+        {
+          "token_id": 1308,
+          "logit": 20.5
+        },
+        {
+          "token_id": 4754,
+          "logit": 20.5
+        },
+        {
+          "token_id": 56715,
+          "logit": 20.5
+        },
+        {
+          "token_id": 304,
+          "logit": 20.375
+        },
+        {
+          "token_id": 6016,
+          "logit": 20.375
+        },
+        {
+          "token_id": 40619,
+          "logit": 20.375
+        },
+        {
+          "token_id": 1257,
+          "logit": 20.25
+        },
+        {
+          "token_id": 7065,
+          "logit": 20.25
+        },
+        {
+          "token_id": 2086,
+          "logit": 20.125
+        },
+        {
+          "token_id": 2608,
+          "logit": 20.125
+        },
+        {
+          "token_id": 3474,
+          "logit": 20.125
+        },
+        {
+          "token_id": 5807,
+          "logit": 20.125
+        }
+      ],
+      "full_digest": "sha256:8d0383dc9e6c9dff2d99428933d2a183b74e05267da72ef4eb766831d599d305",
+      "non_finite_count": 0
+    },
+    {
+      "step": 3,
+      "sampled_token_id": 185,
+      "vocab_size": 102400,
+      "top": [
+        {
+          "token_id": 185,
+          "logit": 13.8125
+        },
+        {
+          "token_id": 549,
+          "logit": 13.0625
+        },
+        {
+          "token_id": 40619,
+          "logit": 11.8125
+        },
+        {
+          "token_id": 1385,
+          "logit": 11.75
+        },
+        {
+          "token_id": 2640,
+          "logit": 11.375
+        },
+        {
+          "token_id": 12,
+          "logit": 11.3125
+        },
+        {
+          "token_id": 1567,
+          "logit": 10.75
+        },
+        {
+          "token_id": 6568,
+          "logit": 10.5625
+        },
+        {
+          "token_id": 774,
+          "logit": 10.5
+        },
+        {
+          "token_id": 7,
+          "logit": 10.375
+        },
+        {
+          "token_id": 2124,
+          "logit": 10.3125
+        },
+        {
+          "token_id": 40,
+          "logit": 10.1875
+        },
+        {
+          "token_id": 6572,
+          "logit": 10.1875
+        },
+        {
+          "token_id": 2960,
+          "logit": 10.125
+        },
+        {
+          "token_id": 4898,
+          "logit": 10.0
+        },
+        {
+          "token_id": 36715,
+          "logit": 10.0
+        },
+        {
+          "token_id": 32,
+          "logit": 9.9375
+        },
+        {
+          "token_id": 58,
+          "logit": 9.9375
+        },
+        {
+          "token_id": 7623,
+          "logit": 9.9375
+        },
+        {
+          "token_id": 16,
+          "logit": 9.875
+        },
+        {
+          "token_id": 2819,
+          "logit": 9.6875
+        },
+        {
+          "token_id": 4623,
+          "logit": 9.625
+        },
+        {
+          "token_id": 4044,
+          "logit": 9.5625
+        },
+        {
+          "token_id": 20949,
+          "logit": 9.5625
+        },
+        {
+          "token_id": 91,
+          "logit": 9.5
+        },
+        {
+          "token_id": 1847,
+          "logit": 9.5
+        },
+        {
+          "token_id": 2054,
+          "logit": 9.4375
+        },
+        {
+          "token_id": 53360,
+          "logit": 9.375
+        },
+        {
+          "token_id": 1988,
+          "logit": 9.3125
+        },
+        {
+          "token_id": 26617,
+          "logit": 9.3125
+        },
+        {
+          "token_id": 790,
+          "logit": 9.1875
+        },
+        {
+          "token_id": 4711,
+          "logit": 9.1875
+        }
+      ],
+      "full_digest": "sha256:9976e6a05a021e1b1133f860734b57ee678bd2d0493aad8977f59732ff8d0668",
+      "non_finite_count": 0
+    },
+    {
+      "step": 4,
+      "sampled_token_id": 40619,
+      "vocab_size": 102400,
+      "top": [
+        {
+          "token_id": 40619,
+          "logit": 10.8125
+        },
+        {
+          "token_id": 549,
+          "logit": 10.5625
+        },
+        {
+          "token_id": 1679,
+          "logit": 9.375
+        },
+        {
+          "token_id": 58,
+          "logit": 8.875
+        },
+        {
+          "token_id": 36715,
+          "logit": 8.5
+        },
+        {
+          "token_id": 1385,
+          "logit": 8.3125
+        },
+        {
+          "token_id": 46553,
+          "logit": 8.1875
+        },
+        {
+          "token_id": 16,
+          "logit": 7.96875
+        },
+        {
+          "token_id": 774,
+          "logit": 7.875
+        },
+        {
+          "token_id": 12,
+          "logit": 7.84375
+        },
+        {
+          "token_id": 13483,
+          "logit": 7.625
+        },
+        {
+          "token_id": 4898,
+          "logit": 7.4375
+        },
+        {
+          "token_id": 28670,
+          "logit": 7.40625
+        },
+        {
+          "token_id": 2124,
+          "logit": 7.375
+        },
+        {
+          "token_id": 11145,
+          "logit": 7.34375
+        },
+        {
+          "token_id": 32,
+          "logit": 7.1875
+        },
+        {
+          "token_id": 1567,
+          "logit": 7.1875
+        },
+        {
+          "token_id": 2960,
+          "logit": 7.15625
+        },
+        {
+          "token_id": 17,
+          "logit": 7.03125
+        },
+        {
+          "token_id": 24560,
+          "logit": 7.03125
+        },
+        {
+          "token_id": 20106,
+          "logit": 6.90625
+        },
+        {
+          "token_id": 40,
+          "logit": 6.875
+        },
+        {
+          "token_id": 4026,
+          "logit": 6.84375
+        },
+        {
+          "token_id": 1898,
+          "logit": 6.8125
+        },
+        {
+          "token_id": 4388,
+          "logit": 6.78125
+        },
+        {
+          "token_id": 40195,
+          "logit": 6.65625
+        },
+        {
+          "token_id": 2,
+          "logit": 6.4375
+        },
+        {
+          "token_id": 2054,
+          "logit": 6.4375
+        },
+        {
+          "token_id": 207,
+          "logit": 6.40625
+        },
+        {
+          "token_id": 2640,
+          "logit": 6.40625
+        },
+        {
+          "token_id": 97459,
+          "logit": 6.40625
+        },
+        {
+          "token_id": 7516,
+          "logit": 6.34375
+        }
+      ],
+      "full_digest": "sha256:32a675cdc34cc9a796fc90cda73a27691b312332442b2790f2d4fba4ef1716aa",
+      "non_finite_count": 0
+    },
+    {
+      "step": 5,
+      "sampled_token_id": 317,
+      "vocab_size": 102400,
+      "top": [
+        {
+          "token_id": 317,
+          "logit": 19.125
+        },
+        {
+          "token_id": 11,
+          "logit": 18.25
+        },
+        {
+          "token_id": 643,
+          "logit": 16.375
+        },
+        {
+          "token_id": 334,
+          "logit": 15.375
+        },
+        {
+          "token_id": 6,
+          "logit": 15.1875
+        },
+        {
+          "token_id": 438,
+          "logit": 15.125
+        },
+        {
+          "token_id": 25,
+          "logit": 14.5625
+        },
+        {
+          "token_id": 13,
+          "logit": 14.1875
+        },
+        {
+          "token_id": 570,
+          "logit": 14.125
+        },
+        {
+          "token_id": 11012,
+          "logit": 14.0625
+        },
+        {
+          "token_id": 185,
+          "logit": 14.0
+        },
+        {
+          "token_id": 2456,
+          "logit": 13.9375
+        },
+        {
+          "token_id": 839,
+          "logit": 13.8125
+        },
+        {
+          "token_id": 207,
+          "logit": 13.625
+        },
+        {
+          "token_id": 481,
+          "logit": 13.625
+        },
+        {
+          "token_id": 5322,
+          "logit": 13.5625
+        },
+        {
+          "token_id": 22836,
+          "logit": 13.375
+        },
+        {
+          "token_id": 35910,
+          "logit": 13.375
+        },
+        {
+          "token_id": 487,
+          "logit": 13.3125
+        },
+        {
+          "token_id": 7432,
+          "logit": 13.125
+        },
+        {
+          "token_id": 14672,
+          "logit": 13.0
+        },
+        {
+          "token_id": 0,
+          "logit": 12.875
+        },
+        {
+          "token_id": 2149,
+          "logit": 12.875
+        },
+        {
+          "token_id": 4497,
+          "logit": 12.8125
+        },
+        {
+          "token_id": 3752,
+          "logit": 12.75
+        },
+        {
+          "token_id": 7239,
+          "logit": 12.75
+        },
+        {
+          "token_id": 22881,
+          "logit": 12.6875
+        },
+        {
+          "token_id": 30,
+          "logit": 12.625
+        },
+        {
+          "token_id": 3964,
+          "logit": 12.5625
+        },
+        {
+          "token_id": 100001,
+          "logit": 12.5
+        },
+        {
+          "token_id": 285,
+          "logit": 12.375
+        },
+        {
+          "token_id": 5183,
+          "logit": 12.375
+        }
+      ],
+      "full_digest": "sha256:508567c0113472545d21c3a615899093dc82bc157b2d72fc66299eaab7953206",
+      "non_finite_count": 0
+    },
+    {
+      "step": 6,
+      "sampled_token_id": 254,
+      "vocab_size": 102400,
+      "top": [
+        {
+          "token_id": 254,
+          "logit": 31.25
+        },
+        {
+          "token_id": 245,
+          "logit": 30.875
+        },
+        {
+          "token_id": 9679,
+          "logit": 30.5
+        },
+        {
+          "token_id": 3185,
+          "logit": 30.375
+        },
+        {
+          "token_id": 6286,
+          "logit": 30.375
+        },
+        {
+          "token_id": 839,
+          "logit": 30.125
+        },
+        {
+          "token_id": 634,
+          "logit": 29.75
+        },
+        {
+          "token_id": 279,
+          "logit": 29.25
+        },
+        {
+          "token_id": 441,
+          "logit": 29.125
+        },
+        {
+          "token_id": 21130,
+          "logit": 29.125
+        },
+        {
+          "token_id": 274,
+          "logit": 28.375
+        },
+        {
+          "token_id": 1136,
+          "logit": 28.375
+        },
+        {
+          "token_id": 13429,
+          "logit": 28.375
+        },
+        {
+          "token_id": 1719,
+          "logit": 28.25
+        },
+        {
+          "token_id": 30841,
+          "logit": 28.125
+        },
+        {
+          "token_id": 331,
+          "logit": 27.75
+        },
+        {
+          "token_id": 1843,
+          "logit": 27.75
+        },
+        {
+          "token_id": 2752,
+          "logit": 27.625
+        },
+        {
+          "token_id": 4828,
+          "logit": 27.5
+        },
+        {
+          "token_id": 7239,
+          "logit": 27.375
+        },
+        {
+          "token_id": 77434,
+          "logit": 26.875
+        },
+        {
+          "token_id": 1572,
+          "logit": 26.75
+        },
+        {
+          "token_id": 4930,
+          "logit": 26.75
+        },
+        {
+          "token_id": 8719,
+          "logit": 26.75
+        },
+        {
+          "token_id": 3370,
+          "logit": 26.5
+        },
+        {
+          "token_id": 6031,
+          "logit": 26.5
+        },
+        {
+          "token_id": 13587,
+          "logit": 26.5
+        },
+        {
+          "token_id": 1079,
+          "logit": 26.375
+        },
+        {
+          "token_id": 5216,
+          "logit": 26.375
+        },
+        {
+          "token_id": 62767,
+          "logit": 26.375
+        },
+        {
+          "token_id": 11,
+          "logit": 26.25
+        },
+        {
+          "token_id": 430,
+          "logit": 26.25
+        }
+      ],
+      "full_digest": "sha256:3a4c41c1c7ced7e2a4e8ba7089c1ce6494450cc620863534328c30c95c317706",
+      "non_finite_count": 0
+    },
+    {
+      "step": 7,
+      "sampled_token_id": 6077,
+      "vocab_size": 102400,
+      "top": [
+        {
+          "token_id": 6077,
+          "logit": 29.0
+        },
+        {
+          "token_id": 1094,
+          "logit": 28.375
+        },
+        {
+          "token_id": 8397,
+          "logit": 27.625
+        },
+        {
+          "token_id": 3085,
+          "logit": 26.25
+        },
+        {
+          "token_id": 3787,
+          "logit": 25.5
+        },
+        {
+          "token_id": 1864,
+          "logit": 25.125
+        },
+        {
+          "token_id": 2997,
+          "logit": 24.75
+        },
+        {
+          "token_id": 10903,
+          "logit": 24.75
+        },
+        {
+          "token_id": 5302,
+          "logit": 24.5
+        },
+        {
+          "token_id": 7083,
+          "logit": 24.375
+        },
+        {
+          "token_id": 207,
+          "logit": 23.625
+        },
+        {
+          "token_id": 1719,
+          "logit": 23.5
+        },
+        {
+          "token_id": 1969,
+          "logit": 23.25
+        },
+        {
+          "token_id": 20012,
+          "logit": 23.25
+        },
+        {
+          "token_id": 18097,
+          "logit": 23.125
+        },
+        {
+          "token_id": 28656,
+          "logit": 23.125
+        },
+        {
+          "token_id": 5183,
+          "logit": 22.875
+        },
+        {
+          "token_id": 9180,
+          "logit": 22.875
+        },
+        {
+          "token_id": 10912,
+          "logit": 22.875
+        },
+        {
+          "token_id": 20662,
+          "logit": 22.875
+        },
+        {
+          "token_id": 4443,
+          "logit": 22.75
+        },
+        {
+          "token_id": 30838,
+          "logit": 22.75
+        },
+        {
+          "token_id": 1022,
+          "logit": 22.625
+        },
+        {
+          "token_id": 7881,
+          "logit": 22.625
+        },
+        {
+          "token_id": 1608,
+          "logit": 22.5
+        },
+        {
+          "token_id": 11363,
+          "logit": 22.375
+        },
+        {
+          "token_id": 440,
+          "logit": 22.25
+        },
+        {
+          "token_id": 37590,
+          "logit": 22.25
+        },
+        {
+          "token_id": 8170,
+          "logit": 22.125
+        },
+        {
+          "token_id": 15394,
+          "logit": 22.0
+        },
+        {
+          "token_id": 25485,
+          "logit": 22.0
+        },
+        {
+          "token_id": 6906,
+          "logit": 21.75
+        }
+      ],
+      "full_digest": "sha256:752f78486a91699b3826c9def90359dfb3addc85ec2bad5a90fd2d2c61c7cd15",
+      "non_finite_count": 0
+    }
+  ]
+}

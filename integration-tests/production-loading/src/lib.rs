@@ -21,15 +21,71 @@
 //! of its own.
 
 #[cfg(test)]
+mod logit_comparison;
+#[cfg(test)]
+mod mapped_tables;
+#[cfg(test)]
+mod stall_watch;
+#[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod tests_chunked_prefill;
+#[cfg(test)]
+mod tests_deepseek_v2_logits;
+#[cfg(test)]
+mod tests_deepseek_v2_real_checkpoint;
+#[cfg(test)]
+mod tests_fp8_logits;
+#[cfg(test)]
+mod tests_gemma4_logits;
+#[cfg(test)]
+mod tests_gemma4_real_checkpoint;
 #[cfg(test)]
 mod tests_gguf_loading_e2e;
 #[cfg(test)]
 mod tests_gguf_real_checkpoint_smoke;
 #[cfg(test)]
+mod tests_glm_logits;
+#[cfg(test)]
+mod tests_kev_real_head;
+#[cfg(test)]
+mod tests_kimi_logits;
+#[cfg(test)]
+mod tests_laya_real_checkpoint;
+#[cfg(test)]
+mod tests_laya_reference;
+#[cfg(test)]
+mod tests_mistral_logits;
+#[cfg(test)]
+mod tests_nemotron_profile;
+#[cfg(test)]
+mod tests_olala_attention_checkpoint;
+#[cfg(test)]
+mod tests_olala_block_profile;
+#[cfg(test)]
+mod tests_olala_embedding_materialization;
+#[cfg(test)]
+mod tests_olala_loader_graph;
+#[cfg(test)]
+mod tests_olala_loader_profile;
+#[cfg(test)]
+mod tests_olala_mamba3_profile;
+#[cfg(test)]
+mod tests_olala_windowed_attention;
+#[cfg(test)]
+mod tests_olmo3_logits;
+#[cfg(test)]
 mod tests_production_loading_cuda_e2e;
 #[cfg(test)]
 mod tests_production_loading_e2e;
+#[cfg(test)]
+mod tests_qwen3_5_logits;
+#[cfg(test)]
+mod tests_qwen3_5_real_checkpoint;
+#[cfg(test)]
+mod tests_qwen4_exp_logits;
+#[cfg(test)]
+mod tests_qwen4exp_real_export;
 #[cfg(test)]
 mod tests_real_checkpoint_multi_gpu_segment;
 #[cfg(test)]
@@ -38,3 +94,11 @@ mod tests_real_checkpoint_numerics;
 mod tests_real_checkpoint_qualification;
 #[cfg(test)]
 mod tests_real_checkpoint_smoke;
+#[cfg(test)]
+mod tests_recurrent_step_session;
+#[cfg(test)]
+mod tests_smollm2_logits;
+#[cfg(test)]
+mod tests_smollm3_logits;
+#[cfg(test)]
+mod tests_turboquant_kv_gains;

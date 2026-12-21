@@ -7,6 +7,9 @@
 //! raw KV cache contents, Provider handles, Device handles, raw logits, or
 //! token selection semantics.
 
+use crate::batch_class_replay::{
+    BatchShape, LeaseSnapshot, ReplayDecision, ReplayPolicy, ReplayRegistry, UncapturedReason,
+};
 use crate::{
     AdapterSetId, ComputeDType, DTypeDescriptor, DeviceBinding, GenerationModelReference,
     GenerationPriority, GenerationRequest, GenerationRequestId, InferenceSessionId, KvCacheId,
@@ -460,9 +463,43 @@ pub struct BatchExecutionStep {
     pub batch: BatchId,
     pub phase: BatchPhase,
     pub slots: Vec<BatchSlotId>,
+    /// Sequence tokens the step must compute. For a prefill step this excludes
+    /// the validated prefix each slot reuses from the Prefix Cache.
     pub total_sequence_tokens: usize,
+    /// Prefill tokens this step did not compute because a validated prefix
+    /// reuse covered them. Zero for decode steps.
+    pub avoided_prefill_tokens: usize,
     pub provider: Option<ProviderBinding>,
     pub device: Option<DeviceBinding>,
+}
+
+/// Measured prefix-reuse savings, kept apart from Prefix Cache lookup counts
+/// (which live in `PrefixCacheManager::observations`) and from any prefetch
+/// accounting. Only work actually excluded from a scheduled prefill step is
+/// counted as avoided.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PrefixReuseLedger {
+    hits_applied: u64,
+    denied_hits: u64,
+    avoided_prefill_tokens: u64,
+}
+
+impl PrefixReuseLedger {
+    /// Validated prefix hits attached to a slot.
+    pub const fn hits_applied(&self) -> u64 {
+        self.hits_applied
+    }
+
+    /// Hits refused at admission (for example under memory pressure); the
+    /// affected operation falls back to a full prefill.
+    pub const fn denied_hits(&self) -> u64 {
+        self.denied_hits
+    }
+
+    /// Prefill tokens excluded from scheduled prefill steps by reuse.
+    pub const fn avoided_prefill_tokens(&self) -> u64 {
+        self.avoided_prefill_tokens
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -556,6 +593,8 @@ pub struct ContinuousBatchingManager {
     next_slot_id: u64,
     batches: BTreeMap<BatchId, ContinuousBatch>,
     observations: Vec<BatchObservation>,
+    prefix_reuse: PrefixReuseLedger,
+    replay: Option<ReplayRegistry>,
 }
 
 impl Default for ContinuousBatchingManager {
@@ -571,7 +610,52 @@ impl ContinuousBatchingManager {
             next_slot_id: 1,
             batches: BTreeMap::new(),
             observations: Vec::new(),
+            prefix_reuse: PrefixReuseLedger::default(),
+            replay: None,
         }
+    }
+
+    /// Enables batch-class graph replay selection (E04). Off by default: with
+    /// it off, [`Self::select_decode_replay`] returns `None` and decode steps
+    /// run exactly as before.
+    pub fn enable_batch_class_replay(&mut self, policy: ReplayPolicy) {
+        self.replay = Some(ReplayRegistry::new(policy));
+    }
+
+    pub fn batch_class_replay(&self) -> Option<&ReplayRegistry> {
+        self.replay.as_ref()
+    }
+
+    pub fn batch_class_replay_mut(&mut self) -> Option<&mut ReplayRegistry> {
+        self.replay.as_mut()
+    }
+
+    /// Chooses how a scheduled decode step runs when batch-class replay is
+    /// enabled. `row_tokens` holds the token count of each slot of `step`, in
+    /// slot order. A mismatched or empty shape falls back to uncaptured
+    /// execution rather than binding a replay class to the wrong shape.
+    pub fn select_decode_replay(
+        &mut self,
+        step: &BatchExecutionStep,
+        row_tokens: &[u32],
+        leases: LeaseSnapshot,
+    ) -> Option<ReplayDecision> {
+        let registry = self.replay.as_mut()?;
+        if step.phase != BatchPhase::Decode || row_tokens.len() != step.slots.len() {
+            return Some(ReplayDecision::Uncaptured {
+                reason: UncapturedReason::NoFittingClass,
+            });
+        }
+        match BatchShape::new(row_tokens.to_vec()) {
+            Ok(shape) => Some(registry.select(&shape, leases)),
+            Err(_) => Some(ReplayDecision::Uncaptured {
+                reason: UncapturedReason::NoFittingClass,
+            }),
+        }
+    }
+
+    pub fn prefix_reuse(&self) -> PrefixReuseLedger {
+        self.prefix_reuse
     }
 
     pub fn batches(&self) -> impl Iterator<Item = &ContinuousBatch> {
@@ -762,18 +846,41 @@ impl ContinuousBatchingManager {
         Ok(())
     }
 
+    /// Attaches a Prefix Cache hit that the caller has already validated with
+    /// `PrefixCacheManager::lookup`/`validate_reuse`.
+    ///
+    /// The hit is refused, with no slot change, when the boundary is empty or
+    /// longer than the slot's prompt, when the slot is no longer waiting for
+    /// prefill, or when the batch is under High or Saturated memory pressure.
+    /// A refused hit is a safe miss: the operation runs a full prefill.
     pub fn apply_prefix_cache_hit(
         &mut self,
         slot: &BatchSlotId,
         entry: PrefixCacheEntryId,
         boundary_tokens: usize,
     ) -> Result<(), BatchingError> {
-        let batch = {
+        let (batch, under_pressure, eligible) = {
+            let slot_state = self.slot(slot)?;
+            let batch_state = self.batch(&slot_state.batch)?;
+            let under_pressure = matches!(
+                batch_state.memory_pressure,
+                Some(MemoryPressureLevel::High | MemoryPressureLevel::Saturated)
+            );
+            let eligible = slot_state.state.is_prefill_ready()
+                && boundary_tokens > 0
+                && boundary_tokens <= slot_state.current_sequence_length;
+            (slot_state.batch.clone(), under_pressure, eligible)
+        };
+        if under_pressure || !eligible {
+            self.prefix_reuse.denied_hits = self.prefix_reuse.denied_hits.saturating_add(1);
+            return Err(BatchingError::PrefixCacheReuseDenied);
+        }
+        {
             let slot_state = self.slot_mut(slot)?;
             slot_state.prefix_cache_entry = Some(entry);
             slot_state.prefix_reuse_boundary_tokens = Some(boundary_tokens);
-            slot_state.batch.clone()
-        };
+        }
+        self.prefix_reuse.hits_applied = self.prefix_reuse.hits_applied.saturating_add(1);
         self.observe(
             BatchObservationKind::PrefixCacheHit,
             Some(batch),
@@ -851,7 +958,7 @@ impl ContinuousBatchingManager {
         if max_slots == 0 {
             return Err(BatchingError::BatchSizeUnsupported);
         }
-        let (ids, total_sequence_tokens, provider, device) = {
+        let (ids, total_sequence_tokens, avoided_prefill_tokens, provider, device) = {
             let batch_state = self.batch_mut(batch)?;
             if phase == BatchPhase::Prefill && !batch_state.policy.allow_prefill {
                 return Err(BatchingError::SchedulingPolicyDenied);
@@ -878,6 +985,7 @@ impl ContinuousBatchingManager {
             };
             let mut ids = Vec::new();
             let mut total_sequence_tokens = 0usize;
+            let mut avoided_prefill_tokens = 0usize;
             let mut provider = None;
             let mut device = None;
             for slot in batch_state.slots.values_mut() {
@@ -891,13 +999,20 @@ impl ContinuousBatchingManager {
                 if !eligible || ids.len() >= max_slots {
                     continue;
                 }
-                total_sequence_tokens =
-                    total_sequence_tokens.saturating_add(slot.current_sequence_length);
+                // Only a prefill step skips the validated prefix; decode always
+                // computes the slot's current sequence.
+                let avoided = match (phase, slot.prefix_reuse_boundary_tokens) {
+                    (BatchPhase::Prefill, Some(boundary)) => {
+                        boundary.min(slot.current_sequence_length)
+                    }
+                    _ => 0,
+                };
+                let computed = slot.current_sequence_length - avoided;
+                total_sequence_tokens = total_sequence_tokens.saturating_add(computed);
                 if let Some(max_tokens) = batch_state.policy.max_batch_tokens
                     && total_sequence_tokens > max_tokens
                 {
-                    total_sequence_tokens =
-                        total_sequence_tokens.saturating_sub(slot.current_sequence_length);
+                    total_sequence_tokens = total_sequence_tokens.saturating_sub(computed);
                     continue;
                 }
                 if phase == BatchPhase::Prefill && slot.state == BatchedOperationState::Queued {
@@ -906,14 +1021,27 @@ impl ContinuousBatchingManager {
                 slot.transition_to(target)?;
                 provider = provider.or_else(|| slot.provider.clone());
                 device = device.or_else(|| slot.device.clone());
+                avoided_prefill_tokens = avoided_prefill_tokens.saturating_add(avoided);
                 ids.push(slot.id.clone());
             }
             if ids.is_empty() {
                 return Err(BatchingError::QueueFull);
             }
             batch_state.phase = phase;
-            (ids, total_sequence_tokens, provider, device)
+            (
+                ids,
+                total_sequence_tokens,
+                avoided_prefill_tokens,
+                provider,
+                device,
+            )
         };
+        // A slot is prefill-ready only once, so each validated hit is credited
+        // by the one prefill step that schedules it.
+        self.prefix_reuse.avoided_prefill_tokens = self
+            .prefix_reuse
+            .avoided_prefill_tokens
+            .saturating_add(avoided_prefill_tokens as u64);
         self.observe(
             if phase == BatchPhase::Decode {
                 BatchObservationKind::DecodeScheduled
@@ -929,6 +1057,7 @@ impl ContinuousBatchingManager {
             phase,
             slots: ids,
             total_sequence_tokens,
+            avoided_prefill_tokens,
             provider,
             device,
         })
@@ -1096,3 +1225,6 @@ fn validate_batch_identity(value: &str, label: &str) -> Result<(), BatchingError
 pub fn portable_batch_dtype(dtype: ComputeDType) -> DTypeDescriptor {
     DTypeDescriptor::portable(dtype)
 }
+
+#[cfg(test)]
+mod tests;

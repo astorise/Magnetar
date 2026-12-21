@@ -1,6 +1,262 @@
 //! Per-operator dispatch through the Kernel Registry and prepared plans.
 
 use super::*;
+use crate::device::DeviceType;
+
+/// A row-wise reference projection and the dispatches that produced it.
+///
+/// This experimental helper is separate from production graph execution.
+/// It does not qualify native BF16, optimized Providers or GPU execution.
+pub struct ReferenceRowProjection {
+    /// `[activation_rows, selected_rows]` logits in table-row order.
+    pub logits: HostTensor,
+    /// One actual Reference CPU matmul dispatch per bounded tile.
+    pub dispatches: Vec<KernelDispatchResult>,
+}
+
+const MAX_ROW_PROJECTION_TILE_ROWS: u64 = 64;
+const MAX_ROW_PROJECTION_TILE_ELEMENTS: u64 = 1_048_576;
+
+fn validate_row_projection(
+    hidden: &HostTensor,
+    table: &crate::RowTable,
+    range: &std::ops::Range<u64>,
+) -> Result<(u64, u64, u64), InferenceApiError> {
+    let failed = |reason: String| InferenceApiError::GenerationFailed { reason };
+    let (rows, columns) = hidden
+        .rows_cols()
+        .map_err(|error| failed(error.to_string()))?;
+    if rows == 0
+        || rows > MAX_ROW_PROJECTION_TILE_ELEMENTS
+        || columns != table.columns()
+        || columns > MAX_ROW_PROJECTION_TILE_ELEMENTS
+        || rows
+            .checked_mul(columns)
+            .is_none_or(|elements| elements > MAX_ROW_PROJECTION_TILE_ELEMENTS)
+    {
+        return Err(failed(format!(
+            "row projection requires nonempty [rows, {}] activations within the tile limit",
+            table.columns()
+        )));
+    }
+    if range.start >= range.end || range.end > table.rows() {
+        return Err(failed(format!(
+            "row projection range {}..{} is outside {} rows or empty",
+            range.start,
+            range.end,
+            table.rows()
+        )));
+    }
+    let tile_rows = MAX_ROW_PROJECTION_TILE_ROWS
+        .min(MAX_ROW_PROJECTION_TILE_ELEMENTS / columns)
+        .min(MAX_ROW_PROJECTION_TILE_ELEMENTS / rows);
+    Ok((rows, columns, tile_rows))
+}
+
+/// Multiply `[activation_rows, hidden]` activations by a row-addressed
+/// `[vocabulary, hidden]` weight table, using bounded tiles and Reference CPU
+/// matmul dispatches. Only a tile is converted and transposed at a time; the
+/// entire table is never staged or transposed. The returned logits still
+/// occupy one f32 value per activation and vocabulary entry.
+/// The activation matrix and each temporary tile are limited to 1,048,576
+/// elements; the caller must split longer prefills into smaller batches.
+///
+/// The caller must ensure the table describes the authorized output weight.
+/// A Reference CPU Provider must be registered with the Runtime. Temporary
+/// tensors and their allocations are managed by that Provider and Runtime.
+/// This is not a production graph operator or a GPU implementation.
+pub fn project_row_table_reference_cpu(
+    runtime: &mut Runtime,
+    hidden: &HostTensor,
+    table: &crate::RowTable,
+) -> Result<ReferenceRowProjection, InferenceApiError> {
+    project_row_table_range_reference_cpu(runtime, hidden, table, 0..table.rows())
+}
+
+/// Project the half-open range of stored table rows through the Reference CPU.
+/// The returned logits follow that range's order and contain no other rows.
+/// Like [`project_row_table_reference_cpu`], this is an experimental helper,
+/// separate from production graph execution.
+pub fn project_row_table_range_reference_cpu(
+    runtime: &mut Runtime,
+    hidden: &HostTensor,
+    table: &crate::RowTable,
+    range: std::ops::Range<u64>,
+) -> Result<ReferenceRowProjection, InferenceApiError> {
+    let failed = |reason: String| InferenceApiError::GenerationFailed { reason };
+    let (rows, _, _) = validate_row_projection(hidden, table, &range)?;
+    let selected_rows = range.end - range.start;
+    let vocabulary = usize::try_from(selected_rows)
+        .map_err(|_| failed("row projection range is too large".into()))?;
+    let activation_rows = usize::try_from(rows)
+        .map_err(|_| failed("row projection activation count is too large".into()))?;
+    let output_elements = activation_rows
+        .checked_mul(vocabulary)
+        .ok_or_else(|| failed("row projection output is too large".into()))?;
+    let mut logits = Vec::new();
+    logits
+        .try_reserve_exact(output_elements)
+        .map_err(|error| failed(format!("cannot allocate row projection output: {error}")))?;
+    logits.resize(output_elements, 0.0);
+    let mut dispatches = Vec::new();
+    let range_start = range.start;
+    project_row_table_tiles_reference_cpu(
+        runtime,
+        hidden,
+        table,
+        range,
+        |tile, output, dispatch| {
+            let tile_width = usize::try_from(tile.end - tile.start)
+                .map_err(|_| failed("row projection tile is too large".into()))?;
+            let offset = usize::try_from(tile.start - range_start)
+                .map_err(|_| failed("row projection offset is too large".into()))?;
+            for activation in 0..activation_rows {
+                let source = activation * tile_width;
+                let destination = activation * vocabulary + offset;
+                logits[destination..destination + tile_width]
+                    .copy_from_slice(&output.data[source..source + tile_width]);
+            }
+            dispatches.push(dispatch.clone());
+            Ok(())
+        },
+    )?;
+    Ok(ReferenceRowProjection {
+        logits: HostTensor::new([rows, selected_rows], logits)
+            .map_err(|error| failed(error.to_string()))?,
+        dispatches,
+    })
+}
+
+/// Visit each bounded output tile in table-row order, without allocating the
+/// full logits matrix. Each tensor has shape `[activation_rows, tile_rows]`.
+/// The callback runs after the tile's Provider resources are released. If it
+/// fails, the error is returned and no subsequent tile is read or dispatched;
+/// side effects from earlier callbacks are not rolled back. This experimental
+/// helper is separate from prepared graph execution.
+pub fn project_row_table_tiles_reference_cpu(
+    runtime: &mut Runtime,
+    hidden: &HostTensor,
+    table: &crate::RowTable,
+    range: std::ops::Range<u64>,
+    mut visit: impl FnMut(
+        std::ops::Range<u64>,
+        &HostTensor,
+        &KernelDispatchResult,
+    ) -> Result<(), InferenceApiError>,
+) -> Result<(), InferenceApiError> {
+    let failed = |reason: String| InferenceApiError::GenerationFailed { reason };
+    let (rows, columns, tile_rows) = validate_row_projection(hidden, table, &range)?;
+    let activation_rows = usize::try_from(rows)
+        .map_err(|_| failed("row projection activation count is too large".into()))?;
+    let binding = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    let provider = super::graph_execution::resolve_kernel_execution_provider(runtime, &binding)?;
+    static NEXT_ROW_PROJECTION: AtomicU64 = AtomicU64::new(0);
+    let mut id = NEXT_ROW_PROJECTION.load(Ordering::Relaxed);
+    loop {
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| failed("row projection identifiers exhausted".into()))?;
+        match NEXT_ROW_PROJECTION.compare_exchange_weak(
+            id,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(current) => id = current,
+        }
+    }
+    let namespace = format!("reference-row-projection-{id}");
+    let mut temporary_inputs = Vec::new();
+    let mut events = Vec::new();
+    let mut ctx = FirstNativeDispatchContext {
+        runtime,
+        resource_namespace: Some(namespace.clone()),
+        private_input_resources: Some(&mut temporary_inputs),
+        provider,
+        prepared_plan: None,
+        graph: None,
+        sequence_length: None,
+        last_provider_execution: None,
+        internal_selection: None,
+        bounded_kv_edges: BTreeMap::new(),
+        node_events: &mut events,
+    };
+    let mut start = range.start;
+    while start < range.end {
+        let end = start.saturating_add(tile_rows).min(range.end);
+        let indices: Vec<_> = (start..end).collect();
+        table.prefetch(&indices);
+        let values = table
+            .read_rows(&indices)
+            .map_err(|error| failed(format!("cannot read projection rows: {error}")))?;
+        let stored = HostTensor::new([end - start, columns], values)
+            .map_err(|error| failed(error.to_string()))?;
+        let transposed = transpose_rows_cols(&stored).map_err(|error| failed(error.to_string()))?;
+        let output_id = TensorResourceId::new(format!("{namespace}.tile.{start}"));
+        let target = (
+            output_id.clone(),
+            MemoryPlacement::ProviderOwnedOpaque(binding.clone()),
+            MemoryAllocationOwner::Session(namespace.clone()),
+        );
+        let (dispatch, output) = dispatch_qwen_matmul(
+            &mut ctx,
+            "reference-row-projection",
+            NodeValue::Host(hidden.clone()),
+            NodeValue::Host(transposed),
+            Some(target),
+        )?;
+        // This helper returns per-tile dispatch evidence through `visit` and
+        // has no graph observer. Do not retain events for every vocabulary
+        // tile when the caller uses the streaming API.
+        ctx.node_events.clear();
+        let output = output.into_host(&ctx.provider);
+        let provider_release = ctx
+            .provider
+            .release_admitted_tensor(ctx.runtime.memory_mut(), &output_id)
+            .map_err(|error| failed(format!("cannot release row projection output: {error}")));
+        let allocation_release = if provider_release.is_ok()
+            && let Some(allocation) = ctx
+                .runtime
+                .memory_mut()
+                .remove_tensor_residency(&output_id)
+                .and_then(|residency| residency.allocation)
+                .filter(|allocation| ctx.runtime.memory().is_live_allocation(*allocation))
+        {
+            ctx.runtime
+                .memory_mut()
+                .release(allocation)
+                .map_err(|error| {
+                    failed(format!("cannot release row projection allocation: {error}"))
+                })
+        } else {
+            Ok(())
+        };
+        provider_release?;
+        allocation_release?;
+        let output = output?;
+        if output.shape.as_slice() != [rows, end - start] {
+            return Err(failed(
+                "row projection Provider returned an invalid tile shape".into(),
+            ));
+        }
+        if dispatch.provider != binding {
+            return Err(InferenceApiError::KernelUnavailable {
+                reason: "row projection requires a Reference CPU dispatch".into(),
+            });
+        }
+        let tile_width = usize::try_from(end - start)
+            .map_err(|_| failed("row projection tile is too large".into()))?;
+        if activation_rows.checked_mul(tile_width) != Some(output.data.len()) {
+            return Err(failed(
+                "row projection Provider returned invalid tile data".into(),
+            ));
+        }
+        visit(start..end, &output, &dispatch)?;
+        start = end;
+    }
+    Ok(())
+}
 
 /// Physically transposes a rank-2 [`HostTensor`], returning a `[cols, rows]`
 /// tensor whose `[j, i]` entry is `tensor[i, j]`. [`dispatch_matmul`] always
@@ -291,17 +547,214 @@ pub(super) fn node_input_resource(
     }
 }
 
+/// Whether a [`KernelMemoryClass`] is host-accessible (matching
+/// [`TensorMemoryClass::is_host_accessible`]).
+const fn is_host_memory_class(class: KernelMemoryClass) -> bool {
+    matches!(
+        class,
+        KernelMemoryClass::Host
+            | KernelMemoryClass::PinnedHost
+            | KernelMemoryClass::Unified
+            | KernelMemoryClass::Shared
+    )
+}
+
+/// Bitmask helper for collecting advertised [`KernelMemoryClass`] values
+/// without heap allocation on the per-node dispatch path.
+#[derive(Clone, Copy, Default)]
+struct MemoryClassFlags(u8);
+
+impl MemoryClassFlags {
+    const fn bit(class: KernelMemoryClass) -> u8 {
+        match class {
+            KernelMemoryClass::Host => 1 << 0,
+            KernelMemoryClass::PinnedHost => 1 << 1,
+            KernelMemoryClass::Device => 1 << 2,
+            KernelMemoryClass::Unified => 1 << 3,
+            KernelMemoryClass::Shared => 1 << 4,
+            KernelMemoryClass::ProviderOwned => 1 << 5,
+            KernelMemoryClass::BrowserLinearMemory => 1 << 6,
+            KernelMemoryClass::FutureWebGpuBuffer => 1 << 7,
+        }
+    }
+
+    fn extend(&mut self, classes: &BTreeSet<KernelMemoryClass>) {
+        for &class in classes {
+            self.0 |= Self::bit(class);
+        }
+    }
+
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    const fn contains(self, class: KernelMemoryClass) -> bool {
+        (self.0 & Self::bit(class)) != 0
+    }
+
+    /// Selects the preferred memory class from this non-empty set.
+    ///
+    /// When `prefers_host` is true (e.g. a CPU device), host-accessible
+    /// classes take precedence over `Device`; otherwise `Device` wins over
+    /// host-accessible classes so multi-class GPU accelerators (such as Metal
+    /// advertising `{Device, Unified}` or CUDA advertising
+    /// `{Device, PinnedHost}`) remain device-resident.
+    const fn preferred(self, prefers_host: bool) -> Option<KernelMemoryClass> {
+        if self.is_empty() {
+            return None;
+        }
+        let order = if prefers_host {
+            [
+                KernelMemoryClass::Host,
+                KernelMemoryClass::Unified,
+                KernelMemoryClass::Shared,
+                KernelMemoryClass::PinnedHost,
+                KernelMemoryClass::Device,
+                KernelMemoryClass::ProviderOwned,
+                KernelMemoryClass::BrowserLinearMemory,
+                KernelMemoryClass::FutureWebGpuBuffer,
+            ]
+        } else {
+            [
+                KernelMemoryClass::Device,
+                KernelMemoryClass::Host,
+                KernelMemoryClass::Unified,
+                KernelMemoryClass::Shared,
+                KernelMemoryClass::PinnedHost,
+                KernelMemoryClass::ProviderOwned,
+                KernelMemoryClass::BrowserLinearMemory,
+                KernelMemoryClass::FutureWebGpuBuffer,
+            ]
+        };
+        let mut index = 0;
+        while index < order.len() {
+            let class = order[index];
+            if self.contains(class) {
+                return Some(class);
+            }
+            index += 1;
+        }
+        None
+    }
+}
+
+fn preferred_memory_class(
+    classes: &BTreeSet<KernelMemoryClass>,
+    prefers_host: bool,
+) -> Option<KernelMemoryClass> {
+    let mut flags = MemoryClassFlags::default();
+    flags.extend(classes);
+    flags.preferred(prefers_host)
+}
+
+/// Resolves the [`KernelMemoryClass`] for a `(provider, device, kernel)`
+/// combination from contractual capability metadata registered on `runtime`,
+/// rather than matching hardcoded provider names:
+///
+/// 1. The bound kernel's active [`KernelAdvertisement::memory_classes`], if
+///    non-empty.
+/// 2. The bound device's [`DeviceMetadata::memory_class_support`], if
+///    non-empty; otherwise its [`DeviceType`] (`Cpu` -> `Host`, else
+///    `Device`).
+/// 3. The provider's registered devices: the union of their
+///    `memory_class_support`, else `Host` iff every registered device is
+///    [`DeviceType::Cpu`].
+/// 4. The provider's active kernel advertisements (for providers that
+///    register kernel advertisements without registering a device descriptor).
+/// 5. [`KernelMemoryClass::Device`] when no capability metadata is registered
+///    for `provider` (fail-safe for unregistered device-bound plans).
+pub(super) fn provider_memory_class(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+    device: Option<&DeviceBinding>,
+    kernel: Option<&KernelId>,
+) -> KernelMemoryClass {
+    let bound_device = device.and_then(|binding| runtime.device(binding.id()));
+    let device_prefers_host = bound_device.map(|dev| dev.device_type() == DeviceType::Cpu);
+
+    let mut scan_cache: Option<(MemoryClassFlags, usize, bool)> = None;
+    let mut scan_provider_devices = || -> (MemoryClassFlags, usize, bool) {
+        if let Some(summary) = scan_cache {
+            return summary;
+        }
+        let mut flags = MemoryClassFlags::default();
+        let mut count = 0usize;
+        let mut all_cpu = true;
+        for dev in runtime
+            .providers()
+            .registry()
+            .devices_for_provider(provider.as_str())
+        {
+            count += 1;
+            all_cpu &= dev.device_type() == DeviceType::Cpu;
+            flags.extend(&dev.metadata().memory_class_support);
+        }
+        let summary = (flags, count, all_cpu);
+        scan_cache = Some(summary);
+        summary
+    };
+
+    if let Some(kernel_id) = kernel
+        && let Some(advertisement) = runtime.kernel_registry().active_advertisement(kernel_id)
+        && !advertisement.memory_classes.is_empty()
+    {
+        let prefers_host = device_prefers_host.unwrap_or_else(|| {
+            let (_flags, count, all_cpu) = scan_provider_devices();
+            count > 0 && all_cpu
+        });
+        if let Some(class) = preferred_memory_class(&advertisement.memory_classes, prefers_host) {
+            return class;
+        }
+    }
+
+    if let Some(dev) = bound_device {
+        let prefers_host = dev.device_type() == DeviceType::Cpu;
+        if let Some(class) =
+            preferred_memory_class(&dev.metadata().memory_class_support, prefers_host)
+        {
+            return class;
+        }
+        return if prefers_host {
+            KernelMemoryClass::Host
+        } else {
+            KernelMemoryClass::Device
+        };
+    }
+
+    let (provider_device_flags, provider_device_count, provider_devices_all_cpu) =
+        scan_provider_devices();
+    if provider_device_count > 0 {
+        if let Some(class) = provider_device_flags.preferred(provider_devices_all_cpu) {
+            return class;
+        }
+        return if provider_devices_all_cpu {
+            KernelMemoryClass::Host
+        } else {
+            KernelMemoryClass::Device
+        };
+    }
+
+    let mut ad_flags = MemoryClassFlags::default();
+    for entry in runtime.kernel_registry().entries() {
+        if entry.active && entry.advertisement.id.provider == *provider {
+            ad_flags.extend(&entry.advertisement.memory_classes);
+        }
+    }
+    if let Some(class) = ad_flags.preferred(false) {
+        return class;
+    }
+
+    KernelMemoryClass::Device
+}
+
 /// The `KernelMemoryClass` this dispatch's resources should advertise:
-/// derived from the Prepared Plan's own resolved Provider binding for this
-/// node when one exists, defaulting to `Host` (Reference CPU's class, and
-/// the safe default for the no-Prepared-Plan fallback/test-oracle path).
-/// Every real Provider other than Reference CPU advertises `Device`
-/// (`providers/cuda`'s own Kernel advertisements do) -- hardcoding `Host`
-/// unconditionally here made every CUDA Kernel invocation through this
-/// dispatch loop fail `KernelMemoryClassUnsupported` at
-/// `validate_invocation`, independent of residency
-/// (`enable-device-resident-kernel-chaining`'s discovered prerequisite fix).
+/// derived from the Prepared Plan's resolved binding and the contractual
+/// capability metadata registered on `runtime` (kernel advertisement
+/// `memory_classes`, device `memory_class_support` / `DeviceType`),
+/// defaulting to `Host` when no Prepared Plan binding exists (the fallback /
+/// test-oracle path).
 pub(super) fn resolved_kernel_memory_class(
+    runtime: &Runtime,
     prepared_plan: Option<&PreparedExecutionPlan>,
     node: &ExecutionNodeId,
 ) -> KernelMemoryClass {
@@ -311,45 +764,109 @@ pub(super) fn resolved_kernel_memory_class(
     let Some(binding) = prepared_plan.node_binding(node) else {
         return KernelMemoryClass::Host;
     };
-    if crate::reference_cpu::host_memory_provider(binding.provider.as_str()) {
-        KernelMemoryClass::Host
-    } else {
-        KernelMemoryClass::Device
+    provider_memory_class(
+        runtime,
+        &binding.provider,
+        binding.device.as_ref(),
+        Some(&binding.kernel),
+    )
+}
+
+/// Resolves the fallback host-capable [`ProviderBinding`] from the providers
+/// registered on `runtime`.
+///
+/// Order of resolution:
+/// 1. [`REFERENCE_CPU_PROVIDER_NAME`] if explicitly registered (preserves
+///    existing behavior when both a custom CPU provider and Reference CPU are
+///    registered).
+/// 2. The first registered provider (in deterministic `BTreeMap` name order)
+///    whose registered devices are all [`DeviceType::Cpu`].
+/// 3. The first registered provider with no registered devices whose active
+///    kernel advertisements declare exclusively host-accessible memory classes.
+/// 4. [`REFERENCE_CPU_PROVIDER_NAME`] when no host-capable provider is
+///    registered (preserving fail-closed diagnostics for GPU-only or empty
+///    runtimes).
+pub(super) fn default_host_provider_binding(runtime: &Runtime) -> ProviderBinding {
+    let providers = runtime.providers();
+    if providers.provider(REFERENCE_CPU_PROVIDER_NAME).is_some() {
+        return ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
     }
+
+    let registry = providers.registry();
+    let mut deviceless_providers = Vec::new();
+    for name in providers.provider_names() {
+        let mut device_count = 0usize;
+        let mut all_cpu = true;
+        for device in registry.devices_for_provider(name) {
+            device_count += 1;
+            all_cpu &= device.device_type() == DeviceType::Cpu;
+        }
+        if device_count > 0 {
+            if all_cpu {
+                return ProviderBinding::new(name);
+            }
+        } else {
+            deviceless_providers.push(name);
+        }
+    }
+
+    for name in deviceless_providers {
+        let mut has_host = false;
+        let mut has_non_host = false;
+        for entry in runtime.kernel_registry().entries() {
+            if entry.active && entry.advertisement.id.provider.as_str() == name {
+                for &class in &entry.advertisement.memory_classes {
+                    if is_host_memory_class(class) {
+                        has_host = true;
+                    } else {
+                        has_non_host = true;
+                    }
+                }
+            }
+        }
+        if has_host && !has_non_host {
+            return ProviderBinding::new(name);
+        }
+    }
+
+    ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
 }
 
 /// The `MemoryPlacement` this dispatch's *output* should be pre-admitted
 /// under (`unify-provider-output-admission-and-residency`'s Decision 3):
 /// mirrors whichever placement the resolved Provider's own
 /// `execute_invocation_with_memory_manager` would otherwise have chosen
-/// itself (`ProviderOwnedOpaque` for Reference CPU, `Device` for any other
-/// Provider bound to a Device) -- same lookup pattern as
-/// `resolved_kernel_memory_class`, kept separate rather than merged since
-/// the two describe different things (`KernelMemoryClass` is
-/// Kernel-selection-facing, `MemoryPlacement` is Memory-Manager-facing).
+/// itself (`ProviderOwnedOpaque` for host-accessible / unified memory classes,
+/// `Device` for device-memory bindings) -- same capability lookup as
+/// [`resolved_kernel_memory_class`], kept separate since the two describe
+/// different things (`KernelMemoryClass` is Kernel-selection-facing,
+/// `MemoryPlacement` is Memory-Manager-facing).
 pub(super) fn resolved_output_placement(
+    runtime: &Runtime,
     prepared_plan: Option<&PreparedExecutionPlan>,
     node: &ExecutionNodeId,
 ) -> MemoryPlacement {
     let Some(prepared_plan) = prepared_plan else {
-        return MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(
-            REFERENCE_CPU_PROVIDER_NAME,
-        ));
+        return MemoryPlacement::ProviderOwnedOpaque(default_host_provider_binding(runtime));
     };
     let Some(binding) = prepared_plan.node_binding(node) else {
-        return MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(
-            REFERENCE_CPU_PROVIDER_NAME,
-        ));
+        return MemoryPlacement::ProviderOwnedOpaque(default_host_provider_binding(runtime));
     };
-    if crate::reference_cpu::host_memory_provider(binding.provider.as_str()) {
+    let memory_class = provider_memory_class(
+        runtime,
+        &binding.provider,
+        binding.device.as_ref(),
+        Some(&binding.kernel),
+    );
+    if is_host_memory_class(memory_class) {
         return MemoryPlacement::ProviderOwnedOpaque(binding.provider.clone());
     }
     match &binding.device {
         Some(device) => MemoryPlacement::Device(device.clone()),
-        // A non-CPU Provider binding with no Device named is not expected
-        // in practice (Device-executing Kernels always bind a Device), but
-        // fails safe to the same opaque placement Reference CPU uses
-        // rather than fabricating a placeholder Device identity.
+        // A non-host-memory Provider binding with no Device named is not
+        // expected in practice (Device-executing Kernels always bind a
+        // Device), but fails safe to the same opaque placement Reference CPU
+        // uses rather than fabricating a placeholder Device identity.
         None => MemoryPlacement::ProviderOwnedOpaque(binding.provider.clone()),
     }
 }
@@ -360,8 +877,10 @@ pub(super) fn resolved_output_placement(
 /// rather than the previous hardcoded `REFERENCE_CPU_PROVIDER_NAME` --
 /// `dispatch_reference_cpu_operator_multi` no longer has to guess which
 /// Provider a node actually resolved to when the Prepared Plan already
-/// says so.
+/// says so. When no plan binding is present, falls back to the registered
+/// host-capable provider resolved by [`default_host_provider_binding`].
 pub(super) fn resolved_resource_affinity(
+    runtime: &Runtime,
     prepared_plan: Option<&PreparedExecutionPlan>,
     node: &ExecutionNodeId,
     execution_context: ExecutionContextId,
@@ -369,10 +888,10 @@ pub(super) fn resolved_resource_affinity(
     let base =
         ResourceAffinity::new(FallbackClass::Transparent).with_execution_context(execution_context);
     let Some(prepared_plan) = prepared_plan else {
-        return base.with_provider(ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+        return base.with_provider(default_host_provider_binding(runtime));
     };
     let Some(binding) = prepared_plan.node_binding(node) else {
-        return base.with_provider(ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+        return base.with_provider(default_host_provider_binding(runtime));
     };
     let base = base.with_provider(binding.provider.clone());
     match &binding.device {
@@ -428,6 +947,9 @@ pub(super) struct FirstNativeDispatchContext<'a> {
     /// (a recordable bucketed prefill, `replay-bucketed-prefill`). `None`:
     /// `edge.{edge}`, owned by the request's KV cache.
     pub(super) resource_namespace: Option<String>,
+    /// Fresh host inputs belonging to an isolated, non-replay execution.
+    /// They are scoped to this namespace and released after each dispatch.
+    pub(super) private_input_resources: Option<&'a mut Vec<TensorResourceId>>,
     /// Resolved generically from Runtime's provider registration through
     /// [`ProviderExecutionApi`] (Correctif 3): no downcast to a concrete
     /// Provider type is ever performed on this hot path.
@@ -514,7 +1036,7 @@ impl PerNodeCausalEvent {
 /// prefill counterpart) and a trailing `".head{N}"` suffix (RoPE dispatches
 /// once per attention head against a single whole-tensor `rope` graph node,
 /// so every per-head sub-dispatch shares that node's one binding).
-pub(super) fn qwen_plan_node_id(operation_id: &str) -> ExecutionNodeId {
+pub(super) fn first_native_plan_node_id(operation_id: &str) -> ExecutionNodeId {
     let node_id = operation_id.strip_prefix("decode.").unwrap_or(operation_id);
     let node_id = match node_id.rsplit_once(".head") {
         Some((base, suffix))
@@ -533,7 +1055,7 @@ pub(super) fn prepared_candidate_for_operation(
     operation_id: &str,
     operator: &OperatorId,
 ) -> Result<KernelCandidate, InferenceApiError> {
-    let node_id = qwen_plan_node_id(operation_id);
+    let node_id = first_native_plan_node_id(operation_id);
     let binding = prepared_plan
         .node_bindings
         .iter()
@@ -639,23 +1161,48 @@ pub(super) fn dispatch_reference_cpu_operator_multi(
     outputs: Vec<(TensorResourceId, TensorDescriptor)>,
     attributes: BTreeMap<String, OperatorAttributeValue>,
 ) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    let result = dispatch_reference_cpu_operator_multi_inner(
+        ctx,
+        operation_id,
+        operator,
+        inputs,
+        outputs,
+        attributes,
+    );
+    let cleanup = ctx.release_private_inputs();
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
+}
+
+fn dispatch_reference_cpu_operator_multi_inner(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    operator: OperatorId,
+    inputs: Vec<NodeInputResource>,
+    outputs: Vec<(TensorResourceId, TensorDescriptor)>,
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
     // Correctif 17 / task group 17: this node's causal chain starts here,
     // once its inputs (written just below) are resolved and it is about to
     // be dispatched. `node` is reused for every later event this call
     // pushes, so the whole chain correlates to the same `ExecutionNodeId`
     // regardless of which selection arm (published Plan, synthetic
     // candidate, or live selection) this dispatch actually takes.
-    let node = qwen_plan_node_id(operation_id);
+    let node = first_native_plan_node_id(operation_id);
     ctx.node_events.push(PerNodeCausalEvent::new(
         InferenceApiObservationKind::GraphNodeReady,
         node.clone(),
     ));
     let affinity = resolved_resource_affinity(
+        ctx.runtime,
         ctx.prepared_plan.as_deref(),
         &node,
         ctx.runtime.context().id(),
     );
-    let memory_class = resolved_kernel_memory_class(ctx.prepared_plan.as_deref(), &node);
+    let memory_class =
+        resolved_kernel_memory_class(ctx.runtime, ctx.prepared_plan.as_deref(), &node);
     let output_resources: Vec<TensorResourceDescriptor> = outputs
         .into_iter()
         .map(|(id, descriptor)| TensorResourceDescriptor::new(id, descriptor, affinity.clone()))
@@ -673,11 +1220,16 @@ pub(super) fn dispatch_reference_cpu_operator_multi(
         selection_request = selection_request
             .with_output(KernelResource::new(output_resource.clone(), memory_class));
     }
-    for input in inputs {
+    let mut fresh_inputs = Vec::new();
+    for (input_index, input) in inputs.into_iter().enumerate() {
         let resource = match input {
             NodeInputResource::Fresh(id, descriptor, tensor) => {
+                let id = ctx.private_input_id(id);
                 let resource =
                     TensorResourceDescriptor::new(id.clone(), descriptor, affinity.clone());
+                if super::decode_program::is_recording() {
+                    fresh_inputs.push((input_index, id.clone(), tensor.clone()));
+                }
                 ctx.provider.write_tensor(id, tensor).map_err(|error| {
                     InferenceApiError::ProviderTensorWriteFailed {
                         reason: error.to_string(),
@@ -757,6 +1309,13 @@ pub(super) fn dispatch_reference_cpu_operator_multi(
             })?)
         }
     };
+    if operation_id == "reference-row-projection"
+        && selection.kernel().provider != ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
+    {
+        return Err(InferenceApiError::KernelUnavailable {
+            reason: "row projection requires a Reference CPU dispatch".into(),
+        });
+    }
     // Borrowed from the registry for the rest of this dispatch alongside the
     // Memory Manager and the phase ledger (task group 7 / Correctif 13), so
     // the advertisement is not copied for every node.
@@ -873,6 +1432,18 @@ pub(super) fn dispatch_reference_cpu_operator_multi(
             ),
         });
     }
+    if super::decode_program::is_recording() {
+        super::decode_program::note_submission(
+            operation_id,
+            advertisement.implemented_operator.name(),
+            &plan.invocation,
+            advertisement
+                .workspace
+                .required
+                .then(|| advertisement.workspace.size_bytes_upper_bound.unwrap_or(1)),
+            fresh_inputs,
+        );
+    }
     ctx.node_events.push(PerNodeCausalEvent::new(
         InferenceApiObservationKind::ProviderCompleted,
         node.clone(),
@@ -981,6 +1552,31 @@ pub(super) type OutputTarget = (TensorResourceId, MemoryPlacement, MemoryAllocat
 /// leaving admission to the Provider's own fallback self-admission path
 /// (`unify-provider-output-admission-and-residency`'s Decision 2).
 impl FirstNativeDispatchContext<'_> {
+    fn private_input_id(&mut self, id: TensorResourceId) -> TensorResourceId {
+        match (&self.resource_namespace, &mut self.private_input_resources) {
+            (Some(namespace), Some(resources)) => {
+                let id = TensorResourceId::new(format!("{namespace}.fresh.{id}"));
+                resources.push(id.clone());
+                id
+            }
+            _ => id,
+        }
+    }
+
+    fn release_private_inputs(&mut self) -> Result<(), InferenceApiError> {
+        let mut failure = None;
+        if let Some(resources) = &mut self.private_input_resources {
+            for id in resources.drain(..) {
+                if let Err(error) = self.provider.release_tensor(&id) {
+                    failure.get_or_insert_with(|| InferenceApiError::ProviderTensorReleaseFailed {
+                        reason: format!("could not release private input '{id}': {error}"),
+                    });
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     /// The resource a node output edge is written under.
     pub(super) fn edge_resource(&self, edge: &str) -> TensorResourceId {
         match &self.resource_namespace {
@@ -1006,6 +1602,7 @@ pub(super) fn resolve_output_target(
 ) -> Result<(TensorResourceId, TensorDescriptor), InferenceApiError> {
     match output_target {
         Some((id, placement, owner)) => {
+            super::decode_program::note_admission(&id, &placement, &owner);
             ctx.runtime
                 .memory_mut()
                 .admit_kernel_output(
@@ -1252,13 +1849,41 @@ pub(super) fn dispatch_runtime_internal_operator<const N: usize>(
     output: (TensorResourceId, TensorDescriptor),
     attributes: BTreeMap<String, OperatorAttributeValue>,
 ) -> Result<NodeValue, InferenceApiError> {
+    let result = dispatch_runtime_internal_operator_inner(
+        ctx,
+        operation_id,
+        real_node,
+        operator,
+        inputs,
+        output,
+        attributes,
+    );
+    let cleanup = ctx.release_private_inputs();
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_runtime_internal_operator_inner<const N: usize>(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    real_node: &ExecutionNodeId,
+    operator: OperatorId,
+    inputs: [(&str, NodeValue); N],
+    output: (TensorResourceId, TensorDescriptor),
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+) -> Result<NodeValue, InferenceApiError> {
     let (output_id, output_descriptor) = output;
     let affinity = resolved_resource_affinity(
+        ctx.runtime,
         ctx.prepared_plan.as_deref(),
         real_node,
         ctx.runtime.context().id(),
     );
-    let memory_class = resolved_kernel_memory_class(ctx.prepared_plan.as_deref(), real_node);
+    let memory_class =
+        resolved_kernel_memory_class(ctx.runtime, ctx.prepared_plan.as_deref(), real_node);
     let output_resource =
         TensorResourceDescriptor::new(output_id.clone(), output_descriptor, affinity.clone());
     let mut selection_request = KernelSelectionRequest::new(
@@ -1267,12 +1892,17 @@ pub(super) fn dispatch_runtime_internal_operator<const N: usize>(
         affinity.clone(),
     )
     .with_output(KernelResource::new(output_resource.clone(), memory_class));
-    for (name, value) in inputs {
+    let mut fresh_inputs = Vec::new();
+    for (input_index, (name, value)) in inputs.into_iter().enumerate() {
         let input = node_input_resource(operation_id, name, value);
         let resource = match input {
             NodeInputResource::Fresh(id, descriptor, tensor) => {
+                let id = ctx.private_input_id(id);
                 let resource =
                     TensorResourceDescriptor::new(id.clone(), descriptor, affinity.clone());
+                if super::decode_program::is_recording() {
+                    fresh_inputs.push((input_index, id.clone(), tensor.clone()));
+                }
                 ctx.provider.write_tensor(id, tensor).map_err(|error| {
                     InferenceApiError::ProviderTensorWriteFailed {
                         reason: error.to_string(),
@@ -1380,6 +2010,15 @@ pub(super) fn dispatch_runtime_internal_operator<const N: usize>(
             ),
         });
     }
+    if super::decode_program::is_recording() {
+        super::decode_program::note_submission(
+            operation_id,
+            advertisement.implemented_operator.name(),
+            &plan.invocation,
+            None,
+            fresh_inputs,
+        );
+    }
     let value = ctx
         .provider
         .read_tensor_value(&output_resource.id)
@@ -1458,6 +2097,7 @@ pub(super) fn dispatch_qwen_split(
     operation_id: &str,
     input: NodeValue,
     output_targets: [Option<OutputTarget>; 2],
+    attributes: BTreeMap<String, OperatorAttributeValue>,
 ) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
     let (rows, cols) = input.rows_cols()?;
     if cols % 2 != 0 || cols == 0 {
@@ -1503,7 +2143,8 @@ pub(super) fn dispatch_qwen_split(
         dispatch_operator_id("split", OperatorFamily::Tensor),
         vec![node_input_resource(operation_id, "input", input)],
         vec![left_output, right_output],
-        BTreeMap::new(),
+        // `head_count` splits each head's block (`split-per-head`).
+        attributes,
     );
     if result.is_err() {
         if left_pre_admitted {
@@ -1515,6 +2156,343 @@ pub(super) fn dispatch_qwen_split(
                 ctx.runtime.memory_mut(),
                 &right_output_id,
             );
+        }
+    }
+    result
+}
+
+/// Admit all three pure mixer outputs before submission and release every
+/// admitted resource if admission or execution fails.
+pub(super) fn dispatch_three_output_mixer(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    operator: OperatorId,
+    inputs: Vec<NodeValue>,
+    targets: [OutputTarget; 3],
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    let descriptors =
+        [0, 1, 2].map(|index| f32_tensor_descriptor_from_shape(inputs[index].shape()));
+    let resources: Vec<_> = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| node_input_resource(operation_id, &format!("input{index}"), value))
+        .collect();
+    for (index, target) in targets.iter().enumerate() {
+        let aliases_input = resources.iter().any(|resource| match resource {
+            NodeInputResource::Fresh(id, ..) | NodeInputResource::Resident(id, ..) => {
+                id == &target.0
+            }
+        });
+        if aliases_input || targets[..index].iter().any(|other| other.0 == target.0) {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: format!(
+                    "graph node '{operation_id}' aliases a mixer output with an input or another output"
+                ),
+            });
+        }
+    }
+    let mut outputs = Vec::with_capacity(3);
+    for (index, (target, descriptor)) in targets.into_iter().zip(descriptors).enumerate() {
+        match resolve_output_target(
+            ctx,
+            &format!("{operation_id}.output{index}"),
+            descriptor,
+            Some(target),
+        ) {
+            Ok(output) => outputs.push(output),
+            Err(error) => {
+                for (id, _) in &outputs {
+                    rollback_pre_admitted_output(&*ctx.provider, ctx.runtime.memory_mut(), id);
+                }
+                return Err(error);
+            }
+        }
+    }
+    let admitted: Vec<_> = outputs.iter().map(|(id, _)| id.clone()).collect();
+    let result = dispatch_reference_cpu_operator_multi(
+        ctx,
+        operation_id,
+        operator,
+        resources,
+        outputs,
+        attributes,
+    );
+    if result.is_err() {
+        for id in &admitted {
+            rollback_pre_admitted_output(&*ctx.provider, ctx.runtime.memory_mut(), id);
+        }
+    }
+    result
+}
+
+/// Admit every output of a pure operator whose output shapes are known up
+/// front (`support-qwen38-flash-next` lot 3), submit it, and release every
+/// admitted resource if admission or execution fails.
+pub(super) fn dispatch_pure_operator_outputs(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    operator: OperatorId,
+    inputs: Vec<NodeValue>,
+    targets: Vec<OutputTarget>,
+    shapes: &[Vec<u64>],
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    if targets.len() != shapes.len() {
+        return Err(InferenceApiError::GraphPlanningFailed {
+            reason: format!("graph node '{operation_id}' has mismatched output targets"),
+        });
+    }
+    let resources: Vec<_> = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| node_input_resource(operation_id, &format!("input{index}"), value))
+        .collect();
+    for (index, target) in targets.iter().enumerate() {
+        let aliases_input = resources.iter().any(|resource| match resource {
+            NodeInputResource::Fresh(id, ..) | NodeInputResource::Resident(id, ..) => {
+                id == &target.0
+            }
+        });
+        if aliases_input || targets[..index].iter().any(|other| other.0 == target.0) {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: format!(
+                    "graph node '{operation_id}' aliases an output with an input or another output"
+                ),
+            });
+        }
+    }
+    let mut outputs = Vec::with_capacity(targets.len());
+    for (index, (target, shape)) in targets.into_iter().zip(shapes).enumerate() {
+        match resolve_output_target(
+            ctx,
+            &format!("{operation_id}.output{index}"),
+            f32_tensor_descriptor_from_shape(shape),
+            Some(target),
+        ) {
+            Ok(output) => outputs.push(output),
+            Err(error) => {
+                for (id, _) in &outputs {
+                    rollback_pre_admitted_output(&*ctx.provider, ctx.runtime.memory_mut(), id);
+                }
+                return Err(error);
+            }
+        }
+    }
+    let admitted: Vec<_> = outputs.iter().map(|(id, _)| id.clone()).collect();
+    let result = dispatch_reference_cpu_operator_multi(
+        ctx,
+        operation_id,
+        operator,
+        resources,
+        outputs,
+        attributes,
+    );
+    if result.is_err() {
+        for id in &admitted {
+            rollback_pre_admitted_output(&*ctx.provider, ctx.runtime.memory_mut(), id);
+        }
+    }
+    result
+}
+
+/// Admit all outputs of the pure Mamba-3 recurrence atomically and roll back
+/// each admission if a later allocation or the Kernel submission fails.
+pub(super) fn dispatch_mamba3_mimo(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    inputs: Vec<NodeValue>,
+    targets: [OutputTarget; 5],
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    let descriptors =
+        [2, 8, 9, 10, 11].map(|index| f32_tensor_descriptor_from_shape(inputs[index].shape()));
+    dispatch_five_output(
+        ctx,
+        operation_id,
+        dispatch_operator_id("mamba3-mimo", OperatorFamily::LinearAlgebra),
+        inputs,
+        targets,
+        attributes,
+        descriptors,
+    )
+}
+
+/// Dispatch the projected mixer, whose first output flattens heads and channels.
+pub(super) fn dispatch_mamba3_mixer(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    inputs: Vec<NodeValue>,
+    targets: [OutputTarget; 5],
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+    output_shape: [u64; 2],
+) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    let descriptors = [
+        f32_tensor_descriptor_from_shape(&output_shape),
+        f32_tensor_descriptor_from_shape(inputs[1].shape()),
+        f32_tensor_descriptor_from_shape(inputs[2].shape()),
+        f32_tensor_descriptor_from_shape(inputs[3].shape()),
+        f32_tensor_descriptor_from_shape(inputs[4].shape()),
+    ];
+    dispatch_five_output(
+        ctx,
+        operation_id,
+        dispatch_operator_id("mamba3-mixer", OperatorFamily::LinearAlgebra),
+        inputs,
+        targets,
+        attributes,
+        descriptors,
+    )
+}
+
+/// Dispatch projected attention with distinct raw state and growing histories.
+pub(super) fn dispatch_projected_differential_attention(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    operator_name: &str,
+    inputs: Vec<NodeValue>,
+    targets: [OutputTarget; 5],
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+    shapes: ([u64; 3], [u64; 3]),
+) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    let (output_shape, history_shape) = shapes;
+    let descriptors = [
+        f32_tensor_descriptor_from_shape(&output_shape),
+        f32_tensor_descriptor_from_shape(inputs[1].shape()),
+        f32_tensor_descriptor_from_shape(inputs[2].shape()),
+        f32_tensor_descriptor_from_shape(&history_shape),
+        f32_tensor_descriptor_from_shape(&history_shape),
+    ];
+    dispatch_five_output(
+        ctx,
+        operation_id,
+        dispatch_operator_id(operator_name, OperatorFamily::Attention),
+        inputs,
+        targets,
+        attributes,
+        descriptors,
+    )
+}
+
+fn dispatch_five_output(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    operator: OperatorId,
+    inputs: Vec<NodeValue>,
+    targets: [OutputTarget; 5],
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+    descriptors: [TensorDescriptor; 5],
+) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    let resources: Vec<_> = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| node_input_resource(operation_id, &format!("input{index}"), value))
+        .collect();
+    for (index, target) in targets.iter().enumerate() {
+        let aliases_input = resources.iter().any(|resource| match resource {
+            NodeInputResource::Fresh(id, ..) | NodeInputResource::Resident(id, ..) => {
+                id == &target.0
+            }
+        });
+        if aliases_input || targets[..index].iter().any(|other| other.0 == target.0) {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: format!(
+                    "graph node '{operation_id}' aliases a multi-output value with an input or another output"
+                ),
+            });
+        }
+    }
+    let mut outputs = Vec::with_capacity(5);
+    for (index, (target, descriptor)) in targets.into_iter().zip(descriptors).enumerate() {
+        match resolve_output_target(
+            ctx,
+            &format!("{operation_id}.output{index}"),
+            descriptor,
+            Some(target),
+        ) {
+            Ok(output) => outputs.push(output),
+            Err(error) => {
+                for (id, _) in &outputs {
+                    rollback_pre_admitted_output(&*ctx.provider, ctx.runtime.memory_mut(), id);
+                }
+                return Err(error);
+            }
+        }
+    }
+    let admitted: Vec<_> = outputs.iter().map(|(id, _)| id.clone()).collect();
+    let result = dispatch_reference_cpu_operator_multi(
+        ctx,
+        operation_id,
+        operator,
+        resources,
+        outputs,
+        attributes,
+    );
+    if result.is_err() {
+        for id in &admitted {
+            rollback_pre_admitted_output(&*ctx.provider, ctx.runtime.memory_mut(), id);
+        }
+    }
+    result
+}
+
+/// Admit both pure token-shift outputs together and discard them on failure.
+pub(super) fn dispatch_token_shift(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    inputs: Vec<NodeValue>,
+    targets: [OutputTarget; 2],
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+) -> Result<(KernelDispatchResult, Vec<NodeValue>), InferenceApiError> {
+    let descriptors = [0, 3].map(|index| f32_tensor_descriptor_from_shape(inputs[index].shape()));
+    let resources: Vec<_> = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| node_input_resource(operation_id, &format!("input{index}"), value))
+        .collect();
+    for (index, target) in targets.iter().enumerate() {
+        let aliases_input = resources.iter().any(|resource| match resource {
+            NodeInputResource::Fresh(id, ..) | NodeInputResource::Resident(id, ..) => {
+                id == &target.0
+            }
+        });
+        if aliases_input || targets[..index].iter().any(|other| other.0 == target.0) {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: format!(
+                    "graph node '{operation_id}' aliases a token-shift output with an input or another output"
+                ),
+            });
+        }
+    }
+    let mut outputs = Vec::with_capacity(2);
+    for (index, (target, descriptor)) in targets.into_iter().zip(descriptors).enumerate() {
+        match resolve_output_target(
+            ctx,
+            &format!("{operation_id}.output{index}"),
+            descriptor,
+            Some(target),
+        ) {
+            Ok(output) => outputs.push(output),
+            Err(error) => {
+                for (id, _) in &outputs {
+                    rollback_pre_admitted_output(&*ctx.provider, ctx.runtime.memory_mut(), id);
+                }
+                return Err(error);
+            }
+        }
+    }
+    let admitted: Vec<_> = outputs.iter().map(|(id, _)| id.clone()).collect();
+    let result = dispatch_reference_cpu_operator_multi(
+        ctx,
+        operation_id,
+        dispatch_operator_id("token-shift", OperatorFamily::Tensor),
+        resources,
+        outputs,
+        attributes,
+    );
+    if result.is_err() {
+        for id in &admitted {
+            rollback_pre_admitted_output(&*ctx.provider, ctx.runtime.memory_mut(), id);
         }
     }
     result
@@ -1539,20 +2517,58 @@ pub(super) fn dispatch_qwen_rmsnorm(
     epsilon: f32,
     output_target: Option<OutputTarget>,
 ) -> Result<(KernelDispatchResult, NodeValue), InferenceApiError> {
+    dispatch_rmsnorm_node(
+        ctx,
+        operation_id,
+        input,
+        Some(weight),
+        epsilon,
+        &BTreeMap::new(),
+        output_target,
+    )
+}
+
+/// The `rmsnorm` node attributes forwarded to the Kernel when the graph sets
+/// them (`dispatch-layered-model-forms`): per-head normalization, a
+/// scale-less RMSNorm and a zero-centered weight (`support-qwen38-flash-next`).
+const RMSNORM_NODE_ATTRIBUTES: [&str; 4] = [
+    "head_count",
+    "head_dimension",
+    "with_scale",
+    "weight_offset",
+];
+
+/// [`dispatch_qwen_rmsnorm`] for a graph node: no weight for a scale-less
+/// RMSNorm, and the node's per-head attributes.
+pub(super) fn dispatch_rmsnorm_node(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    input: NodeValue,
+    weight: Option<NodeValue>,
+    epsilon: f32,
+    node_attributes: &BTreeMap<String, OperatorAttributeValue>,
+    output_target: Option<OutputTarget>,
+) -> Result<(KernelDispatchResult, NodeValue), InferenceApiError> {
     let mut attributes = BTreeMap::new();
     attributes.insert(
         "epsilon".into(),
         OperatorAttributeValue::Float(epsilon as f64),
     );
+    for name in RMSNORM_NODE_ATTRIBUTES {
+        if let Some(value) = node_attributes.get(name) {
+            attributes.insert(name.into(), value.clone());
+        }
+    }
     let output_descriptor = f32_tensor_descriptor_from_shape(input.shape());
+    let mut resources = vec![node_input_resource(operation_id, "input", input)];
+    if let Some(weight) = weight {
+        resources.push(node_input_resource(operation_id, "weight", weight));
+    }
     dispatch_reference_cpu_operator_pre_admitted(
         ctx,
         operation_id,
         dispatch_operator_id("rmsnorm", OperatorFamily::Normalization),
-        vec![
-            node_input_resource(operation_id, "input", input),
-            node_input_resource(operation_id, "weight", weight),
-        ],
+        resources,
         output_descriptor,
         output_target,
         attributes,
@@ -1579,7 +2595,44 @@ pub(super) fn dispatch_qwen_rope(
     position_offset: u64,
     output_target: Option<OutputTarget>,
 ) -> Result<(KernelDispatchResult, NodeValue), InferenceApiError> {
+    dispatch_rope_node(
+        ctx,
+        operation_id,
+        input,
+        head_count,
+        rope_config,
+        pairing,
+        frequency_scaling,
+        None,
+        None,
+        position_offset,
+        output_target,
+    )
+}
+
+/// [`dispatch_qwen_rope`] for a graph node, with its partial rotation
+/// (`dispatch-layered-model-forms`): only the first
+/// `floor(factor * dimension / 2)` pairs rotate.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_rope_node(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    input: NodeValue,
+    head_count: u64,
+    rope_config: &FirstNativeRopeConfig,
+    pairing: RopePairing,
+    frequency_scaling: Option<&crate::operator::RopeBandedFrequencyScaling>,
+    yarn: Option<&crate::operator::RopeYarnFrequencyScaling>,
+    partial_rotary_factor: Option<f64>,
+    position_offset: u64,
+    output_target: Option<OutputTarget>,
+) -> Result<(KernelDispatchResult, NodeValue), InferenceApiError> {
     let mut attributes = BTreeMap::new();
+    // YaRN (`express-latent-attention-forms`): the graph executor already
+    // refused a Provider whose `rope` Kernels do not all declare it.
+    if let Some(yarn) = yarn {
+        yarn.insert_attributes(&mut attributes);
+    }
     attributes.insert(
         "rotation_pairing".into(),
         OperatorAttributeValue::String(pairing.as_attribute().into()),
@@ -1608,6 +2661,12 @@ pub(super) fn dispatch_qwen_rope(
         "head_count".into(),
         OperatorAttributeValue::Integer(head_count as i64),
     );
+    if let Some(factor) = partial_rotary_factor {
+        attributes.insert(
+            "partial_rotary_factor".into(),
+            OperatorAttributeValue::Float(factor),
+        );
+    }
     if let Some(scaling) = frequency_scaling {
         // A Kernel that ignored these attributes would rotate with unscaled
         // frequencies and silently degrade every token: refuse a Provider
@@ -1641,6 +2700,56 @@ pub(super) fn dispatch_qwen_rope(
     )
 }
 
+/// The `attention` node attributes forwarded to the Kernel when the graph
+/// sets them (`per-layer-kv-geometry`): a layer's own head geometry, its
+/// sliding window and its score scale. Absent geometry falls back to the
+/// architecture's.
+/// The inputs an attention node carries after q, k and v.
+pub(super) enum AttentionExtraInputs {
+    None,
+    /// The key and value projections of latent K and V
+    /// (`latent_kv_width`, `chunk-latent-prefills`).
+    LatentWeights([NodeValue; 2]),
+    /// The key positions each query reads (`token_selection`,
+    /// `support-qwen38-flash-next`).
+    Selection(NodeValue),
+}
+
+const ATTENTION_NODE_ATTRIBUTES: [&str; 9] = [
+    "head_count",
+    "kv_head_count",
+    "head_dimension",
+    "window_size",
+    "scale",
+    // `express-latent-attention-forms`: V rows and the output narrower or
+    // wider than Q/K rows.
+    "value_head_dimension",
+    // `cache-latent-attention-history`: V heads wider than the value.
+    "value_head_stride",
+    // `chunk-latent-prefills`: latent K and V, expanded by two more inputs.
+    "latent_kv_width",
+    // `support-qwen38-flash-next`: the keys each query reads, a fourth input.
+    "token_selection",
+];
+
+/// Default attention dimensions when a graph node does not override them.
+#[derive(Clone, Copy)]
+pub(super) struct AttentionGeometry {
+    pub(super) heads: u64,
+    pub(super) kv_heads: u64,
+    pub(super) head_dimension: u64,
+}
+
+impl From<&ModelComponentArchitectureMetadata> for AttentionGeometry {
+    fn from(architecture: &ModelComponentArchitectureMetadata) -> Self {
+        Self {
+            heads: architecture.attention_head_count,
+            kv_heads: architecture.kv_head_count,
+            head_dimension: architecture.head_dimension,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_qwen_attention(
     ctx: &mut FirstNativeDispatchContext<'_>,
@@ -1649,6 +2758,33 @@ pub(super) fn dispatch_qwen_attention(
     k: NodeValue,
     v: NodeValue,
     architecture: &ModelComponentArchitectureMetadata,
+    node_attributes: &BTreeMap<String, OperatorAttributeValue>,
+    output_target: Option<OutputTarget>,
+    key_count: Option<u64>,
+) -> Result<(KernelDispatchResult, NodeValue), InferenceApiError> {
+    dispatch_attention_with_latent_weights(
+        ctx,
+        operation_id,
+        [q, k, v],
+        AttentionExtraInputs::None,
+        &AttentionGeometry::from(architecture),
+        node_attributes,
+        output_target,
+        key_count,
+    )
+}
+
+/// [`dispatch_qwen_attention`], with the key and value projections of an
+/// attention over latent K and V (`latent_kv_width`,
+/// `chunk-latent-prefills`) as its fourth and fifth inputs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_attention_with_latent_weights(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    [q, k, v]: [NodeValue; 3],
+    extra_inputs: AttentionExtraInputs,
+    architecture: &AttentionGeometry,
+    node_attributes: &BTreeMap<String, OperatorAttributeValue>,
     output_target: Option<OutputTarget>,
     key_count: Option<u64>,
 ) -> Result<(KernelDispatchResult, NodeValue), InferenceApiError> {
@@ -1664,11 +2800,11 @@ pub(super) fn dispatch_qwen_attention(
     }
     attributes.insert(
         "head_count".into(),
-        OperatorAttributeValue::Integer(architecture.attention_head_count as i64),
+        OperatorAttributeValue::Integer(architecture.heads as i64),
     );
     attributes.insert(
         "kv_head_count".into(),
-        OperatorAttributeValue::Integer(architecture.kv_head_count as i64),
+        OperatorAttributeValue::Integer(architecture.kv_heads as i64),
     );
     attributes.insert(
         "head_dimension".into(),
@@ -1678,17 +2814,101 @@ pub(super) fn dispatch_qwen_attention(
         "attention_mask_kind".into(),
         OperatorAttributeValue::String("causal".into()),
     );
-    let output_descriptor = f32_tensor_descriptor_from_shape(q.shape());
+    for name in ATTENTION_NODE_ATTRIBUTES {
+        if let Some(value) = node_attributes.get(name) {
+            attributes.insert(name.into(), value.clone());
+        }
+    }
+    // One output row per query, `head_count * value_head_dimension` wide:
+    // Q's own width unless V's head width differs.
+    let mut output_shape = q.shape().to_vec();
+    if let (
+        Some(OperatorAttributeValue::Integer(heads)),
+        Some(OperatorAttributeValue::Integer(value_width)),
+        Some(last),
+    ) = (
+        attributes.get("head_count"),
+        attributes.get("value_head_dimension"),
+        output_shape.last_mut(),
+    ) {
+        *last = (*heads as u64).saturating_mul(*value_width as u64);
+    }
+    let output_descriptor = f32_tensor_descriptor_from_shape(&output_shape);
+    let mut resources = vec![
+        node_input_resource(operation_id, "q", q),
+        node_input_resource(operation_id, "k", k),
+        node_input_resource(operation_id, "v", v),
+    ];
+    match extra_inputs {
+        AttentionExtraInputs::None => {}
+        AttentionExtraInputs::LatentWeights([w_k, w_v]) => {
+            resources.push(node_input_resource(operation_id, "w_k", w_k));
+            resources.push(node_input_resource(operation_id, "w_v", w_v));
+        }
+        AttentionExtraInputs::Selection(selection) => {
+            resources.push(node_input_resource(operation_id, "selection", selection));
+        }
+    }
     dispatch_reference_cpu_operator_pre_admitted(
         ctx,
         operation_id,
         dispatch_operator_id("attention", OperatorFamily::Attention),
-        vec![
-            node_input_resource(operation_id, "q", q),
-            node_input_resource(operation_id, "k", k),
-            node_input_resource(operation_id, "v", v),
-        ],
+        resources,
         output_descriptor,
+        output_target,
+        attributes,
+    )
+}
+
+/// Dispatches a graph's head-wise `concat` (`express-latent-attention-forms`):
+/// `[T, head_count * a]` and `[T, second_head_count * b]` joined head by head
+/// into `[T, head_count * (a + b)]`.
+pub(super) fn dispatch_concat_heads(
+    ctx: &mut FirstNativeDispatchContext<'_>,
+    operation_id: &str,
+    first: NodeValue,
+    second: NodeValue,
+    head_count: u64,
+    second_head_count: u64,
+    output_target: Option<OutputTarget>,
+) -> Result<(KernelDispatchResult, NodeValue), InferenceApiError> {
+    let planning = |reason: String| InferenceApiError::GraphPlanningFailed {
+        reason: format!("graph node '{operation_id}': {reason}"),
+    };
+    let (&[rows, first_width], &[_, second_width]) = (first.shape(), second.shape()) else {
+        return Err(planning(
+            "concat across heads takes two-dimensional inputs".into(),
+        ));
+    };
+    let (a, b) = crate::operator::concat_heads_widths(
+        first_width,
+        second_width,
+        head_count,
+        second_head_count,
+    )
+    .map_err(planning)?;
+    let mut attributes = BTreeMap::new();
+    attributes.insert(
+        "axis".into(),
+        OperatorAttributeValue::String("heads".into()),
+    );
+    attributes.insert(
+        "head_count".into(),
+        OperatorAttributeValue::Integer(head_count as i64),
+    );
+    attributes.insert(
+        "second_head_count".into(),
+        OperatorAttributeValue::Integer(second_head_count as i64),
+    );
+    dispatch_reference_cpu_operator_pre_admitted(
+        ctx,
+        operation_id,
+        dispatch_operator_id("concat", OperatorFamily::Tensor),
+        vec![
+            node_input_resource(operation_id, "first", first),
+            node_input_resource(operation_id, "second", second),
+        ],
+        f32_tensor_descriptor_from_shape(&[rows, head_count * (a + b)]),
         output_target,
         attributes,
     )

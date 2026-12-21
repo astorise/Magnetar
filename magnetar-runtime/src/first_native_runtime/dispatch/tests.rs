@@ -5,6 +5,208 @@
 use super::super::tests::*;
 use super::*;
 use crate::ExecutionGraphSemanticFingerprint;
+use crate::device::{DeviceDescriptor, DeviceMetadata, DeviceType};
+
+#[test]
+fn row_projection_dispatches_bounded_tiles_and_preserves_logits_order() {
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct Mapping {
+        bytes: Vec<u8>,
+        reads: Mutex<Vec<(u64, usize)>>,
+        fail_at: Mutex<Option<u64>>,
+    }
+    impl crate::MappedPayload for Mapping {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn read_at(
+            &self,
+            offset: u64,
+            out: &mut [u8],
+        ) -> Result<(), crate::ProductionIngestionError> {
+            if *self.fail_at.lock().unwrap() == Some(offset) {
+                return Err(crate::ProductionIngestionError::PayloadOutOfBounds {
+                    identity: "head".into(),
+                });
+            }
+            let start = usize::try_from(offset).unwrap();
+            let data = self.bytes.get(start..start + out.len()).ok_or_else(|| {
+                crate::ProductionIngestionError::PayloadOutOfBounds {
+                    identity: "head".into(),
+                }
+            })?;
+            out.copy_from_slice(data);
+            self.reads.lock().unwrap().push((offset, out.len()));
+            Ok(())
+        }
+        fn prefetch(&self, _: &[(u64, u64)]) {}
+    }
+
+    // More than one tile, with distinct rows and a short final tile.
+    let bytes = (0..67)
+        .flat_map(|row| [row as f32, 1.0, -1.0])
+        .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+        .collect();
+    let mapping = Arc::new(Mapping {
+        bytes,
+        reads: Mutex::new(Vec::new()),
+        fail_at: Mutex::new(None),
+    });
+    let table = crate::RowTable::new(mapping.clone(), 67, 3, crate::RowTableDType::Bf16).unwrap();
+    let provider = Arc::new(ReferenceCpuProvider::new());
+    let executor = provider.executor();
+    let mut runtime = Runtime::builder()
+        .register_provider(provider)
+        .build()
+        .unwrap();
+    super::super::fixture::register_reference_cpu_prepared_kernels(&mut runtime);
+    let initial_bytes = crate::tests::active_allocation_bytes(&runtime);
+    let hidden = HostTensor::new([1, 3], vec![1.0, 2.0, -1.0]).unwrap();
+    let result = project_row_table_reference_cpu(&mut runtime, &hidden, &table).unwrap();
+    assert_eq!(result.logits.shape, [1, 67]);
+    assert_eq!(
+        result.logits.data,
+        (0..67).map(|row| row as f32 + 3.0).collect::<Vec<_>>()
+    );
+    assert_eq!(result.dispatches.len(), 2);
+    assert!(!executor.observations().is_empty());
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
+    assert!(
+        result
+            .dispatches
+            .iter()
+            .all(|dispatch| dispatch.status == KernelResultStatus::Succeeded)
+    );
+    assert_eq!(
+        *mapping.reads.lock().unwrap(),
+        (0_u64..67)
+            .map(|row| (row * 6, 6_usize))
+            .collect::<Vec<_>>()
+    );
+
+    mapping.reads.lock().unwrap().clear();
+    let range =
+        project_row_table_range_reference_cpu(&mut runtime, &hidden, &table, 2..67).unwrap();
+    assert_eq!(range.logits.shape, [1, 65]);
+    assert_eq!(range.logits.data, result.logits.data[2..]);
+    assert_eq!(range.dispatches.len(), 2);
+    assert_eq!(
+        *mapping.reads.lock().unwrap(),
+        (2_u64..67)
+            .map(|row| (row * 6, 6_usize))
+            .collect::<Vec<_>>()
+    );
+    for invalid_range in [0..0, 68..69, 66..68, std::ops::Range { start: 3, end: 2 }] {
+        assert!(
+            project_row_table_range_reference_cpu(&mut runtime, &hidden, &table, invalid_range)
+                .is_err()
+        );
+    }
+
+    // Invalid geometry fails without reading another row.
+    let invalid = HostTensor::new([1, 2], vec![1.0, 2.0]).unwrap();
+    assert!(project_row_table_reference_cpu(&mut runtime, &invalid, &table).is_err());
+    assert_eq!(mapping.reads.lock().unwrap().len(), 65);
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
+
+    // A later read failure must not retain resources from an earlier tile.
+    *mapping.fail_at.lock().unwrap() = Some(64 * 6);
+    assert!(project_row_table_reference_cpu(&mut runtime, &hidden, &table).is_err());
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
+    *mapping.fail_at.lock().unwrap() = None;
+
+    // Prefill projects each activation independently, even across a tile boundary.
+    mapping.reads.lock().unwrap().clear();
+    let prefill = HostTensor::new([2, 3], vec![1.0, 2.0, -1.0, 2.0, 0.0, 1.0]).unwrap();
+    let projected =
+        project_row_table_range_reference_cpu(&mut runtime, &prefill, &table, 2..67).unwrap();
+    assert_eq!(projected.logits.shape, [2, 65]);
+    let expected = (2..67)
+        .map(|row| row as f32 + 3.0)
+        .chain((2..67).map(|row| 2.0 * row as f32 - 1.0))
+        .collect::<Vec<_>>();
+    assert_eq!(projected.logits.data, expected);
+    assert_eq!(projected.dispatches.len(), 2);
+    assert_eq!(mapping.reads.lock().unwrap().len(), 65);
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
+
+    // Streaming returns the actual per-dispatch values without a full logits buffer.
+    mapping.reads.lock().unwrap().clear();
+    let mut tiles = Vec::new();
+    project_row_table_tiles_reference_cpu(
+        &mut runtime,
+        &prefill,
+        &table,
+        2..67,
+        |range, values, dispatch| {
+            assert_eq!(dispatch.status, KernelResultStatus::Succeeded);
+            tiles.push((range, values.clone()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[0].0, 2..66);
+    assert_eq!(tiles[1].0, 66..67);
+    assert_eq!(tiles[0].1.shape, [2, 64]);
+    assert_eq!(tiles[1].1.shape, [2, 1]);
+    assert_eq!(&tiles[0].1.data[..64], &expected[..64]);
+    assert_eq!(&tiles[0].1.data[64..], &expected[65..129]);
+    assert_eq!(tiles[1].1.data, [expected[64], expected[129]]);
+
+    // A consumer failure stops further reads after the first released tile.
+    mapping.reads.lock().unwrap().clear();
+    let error =
+        project_row_table_tiles_reference_cpu(&mut runtime, &prefill, &table, 2..67, |_, _, _| {
+            Err(InferenceApiError::GenerationFailed {
+                reason: "consumer stopped".into(),
+            })
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, InferenceApiError::GenerationFailed { reason } if reason == "consumer stopped")
+    );
+    assert_eq!(mapping.reads.lock().unwrap().len(), 64);
+    assert_eq!(executor.stored_tensor_count(), 0);
+    assert_eq!(executor.tracked_allocations().len(), 0);
+    assert_eq!(
+        crate::tests::active_allocation_bytes(&runtime),
+        initial_bytes
+    );
+
+    // The activation copy must also fit the temporary-element bound.
+    mapping.reads.lock().unwrap().clear();
+    let oversized = HostTensor::new([349_526, 3], vec![0.0; 349_526 * 3]).unwrap();
+    assert!(project_row_table_reference_cpu(&mut runtime, &oversized, &table).is_err());
+    assert!(mapping.reads.lock().unwrap().is_empty());
+
+    let mut no_provider = Runtime::builder().build().unwrap();
+    mapping.reads.lock().unwrap().clear();
+    assert!(project_row_table_reference_cpu(&mut no_provider, &hidden, &table).is_err());
+    assert!(mapping.reads.lock().unwrap().is_empty());
+}
 
 #[test]
 fn e2e_generation_step_logits_are_produced_by_the_evidence_bearing_dispatch() {
@@ -83,6 +285,7 @@ fn dispatch_reference_cpu_operator_multi_binds_every_output() {
     let mut node_events = Vec::new();
     let mut dispatch_ctx = FirstNativeDispatchContext {
         resource_namespace: None,
+        private_input_resources: None,
         runtime: &mut runtime,
         provider,
         prepared_plan: None,
@@ -160,6 +363,7 @@ fn resident_input_passthrough_reuses_existing_resource_and_computes_correctly() 
     let mut node_events = Vec::new();
     let mut dispatch_ctx = FirstNativeDispatchContext {
         resource_namespace: None,
+        private_input_resources: None,
         runtime: &mut runtime,
         provider: provider.clone(),
         prepared_plan: None,
@@ -262,6 +466,7 @@ fn rmsnorm_accepts_a_resident_input_without_materializing_it_first() {
     let mut node_events = Vec::new();
     let mut dispatch_ctx = FirstNativeDispatchContext {
         resource_namespace: None,
+        private_input_resources: None,
         runtime: &mut runtime,
         provider: provider.clone(),
         prepared_plan: None,
@@ -361,8 +566,9 @@ fn resolved_resource_affinity_matches_a_non_reference_cpu_plan_binding() {
     .with_device(device.clone());
     plan.add_node_binding(binding).unwrap();
 
+    let runtime = Runtime::builder().build().unwrap();
     let context = ExecutionContextId::new(1);
-    let affinity = resolved_resource_affinity(Some(&plan), &node, context);
+    let affinity = resolved_resource_affinity(&runtime, Some(&plan), &node, context);
 
     assert_eq!(
         affinity.provider(),
@@ -372,15 +578,16 @@ fn resolved_resource_affinity_matches_a_non_reference_cpu_plan_binding() {
 }
 
 /// Companion to the above: no Prepared Plan, or a Plan with no binding for
-/// this node, must still fall back to the Reference CPU default -- every
-/// existing direct-dispatch/test caller without a Plan relies on this
-/// unchanged behavior.
+/// this node, must still fall back to the Reference CPU default when no
+/// host-capable provider is registered -- every existing direct-dispatch/test
+/// caller without a Plan relies on this unchanged behavior.
 #[test]
 fn resolved_resource_affinity_falls_back_to_reference_cpu_without_a_binding() {
+    let runtime = Runtime::builder().build().unwrap();
     let node = ExecutionNodeId::new("some.node");
     let context = ExecutionContextId::new(1);
 
-    let no_plan = resolved_resource_affinity(None, &node, context);
+    let no_plan = resolved_resource_affinity(&runtime, None, &node, context);
     assert_eq!(
         no_plan.provider(),
         Some(&ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME))
@@ -393,11 +600,107 @@ fn resolved_resource_affinity_falls_back_to_reference_cpu_without_a_binding() {
         PreparedExecutionPlanScope::for_phase(PreparedExecutionPhase::Prefill),
     )
     .unwrap();
-    let no_binding = resolved_resource_affinity(Some(&plan), &node, context);
+    let no_binding = resolved_resource_affinity(&runtime, Some(&plan), &node, context);
     assert_eq!(
         no_binding.provider(),
         Some(&ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME))
     );
+}
+
+#[test]
+fn default_host_provider_binding_resolves_custom_host_providers_without_reference_cpu() {
+    let node = ExecutionNodeId::new("some.node");
+    let context = ExecutionContextId::new(1);
+
+    // 1. Custom CPU provider registered under an arbitrary name is selected.
+    {
+        let custom_name = "acme:provider/fast-cpu";
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            custom_name,
+            Some((
+                DeviceId::new("fast-cpu:0"),
+                DeviceType::Cpu,
+                &[KernelMemoryClass::Host],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        assert_eq!(
+            default_host_provider_binding(&runtime),
+            ProviderBinding::new(custom_name)
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, None, &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(custom_name))
+        );
+        assert_eq!(
+            resolved_resource_affinity(&runtime, None, &node, context).provider(),
+            Some(&ProviderBinding::new(custom_name))
+        );
+    }
+
+    // 2. Device-less provider advertising exclusively host memory classes is selected.
+    {
+        let custom_name = "acme:provider/host-only";
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            custom_name,
+            None,
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        assert_eq!(
+            default_host_provider_binding(&runtime),
+            ProviderBinding::new(custom_name)
+        );
+    }
+
+    // 3. GPU-only runtime does not redirect implicit host fallback to the GPU provider.
+    {
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            "acme:provider/gpu",
+            Some((
+                DeviceId::new("gpu:0"),
+                DeviceType::Gpu,
+                &[KernelMemoryClass::Device],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Device],
+        );
+        assert_eq!(
+            default_host_provider_binding(&runtime),
+            ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
+        );
+    }
+
+    // 4. When both a custom CPU provider and Reference CPU are registered,
+    //    Reference CPU remains the default for backward compatibility.
+    {
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            "acme:provider/fast-cpu",
+            Some((
+                DeviceId::new("fast-cpu:0"),
+                DeviceType::Cpu,
+                &[KernelMemoryClass::Host],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        runtime
+            .register_provider(Arc::new(ReferenceCpuProvider::new()))
+            .unwrap();
+        assert_eq!(
+            default_host_provider_binding(&runtime),
+            ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
+        );
+    }
 }
 
 /// `make-first-native-cuda-hot-path-device-resident` task 1.6: a Resident
@@ -544,4 +847,275 @@ fn e2e_incremental_decode_rejects_missing_layer_kv() {
     let fixture = e2e_fixture().expect("fixture builds");
     check_incremental_decode_rejects_missing_layer_kv(&fixture)
         .expect("decode requires existing layer KV state");
+}
+
+fn plan_with_single_binding(
+    node: &ExecutionNodeId,
+    provider_name: &str,
+    kernel_name: &str,
+    device: Option<DeviceBinding>,
+) -> PreparedExecutionPlan {
+    let mut plan = PreparedExecutionPlan::new(
+        PreparedExecutionPlanId::new("capability-memory-plan").unwrap(),
+        PreparedExecutionPlanGeneration::new(1),
+        ExecutionGraphSemanticFingerprint::new("sha256:capability-memory").unwrap(),
+        PreparedExecutionPlanScope::for_phase(PreparedExecutionPhase::Prefill),
+    )
+    .unwrap();
+    let mut binding = PlanNodeBinding::new(
+        [node.clone()],
+        test_kernel_id(provider_name, kernel_name),
+        ProviderBinding::new(provider_name),
+    )
+    .unwrap();
+    if let Some(device) = device {
+        binding = binding.with_device(device);
+    }
+    plan.add_node_binding(binding).unwrap();
+    plan
+}
+
+fn register_custom_provider(
+    runtime: &mut Runtime,
+    provider_name: &str,
+    device: Option<(DeviceId, DeviceType, &[KernelMemoryClass])>,
+    kernel_name: Option<&str>,
+    kernel_memory_classes: &[KernelMemoryClass],
+) {
+    let mut provider = crate::tests::TestProvider::new(provider_name);
+    let mut device_binding = None;
+    if let Some((device_id, device_type, support)) = device {
+        let mut metadata =
+            DeviceMetadata::new(device_id.clone(), "custom", device_type, provider_name);
+        metadata
+            .memory_class_support
+            .extend(support.iter().copied());
+        provider
+            .devices
+            .push(Arc::new(DeviceDescriptor::new(metadata)));
+        device_binding = Some(DeviceBinding::new(device_id));
+    }
+    if let Some(kernel_name) = kernel_name {
+        let mut advertisement =
+            KernelAdvertisement::new(test_kernel_id(provider_name, kernel_name))
+                .with_memory_classes(kernel_memory_classes.iter().copied());
+        if let Some(binding) = device_binding {
+            advertisement = advertisement.with_devices([binding]);
+        }
+        provider.kernel_advertisements.push(advertisement);
+    }
+    runtime.register_provider(Arc::new(provider)).unwrap();
+}
+
+#[test]
+fn resolved_memory_class_and_placement_use_capabilities_not_provider_name() {
+    let node = ExecutionNodeId::new("op.matmul");
+
+    // 1. Custom host-memory provider with an arbitrary name advertising CPU + Host.
+    {
+        let provider_name = "magnetar:provider/custom-host";
+        let device_id = DeviceId::new("custom-host:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((
+                device_id.clone(),
+                DeviceType::Cpu,
+                &[KernelMemoryClass::Host],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        let plan = plan_with_single_binding(
+            &node,
+            provider_name,
+            "matmul",
+            Some(DeviceBinding::new(device_id)),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 2. Custom CPU provider with empty memory_class_support and no kernel classes.
+    {
+        let provider_name = "magnetar:provider/custom-cpu-minimal";
+        let device_id = DeviceId::new("custom-cpu:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((device_id.clone(), DeviceType::Cpu, &[])),
+            None,
+            &[],
+        );
+        let plan = plan_with_single_binding(
+            &node,
+            provider_name,
+            "matmul",
+            Some(DeviceBinding::new(device_id)),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 3. Custom host provider with no registered devices, only a Host kernel ad.
+    {
+        let provider_name = "magnetar:provider/custom-host-no-device";
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            None,
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        let plan = plan_with_single_binding(&node, provider_name, "matmul", None);
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 4. Unified-memory-only provider resolves to Unified and host-accessible opaque placement.
+    {
+        let provider_name = "magnetar:provider/custom-unified";
+        let device_id = DeviceId::new("custom-unified:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((
+                device_id.clone(),
+                DeviceType::Gpu,
+                &[KernelMemoryClass::Unified],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Unified],
+        );
+        let plan = plan_with_single_binding(
+            &node,
+            provider_name,
+            "matmul",
+            Some(DeviceBinding::new(device_id)),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Unified
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 5. Multi-class GPU provider ({Device, Unified}) stays device-resident.
+    {
+        let provider_name = "magnetar:provider/custom-metal-like";
+        let device_id = DeviceId::new("custom-metal:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((
+                device_id.clone(),
+                DeviceType::Gpu,
+                &[KernelMemoryClass::Device, KernelMemoryClass::Unified],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Device, KernelMemoryClass::Unified],
+        );
+        let device_binding = DeviceBinding::new(device_id);
+        let plan =
+            plan_with_single_binding(&node, provider_name, "matmul", Some(device_binding.clone()));
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Device
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::Device(device_binding)
+        );
+    }
+
+    // 6. Multi-class CPU provider ({Device, Host}) prefers Host.
+    {
+        let provider_name = "magnetar:provider/custom-openvino-like";
+        let device_id = DeviceId::new("custom-openvino:0");
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            provider_name,
+            Some((
+                device_id.clone(),
+                DeviceType::Cpu,
+                &[KernelMemoryClass::Device, KernelMemoryClass::Host],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Device, KernelMemoryClass::Host],
+        );
+        let plan = plan_with_single_binding(
+            &node,
+            provider_name,
+            "matmul",
+            Some(DeviceBinding::new(device_id)),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(provider_name))
+        );
+    }
+
+    // 7. Unregistered provider with a device binding preserves fail-safe Device default.
+    {
+        let runtime = Runtime::builder().build().unwrap();
+        let device_binding = DeviceBinding::new(DeviceId::new("cuda:0"));
+        let plan = plan_with_single_binding(
+            &node,
+            "magnetar:provider/unregistered-cuda",
+            "matmul",
+            Some(device_binding.clone()),
+        );
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, Some(&plan), &node),
+            KernelMemoryClass::Device
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, Some(&plan), &node),
+            MemoryPlacement::Device(device_binding)
+        );
+    }
+
+    // 8. Missing plan or missing node binding falls back to Host / Reference CPU.
+    {
+        let runtime = Runtime::builder().build().unwrap();
+        assert_eq!(
+            resolved_kernel_memory_class(&runtime, None, &node),
+            KernelMemoryClass::Host
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, None, &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME))
+        );
+    }
 }

@@ -35,7 +35,7 @@ Existing contracts to reuse:
 
 - `B01`: [`execute-native-half-precision`](../execute-native-half-precision/proposal.md).
 - `B06`: [`qualify-fusion-and-optimized-attention`](../qualify-fusion-and-optimized-attention/proposal.md).
-- `C01`: [`select-kernels-from-measured-context`](../select-kernels-from-measured-context/proposal.md).
+- `C01`: [`select-kernels-from-measured-context`](../select-kernels-from-measured-context/proposal.md), its `C01` item only. Its `C05` and `C09` items depend on this change, so the order is `C01`, then `C02` and `C03`, then `C05` and `C09`.
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 

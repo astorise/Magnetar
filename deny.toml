@@ -9,15 +9,13 @@
 # CI step.
 yanked = "deny"
 ignore = [
-    # RUSTSEC-2024-0436 (`paste`, unmaintained): pulled in transitively via
-    # `tokenizers` (`loaders/huggingface`'s real tokenizer.json backend --
-    # see #59, which wired `cargo deny` into the crates that reach this
-    # dependency for the first time and surfaced this). Not a vulnerability,
-    # a proc-macro crate whose author archived it; the advisory itself
-    # states "No safe upgrade is available" and this repository does not
-    # control `tokenizers`' own dependency choice. Revisit when `tokenizers`
-    # moves off it (or when the suggested `pastey` fork is viable).
-    "RUSTSEC-2024-0436",
+    # RUSTSEC-2025-0057 (`fxhash`, unmaintained): pulled in transitively via
+    # `tokenizers 1.0` (`tk-encode` -> `ptr_hash` -> `fxhash`, used by
+    # `loaders/huggingface` and `loaders/gguf`). Not a security vulnerability,
+    # an archived hashing crate with "No safe upgrade is available"; this
+    # repository does not control `tokenizers`/`ptr_hash`'s dependency choice.
+    # Revisit when `ptr_hash` migrates to `rustc-hash`.
+    "RUSTSEC-2025-0057",
 ]
 
 [bans]
@@ -25,7 +23,7 @@ ignore = [
 # versions of a shared type are live at once.
 multiple-versions = "warn"
 wildcards = "deny"
-# Workspace-internal path dependencies (e.g. magnetar-cli -> magnetar-runtime)
+# Workspace-internal path dependencies (e.g. magnetar-runtime -> magnetar-core)
 # have no meaningful external version to pin -- the path itself is the pin --
 # so they are exempt from the wildcard ban. Third-party deps still need one.
 allow-wildcard-paths = true
@@ -40,13 +38,27 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
     "ISC",
     "Unicode-3.0",
     "Zlib",
 ]
 confidence-threshold = 0.9
 
+# `colored` (MPL-2.0, weak file-level copyleft) is pulled in transitively by
+# `tokenizers 1.0` (`tk-encode` -> `ptr_hash` -> `colored`). Scope the
+# allowance to this single crate rather than opening MPL-2.0 workspace-wide.
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "colored"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Model Components depend on these first-party contracts at pinned commits.
+allow-git = [
+    "https://github.com/astorise/magnetar-component-api",
+    "https://github.com/astorise/magnetar-component-sdk",
+]

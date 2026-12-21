@@ -345,6 +345,9 @@ pub enum ModelDType {
     I64,
     F16,
     Bf16,
+    /// Finite-only E4M3 (PyTorch `float8_e4m3fn` / Safetensors
+    /// `F8_E4M3`), distinct from E5M2 and E4M3FNUZ.
+    F8E4M3Fn,
     F32,
     F64,
     /// GGUF `block_q2_K`: 256 values in 84 bytes (2-bit quants, sixteen
@@ -367,6 +370,10 @@ pub enum ModelDType {
     Iq3Xxs,
     /// GGUF `block_iq3_s`: 256 values in 110 bytes: an `f16` scale, 9-bit 4-value grid indices, explicit sign bytes, 4-bit scales per 32 values.
     Iq3S,
+    /// GGUF `block_iq1_m`: 256 values in 56 bytes: 11-bit grid indices (a byte plus three bits of `qh`), a sign bit per 8 values and two 3-bit scales per 32 values, under an `f16` scale spread over the scale words.
+    Iq1M,
+    /// Strata `block_q2_0` (GGML type 42): 64 values in 18 bytes: an `f16` scale and 2-bit codes, `value = scale * (code - 1)`.
+    Q2,
     /// GGUF `block_q3_K`: 256 values in 110 bytes (2-bit quants plus a
     /// high-bit mask, sixteen 6-bit sub-block scales, one `f16` scale).
     Q3K,
@@ -375,6 +382,9 @@ pub enum ModelDType {
     /// GGUF `block_q6_K`: 256 values in 210 bytes (6-bit quants, sixteen
     /// signed 8-bit sub-block scales, one `f16` scale).
     Q6K,
+    /// GGUF `block_q4_0`: 32 values in 18 bytes (an `f16` scale and 4-bit
+    /// quants, each value `d * (q - 8)`).
+    Q4,
     Q8,
 }
 
@@ -392,6 +402,7 @@ impl ModelDType {
             "i64" | "int64" | "sint64" => Some(Self::I64),
             "f16" | "fp16" | "float16" => Some(Self::F16),
             "bf16" | "bfloat16" => Some(Self::Bf16),
+            "f8_e4m3" | "float8_e4m3fn" | "f8_e4m3fn" => Some(Self::F8E4M3Fn),
             "f32" | "fp32" | "float32" => Some(Self::F32),
             "f64" | "fp64" | "float64" => Some(Self::F64),
             "q2_k" | "q2k" => Some(Self::Q2K),
@@ -403,15 +414,18 @@ impl ModelDType {
             "iq2_s" | "iq2s" => Some(Self::Iq2S),
             "iq3_xxs" | "iq3xxs" => Some(Self::Iq3Xxs),
             "iq3_s" | "iq3s" => Some(Self::Iq3S),
+            "iq1_m" | "iq1m" => Some(Self::Iq1M),
+            "q2" | "q2_0" => Some(Self::Q2),
             "q4_k" | "q4k" => Some(Self::Q4K),
             "q5_k" | "q5k" => Some(Self::Q5K),
             "q6_k" | "q6k" => Some(Self::Q6K),
+            "q4" | "q4_0" => Some(Self::Q4),
             "q8" | "q8_0" => Some(Self::Q8),
             _ => None,
         }
     }
 
-    pub const fn descriptor(self) -> DTypeDescriptor {
+    pub fn descriptor(self) -> DTypeDescriptor {
         match self {
             Self::Bool => DTypeDescriptor::portable(ComputeDType::Boolean),
             Self::U8 => DTypeDescriptor::portable(ComputeDType::UInt8),
@@ -424,6 +438,10 @@ impl ModelDType {
             Self::I64 => DTypeDescriptor::portable(ComputeDType::SInt64),
             Self::F16 => DTypeDescriptor::portable(ComputeDType::Float16),
             Self::Bf16 => DTypeDescriptor::portable(ComputeDType::BrainFloat16),
+            Self::F8E4M3Fn => DTypeDescriptor::ProviderSpecific {
+                id: "fp8-e4m3fn".into(),
+                size_bytes: 1,
+            },
             Self::F32 => DTypeDescriptor::portable(ComputeDType::Float32),
             Self::F64 => DTypeDescriptor::portable(ComputeDType::Float64),
             Self::Q2K
@@ -434,7 +452,9 @@ impl ModelDType {
             | Self::Iq2Xs
             | Self::Iq2S
             | Self::Iq3Xxs
-            | Self::Iq3S => DTypeDescriptor::ProviderSpecific {
+            | Self::Iq3S
+            | Self::Iq1M
+            | Self::Q2 => DTypeDescriptor::ProviderSpecific {
                 id: String::new(),
                 size_bytes: 1,
             },
@@ -450,7 +470,7 @@ impl ModelDType {
                 id: String::new(),
                 size_bytes: 1,
             },
-            Self::Q8 => DTypeDescriptor::ProviderSpecific {
+            Self::Q4 | Self::Q8 => DTypeDescriptor::ProviderSpecific {
                 id: String::new(),
                 size_bytes: 1,
             },
@@ -469,9 +489,17 @@ pub enum ModelQuantizationFormat {
     GgufIq2S,
     GgufIq3Xxs,
     GgufIq3S,
+    GgufIq1M,
+    /// Strata's `Q2_0` (`ggml_type` 42): 64 elements per 18-byte block,
+    /// paired with [`ModelDType::Q2`].
+    GgufQ2,
     GgufQ4K,
     GgufQ5K,
     GgufQ6K,
+    /// GGUF's `Q4_0` block quantization (`ggml_type` 2): 32 elements per
+    /// 18-byte block (2-byte `f16` scale + sixteen bytes of 4-bit quants),
+    /// paired with [`ModelDType::Q4`].
+    GgufQ4,
     /// GGUF's `Q8_0` block quantization (`ggml_type` 8): 32 elements per
     /// 34-byte block (2-byte `f16` scale + 32 `i8` quants). Paired with
     /// [`ModelDType::Q8`], which `ModelDType::parse` already accepts under
@@ -496,9 +524,12 @@ impl ModelQuantizationFormat {
             "gguf-iq2-s" | "iq2_s" => Some(Self::GgufIq2S),
             "gguf-iq3-xxs" | "iq3_xxs" => Some(Self::GgufIq3Xxs),
             "gguf-iq3-s" | "iq3_s" => Some(Self::GgufIq3S),
+            "gguf-iq1-m" | "iq1_m" => Some(Self::GgufIq1M),
+            "gguf-q2-0" | "q2_0" => Some(Self::GgufQ2),
             "gguf-q4-k" | "q4_k" => Some(Self::GgufQ4K),
             "gguf-q5-k" | "q5_k" => Some(Self::GgufQ5K),
             "gguf-q6-k" | "q6_k" => Some(Self::GgufQ6K),
+            "gguf-q4-0" | "q4_0" => Some(Self::GgufQ4),
             "gguf-q8-0" | "q8_0" => Some(Self::GgufQ8),
             "gptq" => Some(Self::Gptq),
             "awq" => Some(Self::Awq),
@@ -717,6 +748,14 @@ pub struct ModelArchitectureConfig {
     /// Component through `model-config`'s `rope-scaling` (`1.4.0`). The
     /// Component, not the Runtime, turns it into `rope` node attributes.
     pub rope_frequency_scaling: Option<RopeFrequencyScaling>,
+    /// Per-layer RoPE selection. `true` rotates Q/K and `false` leaves
+    /// them position-independent; `None` leaves the choice to the model
+    /// component's documented baseline. Exposed by model-config 1.9.0.
+    pub rope_layers: Option<Vec<bool>>,
+    /// Checkpoint-declared MLP activation, normalized by ingestion. `None`
+    /// means unknown, not an implicit SiLU choice. Exposed by model-config
+    /// 1.8.0 so Components can reject unsupported activations.
+    pub hidden_activation: Option<String>,
     pub tie_word_embeddings: bool,
     /// Whether `self_attn.{q,k,v}_proj` carry an additive bias term, a real
     /// Hugging Face Qwen2/2.5 architectural default (not `config.json`-
@@ -740,8 +779,251 @@ pub struct ModelArchitectureConfig {
     /// Width of the per-layer input embeddings, if the checkpoint has them
     /// (`model-config`'s `options`, `1.6.0`).
     pub per_layer_input_size: Option<u32>,
+    /// Multi-head latent attention, when every layer's attention is one
+    /// (`model-config`'s `multi-head-latent-attention`, `1.7.0`). `head_dim`
+    /// is then the query/key head width, `qk_nope_head_dim +
+    /// qk_rope_head_dim`.
+    pub latent_attention: Option<LatentAttentionConfig>,
+    /// Which decoder layers' MLP is `mixture_of_experts`, one entry per layer
+    /// (`model-config`'s `mixture-of-experts-layers`, `1.7.0`); the others
+    /// are dense, `intermediate_size` wide. `None`: every layer, when the
+    /// checkpoint declares a mixture of experts.
+    pub moe_layers: Option<Vec<bool>>,
+    /// How tokens are routed to `mixture_of_experts`' experts
+    /// (`model-config`'s `expert-routing`, `1.7.0`). `None`: a softmax over
+    /// every expert, no groups, weights unscaled, no selection bias, and a
+    /// gated shared expert when the mixture declares one.
+    pub expert_routing: Option<ExpertRoutingConfig>,
+    /// Gated-delta linear attention layers of a hybrid decoder
+    /// (`model-config`'s `linear-attention`, `1.13.0`,
+    /// `support-qwen38-flash-next`). `None`: every layer is full attention.
+    pub linear_attention: Option<LinearAttentionConfig>,
+    /// The scale of every decoder RMSNorm is `norm_weight_offset + weight`
+    /// (`model-config`'s `decoder-variants`, `1.13.0`): Qwen3.5's
+    /// zero-centered norms use 1. `None` means 0.
+    pub norm_weight_offset: Option<f64>,
+    /// Each attention head's query projection is followed by a gate of the
+    /// same width, and the attention output is multiplied by the gate's
+    /// sigmoid (`decoder-variants`, `1.13.0`).
+    pub attention_output_gate: bool,
+    /// Residual streams, n-gram embeddings, token selection and the linear
+    /// layers' gate activation (`model-config` `1.14.0`,
+    /// `support-qwen38-flash-next`). Every form is absent by default.
+    pub decoder_extensions: DecoderExtensions,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Option<u32>,
+}
+
+/// Optional decoder forms exposed by separate `model-config` functions. A
+/// Component that does not read a declared form is refused instead of running
+/// without it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DecoderExtensions {
+    /// The decoder carries several residual streams mixed by learned gates
+    /// (`hyper-connections`).
+    pub hyper_connections: Option<HyperConnectionConfig>,
+    /// Hashed n-gram embeddings added in some layers (`ngram-embeddings`).
+    pub ngram_embeddings: Option<NgramEmbeddingConfig>,
+    /// Full-attention layers read the keys a token indexer selects
+    /// (`token-selection`).
+    pub token_selection: Option<TokenSelectionConfig>,
+    /// The linear-attention layers' output gate is `sigmoid` instead of
+    /// `silu` (`linear-attention-gate`).
+    pub sigmoid_linear_gate: bool,
+    /// Ordered Mamba-2, attention and MLP blocks with explicit mixer geometry
+    /// (`mamba2-hybrid`, model-config 1.15.0).
+    pub mamba2_hybrid: Option<Mamba2HybridConfig>,
+    /// Ordered Mamba-3/differential-attention layers with geodesic residuals
+    /// (`geodesic-hybrid`, model-config 1.18.0).
+    pub geodesic_hybrid: Option<GeodesicHybridConfig>,
+    /// The linear-attention layers' value heads are stored in llama.cpp's
+    /// tiled order (every per-head tensor, and the output matrix's columns):
+    /// value head `v` reads key head `v % key_heads`. A property of the
+    /// checkpoint, not of the model, so it is not in `model-config`: the
+    /// Runtime puts `value_head_order = "tiled"` on the Component's
+    /// `gated-delta-mixer` nodes itself, and it is not a declared form a
+    /// Component must read ([`Self::is_declared`] leaves it out).
+    pub tiled_value_heads: bool,
+}
+
+impl DecoderExtensions {
+    /// Whether any form is declared.
+    pub fn is_declared(&self) -> bool {
+        self.hyper_connections.is_some()
+            || self.ngram_embeddings.is_some()
+            || self.token_selection.is_some()
+            || self.sigmoid_linear_gate
+            || self.mamba2_hybrid.is_some()
+            || self.geodesic_hybrid.is_some()
+    }
+}
+
+/// One block in an ordered hybrid decoder. A block has its own residual
+/// update; these variants do not imply another attention or MLP sublayer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HybridDecoderBlock {
+    Mamba2,
+    Attention,
+    DenseMlp,
+    RoutedMoe,
+}
+
+/// Configuration for portable Mamba-2 mixer blocks in a hybrid decoder.
+/// Attention position handling and expert routing remain explicit in the
+/// architecture's `rope_layers`, `mixture_of_experts` and `expert_routing`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mamba2HybridConfig {
+    pub layers: Vec<HybridDecoderBlock>,
+    pub heads: u32,
+    pub head_dim: u64,
+    pub groups: u32,
+    pub state_dim: u64,
+    pub conv_kernel: u32,
+    pub epsilon: f64,
+    /// Inference-time lower limit, not the checkpoint's initializer bound.
+    pub dt_min: f64,
+    /// `None` means no inference-time upper clamp.
+    pub dt_max: Option<f64>,
+    pub conv_bias: bool,
+    pub linear_bias: bool,
+}
+
+/// A layer's mixer in the geodesic hybrid decoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GeodesicHybridMixer {
+    Mamba3,
+    DifferentialTpa,
+}
+
+/// Geometry and numerics of the supported Mamba-3 mixer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mamba3MixerConfig {
+    pub heads: u32,
+    pub head_dim: u64,
+    pub groups: u32,
+    pub rank: u32,
+    pub state_dim: u64,
+    pub angles: u64,
+    pub epsilon: f64,
+    pub decay_floor: f64,
+    pub zero_centered_norm: bool,
+}
+
+/// Geometry and numerics of finite-window differential TPA attention.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DifferentialTpaConfig {
+    pub query_heads: u32,
+    pub signal_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u64,
+    pub rank: u32,
+    pub epsilon: f64,
+    pub zero_centered_norm: bool,
+    pub score_scale: f64,
+    pub softcap: f64,
+    pub window_left: u64,
+    pub round_bfloat16: bool,
+}
+
+/// Activation of a differential-attention output gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DifferentialGateActivation {
+    Silu,
+    Sigmoid,
+}
+
+/// Optional elementwise gate before the attention mixer projection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DifferentialOutputGate {
+    pub activation: DifferentialGateActivation,
+    pub offset: f64,
+}
+
+/// Explicit model-config 1.18 geodesic hybrid decoder form.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeodesicHybridConfig {
+    pub layers: Vec<GeodesicHybridMixer>,
+    pub mamba3: Mamba3MixerConfig,
+    pub attention: DifferentialTpaConfig,
+    pub attention_gate: Option<DifferentialOutputGate>,
+    pub routed_input_size: u64,
+    pub embedding_l2_epsilon: f64,
+    pub max_positions: u64,
+}
+
+/// `model-config`'s `hyper-connection-config` (`1.14.0`): the embedding is
+/// repeated `streams` times along the feature axis and every block reads a
+/// learned mix of the streams and writes back to each through a gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HyperConnectionConfig {
+    /// Residual streams (`hc_count`).
+    pub streams: u32,
+    /// Rank of the low-rank input mixer.
+    pub lowrank: u32,
+}
+
+/// `model-config`'s `ngram-embedding-config` (`1.14.0`): a per-layer
+/// embedding of hashed token n-grams.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NgramEmbeddingConfig {
+    /// One entry per decoder layer: `true` where the layer adds its
+    /// embedding before its first block.
+    pub layers: Vec<bool>,
+    /// Width of the concatenated heads' embeddings.
+    pub embedding_dim: u64,
+    /// Kernel of the dilated depthwise convolution.
+    pub conv_kernel: u32,
+    /// The largest n-gram order.
+    pub ngram_size: u32,
+    /// Independently hashed heads per n-gram order.
+    pub heads_per_ngram: u32,
+    /// Lower bound of each head's prime vocabulary.
+    pub vocabulary_base: u64,
+    /// The combined vocabulary is padded to a multiple of this.
+    pub vocabulary_multiple: u32,
+    /// Seed of the hash multipliers.
+    pub seed: u64,
+    /// The token that delimits segments.
+    pub eos_token: u32,
+}
+
+/// `model-config`'s `token-selection-config` (`1.14.0`): an indexer picks,
+/// for each query, the blocks of keys a full-attention layer reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TokenSelectionConfig {
+    /// Indexer query heads.
+    pub heads: u32,
+    /// Indexer key heads (1).
+    pub key_heads: u32,
+    /// Width of an indexer head.
+    pub head_dim: u64,
+    /// Tokens selected from complete blocks.
+    pub budget: u32,
+    /// Tokens averaged into one block.
+    pub compress_ratio: u32,
+}
+
+/// The gated-delta linear attention layers of a hybrid decoder, mirroring
+/// `model-config`'s `linear-attention-config` (`1.13.0`). A linear layer
+/// mixes tokens with a `gated-delta-mixer` whose convolution and recurrent
+/// state are fixed-size; it keeps no KV history.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearAttentionConfig {
+    /// One entry per decoder layer: `true` for a linear layer, `false` for
+    /// a full-attention layer.
+    pub layers: Vec<bool>,
+    pub key_heads: u32,
+    pub value_heads: u32,
+    pub key_head_dim: u64,
+    pub value_head_dim: u64,
+    pub conv_kernel: u32,
+}
+
+impl LinearAttentionConfig {
+    /// Whether `layer` is a linear (gated-delta) layer.
+    pub fn is_linear(&self, layer: usize) -> bool {
+        self.layers.get(layer).copied().unwrap_or(false)
+    }
 }
 
 /// One decoder layer's geometry, mirroring `model-config`'s `layer-spec`
@@ -792,6 +1074,12 @@ pub struct MixtureOfExpertsConfig {
 pub enum RopeFrequencyScaling {
     /// Wavelength-banded scaling (Hugging Face `rope_type = "llama3"`).
     Banded(crate::operator::RopeBandedFrequencyScaling),
+    /// YaRN (`1.7.0`): the `rope` attributes, plus the `mscale_all_dim` a
+    /// Model Component may fold into its attention scale.
+    Yarn {
+        scaling: crate::operator::RopeYarnFrequencyScaling,
+        mscale_all_dim: Option<f64>,
+    },
 }
 
 impl RopeFrequencyScaling {
@@ -800,11 +1088,395 @@ impl RopeFrequencyScaling {
     pub fn attribute_value(&self) -> &'static str {
         match self {
             Self::Banded(_) => crate::operator::RopeBandedFrequencyScaling::ATTRIBUTE_VALUE,
+            Self::Yarn { .. } => crate::operator::RopeYarnFrequencyScaling::ATTRIBUTE_VALUE,
         }
     }
 }
 
+/// Multi-head latent attention's geometry, mirroring `model-config`'s
+/// `mla-config` record (`1.7.0`). Queries come from a low-rank projection
+/// when `q_lora_rank` is set; keys and values from a `kv_lora_rank`-wide
+/// latent. Each query/key head is `qk_nope_head_dim` position-independent
+/// values followed by `qk_rope_head_dim` rotated ones, the rotated key part
+/// being one head shared by every head; each value head is `v_head_dim`
+/// wide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LatentAttentionConfig {
+    pub q_lora_rank: Option<u32>,
+    pub kv_lora_rank: u32,
+    pub qk_nope_head_dim: u64,
+    pub qk_rope_head_dim: u64,
+    pub v_head_dim: u64,
+    /// Epsilon for the query/KV latent bottleneck norms when it differs
+    /// from the decoder-wide norm. `None` retains the previous contract.
+    pub norm_eps: Option<f64>,
+}
+
+/// How router logits become expert scores (`expert-scoring`, `1.7.0`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpertScoring {
+    Softmax,
+    Sigmoid,
+}
+
+/// How a group of experts is scored for group-limited routing
+/// (`expert-group-score`, `1.7.0`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpertGroupScore {
+    /// Its best expert's score.
+    Max,
+    /// The sum of its two best experts' scores.
+    TopTwoSum,
+}
+
+/// Group-limited routing (`expert-groups`, `1.7.0`): the experts form
+/// `count` equal groups, and a token's experts come from its `per_token`
+/// best groups only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExpertGroups {
+    pub count: u32,
+    pub per_token: u32,
+    pub score: ExpertGroupScore,
+}
+
+/// How tokens are routed to the experts, mirroring `model-config`'s
+/// `expert-routing` record (`1.7.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExpertRoutingConfig {
+    pub scoring: ExpertScoring,
+    pub groups: Option<ExpertGroups>,
+    /// The factor on the chosen experts' combination weights.
+    pub routed_scaling_factor: f64,
+    /// A per-expert bias added to the scores to choose the experts, not to
+    /// weight them.
+    pub selection_bias: bool,
+    /// Explicit selected-score normalization, including top-1 behavior.
+    /// `None` retains the older Component contract's behavior. A declared
+    /// value must be read through `expert-normalization` (model-config 1.10).
+    pub normalization: Option<ExpertNormalization>,
+    /// Whether the shared expert's output passes through a sigmoid gate.
+    pub shared_expert_gated: bool,
+}
+
+/// When the selected expert scores are renormalized.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpertNormalization {
+    Never,
+    MultipleExperts,
+    Always,
+}
+
 impl ModelArchitectureConfig {
+    /// The `1.14.0` forms' structural constraints.
+    fn validate_decoder_extensions(&self) -> Result<(), ModelArtifactError> {
+        let invalid = |message: String| ModelArtifactError::InvalidManifest { message };
+        let extensions = &self.decoder_extensions;
+        if extensions.tiled_value_heads && self.linear_attention.is_none() {
+            return Err(invalid(
+                "tiled value heads need linear-attention layers to apply to".into(),
+            ));
+        }
+        if let Some(connections) = extensions.hyper_connections
+            && (connections.streams < 2 || connections.lowrank == 0)
+        {
+            return Err(invalid(format!(
+                "hyper-connections need at least two streams and a positive rank, got {} and {}",
+                connections.streams, connections.lowrank
+            )));
+        }
+        if let Some(ngram) = &extensions.ngram_embeddings {
+            let heads =
+                u64::from(ngram.ngram_size.saturating_sub(1)) * u64::from(ngram.heads_per_ngram);
+            if ngram.layers.len() != self.num_hidden_layers as usize
+                || heads == 0
+                || ngram.embedding_dim == 0
+                || ngram.embedding_dim % heads != 0
+                || ngram.conv_kernel == 0
+                || ngram.vocabulary_multiple == 0
+            {
+                return Err(invalid(format!(
+                    "n-gram embeddings need one entry per layer and an embedding width \
+                     divisible by their {heads} heads, got {} entries and width {}",
+                    ngram.layers.len(),
+                    ngram.embedding_dim
+                )));
+            }
+        }
+        if let Some(selection) = extensions.token_selection
+            && (selection.heads == 0
+                || selection.key_heads != 1
+                || selection.head_dim == 0
+                || selection.budget == 0
+                || selection.compress_ratio == 0
+                || selection.budget % selection.compress_ratio != 0)
+        {
+            return Err(invalid(format!(
+                "token selection needs one key head and a budget divisible by the block \
+                 size, got {} key head(s), budget {}, block {}",
+                selection.key_heads, selection.budget, selection.compress_ratio
+            )));
+        }
+        if let Some(hybrid) = &extensions.mamba2_hybrid {
+            const MAX_ELEMENTS: u64 = 67_108_864;
+            let finite_f32 = |value: f64| value.is_finite() && (value as f32).is_finite();
+            let inner = u64::from(hybrid.heads).checked_mul(hybrid.head_dim);
+            let grouped = u64::from(hybrid.groups).checked_mul(hybrid.state_dim);
+            let channels = inner.and_then(|inner| {
+                grouped.and_then(|grouped| grouped.checked_mul(2)?.checked_add(inner))
+            });
+            let projection = inner.and_then(|inner| {
+                channels.and_then(|channels| {
+                    inner
+                        .checked_add(channels)?
+                        .checked_add(u64::from(hybrid.heads))
+                })
+            });
+            let bounded = |value: Option<u64>| value.is_some_and(|n| n > 0 && n <= MAX_ELEMENTS);
+            let geometry_valid = hybrid.layers.len() == self.num_hidden_layers as usize
+                && hybrid.layers.contains(&HybridDecoderBlock::Mamba2)
+                && hybrid.heads > 0
+                && hybrid.groups > 0
+                && hybrid.heads.is_multiple_of(hybrid.groups)
+                && hybrid.head_dim > 0
+                && hybrid.state_dim > 0
+                && hybrid.conv_kernel > 0
+                && bounded(inner)
+                && bounded(grouped)
+                && bounded(channels)
+                && bounded(projection)
+                && bounded(projection.and_then(|n| n.checked_mul(self.hidden_size)))
+                && bounded(inner.and_then(|n| n.checked_mul(hybrid.state_dim)))
+                && bounded(channels.and_then(|n| n.checked_mul(u64::from(hybrid.conv_kernel))))
+                && finite_f32(hybrid.epsilon)
+                && (hybrid.epsilon as f32) > 0.0
+                && finite_f32(hybrid.dt_min)
+                && hybrid.dt_min >= 0.0
+                && hybrid.dt_max.is_none_or(|max| {
+                    finite_f32(max)
+                        && max >= hybrid.dt_min
+                        && (max as f32) >= (hybrid.dt_min as f32)
+                });
+            if !geometry_valid {
+                return Err(invalid(
+                    "invalid ordered Mamba-2 hybrid geometry or inference limits".into(),
+                ));
+            }
+            let has_attention = hybrid.layers.contains(&HybridDecoderBlock::Attention);
+            if (has_attention && self.rope_layers.is_none())
+                || self.rope_layers.as_ref().is_some_and(|rope| {
+                    rope.len() != hybrid.layers.len()
+                        || rope.iter().zip(&hybrid.layers).any(|(&enabled, layer)| {
+                            enabled && *layer != HybridDecoderBlock::Attention
+                        })
+                })
+            {
+                return Err(invalid(
+                    "hybrid attention requires explicit, layer-compatible position encoding".into(),
+                ));
+            }
+            let moe_layers: Vec<_> = hybrid
+                .layers
+                .iter()
+                .map(|layer| *layer == HybridDecoderBlock::RoutedMoe)
+                .collect();
+            let has_moe = moe_layers.contains(&true);
+            if (has_moe
+                && (self.mixture_of_experts.is_none()
+                    || self.expert_routing.is_none()
+                    || self.moe_layers.as_ref() != Some(&moe_layers)))
+                || (!has_moe && (self.mixture_of_experts.is_some() || self.moe_layers.is_some()))
+            {
+                return Err(invalid(
+                    "hybrid expert blocks require matching explicit expert layers and routing"
+                        .into(),
+                ));
+            }
+            if hybrid.layers.iter().any(|layer| {
+                matches!(
+                    layer,
+                    HybridDecoderBlock::DenseMlp | HybridDecoderBlock::RoutedMoe
+                )
+            }) && self.hidden_activation.is_none()
+            {
+                return Err(invalid(
+                    "hybrid MLP blocks require an explicit activation".into(),
+                ));
+            }
+            if self.linear_attention.is_some()
+                || self.latent_attention.is_some()
+                || self.layer_layout.is_some()
+                || self.attention_output_gate
+                || self.norm_weight_offset.is_some_and(|offset| offset != 0.0)
+                || extensions.hyper_connections.is_some()
+                || extensions.ngram_embeddings.is_some()
+                || extensions.token_selection.is_some()
+                || extensions.sigmoid_linear_gate
+            {
+                return Err(invalid(
+                    "unsupported combination with an ordered Mamba-2 hybrid decoder".into(),
+                ));
+            }
+        }
+        if let Some(hybrid) = &extensions.geodesic_hybrid {
+            self.validate_geodesic_hybrid(hybrid)?;
+        }
+        Ok(())
+    }
+
+    /// Validate the geometry and explicit semantics of model-config 1.18.
+    fn validate_geodesic_hybrid(
+        &self,
+        hybrid: &GeodesicHybridConfig,
+    ) -> Result<(), ModelArtifactError> {
+        const MAX_ELEMENTS: u64 = 67_108_864;
+        const MAX_POSITIONS: u64 = 1 << 24;
+        let invalid = |message: &str| ModelArtifactError::InvalidManifest {
+            message: message.into(),
+        };
+        let positive_f32 =
+            |value: f64| value.is_finite() && (value as f32).is_finite() && (value as f32) > 0.0;
+        let finite_f32 = |value: f64| value.is_finite() && (value as f32).is_finite();
+        let product = |dimensions: &[u64]| {
+            dimensions.iter().try_fold(1u64, |value, &dimension| {
+                value
+                    .checked_mul(dimension)
+                    .filter(|&value| dimension > 0 && value <= MAX_ELEMENTS)
+            })
+        };
+        let mamba = hybrid.mamba3;
+        let attention = hybrid.attention;
+        let inner = u64::from(mamba.heads).checked_mul(mamba.head_dim);
+        let projection = mamba
+            .head_dim
+            .checked_mul(2)
+            .and_then(|width| width.checked_add(3))
+            .and_then(|width| width.checked_mul(u64::from(mamba.heads)));
+        let dynamic = u64::from(mamba.groups)
+            .checked_mul(u64::from(mamba.rank))
+            .and_then(|width| width.checked_mul(mamba.state_dim))
+            .and_then(|width| width.checked_mul(2))
+            .and_then(|width| width.checked_add(mamba.angles));
+        let valid_mamba = mamba.heads > 0
+            && mamba.groups == 1
+            && mamba.rank > 0
+            && mamba.head_dim > 0
+            && mamba.state_dim > 0
+            && mamba.state_dim.is_multiple_of(2)
+            && mamba.angles > 0
+            && mamba.angles == mamba.state_dim / 4
+            && self.hidden_size.checked_mul(2) == inner
+            && projection
+                .and_then(|width| product(&[self.hidden_size, width]))
+                .is_some()
+            && dynamic
+                .and_then(|width| product(&[self.hidden_size, width]))
+                .is_some()
+            && product(&[u64::from(mamba.heads), mamba.head_dim, mamba.state_dim]).is_some()
+            && product(&[
+                u64::from(mamba.rank),
+                u64::from(mamba.heads),
+                mamba.state_dim,
+            ])
+            .is_some()
+            && product(&[
+                u64::from(mamba.rank),
+                u64::from(mamba.heads),
+                mamba.head_dim,
+            ])
+            .is_some()
+            && inner
+                .and_then(|width| product(&[self.hidden_size, width]))
+                .is_some()
+            && positive_f32(mamba.epsilon)
+            && positive_f32(mamba.decay_floor);
+        let query = u64::from(attention.query_heads).checked_mul(attention.head_dim);
+        let signal = u64::from(attention.signal_heads).checked_mul(attention.head_dim);
+        let a = u64::from(attention.kv_heads).checked_mul(u64::from(attention.rank));
+        let b = u64::from(attention.rank).checked_mul(attention.head_dim);
+        let valid_attention = attention.kv_heads > 0
+            && attention.signal_heads > 0
+            && attention.signal_heads.is_multiple_of(attention.kv_heads)
+            && attention.signal_heads.checked_add(attention.kv_heads)
+                == Some(attention.query_heads)
+            && attention.query_heads == self.num_attention_heads
+            && attention.kv_heads == self.num_key_value_heads
+            && attention.head_dim == self.head_dim
+            && attention.head_dim > 0
+            && attention.rank > 0
+            && [query, signal, a, b, Some(u64::from(attention.kv_heads))]
+                .into_iter()
+                .all(|width| {
+                    width
+                        .and_then(|width| product(&[self.hidden_size, width]))
+                        .is_some()
+                })
+            && product(&[u64::from(attention.kv_heads), attention.head_dim]).is_some()
+            && positive_f32(attention.epsilon)
+            && positive_f32(attention.score_scale)
+            && finite_f32(attention.softcap)
+            && attention.softcap >= 0.0
+            && (attention.softcap == 0.0 || (attention.softcap as f32) > 0.0)
+            // ComponentValue carries WIT u64 values through a signed i64.
+            && i64::try_from(attention.window_left).is_ok()
+            && hybrid
+                .attention_gate
+                .is_none_or(|gate| finite_f32(gate.offset));
+        if hybrid.layers.len() != self.num_hidden_layers as usize
+            || hybrid.routed_input_size == 0
+            || product(&[self.hidden_size, hybrid.routed_input_size]).is_none()
+            || self.mixture_of_experts.is_none_or(|moe| {
+                product(&[hybrid.routed_input_size, moe.expert_intermediate_size]).is_none()
+            })
+            || !positive_f32(hybrid.embedding_l2_epsilon)
+            || hybrid.max_positions == 0
+            || hybrid.max_positions > MAX_POSITIONS
+            || !valid_mamba
+            || !valid_attention
+        {
+            return Err(invalid(
+                "invalid geodesic hybrid geometry or numerical limits",
+            ));
+        }
+        if self
+            .expert_routing
+            .is_none_or(|routing| routing.normalization.is_none())
+            || self.hidden_activation.is_none()
+            || self.moe_layers.as_ref().is_some_and(|layers| {
+                layers.len() != hybrid.layers.len() || layers.iter().any(|enabled| !enabled)
+            })
+        {
+            return Err(invalid(
+                "geodesic hybrid layers require explicit expert routing, normalization and activation",
+            ));
+        }
+        let extensions = &self.decoder_extensions;
+        if self.attention_bias
+            || self.attention_output_gate
+            || self.linear_attention.is_some()
+            || self.latent_attention.is_some()
+            || self.layer_layout.is_some()
+            || self
+                .rope_layers
+                .as_ref()
+                .is_some_and(|layers| layers.iter().any(|&v| v))
+            || self.rope_frequency_scaling.is_some()
+            || self.rope_scaling_factor.is_some()
+            || self.final_logit_softcapping.is_some()
+            || self.per_layer_input_size.is_some()
+            || self.norm_weight_offset.is_some_and(|offset| offset != 0.0)
+            || extensions.mamba2_hybrid.is_some()
+            || extensions.hyper_connections.is_some()
+            || extensions.ngram_embeddings.is_some()
+            || extensions.token_selection.is_some()
+            || extensions.sigmoid_linear_gate
+        {
+            return Err(invalid(
+                "unsupported combination with a geodesic hybrid decoder",
+            ));
+        }
+        Ok(())
+    }
+
     /// Structural consistency checks independent of any concrete tensor
     /// inventory (Decision 5's "Runtime validates generic structural
     /// constraints"): every count must be non-zero, `num_attention_heads`
@@ -813,6 +1485,28 @@ impl ModelArchitectureConfig {
     /// must not overflow `u64`. Qwen-specific semantics are validated
     /// separately by the Qwen Component itself.
     pub fn validate(&self) -> Result<(), ModelArtifactError> {
+        if let Some(layers) = &self.rope_layers
+            && layers.len() != self.num_hidden_layers as usize
+        {
+            return Err(ModelArtifactError::InvalidManifest {
+                message: format!(
+                    "RoPE layer selection has {} entries for {} layers",
+                    layers.len(),
+                    self.num_hidden_layers
+                ),
+            });
+        }
+        self.validate_decoder_extensions()?;
+        if let Some(activation) = self.hidden_activation.as_deref()
+            && !matches!(
+                activation,
+                "silu" | "gelu" | "gelu_pytorch_tanh" | "relu" | "relu_squared"
+            )
+        {
+            return Err(ModelArtifactError::InvalidManifest {
+                message: format!("unsupported checkpoint activation '{activation}'"),
+            });
+        }
         let non_zero = [
             ("hidden_size", self.hidden_size),
             ("intermediate_size", self.intermediate_size),
@@ -858,11 +1552,27 @@ impl ModelArchitectureConfig {
                 ),
             });
         }
-        if let Some(RopeFrequencyScaling::Banded(scaling)) = &self.rope_frequency_scaling {
-            scaling
+        match &self.rope_frequency_scaling {
+            Some(RopeFrequencyScaling::Banded(scaling)) => scaling
                 .validate()
-                .map_err(|message| ModelArtifactError::InvalidManifest { message })?;
+                .map_err(|message| ModelArtifactError::InvalidManifest { message })?,
+            Some(RopeFrequencyScaling::Yarn {
+                scaling,
+                mscale_all_dim,
+            }) => {
+                scaling
+                    .validate()
+                    .map_err(|message| ModelArtifactError::InvalidManifest { message })?;
+                if mscale_all_dim.is_some_and(|value| !value.is_finite()) {
+                    return Err(ModelArtifactError::InvalidManifest {
+                        message: "YaRN mscale_all_dim must be finite".into(),
+                    });
+                }
+            }
+            None => {}
         }
+        self.validate_latent_attention_and_experts()
+            .map_err(|message| ModelArtifactError::InvalidManifest { message })?;
         if let Some(layout) = &self.layer_layout {
             self.validate_layer_layout(layout)
                 .map_err(|message| ModelArtifactError::InvalidManifest { message })?;
@@ -878,6 +1588,106 @@ impl ModelArchitectureConfig {
             return Err(ModelArtifactError::InvalidManifest {
                 message: "per-layer input size must not be zero".into(),
             });
+        }
+        if let Some(linear) = &self.linear_attention {
+            let invalid = linear.layers.len() != self.num_hidden_layers as usize
+                || linear.key_heads == 0
+                || linear.value_heads == 0
+                || !linear.value_heads.is_multiple_of(linear.key_heads)
+                || linear.key_head_dim == 0
+                || linear.value_head_dim == 0
+                || linear.conv_kernel < 2;
+            if invalid {
+                return Err(ModelArtifactError::InvalidManifest {
+                    message: "linear attention needs one entry per layer, positive head counts \
+                              and widths with value heads a multiple of key heads, and a \
+                              convolution kernel of at least 2"
+                        .into(),
+                });
+            }
+        }
+        if let Some(offset) = self.norm_weight_offset
+            && !offset.is_finite()
+        {
+            return Err(ModelArtifactError::InvalidManifest {
+                message: format!("norm weight offset {offset} must be finite"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Latent attention: non-zero widths whose query/key head is `head_dim`
+    /// and one K/V head per attention head. Mixed MoE layers and routing:
+    /// a declared mixture of experts, one entry per layer, groups that
+    /// divide the experts and offer enough of them, and a finite positive
+    /// scaling factor.
+    fn validate_latent_attention_and_experts(&self) -> Result<(), String> {
+        if let Some(mla) = &self.latent_attention {
+            if mla
+                .norm_eps
+                .is_some_and(|epsilon| !epsilon.is_finite() || epsilon <= 0.0)
+            {
+                return Err("latent norm epsilon must be finite and positive".into());
+            }
+            if mla.kv_lora_rank == 0
+                || mla.q_lora_rank == Some(0)
+                || mla.qk_nope_head_dim == 0
+                || mla.qk_rope_head_dim == 0
+                || mla.v_head_dim == 0
+            {
+                return Err(format!("latent attention widths must not be zero: {mla:?}"));
+            }
+            if mla.qk_nope_head_dim + mla.qk_rope_head_dim != self.head_dim {
+                return Err(format!(
+                    "latent attention query/key heads are {} + {} wide, but head_dim is {}",
+                    mla.qk_nope_head_dim, mla.qk_rope_head_dim, self.head_dim
+                ));
+            }
+            if self.num_key_value_heads != self.num_attention_heads {
+                return Err("latent attention expands one K/V head per attention head".into());
+            }
+        }
+        if (self.moe_layers.is_some() || self.expert_routing.is_some())
+            && self.mixture_of_experts.is_none()
+        {
+            return Err("expert layers or routing without a mixture of experts".into());
+        }
+        if let Some(layers) = &self.moe_layers
+            && layers.len() != self.num_hidden_layers as usize
+        {
+            return Err(format!(
+                "mixture-of-experts layers have {} entries for {} layers",
+                layers.len(),
+                self.num_hidden_layers
+            ));
+        }
+        if let (Some(routing), Some(moe)) = (&self.expert_routing, &self.mixture_of_experts) {
+            if !(routing.routed_scaling_factor.is_finite() && routing.routed_scaling_factor > 0.0) {
+                return Err(format!(
+                    "routed scaling factor {} must be finite and positive",
+                    routing.routed_scaling_factor
+                ));
+            }
+            if let Some(normalization) = routing.normalization
+                && (normalization != ExpertNormalization::Never) != moe.normalize_top_k
+            {
+                return Err("expert normalization conflicts with normalize_top_k".into());
+            }
+            if let Some(groups) = &routing.groups {
+                let groups_ok = groups.count > 0
+                    && moe.experts.is_multiple_of(groups.count)
+                    && groups.per_token > 0
+                    && groups.per_token <= groups.count
+                    && groups.per_token * (moe.experts / groups.count) >= moe.experts_per_token
+                    && (groups.score != ExpertGroupScore::TopTwoSum
+                        || moe.experts / groups.count >= 2);
+                if !groups_ok {
+                    return Err(format!(
+                        "{} experts cannot route {} per token from {} of {} groups",
+                        moe.experts, moe.experts_per_token, groups.per_token, groups.count
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -968,6 +1778,9 @@ impl ModelManifest {
             });
         }
         self.architecture.validate()?;
+        if let Some(config) = &self.architecture_config {
+            config.validate()?;
+        }
         if self.parts.values().any(|part| part.name.trim().is_empty()) {
             return Err(ModelArtifactError::InvalidManifest {
                 message: "artifact parts must have names".into(),

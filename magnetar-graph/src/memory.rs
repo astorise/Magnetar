@@ -2539,160 +2539,6 @@ impl MemoryAdmissionProjection {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KvPageLeaseState {
-    Active,
-    PendingReclaim,
-    Free,
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum KvPageOwner {
-    Session(String),
-    Sequence(String),
-    PrefixCache(String),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct KvPageLease {
-    pub page_index: u64,
-    pub owner: KvPageOwner,
-    pub state: KvPageLeaseState,
-    pub completion: Option<CompletionTokenId>,
-    pub shared_references: BTreeSet<KvPageOwner>,
-}
-
-impl KvPageLease {
-    pub fn can_recycle(&self, completed: &BTreeSet<CompletionTokenId>) -> bool {
-        self.state == KvPageLeaseState::PendingReclaim
-            && self.shared_references.is_empty()
-            && self
-                .completion
-                .is_none_or(|completion| completed.contains(&completion))
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct KvPagePool {
-    pub pool: DeviceMemoryPoolId,
-    pub page_size_bytes: u64,
-    pub total_pages: u64,
-    pub free_pages: u64,
-    pub leased_pages: u64,
-    pub pending_reclaim_pages: u64,
-    leases: BTreeMap<u64, KvPageLease>,
-}
-
-impl KvPagePool {
-    pub fn new(
-        pool: DeviceMemoryPoolId,
-        page_size_bytes: u64,
-        total_pages: u64,
-    ) -> Result<Self, MemoryError> {
-        if page_size_bytes == 0 || total_pages == 0 {
-            return Err(MemoryError::AllocationDenied {
-                reason: "KV page pool requires non-zero page size and count".into(),
-            });
-        }
-        Ok(Self {
-            pool,
-            page_size_bytes,
-            total_pages,
-            free_pages: total_pages,
-            leased_pages: 0,
-            pending_reclaim_pages: 0,
-            leases: BTreeMap::new(),
-        })
-    }
-
-    pub fn lease_page(&mut self, owner: KvPageOwner) -> Result<KvPageLease, MemoryError> {
-        if self.free_pages == 0 {
-            return Err(MemoryError::AllocationDenied {
-                reason: "memory-kv-page-exhausted".into(),
-            });
-        }
-        let page_index = (0..self.total_pages)
-            .find(|index| !self.leases.contains_key(index))
-            .ok_or_else(|| MemoryError::AllocationDenied {
-                reason: "memory-kv-page-exhausted".into(),
-            })?;
-        let lease = KvPageLease {
-            page_index,
-            owner,
-            state: KvPageLeaseState::Active,
-            completion: None,
-            shared_references: BTreeSet::new(),
-        };
-        self.free_pages -= 1;
-        self.leased_pages += 1;
-        self.leases.insert(page_index, lease.clone());
-        Ok(lease)
-    }
-
-    pub fn retain_for_prefix(
-        &mut self,
-        page_index: u64,
-        prefix: KvPageOwner,
-    ) -> Result<(), MemoryError> {
-        let lease =
-            self.leases
-                .get_mut(&page_index)
-                .ok_or_else(|| MemoryError::AllocationDenied {
-                    reason: "KV page lease not found".into(),
-                })?;
-        lease.shared_references.insert(prefix);
-        Ok(())
-    }
-
-    pub fn release_page(
-        &mut self,
-        page_index: u64,
-        completion: Option<CompletionTokenId>,
-    ) -> Result<(), MemoryError> {
-        let lease =
-            self.leases
-                .get_mut(&page_index)
-                .ok_or_else(|| MemoryError::AllocationDenied {
-                    reason: "KV page lease not found".into(),
-                })?;
-        lease.state = KvPageLeaseState::PendingReclaim;
-        lease.completion = completion;
-        self.leased_pages = self.leased_pages.saturating_sub(1);
-        self.pending_reclaim_pages += 1;
-        Ok(())
-    }
-
-    pub fn recycle_completed(
-        &mut self,
-        completed: &BTreeSet<CompletionTokenId>,
-    ) -> Result<u64, MemoryError> {
-        let recyclable = self
-            .leases
-            .iter()
-            .filter_map(|(page, lease)| lease.can_recycle(completed).then_some(*page))
-            .collect::<Vec<_>>();
-        let count = recyclable.len() as u64;
-        for page in recyclable {
-            self.leases.remove(&page);
-        }
-        self.pending_reclaim_pages = self.pending_reclaim_pages.saturating_sub(count);
-        self.free_pages = self.free_pages.saturating_add(count);
-        Ok(count)
-    }
-
-    pub fn grow(&mut self, additional_pages: u64) -> Result<(), MemoryError> {
-        self.total_pages = self
-            .total_pages
-            .checked_add(additional_pages)
-            .ok_or(MemoryError::SizeOverflow)?;
-        self.free_pages = self
-            .free_pages
-            .checked_add(additional_pages)
-            .ok_or(MemoryError::SizeOverflow)?;
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClassIsolationPolicy {
     pub protected_classes: BTreeSet<MemoryPoolClass>,
@@ -3757,6 +3603,11 @@ pub struct MemoryManager {
     /// walks this map, so it must not accumulate retired entries.
     allocations: BTreeMap<MemoryAllocationId, MemoryAllocation>,
     totals: AllocationTotals,
+    /// Pinned host bytes a Provider reports that this manager does not
+    /// allocate itself (`govern-provider-tuning-and-host-memory`, task 2.4).
+    /// The Provider's own ledger is the one count; this is its current total,
+    /// replaced on each report and never added to `totals`.
+    reported_pinned_bytes: u64,
     /// Bounded history of terminal allocations, see
     /// [`RETIRED_ALLOCATION_HISTORY_CAPACITY`].
     retired: BTreeMap<MemoryAllocationId, MemoryAllocation>,
@@ -3788,6 +3639,7 @@ impl MemoryManager {
             next_view_id: 1,
             allocations: BTreeMap::new(),
             totals: AllocationTotals::default(),
+            reported_pinned_bytes: 0,
             retired: BTreeMap::new(),
             retired_order: VecDeque::new(),
             arenas: BTreeMap::new(),
@@ -3800,6 +3652,24 @@ impl MemoryManager {
             residency_observations: Vec::new(),
             observations: Vec::new(),
         }
+    }
+
+    /// Replaces the pinned host bytes a Provider reports (its own ledger's
+    /// total). Setting the same total twice counts it once; the bytes are
+    /// included in the pinned-host limit checked by [`MemoryManager::allocate`].
+    pub fn set_reported_pinned_bytes(&mut self, bytes: u64) {
+        self.reported_pinned_bytes = bytes;
+    }
+
+    /// The pinned host bytes last reported by a Provider.
+    pub fn reported_pinned_bytes(&self) -> u64 {
+        self.reported_pinned_bytes
+    }
+
+    /// Pinned host bytes in use: the manager's own active pinned allocations
+    /// plus the Provider's reported bytes.
+    pub fn pinned_host_bytes(&self) -> u64 {
+        self.pinned_bytes()
     }
 
     pub fn config(&self) -> &MemoryManagerConfig {
@@ -4164,6 +4034,25 @@ impl MemoryManager {
                     "cannot admit output '{id}': invalid tensor descriptor ({error:?})"
                 ),
             })?;
+        self.admit_kernel_output_bytes(id.clone(), byte_size, placement, owner, affinity.clone())?;
+        Ok(TensorResourceDescriptor::new(
+            id,
+            descriptor.clone(),
+            affinity,
+        ))
+    }
+
+    /// [`Self::admit_kernel_output`] for a resource whose stored size is not
+    /// its descriptor's: a KV store kept in a compact precision
+    /// (`turboquant-kv-history`) is admitted at `byte_size`.
+    pub fn admit_kernel_output_bytes(
+        &mut self,
+        id: TensorResourceId,
+        byte_size: u64,
+        placement: MemoryPlacement,
+        owner: MemoryAllocationOwner,
+        affinity: ResourceAffinity,
+    ) -> Result<(), MemoryError> {
         let request = MemoryAllocationRequest::new(
             MemoryAllocationClass::Tensor,
             byte_size,
@@ -4190,11 +4079,7 @@ impl MemoryManager {
                         .with_allocation(previous),
                 )
         {
-            return Ok(TensorResourceDescriptor::new(
-                id,
-                descriptor.clone(),
-                affinity,
-            ));
+            return Ok(());
         }
         let allocation = self.allocate(request)?;
         self.record_tensor_residency(
@@ -4204,11 +4089,7 @@ impl MemoryManager {
         if let Some(previous) = previous {
             let _ = self.release(previous);
         }
-        Ok(TensorResourceDescriptor::new(
-            id,
-            descriptor.clone(),
-            affinity,
-        ))
+        Ok(())
     }
 
     /// Removes a Tensor Resource's residency record. Callers releasing a
@@ -5074,6 +4955,7 @@ impl MemoryManager {
     fn pinned_bytes(&self) -> u64 {
         self.totals
             .bytes(|state, _, pinned| state == MemoryAllocationState::Active && pinned)
+            .saturating_add(self.reported_pinned_bytes)
     }
 
     fn bytes_for_state(&self, state: MemoryAllocationState) -> u64 {

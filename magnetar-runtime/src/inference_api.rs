@@ -539,7 +539,16 @@ pub(crate) fn derive_effective_readiness_checks(
             .definition
             .required_weight_names
             .iter()
-            .all(|required| bindings.contains_key(required));
+            // A table read by row is bound without a resource
+            // (`support-qwen38-flash-next`, design D8).
+            .all(|required| {
+                bindings.contains_key(required)
+                    || model_instance
+                        .definition
+                        .resource_bindings
+                        .row_tables
+                        .contains_key(required)
+            });
     let provider_ready = checks.provider_ready
         && match &model_instance.definition.placement.provider {
             None => true,
@@ -1263,6 +1272,18 @@ fn runtime_generation_plan_context(
 /// logits. Callers configure this when constructing a Runtime; normal
 /// generation does not accept per-request callbacks or readiness booleans.
 pub(crate) trait RuntimeModelExecutionEngine: Send + Sync {
+    /// Prepare any request-specific decode plan before its guard is checked.
+    /// Engines whose graph does not change across steps keep the supplied plan.
+    fn prepare_decode_step(
+        &self,
+        _runtime: &mut Runtime,
+        _request: &GenerationRequest,
+        _generated_tokens: &[TokenId],
+        _execution_plan: &mut PreparedExecutionPlan,
+    ) -> Result<(), InferenceApiError> {
+        Ok(())
+    }
+
     fn execute_generation_step(
         &self,
         runtime: &mut Runtime,
@@ -1319,6 +1340,17 @@ pub(crate) struct SharedRuntimeModelExecutionEngine(Arc<dyn RuntimeModelExecutio
 impl SharedRuntimeModelExecutionEngine {
     pub(crate) fn new(executor: Arc<dyn RuntimeModelExecutionEngine>) -> Self {
         Self(executor)
+    }
+
+    pub(crate) fn prepare_decode_step(
+        &self,
+        runtime: &mut Runtime,
+        request: &GenerationRequest,
+        generated_tokens: &[TokenId],
+        execution_plan: &mut PreparedExecutionPlan,
+    ) -> Result<(), InferenceApiError> {
+        self.0
+            .prepare_decode_step(runtime, request, generated_tokens, execution_plan)
     }
 
     pub(crate) fn execute_generation_step(
@@ -1621,6 +1653,21 @@ fn run_generation_loop_inner(
         correlation_id.clone(),
     );
 
+    // The output constraint (E10) is compiled here, before any Runtime work or
+    // decode step; a grammar that is unsupported, over budget or without a
+    // vocabulary fails the request with a structured error.
+    let mut output_constraint = crate::output_constraints::ConstraintRuntime::for_request(
+        &request.parameters,
+        &request.stop_conditions.eos.eos_token_ids,
+    )?;
+    // The sampling plan (`keep-sampling-on-device`) is built once, before any
+    // Runtime work. Without the opt-in it is `None` and the loop below keeps
+    // the production sampler's path. A rejection fails the request here.
+    let sampling_plan = crate::generation::sampling_plan_for_request(request).map_err(|error| {
+        let error = InferenceApiError::from(error);
+        observe_generation_execution_error(observer, correlation_id.clone(), &error);
+        error
+    })?;
     let executor = runtime.model_execution_engine().cloned().ok_or_else(|| {
         InferenceApiError::ProviderUnavailable {
             reason: "no Runtime generation executor is registered".into(),
@@ -1737,6 +1784,9 @@ fn run_generation_loop_inner(
     let mut prefill_millis: Option<u64> = None;
     let mut decode_millis_total: u64 = 0;
     let mut decode_step_ran = false;
+    // Set when a committed token was EOS under an output constraint, which
+    // finishes the output even in an EOS mode that does not stop on EOS.
+    let mut constraint_finished = false;
     let finish_reason = loop {
         if should_cancel(&generated) {
             observer.observe(
@@ -1762,6 +1812,13 @@ fn run_generation_loop_inner(
                 request,
                 &generated,
             );
+            if !generated.is_empty()
+                && let Err(error) =
+                    executor.prepare_decode_step(runtime, request, &generated, plans.decode)
+            {
+                observe_generation_execution_error(observer, correlation_id.clone(), &error);
+                return Err(error);
+            }
             if let Err(error) = plans
                 .decode
                 .execute_ready_path(&context)
@@ -1811,19 +1868,21 @@ fn run_generation_loop_inner(
         let step_started_at = std::time::Instant::now();
         // A plain greedy step may have its token selected on the Device,
         // unless its logits are observed.
-        let greedy = on_logits
-            .is_none()
-            .then(|| {
-                crate::generation::sampling_request_for(
-                    request,
-                    &generated,
-                    Vec::new(),
-                    sampling_policy.clone(),
-                    None,
-                )
-                .ok()
-            })
-            .flatten();
+        // A constrained step selects on the host from masked logits, so the
+        // Device-side greedy selection is not used for it.
+        let greedy =
+            (on_logits.is_none() && output_constraint.is_none() && sampling_plan.is_none())
+                .then(|| {
+                    crate::generation::sampling_request_for(
+                        request,
+                        &generated,
+                        Vec::new(),
+                        sampling_policy.clone(),
+                        None,
+                    )
+                    .ok()
+                })
+                .flatten();
         let executed = match &greedy {
             Some(greedy) => executor.execute_generation_step_selecting(
                 runtime,
@@ -1969,12 +2028,37 @@ fn run_generation_loop_inner(
                 .phase_ledger_mut()
                 .record(clock, StepPhase::LogitsObserve);
         }
+        if let Some(constraint) = output_constraint.as_mut()
+            && let Err(error) = constraint.mask_logits(&mut runtime_step.logits)
+        {
+            let error = InferenceApiError::from(error);
+            observe_generation_execution_error(observer, correlation_id.clone(), &error);
+            return Err(error);
+        }
         let sampling_clock = runtime.phase_ledger().clock();
-        let selected = match (runtime_step.device_greedy_column, &greedy) {
-            (Some(column), Some(greedy)) => crate::generation::decode_step_from_device_greedy(
-                request, &generated, greedy, column,
-            ),
-            _ => decode_step_from_sampling_with_rng(
+        let mut planned_by: Option<String> = None;
+        let selected = match (&sampling_plan, runtime_step.device_greedy_column, &greedy) {
+            (Some(plan), _, _) => crate::generation::decode_step_from_plan(
+                request,
+                plan,
+                &generated,
+                // Moved, not copied: nothing reads a step's logits after
+                // sampling (`commit_generation_step` only commits its KV).
+                std::mem::take(&mut runtime_step.logits),
+                sampling_policy.clone(),
+                rng_state.take(),
+            )
+            .map(|planned| {
+                planned_by = Some(planned.plan);
+                (planned.updated_rng_state, planned.step)
+            }),
+            (None, Some(column), Some(greedy)) => {
+                crate::generation::decode_step_from_device_greedy(
+                    request, &generated, greedy, column,
+                )
+                .map(|(sampling, step)| (sampling.updated_rng_state, step))
+            }
+            (None, _, _) => decode_step_from_sampling_with_rng(
                 request,
                 &generated,
                 // Moved, not copied: nothing reads a step's logits after
@@ -1982,16 +2066,44 @@ fn run_generation_loop_inner(
                 std::mem::take(&mut runtime_step.logits),
                 sampling_policy.clone(),
                 rng_state.take(),
-            ),
+            )
+            .map(|(sampling, step)| (sampling.updated_rng_state, step)),
         };
-        let (sampling, step) = selected.map_err(|error| {
+        let (updated_rng_state, step) = selected.map_err(|error| {
             let error = InferenceApiError::from(error);
             observe_generation_execution_error(observer, correlation_id.clone(), &error);
             error
         })?;
+        if let Some(plan) = planned_by {
+            observer.observe(
+                InferenceApiObservationKind::SamplingPlanDecided,
+                observation_message(
+                    "sampling plan decided the token",
+                    &[
+                        format!("request={}", request.request_id),
+                        format!("token_index={}", step.token_index),
+                        format!("plan={plan}"),
+                    ],
+                ),
+                correlation_id.clone(),
+            );
+        }
         runtime
             .phase_ledger_mut()
             .record(sampling_clock, StepPhase::Sampling);
+        if let Some(constraint) = output_constraint.as_mut() {
+            match constraint.advance(step.token_id) {
+                Ok(crate::output_constraints::ConstraintStep::Finished) => {
+                    constraint_finished = true;
+                }
+                Ok(crate::output_constraints::ConstraintStep::Continue) => {}
+                Err(error) => {
+                    let error = InferenceApiError::from(error);
+                    observe_generation_execution_error(observer, correlation_id.clone(), &error);
+                    return Err(error);
+                }
+            }
+        }
         let commit_clock = runtime.phase_ledger().clock();
         if let Err(error) = executor.commit_generation_step(
             runtime,
@@ -2070,8 +2182,20 @@ fn run_generation_loop_inner(
                 }
             }
         }
-        rng_state = sampling.updated_rng_state;
-        generated.push(step.token_id);
+        rng_state = updated_rng_state;
+        // The token is committed to the KV above either way. An EOS token that
+        // ends the run is withheld from the output under `Exclude`.
+        let effective_finish = step
+            .finish_reason
+            .or(constraint_finished.then_some(FinishReason::EosToken));
+        let withheld = request
+            .stop_conditions
+            .eos
+            .output
+            .withholds(effective_finish);
+        if !withheld {
+            generated.push(step.token_id);
+        }
         let token_context = vec![
             format!("request={}", request.request_id),
             format!("token_index={}", step.token_index),
@@ -2096,7 +2220,8 @@ fn run_generation_loop_inner(
             .record(observation_clock, StepPhase::StepObservation);
         // The consumer's own time is not part of the step.
         runtime.phase_ledger_mut().end_step();
-        if let Some(on_token) = on_token.as_deref_mut()
+        if !withheld
+            && let Some(on_token) = on_token.as_deref_mut()
             && on_token(step.token_id).is_break()
         {
             observer.observe(
@@ -2111,7 +2236,7 @@ fn run_generation_loop_inner(
             );
             break FinishReason::Cancelled;
         }
-        if let Some(reason) = step.finish_reason {
+        if let Some(reason) = effective_finish {
             break reason;
         }
     };
@@ -2653,6 +2778,10 @@ pub enum InferenceApiObservationKind {
     GraphValidationCompleted,
     PlanSelected,
     PlanGuardAccepted,
+    /// One decode step decided by the opt-in sampling plan
+    /// (`keep-sampling-on-device`); the message names the plan and, for a
+    /// Reference plan, the reason it runs on the Reference path.
+    SamplingPlanDecided,
     KernelSelected,
     KernelResolved,
     KernelPrepared,

@@ -1,15 +1,11 @@
 [workspace]
-# `magnetar-cli` is deliberately not a member: it depends on
-# `loaders/huggingface` (an externalized, submodule-pinned production
-# ingestor, `implement-production-qwen-model-loading` task group 10/11),
-# and a submodule is not present in every checkout of this repository
-# (only `submodule-integration` in `.github/workflows/quality.yml` clones
-# with `submodules: recursive`). Folding it into this workspace would make
-# a plain `cargo build`/`check`/`clippy`/`test` at the repository root
-# fail whenever submodules are absent. `magnetar-cli/Cargo.toml` declares
-# its own `[workspace]` table for exactly this reason (the same pattern
-# `integration-tests/cuda-first-native` already uses) and is built via its
-# own `--manifest-path`, not `--workspace` here.
+# `magnetar-cli` lives in its own repository (`astorise/Magnetar-cli`), and
+# the externalized extension repositories (`loaders/*`, `providers/*`,
+# `formats/*`, `components/*`) are pinned in `repositories.lock` and fetched on
+# demand via `tools/repositories.sh fetch`. The first-party crates that depend
+# on those pinned repositories live in `submodule-workspace/Cargo.toml` so a
+# plain `cargo build`/`check`/`clippy`/`test` at the repository root succeeds
+# without fetching external repositories.
 #
 # `tools/coverage-ratchet` has none of that: no submodule dependency, so
 # the reason above does not apply to it -- it previously declared its own
@@ -48,5 +44,6 @@ members = [
     "tools/release-publish",
     "tools/inference-qualification",
     "tools/layering-check",
+    "tools/cache-policy-sim",
 ]
 resolver = "2"

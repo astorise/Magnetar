@@ -5,12 +5,353 @@
 use super::super::tests::*;
 use super::*;
 
+#[test]
+fn explicit_row_tables_reject_invalid_requests_before_reading() {
+    struct NeverRead;
+    impl crate::ProductionArtifactPayloadSource for NeverRead {
+        fn read_payload(
+            &self,
+            _: &crate::ProductionPayloadRange,
+        ) -> Result<Vec<u8>, crate::ProductionIngestionError> {
+            panic!("invalid requests must not read payloads")
+        }
+        fn map_payload(
+            &self,
+            _: &crate::ProductionPayloadRange,
+        ) -> Result<Option<Arc<dyn crate::MappedPayload>>, crate::ProductionIngestionError>
+        {
+            panic!("invalid requests must not map payloads")
+        }
+    }
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    let check = |manifest: &ModelManifest, name: &str| {
+        let mut runtime = build_runtime();
+        assert!(
+            load_production_model_instance_for_provider_with_row_tables(
+                &mut runtime,
+                manifest,
+                &NeverRead,
+                &provider,
+                &BTreeSet::from([name.to_string()]),
+            )
+            .is_err()
+        );
+    };
+    let mut manifest = crate::tests::manifest_with_tensors(vec![("weight", vec![2, 3])]);
+    check(&manifest, "missing");
+    manifest.tensors[0].shape = vec![6];
+    check(&manifest, "weight");
+    manifest.tensors[0].shape = vec![2, 3];
+    manifest.tensors[0].storage_dtype = ModelDType::Q8;
+    check(&manifest, "weight");
+    manifest.tensors[0].storage_dtype = ModelDType::F32;
+    manifest.tensors[0].layout = Some("unknown".into());
+    check(&manifest, "weight");
+    manifest.tensors[0].layout = None;
+    manifest.tensors[0].name = "layers.0.moe.experts_up_proj".into();
+    let config = ModelArchitectureConfig {
+        num_hidden_layers: 1,
+        mixture_of_experts: Some(MixtureOfExpertsConfig {
+            experts: 2,
+            experts_per_token: 1,
+            expert_intermediate_size: 4,
+            shared_expert_intermediate_size: None,
+            normalize_top_k: false,
+        }),
+        ..Default::default()
+    };
+    manifest.architecture_config = Some(config);
+    check(&manifest, "layers.0.moe.experts_up_proj");
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn production_config_round_trips_explicit_nonrotary_layers() {
+    let mut architecture =
+        architecture_config_from_first_native_model_config(&e2e_fixture_config());
+    architecture.rope_layers = Some(vec![false; architecture.num_hidden_layers as usize]);
+    architecture.rope_theta = 0.0;
+    let native = first_native_model_config_from_architecture_config(&architecture, 64, "olala");
+    assert_eq!(
+        native.architecture.position_encoding,
+        crate::PositionEncodingKind::None
+    );
+    native
+        .validate(&production_model_component_identity())
+        .unwrap();
+    let round_trip = architecture_config_from_first_native_model_config(&native);
+    assert_eq!(round_trip.rope_layers, architecture.rope_layers);
+    assert_eq!(round_trip.rope_theta, 0.0);
+
+    architecture.rope_layers.as_mut().unwrap()[0] = true;
+    let mixed = first_native_model_config_from_architecture_config(&architecture, 64, "olala");
+    assert_eq!(
+        mixed.architecture.position_encoding,
+        crate::PositionEncodingKind::Rotary
+    );
+    assert!(
+        mixed
+            .validate(&production_model_component_identity())
+            .is_err()
+    );
+    architecture.rope_layers = None;
+    let unspecified =
+        first_native_model_config_from_architecture_config(&architecture, 64, "olala");
+    assert_eq!(
+        unspecified.architecture.position_encoding,
+        crate::PositionEncodingKind::Rotary
+    );
+    assert!(
+        unspecified
+            .validate(&production_model_component_identity())
+            .is_err()
+    );
+}
+
 /// `register_qwen_component_artifact` must be safe to call unconditionally,
 /// every time a caller might need first-native generation, without the
 /// caller tracking its own "have I registered yet" state (task 12.4's
 /// design: `magnetar-cli` calls this before every `one_shot`/`ChatSession::
 /// open`). Proves the second call is a genuine no-op, not a panic or an
 /// error, regardless of whether the bytes differ from the first call's.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+/// A TurboQuant KV precision asked for a model whose heads are not a power
+/// of two of at least 8 falls back to f32 stores, records why, and
+/// generates exactly as with f32 stores (`turboquant-kv-history`).
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn turboquant_kv_stores_fall_back_to_f32_for_unsupported_head_widths() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let generate = |precisions: Option<KvPrecisions>| {
+        let mut model = ProductionLoadedModel::load(
+            fixture.clone(),
+            &payload_source,
+            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+            Arc::new(ReferenceCpuProvider::new()),
+        )
+        .expect("the model loads");
+        if let Some(precisions) = precisions {
+            model.request_kv_precisions(precisions);
+        }
+        let outcome = model
+            .generate(
+                ProductionGenerationRequest {
+                    prompt: PromptInput::TokenIds(vec![5, 6, 7]),
+                    parameters: GenerationParameters::greedy(),
+                    stop_conditions: StopConditions::default(),
+                    max_new_tokens: Some(3),
+                    max_generation_millis: None,
+                },
+                None,
+            )
+            .expect("generation succeeds");
+        (
+            outcome.result.output.generated_token_ids,
+            model.kv_precision_resolution(),
+        )
+    };
+    let (f32_tokens, _) = generate(None);
+    let (tq_tokens, resolution) = generate(Some(KvPrecisions::uniform(KvStorePrecision::Tq4)));
+    let resolution = resolution.expect("the prefill resolved the precisions");
+    assert_eq!(
+        resolution.requested,
+        KvPrecisions::uniform(KvStorePrecision::Tq4)
+    );
+    assert_eq!(resolution.resolved, KvPrecisions::default());
+    assert_eq!(resolution.fallbacks.len(), 2, "{:?}", resolution.fallbacks);
+    assert!(
+        resolution
+            .fallbacks
+            .iter()
+            .all(|reason| reason.contains("2 wide")),
+        "{:?}",
+        resolution.fallbacks
+    );
+    assert_eq!(tq_tokens, f32_tokens);
+}
+
+/// Two layers of two KV heads, 32 wide: every block precision's head width
+/// (`quantize-kv-history`), unlike the 2-wide canonical fixture.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn wide_head_fixture_config() -> FirstNativeModelConfig {
+    let architecture = first_native_architecture_metadata(64, 2, 2, 2, 32, 64, 258, 32);
+    let mut config = FirstNativeModelConfig::new(architecture, FirstNativeRopeConfig::standard(32));
+    config.hidden_activation = Some("silu".into());
+    config
+}
+
+/// The bytes a 256-row pooled set of [`wide_head_fixture_config`] takes in
+/// `precision`: 2 layers of K and V, 2 heads of 32 values each per row.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn wide_head_pool_set_bytes(precision: KvStorePrecision) -> u64 {
+    let row = precision.stored_bytes(1, 64, 32).expect("whole heads");
+    2 * 2 * 256 * row
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn load_wide_head_model() -> ProductionLoadedModel {
+    let (fixture, payload_source) = production_shaped_fixture(wide_head_fixture_config());
+    ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads")
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn generate_three_greedy_tokens(
+    model: &mut ProductionLoadedModel,
+    parameters: GenerationParameters,
+) -> Vec<TokenId> {
+    model
+        .generate(
+            ProductionGenerationRequest {
+                prompt: PromptInput::TokenIds(vec![5, 6, 7]),
+                parameters,
+                stop_conditions: StopConditions::default(),
+                max_new_tokens: Some(3),
+                max_generation_millis: None,
+            },
+            None,
+        )
+        .expect("generation succeeds")
+        .result
+        .output
+        .generated_token_ids
+}
+
+/// A request's KV precision override (`quantize-kv-history` 1.1) stores its
+/// K and V at their stored size in every precision the Reference CPU
+/// advertises, and wins over the model's own request.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_request_kv_override_admits_its_stores_at_their_stored_size() {
+    for precision in [
+        KvStorePrecision::F32,
+        KvStorePrecision::Bf16,
+        KvStorePrecision::Q8_0,
+        KvStorePrecision::Q4_0,
+        KvStorePrecision::Q2_0,
+    ] {
+        let mut model = load_wide_head_model();
+        let tokens = generate_three_greedy_tokens(
+            &mut model,
+            GenerationParameters::greedy().with_kv_precisions(KvPrecisions::uniform(precision)),
+        );
+        assert_eq!(tokens.len(), 3, "{}", precision.as_str());
+        assert_eq!(
+            model.kv_pool_bytes(),
+            wide_head_pool_set_bytes(precision),
+            "{}: the pooled set holds its stores at their stored size",
+            precision.as_str()
+        );
+    }
+
+    // The request's override wins over the model's request.
+    let mut model = load_wide_head_model();
+    model.request_kv_precisions(KvPrecisions::uniform(KvStorePrecision::Bf16));
+    let tokens = generate_three_greedy_tokens(
+        &mut model,
+        GenerationParameters::greedy()
+            .with_kv_precisions(KvPrecisions::uniform(KvStorePrecision::Q4_0)),
+    );
+    assert_eq!(tokens.len(), 3);
+    assert_eq!(
+        model.kv_pool_bytes(),
+        wide_head_pool_set_bytes(KvStorePrecision::Q4_0)
+    );
+}
+
+/// A block precision asked for a model whose heads are not whole 32-value
+/// blocks falls back to f32 stores, records why, and admits f32 bytes
+/// (`quantize-kv-history` 1.1).
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn block_kv_precisions_fall_back_to_f32_for_narrow_heads() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let mut model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads");
+    model.request_kv_precisions(KvPrecisions::uniform(KvStorePrecision::Q8_0));
+    generate_three_greedy_tokens(&mut model, GenerationParameters::greedy());
+    let resolution = model
+        .kv_precision_resolution()
+        .expect("the prefill resolved the precisions");
+    assert_eq!(resolution.resolved, KvPrecisions::default());
+    assert_eq!(resolution.fallbacks.len(), 2, "{:?}", resolution.fallbacks);
+    assert!(
+        resolution
+            .fallbacks
+            .iter()
+            .all(|reason| reason.contains("cannot store")),
+        "{:?}",
+        resolution.fallbacks
+    );
+    assert_eq!(model.kv_pool_bytes(), 256 * model.kv_bytes_per_token());
+}
+
+/// A KV budget admits the context its model's stored bytes per token allow
+/// (`quantize-kv-history` 1.4): the budget over one token's K and V bytes at
+/// every layer, `f32` until a prefill resolves another precision.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_kv_budget_admits_the_context_its_stored_bytes_per_token_allow() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads");
+    let config = &model.fixture.config;
+    let f32_per_token: u64 = config
+        .kv_row_widths()
+        .into_iter()
+        .zip(config.kv_value_row_widths())
+        .filter_map(|(key, value)| key.zip(value))
+        .map(|(key, value)| (key + value) * 4)
+        .sum();
+    let per_token = model.kv_bytes_per_token();
+    assert_eq!(per_token, f32_per_token);
+    assert_eq!(
+        model.kv_context_tokens_within(per_token * 4096 + per_token - 1),
+        Some(4096)
+    );
+    assert_eq!(model.kv_context_tokens_within(per_token - 1), Some(0));
+    assert_eq!(model.kv_context_tokens_within(0), Some(0));
+}
+
+/// A production generation encodes a plain-text prompt with the
+/// tokenizer's special tokens (its beginning-of-sequence token); a chat
+/// prompt, whose template writes them, and token ids are used as they are
+/// (`encode-plain-text-prompts-with-special-tokens`).
+#[test]
+fn plain_text_prompts_are_encoded_with_the_tokenizer_special_tokens() {
+    let mut metadata = crate::tests::generation_tokenizer_metadata();
+    metadata
+        .special_tokens
+        .push(SpecialToken::new(SpecialTokenKind::Bos, "<s>", 297));
+    let tokenizer = FixtureTokenizer::new(metadata);
+    let encode = |prompt| {
+        tokenize_prompt_input(&tokenizer, prompt_tokenization_request(prompt), None)
+            .expect("the prompt encodes")
+            .token_ids
+    };
+    let plain = encode(PromptInput::PlainText("hi".into()));
+    assert_eq!(plain.first(), Some(&297), "{plain:?} starts with the BOS");
+    assert!(!prompt_tokenization_request(PromptInput::ChatMessages(Vec::new())).add_special_tokens);
+    assert_eq!(encode(PromptInput::TokenIds(vec![5, 6])), vec![5, 6]);
+}
+
+/// Registering the Qwen artifact repeatedly is a no-op, even when the bytes
+/// differ, so callers do not have to track whether they registered it already.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn register_qwen_component_artifact_is_idempotent() {
@@ -54,10 +395,22 @@ fn production_loading_generates_end_to_end_with_a_non_canonical_qwen_config() {
             dynamic_scaling_supported: false,
             frequency_scaling: None,
         },
+        hidden_activation: Some("silu".into()),
+        rope_layers: None,
         rmsnorm_epsilon: 1e-6,
         tied_embeddings: false,
         attention_bias: false,
         mixture_of_experts: None,
+        layer_layout: None,
+        final_logit_softcapping: None,
+        per_layer_input_size: None,
+        latent_attention: None,
+        linear_attention: None,
+        norm_weight_offset: None,
+        attention_output_gate: false,
+        decoder_extensions: Default::default(),
+        moe_layers: None,
+        expert_routing: None,
         require_bos: false,
         require_pad: false,
         expected_added_tokens: None,
@@ -771,6 +1124,192 @@ fn resident_production_model_bookkeeping_stays_bounded_across_requests() {
     }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn failed_streaming_generation_releases_request_state_and_session() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let provider = Arc::new(ReferenceCpuProvider::new());
+    let mut model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        provider.clone(),
+    )
+    .unwrap();
+    // Run per node so removing a weight after the first token deterministically
+    // makes the next decode fail after a committed prefill.
+    model.step_replay.set_enabled(false);
+    model.set_prefill_buckets(Vec::new());
+    let weight = model
+        .runtime
+        .model_instances()
+        .instance(&model.instance)
+        .unwrap()
+        .definition()
+        .resource_bindings
+        .weights["layers.0.self_attn.q_proj"]
+        .clone();
+    let executor = provider.executor();
+    let saved = executor.read_tensor(&weight).unwrap();
+    let sessions_before = model.runtime.sessions().count();
+    let caches_before = model.runtime.kv_caches().caches().count();
+    let request = || ProductionGenerationRequest {
+        prompt: PromptInput::TokenIds(vec![5, 6, 7]),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(3),
+        max_generation_millis: None,
+    };
+    for observe_logits in [false, true] {
+        let mut removed = false;
+        let mut observed = 0;
+        let mut on_event = |event| {
+            if matches!(event, GenerationStreamEvent::Token { .. }) && !removed {
+                assert!(executor.release_tensor(&weight));
+                removed = true;
+            }
+            std::ops::ControlFlow::Continue(())
+        };
+        let result = if observe_logits {
+            model.generate_streaming_with_logits(request(), None, &mut on_event, &mut |_| {
+                observed += 1
+            })
+        } else {
+            model.generate_streaming(request(), None, &mut on_event)
+        };
+        assert!(removed, "the prefill produced a token");
+        assert_eq!(observed > 0, observe_logits);
+        assert!(
+            result.is_err(),
+            "decode should fail after its weight is removed"
+        );
+        assert_eq!(
+            model.runtime.sessions().count(),
+            sessions_before,
+            "failed request left a session"
+        );
+        assert_eq!(
+            model.runtime.kv_caches().caches().count(),
+            caches_before,
+            "failed request left a KV cache"
+        );
+        executor.write_tensor(weight.clone(), saved.clone());
+    }
+    model
+        .generate(request(), None)
+        .expect("later requests still succeed");
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn failed_generation_releases_session_before_a_first_commit() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let provider = Arc::new(ReferenceCpuProvider::new());
+    let mut model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        provider.clone(),
+    )
+    .unwrap();
+    model.set_prefill_buckets(Vec::new());
+    let executor = provider.executor();
+    let sessions_before = model.runtime.sessions().count();
+    let caches_before = model.runtime.kv_caches().caches().count();
+    let request = || ProductionGenerationRequest {
+        prompt: PromptInput::TokenIds(vec![5, 6, 7]),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(2),
+        max_generation_millis: None,
+    };
+    for name in [
+        "layers.0.self_attn.q_proj",
+        "layers.0.self_attn.v_proj",
+        "layers.0.mlp.down_proj",
+    ] {
+        let weight = model
+            .runtime
+            .model_instances()
+            .instance(&model.instance)
+            .unwrap()
+            .definition()
+            .resource_bindings
+            .weights[name]
+            .clone();
+        let saved = executor.read_tensor(&weight).unwrap();
+        assert!(executor.release_tensor(&weight));
+        let observation_start = model.runtime.kv_caches().observations().len();
+        assert!(model.generate(request(), None).is_err());
+        assert_eq!(model.runtime.sessions().count(), sessions_before);
+        assert_eq!(model.runtime.kv_caches().caches().count(), caches_before);
+        let cache = model.runtime.kv_caches().observations()[observation_start..]
+            .iter()
+            .find_map(|observation| observation.cache.clone())
+            .unwrap();
+        assert!(!model.runtime.memory().allocations().any(|allocation| {
+            allocation.state == MemoryAllocationState::Active
+                && allocation.request.owner == MemoryAllocationOwner::Session(cache.to_string())
+        }));
+        executor.write_tensor(weight, saved);
+    }
+    model
+        .generate(request(), None)
+        .expect("a later request can succeed");
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn failed_request_preparation_closes_its_session() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let mut model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .unwrap();
+    let before = model.runtime.sessions().count();
+    let request = ProductionGenerationRequest {
+        prompt: PromptInput::ChatMessages(vec![ChatMessage::new("user", "hello")]),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(2),
+        max_generation_millis: None,
+    };
+    assert!(matches!(
+        model.generate(request, None),
+        Err(InferenceApiError::PolicyDenied { .. })
+    ));
+    assert_eq!(
+        model.runtime.sessions().count(),
+        before,
+        "tokenization failure left a session"
+    );
+    let invalid_token = ProductionGenerationRequest {
+        prompt: PromptInput::TokenIds(vec![u32::MAX]),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(2),
+        max_generation_millis: None,
+    };
+    assert!(matches!(
+        model.generate(invalid_token, None),
+        Err(InferenceApiError::TokenizationFailed { .. })
+    ));
+    assert_eq!(model.runtime.sessions().count(), before);
+    let valid_request = ProductionGenerationRequest {
+        prompt: PromptInput::TokenIds(vec![5, 6, 7]),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(2),
+        max_generation_millis: None,
+    };
+    model
+        .generate(valid_request, None)
+        .expect("a later request can succeed");
+}
+
 /// `attribute-redacted-inference-costs` A06 (tasks 2.2/2.3): a request that
 /// crosses graph build, input upload, dispatch, materialization, sampling
 /// and commit is attributed per step with leaves that never exceed the
@@ -897,4 +1436,689 @@ fn production_generation_steps_are_attributed_by_phase_without_leaking_the_promp
         .generate(request(), None)
         .expect("generation succeeds");
     assert!(model.take_phase_attribution().steps.is_empty());
+}
+
+/// `per-layer-kv-geometry`: the multi-Device layer placement keeps every
+/// layer reusing an earlier layer's K/V with that layer, so no segment
+/// starts between them.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn layer_placement_keeps_kv_sharing_layers_with_their_source() {
+    let tensor = |name: &str| ModelTensorMetadata {
+        name: name.into(),
+        shape: vec![4],
+        storage_dtype: ModelDType::F32,
+        layout: None,
+        shard: None,
+        offset_bytes: Some(0),
+        size_bytes: Some(16),
+        quantization: None,
+        expected_compute_dtype: None,
+        digest: None,
+    };
+    let tensors: Vec<_> = (0..4)
+        .map(|layer| tensor(&format!("layers.{layer}.input_norm")))
+        .chain([tensor("token_embedding"), tensor("final_norm")])
+        .collect();
+    let layer = |kv_source_layer: Option<u32>| crate::LayerSpec {
+        sliding_window: None,
+        head_dim: 2,
+        num_key_value_heads: 1,
+        rope_theta: 10_000.0,
+        partial_rotary_factor: None,
+        value_from_key: false,
+        kv_source_layer,
+        intermediate_size: 4,
+    };
+    // Layer 3 reuses layer 1's K/V.
+    let layout = [layer(None), layer(None), layer(None), layer(Some(1))];
+    let none = std::collections::BTreeMap::new();
+    let bytes = layer_placement_bytes(4, &tensors, Some(&layout), &none);
+    assert_eq!(bytes.layers, vec![16; 4]);
+    assert_eq!((bytes.first, bytes.last), (16, 16));
+    assert_eq!(bytes.joined, vec![false, false, true, true]);
+    let uniform = layer_placement_bytes(4, &tensors, None, &none);
+    assert!(uniform.joined.is_empty());
+}
+
+/// `support-qwen38-flash-next` D12: the experts a Provider reads from tables
+/// stay in the artifact, so the placement of layers across Devices counts
+/// what is resident (the layer's attention, mixer and shared weights), not
+/// the tens of gigabytes of its routed experts.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn layer_placement_does_not_count_the_expert_tables_a_provider_maps() {
+    let tensor = |name: &str, size: u64| ModelTensorMetadata {
+        name: name.into(),
+        shape: vec![size / 4],
+        storage_dtype: ModelDType::F32,
+        layout: None,
+        shard: None,
+        offset_bytes: Some(0),
+        size_bytes: Some(size),
+        quantization: None,
+        expected_compute_dtype: None,
+        digest: None,
+    };
+    let tensors = vec![
+        tensor("layers.0.input_norm", 16),
+        tensor("layers.0.moe.experts_gate_proj", 1 << 30),
+        tensor("layers.1.input_norm", 16),
+        tensor("layers.1.moe.experts_gate_proj", 1 << 30),
+    ];
+    let tables: std::collections::BTreeMap<String, u64> = [
+        ("layers.0.moe.experts_gate_proj".to_string(), 8),
+        ("layers.1.moe.experts_gate_proj".to_string(), 8),
+    ]
+    .into();
+    let staged = layer_placement_bytes(2, &tensors, None, &Default::default());
+    assert_eq!(staged.layers, vec![(1 << 30) + 16; 2]);
+    let mapped = layer_placement_bytes(2, &tensors, None, &tables);
+    assert_eq!(mapped.layers, vec![16; 2]);
+}
+
+/// A loaded artifact's graph session exposes actual inventory shapes and
+/// does not fabricate weights from the baseline decoder configuration.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn artifact_weight_shapes_use_the_declared_inventory() {
+    let config = ModelArchitectureConfig {
+        hidden_size: 8,
+        intermediate_size: 16,
+        num_hidden_layers: 1,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 2,
+        vocab_size: 10,
+        ..Default::default()
+    };
+    let tensor = |name: &str, shape: Vec<u64>| ModelTensorMetadata {
+        name: name.into(),
+        shape,
+        storage_dtype: ModelDType::F32,
+        layout: None,
+        shard: None,
+        offset_bytes: None,
+        size_bytes: None,
+        quantization: None,
+        expected_compute_dtype: None,
+        digest: None,
+    };
+    let shapes = weight_shapes_for_artifact(
+        &config,
+        &[
+            tensor("layers.0.self_attn.q_norm", vec![2]),
+            tensor("layers.0.layer_scalar", vec![1]),
+            tensor("layers.0.self_attn.q_proj", vec![1, 1]),
+        ],
+    );
+    assert_eq!(shapes["layers.0.self_attn.q_norm"], vec![2]);
+    assert_eq!(shapes["layers.0.layer_scalar"], vec![1]);
+    assert_eq!(shapes["layers.0.self_attn.q_proj"], vec![1, 1]);
+    assert!(!shapes.contains_key("layers.0.input_norm"));
+    assert_eq!(shapes.len(), 3);
+}
+
+/// `per-layer-kv-geometry`: the weight shapes a Component's graph session
+/// gets follow each layer's geometry, and omit the K/V projections a layer
+/// does not have.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn weight_shapes_follow_the_layer_layout() {
+    let layer = |head_dim: u64,
+                 kv_heads: u32,
+                 intermediate_size: u64,
+                 value_from_key: bool,
+                 kv_source_layer: Option<u32>| crate::LayerSpec {
+        sliding_window: None,
+        head_dim,
+        num_key_value_heads: kv_heads,
+        rope_theta: 10_000.0,
+        partial_rotary_factor: None,
+        value_from_key,
+        kv_source_layer,
+        intermediate_size,
+    };
+    let config = ModelArchitectureConfig {
+        hidden_size: 8,
+        intermediate_size: 16,
+        num_hidden_layers: 3,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 2,
+        vocab_size: 10,
+        layer_layout: Some(vec![
+            layer(2, 2, 16, false, None),
+            layer(4, 1, 32, true, None),
+            layer(2, 2, 16, false, Some(0)),
+        ]),
+        ..Default::default()
+    };
+    let shapes = weight_shapes_for_architecture_config(&config);
+    assert_eq!(shapes["layers.0.self_attn.k_proj"], vec![8, 4]);
+    assert_eq!(shapes["layers.0.self_attn.v_proj"], vec![8, 4]);
+    // Layer 1: wider heads, one KV head, V derived from K, wider MLP.
+    assert_eq!(shapes["layers.1.self_attn.q_proj"], vec![8, 16]);
+    assert_eq!(shapes["layers.1.self_attn.k_proj"], vec![8, 4]);
+    assert!(!shapes.contains_key("layers.1.self_attn.v_proj"));
+    assert_eq!(shapes["layers.1.self_attn.o_proj"], vec![16, 8]);
+    assert_eq!(shapes["layers.1.mlp.down_proj"], vec![32, 8]);
+    // Layer 2 reuses layer 0's K/V.
+    assert_eq!(shapes["layers.2.self_attn.q_proj"], vec![8, 8]);
+    assert!(!shapes.contains_key("layers.2.self_attn.k_proj"));
+    assert!(!shapes.contains_key("layers.2.self_attn.v_proj"));
+}
+
+/// `express-latent-attention-forms`: a DeepSeek-V2-Lite-shaped configuration
+/// derives the split latent-attention projections instead of q/k/v, a dense
+/// first layer and routed later ones, no gate for an ungated shared expert,
+/// and the selection bias when routing declares one.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn latent_attention_and_mixed_expert_layers_derive_their_weight_shapes() {
+    let mla = crate::LatentAttentionConfig {
+        q_lora_rank: None,
+        kv_lora_rank: 512,
+        qk_nope_head_dim: 128,
+        qk_rope_head_dim: 64,
+        v_head_dim: 128,
+        norm_eps: None,
+    };
+    let config = ModelArchitectureConfig {
+        hidden_size: 2048,
+        intermediate_size: 10944,
+        num_hidden_layers: 2,
+        num_attention_heads: 16,
+        num_key_value_heads: 16,
+        head_dim: 192,
+        vocab_size: 102400,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        mixture_of_experts: Some(crate::MixtureOfExpertsConfig {
+            experts: 64,
+            experts_per_token: 6,
+            expert_intermediate_size: 1408,
+            shared_expert_intermediate_size: Some(2816),
+            normalize_top_k: false,
+        }),
+        latent_attention: Some(mla),
+        moe_layers: Some(vec![false, true]),
+        expert_routing: Some(crate::ExpertRoutingConfig {
+            scoring: crate::ExpertScoring::Softmax,
+            groups: None,
+            routed_scaling_factor: 1.0,
+            selection_bias: true,
+            normalization: None,
+            shared_expert_gated: false,
+        }),
+        ..Default::default()
+    };
+    let shapes = weight_shapes_for_architecture_config(&config);
+    for (name, shape) in [
+        ("layers.0.self_attn.q_nope_proj", vec![2048, 16 * 128]),
+        ("layers.0.self_attn.q_rope_proj", vec![2048, 16 * 64]),
+        ("layers.0.self_attn.kv_a_proj", vec![2048, 512]),
+        ("layers.0.self_attn.kv_a_norm", vec![512]),
+        ("layers.0.self_attn.k_rope_proj", vec![2048, 64]),
+        ("layers.0.self_attn.k_nope_proj", vec![512, 16 * 128]),
+        ("layers.0.self_attn.v_proj", vec![512, 16 * 128]),
+        ("layers.0.self_attn.o_proj", vec![16 * 128, 2048]),
+        ("layers.0.mlp.gate_proj", vec![2048, 10944]),
+        ("layers.1.moe.router_proj", vec![2048, 64]),
+        ("layers.1.moe.shared_down_proj", vec![2816, 2048]),
+        ("layers.1.moe.selection_bias", vec![64]),
+    ] {
+        assert_eq!(shapes.get(name), Some(&shape), "{name}");
+    }
+    for absent in [
+        "layers.0.self_attn.q_proj",
+        "layers.0.self_attn.k_proj",
+        "layers.0.self_attn.q_a_proj",
+        "layers.0.moe.router_proj",
+        "layers.1.mlp.gate_proj",
+        "layers.1.moe.shared_expert_gate",
+    ] {
+        assert!(!shapes.contains_key(absent), "{absent}");
+    }
+    // A low-rank query adds its projection and norm and narrows the split
+    // query projections' input.
+    let low_rank = ModelArchitectureConfig {
+        latent_attention: Some(crate::LatentAttentionConfig {
+            q_lora_rank: Some(1536),
+            ..mla
+        }),
+        ..config
+    };
+    let shapes = weight_shapes_for_architecture_config(&low_rank);
+    assert_eq!(shapes["layers.0.self_attn.q_a_proj"], vec![2048, 1536]);
+    assert_eq!(shapes["layers.0.self_attn.q_a_norm"], vec![1536]);
+    assert_eq!(
+        shapes["layers.0.self_attn.q_nope_proj"],
+        vec![1536, 16 * 128]
+    );
+}
+
+/// `support-qwen38-flash-next`: residual streams replace the decoder's
+/// norms with each block's gated residual (checkpoint `[out, in]` order)
+/// and the final mix, and an indexed attention layer adds its indexer's
+/// projection and norms.
+/// `support-qwen38-flash-next`, design D8: the tables a model keeps and reads
+/// by row are the n-gram embedding tables of the layers that declare one.
+#[test]
+fn the_row_addressed_tables_are_the_ngram_tables_of_the_declared_layers() {
+    assert!(row_addressed_tables(None).is_empty());
+    let mut config = crate::ModelArchitectureConfig::default();
+    assert!(row_addressed_tables(Some(&config)).is_empty());
+    config.decoder_extensions.ngram_embeddings = Some(crate::NgramEmbeddingConfig {
+        layers: vec![false, true, false, true],
+        ngram_size: 3,
+        heads_per_ngram: 2,
+        embedding_dim: 8,
+        conv_kernel: 4,
+        vocabulary_base: 40,
+        vocabulary_multiple: 8,
+        seed: 1,
+        eos_token: 0,
+    });
+    assert_eq!(
+        row_addressed_tables(Some(&config)),
+        std::collections::BTreeSet::from([
+            "layers.1.ple.table".to_string(),
+            "layers.3.ple.table".to_string()
+        ])
+    );
+}
+
+/// `support-qwen38-flash-next`, design D11: the tensors offered as expert
+/// tables are the three projections of the routed experts of every layer that
+/// has them, each with the number of experts it stacks.
+#[test]
+fn the_expert_tables_are_the_routed_experts_projections_of_the_moe_layers() {
+    assert!(expert_tables(None).is_empty());
+    let mut config = crate::ModelArchitectureConfig {
+        num_hidden_layers: 3,
+        ..Default::default()
+    };
+    assert!(expert_tables(Some(&config)).is_empty(), "a dense model");
+    config.mixture_of_experts = Some(crate::MixtureOfExpertsConfig {
+        experts: 8,
+        experts_per_token: 2,
+        expert_intermediate_size: 4,
+        shared_expert_intermediate_size: None,
+        normalize_top_k: true,
+    });
+    let every_layer = expert_tables(Some(&config));
+    assert_eq!(every_layer.len(), 9);
+    assert!(every_layer.values().all(|experts| *experts == 8));
+    assert!(every_layer.contains_key("layers.2.moe.experts_down_proj"));
+    config.moe_layers = Some(vec![false, true, false]);
+    assert_eq!(
+        expert_tables(Some(&config))
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            "layers.1.moe.experts_down_proj",
+            "layers.1.moe.experts_gate_proj",
+            "layers.1.moe.experts_up_proj"
+        ]
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen4_exp_residual_streams_and_indexer_derive_their_weight_shapes() {
+    let config = ModelArchitectureConfig {
+        hidden_size: 32,
+        intermediate_size: 12,
+        num_hidden_layers: 2,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 16,
+        vocab_size: 64,
+        linear_attention: Some(crate::LinearAttentionConfig {
+            layers: vec![true, false],
+            key_heads: 2,
+            value_heads: 4,
+            key_head_dim: 8,
+            value_head_dim: 8,
+            conv_kernel: 4,
+        }),
+        attention_output_gate: true,
+        mixture_of_experts: Some(crate::MixtureOfExpertsConfig {
+            experts: 4,
+            experts_per_token: 2,
+            expert_intermediate_size: 12,
+            shared_expert_intermediate_size: Some(12),
+            normalize_top_k: true,
+        }),
+        decoder_extensions: crate::DecoderExtensions {
+            hyper_connections: Some(crate::HyperConnectionConfig {
+                streams: 4,
+                lowrank: 6,
+            }),
+            token_selection: Some(crate::TokenSelectionConfig {
+                heads: 2,
+                key_heads: 1,
+                head_dim: 8,
+                budget: 32,
+                compress_ratio: 4,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let shapes = weight_shapes_for_architecture_config(&config);
+    // No decoder norms: every block has its own gated residual.
+    for name in [
+        "final_norm",
+        "layers.0.input_norm",
+        "layers.1.post_attn_norm",
+    ] {
+        assert!(!shapes.contains_key(name), "{name}");
+    }
+    for block in ["layers.0.attn_hyper", "layers.1.mlp_hyper"] {
+        assert_eq!(shapes[&format!("{block}.norm")], vec![128]);
+        assert_eq!(shapes[&format!("{block}.down")], vec![6, 128]);
+        assert_eq!(shapes[&format!("{block}.up")], vec![128, 6]);
+        assert_eq!(shapes[&format!("{block}.inject")], vec![4, 128]);
+    }
+    // The final mix has no injection.
+    assert_eq!(shapes["final_hyper.down"], vec![6, 128]);
+    assert!(!shapes.contains_key("final_hyper.inject"));
+    // The linear layer keeps no attention weights or indexer.
+    assert!(!shapes.contains_key("layers.0.self_attn.index_q_proj"));
+    assert_eq!(shapes["layers.0.linear_attn.in_qkv"], vec![64, 32]);
+    // The indexed layer: gated query, indexer projection and norms.
+    assert_eq!(shapes["layers.1.self_attn.q_proj"], vec![32, 64]);
+    assert_eq!(shapes["layers.1.self_attn.index_q_proj"], vec![32, 16]);
+    assert_eq!(shapes["layers.1.self_attn.index_k_proj"], vec![32, 8]);
+    assert_eq!(shapes["layers.1.self_attn.index_q_norm"], vec![8]);
+    assert_eq!(shapes["layers.1.self_attn.index_k_norm"], vec![8]);
+    // Every layer is a mixture of experts with a gated shared expert.
+    assert_eq!(shapes["layers.1.moe.router_proj"], vec![32, 4]);
+    assert_eq!(shapes["layers.0.moe.shared_expert_gate"], vec![32, 1]);
+}
+
+/// `support-qwen38-flash-next`: a layer's n-gram embedding derives its
+/// table (the 16 heads' prime vocabularies above 40, padded to a multiple of
+/// 8: the 1,176 rows the tiny Qwen4-Exp bundle stores in four shards), the
+/// projections into the streams, the norms and the convolution.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen4_exp_ngram_embedding_derives_its_weight_shapes() {
+    let config = ModelArchitectureConfig {
+        hidden_size: 32,
+        intermediate_size: 12,
+        num_hidden_layers: 2,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 16,
+        vocab_size: 64,
+        decoder_extensions: crate::DecoderExtensions {
+            hyper_connections: Some(crate::HyperConnectionConfig {
+                streams: 4,
+                lowrank: 6,
+            }),
+            ngram_embeddings: Some(crate::NgramEmbeddingConfig {
+                layers: vec![true, false],
+                embedding_dim: 32,
+                conv_kernel: 4,
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                vocabulary_base: 40,
+                vocabulary_multiple: 8,
+                seed: 1234,
+                eos_token: 2,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let shapes = weight_shapes_for_architecture_config(&config);
+    assert_eq!(shapes["layers.0.ple.table"], vec![1176, 2]);
+    assert_eq!(shapes["layers.0.ple.key"], vec![128, 32]);
+    assert_eq!(shapes["layers.0.ple.value"], vec![32, 32]);
+    for norm in ["norm_key", "norm_query", "norm_conv"] {
+        assert_eq!(shapes[&format!("layers.0.ple.{norm}")], vec![128]);
+    }
+    assert_eq!(shapes["layers.0.ple.conv1d"], vec![128, 4]);
+    // Only the layers that declare one.
+    assert!(!shapes.contains_key("layers.1.ple.table"));
+}
+
+// ---------------------------------------------------------------------------
+// Output constraints (`enforce-precompiled-output-constraints`) on the Qwen
+// fixture. The fixture tokenizer is byte-level: token `t` in `1..=256` emits
+// byte `t - 1`, token 0 is EOS and token 257 is BOS.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn load_constraint_fixture_model() -> ProductionLoadedModel {
+    let (fixture, payload_source) =
+        production_shaped_fixture(crate::first_native_runtime::fixture::e2e_fixture_config());
+    ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads")
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn constrained_request(
+    constraint: crate::output_constraints::OutputConstraint,
+    max_new_tokens: usize,
+) -> ProductionGenerationRequest {
+    ProductionGenerationRequest {
+        prompt: PromptInput::TokenIds(vec![5, 6, 7]),
+        parameters: GenerationParameters {
+            output_constraint: Some(constraint),
+            ..GenerationParameters::greedy()
+        },
+        stop_conditions: StopConditions {
+            eos: crate::EosPolicy {
+                eos_token_ids: vec![crate::first_native_runtime::fixture::E2E_FIXTURE_EOS_TOKEN],
+                ..crate::EosPolicy::default()
+            },
+            ..StopConditions::default()
+        },
+        max_new_tokens: Some(max_new_tokens),
+        max_generation_millis: None,
+    }
+}
+
+/// The bytes of the non-EOS tokens in `tokens`, or `None` if a token is
+/// neither a byte token nor EOS.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn fixture_output_bytes(tokens: &[TokenId]) -> Option<Vec<u8>> {
+    let eos = crate::first_native_runtime::fixture::E2E_FIXTURE_EOS_TOKEN;
+    tokens
+        .iter()
+        .filter(|token| **token != eos)
+        .map(|token| match token {
+            1..=256 => Some((token - 1) as u8),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_regex_constraint_emits_only_grammar_tokens_and_finishes_on_eos() {
+    let grammar = crate::output_constraints::OutputGrammar::Regex("[a-c]{2,4}".into());
+    let automaton = crate::output_constraints::compile(
+        &grammar,
+        &crate::output_constraints::ConstraintBudgets::default(),
+    )
+    .expect("the pattern compiles");
+    let mut model = load_constraint_fixture_model();
+    let generation = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::regex("[a-c]{2,4}"),
+                12,
+            ),
+            None,
+        )
+        .expect("constrained generation succeeds");
+    let output = &generation.result.output;
+    let bytes = fixture_output_bytes(&output.generated_token_ids)
+        .expect("every emitted token is a byte token or EOS");
+    assert!(automaton.run(automaton.start(), &bytes).is_some());
+    assert_eq!(output.finish_reason, FinishReason::EosToken);
+    assert!(
+        automaton.matches(&bytes),
+        "{:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!((2..=4).contains(&bytes.len()));
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_json_schema_constraint_keeps_every_emitted_token_on_the_grammar() {
+    let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#;
+    let automaton = crate::output_constraints::compile(
+        &crate::output_constraints::OutputGrammar::JsonSchema(schema.into()),
+        &crate::output_constraints::ConstraintBudgets::default(),
+    )
+    .expect("the schema compiles");
+    let mut model = load_constraint_fixture_model();
+    let generation = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::json_schema(schema),
+                28,
+            ),
+            None,
+        )
+        .expect("constrained generation succeeds");
+    let output = &generation.result.output;
+    let bytes = fixture_output_bytes(&output.generated_token_ids)
+        .expect("every emitted token is a byte token or EOS");
+    assert!(
+        automaton.run(automaton.start(), &bytes).is_some(),
+        "emitted bytes left the grammar: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    if output.finish_reason == FinishReason::EosToken {
+        let document: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("a finished output is JSON");
+        assert!(document["n"].is_i64() || document["n"].is_u64());
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_constraint_with_no_valid_token_fails_with_a_structured_error() {
+    // The first byte of "é" is not a whole-UTF-8 token in the byte fixture,
+    // so no token can start the output.
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(
+            constrained_request(crate::output_constraints::OutputConstraint::regex("é"), 4),
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("no unconstrained fallback is produced"));
+    assert!(
+        matches!(&error, InferenceApiError::GenerationFailed { reason } if reason.contains("no valid token")),
+        "{error:?}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_unsupported_constraint_is_refused_before_decoding() {
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(
+            constrained_request(crate::output_constraints::OutputConstraint::regex("a."), 4),
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("the wildcard is refused"));
+    assert!(
+        matches!(&error, InferenceApiError::Unsupported { reason } if reason.contains("'.' wildcard")),
+        "{error:?}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_constraint_is_refused_on_the_prefix_reuse_step_path() {
+    let mut model = load_constraint_fixture_model();
+    let mut request = constrained_request(
+        crate::output_constraints::OutputConstraint::regex("[a-c]+"),
+        4,
+    );
+    request.parameters.prefix_scope = Some("constraint-scope".into());
+    let error = model
+        .generate(request, None)
+        .err()
+        .unwrap_or_else(|| panic!("the step path refuses the constraint"));
+    assert!(
+        matches!(&error, InferenceApiError::Unsupported { reason } if reason.contains("step path")),
+        "{error:?}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_fixture_vocabulary_maps_byte_tokens_and_refuses_special_and_partial_ones() {
+    let tokenizer =
+        crate::first_native_runtime::fixture::e2e_fixture_tokenizer().expect("fixture tokenizer");
+    let vocabulary =
+        crate::output_constraints::vocabulary_from_tokenizer(&tokenizer).expect("vocabulary");
+    assert_eq!(vocabulary.len(), 258);
+    assert_eq!(
+        vocabulary.bytes(66),
+        b"A",
+        "token byte+1 emits the byte (66 is 65 = A)"
+    );
+    assert!(vocabulary.bytes(0).is_empty(), "EOS has no bytes");
+    assert!(vocabulary.bytes(257).is_empty(), "BOS has no bytes");
+    assert!(
+        vocabulary.bytes(200).is_empty(),
+        "a lone non-ASCII byte is not whole UTF-8"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_boolean_schema_finishes_with_a_document_that_validates() {
+    let schema = r#"{"type":"boolean"}"#;
+    let mut model = load_constraint_fixture_model();
+    let generation = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::json_schema(schema),
+                8,
+            ),
+            None,
+        )
+        .expect("constrained generation succeeds");
+    let output = &generation.result.output;
+    assert_eq!(output.finish_reason, FinishReason::EosToken);
+    let bytes = fixture_output_bytes(&output.generated_token_ids).expect("byte tokens");
+    let document: serde_json::Value = serde_json::from_slice(&bytes).expect("the output is JSON");
+    assert!(document.is_boolean(), "{document}");
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_constraint_over_its_budget_is_a_structured_rejection() {
+    let mut constraint = crate::output_constraints::OutputConstraint::regex("[a-c]{2,4}");
+    constraint.budgets.max_dfa_states = 2;
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(constrained_request(constraint, 4), None)
+        .err()
+        .unwrap_or_else(|| panic!("the budget refuses the constraint"));
+    assert!(
+        matches!(&error, InferenceApiError::GenerationRejected { reason } if reason.contains("dfa states")),
+        "{error:?}"
+    );
 }

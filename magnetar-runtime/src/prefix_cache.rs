@@ -8,12 +8,13 @@
 //! default.
 
 use crate::{
-    DeviceBinding, FallbackClass, GenerationModelReference, InferenceSessionId, KvCache, KvCacheId,
-    KvCacheLifecycleState, MemoryAllocationClass, MemoryAllocationId, MemoryAllocationLifetime,
-    MemoryAllocationOwner, MemoryAllocationRequest, MemoryDTypeRelation, MemoryManager,
-    MemoryPlacement, PrefixFingerprint, ProviderBinding, ResourceAffinity, TokenId, TokenizerId,
+    AdapterSetId, DeviceBinding, FallbackClass, GenerationModelReference, InferenceSessionId,
+    KvCache, KvCacheId, KvCacheLifecycleState, MemoryAllocationClass, MemoryAllocationId,
+    MemoryAllocationLifetime, MemoryAllocationOwner, MemoryAllocationRequest, MemoryDTypeRelation,
+    MemoryManager, MemoryPlacement, PrefixFingerprint, ProviderBinding, ResourceAffinity, TokenId,
+    TokenizerId,
 };
-use std::{collections::BTreeMap, error::Error, fmt};
+use std::{collections::BTreeMap, error::Error, fmt, num::NonZeroUsize};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PrefixCacheEntryId(String);
@@ -40,13 +41,27 @@ impl fmt::Display for PrefixCacheEntryId {
     }
 }
 
+/// Version of the compatibility fingerprint built by
+/// [`PrefixCacheFingerprint::from_compatibility`] (D07). The version is hashed
+/// into the fingerprint and compared on lookup, so a fingerprint of another
+/// version never matches: a different version means no reuse.
+pub const PREFIX_FINGERPRINT_VERSION: u32 = 2;
+
+/// Version of the token-only fingerprint built by
+/// [`PrefixCacheFingerprint::from_validated_tokens`]. It binds tokens, model key
+/// and tokenizer only, so it never matches a version-2 fingerprint.
+pub const LEGACY_PREFIX_FINGERPRINT_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrefixCacheFingerprint {
     value: PrefixFingerprint,
     token_length: u32,
+    version: u32,
 }
 
 impl PrefixCacheFingerprint {
+    /// The legacy token-only fingerprint (version 1). Kept for callers that
+    /// bind only tokens, model key and tokenizer.
     pub fn from_validated_tokens(
         token_ids: &[TokenId],
         model_key: &str,
@@ -55,7 +70,31 @@ impl PrefixCacheFingerprint {
         Self {
             value: PrefixFingerprint::from_tokens(token_ids, model_key, tokenizer),
             token_length: token_ids.len() as u32,
+            version: LEGACY_PREFIX_FINGERPRINT_VERSION,
         }
+    }
+
+    /// The versioned compatibility fingerprint (D07, version
+    /// [`PREFIX_FINGERPRINT_VERSION`]). It binds the tokens to every field of
+    /// `compatibility` (model and revision, tokenizer and revision, template,
+    /// position encoding, attention implementation, KV dtype/layout, adapter
+    /// set) and to `sharing_scope`, each length-prefixed so that no two
+    /// different field sets encode alike.
+    ///
+    /// Fails closed: the fingerprint is refused when a field that must be
+    /// declared is absent, or the scope is empty, since an absent field could
+    /// otherwise match a prefix computed under a different one.
+    pub fn from_compatibility(
+        token_ids: &[TokenId],
+        compatibility: &PrefixCacheCompatibility,
+        sharing_scope: &str,
+    ) -> Result<Self, PrefixCacheError> {
+        let header = compatibility.canonical_header(sharing_scope)?;
+        Ok(Self {
+            value: PrefixFingerprint::from_tokens(token_ids, &header, &compatibility.tokenizer),
+            token_length: token_ids.len() as u32,
+            version: PREFIX_FINGERPRINT_VERSION,
+        })
     }
 
     pub fn value(&self) -> &PrefixFingerprint {
@@ -64,6 +103,10 @@ impl PrefixCacheFingerprint {
 
     pub const fn token_length(&self) -> u32 {
         self.token_length
+    }
+
+    pub const fn version(&self) -> u32 {
+        self.version
     }
 }
 
@@ -198,6 +241,19 @@ pub struct PrefixCacheCompatibility {
     pub template: Option<String>,
     pub position_encoding: Option<String>,
     pub attention_implementation: Option<String>,
+    /// The KV precision of the history the prefix was written in, named as
+    /// `KvCacheCompatibility::quantization_mode` names it
+    /// (`quantize-kv-history` 1.3); `None` for f32 history.
+    pub quantization_mode: Option<String>,
+    /// The active adapter set the prefix history was computed under. An
+    /// absent set and the empty set are the same: no adapter contributes.
+    pub adapter: Option<AdapterSetId>,
+    /// The model-instance identity scope the prefix history was computed under
+    /// (`ModelBoundIdentity::cache_scope`). It changes on reload, invalidation,
+    /// adapter activation or semantic mutation, so a prefix written under one
+    /// scope is never reused under another. `None` is the unscoped key that
+    /// predates model scopes: its fingerprint bytes are unchanged.
+    pub model_scope: Option<String>,
 }
 
 impl PrefixCacheCompatibility {
@@ -210,11 +266,17 @@ impl PrefixCacheCompatibility {
             template: None,
             position_encoding: None,
             attention_implementation: None,
+            quantization_mode: None,
+            adapter: None,
+            model_scope: None,
         }
     }
 
     pub fn validate_reuse(&self, requested: &Self) -> Result<(), PrefixCacheError> {
         if self.model != requested.model || self.model_revision != requested.model_revision {
+            return Err(PrefixCacheError::PrefixModelMismatch);
+        }
+        if self.model_scope != requested.model_scope {
             return Err(PrefixCacheError::PrefixModelMismatch);
         }
         if self.tokenizer != requested.tokenizer
@@ -231,8 +293,82 @@ impl PrefixCacheCompatibility {
         if self.attention_implementation != requested.attention_implementation {
             return Err(PrefixCacheError::PrefixEntryIncompatible);
         }
+        if self.quantization_mode != requested.quantization_mode {
+            return Err(PrefixCacheError::PrefixKvPrecisionMismatch);
+        }
+        if AdapterSetId::effective(self.adapter.as_ref())
+            != AdapterSetId::effective(requested.adapter.as_ref())
+        {
+            return Err(PrefixCacheError::PrefixAdapterMismatch);
+        }
         Ok(())
     }
+
+    /// The canonical field encoding hashed into a version-2 fingerprint. Every
+    /// field is written as `name=len:value;`, so values cannot run into one
+    /// another. An absent adapter set and the empty set encode alike, as they
+    /// do in [`Self::validate_reuse`]. An absent KV quantization mode encodes as
+    /// `f32`, the history it stands for.
+    ///
+    /// Fails closed with [`PrefixCacheError::PrefixFingerprintIncomplete`] when
+    /// a field that must be declared is absent, or the sharing scope is empty.
+    fn canonical_header(&self, sharing_scope: &str) -> Result<String, PrefixCacheError> {
+        let (Some(model_revision), Some(tokenizer_revision), Some(template)) = (
+            declared_field(&self.model_revision),
+            declared_field(&self.tokenizer_revision),
+            declared_field(&self.template),
+        ) else {
+            return Err(PrefixCacheError::PrefixFingerprintIncomplete);
+        };
+        let (Some(position), Some(attention)) = (
+            declared_field(&self.position_encoding),
+            declared_field(&self.attention_implementation),
+        ) else {
+            return Err(PrefixCacheError::PrefixFingerprintIncomplete);
+        };
+        if sharing_scope.is_empty() {
+            return Err(PrefixCacheError::PrefixFingerprintIncomplete);
+        }
+        let dtype = self.quantization_mode.as_deref().unwrap_or("f32");
+        let adapter = AdapterSetId::effective(self.adapter.as_ref())
+            .map_or("none", |set| set.as_str())
+            .to_owned();
+        let mut header = String::new();
+        push_canonical_field(
+            &mut header,
+            "fingerprint",
+            &PREFIX_FINGERPRINT_VERSION.to_string(),
+        );
+        push_canonical_field(&mut header, "model", &format!("{:?}", self.model));
+        push_canonical_field(&mut header, "model-revision", model_revision);
+        push_canonical_field(&mut header, "tokenizer", self.tokenizer.as_str());
+        push_canonical_field(&mut header, "tokenizer-revision", tokenizer_revision);
+        push_canonical_field(&mut header, "template", template);
+        push_canonical_field(&mut header, "position", position);
+        push_canonical_field(&mut header, "attention", attention);
+        push_canonical_field(&mut header, "dtype", dtype);
+        push_canonical_field(&mut header, "adapter", &adapter);
+        // Written only when a model scope is declared, so an unscoped header
+        // (`None`) is byte-identical to the header before model scopes existed.
+        // A declared but empty scope fails closed, like any other empty field.
+        if let Some(model_scope) = &self.model_scope {
+            if model_scope.is_empty() {
+                return Err(PrefixCacheError::PrefixFingerprintIncomplete);
+            }
+            push_canonical_field(&mut header, "model-scope", model_scope);
+        }
+        push_canonical_field(&mut header, "scope", sharing_scope);
+        Ok(header)
+    }
+}
+
+/// A field that is declared: present and not empty.
+fn declared_field(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| !value.is_empty())
+}
+
+fn push_canonical_field(header: &mut String, name: &str, value: &str) {
+    header.push_str(&format!("{name}={}:{value};", value.len()));
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -467,11 +603,37 @@ impl PrefixCacheObservation {
     }
 }
 
+/// Lookup counters of a [`PrefixCacheManager`]. These count lookups, not
+/// prefill work: a hit means the index named a reusable entry, and nothing here
+/// measures tokens or time actually saved (that is reported by the batch path).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PrefixCacheStats {
+    /// Every call to [`PrefixCacheManager::lookup`].
+    pub lookups: u64,
+    /// Lookups that returned a reusable exact-length entry.
+    pub exact_hits: u64,
+    /// Lookups that returned a reusable shorter prefix (only when partial reuse
+    /// was requested).
+    pub partial_hits: u64,
+    /// Lookups that found no candidate entry.
+    pub misses: u64,
+    /// Lookups that found a candidate but refused it (incompatible, denied by
+    /// policy, stale, evicted or invalid). Each is a safe miss.
+    pub safe_misses: u64,
+    /// Entries evicted to keep the index within its bound.
+    pub capacity_evictions: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrefixCacheManager {
     next_id: u64,
     entries: BTreeMap<PrefixCacheEntryId, PrefixCacheEntry>,
     observations: Vec<PrefixCacheObservation>,
+    max_entries: Option<NonZeroUsize>,
+    stats: PrefixCacheStats,
+    /// Logical use clock: the manager has no time source, so a successful reuse
+    /// stamps the entry with a value past every stamp seen so far.
+    access_clock: u64,
 }
 
 impl Default for PrefixCacheManager {
@@ -486,7 +648,48 @@ impl PrefixCacheManager {
             next_id: 1,
             entries: BTreeMap::new(),
             observations: Vec::new(),
+            max_entries: None,
+            stats: PrefixCacheStats::default(),
+            access_clock: 0,
         }
+    }
+
+    /// Bounds the index to `max_entries` live entries. Creating an entry past
+    /// the bound evicts the least recently used reusable entry (`Ready`,
+    /// `Sealed` or `Stale`; an `Active` entry is never evicted). When none can
+    /// be evicted, creation fails with [`PrefixCacheError::PrefixMemoryPressure`].
+    pub fn with_max_entries(mut self, max_entries: NonZeroUsize) -> Self {
+        self.max_entries = Some(max_entries);
+        self
+    }
+
+    /// Sets or clears the index bound (see [`Self::with_max_entries`]). Clearing
+    /// it does not evict anything; a later create past a bound does.
+    pub fn set_max_entries(&mut self, max_entries: Option<NonZeroUsize>) {
+        self.max_entries = max_entries;
+    }
+
+    pub fn max_entries(&self) -> Option<NonZeroUsize> {
+        self.max_entries
+    }
+
+    /// The lookup counters since the manager was created.
+    pub fn stats(&self) -> PrefixCacheStats {
+        self.stats
+    }
+
+    /// Entries that are not terminal (`Evicted`, `Released`): the ones that
+    /// occupy the index bound.
+    fn live_entry_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| {
+                !matches!(
+                    entry.lifecycle,
+                    PrefixCacheLifecycleState::Evicted | PrefixCacheLifecycleState::Released
+                )
+            })
+            .count()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &PrefixCacheEntry> {
@@ -514,9 +717,21 @@ impl PrefixCacheManager {
 
     pub fn create(
         &mut self,
-        mut entry: PrefixCacheEntry,
+        entry: PrefixCacheEntry,
         policy: &PrefixCachePolicy,
     ) -> Result<PrefixCacheEntryId, PrefixCacheError> {
+        self.create_with_evictions(entry, policy)
+            .map(|(id, _evicted)| id)
+    }
+
+    /// Creates an entry as [`Self::create`] does, and also returns the entries
+    /// evicted to keep the index within its bound. A caller that holds memory
+    /// for those entries releases it.
+    pub fn create_with_evictions(
+        &mut self,
+        mut entry: PrefixCacheEntry,
+        policy: &PrefixCachePolicy,
+    ) -> Result<(PrefixCacheEntryId, Vec<PrefixCacheEntryId>), PrefixCacheError> {
         if !policy.enabled {
             return Err(PrefixCacheError::PrefixCacheDisabled);
         }
@@ -539,6 +754,7 @@ impl PrefixCacheManager {
         {
             return Err(PrefixCacheError::PrefixEntryIncompatible);
         }
+        let evicted = self.make_room()?;
         let id = PrefixCacheEntryId::runtime_issued(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         entry.id = id.clone();
@@ -550,7 +766,67 @@ impl PrefixCacheManager {
             "prefix cache entry created",
             None,
         );
-        Ok(id)
+        Ok((id, evicted))
+    }
+
+    /// Makes room for one entry under the bound. Terminal entries (`Evicted`,
+    /// `Released`) are dropped first, since they can never be reused; then the
+    /// least recently used reusable entries are evicted until the live count
+    /// is below the bound. Returns the evicted identities.
+    fn make_room(&mut self) -> Result<Vec<PrefixCacheEntryId>, PrefixCacheError> {
+        let Some(max_entries) = self.max_entries else {
+            return Ok(Vec::new());
+        };
+        // Choose every victim before mutating anything: when the bound cannot be
+        // met, the refusal leaves the index exactly as it was.
+        let needed = (self.live_entry_count() + 1).saturating_sub(max_entries.get());
+        let mut candidates = self
+            .entries
+            .values()
+            .filter(|entry| {
+                matches!(
+                    entry.lifecycle,
+                    PrefixCacheLifecycleState::Ready
+                        | PrefixCacheLifecycleState::Sealed
+                        | PrefixCacheLifecycleState::Stale
+                )
+            })
+            .collect::<Vec<_>>();
+        if candidates.len() < needed {
+            return Err(PrefixCacheError::PrefixMemoryPressure);
+        }
+        // A stable sort keeps identity order among equal stamps.
+        candidates.sort_by_key(|entry| (entry.last_used_at_millis, entry.hit_count));
+        let victims = candidates
+            .into_iter()
+            .take(needed)
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>();
+        self.entries.retain(|_, entry| {
+            !matches!(
+                entry.lifecycle,
+                PrefixCacheLifecycleState::Evicted | PrefixCacheLifecycleState::Released
+            )
+        });
+        // Every victim was chosen in a reusable state, which may move to Evicting.
+        for victim in &victims {
+            self.evict(victim)?;
+            self.stats.capacity_evictions += 1;
+        }
+        Ok(victims)
+    }
+
+    /// Records a successful reuse of `id`: its stamp moves past every stamp so
+    /// far and its hit count grows, so the LRU policy keeps hot prefixes.
+    fn touch(&mut self, id: &PrefixCacheEntryId) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            self.access_clock = self
+                .access_clock
+                .max(entry.last_used_at_millis)
+                .saturating_add(1);
+            entry.last_used_at_millis = self.access_clock;
+            entry.hit_count = entry.hit_count.saturating_add(1);
+        }
     }
 
     pub fn allocate_memory(
@@ -573,10 +849,16 @@ impl PrefixCacheManager {
             "prefix cache lookup",
             Some(request.requested_prefix_token_length),
         );
+        self.stats.lookups += 1;
+        // Among entries with the same fingerprint, the first one the request may
+        // reuse wins. Refusals carry no entry identity, so a refused candidate
+        // is reported only when no entry is usable.
+        let mut refused = None;
         let mut partial_candidate = None;
         for (id, entry) in &self.entries {
             if entry.fingerprint != request.fingerprint {
                 if request.allow_partial
+                    && entry.fingerprint.version() == request.fingerprint.version()
                     && entry.prefix_token_length < request.requested_prefix_token_length
                     && entry.compatibility == request.compatibility
                 {
@@ -585,8 +867,13 @@ impl PrefixCacheManager {
                 continue;
             }
             let result = self.validate_entry_for_request(id, request);
-            self.observe_lookup_result(&result);
-            return result;
+            if result.error.is_none() {
+                return self.finish_lookup(result);
+            }
+            refused.get_or_insert(result);
+        }
+        if let Some(result) = refused {
+            return self.finish_lookup(result);
         }
         if let Some(id) = partial_candidate {
             let result = self.validate_entry_for_request(&id, request);
@@ -598,10 +885,28 @@ impl PrefixCacheManager {
             } else {
                 result
             };
-            self.observe_lookup_result(&result);
-            return result;
+            return self.finish_lookup(result);
         }
-        let result = PrefixCacheLookupResult::miss();
+        self.finish_lookup(PrefixCacheLookupResult::miss())
+    }
+
+    /// Counts a lookup outcome, records its observation and returns it.
+    fn finish_lookup(&mut self, result: PrefixCacheLookupResult) -> PrefixCacheLookupResult {
+        match (result.kind, result.error.is_none()) {
+            (PrefixCacheMatchKind::ExactPrefixHit, true) => self.stats.exact_hits += 1,
+            (PrefixCacheMatchKind::PartialPrefixHit, true) => self.stats.partial_hits += 1,
+            (PrefixCacheMatchKind::Miss, _) => self.stats.misses += 1,
+            _ => self.stats.safe_misses += 1,
+        }
+        if result.error.is_none()
+            && matches!(
+                result.kind,
+                PrefixCacheMatchKind::ExactPrefixHit | PrefixCacheMatchKind::PartialPrefixHit
+            )
+            && let Some(id) = result.entry.clone()
+        {
+            self.touch(&id);
+        }
         self.observe_lookup_result(&result);
         result
     }
@@ -615,7 +920,10 @@ impl PrefixCacheManager {
         self.observe_lookup_result(&result);
         match result.error {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => {
+                self.touch(id);
+                Ok(())
+            }
         }
     }
 
@@ -707,6 +1015,24 @@ impl PrefixCacheManager {
         Ok(())
     }
 
+    /// Removes an entry that a create call admitted but whose admission failed
+    /// afterwards (its victims' memory could not be released). Only a `Ready`
+    /// entry is withdrawn: one that was already used, sealed or shared is
+    /// never taken back out from under its holders.
+    pub fn withdraw(&mut self, id: &PrefixCacheEntryId) -> Result<(), PrefixCacheError> {
+        if self.entry(id)?.lifecycle != PrefixCacheLifecycleState::Ready {
+            return Err(PrefixCacheError::PrefixInvalid);
+        }
+        self.entries.remove(id);
+        self.observe(
+            PrefixCacheObservationKind::EntryInvalidated,
+            Some(id.clone()),
+            "prefix cache entry withdrawn after a failed admission",
+            None,
+        );
+        Ok(())
+    }
+
     fn validate_entry_for_request(
         &self,
         id: &PrefixCacheEntryId,
@@ -720,6 +1046,18 @@ impl PrefixCacheManager {
                 error: Some(PrefixCacheError::PrefixEntryNotFound),
             };
         };
+        // A fingerprint of another version, or of other tokens, is never reused.
+        // An explicit-entry check compares the whole fingerprint, unless partial
+        // reuse was requested and the caller is accepting a shorter prefix.
+        if entry.fingerprint.version() != request.fingerprint.version()
+            || (!request.allow_partial && entry.fingerprint != request.fingerprint)
+        {
+            return non_reusable(
+                id,
+                PrefixCacheMatchKind::IncompatibleHit,
+                PrefixCacheError::PrefixFingerprintMismatch,
+            );
+        }
         if entry.lifecycle == PrefixCacheLifecycleState::Evicted {
             return non_reusable(
                 id,
@@ -761,11 +1099,15 @@ impl PrefixCacheManager {
             );
         }
         if !sharing_allowed(entry, request) {
-            return non_reusable(
-                id,
-                PrefixCacheMatchKind::PolicyDeniedHit,
-                PrefixCacheError::PrefixSharingDenied,
-            );
+            // A denied entry is not named back to the requester: the result
+            // carries no entry identity, so a foreign tenant or owner learns
+            // nothing about another scope's cache contents.
+            return PrefixCacheLookupResult {
+                kind: PrefixCacheMatchKind::PolicyDeniedHit,
+                entry: None,
+                reusable_prefix_token_length: 0,
+                error: Some(PrefixCacheError::PrefixSharingDenied),
+            };
         }
         let kind = if entry.prefix_token_length == request.requested_prefix_token_length {
             PrefixCacheMatchKind::ExactPrefixHit
@@ -831,10 +1173,13 @@ pub enum PrefixCacheError {
     PrefixEntryNotFound,
     PrefixEntryIncompatible,
     PrefixFingerprintMismatch,
+    PrefixFingerprintIncomplete,
     PrefixModelMismatch,
     PrefixTokenizerMismatch,
     PrefixTemplateMismatch,
     PrefixPositionMismatch,
+    PrefixKvPrecisionMismatch,
+    PrefixAdapterMismatch,
     PrefixPolicyDenied,
     PrefixSharingDenied,
     PrefixPrivacyDenied,
@@ -860,10 +1205,13 @@ impl fmt::Display for PrefixCacheError {
             Self::PrefixEntryNotFound => "prefix entry not found",
             Self::PrefixEntryIncompatible => "prefix entry incompatible",
             Self::PrefixFingerprintMismatch => "prefix fingerprint mismatch",
+            Self::PrefixFingerprintIncomplete => "prefix fingerprint incomplete",
             Self::PrefixModelMismatch => "prefix model mismatch",
             Self::PrefixTokenizerMismatch => "prefix tokenizer mismatch",
             Self::PrefixTemplateMismatch => "prefix template mismatch",
             Self::PrefixPositionMismatch => "prefix position mismatch",
+            Self::PrefixKvPrecisionMismatch => "prefix KV precision mismatch",
+            Self::PrefixAdapterMismatch => "prefix adapter mismatch",
             Self::PrefixPolicyDenied => "prefix policy denied",
             Self::PrefixSharingDenied => "prefix sharing denied",
             Self::PrefixPrivacyDenied => "prefix privacy denied",
@@ -898,17 +1246,18 @@ fn non_reusable(
     }
 }
 
+/// Whether `entry` may be shared with `request`. An identity absent on either
+/// side never matches: two anonymous requests are not one owner or tenant.
 fn sharing_allowed(entry: &PrefixCacheEntry, request: &PrefixCacheLookupRequest) -> bool {
+    let same_owner = entry.owner.is_some() && entry.owner == request.owner;
+    let same_tenant = entry.tenant.is_some() && entry.tenant == request.tenant;
+    let same_session = entry.session.is_some() && entry.session == request.session;
     match entry.sharing {
-        PrefixCacheSharingPolicy::PrivateOnly => entry.owner == request.owner,
-        PrefixCacheSharingPolicy::SessionLocal => entry.session == request.session,
-        PrefixCacheSharingPolicy::Tenant => {
-            entry.tenant.is_some() && entry.tenant == request.tenant
-        }
+        PrefixCacheSharingPolicy::PrivateOnly => same_owner,
+        PrefixCacheSharingPolicy::SessionLocal => same_session,
+        PrefixCacheSharingPolicy::Tenant => same_tenant,
         PrefixCacheSharingPolicy::Runtime => true,
-        PrefixCacheSharingPolicy::SharedAuthorized => {
-            entry.owner == request.owner || entry.tenant == request.tenant
-        }
+        PrefixCacheSharingPolicy::SharedAuthorized => same_owner || same_tenant,
     }
 }
 
@@ -928,3 +1277,8 @@ fn validate_prefix_cache_identity(value: &str) -> Result<(), PrefixCacheError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod lookup_model;
+#[cfg(test)]
+mod tests;

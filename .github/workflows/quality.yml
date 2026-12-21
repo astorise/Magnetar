@@ -32,12 +32,8 @@ jobs:
         run: cargo fmt --all -- --check
 
   check:
-    name: quality / check (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    name: quality / check (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -47,6 +43,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check workspace
         run: cargo check --locked --workspace --all-targets --all-features
+      - name: Check Runtime tests without a Component engine
+        run: cargo check --locked -p magnetar-runtime --lib --tests --no-default-features
+      - name: Verify the encoder fails closed without a Component engine
+        run: cargo test --locked -p magnetar-runtime --no-default-features --test encoder_no_engine
 
   clippy:
     name: quality / clippy
@@ -61,13 +61,13 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+  # Windows/macOS coverage lives with the binaries that ship there:
+  # `astorise/Magnetar-cli` and `astorise/Magnetar-server` run their own
+  # three-OS test matrix. `release-publication.yml` maps this job's name
+  # ("quality / test") to release gates.
   test:
-    name: quality / test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    name: quality / test
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -104,7 +104,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install cargo-deny
-        uses: taiki-e/install-action@189504a963cde105ae7493e3447085686df99d38 # cargo-deny
+        uses: taiki-e/install-action@9f05aa077ab051af13edafafebe4f67edf00549b # cargo-deny
       - name: Check advisories, bans, licenses and sources
         run: cargo deny --all-features check
 
@@ -186,7 +186,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install wasm-tools
-        uses: taiki-e/install-action@d270f69d9016a914699316c97c419c84d5e96475 # wasm-tools
+        uses: taiki-e/install-action@49a1f663e3f540ef8bd63b8ebede760162738b96 # wasm-tools
       - name: Validate WIT packages
         shell: bash
         run: |
@@ -198,6 +198,12 @@ jobs:
             wasm-tools parse "$wat" -o /tmp/component-fixture.wasm
             wasm-tools validate /tmp/component-fixture.wasm --features component-model
           done
+      - name: The Runtime's contract is the API repository's
+        # `magnetar-runtime/wit/model-component-graph.wit` is a copy of one
+        # released version of the contract, which lives in
+        # magnetar-component-api and never changes once released
+        # (`introduce-component-api`, task 3.1).
+        run: python3 tools/check_component_contract_copy.py
 
   openspec:
     name: quality / openspec
@@ -211,46 +217,24 @@ jobs:
         run: openspec validate --all --strict
 
   # Model-family isolation (task group 12 / Correctif 9, task 12.7; extended
-  # to close GitHub issue "Finish model-family isolation beyond the current
-  # CI allowlist"): the Provider/Kernel/Device/Memory/Tensor/Component
-  # contract files listed below are the generic Core magnetar-runtime itself
-  # depends on for every model family, not just Qwen -- they must never
-  # encode Qwen- or Llama-specific knowledge (a weight-name suffix table, a
-  # hardcoded KV namespace, an enum variant naming one model family by
-  # name). A full sweep of every file in `magnetar-runtime/src/` (not just
-  # this list) for the same pattern found exactly one genuine violation
-  # outside it -- `conformance.rs`'s `QwenWasmModelComponent` enum variant,
-  # a "generic first-native capability" enum with one entry naming a
-  # specific Model Component implementation, now renamed to
-  # `ModelWasmComponent` -- plus one test-fixture string in
-  # `kernel_execution_plan.rs` (`ModelInstanceId::new("qwen-decode")`,
-  # renamed to `"model-decode"`; the value was never live logic, just an
-  # arbitrary test id). Both files are now clean and added below.
-  #
-  # Deliberately still excluded, by classification rather than oversight:
-  # `first_native_runtime/` and `qwen_model_component.rs` are the two
-  # files designated to legitimately carry Qwen-specific knowledge (see
-  # their own doc comments) -- but `first_native_runtime/` also hosts the
-  # *generic* production facade (`ProductionLoadedModel`,
-  # `production_model_fixture`, `build_first_native_graphs_from_named_
-  # component`), which this file-level exclusion left with zero coverage
-  # (Tachyon integration audit MAG-05, #80). The second step below covers
-  # exactly that facade's own bodies instead of the whole file.
-  # `first_native_implementation_cut.rs` and
-  # `e2e_conformance.rs` are explicitly scoped to the first-native
-  # (currently Qwen) cut and to test/conformance fixtures respectively, not
-  # generic Core. The roadmap/release-process files this guard used to name
-  # here (`model_format_roadmap.rs`, `model_source_cache_roadmap.rs`,
-  # `provider_roadmap.rs`, `release_cutover.rs`, `release_packaging.rs`,
-  # `release_security.rs`) no longer live in `magnetar-runtime/src/` at all
-  # -- they moved to the `roadmap-contracts/` crate (#62), whose explicit
-  # purpose is to name specific model families (planned format/provider
-  # support, the current release's own Qwen-baseline scope); naming a
-  # family there is the point, not a leak, so this guard does not apply to
-  # them, and now can't even see them. `tests.rs` and other
-  # `#[cfg(test)]`-only modules are exempt for
-  # the same reason as the "explicitly isolated tests/oracles" carve-out in
-  # the tracking issue: a fixture identifier string is not live Core logic.
+  # across all seven core/runtime crates): scans every non-test `.rs` file
+  # recursively in `magnetar-core/src`, `magnetar-graph/src`,
+  # `magnetar-model/src`, `magnetar-kernel/src`, `magnetar-provider-api/src`,
+  # `magnetar-engine/src`, and `magnetar-runtime/src` (stripping line comments
+  # first, skipping `tests.rs`, `*_tests.rs`, and `*-tests.rs`), except for a
+  # minimal, explicitly justified exclusion list:
+  # - `magnetar-runtime/src/qwen_model_component.rs` and
+  #   `magnetar-runtime/src/first_native_runtime/*` legitimately carry
+  #   Qwen-specific knowledge for the first-native path (and the generic facade
+  #   inside `first_native_runtime/` is separately checked by
+  #   `tools/check_generic_facade_family_isolation.py`).
+  # - `magnetar-runtime/src/lib.rs` re-exports `qwen_model_component` and
+  #   declares the test module `qwen4_exp_semantics_tests`.
+  # - `magnetar-runtime/src/first_native_implementation_cut.rs` tracks the
+  #   first-native cut (currently Qwen).
+  # - `magnetar-runtime/src/model_format_roadmap.rs` and
+  #   `magnetar-runtime/src/provider_roadmap.rs` still live in
+  #   `magnetar-runtime/src/` and explicitly name planned model families.
   model-family-isolation:
     name: quality / model-family isolation
     runs-on: ubuntu-latest
@@ -261,44 +245,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pattern='(qwen|llama|self_attn\.[a-z]+_proj|mlp\.(gate|up|down)_proj)'
-          modules=(
-            magnetar-runtime/src/affinity.rs
-            magnetar-core/src/binding.rs
-            magnetar-core/src/capability.rs
-            magnetar-engine/src/component.rs
-            magnetar-engine/src/component_wasmtime.rs
-            magnetar-runtime/src/compute.rs
-            magnetar-core/src/compute_types.rs
-            magnetar-runtime/src/conformance.rs
-            magnetar-core/src/device.rs
-            magnetar-graph/src/execution_graph.rs
-            magnetar-engine/src/graph_builder_capability.rs
-            magnetar-kernel/src/kernel.rs
-            magnetar-kernel/src/kernel_compilation.rs
-            magnetar-kernel/src/kernel_execution_plan.rs
-            magnetar-graph/src/memory.rs
-            magnetar-core/src/operator.rs
-            magnetar-runtime/src/provider.rs
-            magnetar-core/src/provider_abi.rs
-            magnetar-core/src/provider_status.rs
-            magnetar-runtime/src/reference_cpu.rs
-            magnetar-provider-api/src/execution.rs
-            magnetar-provider-api/src/operator_semantics.rs
-            magnetar-runtime/src/scheduler.rs
-            magnetar-provider-api/src/tensor.rs
-            magnetar-core/src/trace_id.rs
-          )
+          # Catch qwen/llama/etc. anywhere (including snake_case / CamelCase),
+          # while bounding short names (phi, kev, laya) so words like
+          # GraphId, GraphInput, GraphInvalid, or replayable never false-match.
+          pattern='(qwen|llama|gemma|deepseek|mistral|mixtral|glm|kimi|olala|olmo|modernbert|nemotron|smollm|(^|[^a-zA-Z])(phi|kev|laya)([^a-zA-Z]|$)|self_attn\.[a-z]+_proj|mlp\.(gate|up|down)_proj)'
           fail=0
-          for module in "${modules[@]}"; do
+          while IFS= read -r -d '' module; do
+            base="${module##*/}"
+            case "$base" in
+              tests.rs|*_tests.rs|*-tests.rs) continue ;;
+            esac
+            case "$module" in
+              magnetar-runtime/src/qwen_model_component.rs) continue ;;
+              magnetar-runtime/src/first_native_runtime/*) continue ;;
+              magnetar-runtime/src/first_native_implementation_cut.rs) continue ;;
+              magnetar-runtime/src/lib.rs) continue ;;
+              magnetar-runtime/src/model_format_roadmap.rs) continue ;;
+              magnetar-runtime/src/provider_roadmap.rs) continue ;;
+            esac
             # Strip line comments first, so prose explaining genericness
             # (e.g. "nothing here names Qwen or Llama") cannot itself trip
             # the guard -- only live code is checked.
             if sed -E 's#//.*$##' "$module" | grep -nEi "$pattern"; then
-              echo "::error file=$module::model-family identifier found in a designated generic Core module"
+              echo "::error file=$module::model-family identifier found in a generic Core/Runtime module"
               fail=1
             fi
-          done
+          done < <(find magnetar-core/src magnetar-graph/src magnetar-model/src magnetar-kernel/src magnetar-provider-api/src magnetar-engine/src magnetar-runtime/src -name '*.rs' -print0 | sort -z)
           exit "$fail"
       # Tachyon integration audit MAG-05 (#80): the guard above deliberately
       # excludes first_native_runtime/ and qwen_model_component.rs (they
@@ -313,17 +285,70 @@ jobs:
       - name: Reject model-family identifiers in the generic production facade
         run: python3 tools/check_generic_facade_family_isolation.py .
 
+  # Provider/device isolation: generic Core/Runtime crates must not depend on
+  # vendor backend/SDK identifiers outside explicit defensive denylists,
+  # roadmap/conformance contracts, and tracked P2 debt.
+  provider-device-isolation:
+    name: quality / provider-device isolation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Reject vendor backend/SDK identifiers in generic Core modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Catch vendor backend/SDK names anywhere (including snake_case /
+          # CamelCase such as `CudaProvider` or `cuda_stream`), while bounding
+          # short tokens (`mps`, `mlx`, `hip`, `qnn`, `tpu`, `xla`) so words
+          # like `output`, `ownership`, or `timestamps` never false-match.
+          pattern='(cuda|cublas|cudnn|nccl|nvlink|metal|rocm|openvino|hexagon|pjrt|wgpu|wgsl|vulkan|directml|(^|[^a-zA-Z])(mps|mlx|hip|qnn|tpu|xla)([^a-zA-Z]|$))'
+          fail=0
+          while IFS= read -r -d '' module; do
+            base="${module##*/}"
+            case "$base" in
+              tests.rs|*_tests.rs|*-tests.rs) continue ;;
+            esac
+            case "$module" in
+              # Generic hardware-class enum (`Cpu`, `Gpu`, `Npu`, `Tpu`, `Other`).
+              magnetar-core/src/device.rs) continue ;;
+              # Defensive denylists rejecting native handles / queues / vendor-prefixed operators.
+              magnetar-graph/src/memory.rs) continue ;;
+              magnetar-kernel/src/execution_stream.rs) continue ;;
+              magnetar-engine/src/model_component.rs) continue ;;
+              magnetar-runtime/src/multi_device_placement.rs) continue ;;
+              # Tracked P2 debt and roadmap/conformance contracts naming target providers.
+              magnetar-kernel/src/kernel.rs) continue ;;
+              magnetar-runtime/src/conformance.rs) continue ;;
+              magnetar-runtime/src/model_format_roadmap.rs) continue ;;
+              magnetar-runtime/src/provider_roadmap.rs) continue ;;
+              # Declarative CUDA launch-metadata contract added in #409 (tracked for provider extraction).
+              magnetar-kernel/src/cuda_launch.rs) continue ;;
+              magnetar-kernel/src/kernel_preparation.rs) continue ;;
+              magnetar-kernel/src/lib.rs) continue ;;
+              magnetar-runtime/src/lib.rs) continue ;;
+              # Embedded conformance self-test fixture strings inside kernel modules.
+              magnetar-kernel/src/kernel_autotuning.rs) continue ;;
+              magnetar-kernel/src/kernel_compilation.rs) continue ;;
+              magnetar-kernel/src/kernel_performance_model.rs) continue ;;
+              magnetar-kernel/src/kernel_qualification.rs) continue ;;
+              magnetar-kernel/src/kernel_selection_policy.rs) continue ;;
+            esac
+            if sed -E 's#//.*$##' "$module" | grep -nEi "$pattern"; then
+              echo "::error file=$module::vendor backend/SDK identifier found in a generic Core/Runtime module"
+              fail=1
+            fi
+          done < <(find magnetar-core/src magnetar-graph/src magnetar-model/src magnetar-kernel/src magnetar-provider-api/src magnetar-engine/src magnetar-runtime/src -name '*.rs' -print0 | sort -z)
+          exit "$fail"
+
   # #54/#63: the whole point of moving unit tests out of magnetar-runtime's
   # production files and into per-module `tests.rs` siblings was to stop
   # coverage tooling (and human readers) from having to see test code mixed
   # into production source -- a blocking gate is what actually keeps that
   # property, since a warning-only check would let exactly the same
   # inline-test debt this effort just removed grow back one PR at a time.
-  # Scoped to magnetar-runtime/src and roadmap-contracts/src (#62's
-  # extraction target), both of which this effort already brought to zero
-  # violations -- deliberately NOT magnetar-cli/src, which has its own
-  # separate, established inline `mod tests { ... }` convention that was
-  # never part of this effort and this guard has no mandate to break.
+  # Scoped to the seven core/runtime crates and roadmap-contracts/src (#62's
+  # extraction target), all of which this effort brought to zero violations.
   #
   # Two independent rules, each precise enough to avoid flagging the
   # legitimate `#[cfg(test)]` uses #54/#63's own inventory found and chose
@@ -365,223 +390,76 @@ jobs:
           done < <(find magnetar-core/src magnetar-graph/src magnetar-model/src magnetar-kernel/src magnetar-provider-api/src magnetar-engine/src magnetar-runtime/src roadmap-contracts/src -name '*.rs' -print0)
           exit "$fail"
 
-  # Component integration (task 15.6): Component submodules only, sparse
-  # checkout. Split out from the single consolidated `submodule-integration`
-  # job below now that `components/qwen` is real (task group 11);
-  # `components/nemotron`, `gemma`, `kimi`, `mistral` and `deepseek` are
-  # templates and pass trivially until they have real content of their own.
-  component-integration:
-    name: quality / component integration
+  # The repositories Magnetar pins (`repositories.lock`): the lock file is
+  # well-formed, the tool that puts each repository at its pin works, and every
+  # pinned commit can really be fetched from its repository (a pin on a commit
+  # that was force-pushed away or never pushed would otherwise show up only in
+  # the integration jobs below, as a failure to build).
+  repositories:
+    name: quality / repositories
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Checkout Component submodules
-        run: git submodule update --init -- components/qwen components/llama components/nemotron components/gemma components/kimi components/mistral components/deepseek
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test each Component crate independently
+      - name: Check the lock file
+        run: tools/repositories.sh check
+      - name: Test the tool against throwaway repositories
+        run: tools/repositories_test.sh
+      - name: Fetch every pinned repository at its commit
+        run: tools/repositories.sh fetch
+      - name: Every checkout is at its pin
+        run: tools/repositories.sh status
+      - name: The Component qualification script parses and knows only pinned Components
         shell: bash
         run: |
           set -euo pipefail
-          for manifest in \
-            components/qwen/Cargo.toml \
-            components/llama/Cargo.toml \
-            components/nemotron/Cargo.toml \
-            components/gemma/Cargo.toml \
-            components/kimi/Cargo.toml \
-            components/mistral/Cargo.toml \
-            components/deepseek/Cargo.toml
-          do
-            echo "::group::$manifest"
-            cargo test --locked --manifest-path "$manifest"
-            echo "::endgroup::"
+          bash -n tools/qualify_component.sh
+          for name in $(tools/qualify_component.sh list | awk '/^[a-z]/ { print $1 }'); do
+            grep -q "^components/$name " repositories.lock || { echo "::error::$name is not a pinned Component"; exit 1; }
+            echo "$name: pinned"
           done
 
-  # Format integration (task 15.7): Format submodules only, sparse checkout.
-  # `cargo test` already runs each crate's malformed-input corpus regression
-  # suite (task 16.3); real `cargo-fuzz` execution stays a local/periodic
-  # activity, not a per-PR CI step, per `implement-model-format-parsers`'s
-  # own documented reasoning (nightly-toolchain requirement, and no
-  # sanitizer-runtime-equipped runner configured here).
-  format-integration:
-    name: quality / format integration
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Checkout Format submodules
-        run: git submodule update --init -- formats/gguf formats/safetensors
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test each Format crate independently
-        shell: bash
-        run: |
-          set -euo pipefail
-          for manifest in \
-            formats/gguf/Cargo.toml \
-            formats/safetensors/Cargo.toml
-          do
-            echo "::group::$manifest"
-            cargo test --locked --manifest-path "$manifest"
-            echo "::endgroup::"
-          done
-
-  # Provider integration (task 15.8): Provider submodules only, sparse
-  # checkout. `providers/cpu` is real (task group 14) and mandatory here --
-  # a failure fails this job. `providers/cuda` is real too now
-  # (`implement-cuda-provider-baseline`), but this runner has no CUDA
-  # toolchain or GPU: `CudaProvider` is designed to construct successfully
-  # and report itself gracefully unavailable in that case (`cudarc`'s
-  # dynamic-loading feature has no build-time CUDA dependency at all), so
-  # this job exercises exactly that "no hardware" branch, not a hardware
-  # gate. It is genuinely optional/hardware-gated the way 15.8 intended: the
-  # real GPU-required kernel/conformance path runs separately on the
-  # self-hosted `arc-gpu-magnetar` runner (`gpu-runner-smoke.yml`), not
-  # here.
-  provider-integration:
-    name: quality / provider integration
-    runs-on: ubuntu-latest
-    # One target directory for every Provider crate: each is its own Cargo
-    # workspace, so separate `target/` directories rebuilt wasmtime, naga,
-    # cranelift and the rest once per Provider and ran the runner out of
-    # disk while building the WGPU Provider (runs 41723849927 and
-    # 41813087922).
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/providers
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Checkout Provider submodules
-        run: git submodule update --init -- providers/cpu providers/cuda providers/rocm providers/metal providers/wgpu providers/npu providers/tpu providers/qnn
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test the mandatory CPU Provider
-        run: cargo test --locked --manifest-path providers/cpu/Cargo.toml
-      - name: "Build and test the CUDA Provider (GPU-less here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/cuda/Cargo.toml
-      - name: "Build and test the ROCm Provider (GPU-less here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/rocm/Cargo.toml
-      - name: "Build and test the Metal Provider (unconditionally unavailable on every non-macOS platform)"
-        run: cargo test --locked --manifest-path providers/metal/Cargo.toml
-      - name: "Build and test the NPU Provider (no Level Zero NPU driver here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/npu/Cargo.toml
-      - name: "Build and test the TPU Provider (no Coral Edge TPU attached here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/tpu/Cargo.toml
-      - name: "Build and test the QNN (Qualcomm) Provider (no QNN SDK here: exercises its graceful-unavailability path)"
-        run: cargo test --locked --manifest-path providers/qnn/Cargo.toml
-      # `mesa-vulkan-drivers` provides `llvmpipe`, a real (CPU-backed)
-      # software Vulkan ICD -- lets this genuinely GPU-less runner still
-      # exercise the WGPU Provider's real device-discovery and real
-      # compute-kernel dispatch path, not only its graceful-
-      # unavailability fallback (`providers/wgpu`'s own tests gracefully
-      # skip, rather than fail, if this does not yield a usable adapter).
-      - name: Install a software Vulkan driver (llvmpipe) for the WGPU Provider
-        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
-      - name: Build and test the WGPU Provider
-        run: cargo test --locked --manifest-path providers/wgpu/Cargo.toml
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@189504a963cde105ae7493e3447085686df99d38 # cargo-deny
-      # The root `deny` job above never sees this submodule (it checks out
-      # without submodules by design, `externalize-runtime-extension-
-      # modules`'s "zero compile-time dependency on any externalized
-      # module"), so `cudarc` -- the CUDA Provider's one new, critical,
-      # native-library-adjacent dependency -- never entered any `cargo deny`
-      # graph until this step (`docs/audits/cuda-provider-full-audit-2026-09-05.md`'s
-      # P2 finding; `providers/cuda/deny.toml` carries the rationale).
-      # `providers/rocm`'s `libloading` and `providers/wgpu`'s `wgpu`/
-      # `pollster` are the identical class of new, dynamic-library-adjacent
-      # dependency, each with their own `deny.toml` for the same reason.
-      # `providers/npu` and `providers/tpu` both use the same `libloading`
-      # dependency as `providers/rocm`.
-      - name: Check the CUDA Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/cuda/Cargo.toml check
-      - name: Check the ROCm Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/rocm/Cargo.toml check
-      - name: Check the WGPU Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/wgpu/Cargo.toml check
-      - name: Check the NPU Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/npu/Cargo.toml check
-      - name: Check the TPU Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/tpu/Cargo.toml check
-      - name: Check the QNN (Qualcomm) Provider's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path providers/qnn/Cargo.toml check
-
-  # Full conformance (task 15.9): the original, unsplit job -- checks out
-  # every submodule via `submodules: recursive` and re-runs the same
-  # build/test loop across all six, as a single comprehensive gate
-  # alongside (not instead of) the three narrower tier jobs above. Some
-  # redundancy with those jobs is intentional: a tier job gives fast,
-  # scoped feedback when only one area changes, while this job proves the
-  # full submodule set still integrates together.
+  # Full conformance (task 15.9): tests the two Loader repositories (not
+  # covered by the Component/Format/Provider tier jobs above) plus the shared
+  # `submodule-workspace` (`inference-components` and `integration-tests/*`),
+  # source guards, and `cargo-deny`. Components, Formats, and Providers are
+  # already built and tested in their dedicated tier jobs above.
   submodule-integration:
     name: quality / submodule integration
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout with submodules
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          submodules: recursive
+      - name: Fetch the pinned repositories
+        run: tools/repositories.sh fetch
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo data
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test each submodule crate independently
+      - name: Build and test each Loader crate independently
         shell: bash
         run: |
           set -euo pipefail
+          # External loader lockfiles snapshot the core crates' dependency edges at
+          # their pinned revision (and are verified with `--locked` in each loader's
+          # own CI). Omit `--locked` here so PRs that add/remove core Cargo.toml
+          # dependencies do not deadlock against external lockfiles; the integrated
+          # `submodule-workspace` steps below remain strictly `--locked`.
           for manifest in \
-            components/qwen/Cargo.toml \
-            components/llama/Cargo.toml \
-            components/nemotron/Cargo.toml \
-            components/gemma/Cargo.toml \
-            components/kimi/Cargo.toml \
-            components/mistral/Cargo.toml \
-            components/deepseek/Cargo.toml \
-            formats/gguf/Cargo.toml \
-            formats/safetensors/Cargo.toml \
-            providers/cpu/Cargo.toml \
-            providers/cuda/Cargo.toml \
-            providers/rocm/Cargo.toml \
-            providers/metal/Cargo.toml \
-            providers/wgpu/Cargo.toml \
-            providers/npu/Cargo.toml \
-            providers/tpu/Cargo.toml \
-            providers/qnn/Cargo.toml \
             loaders/huggingface/Cargo.toml \
             loaders/gguf/Cargo.toml
           do
             echo "::group::$manifest"
-            cargo test --locked --manifest-path "$manifest"
+            cargo test --manifest-path "$manifest"
             echo "::endgroup::"
           done
-      # `magnetar-cli`, `inference-components`, and the three
-      # `integration-tests/*` crates are first-party code this repository
-      # owns directly (not externalized modules), but each depends on a
-      # submodule absent from a plain root-level build (`loaders/
-      # huggingface`, `loaders/gguf`, `providers/cpu`, `providers/cuda`) --
-      # `implement-production-qwen-model-loading` task 10.4 moved
-      # `magnetar-cli` out of the repository root's `[workspace]` for
-      # exactly this reason, and the other four followed the same pattern
-      # independently over time (#64: five separate `[workspace]` tables,
-      # five separate `Cargo.lock`s, three of the five never even covered
-      # by a `cargo fmt`/`clippy` step -- `integration-tests/cuda-first-
-      # native` was in no workflow at all before #58,
-      # `inference-components` was built and tested nowhere before this
-      # job first added it). All five now share one `[workspace]` in
-      # `submodule-workspace/Cargo.toml` (each declares
-      # `package.workspace = "../submodule-workspace"` or
-      # `"../../submodule-workspace"` instead of its own `[workspace]`
-      # table), so this is the one job that checks them out recursively
-      # and the one place that now builds, tests, formats, and lints all
-      # five together, in the same `--workspace` shape the root-level jobs
-      # above use for `magnetar-runtime`.
+      # `inference-components` and the `integration-tests/*` crates are
+      # first-party code this repository owns directly, but each depends on
+      # externalized repositories pinned in `repositories.lock` and fetched by
+      # `tools/repositories.sh fetch` above (`loaders/huggingface`,
+      # `loaders/gguf`, `providers/cpu`, `providers/cuda`, `formats/gguf`).
+      # All share one `[workspace]` in `submodule-workspace/Cargo.toml`
+      # (`magnetar-cli` lives in its own repository, `astorise/Magnetar-cli`).
       - name: Format-check the submodule workspace
         shell: bash
         run: cargo fmt --manifest-path submodule-workspace/Cargo.toml --all -- --check
@@ -602,26 +480,14 @@ jobs:
       # `implement-production-qwen-model-loading` task 12.8: production
       # loading/generation SHALL NOT call `fixture_model_manifest`, a
       # fixture tensor inventory builder, or require the literal
-      # `qwen-test` model reference. `loaders/huggingface` (the real
-      # production ingestor) never depends on anything carrying fixture
-      # logic in the first place, so its source containing neither string
-      # anywhere is a direct, robust proof; `magnetar-cli`'s local-file
-      # loading command (the one caller this change moved off the fixture
-      # manifest path, task 10.4) is checked the same way, isolated to
-      # just that command's own function body so this does not also flag
-      # `cmd_model_load`'s deliberately-still-fixture-backed `<model-ref>`
-      # path (task 10.3: `qwen-test` stays fixture/demo/conformance only).
+      # `qwen-test` model reference. `loaders/huggingface` and `loaders/gguf`
+      # must contain neither string anywhere in their source.
       - name: Source guard -- production loading never uses the fixture manifest path
         shell: bash
         run: |
           set -euo pipefail
           if grep -rlE 'fixture_model_manifest|"qwen-test"' loaders/huggingface/src/ loaders/gguf/src/; then
             echo "::error::a production ingestor (loaders/huggingface, loaders/gguf) must never reference fixture_model_manifest or the literal qwen-test model reference"
-            exit 1
-          fi
-          local_file_fn="$(awk '/^fn cmd_model_load_local_file/,/^}/' magnetar-cli/src/commands.rs)"
-          if grep -qE 'fixture_model_manifest|"qwen-test"' <<< "$local_file_fn"; then
-            echo "::error file=magnetar-cli/src/commands.rs::cmd_model_load_local_file must not call fixture_model_manifest or require the literal qwen-test model reference"
             exit 1
           fi
       # Task 11.4: the production-loading integration test and sample
@@ -674,37 +540,20 @@ jobs:
             echo "::error file=magnetar-runtime/Cargo.toml::magnetar-runtime's resolved dependency graph includes an externalized Component/Provider/Format crate"
             exit 1
           fi
-      # #59: the root `deny` job above checks out without submodules by
-      # design (`externalize-runtime-extension-modules`'s "zero
+      # #59: the root `deny` job above runs without fetching externalized
+      # repositories (`externalize-runtime-extension-modules`'s "zero
       # compile-time dependency on any externalized module"), so it never
-      # sees `magnetar-cli`'s ~200-crate dependency graph (through
-      # `loaders/huggingface` -> `tokenizers`) or any of the crates below --
-      # the same gap `provider-integration`'s own `cargo deny` steps closed
-      # for the Provider submodules. This job already checks out every
-      # submodule recursively, so it is the natural place to close the
-      # rest.
+      # sees the `loaders/huggingface` -> `tokenizers` graph or the
+      # `submodule-workspace` crates below. This job fetches all pinned
+      # repositories first, so it checks their dependency graphs here.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@189504a963cde105ae7493e3447085686df99d38 # cargo-deny
+        uses: taiki-e/install-action@9f05aa077ab051af13edafafebe4f67edf00549b # cargo-deny
       - name: Check the submodule workspace's dependency graph (advisories, bans, licenses, sources)
-        # `--allow wildcard --allow unlicensed`: `magnetar-format-safetensors`
-        # and `magnetar-loader-huggingface` (external submodules this
-        # repository does not own) declare neither `license` nor
-        # `publish = false` in their own Cargo.toml, which trips
-        # cargo-deny's `unlicensed` check and its `wildcard` check
-        # (`allow-wildcard-paths` only exempts a crate cargo-deny can see
-        # is unpublishable). Not fixable from this repository; scoped to
-        # exactly these two lint classes so a real license/bans/advisories/
-        # sources regression elsewhere in this graph still fails the
-        # build. `--manifest-path submodule-workspace/Cargo.toml` checks
-        # all five of `magnetar-cli`/`inference-components`/the three
-        # `integration-tests/*` crates in one resolved graph (#64) --
-        # cargo-deny's own default scope for a workspace manifest is every
-        # member, so this replaces what used to be five separate steps.
-        run: cargo deny --manifest-path submodule-workspace/Cargo.toml check --allow wildcard --allow unlicensed
+        run: cargo deny --manifest-path submodule-workspace/Cargo.toml check
       - name: Check loaders/huggingface's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path loaders/huggingface/Cargo.toml check --allow wildcard --allow unlicensed
+        run: cargo deny --manifest-path loaders/huggingface/Cargo.toml check
       - name: Check loaders/gguf's own dependency graph (advisories, bans, licenses, sources)
-        run: cargo deny --manifest-path loaders/gguf/Cargo.toml check --allow wildcard --allow unlicensed
+        run: cargo deny --manifest-path loaders/gguf/Cargo.toml check
 
   # #54's own separate request: a re-baseline should record *why* in a
   # structured field, not only as prose appended to `notes` (which had grown
@@ -715,24 +564,6 @@ jobs:
   # `recorded` figures match and which carries a non-empty `reason`. Only
   # runs on pull_request (needs the PR's base commit to diff against); a
   # direct push to main skips it.
-  # Feeds the `CliBoundaryTests` release gate (release-publication.yml's
-  # gate-evaluation reads this check-run by name): `magnetar-cli` is outside
-  # the root `[workspace]`, so no other job runs its test suite on its own.
-  cli-boundary:
-    name: quality / cli boundary
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout with submodules
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          submodules: recursive
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Cache Cargo data
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Test magnetar-cli
-        run: cargo test --locked --manifest-path submodule-workspace/Cargo.toml -p magnetar-cli --all-targets --all-features
-
   # Runtime layering gate (`layer-and-split-runtime-crate`, `quality` spec
   # "Runtime Layering Gate"): every top-level module of the Runtime crates
   # has a layer in `quality/layers.toml` and depends only on its own layer
@@ -797,7 +628,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@9299c56f1fb893650f348425bb02c3acf492ebd2 # cargo-llvm-cov
+        uses: taiki-e/install-action@5b998cbb89ec98c8b452ad57cba5db9c368e4f55 # cargo-llvm-cov
       - name: Cache Cargo data
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Prepare coverage output

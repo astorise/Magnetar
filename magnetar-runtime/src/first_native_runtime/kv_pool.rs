@@ -17,21 +17,210 @@ pub(crate) const DEFAULT_KV_POOL_BYTES: u64 = 1 << 30;
 /// The Memory Manager owner of pooled stores: they belong to no request.
 pub(crate) const KV_STORE_POOL_OWNER: &str = "kv-store-pool";
 
+/// The variable naming the KV storage precision of K and V
+/// (`turboquant-kv-history`, `quantize-kv-history`): `f32` (the default),
+/// `bf16`, `q8_0`, `q4_0`, `q2_0`, `tq4` or `tq3`.
+pub(crate) const KV_PRECISION_ENV: &str = "MAGNETAR_KV_PRECISION";
+/// Overrides [`KV_PRECISION_ENV`] for K.
+pub(crate) const KV_PRECISION_K_ENV: &str = "MAGNETAR_KV_PRECISION_K";
+/// Overrides [`KV_PRECISION_ENV`] for V.
+pub(crate) const KV_PRECISION_V_ENV: &str = "MAGNETAR_KV_PRECISION_V";
+
+/// Reads the rows a TurboQuant store keeps exact
+/// (`keep-turboquant-kv-head-exact`); [`DEFAULT_KV_EXACT_ROWS`] when unset.
+pub(crate) const KV_EXACT_ROWS_ENV: &str = "MAGNETAR_KV_EXACT_ROWS";
+
+/// The rows a TurboQuant store keeps exact when nothing else is asked
+/// (`keep-turboquant-kv-head-exact`).
+pub const DEFAULT_KV_EXACT_ROWS: u64 = 1024;
+
+/// The storage precision of the K and of the V stores
+/// (`turboquant-kv-history`), and how many first rows a TurboQuant store
+/// keeps exact (`keep-turboquant-kv-head-exact`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvPrecisions {
+    pub k: KvStorePrecision,
+    pub v: KvStorePrecision,
+    /// The first rows a TurboQuant store keeps exact; 0 for none, and
+    /// always 0 when both roles are f32.
+    pub exact_rows: u64,
+}
+
+impl KvPrecisions {
+    /// Both roles in `precision`, a TurboQuant one with the default exact
+    /// head (`DEFAULT_KV_EXACT_ROWS`, 1,024 rows).
+    pub fn uniform(precision: KvStorePrecision) -> Self {
+        Self {
+            k: precision,
+            v: precision,
+            exact_rows: 0,
+        }
+        .with_exact_rows(DEFAULT_KV_EXACT_ROWS)
+    }
+
+    /// These precisions with `exact_rows` first rows kept exact in
+    /// TurboQuant stores; none when no role is TurboQuant.
+    pub fn with_exact_rows(mut self, exact_rows: u64) -> Self {
+        self.exact_rows = if self.turboquant() { exact_rows } else { 0 };
+        self
+    }
+
+    /// Whether a role is stored in a precision other than `f32`.
+    pub fn quantized(&self) -> bool {
+        self.k != KvStorePrecision::F32 || self.v != KvStorePrecision::F32
+    }
+
+    /// Whether a role is stored in a TurboQuant precision (the only ones
+    /// with an exact head).
+    pub fn turboquant(&self) -> bool {
+        self.k.is_turboquant() || self.v.is_turboquant()
+    }
+
+    pub(super) fn for_role(&self, role: KvRole) -> KvStorePrecision {
+        match role {
+            KvRole::K => self.k,
+            KvRole::V => self.v,
+        }
+    }
+
+    /// From [`KV_PRECISION_ENV`], [`KV_PRECISION_K_ENV`] and
+    /// [`KV_PRECISION_V_ENV`]; an unknown value is an error.
+    pub(crate) fn from_env() -> Result<Self, String> {
+        let read = |name: &str| -> Result<Option<KvStorePrecision>, String> {
+            match std::env::var(name) {
+                Err(_) => Ok(None),
+                Ok(value) => KvStorePrecision::parse(&value).map(Some).ok_or_else(|| {
+                    let names: Vec<&str> =
+                        KvStorePrecision::ALL.iter().map(|p| p.as_str()).collect();
+                    format!(
+                        "{name}='{value}' is not a KV precision ({})",
+                        names.join(", ")
+                    )
+                }),
+            }
+        };
+        let both = read(KV_PRECISION_ENV)?.unwrap_or_default();
+        let exact_rows = match std::env::var(KV_EXACT_ROWS_ENV) {
+            Err(_) => DEFAULT_KV_EXACT_ROWS,
+            Ok(value) => value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("{KV_EXACT_ROWS_ENV}='{value}' is not a row count"))?,
+        };
+        Ok(Self {
+            k: read(KV_PRECISION_K_ENV)?.unwrap_or(both),
+            v: read(KV_PRECISION_V_ENV)?.unwrap_or(both),
+            exact_rows: 0,
+        }
+        .with_exact_rows(exact_rows))
+    }
+}
+
+/// The bytes one token of KV history takes in `precisions`: the K and V
+/// rows of every layer that keeps its own, at the stored size of each
+/// layer's widths and head widths (`turboquant-kv-history`).
+pub(crate) fn kv_bytes_per_token(config: &FirstNativeModelConfig, precisions: KvPrecisions) -> u64 {
+    let stored = |precision: KvStorePrecision, width: u64, head: u64| {
+        precision
+            .stored_bytes(1, width, head)
+            .unwrap_or_else(|| width.saturating_mul(4))
+    };
+    config
+        .kv_row_widths()
+        .into_iter()
+        .zip(config.kv_value_row_widths())
+        .zip(config.kv_head_dimensions())
+        .filter_map(|((key, value), heads)| key.zip(value).zip(heads))
+        .fold(0u64, |bytes, ((key, value), (key_head, value_head))| {
+            bytes
+                .saturating_add(stored(precisions.k, key, key_head))
+                .saturating_add(stored(precisions.v, value, value_head))
+        })
+}
+
+/// The precisions a loaded model's stores use, and why a requested one was
+/// not used.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KvPrecisionResolution {
+    pub requested: KvPrecisions,
+    pub resolved: KvPrecisions,
+    pub fallbacks: Vec<String>,
+}
+
 /// How a graph execution keeps its KV history in place
-/// (`append-kv-history-in-place`): each store's rows, and the pooled store
-/// set its stores belong to, if any.
+/// (`append-kv-history-in-place`): each store's rows, the pooled store
+/// set its stores belong to, if any, and the precision new stores are
+/// created in (`turboquant-kv-history`).
+/// How a history's KV layout metadata and compatibility name its
+/// precisions (`turboquant-kv-history`): `None` for f32 stores, so f32
+/// histories keep the compatibility they always had.
+pub(crate) fn kv_quantization_mode(precisions: KvPrecisions) -> Option<String> {
+    precisions.quantized().then(|| {
+        // Histories in f32 and TurboQuant keep the name they always had;
+        // the other precisions name theirs apart.
+        let turboquant_only = [precisions.k, precisions.v]
+            .into_iter()
+            .all(|precision| precision == KvStorePrecision::F32 || precision.is_turboquant());
+        let family = if turboquant_only {
+            "turboquant-kv"
+        } else {
+            "kv-precision"
+        };
+        let mode = format!(
+            "{family}:k={},v={}",
+            precisions.k.as_str(),
+            precisions.v.as_str()
+        );
+        // A history without an exact head keeps the mode it always had.
+        match precisions.exact_rows {
+            0 => mode,
+            rows => format!("{mode},exact={rows}"),
+        }
+    })
+}
+
+/// The bytes the exact heads of one store set of `capacity` rows take
+/// (`keep-turboquant-kv-head-exact`): the first `exact_rows` rows of every
+/// TurboQuant store, as `f32`.
+pub(crate) fn kv_exact_head_bytes(
+    config: &FirstNativeModelConfig,
+    precisions: KvPrecisions,
+    capacity: u64,
+) -> u64 {
+    let rows = precisions.exact_rows.min(capacity);
+    let head = |precision: KvStorePrecision, width: u64| {
+        if precision.is_turboquant() {
+            rows.saturating_mul(width).saturating_mul(4)
+        } else {
+            0
+        }
+    };
+    config
+        .kv_row_widths()
+        .into_iter()
+        .zip(config.kv_value_row_widths())
+        .filter_map(|(key, value)| key.zip(value))
+        .fold(0u64, |bytes, (key, value)| {
+            bytes
+                .saturating_add(head(precisions.k, key))
+                .saturating_add(head(precisions.v, value))
+        })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KvStoreSpec {
     pub(crate) capacity: u64,
     pub(crate) pool_set: Option<u64>,
+    pub(crate) precisions: KvPrecisions,
 }
 
 impl KvStoreSpec {
-    /// Stores of `capacity` rows owned by the request.
+    /// f32 stores of `capacity` rows owned by the request.
     pub(crate) fn owned(capacity: u64) -> Self {
         Self {
             capacity,
             pool_set: None,
+            precisions: KvPrecisions::default(),
         }
     }
 }
@@ -57,6 +246,9 @@ pub(crate) fn is_pooled_kv_store(id: &TensorResourceId) -> bool {
 pub(crate) struct PooledKvSet {
     pub(crate) id: u64,
     pub(crate) capacity: u64,
+    /// The precisions its stores were created in (`turboquant-kv-history`);
+    /// a set only serves requests whose stores use the same.
+    pub(crate) precisions: KvPrecisions,
     pub(crate) bytes: u64,
     last_used: u64,
 }
@@ -72,6 +264,11 @@ pub(crate) struct KvStorePoolState {
     in_use: BTreeMap<String, PooledKvSet>,
     /// The Provider every set's stores live in.
     provider: Option<ProviderBinding>,
+    /// The precisions asked for (`turboquant-kv-history`), or why the
+    /// request could not be read.
+    requested_precisions: Result<KvPrecisions, String>,
+    /// The precisions in use once resolved against the Provider.
+    resolution: Option<KvPrecisionResolution>,
 }
 
 /// The pool of one loaded model's stores, shared by its engine and its
@@ -87,11 +284,14 @@ impl Default for KvStorePool {
             .ok()
             .and_then(|bytes| bytes.trim().parse().ok())
             .unwrap_or(DEFAULT_KV_POOL_BYTES);
-        Self::with_max_bytes(max_bytes)
+        let pool = Self::with_max_bytes(max_bytes);
+        pool.0.lock().unwrap().requested_precisions = KvPrecisions::from_env();
+        pool
     }
 }
 
 impl KvStorePool {
+    /// A pool of at most `max_bytes`, whose stores are f32.
     pub(crate) fn with_max_bytes(max_bytes: u64) -> Self {
         Self(Arc::new(Mutex::new(KvStorePoolState {
             max_bytes,
@@ -100,7 +300,56 @@ impl KvStorePool {
             free: Vec::new(),
             in_use: BTreeMap::new(),
             provider: None,
+            requested_precisions: Ok(KvPrecisions::default()),
+            resolution: None,
         })))
+    }
+
+    /// Asks for `precisions` (`turboquant-kv-history`) instead of what the
+    /// environment names. Takes effect before the first resolution.
+    pub(crate) fn request_precisions(&self, precisions: KvPrecisions) {
+        let mut state = self.0.lock().unwrap();
+        state.requested_precisions = Ok(precisions);
+        state.resolution = None;
+    }
+
+    /// The precisions in use, resolved once by `resolve` from the
+    /// requested ones; an unreadable request resolves to f32 with its
+    /// reason. One loaded model keeps one resolution, so its pooled sets
+    /// all share their precisions.
+    pub(crate) fn resolve_precisions(
+        &self,
+        resolve: impl FnOnce(KvPrecisions) -> (KvPrecisions, Vec<String>),
+    ) -> KvPrecisions {
+        let mut state = self.0.lock().unwrap();
+        if let Some(resolution) = &state.resolution {
+            return resolution.resolved;
+        }
+        let resolution = match state.requested_precisions.clone() {
+            Ok(requested) => {
+                let (resolved, fallbacks) = resolve(requested);
+                KvPrecisionResolution {
+                    requested,
+                    resolved,
+                    fallbacks,
+                }
+            }
+            Err(reason) => KvPrecisionResolution {
+                fallbacks: vec![reason],
+                ..KvPrecisionResolution::default()
+            },
+        };
+        for fallback in &resolution.fallbacks {
+            eprintln!("[kv precision] {fallback}");
+        }
+        let resolved = resolution.resolved;
+        state.resolution = Some(resolution);
+        resolved
+    }
+
+    /// The resolution, once a prefill made one.
+    pub(crate) fn precision_resolution(&self) -> Option<KvPrecisionResolution> {
+        self.0.lock().unwrap().resolution.clone()
     }
 
     /// A store set of `capacity` rows (`bytes` in all) for the request
@@ -112,6 +361,7 @@ impl KvStorePool {
         &self,
         key: &str,
         capacity: u64,
+        precisions: KvPrecisions,
         bytes: u64,
         provider: ProviderBinding,
     ) -> (Option<u64>, Vec<PooledKvSet>) {
@@ -129,7 +379,7 @@ impl KvStorePool {
         let tick = state.tick;
         let mut dropped = Vec::new();
         if let Some(current) = state.in_use.remove(key) {
-            if current.capacity == capacity {
+            if current.capacity == capacity && current.precisions == precisions {
                 let id = current.id;
                 state.in_use.insert(
                     key.into(),
@@ -147,7 +397,7 @@ impl KvStorePool {
             .free
             .iter()
             .enumerate()
-            .filter(|(_, set)| set.capacity == capacity)
+            .filter(|(_, set)| set.capacity == capacity && set.precisions == precisions)
             .max_by_key(|(_, set)| set.last_used)
             .map(|(index, _)| index);
         let set = match reused {
@@ -167,6 +417,7 @@ impl KvStorePool {
                 PooledKvSet {
                     id: state.next_set,
                     capacity,
+                    precisions,
                     bytes,
                     last_used: tick,
                 }
@@ -184,17 +435,15 @@ impl KvStorePool {
         (Some(id), dropped)
     }
 
-    /// The set the request keyed `key` uses: its id and capacity.
+    /// The set the request keyed `key` uses: its id, capacity and
+    /// precisions.
     pub(crate) fn current(&self, key: &str) -> Option<KvStoreSpec> {
-        self.0
-            .lock()
-            .unwrap()
-            .in_use
-            .get(key)
-            .map(|set| KvStoreSpec {
-                capacity: set.capacity,
-                pool_set: Some(set.id),
-            })
+        let state = self.0.lock().unwrap();
+        state.in_use.get(key).map(|set| KvStoreSpec {
+            capacity: set.capacity,
+            pool_set: Some(set.id),
+            precisions: set.precisions,
+        })
     }
 
     /// Returns the request's set to the pool, then drops sets beyond the
@@ -220,6 +469,17 @@ impl KvStorePool {
     /// Bytes held by every set, free or in use.
     pub(crate) fn held_bytes(&self) -> u64 {
         self.0.lock().unwrap().held_bytes()
+    }
+
+    /// Resolves the precisions to `resolved`, as a prefill whose stores
+    /// support them would (tests).
+    #[cfg(test)]
+    pub(crate) fn resolve_precisions_to(&self, resolved: KvPrecisions) {
+        self.0.lock().unwrap().resolution = Some(KvPrecisionResolution {
+            requested: resolved,
+            resolved,
+            fallbacks: Vec::new(),
+        });
     }
 
     /// How many sets are free (tests).

@@ -28,6 +28,268 @@ fn context() -> SessionContext {
 }
 
 #[test]
+fn encoder_phase_is_distinct_and_refuses_decoder_offsets() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("encoder", context());
+    let begin = |length, offset| {
+        [
+            ComponentValue::Enum("encode".into()),
+            ComponentValue::S64(length),
+            ComponentValue::S64(offset),
+        ]
+    };
+    assert!(
+        capability
+            .call("encoder", "begin-graph", &begin(0, 0))
+            .is_err()
+    );
+    assert!(
+        capability
+            .call("encoder", "begin-graph", &begin(4, 1))
+            .is_err()
+    );
+    capability
+        .call("encoder", "begin-graph", &begin(4, 0))
+        .unwrap();
+    let input = capability
+        .call(
+            "encoder",
+            "declare-input",
+            &[ComponentValue::String("values".into()), shape(vec![4, 8])],
+        )
+        .unwrap();
+    let ComponentValue::String(input) = &input[0] else {
+        panic!("missing encoder input")
+    };
+    let output = capability
+        .call(
+            "encoder",
+            "add-node",
+            &[
+                ComponentValue::String("activation".into()),
+                ComponentValue::String("silu".into()),
+                ComponentValue::String("Activation".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+                shape(vec![4, 8]),
+                ComponentValue::Option(None),
+            ],
+        )
+        .unwrap();
+    let ComponentValue::String(output) = &output[0] else {
+        panic!("missing encoder output")
+    };
+    let result = capability
+        .call(
+            "encoder",
+            "finish-graph",
+            &[ComponentValue::String(output.clone())],
+        )
+        .unwrap();
+    let ComponentValue::String(handle) = &result[0] else {
+        panic!("missing encoder graph handle")
+    };
+    let graph = capability.take_graph("encoder", handle).unwrap();
+    assert_eq!(graph.phase, ExecutionGraphPhase::Encode);
+    graph.validate(&crate::default_graph_catalog()).unwrap();
+}
+
+#[test]
+fn kv_history_inputs_are_issued_paired_and_scoped_to_the_graph() {
+    let capability = GraphBuilderCapability::new();
+    for instance in ["history", "other"] {
+        capability.prepare_session(instance, context());
+        capability
+            .call(
+                instance,
+                "begin-graph",
+                &[
+                    ComponentValue::Enum("prefill".into()),
+                    ComponentValue::S64(1),
+                    ComponentValue::S64(0),
+                ],
+            )
+            .unwrap();
+    }
+    let issued = |role: &str| {
+        let result = capability
+            .call(
+                "history",
+                "kv-resource",
+                &[ComponentValue::S64(0), ComponentValue::Enum(role.into())],
+            )
+            .unwrap();
+        let ComponentValue::String(id) = &result[0] else {
+            panic!("expected KV resource")
+        };
+        id.clone()
+    };
+    let key = issued("k");
+    let value = issued("v");
+    assert!(
+        capability
+            .call(
+                "other",
+                "kv-history-input",
+                &[ComponentValue::String(key.clone()), shape(vec![1, 2])]
+            )
+            .is_err()
+    );
+    assert!(
+        capability
+            .call(
+                "history",
+                "kv-history-input",
+                &[ComponentValue::String(key.clone()), shape(vec![0, 2])]
+            )
+            .is_err()
+    );
+    assert!(
+        capability
+            .call(
+                "history",
+                "kv-history-input",
+                &[
+                    ComponentValue::String(key.clone()),
+                    shape(vec![1, 67_108_865])
+                ]
+            )
+            .is_err()
+    );
+
+    let build_history = |id: &str, node: &str| {
+        let result = capability
+            .call(
+                "history",
+                "kv-history-input",
+                &[ComponentValue::String(id.into()), shape(vec![1, 2])],
+            )
+            .unwrap();
+        let ComponentValue::String(input) = &result[0] else {
+            panic!("expected history edge")
+        };
+        assert!(
+            capability
+                .call(
+                    "history",
+                    "kv-history-output",
+                    &[
+                        ComponentValue::String(id.into()),
+                        ComponentValue::String(input.clone()),
+                    ],
+                )
+                .is_err()
+        );
+        assert!(
+            capability
+                .call(
+                    "history",
+                    "kv-history-input",
+                    &[ComponentValue::String(id.into()), shape(vec![1, 2])]
+                )
+                .is_err()
+        );
+        let result = capability
+            .call(
+                "history",
+                "add-node",
+                &[
+                    ComponentValue::String(node.into()),
+                    ComponentValue::String("silu".into()),
+                    ComponentValue::String("Activation".into()),
+                    ComponentValue::List(vec![]),
+                    ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+                    shape(vec![1, 2]),
+                    ComponentValue::Option(None),
+                ],
+            )
+            .unwrap();
+        let ComponentValue::String(output) = &result[0] else {
+            panic!("expected output")
+        };
+        capability
+            .call(
+                "history",
+                "kv-history-output",
+                &[
+                    ComponentValue::String(id.into()),
+                    ComponentValue::String(output.clone()),
+                ],
+            )
+            .unwrap();
+        assert!(
+            capability
+                .call(
+                    "history",
+                    "kv-history-output",
+                    &[
+                        ComponentValue::String(id.into()),
+                        ComponentValue::String(output.clone())
+                    ]
+                )
+                .is_err()
+        );
+        output.clone()
+    };
+    let k = build_history(&key, "k");
+    let v = build_history(&value, "v");
+    let result = capability
+        .call(
+            "history",
+            "add-node",
+            &[
+                ComponentValue::String("combine".into()),
+                ComponentValue::String("add".into()),
+                ComponentValue::String("Tensor".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(vec![ComponentValue::String(k), ComponentValue::String(v)]),
+                shape(vec![1, 2]),
+                ComponentValue::Option(None),
+            ],
+        )
+        .unwrap();
+    let ComponentValue::String(output) = &result[0] else {
+        panic!("expected output")
+    };
+    let result = capability
+        .call(
+            "history",
+            "finish-graph",
+            &[ComponentValue::String(output.clone())],
+        )
+        .unwrap();
+    let ComponentValue::String(handle) = &result[0] else {
+        panic!("expected graph handle")
+    };
+    let graph = capability.take_graph("history", handle).unwrap();
+    let bindings = graph.kv_history_bindings().unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(bindings[0].cache_id, key);
+    assert_eq!(bindings[1].cache_id, value);
+    graph.validate(&crate::default_graph_catalog()).unwrap();
+    capability
+        .call(
+            "history",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("prefill".into()),
+                ComponentValue::S64(1),
+                ComponentValue::S64(0),
+            ],
+        )
+        .unwrap();
+    assert!(
+        capability
+            .call(
+                "history",
+                "kv-history-input",
+                &[ComponentValue::String(key), shape(vec![1, 2])],
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn builds_a_minimal_two_node_graph_end_to_end() {
     let capability = GraphBuilderCapability::new();
     capability.prepare_session("instance-1", context());
@@ -851,4 +1113,885 @@ fn call_rejects_an_unknown_operation() {
         result,
         Err(ComponentError::CapabilityCallRejected { .. })
     ));
+}
+
+#[test]
+fn recurrent_state_slots_are_runtime_issued_paired_and_distinct_from_kv() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("state", context());
+    capability
+        .call(
+            "state",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("decode".into()),
+                ComponentValue::S64(1),
+                ComponentValue::S64(3),
+            ],
+        )
+        .unwrap();
+    let declare = |slot: &str| -> String {
+        let result = capability
+            .call(
+                "state",
+                "recurrent-resource",
+                &[
+                    ComponentValue::S64(2),
+                    ComponentValue::String(slot.into()),
+                    shape(vec![2, 3]),
+                ],
+            )
+            .unwrap();
+        let ComponentValue::String(id) = &result[0] else {
+            panic!("expected resource identity")
+        };
+        id.clone()
+    };
+    let conv = declare("conv");
+    let ssm = declare("ssm");
+    assert_ne!(conv, ssm);
+    assert_eq!(conv, declare("conv"));
+    let build_state = |id: &str, name: &str| -> String {
+        let result = capability
+            .call(
+                "state",
+                "recurrent-input",
+                &[ComponentValue::String(id.into())],
+            )
+            .unwrap();
+        let ComponentValue::String(input) = &result[0] else {
+            panic!("expected input edge")
+        };
+        let result = capability
+            .call(
+                "state",
+                "add-node",
+                &[
+                    ComponentValue::String(name.into()),
+                    ComponentValue::String("silu".into()),
+                    ComponentValue::String("Activation".into()),
+                    ComponentValue::List(vec![]),
+                    ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+                    shape(vec![2, 3]),
+                    ComponentValue::Option(None),
+                ],
+            )
+            .unwrap();
+        let ComponentValue::String(output) = &result[0] else {
+            panic!("expected output edge")
+        };
+        capability
+            .call(
+                "state",
+                "recurrent-output",
+                &[
+                    ComponentValue::String(id.into()),
+                    ComponentValue::String(output.clone()),
+                ],
+            )
+            .unwrap();
+        output.clone()
+    };
+    let conv_output = build_state(&conv, "conv");
+    let ssm_output = build_state(&ssm, "ssm");
+    let result = capability
+        .call(
+            "state",
+            "add-node",
+            &[
+                ComponentValue::String("merge".into()),
+                ComponentValue::String("add".into()),
+                ComponentValue::String("Tensor".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(vec![
+                    ComponentValue::String(conv_output),
+                    ComponentValue::String(ssm_output),
+                ]),
+                shape(vec![2, 3]),
+                ComponentValue::Option(None),
+            ],
+        )
+        .unwrap();
+    let ComponentValue::String(output) = &result[0] else {
+        panic!("expected output")
+    };
+    let result = capability
+        .call(
+            "state",
+            "finish-graph",
+            &[ComponentValue::String(output.clone())],
+        )
+        .unwrap();
+    let ComponentValue::String(handle) = &result[0] else {
+        panic!("expected handle")
+    };
+    let graph = capability.take_graph("state", handle).unwrap();
+    graph.validate(&initial_operator_catalog()).unwrap();
+    let slots: Vec<_> = graph
+        .edges
+        .values()
+        .filter_map(|edge| edge.recurrent_state.as_ref())
+        .collect();
+    assert_eq!(slots.len(), 4);
+    assert_eq!(
+        slots
+            .iter()
+            .filter(|state| state.behavior == GraphRecurrentStateBehavior::Input)
+            .count(),
+        2
+    );
+    assert_eq!(
+        slots
+            .iter()
+            .filter(|state| state.behavior == GraphRecurrentStateBehavior::Output)
+            .count(),
+        2
+    );
+    assert!(
+        graph
+            .edges
+            .values()
+            .filter(|edge| edge.recurrent_state.is_some())
+            .all(|edge| edge.kv_cache.is_none())
+    );
+}
+
+#[test]
+fn recurrent_state_rejects_forgery_bad_shapes_and_duplicate_bindings() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("state-bad", context());
+    capability
+        .call(
+            "state-bad",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("prefill".into()),
+                ComponentValue::S64(1),
+                ComponentValue::S64(0),
+            ],
+        )
+        .unwrap();
+    for (slot, dims) in [
+        ("bad.slot", vec![2, 3]),
+        ("valid", vec![0, 3]),
+        ("valid", vec![100_000_000]),
+    ] {
+        assert!(
+            capability
+                .call(
+                    "state-bad",
+                    "recurrent-resource",
+                    &[
+                        ComponentValue::S64(0),
+                        ComponentValue::String(slot.into()),
+                        shape(dims),
+                    ]
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        capability
+            .call(
+                "state-bad",
+                "recurrent-input",
+                &[ComponentValue::String("forged".into())]
+            )
+            .is_err()
+    );
+    let result = capability
+        .call(
+            "state-bad",
+            "recurrent-resource",
+            &[
+                ComponentValue::S64(0),
+                ComponentValue::String("conv".into()),
+                shape(vec![2, 3]),
+            ],
+        )
+        .unwrap();
+    let ComponentValue::String(id) = &result[0] else {
+        panic!("expected identity")
+    };
+    assert!(
+        capability
+            .call(
+                "state-bad",
+                "recurrent-resource",
+                &[
+                    ComponentValue::S64(0),
+                    ComponentValue::String("conv".into()),
+                    shape(vec![3, 3]),
+                ]
+            )
+            .is_err()
+    );
+    let result = capability
+        .call(
+            "state-bad",
+            "recurrent-input",
+            &[ComponentValue::String(id.clone())],
+        )
+        .unwrap();
+    let ComponentValue::String(input) = &result[0] else {
+        panic!("expected input")
+    };
+    assert!(
+        capability
+            .call(
+                "state-bad",
+                "recurrent-input",
+                &[ComponentValue::String(id.clone())]
+            )
+            .is_err()
+    );
+    assert!(
+        capability
+            .call(
+                "state-bad",
+                "recurrent-output",
+                &[
+                    ComponentValue::String(id.clone()),
+                    ComponentValue::String(input.clone()),
+                ]
+            )
+            .is_err()
+    );
+    let result = capability
+        .call(
+            "state-bad",
+            "add-node",
+            &[
+                ComponentValue::String("update".into()),
+                ComponentValue::String("silu".into()),
+                ComponentValue::String("Activation".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+                shape(vec![2, 3]),
+                ComponentValue::Option(None),
+            ],
+        )
+        .unwrap();
+    let ComponentValue::String(output) = &result[0] else {
+        panic!("expected output")
+    };
+    capability
+        .call(
+            "state-bad",
+            "recurrent-output",
+            &[
+                ComponentValue::String(id.clone()),
+                ComponentValue::String(output.clone()),
+            ],
+        )
+        .unwrap();
+    assert!(
+        capability
+            .call(
+                "state-bad",
+                "recurrent-output",
+                &[
+                    ComponentValue::String(id.clone()),
+                    ComponentValue::String(output.clone()),
+                ]
+            )
+            .is_err()
+    );
+    assert!(
+        capability
+            .call(
+                "state-bad",
+                "finish-graph",
+                &[ComponentValue::String(output.clone())]
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn multiple_output_nodes_preserve_each_edge_and_catalog_arity() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("multi", context());
+    capability
+        .call(
+            "multi",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("prefill".into()),
+                ComponentValue::S64(2),
+                ComponentValue::S64(0),
+            ],
+        )
+        .unwrap();
+    let result = capability
+        .call(
+            "multi",
+            "declare-input",
+            &[ComponentValue::String("x".into()), shape(vec![2, 4])],
+        )
+        .unwrap();
+    let ComponentValue::String(input) = &result[0] else {
+        panic!("expected input")
+    };
+    let result = capability
+        .call(
+            "multi",
+            "add-node-outputs",
+            &[
+                ComponentValue::String("split".into()),
+                ComponentValue::String("split".into()),
+                ComponentValue::String("Tensor".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+                ComponentValue::List(vec![shape(vec![2, 2]), shape(vec![2, 2])]),
+            ],
+        )
+        .unwrap();
+    let [ComponentValue::List(outputs)] = result.as_slice() else {
+        panic!("expected output list")
+    };
+    assert_eq!(outputs.len(), 2);
+    assert_ne!(outputs[0], outputs[1]);
+    let result = capability
+        .call(
+            "multi",
+            "add-node",
+            &[
+                ComponentValue::String("merge".into()),
+                ComponentValue::String("add".into()),
+                ComponentValue::String("Tensor".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(outputs.clone()),
+                shape(vec![2, 2]),
+                ComponentValue::Option(None),
+            ],
+        )
+        .unwrap();
+    let [ComponentValue::String(output)] = result.as_slice() else {
+        panic!("expected output")
+    };
+    let result = capability
+        .call(
+            "multi",
+            "finish-graph",
+            &[ComponentValue::String(output.clone())],
+        )
+        .unwrap();
+    let [ComponentValue::String(handle)] = result.as_slice() else {
+        panic!("expected handle")
+    };
+    let graph = capability.take_graph("multi", handle).unwrap();
+    let split = &graph.nodes[&ExecutionNodeId::new("split")];
+    assert_eq!(split.outputs.len(), 2);
+    assert_ne!(split.outputs[0], split.outputs[1]);
+    assert_eq!(
+        graph.nodes[&ExecutionNodeId::new("merge")].inputs,
+        split.outputs
+    );
+    graph.validate(&initial_operator_catalog()).unwrap();
+}
+
+#[test]
+fn builder_accepts_mamba3_eighteen_inputs_and_five_outputs() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("mamba3", context());
+    capability
+        .call(
+            "mamba3",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("prefill".into()),
+                ComponentValue::S64(1),
+                ComponentValue::S64(0),
+            ],
+        )
+        .unwrap();
+    let input_shapes = [
+        vec![1, 1, 1, 2],
+        vec![1, 1, 1, 2],
+        vec![1, 1, 1],
+        vec![1, 1, 1],
+        vec![1, 1],
+        vec![1, 1],
+        vec![1, 1],
+        vec![1, 1, 1],
+        vec![1, 1],
+        vec![1, 1, 2],
+        vec![1, 1, 2],
+        vec![1, 1],
+        vec![1, 1, 2],
+        vec![1, 1, 2],
+        vec![1, 1, 1],
+        vec![1, 1, 1],
+        vec![1, 1, 1],
+        vec![1],
+    ];
+    let mut inputs = Vec::new();
+    for (index, dimensions) in input_shapes.into_iter().enumerate() {
+        let result = capability
+            .call(
+                "mamba3",
+                "declare-input",
+                &[
+                    ComponentValue::String(format!("arg{index}")),
+                    shape(dimensions),
+                ],
+            )
+            .unwrap();
+        inputs.push(result[0].clone());
+    }
+    let attributes = [
+        ("heads", 1),
+        ("groups", 1),
+        ("rank", 1),
+        ("head_dim", 1),
+        ("state_dim", 2),
+        ("angles", 1),
+    ]
+    .into_iter()
+    .map(|(name, value)| {
+        ComponentValue::Record(vec![
+            ("name".into(), ComponentValue::String(name.into())),
+            (
+                "value".into(),
+                ComponentValue::Variant(
+                    "integer".into(),
+                    Some(Box::new(ComponentValue::S64(value))),
+                ),
+            ),
+        ])
+    })
+    .collect();
+    let result = capability
+        .call(
+            "mamba3",
+            "add-node-outputs",
+            &[
+                ComponentValue::String("mimo".into()),
+                ComponentValue::String("mamba3-mimo".into()),
+                ComponentValue::String("LinearAlgebra".into()),
+                ComponentValue::List(attributes),
+                ComponentValue::List(inputs),
+                ComponentValue::List(vec![
+                    shape(vec![1, 1, 1]),
+                    shape(vec![1, 1]),
+                    shape(vec![1, 1, 2]),
+                    shape(vec![1, 1, 2]),
+                    shape(vec![1, 1]),
+                ]),
+            ],
+        )
+        .unwrap();
+    let [ComponentValue::List(outputs)] = result.as_slice() else {
+        panic!("expected five outputs")
+    };
+    assert_eq!(outputs.len(), 5);
+    let finished = capability
+        .call("mamba3", "finish-graph", &[outputs[0].clone()])
+        .unwrap();
+    let [ComponentValue::String(handle)] = finished.as_slice() else {
+        panic!("expected graph handle")
+    };
+    let graph = capability.take_graph("mamba3", handle).unwrap();
+    assert_eq!(graph.nodes[&ExecutionNodeId::new("mimo")].outputs.len(), 5);
+    graph.validate(&initial_operator_catalog()).unwrap();
+}
+
+#[test]
+fn multiple_output_builder_rejects_empty_excess_and_colliding_edges() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("multi-bad", context());
+    capability
+        .call(
+            "multi-bad",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("prefill".into()),
+                ComponentValue::S64(1),
+                ComponentValue::S64(0),
+            ],
+        )
+        .unwrap();
+    let result = capability
+        .call(
+            "multi-bad",
+            "declare-input",
+            &[ComponentValue::String("x".into()), shape(vec![1, 4])],
+        )
+        .unwrap();
+    let [ComponentValue::String(input)] = result.as_slice() else {
+        panic!("expected input")
+    };
+    let request = |name: &str, count: usize| {
+        vec![
+            ComponentValue::String(name.into()),
+            ComponentValue::String("split".into()),
+            ComponentValue::String("Tensor".into()),
+            ComponentValue::List(vec![]),
+            ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+            ComponentValue::List((0..count).map(|_| shape(vec![1, 2])).collect()),
+        ]
+    };
+    assert!(
+        capability
+            .call("multi-bad", "add-node-outputs", &request("zero", 0))
+            .is_err()
+    );
+    assert!(
+        capability
+            .call("multi-bad", "add-node-outputs", &request("many", 17))
+            .is_err()
+    );
+    capability
+        .call(
+            "multi-bad",
+            "add-node",
+            &[
+                ComponentValue::String("split.0".into()),
+                ComponentValue::String("silu".into()),
+                ComponentValue::String("Activation".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+                shape(vec![1, 4]),
+                ComponentValue::Option(None),
+            ],
+        )
+        .unwrap();
+    assert!(
+        capability
+            .call("multi-bad", "add-node-outputs", &request("split", 2))
+            .is_err()
+    );
+    let sessions = capability.sessions.lock().unwrap();
+    let graph = sessions["multi-bad"].graph.as_ref().unwrap();
+    assert!(!graph.nodes.contains_key(&ExecutionNodeId::new("split")));
+    assert!(!graph.edges.contains_key(&TensorEdgeId::new("edge.split.1")));
+}
+
+#[test]
+fn multiple_output_node_must_match_operator_catalog_arity() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("multi-arity", context());
+    capability
+        .call(
+            "multi-arity",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("prefill".into()),
+                ComponentValue::S64(1),
+                ComponentValue::S64(0),
+            ],
+        )
+        .unwrap();
+    let result = capability
+        .call(
+            "multi-arity",
+            "declare-input",
+            &[ComponentValue::String("x".into()), shape(vec![1, 4])],
+        )
+        .unwrap();
+    let [ComponentValue::String(input)] = result.as_slice() else {
+        panic!("expected input")
+    };
+    let result = capability
+        .call(
+            "multi-arity",
+            "add-node-outputs",
+            &[
+                ComponentValue::String("split".into()),
+                ComponentValue::String("split".into()),
+                ComponentValue::String("Tensor".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+                ComponentValue::List(vec![shape(vec![1, 2])]),
+            ],
+        )
+        .unwrap();
+    let [ComponentValue::List(outputs)] = result.as_slice() else {
+        panic!("expected outputs")
+    };
+    assert!(
+        capability
+            .call("multi-arity", "finish-graph", &[outputs[0].clone()])
+            .is_err()
+    );
+}
+
+/// The Runtime's attribute defaults for an operator reach the nodes the
+/// Component builds with that operator: they fill the attributes the
+/// Component did not set, never replace one it did, and leave other
+/// operators alone.
+#[test]
+fn node_attribute_defaults_fill_what_the_component_left_out() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("defaults", context());
+    capability.set_node_attribute_defaults(
+        "defaults",
+        BTreeMap::from([(
+            "activation".to_string(),
+            vec![
+                ("factor".to_string(), OperatorAttributeValue::Float(0.5)),
+                (
+                    "kind".to_string(),
+                    OperatorAttributeValue::String("softcap".into()),
+                ),
+            ],
+        )]),
+    );
+    capability
+        .call(
+            "defaults",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("prefill".into()),
+                ComponentValue::S64(4),
+                ComponentValue::S64(0),
+            ],
+        )
+        .unwrap();
+    let input = capability
+        .call(
+            "defaults",
+            "declare-input",
+            &[ComponentValue::String("values".into()), shape(vec![4, 8])],
+        )
+        .unwrap();
+    let ComponentValue::String(input) = &input[0] else {
+        panic!("missing input")
+    };
+    let attribute = |name: &str, value: &str| {
+        ComponentValue::Record(vec![
+            ("name".to_string(), ComponentValue::String(name.into())),
+            (
+                "value".to_string(),
+                attribute_variant("text", Some(ComponentValue::String(value.into()))),
+            ),
+        ])
+    };
+    let node = |id: &str, operator: &str, attributes: Vec<ComponentValue>, input: &str| {
+        let output = capability
+            .call(
+                "defaults",
+                "add-node",
+                &[
+                    ComponentValue::String(id.into()),
+                    ComponentValue::String(operator.into()),
+                    ComponentValue::String("Activation".into()),
+                    ComponentValue::List(attributes),
+                    ComponentValue::List(vec![ComponentValue::String(input.into())]),
+                    shape(vec![4, 8]),
+                    ComponentValue::Option(None),
+                ],
+            )
+            .unwrap();
+        let ComponentValue::String(output) = &output[0] else {
+            panic!("missing output")
+        };
+        output.clone()
+    };
+    let first = node(
+        "first",
+        "activation",
+        vec![attribute("kind", "scale")],
+        input,
+    );
+    let second = node("second", "gelu", vec![], &first);
+    let result = capability
+        .call(
+            "defaults",
+            "finish-graph",
+            &[ComponentValue::String(second)],
+        )
+        .unwrap();
+    let ComponentValue::String(handle) = &result[0] else {
+        panic!("missing graph handle")
+    };
+    let graph = capability.take_graph("defaults", handle).unwrap();
+    let attributes = |id: &str| {
+        graph
+            .nodes
+            .get(&ExecutionNodeId::new(id))
+            .unwrap()
+            .attributes
+            .clone()
+    };
+    let first = attributes("first");
+    assert_eq!(
+        first.get("factor"),
+        Some(&OperatorAttributeValue::Float(0.5))
+    );
+    assert_eq!(
+        first.get("kind"),
+        Some(&OperatorAttributeValue::String("scale".into())),
+        "an attribute the Component set is kept"
+    );
+    assert!(
+        attributes("second").is_empty(),
+        "another operator is left alone"
+    );
+}
+
+#[test]
+fn windowed_history_capability_validates_bounds_pairing_and_mode() {
+    let capability = GraphBuilderCapability::new();
+    capability.prepare_session("window", context());
+    capability
+        .call(
+            "window",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("decode".into()),
+                ComponentValue::S64(1),
+                ComponentValue::S64(5),
+            ],
+        )
+        .unwrap();
+    let resource = capability
+        .call(
+            "window",
+            "kv-resource",
+            &[ComponentValue::S64(0), ComponentValue::Enum("k".into())],
+        )
+        .unwrap();
+    let ComponentValue::String(id) = &resource[0] else {
+        panic!("expected resource")
+    };
+    assert!(
+        capability
+            .call(
+                "window",
+                "windowed-kv-history-input",
+                &[
+                    ComponentValue::String(id.clone()),
+                    shape(vec![5, 2]),
+                    ComponentValue::S64(3)
+                ],
+            )
+            .is_err()
+    );
+    let history = capability
+        .call(
+            "window",
+            "windowed-kv-history-input",
+            &[
+                ComponentValue::String(id.clone()),
+                shape(vec![3, 2]),
+                ComponentValue::S64(3),
+            ],
+        )
+        .unwrap();
+    let ComponentValue::String(input) = &history[0] else {
+        panic!("expected history")
+    };
+    let output = capability
+        .call(
+            "window",
+            "add-node",
+            &[
+                ComponentValue::String("update".into()),
+                ComponentValue::String("silu".into()),
+                ComponentValue::String("Activation".into()),
+                ComponentValue::List(vec![]),
+                ComponentValue::List(vec![ComponentValue::String(input.clone())]),
+                shape(vec![3, 2]),
+                ComponentValue::Option(None),
+            ],
+        )
+        .unwrap();
+    let ComponentValue::String(output) = &output[0] else {
+        panic!("expected output")
+    };
+    let pair = [
+        ComponentValue::String(id.clone()),
+        ComponentValue::String(output.clone()),
+    ];
+    assert!(
+        capability
+            .call("window", "kv-history-output", &pair)
+            .is_err()
+    );
+    capability
+        .call("window", "windowed-kv-history-output", &pair)
+        .unwrap();
+    assert!(
+        capability
+            .call("window", "windowed-kv-history-output", &pair)
+            .is_err()
+    );
+    let finished = capability
+        .call(
+            "window",
+            "finish-graph",
+            &[ComponentValue::String(output.clone())],
+        )
+        .unwrap();
+    let ComponentValue::String(handle) = &finished[0] else {
+        panic!("expected graph")
+    };
+    let graph = capability.take_graph("window", handle).unwrap();
+    let bindings = graph.kv_history_bindings().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].max_history_rows, Some(3));
+
+    capability.prepare_session("zero", context());
+    capability
+        .call(
+            "zero",
+            "begin-graph",
+            &[
+                ComponentValue::Enum("decode".into()),
+                ComponentValue::S64(0),
+                ComponentValue::S64(5),
+            ],
+        )
+        .unwrap();
+    let resource = capability
+        .call(
+            "zero",
+            "kv-resource",
+            &[ComponentValue::S64(0), ComponentValue::Enum("v".into())],
+        )
+        .unwrap();
+    assert!(
+        capability
+            .call(
+                "zero",
+                "windowed-kv-history-input",
+                &[
+                    resource[0].clone(),
+                    shape(vec![1, 2]),
+                    ComponentValue::S64(0)
+                ],
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn expected_graph_bounds_reject_a_different_phase_length_or_position() {
+    let capability = GraphBuilderCapability::new();
+    assert!(!capability.expect_graph_bounds("missing", ExecutionGraphPhase::Prefill, 2, 3));
+    capability.prepare_session("bounded", context());
+    assert!(capability.expect_graph_bounds("bounded", ExecutionGraphPhase::Prefill, 2, 3));
+    let begin = |phase: &str, length, position| {
+        [
+            ComponentValue::Enum(phase.into()),
+            ComponentValue::S64(length),
+            ComponentValue::S64(position),
+        ]
+    };
+    for arguments in [
+        begin("decode", 2, 3),
+        begin("prefill", 1, 3),
+        begin("prefill", 2, 0),
+    ] {
+        assert!(
+            capability
+                .call("bounded", "begin-graph", &arguments)
+                .is_err()
+        );
+    }
+    capability
+        .call("bounded", "begin-graph", &begin("prefill", 2, 3))
+        .expect("the requested graph bounds are accepted");
 }

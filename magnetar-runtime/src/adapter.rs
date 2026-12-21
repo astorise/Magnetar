@@ -300,6 +300,14 @@ impl AdapterSetId {
         Self("adapter-set:none".into())
     }
 
+    /// The adapter set that scopes a cache or prefix entry. An absent set and
+    /// the empty set are the same scope: no adapter contributes to either.
+    /// Every KV and prefix compatibility check goes through this, so the two
+    /// caches agree on what counts as "no adapter".
+    pub fn effective(set: Option<&AdapterSetId>) -> Option<&AdapterSetId> {
+        set.filter(|set| **set != AdapterSetId::empty())
+    }
+
     pub fn from_adapters(adapters: impl IntoIterator<Item = AdapterArtifactId>) -> Self {
         let mut values = adapters
             .into_iter()
@@ -961,4 +969,4 @@ fn validate_target_module_name(value: &str) -> Result<(), AdapterError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

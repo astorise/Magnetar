@@ -579,6 +579,38 @@ fn split_last_dim_in_half_handles_rank_one_input() {
 }
 
 #[test]
+fn split_heads_in_half_splits_each_head_block() {
+    // Two rows of two heads, each [query 2 | gate 2].
+    let input = HostTensor::new(
+        [2, 8],
+        [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, //
+            11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0,
+        ],
+    )
+    .unwrap();
+    let (query, gate) = split_heads_in_half(&input, 2).unwrap();
+    assert_eq!(query.shape, vec![2, 4]);
+    assert_eq!(query.data, vec![1.0, 2.0, 5.0, 6.0, 11.0, 12.0, 15.0, 16.0]);
+    assert_eq!(gate.data, vec![3.0, 4.0, 7.0, 8.0, 13.0, 14.0, 17.0, 18.0]);
+    // One head is the plain split.
+    assert_eq!(
+        split_heads_in_half(&input, 1).unwrap(),
+        split_last_dim_in_half(&input).unwrap()
+    );
+    assert!(split_heads_in_half(&input, 3).is_err());
+}
+
+#[test]
+fn offset_weight_adds_the_offset_to_every_value() {
+    let weight = HostTensor::new([3], [0.0, -0.5, 2.0]).unwrap();
+    assert_eq!(
+        offset_weight(&weight, 1.0).unwrap().data,
+        vec![1.0, 0.5, 3.0]
+    );
+}
+
+#[test]
 fn split_last_dim_in_half_rejects_odd_last_dimension() {
     let input = HostTensor::new([3], [1.0, 2.0, 3.0]).unwrap();
     assert_eq!(
@@ -2832,6 +2864,98 @@ fn text(value: &str) -> OperatorAttributeValue {
 }
 
 #[test]
+fn l2_normalize_kernel_checks_values_and_output_descriptor() {
+    let input = reference_cpu_host_tensor([2, 3], [3.0, 4.0, 0.0, 0.0, 0.0, 0.0]);
+    let attrs = [("epsilon", OperatorAttributeValue::Float(1e-12))];
+    let output = invoke_extended(
+        "l2-normalize",
+        std::slice::from_ref(&input),
+        &[2, 3],
+        &attrs,
+    )
+    .unwrap();
+    assert_all_close(&output.data, &[0.6, 0.8, 0.0, 0.0, 0.0, 0.0]);
+    assert!(invoke_extended("l2-normalize", &[input], &[3, 2], &attrs).is_none());
+}
+
+#[test]
+fn l2_normalize_rejects_an_aliased_output_without_changing_the_input() {
+    let provider = ReferenceCpuProvider::new();
+    let executor = provider.executor();
+    let advertisements = provider.kernel_advertisements();
+    let advertisement = reference_cpu_kernel_by_name(&advertisements, "l2-normalize");
+    let catalog = initial_operator_catalog();
+    let spec = catalog.get(&advertisement.implemented_operator).unwrap();
+    let input = reference_cpu_host_tensor([1, 2], [3.0, 4.0]);
+    let (id, resource) = reference_cpu_resource("l2-alias", vec![1, 2]);
+    executor.write_tensor(id.clone(), input.clone());
+    let invocation = KernelInvocation::new(
+        KernelInvocationId::new("l2-alias"),
+        advertisement.implemented_operator.clone(),
+        advertisement.id.clone(),
+        ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+        ResourceAffinity::new(FallbackClass::Transparent),
+    )
+    .with_input(resource.clone())
+    .with_output(resource)
+    .with_attributes(BTreeMap::from([(
+        "epsilon".into(),
+        OperatorAttributeValue::Float(1e-12),
+    )]));
+    let result = executor.execute_invocation(advertisement, spec, &invocation);
+    assert_eq!(result.status, KernelResultStatus::Failed);
+    assert_eq!(executor.read_tensor(&id), Some(input));
+}
+
+#[test]
+fn flatten_heads_kernel_checks_the_output_descriptor() {
+    let input = reference_cpu_host_tensor([2, 2, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let output =
+        invoke_extended("flatten-heads", std::slice::from_ref(&input), &[2, 4], &[]).unwrap();
+    assert_eq!(output.data, input.data);
+    assert!(invoke_extended("flatten-heads", &[input], &[2, 3], &[]).is_none());
+}
+
+#[test]
+fn position_range_kernel_checks_offset_and_output_shape() {
+    let input = reference_cpu_host_tensor([2, 2], [9.0, -3.0, 2.0, 1.0]);
+    let offset = [("position_offset", OperatorAttributeValue::Integer(12))];
+    assert_eq!(
+        invoke_extended(
+            "position-range",
+            std::slice::from_ref(&input),
+            &[2],
+            &offset
+        )
+        .unwrap()
+        .data,
+        [12.0, 13.0]
+    );
+    assert!(
+        invoke_extended(
+            "position-range",
+            std::slice::from_ref(&input),
+            &[1],
+            &offset
+        )
+        .is_none()
+    );
+    assert!(invoke_extended("position-range", std::slice::from_ref(&input), &[2], &[]).is_none());
+    assert!(
+        invoke_extended(
+            "position-range",
+            &[input],
+            &[2],
+            &[(
+                "position_offset",
+                OperatorAttributeValue::Integer(16_777_215)
+            )],
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn attention_scale_replaces_the_inverse_square_root() {
     // One head of width 2, three keys, the last query row, causal.
     let q = reference_cpu_host_tensor([1, 2], [0.5, -1.0]);
@@ -3115,6 +3239,482 @@ fn moe_experts_gelu_activation_and_per_expert_scale() {
             &[h, reference_cpu_host_tensor([1, 2], [0.1, 2.0])],
             &[1, 2],
             &unknown,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn sigmoid_moe_kernel_uses_biased_group_selection_and_unbiased_weights() {
+    // The selected experts and weights below come from the independent
+    // Transformers GLM router fixture. Every expert applies silu(1) and
+    // produces its one-based index, making incorrect selection observable.
+    let inputs = vec![
+        reference_cpu_host_tensor([1, 1], [1.0]),
+        reference_cpu_host_tensor([1, 8], [2.0, -1.0, 0.2, -2.0, 1.0, 0.1, -1.0, 0.4]),
+        reference_cpu_host_tensor([1, 8], [1.0; 8]),
+        reference_cpu_host_tensor([1, 8], [1.0; 8]),
+        reference_cpu_host_tensor([1, 8], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+        reference_cpu_host_tensor([8], [-0.9, 0.4, 0.0, 0.0, 0.0, 0.3, 0.1, 0.2]),
+    ];
+    let attributes = vec![
+        ("experts", OperatorAttributeValue::Integer(8)),
+        ("top_k", OperatorAttributeValue::Integer(2)),
+        ("routing_scoring", text("sigmoid")),
+        ("routing_normalization", text("always")),
+        ("routing_scale", float(2.45)),
+        ("routing_group_count", OperatorAttributeValue::Integer(2)),
+        ("routing_group_selected", OperatorAttributeValue::Integer(1)),
+    ];
+    let actual = invoke_extended("moe-experts", &inputs, &[1, 1], &attributes).unwrap();
+    let silu_one = 1.0 / (1.0 + (-1.0_f32).exp());
+    let expected = silu_one * (6.0 * 1.144_644_5 + 8.0 * 1.305_355_7);
+    assert_all_close(&actual.data, &[expected]);
+
+    // The seventh input is a distinct per-expert output scale.
+    let mut scaled_inputs = inputs.clone();
+    scaled_inputs.push(reference_cpu_host_tensor(
+        [8],
+        [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 0.5],
+    ));
+    let scaled = invoke_extended("moe-experts", &scaled_inputs, &[1, 1], &attributes).unwrap();
+    let expected_scaled = silu_one * (6.0 * 2.0 * 1.144_644_5 + 8.0 * 0.5 * 1.305_355_7);
+    assert_all_close(&scaled.data, &[expected_scaled]);
+
+    let mut wrong_bias = inputs.clone();
+    wrong_bias[5] = reference_cpu_host_tensor([1, 8], [0.0; 8]);
+    assert!(invoke_extended("moe-experts", &wrong_bias, &[1, 1], &attributes).is_none());
+    assert!(invoke_extended("moe-experts", &inputs[..5], &[1, 1], &attributes).is_none());
+    let mut invalid = attributes.clone();
+    invalid[6].1 = OperatorAttributeValue::Integer(3);
+    assert!(invoke_extended("moe-experts", &inputs, &[1, 1], &invalid).is_none());
+    invalid = attributes.clone();
+    invalid[3].1 = text("unknown");
+    assert!(invoke_extended("moe-experts", &inputs, &[1, 1], &invalid).is_none());
+}
+
+#[test]
+fn sigmoid_moe_kernel_distinguishes_glm_and_olala_top_one() {
+    let inputs = vec![
+        reference_cpu_host_tensor([1, 1], [1.0]),
+        reference_cpu_host_tensor([1, 4], [0.3, -0.5, 2.0, -0.2]),
+        reference_cpu_host_tensor([1, 4], [1.0; 4]),
+        reference_cpu_host_tensor([1, 4], [1.0; 4]),
+        reference_cpu_host_tensor([1, 4], [1.0, 2.0, 3.0, 4.0]),
+        reference_cpu_host_tensor([4], [0.0, 1.0, -1.0, 0.1]),
+    ];
+    let mut attributes = vec![
+        ("experts", OperatorAttributeValue::Integer(4)),
+        ("top_k", OperatorAttributeValue::Integer(1)),
+        ("routing_scoring", text("sigmoid")),
+        ("routing_normalization", text("always")),
+        ("routing_scale", float(2.45)),
+        ("routing_group_count", OperatorAttributeValue::Integer(2)),
+        ("routing_group_selected", OperatorAttributeValue::Integer(2)),
+    ];
+    let glm = invoke_extended("moe-experts", &inputs, &[1, 1], &attributes).unwrap();
+    let silu_one = 1.0 / (1.0 + (-1.0_f32).exp());
+    assert_all_close(&glm.data, &[silu_one * 2.0 * 2.45]);
+    attributes[3].1 = text("multiple");
+    attributes.truncate(5);
+    let olala = invoke_extended("moe-experts", &inputs, &[1, 1], &attributes).unwrap();
+    assert_all_close(&olala.data, &[silu_one * 2.0 * 0.924_974_7]);
+}
+
+// `cache-latent-attention-history`: absorbed decode attention over a
+// latent history equals the expanded form's attention.
+
+/// One query row of expanded multi-head latent attention (each head's key
+/// `[c_kv W_UK_h | k_pe]`, value `c_kv W_UV_h`) equals the absorbed form:
+/// queries `[q_nope_h W_UK_h^T | q_pe_h]` (`batched-matmul`), one shared key
+/// head `[c_kv | k_pe]` read as V too (`value_head_stride`), and each head's
+/// latent output times `W_UV_h` (`batched-matmul`).
+#[test]
+fn absorbed_latent_attention_matches_the_expanded_form() {
+    let (heads, nope, rope, latent, value, keys) = (3usize, 4usize, 2usize, 5usize, 3usize, 4usize);
+    let values = |count: usize, seed: f32| -> Vec<f32> {
+        (0..count).map(|i| (i as f32 * 0.37 + seed).sin()).collect()
+    };
+    let tensor = |rows: usize, cols: usize, seed: f32| {
+        reference_cpu_host_tensor([rows as u64, cols as u64], values(rows * cols, seed))
+    };
+    let c_kv = tensor(keys, latent, 0.2);
+    let k_pe = tensor(keys, rope, 0.9);
+    let q_nope = tensor(1, heads * nope, 1.4);
+    let q_pe = tensor(1, heads * rope, 2.1);
+    // `[in, out]` up-projections: `k_nope_proj [L, H*n]`, `v_proj [L, H*v]`.
+    let k_nope_proj = tensor(latent, heads * nope, 2.6);
+    let v_proj = tensor(latent, heads * value, 3.3);
+    let scale = 0.35_f32;
+    let integer = |value: usize| OperatorAttributeValue::Integer(value as i64);
+    let concat = |first: &HostTensor,
+                  second: &HostTensor,
+                  head_count: usize,
+                  second_heads: usize,
+                  width: usize| {
+        invoke_extended(
+            "concat",
+            &[first.clone(), second.clone()],
+            &[first.shape[0], (head_count * width) as u64],
+            &[
+                ("axis", OperatorAttributeValue::String("heads".into())),
+                ("head_count", integer(head_count)),
+                ("second_head_count", integer(second_heads)),
+            ],
+        )
+    };
+
+    // Expanded: every head's key and value from the latent.
+    let k_nope = matmul(&c_kv, &k_nope_proj, false, false).unwrap();
+    let v = matmul(&c_kv, &v_proj, false, false).unwrap();
+    let k = concat(&k_nope, &k_pe, heads, 1, nope + rope).expect("expanded keys");
+    let q = concat(&q_nope, &q_pe, heads, heads, nope + rope).expect("expanded queries");
+    let expanded = invoke_extended(
+        "attention",
+        &[q, k, v],
+        &[1, (heads * value) as u64],
+        &[
+            ("head_count", integer(heads)),
+            ("head_dimension", integer(nope + rope)),
+            ("value_head_dimension", integer(value)),
+            ("causal", OperatorAttributeValue::Boolean(true)),
+            ("scale", float(scale as f64)),
+        ],
+    )
+    .expect("expanded attention");
+
+    // Absorbed: the up-projection's key and value rows as a checkpoint
+    // stores them (`[out, in]`): `k_absorb [H*n, L]`, group h being
+    // `W_UK_h^T`, and `v_absorb [H*v, L]`, group h being `W_UV_h^T`, read
+    // transposed.
+    let mut k_absorb = Vec::with_capacity(heads * nope * latent);
+    let mut v_absorb = Vec::with_capacity(heads * value * latent);
+    for head in 0..heads {
+        for i in 0..nope {
+            for l in 0..latent {
+                k_absorb.push(k_nope_proj.data[l * heads * nope + head * nope + i]);
+            }
+        }
+        for j in 0..value {
+            for l in 0..latent {
+                v_absorb.push(v_proj.data[l * heads * value + head * value + j]);
+            }
+        }
+    }
+    let k_absorb = reference_cpu_host_tensor([(heads * nope) as u64, latent as u64], k_absorb);
+    let v_absorb = reference_cpu_host_tensor([(heads * value) as u64, latent as u64], v_absorb);
+    let group_count = [("group_count", integer(heads))];
+    let q_latent = invoke_extended(
+        "batched-matmul",
+        &[q_nope.clone(), k_absorb],
+        &[1, (heads * latent) as u64],
+        &group_count,
+    )
+    .expect("absorbed queries");
+    let q = concat(&q_latent, &q_pe, heads, heads, latent + rope).expect("absorbed query heads");
+    let history = concat(&c_kv, &k_pe, 1, 1, latent + rope).expect("latent rows");
+    assert_eq!(history.shape, vec![keys as u64, (latent + rope) as u64]);
+    let latent_out = invoke_extended(
+        "attention",
+        &[q, history.clone(), history],
+        &[1, (heads * latent) as u64],
+        &[
+            ("head_count", integer(heads)),
+            ("kv_head_count", integer(1)),
+            ("head_dimension", integer(latent + rope)),
+            ("value_head_dimension", integer(latent)),
+            ("value_head_stride", integer(latent + rope)),
+            ("causal", OperatorAttributeValue::Boolean(true)),
+            ("scale", float(scale as f64)),
+        ],
+    )
+    .expect("attention over the latent history");
+    let absorbed = invoke_extended(
+        "batched-matmul",
+        &[latent_out, v_absorb],
+        &[1, (heads * value) as u64],
+        &[
+            ("group_count", integer(heads)),
+            ("transpose_b", OperatorAttributeValue::Boolean(true)),
+        ],
+    )
+    .expect("absorbed outputs");
+    assert_all_close(&absorbed.data, &expanded.data);
+}
+
+// `express-latent-attention-forms`: the forms multi-head latent attention
+// needs, run as Kernel invocations and compared with independent
+// computations or with transformers' own values.
+
+/// Attention whose V rows are narrower than Q/K rows (two heads, Q/K width
+/// 3, V width 2, causal), against a direct computation.
+#[test]
+fn attention_value_head_dimension_narrows_v_and_the_output() {
+    let (heads, qk, dv, rows) = (2usize, 3usize, 2usize, 3usize);
+    let values = |count: usize, seed: f32| -> Vec<f32> {
+        (0..count)
+            .map(|i| (i as f32 * 0.37 + seed).sin() * 1.5)
+            .collect()
+    };
+    let q = reference_cpu_host_tensor(
+        [rows as u64, (heads * qk) as u64],
+        values(rows * heads * qk, 0.1),
+    );
+    let k = reference_cpu_host_tensor(
+        [rows as u64, (heads * qk) as u64],
+        values(rows * heads * qk, 0.7),
+    );
+    let v = reference_cpu_host_tensor(
+        [rows as u64, (heads * dv) as u64],
+        values(rows * heads * dv, 1.3),
+    );
+    let scale = 0.4_f32;
+    let attributes = [
+        ("head_count", OperatorAttributeValue::Integer(heads as i64)),
+        ("head_dimension", OperatorAttributeValue::Integer(qk as i64)),
+        (
+            "value_head_dimension",
+            OperatorAttributeValue::Integer(dv as i64),
+        ),
+        ("causal", OperatorAttributeValue::Boolean(true)),
+        ("scale", float(scale as f64)),
+    ];
+    let actual = invoke_extended(
+        "attention",
+        &[q.clone(), k.clone(), v.clone()],
+        &[rows as u64, (heads * dv) as u64],
+        &attributes,
+    )
+    .expect("attention with a value head dimension runs");
+    assert_eq!(actual.shape, vec![rows as u64, (heads * dv) as u64]);
+    let mut expected = vec![0.0_f32; rows * heads * dv];
+    for head in 0..heads {
+        for t in 0..rows {
+            let scores: Vec<f32> = (0..=t)
+                .map(|j| {
+                    (0..qk)
+                        .map(|d| {
+                            q.data[t * heads * qk + head * qk + d]
+                                * k.data[j * heads * qk + head * qk + d]
+                        })
+                        .sum::<f32>()
+                        * scale
+                })
+                .collect();
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f32 = weights.iter().sum();
+            for d in 0..dv {
+                expected[t * heads * dv + head * dv + d] = weights
+                    .iter()
+                    .enumerate()
+                    .map(|(j, w)| w / total * v.data[j * heads * dv + head * dv + d])
+                    .sum();
+            }
+        }
+    }
+    assert_all_close(&actual.data, &expected);
+
+    // V of the Q/K width is refused when the attribute says otherwise.
+    assert!(
+        invoke_extended(
+            "attention",
+            &[q.clone(), k.clone(), k.clone()],
+            &[rows as u64, (heads * dv) as u64],
+            &attributes,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn concat_across_heads_interleaves_heads_and_broadcasts_a_single_one() {
+    // Two rows, three heads of width 2, then a second input of width 1 per
+    // head, then one shared head of width 2.
+    let a = reference_cpu_host_tensor([2, 6], (0..12).map(|i| i as f32).collect::<Vec<_>>());
+    let per_head = reference_cpu_host_tensor([2, 3], [100.0, 101.0, 102.0, 200.0, 201.0, 202.0]);
+    let shared = reference_cpu_host_tensor([2, 2], [-1.0, -2.0, -3.0, -4.0]);
+    let heads = |second: i64| {
+        [
+            ("axis", text("heads")),
+            ("head_count", OperatorAttributeValue::Integer(3)),
+            ("second_head_count", OperatorAttributeValue::Integer(second)),
+        ]
+    };
+    let joined = invoke_extended("concat", &[a.clone(), per_head], &[2, 9], &heads(3))
+        .expect("concat across heads runs");
+    assert_eq!(
+        joined.data,
+        vec![
+            0.0, 1.0, 100.0, 2.0, 3.0, 101.0, 4.0, 5.0, 102.0, //
+            6.0, 7.0, 200.0, 8.0, 9.0, 201.0, 10.0, 11.0, 202.0,
+        ]
+    );
+    let broadcast = invoke_extended("concat", &[a.clone(), shared.clone()], &[2, 12], &heads(1))
+        .expect("concat across heads with a broadcast head runs");
+    assert_eq!(
+        broadcast.data,
+        vec![
+            0.0, 1.0, -1.0, -2.0, 2.0, 3.0, -1.0, -2.0, 4.0, 5.0, -1.0, -2.0, //
+            6.0, 7.0, -3.0, -4.0, 8.0, 9.0, -3.0, -4.0, 10.0, 11.0, -3.0, -4.0,
+        ]
+    );
+    // A second input holding neither one nor every head is refused, and so
+    // is an unknown axis.
+    assert!(invoke_extended("concat", &[a.clone(), shared.clone()], &[2, 8], &heads(2)).is_none());
+    assert!(
+        invoke_extended(
+            "concat",
+            &[a.clone(), a.clone()],
+            &[4, 6],
+            &[("axis", text("columns"))],
+        )
+        .is_none()
+    );
+    // Without `axis`, rows are still concatenated.
+    let rows = invoke_extended("concat", &[a.clone(), a.clone()], &[4, 6], &[])
+        .expect("row concat still runs");
+    assert_eq!(rows.shape, vec![4, 6]);
+}
+
+#[test]
+fn add_scalar_cpu_rejects_bad_attributes_and_output_shape() {
+    let input = reference_cpu_host_tensor([2, 2], [-2.0, -1.0, 0.0, 3.0]);
+    let attributes = [("value", float(1.15))];
+    let result = invoke_extended(
+        "add-scalar",
+        std::slice::from_ref(&input),
+        &[2, 2],
+        &attributes,
+    )
+    .expect("a finite scalar runs");
+    assert_all_close(&result.data, &[-0.85, 0.15, 1.15, 4.15]);
+    assert!(invoke_extended("add-scalar", std::slice::from_ref(&input), &[2, 2], &[]).is_none());
+    assert!(
+        invoke_extended(
+            "add-scalar",
+            std::slice::from_ref(&input),
+            &[2, 2],
+            &[("value", float(f64::INFINITY))]
+        )
+        .is_none()
+    );
+    assert!(invoke_extended("add-scalar", &[input], &[4], &attributes).is_none());
+}
+
+/// transformers 5.23's `_compute_yarn_parameters` inverse frequencies, as
+/// f32 bits: DeepSeek-V2-Lite's YaRN (64 rotated dimensions, base 1e4,
+/// factor 40, 4096 original positions, beta 32/1, truncated range), then a
+/// factor-4 scaling over 32768 positions without truncation.
+const YARN_DEEPSEEK_V2_LITE_BITS: [u32; 32] = [
+    0x3f800000, 0x3f3ff911, 0x3f0ff59a, 0x3ed7e89b, 0x3ea1e89b, 0x3e72d423, 0x3e361887, 0x3e088d77,
+    0x3dcccccd, 0x3d99940d, 0x3d6655c2, 0x3d1fc5ba, 0x3cdc321b, 0x3c968dc3, 0x3c4bf283, 0x3c088d77,
+    0x3bb43959, 0x3b697066, 0x3b136a16, 0x3ab3a2cd, 0x3a4f3e37, 0x39d99312, 0x393a7753, 0x380bd471,
+    0x37d1b717, 0x379d43a3, 0x376bdcf0, 0x3730df51, 0x3704a2b3, 0x36c6ecdd, 0x36952c42, 0x365fba4f,
+];
+const YARN_UNTRUNCATED_BITS: [u32; 32] = [
+    0x3f800000, 0x3f3ff911, 0x3f0ff59a, 0x3ed7e89b, 0x3ea1e89b, 0x3e72d423, 0x3e361887, 0x3e088d77,
+    0x3dcccccd, 0x3d99940d, 0x3d6655c2, 0x3d2cba15, 0x3d0186e3, 0x3cc2434f, 0x3c91ad39, 0x3c5a7bf2,
+    0x3c23d70a, 0x3bf5b9b0, 0x3bb4ca38, 0x3b7deedb, 0x3b3183ba, 0x3af6dfdb, 0x3aaa9ca4, 0x3a6a1bab,
+    0x3a1f3a76, 0x39d65203, 0x398e5a95, 0x3939f57b, 0x38ed979e, 0x3893317f, 0x383a7753, 0x380bd472,
+];
+
+fn yarn(
+    factor: f64,
+    original: u64,
+    attention_factor: f64,
+    truncate: bool,
+) -> RopeYarnFrequencyScaling {
+    RopeYarnFrequencyScaling {
+        factor,
+        original_context_length: original,
+        beta_fast: 32.0,
+        beta_slow: 1.0,
+        attention_factor,
+        truncate,
+    }
+}
+
+/// Each pair's rotation angle at position 1 is its frequency: rotating
+/// `(1, 0)` gives `(af cos f, af sin f)`.
+fn yarn_frequencies(scaling: &RopeYarnFrequencyScaling) -> Vec<f32> {
+    let input = reference_cpu_host_tensor(
+        [1, 64],
+        (0..64)
+            .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
+            .collect::<Vec<_>>(),
+    );
+    let mut attributes = BTreeMap::new();
+    scaling.insert_attributes(&mut attributes);
+    attributes.insert("base".into(), float(10_000.0));
+    attributes.insert("dimension".into(), OperatorAttributeValue::Integer(64));
+    attributes.insert("position_offset".into(), OperatorAttributeValue::Integer(1));
+    let attributes: Vec<(&str, OperatorAttributeValue)> = attributes
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
+        .collect();
+    let out = invoke_extended("rope", &[input], &[1, 64], &attributes).expect("YaRN rope runs");
+    out.data
+        .chunks(2)
+        .map(|pair| {
+            let af = scaling.attention_factor as f32;
+            (pair[1] / af).atan2(pair[0] / af)
+        })
+        .collect()
+}
+
+#[test]
+fn yarn_rope_frequencies_match_transformers() {
+    for (scaling, bits) in [
+        (yarn(40.0, 4096, 1.0, true), &YARN_DEEPSEEK_V2_LITE_BITS),
+        (
+            yarn(4.0, 32768, 1.138_629_436_111_989, false),
+            &YARN_UNTRUNCATED_BITS,
+        ),
+    ] {
+        let actual = yarn_frequencies(&scaling);
+        for (pair, (&got, &want)) in actual.iter().zip(bits.iter()).enumerate() {
+            let want = f32::from_bits(want);
+            assert!(
+                (got - want).abs() <= want * 2e-6,
+                "pair {pair}: {got} vs transformers {want} ({scaling:?})"
+            );
+        }
+    }
+    // DeepSeek-V2-Lite's correction range covers pairs 10 to 23.
+    assert_eq!(
+        yarn(40.0, 4096, 1.0, true).correction_range(64, 10_000.0),
+        (10.0, 23.0)
+    );
+}
+
+#[test]
+fn yarn_rope_multiplies_cos_and_sin_by_its_attention_factor() {
+    let scaling = yarn(4.0, 32768, 1.25, true);
+    let input = reference_cpu_host_tensor([1, 4], [1.0, 2.0, 3.0, 4.0]);
+    let mut attributes = BTreeMap::new();
+    scaling.insert_attributes(&mut attributes);
+    attributes.insert("base".into(), float(10_000.0));
+    attributes.insert("dimension".into(), OperatorAttributeValue::Integer(4));
+    let attributes: Vec<(&str, OperatorAttributeValue)> = attributes
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
+        .collect();
+    // Position 0: no rotation, every value scaled.
+    let out = invoke_extended("rope", &[input], &[1, 4], &attributes).expect("YaRN rope runs");
+    assert_all_close(&out.data, &[1.25, 2.5, 3.75, 5.0]);
+    // A missing parameter is refused, never defaulted.
+    let without_beta: Vec<(&str, OperatorAttributeValue)> = attributes
+        .iter()
+        .filter(|(name, _)| *name != "beta_fast")
+        .cloned()
+        .collect();
+    assert!(
+        invoke_extended(
+            "rope",
+            &[reference_cpu_host_tensor([1, 4], [1.0, 2.0, 3.0, 4.0])],
+            &[1, 4],
+            &without_beta,
         )
         .is_none()
     );

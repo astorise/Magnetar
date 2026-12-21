@@ -131,6 +131,13 @@ pub trait Provider: Send + Sync {
     ) -> Option<&dyn crate::kernel_compilation::ProviderKernelCompilationApi> {
         None
     }
+    /// Optional cold-path API for precompiled artifacts. Neither execution
+    /// nor source compilation implies that a Provider accepts binary code.
+    fn kernel_preparation_api(
+        &self,
+    ) -> Option<&dyn crate::kernel_preparation::ProviderKernelPreparationApi> {
+        None
+    }
     /// Whether this Provider can service a generation request needing more
     /// than one decode step (`close-tachyon-scope-audit-gaps` task group
     /// 4). Defaults to `true` so every existing implementor's behavior is
@@ -146,6 +153,16 @@ pub trait Provider: Send + Sync {
     /// too late to avoid paying for that work.
     fn supports_multi_step_decode(&self) -> bool {
         true
+    }
+
+    /// Free memory of one of this Provider's Devices, in bytes, when the
+    /// Provider can report it (`govern-provider-tuning-and-host-memory`,
+    /// H1). `None` means unknown: an early prefill refusal must then not
+    /// refuse on that Device. The default reports nothing, so a Provider
+    /// that does not implement it keeps its behavior.
+    fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
+        let _ = device;
+        None
     }
 }
 
@@ -338,6 +355,31 @@ pub trait ProviderExecutionApi: Send + Sync {
         Ok(crate::packed_weight::PackedWeightWrite::Declined)
     }
 
+    /// Whether this Provider computes `moe-experts` from
+    /// [`crate::ExpertTable`]s ([`Self::write_expert_table`]). Asked before a
+    /// table is mapped, so a Provider that does not never makes the loader map
+    /// (and hash) tensors it will stage whole.
+    fn reads_expert_tables(&self) -> bool {
+        false
+    }
+
+    /// Offers a layer's routed experts as an [`crate::ExpertTable`]
+    /// (`support-qwen38-flash-next`, design D11): one projection of every
+    /// expert, kept in the artifact and read by expert. A Provider that
+    /// computes `moe-experts` from such a table stores it under `id` and
+    /// answers [`crate::ExpertTableWrite::Stored`]; every Kernel reading `id`
+    /// must then accept it, and a Kernel that cannot never reads it. Any other
+    /// Provider answers `Declined` and stores nothing, and Model Loading
+    /// stages the whole tensor as usual.
+    fn write_expert_table(
+        &self,
+        id: TensorResourceId,
+        table: crate::expert_table::ExpertTable,
+    ) -> Result<crate::expert_table::ExpertTableWrite, ProviderExecutionError> {
+        let _ = (id, table);
+        Ok(crate::expert_table::ExpertTableWrite::Declined)
+    }
+
     /// Reads back a tensor previously written through [`Self::write_tensor`]
     /// or produced by a completed Kernel invocation. See that method's
     /// documentation for why this is host-tensor-shaped and provisional.
@@ -501,6 +543,64 @@ pub trait ProviderExecutionApi: Send + Sync {
         Ok(false)
     }
 
+    /// Creates `id` as a zeroed KV store of `shape` (`[capacity, width]`,
+    /// whole heads of `head_dimension` values) in `precision`
+    /// (`turboquant-kv-history`): its logical contract stays an f32
+    /// `[capacity, width]` tensor, and every row `kv-write` writes into it
+    /// reads back as [`crate::kv_store_round_trip`] of that row. Returns
+    /// `Ok(false)` when this Provider does not create stores in that
+    /// precision (the default).
+    fn write_zeroed_kv_store(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: crate::KvStorePrecision,
+        head_dimension: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        let _ = (id, shape, precision, head_dimension);
+        Ok(false)
+    }
+
+    /// [`Self::write_zeroed_kv_store`] for a store whose first `exact_rows`
+    /// rows stay exact (`keep-turboquant-kv-head-exact`): a row `kv-write`
+    /// writes below `exact_rows` reads back unchanged, any other as its
+    /// round trip. Without an exact head, the store
+    /// [`Self::write_zeroed_kv_store`] creates; with one, `Ok(false)` unless
+    /// the Provider keeps exact heads (the default).
+    fn write_zeroed_kv_store_with_exact_head(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: crate::KvStorePrecision,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        if exact_rows == 0 || precision.bits().is_none() {
+            return self.write_zeroed_kv_store(id, shape, precision, head_dimension);
+        }
+        Ok(false)
+    }
+
+    /// The bytes a KV store of `capacity` rows of `width` values in
+    /// `precision` takes, whole heads of `head_dimension` values, its first
+    /// `exact_rows` rows kept exact (`quantize-kv-history` 1.2). The Runtime
+    /// admits the store at this size before creating it with
+    /// [`Self::write_zeroed_kv_store_with_exact_head`], so it is the size the
+    /// Provider allocates. The default is the layout every Provider stores
+    /// ([`crate::KvStorePrecision::stored_bytes_with_head`]); a Provider whose
+    /// layout differs overrides it. `None` when the shape cannot be stored
+    /// in `precision`.
+    fn kv_store_stored_bytes(
+        &self,
+        precision: crate::KvStorePrecision,
+        capacity: u64,
+        width: u64,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Option<u64> {
+        precision.stored_bytes_with_head(capacity, width, head_dimension, exact_rows)
+    }
+
     /// The [`TensorValue`] counterpart to [`Self::write_tensor_admitted`]:
     /// admits `value`'s byte size (when it is [`TensorValue::Host`]; a
     /// Provider whose [`TensorValue::Opaque`] resources have their own
@@ -643,6 +743,57 @@ pub trait ProviderExecutionApi: Send + Sync {
             None,
             "this Provider does not place layers across Devices",
         ))
+    }
+
+    /// Takes the Runtime's pinned host memory quota for this Provider
+    /// (`govern-provider-tuning-and-host-memory`, F8), before the Provider
+    /// page-locks anything. A Provider that pins nothing ignores the quota,
+    /// which is the default. A Provider that pins memory overrides this and
+    /// draws every page-locked allocation from a [`crate::HostMemoryLedger`]
+    /// built on the quota, checking each request before it allocates.
+    fn apply_host_memory_quota(
+        &self,
+        quota: &crate::host_memory::HostMemoryQuota,
+    ) -> Result<(), ProviderExecutionError> {
+        let _ = quota;
+        Ok(())
+    }
+
+    /// Pinned host bytes this Provider holds right now, as counted by its own
+    /// [`crate::HostMemoryLedger`]. The Runtime mirrors this figure into its
+    /// pinned-bytes accounting (`govern-provider-tuning-and-host-memory`, task
+    /// 2.4); it never adds it to a second count. The default reports none, which
+    /// is what a Provider that pins nothing says.
+    fn reported_pinned_host_bytes(&self) -> u64 {
+        0
+    }
+
+    /// The smallest pinned host share, in bytes, that one of this Provider's
+    /// Devices may be given (`govern-provider-tuning-and-host-memory`, task 2.2).
+    /// The Runtime refuses a share below it at load. The default is
+    /// [`crate::host_memory::DEFAULT_MIN_DEVICE_SHARE_BYTES`], one page, which is
+    /// what every Provider had before this method existed.
+    fn min_device_host_memory_share_bytes(&self) -> u64 {
+        crate::host_memory::DEFAULT_MIN_DEVICE_SHARE_BYTES
+    }
+
+    /// The tuning values this Provider declares (`govern-provider-tuning-and-host-memory`, P4
+    /// and P8): each one's name, the environment variable that set it before the policy, its
+    /// kind and bounds, and its default. The Runtime resolves them at load and hands the result
+    /// to [`Self::apply_tuning`]. The default declares none, which is what a Provider without
+    /// tuning values says.
+    fn tuning_declarations(&self) -> Vec<crate::provider_tuning::ProviderTuningDeclaration> {
+        Vec::new()
+    }
+
+    /// Takes the values the Runtime resolved from [`Self::tuning_declarations`], each with its
+    /// source, before the host memory quota and any weight write. The default ignores them.
+    fn apply_tuning(
+        &self,
+        tuning: &crate::provider_tuning::ProviderTuning,
+    ) -> Result<(), ProviderExecutionError> {
+        let _ = tuning;
+        Ok(())
     }
 
     /// Takes the Runtime's tensor-parallel plan (which weights are split
@@ -1121,3 +1272,6 @@ impl From<ProviderError> for ComputeError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

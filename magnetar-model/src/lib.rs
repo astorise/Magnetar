@@ -18,6 +18,7 @@ pub(crate) use magnetar_graph::*;
 
 pub mod model;
 pub mod model_identity;
+pub mod yaml_value;
 
 pub use model::*;
 pub use model_identity::*;

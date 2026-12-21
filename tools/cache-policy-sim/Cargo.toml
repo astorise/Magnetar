@@ -1,0 +1,15 @@
+[package]
+name = "magnetar-cache-policy-sim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Offline cache-policy simulator over redacted tensor/expert access traces (D01, openspec/changes/attribute-redacted-inference-costs): LRU, LFU, SLRU, weighted-cost and an offline-optimum oracle under budget ladders."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "magnetar-cache-policy-sim"
+path = "src/main.rs"

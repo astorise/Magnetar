@@ -303,16 +303,13 @@ fn sealed_loading_memory_budget_failure_does_not_allocate() {
 
 #[test]
 fn host_tensors_from_artifact_bytes_rejects_unsupported_dtype() {
-    let (mut metadata, bytes) = artifact_bytes_test_tensor("weight.a", vec![1], &[1.0]);
-    // I8 (not F32/F16/BF16/Q8_0/Q4_K/Q5_K) stays genuinely unsupported --
-    // Q8_0/Q4_K/Q5_K moved to their own dedicated dequantization tests
-    // once `support-gguf-quantized-tensor-dequantization` added real support for
-    // them (they no longer belong in this "still rejected" test).
-    metadata.storage_dtype = ModelDType::I8;
-
-    let error = host_tensors_from_artifact_bytes(std::slice::from_ref(&metadata), &bytes, 0)
-        .expect_err("an unsupported dtype must be rejected");
-    assert_eq!(error.code, ModelLoadingErrorCode::StorageDTypeUnsupported);
+    for dtype in [ModelDType::I8, ModelDType::F8E4M3Fn] {
+        let (mut metadata, bytes) = artifact_bytes_test_tensor("weight.a", vec![1], &[1.0]);
+        metadata.storage_dtype = dtype;
+        let error = host_tensors_from_artifact_bytes(std::slice::from_ref(&metadata), &bytes, 0)
+            .expect_err("a dtype without a validated conversion must be rejected");
+        assert_eq!(error.code, ModelLoadingErrorCode::StorageDTypeUnsupported);
+    }
 }
 
 #[test]
@@ -348,7 +345,7 @@ fn host_tensors_from_artifact_bytes_rejects_shape_size_mismatch() {
 #[path = "k_quant_golden.rs"]
 mod k_quant_golden;
 
-/// The k-quant and i-quant dequantizations match llama.cpp's reference
+/// The `Q4_0`, k-quant and i-quant dequantizations match llama.cpp's reference
 /// implementation bit for bit on random super-blocks.
 #[test]
 fn k_quant_dequantization_matches_the_gguf_reference_bit_for_bit() {
@@ -373,10 +370,25 @@ fn k_quant_dequantization_matches_the_gguf_reference_bit_for_bit() {
     for (index, (value, bits)) in q3.iter().zip(Q3_K_GOLDEN_BITS).enumerate() {
         assert_eq!(value.to_bits(), bits, "Q3_K value {index}: {value}");
     }
+    let q4 = dequantize_q4_0(&Q4_0_GOLDEN_BYTES);
+    assert_eq!(q4.len(), Q4_0_GOLDEN_BITS.len());
+    for (index, (value, bits)) in q4.iter().zip(Q4_0_GOLDEN_BITS).enumerate() {
+        assert_eq!(value.to_bits(), bits, "Q4_0 value {index}: {value}");
+    }
     let nl = dequantize_iq4_nl(&IQ4_NL_GOLDEN_BYTES);
     assert_eq!(nl.len(), IQ4_NL_GOLDEN_BITS.len());
     for (index, (value, bits)) in nl.iter().zip(IQ4_NL_GOLDEN_BITS).enumerate() {
         assert_eq!(value.to_bits(), bits, "IQ4_NL value {index}: {value}");
+    }
+    let values = dequantize_iq1_m(&IQ1_M_GOLDEN_BYTES);
+    assert_eq!(values.len(), IQ1_M_GOLDEN_BITS.len());
+    for (index, (value, bits)) in values.iter().zip(IQ1_M_GOLDEN_BITS).enumerate() {
+        assert_eq!(value.to_bits(), bits, "IQ1_M value {index}: {value}");
+    }
+    let values = dequantize_q2_0(&Q2_0_GOLDEN_BYTES);
+    assert_eq!(values.len(), Q2_0_GOLDEN_BITS.len());
+    for (index, (value, bits)) in values.iter().zip(Q2_0_GOLDEN_BITS).enumerate() {
+        assert_eq!(value.to_bits(), bits, "Q2_0 value {index}: {value}");
     }
     let xs = dequantize_iq4_xs(&IQ4_XS_GOLDEN_BYTES);
     assert_eq!(xs.len(), IQ4_XS_GOLDEN_BITS.len());
@@ -449,14 +461,24 @@ fn transposed_q6_k_projections_stay_packed() {
     for (index, (value, bits)) in stored.iter().zip(Q6_K_GOLDEN_BITS).enumerate() {
         assert_eq!(value.to_bits(), bits, "Q6_K value {index}: {value}");
     }
+    // An untransposed table stays packed too, its rows the stored rows
+    // (`keep-quantized-embedding-tables-packed`).
     let untransposed = ModelTensorMetadata {
         shape: vec![2, 256],
         ..metadata(None)
     };
-    assert!(
-        packed_weight_from_raw_bytes(&untransposed, &Q6_K_GOLDEN_BYTES)
-            .expect("valid bytes")
-            .is_none()
+    let table = packed_weight_from_raw_bytes(&untransposed, &Q6_K_GOLDEN_BYTES)
+        .expect("valid bytes")
+        .expect("an untransposed Q6_K table is packed");
+    assert!(!table.transposed());
+    assert_eq!(table.logical_shape(), [2, 256]);
+    assert_eq!(
+        table
+            .dequantize_stored()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>(),
+        Q6_K_GOLDEN_BITS.to_vec()
     );
 }
 
@@ -493,13 +515,21 @@ fn resident_weight_bytes_count_what_the_provider_holds() {
         ..f16_tensor_metadata("weight.q", vec![4, 64], 0)
     };
     assert_eq!(resident_weight_bytes(&q8), 4 * 2 * 34);
-    // An untransposed k-quant table is dequantized at load.
+    // An untransposed k-quant table stays packed
+    // (`keep-quantized-embedding-tables-packed`); one whose rows are not
+    // whole blocks is dequantized at load.
     let q4k_table = ModelTensorMetadata {
         storage_dtype: ModelDType::Q4K,
         size_bytes: Some(4 * 144),
         ..f16_tensor_metadata("weight.e", vec![4, 256], 0)
     };
-    assert_eq!(resident_weight_bytes(&q4k_table), 4 * 256 * 4);
+    assert_eq!(resident_weight_bytes(&q4k_table), 4 * 144);
+    let ragged = ModelTensorMetadata {
+        storage_dtype: ModelDType::Q4K,
+        size_bytes: Some(144),
+        ..f16_tensor_metadata("weight.r", vec![2, 128], 0)
+    };
+    assert_eq!(resident_weight_bytes(&ragged), 2 * 128 * 4);
 }
 
 #[test]

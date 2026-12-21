@@ -73,6 +73,7 @@ pub fn e2e_fixture_config() -> FirstNativeModelConfig {
         architecture,
         FirstNativeRopeConfig::standard(E2E_FIXTURE_HEAD_DIM),
     );
+    config.hidden_activation = Some("silu".into());
     config.tied_embeddings = true;
     config
 }
@@ -658,6 +659,7 @@ pub(super) fn build_runtime_with_model_execution_engine(fixture: &E2eFixture) ->
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: None,
             forced_token: None,
             graph_cache: None,
@@ -696,6 +698,7 @@ pub(super) fn build_runtime_with_model_execution_engine_and_provider(
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
             pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
             component_digest: None,
             forced_token: None,
             graph_cache: None,

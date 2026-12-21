@@ -618,3 +618,62 @@ fn reusable_allocations_stay_live_and_evictions_retire() {
     let reused = manager.allocate(small_tensor_request()).unwrap();
     assert!(reused.id == a.id || reused.id == b.id);
 }
+
+fn pinned_request(size_bytes: u64) -> MemoryAllocationRequest {
+    MemoryAllocationRequest::new(
+        MemoryAllocationClass::Tensor,
+        size_bytes,
+        MemoryPlacement::HostPinned,
+        MemoryAllocationOwner::Runtime,
+    )
+}
+
+#[test]
+fn provider_reported_pinned_bytes_count_against_the_pinned_limit() {
+    // govern-provider-tuning-and-host-memory, task 2.4: a Provider's pinned
+    // bytes are part of the Runtime's pinned count, so a request that would
+    // exceed the limit with them is refused, and one that fits is accepted.
+    let mut manager = MemoryManager::new(MemoryManagerConfig {
+        max_pinned_host_bytes: 16,
+        ..MemoryManagerConfig::default()
+    });
+    manager.set_reported_pinned_bytes(12);
+    assert_eq!(manager.pinned_host_bytes(), 12);
+    assert_eq!(
+        manager.allocate(pinned_request(8)).unwrap_err(),
+        MemoryError::PinnedMemoryUnavailable
+    );
+    manager.allocate(pinned_request(4)).unwrap();
+    assert_eq!(manager.pinned_host_bytes(), 16);
+}
+
+#[test]
+fn a_repeated_provider_report_is_not_counted_twice() {
+    // The Provider's ledger is the one count: reporting its total again
+    // replaces the figure, it does not add to it.
+    let mut manager = MemoryManager::new(MemoryManagerConfig {
+        max_pinned_host_bytes: 16,
+        ..MemoryManagerConfig::default()
+    });
+    manager.set_reported_pinned_bytes(12);
+    manager.set_reported_pinned_bytes(12);
+    assert_eq!(manager.reported_pinned_bytes(), 12);
+    assert_eq!(manager.pinned_host_bytes(), 12);
+    manager.allocate(pinned_request(4)).unwrap();
+    assert_eq!(manager.pinned_host_bytes(), 16);
+}
+
+#[test]
+fn a_provider_that_reports_nothing_leaves_the_limit_unchanged() {
+    let mut manager = MemoryManager::new(MemoryManagerConfig {
+        max_pinned_host_bytes: 16,
+        ..MemoryManagerConfig::default()
+    });
+    assert_eq!(manager.reported_pinned_bytes(), 0);
+    manager.allocate(pinned_request(16)).unwrap();
+    assert_eq!(manager.pinned_host_bytes(), 16);
+    // Releasing the report returns the bytes to the limit.
+    manager.set_reported_pinned_bytes(4);
+    manager.set_reported_pinned_bytes(0);
+    assert_eq!(manager.pinned_host_bytes(), 16);
+}

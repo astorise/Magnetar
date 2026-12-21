@@ -11,6 +11,9 @@ pub(super) struct PromotedKvLayer {
     /// Valid rows of an in-place KV store (`append-kv-history-in-place`);
     /// `None` for a copy-based generation.
     pub(super) rows: Option<u64>,
+    pub(super) history_schema: Option<super::kv_history_inputs::HistorySchema>,
+    pub(super) history_owner: Option<KvCacheId>,
+    pub(super) history_position: Option<u64>,
 }
 
 /// The KV commit lifecycle, named and typed explicitly (Correctif 11 / task
@@ -44,7 +47,7 @@ impl KvUpdateTransaction {
         let provider_binding = state
             .provider
             .clone()
-            .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+            .unwrap_or_else(|| default_host_provider_binding(runtime));
         let executor = resolve_kernel_execution_provider(runtime, &provider_binding)?;
         Ok(Self {
             provider_binding,
@@ -93,6 +96,9 @@ impl KvUpdateTransaction {
                 binding,
                 previous,
                 rows: Some(rows),
+                history_schema: pending.history_schema.clone(),
+                history_owner: pending.history_owner.clone(),
+                history_position: pending.history_position,
             });
             return Ok(());
         }
@@ -109,6 +115,9 @@ impl KvUpdateTransaction {
             binding,
             previous,
             rows: None,
+            history_schema: pending.history_schema.clone(),
+            history_owner: pending.history_owner.clone(),
+            history_position: pending.history_position,
         });
         Ok(())
     }
@@ -176,9 +185,14 @@ impl KvUpdateTransaction {
                     k: promoted_layer.binding.k,
                     v: promoted_layer.binding.v,
                     rows: promoted_layer.rows,
+                    history_schema: promoted_layer.history_schema,
+                    history_owner: promoted_layer.history_owner,
+                    history_position: promoted_layer.history_position,
                 },
             );
         }
+        // The step's recurrent state is accepted with its KV rows.
+        super::recurrent_state::commit_recurrent_state(runtime, &self.executor, cache)?;
         Ok(committed)
     }
 }
@@ -205,7 +219,7 @@ pub(super) fn promote_pending_kv_layer(
         "k",
         &pending.k,
     )?;
-    let v = promote_pending_kv_layer_role(
+    let v = match promote_pending_kv_layer_role(
         runtime,
         executor,
         provider_binding,
@@ -213,7 +227,16 @@ pub(super) fn promote_pending_kv_layer(
         layer,
         "v",
         &pending.v,
-    )?;
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            // K was copied under a new identity, but the pair is not yet in
+            // the transaction's promoted list. Release it here so aborting a
+            // later V failure cannot leak that uncommitted allocation.
+            release_pending_kv_resource(runtime, executor, &k.0);
+            return Err(error);
+        }
+    };
     Ok(KvLayerResourceBinding {
         k: k.0,
         v: v.0,
@@ -256,6 +279,43 @@ pub(super) fn release_pending_kv_resource(
         .and_then(|residency| residency.allocation)
     {
         let _ = runtime.memory_mut().release(allocation);
+    }
+}
+
+/// Releases the graph node outputs (`edge.*`) that a cache's steps admitted
+/// under its session owner. Every step overwrites them and nothing else frees
+/// the last step's, so they outlive the request unless released here.
+///
+/// Only this cache's own admissions are released: an edge another cache last
+/// wrote carries that cache's owner and is left alone, and KV stores, pending
+/// resources and captures are never named `edge.*`.
+pub(super) fn release_step_edge_resources(
+    runtime: &mut Runtime,
+    provider: &Arc<dyn ProviderExecutionApi>,
+    cache: &KvCacheId,
+) {
+    let owner = MemoryAllocationOwner::Session(cache.to_string());
+    let owned: BTreeSet<MemoryAllocationId> = runtime
+        .memory()
+        .allocations()
+        .filter(|allocation| {
+            allocation.state == MemoryAllocationState::Active && allocation.request.owner == owner
+        })
+        .map(|allocation| allocation.id)
+        .collect();
+    let edges: Vec<TensorResourceId> = runtime
+        .memory()
+        .tensor_residencies()
+        .filter(|residency| {
+            residency.tensor.as_str().starts_with("edge.")
+                && residency
+                    .allocation
+                    .is_some_and(|allocation| owned.contains(&allocation))
+        })
+        .map(|residency| residency.tensor.clone())
+        .collect();
+    for edge in &edges {
+        release_pending_kv_resource(runtime, provider, edge);
     }
 }
 
@@ -357,10 +417,38 @@ impl E2eRuntimeModelExecutionEngine {
         let key = Self::kv_state_key(request);
         // Only steps whose KV history is kept in place: their shapes and
         // resources are the same from one step to the next.
-        let replayable = self.step_replay.is_enabled()
+        // A replay would bypass the executor that binds and stages the
+        // recurrent state (`support-qwen38-flash-next`).
+        if (graphs.recurrent || graphs.history_input) && decode_index == STEP_CAPTURE_DECODE_INDEX {
+            trace_step_capture("not captured", "decode step with Runtime-owned state");
+        }
+        let replayable = !graphs.recurrent
+            && !graphs.history_input
+            && self.step_replay.is_enabled()
             && kv_stores.is_some()
             && !kv_state.layer_kv.is_empty()
             && kv_state.layer_kv.values().all(|layer| layer.rows.is_some());
+        // A pooled store set outlives its request: its decode step is
+        // recorded once for every request the set serves
+        // (`reuse-decode-captures-across-requests`).
+        if replayable && let Some(set) = kv_stores.and_then(|spec| spec.pool_set) {
+            let pooled = (graphs.decode_memo.fingerprint(&graphs.decode).clone(), set);
+            if let Some(output) = self.execute_pooled_decode_step(
+                runtime,
+                kv_state,
+                execution_plan,
+                graphs,
+                model_instance,
+                &ids_tensor,
+                absolute_position,
+                node_events,
+                kv_stores,
+                greedy,
+                pooled,
+            )? {
+                return Ok(output);
+            }
+        }
         if replayable {
             if let Some(recorded) = self.step_replay.recorded(&key) {
                 if let Some(output) = replay_decode_step(
@@ -394,11 +482,33 @@ impl E2eRuntimeModelExecutionEngine {
                         self.step_replay.record(key, recorded);
                         return Ok((output, None));
                     }
-                    None => self.step_replay.decline(key),
+                    None => self.step_replay.decline(key.clone()),
                 }
             }
         }
-        execute_first_native_graph_materializing(
+        // A step the capture does not replay (its history is kept by copy,
+        // or its Provider cannot capture) is a program's after two per-node
+        // steps (`compile-decode-programs-at-load`).
+        if self.step_replay.program_enabled()
+            && !graphs.history_input
+            && kv_stores.is_none_or(|spec| spec.pool_set.is_none())
+            && (!replayable || self.step_replay.is_declined(&key))
+        {
+            return self.execute_programmed_decode_step(
+                runtime,
+                request,
+                kv_state,
+                execution_plan,
+                graphs,
+                model_instance,
+                ids_tensor,
+                absolute_position,
+                node_events,
+                kv_stores,
+                greedy,
+            );
+        }
+        execute_first_native_graph_namespaced(
             runtime,
             &self.fixture,
             model_instance,
@@ -412,8 +522,128 @@ impl E2eRuntimeModelExecutionEngine {
             MaterializedEdges::Only(&["logits"]),
             Some(&graphs.decode_memo),
             kv_stores,
+            None,
+            true,
         )
         .map(|output| (output, None))
+    }
+
+    /// One decode step of a request whose KV stores are a pooled store set
+    /// (`reuse-decode-captures-across-requests`), keyed by the decode graph
+    /// and the set rather than by the request: run per node in the set's
+    /// decode namespace (whose intermediates outlive the request), then
+    /// captured, then replayed by every later step and request of the set.
+    /// A step earlier than the recorded one (a shorter prompt) captures
+    /// again: a replay only advances positions. `None` when the key is
+    /// declined: the caller runs the step as an unpooled request's.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_pooled_decode_step(
+        &self,
+        runtime: &mut Runtime,
+        kv_state: &FirstNativeExecutionKvState,
+        execution_plan: &mut PreparedExecutionPlan,
+        graphs: &CachedGraphs,
+        model_instance: &ModelInstanceId,
+        ids_tensor: &HostTensor,
+        absolute_position: u64,
+        node_events: &mut Vec<PerNodeCausalEvent>,
+        kv_stores: Option<KvStoreSpec>,
+        greedy: Option<&DeviceGreedyPlan>,
+        key: PooledDecodeKey,
+    ) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<u64>)>, InferenceApiError> {
+        let namespace = pooled_decode_namespace(key.1, &key.0);
+        let capture = match self.step_replay.pooled_decode_stage(&key) {
+            RecordingStage::Declined => return Ok(None),
+            RecordingStage::Replay(recorded) if absolute_position >= recorded.0.position => {
+                if let Some(output) = replay_decode_step(
+                    runtime,
+                    &recorded.0,
+                    vec![ids_tensor.clone()],
+                    absolute_position,
+                    greedy,
+                )? {
+                    return Ok(Some(output));
+                }
+                // Invalidated: this step runs per node, the next captures.
+                self.step_replay.invalidate_pooled_decode(&key);
+                false
+            }
+            // Before the recorded position: the namespace's intermediates
+            // are in place, so this step captures at once.
+            RecordingStage::Replay(_) | RecordingStage::Capture => true,
+            RecordingStage::Warm => {
+                // Keep no namespace for a Provider that cannot capture.
+                let captures = match execution_plan.node_bindings.first() {
+                    Some(binding) => resolve_kernel_execution_provider(runtime, &binding.provider)?
+                        .supports_step_capture(),
+                    None => false,
+                };
+                if !captures {
+                    self.step_replay.decline_pooled_decode(key);
+                    return Ok(None);
+                }
+                false
+            }
+        };
+        if capture {
+            let captured = self.capture_step(
+                runtime,
+                StepToCapture {
+                    cache: &kv_state.cache,
+                    graph: &graphs.decode,
+                    memo: &graphs.decode_memo,
+                    inputs: vec![(
+                        TensorEdgeId::new("input.token_ids"),
+                        TensorResourceId::new(format!("{namespace}.input.token_ids")),
+                        ids_tensor.clone(),
+                    )],
+                    input_owner: MemoryAllocationOwner::Session(namespace.clone()),
+                    kv_history: Some(&kv_state.layer_kv),
+                    position: absolute_position,
+                    resource_namespace: Some(&namespace),
+                    advancing_attributes: &STEP_ADVANCING_ATTRIBUTES,
+                },
+                execution_plan,
+                model_instance,
+                node_events,
+                kv_stores,
+            )?;
+            return match captured {
+                Some((recorded, output)) => {
+                    trace_step_capture(
+                        "captured",
+                        format!("decode step at {absolute_position} for store set {}", key.1),
+                    );
+                    self.step_replay.record_pooled_decode(key, recorded);
+                    Ok(Some((output, None)))
+                }
+                None => {
+                    // The request captures its own step instead.
+                    self.step_replay.decline_pooled_decode(key);
+                    Ok(None)
+                }
+            };
+        }
+        let output = execute_first_native_graph_namespaced(
+            runtime,
+            &self.fixture,
+            model_instance,
+            &kv_state.cache,
+            &graphs.decode,
+            execution_plan,
+            BTreeMap::from([(TensorEdgeId::new("input.token_ids"), ids_tensor.clone())]),
+            Some(&kv_state.layer_kv),
+            Some(absolute_position),
+            node_events,
+            MaterializedEdges::Only(&["logits"]),
+            Some(&graphs.decode_memo),
+            kv_stores,
+            Some(&namespace),
+            // A namespace keeps its resources whatever happens.
+            false,
+        )?;
+        self.step_replay.pooled_decode_warmed(key);
+        Ok(Some((output, None)))
     }
 
     /// Runs one decode step per node inside a step capture. `None` when the
@@ -542,6 +772,8 @@ impl E2eRuntimeModelExecutionEngine {
             Some(step.memo),
             kv_stores,
             step.resource_namespace,
+            false,
+            None,
         );
         let end_clock = runtime.phase_ledger().clock();
         let captured = match executed {

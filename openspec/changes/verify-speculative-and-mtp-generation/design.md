@@ -21,10 +21,13 @@ committed: t0 .. tn          drafts d1..dk (from a draft source)
 verify graph: tokens [tn, d1, ..., dk] at positions n .. n+k   (extend graph, k+1 rows)
 target selections:  s1 .. s(k+1)   (s_i = target's choice after position n+i-1)
 accept d1..dj while d_i == s_i; generated = d1..dj, s(j+1)
-commit KV rows n .. n+j (tn's row was already committed; rows for d1..dj)
+commit KV rows n .. n+j (the pending token tn and d1..dj: j + 1 rows)
+s(j+1) is the new pending token; its row is written and committed by the next step
 ```
 
-The extend graph writes KV for all `k + 1` positions in place; committing `j + 1` advances the committed count past `tn` and the accepted drafts only, so rows of rejected drafts are overwritten by the next step, never read (attention reads committed plus current rows). No copy or rollback is needed.
+The extend graph writes KV for all `k + 1` positions in place; committing `j + 1` advances the committed count past the pending token and the accepted drafts only, so rows of rejected drafts are overwritten by the next step, never read (attention reads committed plus current rows). The correction `s(j+1)` has no KV row yet: it was never fed through the model, so it cannot be committed in the step that selects it. No copy or rollback is needed.
+
+Commit rule (decided): the pending-token rule above is kept. The alternative, committing the correction in the step that produces it, is not realizable without an extra one-row pass per step, and it would commit a row the model has not computed, which breaks greedy identity. Measured on the toy target in `speculative_generation/tests.rs` (64 generated tokens, prompt of 6, `k` from 1 to 7): verify passes per generated token range from 0.266 to 0.531 depending on acceptance and draft length; the commit rule does not change the pass count, since each step is one pass whatever the committed bookkeeping.
 
 Greedy acceptance compares token ids. Stochastic acceptance uses the standard rejection rule (accept `d_i` with probability `min(1, p_target(d_i) / p_draft(d_i))`, otherwise sample from the normalized `max(0, p_target - p_draft)`); an n-gram draft is treated as a deterministic draft (`p_draft = 1` on its token). Stochastic acceptance needs the target's distribution per row on the Device; until `keep-sampling-on-device` provides it, stochastic requests run target-only.
 
@@ -72,3 +75,27 @@ Stage 1 (extend graph, verification, n-gram) lands behind the disabled-by-defaul
 - Default `k` and n-gram length per profile, from the first campaign.
 - Whether the draft model shares the target's Provider stream (simplest) or runs concurrently on another Device.
 - The exact MTP head declaration, once a Component for an MTP model family exists.
+
+## Engine design: prefix reuse, variable commit, multi-row verify (Reference CPU slice)
+
+This section records the runtime decisions for the first engine slice (`first_native_runtime`, `speculative_generation`). Graph export (`build-extend-graph`) is out of scope: the verify pass uses the Component's existing history-prefill graph at each draft length, so no WIT change is made.
+
+**(A) Prefill from a validated prefix boundary: copy-on-bind.** A prefix's committed KV rows are in-place stores (`append-kv-history-in-place`). Sharing them would let the new session's appends write rows the prefix session still owns, so the new session copies the prefix's first `boundary` rows, per layer and role, into stores it admits itself (host read of the committed store, then `write_tensor_value_admitted`). Cost: one copy of the prefix rows; the prefix compute is still saved. Scope: f32 stores only. A bf16, TurboQuant or block-quantized store cannot be row-copied by this path, so those requests get a safe `Miss`, not a partial copy. After the copy, the suffix runs as ordinary span prefill from `start = boundary`, which reads the copied rows as history.
+
+**(B) Variable commit of accepted rows.** A verify step over `[pending, d1..dk]` writes `k+1` rows in place at `start = committed rows`, without adopting them. Commit takes the pending token's row and the `j` accepted drafts (`j+1` rows): the engine sets each layer's valid rows to `start + j + 1`, promotes through `KvUpdateTransaction` and advances the cache count by `j+1` (`append_decode_kv_cache`). The correction `s(j+1)` becomes the new pending token and has no row yet, as in a decode step. Admission is checked once for the worst case (`kv_cache_can_append(k+1)`) before the pass.
+
+Rejected rows need no rollback. Attention is causal over absolute positions, and the cache count and the layer row count bound what is committed, so rejected rows are never adopted and the next pass overwrites them. `KvCacheManager::truncate` is a page-based operation (copy of partial tails, read fences) that the in-place path does not use, so this slice does not call it. Discard of an uncommitted verify state never releases the committed in-place stores (the existing rule for `rows.is_some()` with a committed cache).
+
+**(C) Host-side multi-row verify (Reference CPU).** The verify pass runs the history-prefill graph at length `k+1`, built without the last-row logits gather (`prepare` adds the gather, so verify uses a separate prepare path), and materializes the whole `logits` tensor on the host; each row's greedy choice is the row's argmax. Prepared plans are keyed by pass length, never reused across lengths (stale-plan rule). The in-place capacity check uses the store's physical rows, and the precision check requires f32 stores.
+
+**Limite recurrente.** Pour un modèle à état récurrent (`graphs.recurrent`), deux cas étaient refusés; ils sont traités ainsi.
+
+- *Prefix reuse (A), levé.* L'état récurrent du préfixe est copié (`fork_recurrent_state`) dans l'état en attente de la nouvelle session, sous des ressources propres, avec retour arrière atomique. Il n'est valide qu'à la frontière exacte où il a été capturé: le préfixe doit être engagé sur exactement `boundary` lignes (vérifié comme avant), et `recurrent_frontier_miss` exige un état engagé pour chaque liaison récurrente, au même format, sinon `Miss`. Les tranches doivent diviser le suffixe: une dernière tranche complétée par du remplissage ferait avancer l'état au-delà du prompt, donc `Miss` dans ce cas.
+- *Commit vérifié partiel (B), levé par rejeu.* Les graphes ne publient que l'état récurrent final de la passe, pas l'état de chaque ligne. Capturer les états intermédiaires exigerait un changement de graphe (une sortie par ligne), exclu ici. Le commit partiel rejoue donc la passe sur `[jeton en attente, brouillons acceptés]` depuis l'état engagé: le KV et l'état en attente de la passe sont abandonnés (`discard_pending_kv_state`), la passe plus courte devient l'état en attente, puis le commit adopte `accepted + 1` lignes. Coût: une passe supplémentaire par acceptation partielle sur ces modèles. Si le rejeu échoue, la session revient à `Committed` aux lignes engagées, dont l'état est celui d'avant la passe. `refuse_partial_recurrent_commit` reste le garde du moteur pour un appelant direct de `commit_verified_rows`.
+- *Non couvert.* Le cas où le préfixe n'a aucun état capturé (`recurrent_frontier_miss` renvoie `Miss`) n'est pas atteignable par l'API pas à pas: tout préfixe engagé sur sa frontière en a un. Ce garde n'est donc pas exercé par les tests. Un appel direct à `step_prefill_span` avec une dernière tranche courte sur un graphe récurrent avance aussi l'état sur le remplissage; ce chemin n'est pas modifié ici et n'est pas couvert par un test.
+
+Tests: `integration-tests/production-loading/src/tests_recurrent_step_session.rs` exécute ces chemins sur le petit checkpoint Qwen3.5 hybride (`fixtures/qwen3_5/hybrid`, Reference CPU) et compare logits et jetons à une session de préfill complet. Le fork et le rejeu ont été mutés (fork sauté, rejeu sauté, état en attente conservé): chaque mutation fait échouer au moins un test.
+
+**Trait change.** `VerifyTarget` gains `prefill_greedy` (commits prompt rows, returns the first pending token) and `commit_verified(accepted, next)`; `verify_greedy` stays non-committing. The speculative session commits through `commit_verified` after acceptance, so a failed verification changes no state.
+
+**Tests.** Uncached equality for (A) on the real Qwen Component (Reference CPU); speculative greedy identity against the non-speculative generation for `k` in {1, 2, 4}; all-rejected and all-accepted steps with a scripted draft source; bf16 and non-f32 prefix requests give a safe miss.
