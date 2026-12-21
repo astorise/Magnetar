@@ -1,0 +1,249 @@
+name: Real Checkpoint Logits
+
+# Manual numerical qualification of real checkpoints against an independent
+# `transformers` reference (issue #187's and #198's remaining acceptance
+# items, `qualify-real-checkpoint-performance` A02). Each target downloads
+# its pinned checkpoint, generates the reference logits with
+# `tools/qualification/*_real_reference_logits.py`, then runs the matching
+# ignored production-loading test, which compares every step's logits.
+#
+# - `gemma4-e2b`: the real `google/gemma-4-E2B-it` Hugging Face bundle on
+#   BOTH sides (the same weights), so the f32 cross-provider profile applies.
+# - `deepseek-v2-lite`: the pinned Q8_0 GGUF as the candidate against a
+#   reference computed on the original BF16 Hugging Face bundle, under the
+#   declared cross-format profile (the quantization dominates the
+#   tolerance; identical greedy tokens are still required).
+#
+# It is manual: the downloads are 10 to 48 GB, so this is not a PR check.
+# Started with
+#   gh workflow run real-checkpoint-logits.yml -f target=all
+# (GitHub dispatches only a workflow on the default branch). The push
+# trigger below exists only while the introducing branch is open, so the
+# campaign can be validated before merging; it is removed with the merge.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "gemma4-e2b, deepseek-v2-lite, or all"
+        required: false
+        default: all
+  push:
+    branches: [qualification/real-checkpoint-logits]
+    paths:
+      - "tools/qualification/**"
+      - "tools/inference-qualification/**"
+      - "integration-tests/production-loading/**"
+      - ".github/workflows/real-checkpoint-logits.yml"
+
+# Its own group: the daily GPU smoke run must not be queued behind or
+# replaced by this one.
+concurrency:
+  group: real-checkpoint-logits
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: real checkpoint logits
+    runs-on: arc-gpu-magnetar
+    timeout-minutes: 480
+    container:
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
+      options: --gpus all
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Select targets
+        env:
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'all' }}
+        run: |
+          set -eu
+          target="$(echo "$TARGET" | tr -d ' ')"
+          case ",$target," in
+            *,all,*)
+              echo "TARGET_GEMMA4_E2B=true" >> "$GITHUB_ENV"
+              echo "TARGET_DEEPSEEK_V2_LITE=true" >> "$GITHUB_ENV"
+              ;;
+            *,gemma4-e2b,*)
+              echo "TARGET_GEMMA4_E2B=true" >> "$GITHUB_ENV"
+              ;;
+            *,deepseek-v2-lite,*)
+              echo "TARGET_DEEPSEEK_V2_LITE=true" >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "::error::unknown target: $target"
+              exit 1
+              ;;
+          esac
+      - name: Install build dependencies
+        # IPv4 and retries: the runner's routes to the mirrors drop at
+        # times (see qwen4exp-real-export.yml's own note).
+        run: |
+          opts="-o Acquire::ForceIPv4=true -o Acquire::Retries=5 -o Acquire::http::Timeout=30"
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if apt-get $opts update && apt-get $opts install -y --no-install-recommends \
+                git curl build-essential ca-certificates python3 python3-pip python3-venv; then
+              exit 0
+            fi
+            echo "apt attempt $attempt failed; trying again in 90 s"
+            sleep 90
+          done
+          echo "::error::the Ubuntu mirrors stayed unreachable"
+          exit 1
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Fetch the pinned repositories this job builds
+        # The same set gpu-runner-smoke.yml fetches for the same test crate.
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala providers/qnn
+      - name: The machine
+        run: |
+          set -eux
+          nvidia-smi
+          free -g
+          nproc
+          df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+      - name: Set up the reference Python environment
+        # The default PyPI torch wheel bundles its CUDA runtime, which the
+        # container's driver serves; the reference scripts pin
+        # transformers 5.23.0, as the checked-in fixture generators did.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/qual-venv"
+          "$RUNNER_TEMP/qual-venv/bin/pip" install --quiet --upgrade pip
+          "$RUNNER_TEMP/qual-venv/bin/pip" install --quiet \
+            torch "transformers==5.23.0" accelerate tokenizers safetensors numpy
+          "$RUNNER_TEMP/qual-venv/bin/python" -c "import torch, transformers; print('torch', torch.__version__, 'transformers', transformers.__version__)"
+      - name: Download the pinned real Gemma 4 E2B instruct bundle
+        if: ${{ !cancelled() && env.TARGET_GEMMA4_E2B == 'true' }}
+        env:
+          REVISION: 4adf15748de9e1a0097b6274cee9c15836c41c37
+        shell: bash
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/gemma-4-e2b-it-$REVISION"
+          mkdir -p "$dir"
+          need=$(( 10246621918 / 1000000000 + 25 ))
+          have=$(( $(df --output=avail -B1 "$RUNNER_TEMP" | tail -1) / 1000000000 ))
+          echo "need about $need GB, $RUNNER_TEMP has $have GB free"
+          if [ "$have" -lt "$need" ]; then
+            echo "::error::$RUNNER_TEMP has $have GB free, the bundle and the build need about $need GB"
+            exit 1
+          fi
+          for file in config.json generation_config.json tokenizer.json tokenizer_config.json model.safetensors; do
+            curl -fsSL "https://huggingface.co/google/gemma-4-E2B-it/resolve/$REVISION/$file" -o "$dir/$file"
+          done
+          echo "MAGNETAR_GEMMA4_E2B_HF_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Gemma 4 E2B reference logits with transformers
+        if: ${{ !cancelled() && env.TARGET_GEMMA4_E2B == 'true' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/qualification-reports/gemma4-e2b"
+          mkdir -p "$dir"
+          "$RUNNER_TEMP/qual-venv/bin/python" \
+            tools/qualification/gemma4_real_reference_logits.py \
+            "$MAGNETAR_GEMMA4_E2B_HF_DIR" 12 "$dir/corpus.json" \
+            "The capital of France is" 2>&1 | tee "$dir/reference.log"
+      - name: Gemma 4 E2B through Magnetar against the reference
+        if: ${{ !cancelled() && env.TARGET_GEMMA4_E2B == 'true' }}
+        env:
+          MAGNETAR_GEMMA4_E2B_HF_REAL_CHECKPOINT_DIR: ${{ env.MAGNETAR_GEMMA4_E2B_HF_DIR }}
+          MAGNETAR_GEMMA4_E2B_REFERENCE_CORPUS: ${{ env.RUNNER_TEMP }}/qualification-reports/gemma4-e2b/corpus.json
+          MAGNETAR_QUALIFICATION_PROVIDERS: cpu-native,cuda
+          MAGNETAR_CUDA_DEVICES: "0,1"
+          MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
+          MAGNETAR_QUALIFICATION_REQUIRE_CUDA: "1"
+        shell: bash
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/qualification-reports/gemma4-e2b"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            gemma4_e2b_real_checkpoint -- --include-ignored --test-threads=1 --nocapture \
+            2>&1 | tee "$dir/magnetar.log"
+          grep -h 'max |logit diff|' "$dir/magnetar.log" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Free the Gemma 4 bundle before the DeepSeek downloads
+        if: ${{ !cancelled() && env.TARGET_DEEPSEEK_V2_LITE == 'true' }}
+        shell: bash
+        run: |
+          rm -rf "$MAGNETAR_GEMMA4_E2B_HF_DIR" || true
+          df -h "$RUNNER_TEMP"
+      - name: Download the pinned real DeepSeek-V2-Lite Q8_0 GGUF
+        if: ${{ !cancelled() && env.TARGET_DEEPSEEK_V2_LITE == 'true' }}
+        env:
+          REVISION: b6350f4c672640e949652ae480226b25deb88091
+        shell: bash
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/deepseek-v2-lite-q8_0-$REVISION"
+          mkdir -p "$dir"
+          curl -fsSL "https://huggingface.co/legraphista/DeepSeek-V2-Lite-Chat-IMat-GGUF/resolve/$REVISION/DeepSeek-V2-Lite-Chat.Q8_0.gguf" \
+            -o "$dir/model.gguf"
+          echo "MAGNETAR_DEEPSEEK_V2_LITE_GGUF_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Download the pinned real DeepSeek-V2-Lite-Chat Hugging Face bundle
+        if: ${{ !cancelled() && env.TARGET_DEEPSEEK_V2_LITE == 'true' }}
+        env:
+          REVISION: 85864749cd611b4353ce1decdb286193298f64c7
+        shell: bash
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/deepseek-v2-lite-chat-$REVISION"
+          mkdir -p "$dir"
+          need=$(( (16702517568 + 31413626576) / 1000000000 + 25 ))
+          have=$(( $(df --output=avail -B1 "$RUNNER_TEMP" | tail -1) / 1000000000 ))
+          echo "need about $need GB, $RUNNER_TEMP has $have GB free"
+          if [ "$have" -lt "$need" ]; then
+            echo "::error::$RUNNER_TEMP has $have GB free, the checkpoints and the build need about $need GB"
+            exit 1
+          fi
+          for file in config.json generation_config.json tokenizer.json tokenizer_config.json \
+              model.safetensors.index.json \
+              model-00001-of-000004.safetensors model-00002-of-000004.safetensors \
+              model-00003-of-000004.safetensors model-00004-of-000004.safetensors; do
+            curl -fsSL "https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite-Chat/resolve/$REVISION/$file" -o "$dir/$file"
+          done
+          echo "MAGNETAR_DEEPSEEK_V2_LITE_HF_DIR=$dir" >> "$GITHUB_ENV"
+      - name: DeepSeek-V2-Lite reference logits with transformers
+        if: ${{ !cancelled() && env.TARGET_DEEPSEEK_V2_LITE == 'true' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/qualification-reports/deepseek-v2-lite"
+          mkdir -p "$dir"
+          # The BF16 weights (31.4 GB) are sharded across both GPUs and the
+          # host; eight greedy steps keep the campaign bounded.
+          "$RUNNER_TEMP/qual-venv/bin/python" \
+            tools/qualification/deepseek_v2_real_reference_logits.py \
+            "$MAGNETAR_DEEPSEEK_V2_LITE_HF_DIR" 8 "$dir/corpus.json" \
+            "The capital of France is" "0:10GiB,1:10GiB,cpu:24GiB" \
+            2>&1 | tee "$dir/reference.log"
+          rm -rf "$MAGNETAR_DEEPSEEK_V2_LITE_HF_DIR"
+          df -h "$RUNNER_TEMP"
+      - name: DeepSeek-V2-Lite through Magnetar against the reference
+        if: ${{ !cancelled() && env.TARGET_DEEPSEEK_V2_LITE == 'true' }}
+        env:
+          MAGNETAR_DEEPSEEK_V2_LITE_GGUF_Q8_0_REAL_CHECKPOINT_DIR: ${{ env.MAGNETAR_DEEPSEEK_V2_LITE_GGUF_DIR }}
+          MAGNETAR_DEEPSEEK_V2_LITE_REFERENCE_CORPUS: ${{ env.RUNNER_TEMP }}/qualification-reports/deepseek-v2-lite/corpus.json
+          MAGNETAR_QUALIFICATION_PROVIDERS: cuda,cpu-native
+          MAGNETAR_CUDA_DEVICES: "0,1"
+          MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
+          MAGNETAR_QUALIFICATION_REQUIRE_CUDA: "1"
+        shell: bash
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/qualification-reports/deepseek-v2-lite"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml \
+            deepseek_v2_lite_real_checkpoint -- --include-ignored --test-threads=1 --nocapture \
+            2>&1 | tee "$dir/magnetar.log"
+          grep -h 'max |logit diff|' "$dir/magnetar.log" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload the qualification evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: real-checkpoint-logits-${{ github.run_number }}
+          path: |
+            ${{ env.RUNNER_TEMP }}/qualification-reports/
+          retention-days: 90
