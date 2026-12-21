@@ -23,6 +23,9 @@
 ## 2. D07 Operational compatible prefix cache
 
 - [ ] 2.1 Implement D07: Prefix reuse SHALL use versioned tokenized fingerprints including model, tokenizer, template, adapter, position, attention configuration, dtype/layout and sharing scope; Radix/Trie choices SHALL be benchmarked.
+  - Status, read from the code (`first_native_runtime/session_steps/prefix.rs`, `prefix_cache.rs`), not run: the production key already carries model revision plus component digest, tokenizer id, tokenizer revision, position, attention, KV precision, adapter set, sharing scope and the Provider-resolved model scope, under fingerprint version 2.
+  - Open (D07 list): (1) KV page layout is not a key field. (2) The tokenizer revision is the `Debug` form of `TokenizerRevision`, good in-process only, not a persisted identity. (3) The template is the constant `token-ids`: reuse matches templated token ids, so a chat-template change already changes the tokens. Whether that satisfies "template" is a spec decision, not a code gap. (4) Radix/Trie is benchmarked by comparison counts only (`counted_lookup_costs_on_a_synthetic_prefix_set`), with no timed benchmark.
+  - Next step: add a `kv_layout` field whose `None` keeps the fingerprint bytes unchanged (the pattern `model_scope` used), and a persisted tokenizer revision accessor. Both need a Runtime API decision before code.
 - [x] 2.2 Add the positive conformance case: when compatible authorized sessions reuse a sealed prefix, verify prefill work is skipped only for the validated prefix and retained KV pages remain owned.
 - [x] 2.3 Add the failure/isolation case: when tokens match but adapter, tenant scope or model identity differs, verify the lookup is a safe miss and no cross-session state is exposed.
 

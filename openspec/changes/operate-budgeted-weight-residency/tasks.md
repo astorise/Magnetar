@@ -1,8 +1,23 @@
 ## 1. Scope and compatibility
 
-- [ ] 1.1 Reconcile D02, D03, D04, D05, D11 with the existing contracts linked in proposal.md and record the exact initial supported profile.
-- [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.1 Reconcile D02, D03, D04, D05, D11 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+  - (a) Read proposal.md, design.md, specs/weight-residency-planning/spec.md and openspec/specs/{memory,model-loading,device-memory-pool,execution-stream}/spec.md; resource-affinity by heading only. Key: memory "Memory Admission"; model-loading "Model Residency Plan" and "Model Residency"; device-memory-pool "Pending Reclaim Is Not Free"; execution-stream "Source Remains Alive During Transfer".
+  - (b) Implemented on main, tests found by grep, not run: weight_residency.rs (buffer_walks_empty_inflight_ready_leased_reclaim); weight_streaming.rs (model_larger_than_device_budget_streams_within_budget); Runtime::enable_weight_residency in runtime/memory_planning.rs (weight_residency_is_off_unless_enabled).
+  - (b, not supported) Only the test fixture "test-streaming" declares streaming. No Provider sets streaming or host_to_device. I/O is simulated and synchronous. weight_streaming is called only by its tests. enable_weight_residency has no non-test caller. No real checkpoint or GPU run.
+  - (c) Contradictions: proposal.md says "All tasks are future work" and "No runtime code changed", but main has this code (ebee6171, 69ecd0a1, 53c1c9fe, 94724271). design.md and roadmap D04 require asynchronous prefetch; weight_streaming.rs is synchronous. 4.2 is ticked on the test-only profile.
+  - Not recorded: the exact initial supported profile (hardware, checkpoint, Provider) is an owner decision (design.md Open questions; Implementation status), so this task stays open.
+  - Initial supported profile, decided by the delegated owner arbitration (2026-12-21, same basis as `docs/owner-decisions.md` A1 and A2): the Reference CPU f32 baseline with the simulated streaming profile `test-streaming` only. No Provider is declared as streaming, and none is claimed supported until a real Provider implements `host_to_device` movement and passes the qualification gates carried by `astorise/Magnetar-server`. This is a scope decision, not a measurement. Task 4.1 stays open for that reason.
+- [x] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
+  - Resolved by the owner decisions in `docs/owner-decisions.md` (arbitrated 2026-12), not by a measurement:
+    - Upstream exit gates: `A07` (`qualify-real-checkpoint-performance`), `C02` (`cache-and-optimize-prepared-graphs`), `D01` (`attribute-redacted-inference-costs`, archived) and `D06` (`operate-paged-kv-storage`, archived). They are exit-gate prerequisites. Open ones stay open in their own changes, and per A2 their absence leaves the dependent qualification gates open here rather than weakening them.
+    - Hardware access (A1, A2): the Reference CPU f32 baseline, then one 12 GB-class CUDA GPU on the `arc-gpu-magnetar` CI runner (the only qualification hardware); every other backend stays `skipped`.
+    - Checkpoint authorization (A2): Qwen component, dense and Qwen1.5-MoE checkpoints whose licence allows publishing derived measurements. No other checkpoint is authorized.
+    - Thresholds and budgets (A3 to A6): default rule is identical greedy tokens over 128 new tokens and at most 0.5 % pinned-perplexity delta; opt-in at most 2 %; promotion blocked above 5 % TPOT or TTFT regression at p50 and p95 and needs a 10 % gain; model plus KV plus workspace at most 90 % of free device memory; 5 hot runs; 1, 4, 16 and 32 sessions.
+    - Not a result: these are limits to qualify against. The qualification gates (real-checkpoint campaigns) are carried by `astorise/Magnetar-server`, change `qualify-magnetar-runtime-through-service`, section 5.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+  - No WIT change was made by this change. `git diff origin/main -- magnetar-runtime/wit` is empty (HEAD 14dfecef), and the residency commits (ebee6171, 69ecd0a1, 53c1c9fe, 94724271) touch no .wit file. proposal.md and design.md say "No WIT change is assumed".
+  - The only WIT-touching commit found is 73341c0b (model-component-graph.wit), which belongs to serve-expert-popularity-from-components, not to this change.
+  - Any future extension is governed by docs/owner-decisions.md C1 (line 154): reuse current WIT first; an additive, versioned change with negotiation, an Unsupported path and a migration test, written before implementation.
 
 ## 2. D02 Explicit weight residency planning
 
