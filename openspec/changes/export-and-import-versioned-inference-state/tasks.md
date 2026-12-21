@@ -1,8 +1,28 @@
 ## 1. Scope and compatibility
 
-- [ ] 1.1 Reconcile D10, G07 with the existing contracts linked in proposal.md and record the exact initial supported profile.
-- [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.1 Reconcile D10, G07 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+  - (a) Reconciled against the cited passages of `openspec/specs/session/spec.md` (state is inference-scoped only; no workspace, tool, network or secret state) and `openspec/specs/kv-cache/spec.md` (Device-bound KV is not silently moved; sealed caches are read-only; KV is sensitive).
+  - (a) Also `openspec/specs/resource-affinity/spec.md` (no implicit migration; import binds fresh local resources). `model-instance` and `inference-api` have no export or state requirement (grep).
+  - (a) The delta spec `specs/inference-state-transfer/spec.md` only ADDs requirements and modifies no linked spec. Roadmap rows and `docs/owner-decisions.md` C1/C2 agree with it. Proposal status "All tasks are future work" is stale: tasks 2.2, 2.3 and 3.1 to 3.3 are ticked, and 2.1 has its KV-only note.
+  - (b) Initial profile, from the module doc of `magnetar-runtime/src/inference_state.rs`: envelope format v2 is KV-only, dense contiguous Float32 K/V for every layer of one cache, committed token count, position range, optional RNG and optional token digest. v1 decodes with no identity and is refused unless the destination opts in. Supported versions are 1..=3.
+  - (b) Format v3 is v2 plus a recurrent section (`magnetar-runtime/src/inference_state_recurrent.rs`), written only when that section is present; KV-only envelopes stay v2 byte for byte.
+  - (b) Exported: `Runtime::export_session_state` (`runtime/sessions.rs`) calls `capture_kv_state` only, and is refused with `TransferDisabled` until `enable_inference_state_transfer`. Imported: `Runtime::import_session_state` calls `import_bound`, which calls `admit_state` and so refuses any recurrent section.
+  - (b) Tests found by grep, NOT run, in `magnetar-runtime/src/tests/inference_state_roundtrip_tests.rs`: `captured_snapshot_carries_its_position_identities_and_rng_and_round_trips_the_wire`.
+  - (b) Tests found by grep, NOT run, in `magnetar-runtime/src/inference_state/tests.rs`: `restore_binds_snapshot_into_a_fresh_cache_and_reads_back_bit_exact`, `runtime_import_refuses_other_tokens_without_publishing_or_spending_the_envelope`.
+  - (b) Tests found by grep, NOT run, in `magnetar-runtime/src/tests/inference_state_recurrent_tests.rs`: `recurrent_envelope_round_trips_at_format_version_3_with_one_digest_per_layer`, `kv_only_envelope_is_still_written_as_format_version_2_with_no_section`, `the_bound_import_refuses_recurrent_state_and_binds_nothing`.
+  - (b) NOT in profile: recurrent state on Runtime export and import (refused); the engine slot-to-layer mapping; binding restored recurrent tensors into a cache; hybrid caches with recurrent layers lacking K/V bindings; non-Float32 destinations.
+  - (b) NOT in profile: cross-node transport, authentication and encryption (adapter scope). No CLI or service caller exists: grep of `*.rs` and `*.toml` finds the entry points only in `magnetar-runtime`.
+  - (c) No strict contradiction found between the code and the linked specs. Tension only: `kv-cache` "Raw KV cache contents SHALL not be exposed ... by default" vs the envelope serializing raw K/V. The change permits this only through an explicit authorized export call, which the kv-cache spec does not define.
+- [x] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
+  - Resolved by the owner decisions in `docs/owner-decisions.md` (arbitrated 2026-12), not by a measurement:
+    - Upstream exit gates: `A02` (`qualify-real-checkpoint-performance`) and `D06` (`operate-paged-kv-storage`, archived). They are exit-gate prerequisites. Open ones stay open in their own changes, and per A2 their absence leaves the dependent qualification gates open here rather than weakening them.
+    - Hardware access (A1, A2): the Reference CPU f32 baseline, then one 12 GB-class CUDA GPU on the `arc-gpu-magnetar` CI runner (the only qualification hardware); every other backend stays `skipped`.
+    - Checkpoint authorization (A2): Qwen component, dense and Qwen1.5-MoE checkpoints whose licence allows publishing derived measurements. No other checkpoint is authorized.
+    - Thresholds and budgets (A3 to A6): default rule is identical greedy tokens over 128 new tokens and at most 0.5 % pinned-perplexity delta; opt-in at most 2 %; promotion blocked above 5 % TPOT or TTFT regression at p50 and p95 and needs a 10 % gain; model plus KV plus workspace at most 90 % of free device memory; 5 hot runs; 1, 4, 16 and 32 sessions.
+    - Not a result: these are limits to qualify against. The qualification gates (real-checkpoint campaigns) are carried by `astorise/Magnetar-server`, change `qualify-magnetar-runtime-through-service`, section 5.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+  - No WIT change was made: `git diff origin/main -- magnetar-runtime/wit` is empty, and HEAD equals origin/main (14dfecef), so no file differs. proposal.md, design.md and the delta spec state that no WIT change is assumed.
+  - The envelope stays a Runtime-local Rust type per `docs/owner-decisions.md` C2, and is not visible in WIT until the Tachyon audit (C5) passes. C1 governs any future extension: additive, versioned, negotiated, with an Unsupported path and a migration test, written before implementation.
 
 ## 2. D10 Versioned inference state snapshot
 

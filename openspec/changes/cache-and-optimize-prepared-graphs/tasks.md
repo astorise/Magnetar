@@ -1,8 +1,22 @@
 ## 1. Scope and compatibility
 
-- [ ] 1.1 Reconcile C02, C03 with the existing contracts linked in proposal.md and record the exact initial supported profile.
-- [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.1 Reconcile C02, C03 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+  - (a1) Contracts read: `openspec/specs/kernel-execution-plan/spec.md` ("Cached Plan Requires Revalidation", "Plan May Be Stale"); `openspec/specs/execution-graph/spec.md` ("Graph Fusion Requires Kernel Semantic Validation", "Model Component Graphs Must Use Portable Operators", "Qwen Graphs Are Unfused-Compatible").
+  - (a2) Also read: `openspec/specs/memory/spec.md` ("Memory Admission"); `openspec/specs/kernel-cache/spec.md` ("Kernel Artifact Cache"); delta `openspec/changes/cache-and-optimize-prepared-graphs/specs/optimized-prepared-plans/spec.md`, whose C02/C03 scenarios match the proposal.
+  - (b1) Production by default: the four fusions (`matmul-bias`, `matmul-residual`, `silu-mul`, `gated-matmul`) in `magnetar-graph/src/graph_fusion.rs`, applied by `ComponentGraphCache::fuse` when the Provider advertises the Operator (`magnetar-runtime/src/first_native_runtime/production.rs`, `set_fusion_provider`, not env-gated).
+  - (b2) Production by default: plan cache `CachedGraphs` in `magnetar-runtime/src/first_native_runtime/engine/graph_cache.rs`, capacity 8. Tests found by grep, not run: `cached_plans_are_keyed_by_the_device_states_they_were_prepared_for`, `a_cached_binding_to_a_revoked_kernel_is_not_reused`, `cached_plans_are_rechecked_against_the_memory_admission_on_reuse` (`engine/tests/step_tests.rs`).
+  - (b3) Not on a production request by default: `run_graph_passes` (`magnetar-graph/src/graph_passes.rs`) runs only with `MAGNETAR_GRAPH_PASSES=1`. On the Qwen fixture it folds and removes nothing; constant folding has no production source; type/layout propagation checks are not implemented.
+  - (c) Contradictions: design.md "Initial implemented profile" says plans are prepared per request; the later "Prepared plans reused across requests" section supersedes it. Design says tasks 2.1-2.3 stay open, but tasks.md ticks them. Spec trust/ResourceAffinity/admission on reuse: no ResourceAffinity check found by grep in `graph_cache.rs` (trust is revocation only); not verified elsewhere.
+- [x] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
+  - Resolved by the owner decisions in `docs/owner-decisions.md` (arbitrated 2026-12), not by a measurement:
+    - Upstream exit gates: `B01` (`execute-native-half-precision`), `B06` (`qualify-fusion-and-optimized-attention`) and the `C01` item of `select-kernels-from-measured-context`. They are exit-gate prerequisites. Open ones stay open in their own changes, and per A2 their absence leaves the dependent qualification gates open here rather than weakening them.
+    - Hardware access (A1, A2): the Reference CPU f32 baseline, then one 12 GB-class CUDA GPU on the `arc-gpu-magnetar` CI runner (the only qualification hardware); every other backend stays `skipped`.
+    - Checkpoint authorization (A2): Qwen component, dense and Qwen1.5-MoE checkpoints whose licence allows publishing derived measurements. No other checkpoint is authorized.
+    - Thresholds and budgets (A3 to A6): default rule is identical greedy tokens over 128 new tokens and at most 0.5 % pinned-perplexity delta; opt-in at most 2 %; promotion blocked above 5 % TPOT or TTFT regression at p50 and p95 and needs a 10 % gain; model plus KV plus workspace at most 90 % of free device memory; 5 hot runs; 1, 4, 16 and 32 sessions.
+    - Not a result: these are limits to qualify against. The qualification gates (real-checkpoint campaigns) are carried by `astorise/Magnetar-server`, change `qualify-magnetar-runtime-through-service`, section 5.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+  - No WIT change was made: `git diff origin/main -- magnetar-runtime/wit` is empty, and design.md "Compatibility and WIT evolution" says "No WIT change is assumed by this draft". `docs/owner-decisions.md` C1 governs any future extension: additive, versioned, negotiated, with an Unsupported path and a migration test before implementation.
+  - Not verified against C1: the fused Operators are added to the portable Operator catalog (`magnetar-core/src/operator.rs`, around lines 1425 and 2233), not to WIT. Whether that needs a C1 record is unverified.
 
 ## 2. C02 Revalidated prepared plan cache
 
