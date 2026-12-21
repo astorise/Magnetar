@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 /// Geometry and optional symmetric window for `encoder-attention@1`.
@@ -16,14 +16,14 @@ pub struct EncoderAttention {
     pub scale: Option<f32>,
 }
 
-fn invalid(message: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message)
+fn invalid(message: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message)
 }
 
 /// Decode the operator's validated attributes without defaulting malformed values.
 pub fn encoder_attention_from_attributes(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<EncoderAttention, ReferenceCpuError> {
+) -> Result<EncoderAttention, HostOperatorError> {
     let positive = |name: &str| match attributes.get(name) {
         Some(OperatorAttributeValue::Integer(value)) if *value > 0 => Ok(*value as u64),
         _ => Err(invalid(format!(
@@ -72,7 +72,7 @@ pub fn encoder_attention(
     v: &HostTensor,
     mask: &HostTensor,
     config: EncoderAttention,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let [tokens, width] = q.shape.as_slice() else {
         return Err(invalid("encoder-attention q must be [tokens, width]"));
     };

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::operator::OperatorAttributeValue;
-use crate::tensor::{ReferenceCpuError, ReferenceCpuErrorCode};
+use crate::tensor::{HostOperatorError, HostOperatorErrorCode};
 
 /// Whether the chosen unbiased sigmoid scores are normalized.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,9 +36,9 @@ pub struct SigmoidRouting {
 pub fn sigmoid_routing_from_attributes(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
     top_k: u64,
-) -> Result<Option<SigmoidRouting>, ReferenceCpuError> {
+) -> Result<Option<SigmoidRouting>, HostOperatorError> {
     let invalid =
-        |message: &str| ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message);
+        |message: &str| HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message);
     const OTHER_ATTRIBUTES: [&str; 4] = [
         "routing_normalization",
         "routing_scale",
@@ -124,9 +124,9 @@ pub fn sigmoid_moe_route(
     logits: &[f32],
     bias: &[f32],
     options: SigmoidRouting,
-) -> Result<Vec<(usize, f32)>, ReferenceCpuError> {
+) -> Result<Vec<(usize, f32)>, HostOperatorError> {
     let invalid =
-        |message: &str| ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message);
+        |message: &str| HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message);
     if logits.is_empty()
         || logits.len() != bias.len()
         || options.top_k == 0

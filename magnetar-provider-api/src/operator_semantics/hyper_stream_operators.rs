@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 use super::{
@@ -27,18 +27,18 @@ pub const HYPER_STREAM_OPERATORS: [&str; 7] = [
 
 type Attributes = BTreeMap<String, OperatorAttributeValue>;
 
-fn invalid(reason: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason)
+fn invalid(reason: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason)
 }
 
-fn integer(attributes: &Attributes, name: &str) -> Result<i64, ReferenceCpuError> {
+fn integer(attributes: &Attributes, name: &str) -> Result<i64, HostOperatorError> {
     match attributes.get(name) {
         Some(OperatorAttributeValue::Integer(value)) => Ok(*value),
         _ => Err(invalid(format!("attribute {name} must be an integer"))),
     }
 }
 
-fn positive(attributes: &Attributes, name: &str) -> Result<usize, ReferenceCpuError> {
+fn positive(attributes: &Attributes, name: &str) -> Result<usize, HostOperatorError> {
     match integer(attributes, name)? {
         value if value > 0 => {
             usize::try_from(value).map_err(|_| invalid(format!("attribute {name} is too large")))
@@ -47,7 +47,7 @@ fn positive(attributes: &Attributes, name: &str) -> Result<usize, ReferenceCpuEr
     }
 }
 
-fn float(attributes: &Attributes, name: &str) -> Result<f32, ReferenceCpuError> {
+fn float(attributes: &Attributes, name: &str) -> Result<f32, HostOperatorError> {
     match attributes.get(name) {
         Some(OperatorAttributeValue::Float(value)) if (*value as f32).is_finite() => {
             Ok(*value as f32)
@@ -56,7 +56,7 @@ fn float(attributes: &Attributes, name: &str) -> Result<f32, ReferenceCpuError> 
     }
 }
 
-fn float_or(attributes: &Attributes, name: &str, default: f32) -> Result<f32, ReferenceCpuError> {
+fn float_or(attributes: &Attributes, name: &str, default: f32) -> Result<f32, HostOperatorError> {
     if attributes.contains_key(name) {
         float(attributes, name)
     } else {
@@ -68,7 +68,7 @@ fn float_or(attributes: &Attributes, name: &str, default: f32) -> Result<f32, Re
 /// streams `hc_count`.
 pub fn gated_residual_from_attributes(
     attributes: &Attributes,
-) -> Result<GatedResidual, ReferenceCpuError> {
+) -> Result<GatedResidual, HostOperatorError> {
     Ok(GatedResidual {
         hc_count: positive(attributes, "hc_count")?,
         epsilon: float(attributes, "epsilon")?,
@@ -76,7 +76,7 @@ pub fn gated_residual_from_attributes(
     })
 }
 
-pub fn qsa_select_from_attributes(attributes: &Attributes) -> Result<QsaSelect, ReferenceCpuError> {
+pub fn qsa_select_from_attributes(attributes: &Attributes) -> Result<QsaSelect, HostOperatorError> {
     Ok(QsaSelect {
         head_count: positive(attributes, "head_count")?,
         head_dim: positive(attributes, "head_dim")?,
@@ -91,7 +91,7 @@ pub fn qsa_select_from_attributes(attributes: &Attributes) -> Result<QsaSelect, 
 
 pub fn ngram_embedding_from_attributes(
     attributes: &Attributes,
-) -> Result<NgramEmbedding, ReferenceCpuError> {
+) -> Result<NgramEmbedding, HostOperatorError> {
     let unsigned = |name: &str| {
         u64::try_from(integer(attributes, name)?)
             .map_err(|_| invalid(format!("attribute {name} must not be negative")))
@@ -111,7 +111,7 @@ pub fn ngram_embedding_from_attributes(
     })
 }
 
-pub fn ngram_ple_from_attributes(attributes: &Attributes) -> Result<NgramPle, ReferenceCpuError> {
+pub fn ngram_ple_from_attributes(attributes: &Attributes) -> Result<NgramPle, HostOperatorError> {
     Ok(NgramPle {
         hc_count: positive(attributes, "hc_count")?,
         epsilon: float(attributes, "epsilon")?,
@@ -127,7 +127,7 @@ pub fn hyper_stream_output_shapes(
     name: &str,
     input_shapes: &[Vec<u64>],
     attributes: &Attributes,
-) -> Result<Vec<Vec<u64>>, ReferenceCpuError> {
+) -> Result<Vec<Vec<u64>>, HostOperatorError> {
     let shape = |index: usize| {
         input_shapes
             .get(index)
@@ -185,7 +185,7 @@ pub fn hyper_stream_operator(
     name: &str,
     inputs: &[HostTensor],
     attributes: &Attributes,
-) -> Result<Vec<HostTensor>, ReferenceCpuError> {
+) -> Result<Vec<HostTensor>, HostOperatorError> {
     match name {
         "gated-residual" | "gated-residual-final" => {
             let config = gated_residual_from_attributes(attributes)?;

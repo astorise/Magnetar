@@ -7,7 +7,7 @@
 //! accumulation order are identical everywhere. Pure functions of host
 //! tensors: no Runtime state.
 
-use crate::tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode};
+use crate::tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor};
 
 mod add_scalar;
 mod differential_attention;
@@ -97,11 +97,11 @@ pub fn sigmoid(input: &HostTensor) -> HostTensor {
 }
 
 /// `out[t, :] = x[t, :] * scale[t]`, `scale` of shape `[T, 1]` or `[T]`.
-pub fn row_scale(x: &HostTensor, scale: &HostTensor) -> Result<HostTensor, ReferenceCpuError> {
+pub fn row_scale(x: &HostTensor, scale: &HostTensor) -> Result<HostTensor, HostOperatorError> {
     let (rows, cols) = rows_cols_of(x, "row-scale's x")?;
     if scale.data.len() as u64 != rows || !(scale.shape == [rows] || scale.shape == [rows, 1]) {
-        return Err(ReferenceCpuError::new(
-            ReferenceCpuErrorCode::ShapeUnsupported,
+        return Err(HostOperatorError::new(
+            HostOperatorErrorCode::ShapeUnsupported,
             format!(
                 "row-scale expects a [{rows}, 1] scale for x {:?}, got {:?}",
                 x.shape, scale.shape
@@ -123,11 +123,11 @@ pub fn row_scale(x: &HostTensor, scale: &HostTensor) -> Result<HostTensor, Refer
 pub(crate) fn rows_cols_of(
     tensor: &HostTensor,
     what: &str,
-) -> Result<(u64, u64), ReferenceCpuError> {
+) -> Result<(u64, u64), HostOperatorError> {
     match tensor.shape[..] {
         [rows, cols] => Ok((rows, cols)),
-        _ => Err(ReferenceCpuError::new(
-            ReferenceCpuErrorCode::ShapeUnsupported,
+        _ => Err(HostOperatorError::new(
+            HostOperatorErrorCode::ShapeUnsupported,
             format!("{what} must be 2D, got {:?}", tensor.shape),
         )),
     }
@@ -187,7 +187,7 @@ pub fn moe_experts(
     logits: &HostTensor,
     weights: [&HostTensor; 3],
     routing: MoeRouting,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     moe_experts_local(h, logits, weights, routing, 0, routing.experts)
 }
 
@@ -204,7 +204,7 @@ pub fn moe_experts_local(
     routing: MoeRouting,
     first: u64,
     count: u64,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     moe_experts_local_with(
         h,
         logits,
@@ -268,7 +268,7 @@ pub fn moe_experts_local_with(
     first: u64,
     count: u64,
     options: MoeExpertOptions<'_>,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     moe_experts_local_impl(h, logits, weights, routing, first, count, options, None)
 }
 
@@ -289,7 +289,7 @@ pub fn moe_experts_local_sigmoid_with(
     first: u64,
     count: u64,
     options: MoeSigmoidExpertOptions<'_>,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     moe_experts_local_impl(
         h,
         logits,
@@ -312,14 +312,14 @@ fn moe_experts_local_impl(
     count: u64,
     options: MoeExpertOptions<'_>,
     sigmoid_routing: Option<(SigmoidRouting, &HostTensor)>,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let MoeRouting {
         experts,
         top_k,
         normalize,
     } = routing;
     let shape_error =
-        |reason: String| ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason);
+        |reason: String| HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason);
     let (tokens, hidden) = rows_cols_of(h, "moe-experts' h")?;
     let (logit_rows, logit_cols) = rows_cols_of(logits, "moe-experts' logits")?;
     let (gate_rows, gate_cols) = rows_cols_of(gate, "moe-experts' gate")?;
@@ -473,7 +473,7 @@ pub fn gelu_tanh(x: f32) -> f32 {
 }
 
 /// Elementwise squared ReLU; non-finite inputs or outputs are rejected.
-pub fn relu_squared(input: &HostTensor) -> Result<HostTensor, ReferenceCpuError> {
+pub fn relu_squared(input: &HostTensor) -> Result<HostTensor, HostOperatorError> {
     let mut data = Vec::with_capacity(input.data.len());
     for &x in &input.data {
         let value = x.max(0.0).powi(2);
@@ -488,8 +488,8 @@ pub fn relu_squared(input: &HostTensor) -> Result<HostTensor, ReferenceCpuError>
     })
 }
 
-fn invalid(reason: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason)
+fn invalid(reason: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason)
 }
 
 /// `geodesic-residual@1`: apply a learned spherical residual update to each
@@ -508,7 +508,7 @@ pub fn geodesic_residual(
     scale: &HostTensor,
     bias: &HostTensor,
     layer_index: u32,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let shape = &residual.shape;
     let width = shape.last().and_then(|width| usize::try_from(*width).ok());
     let elements = shape.iter().try_fold(1usize, |count, dimension| {
@@ -542,8 +542,8 @@ pub fn geodesic_residual(
         .chain(&bias.data)
         .any(|x| !x.is_finite())
     {
-        return Err(ReferenceCpuError::new(
-            ReferenceCpuErrorCode::ExecutionFailed,
+        return Err(HostOperatorError::new(
+            HostOperatorErrorCode::ExecutionFailed,
             "non-finite geodesic-residual input",
         ));
     }
@@ -568,8 +568,8 @@ pub fn geodesic_residual(
             || !tangent_norm.is_finite()
             || !theta.is_finite()
         {
-            return Err(ReferenceCpuError::new(
-                ReferenceCpuErrorCode::ExecutionFailed,
+            return Err(HostOperatorError::new(
+                HostOperatorErrorCode::ExecutionFailed,
                 "non-finite geodesic-residual intermediate",
             ));
         }
@@ -577,8 +577,8 @@ pub fn geodesic_residual(
         for (value, tangent) in x.iter().zip(tangent) {
             let output = value * cos + (tangent / safe_norm) * radius * sin;
             if !output.is_finite() {
-                return Err(ReferenceCpuError::new(
-                    ReferenceCpuErrorCode::ExecutionFailed,
+                return Err(HostOperatorError::new(
+                    HostOperatorErrorCode::ExecutionFailed,
                     "non-finite geodesic-residual output",
                 ));
             }
@@ -593,7 +593,7 @@ pub fn geodesic_residual(
 
 /// `activation` with `kind = "softcap"`: `cap * tanh(x / cap)`, `cap`
 /// finite and positive.
-pub fn softcap(input: &HostTensor, cap: f32) -> Result<HostTensor, ReferenceCpuError> {
+pub fn softcap(input: &HostTensor, cap: f32) -> Result<HostTensor, HostOperatorError> {
     if !cap.is_finite() || cap <= 0.0 {
         return Err(invalid(format!(
             "softcap cap {cap} must be finite and positive"
@@ -606,7 +606,7 @@ pub fn softcap(input: &HostTensor, cap: f32) -> Result<HostTensor, ReferenceCpuE
 }
 
 /// `activation` with `kind = "scale"`: `x * factor`, `factor` finite.
-pub fn scale(input: &HostTensor, factor: f32) -> Result<HostTensor, ReferenceCpuError> {
+pub fn scale(input: &HostTensor, factor: f32) -> Result<HostTensor, HostOperatorError> {
     if !factor.is_finite() {
         return Err(invalid(format!("scale factor {factor} must be finite")));
     }
@@ -618,7 +618,7 @@ pub fn scale(input: &HostTensor, factor: f32) -> Result<HostTensor, ReferenceCpu
 
 /// `mul`: element-wise, `b` of `a`'s shape or a `[1]` scalar broadcast to
 /// every element.
-pub fn mul_broadcast(a: &HostTensor, b: &HostTensor) -> Result<HostTensor, ReferenceCpuError> {
+pub fn mul_broadcast(a: &HostTensor, b: &HostTensor) -> Result<HostTensor, HostOperatorError> {
     let data = if a.shape == b.shape {
         a.data.iter().zip(&b.data).map(|(x, y)| x * y).collect()
     } else if b.shape.as_slice() == [1] {
@@ -645,7 +645,7 @@ pub fn rmsnorm_blocks(
     weight: Option<&HostTensor>,
     epsilon: f32,
     heads: Option<(u64, u64)>,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let cols = *input
         .shape
         .last()
@@ -700,9 +700,9 @@ pub fn batched_matmul(
     b: &HostTensor,
     group_count: u64,
     transpose_b: bool,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let invalid =
-        |reason: String| ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason);
+        |reason: String| HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason);
     let (rows, a_cols) = rows_cols_of(a, "batched-matmul's input")?;
     let (b_rows, b_cols) = rows_cols_of(b, "batched-matmul's weight")?;
     let shapes_fit = group_count > 0
@@ -765,11 +765,11 @@ pub fn value_heads(
     kv_head_count: u64,
     stride: u64,
     value_head_dimension: u64,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let (rows, cols) = rows_cols_of(v, "attention's V")?;
     if kv_head_count == 0 || value_head_dimension > stride || cols != kv_head_count * stride {
-        return Err(ReferenceCpuError::new(
-            ReferenceCpuErrorCode::ShapeUnsupported,
+        return Err(HostOperatorError::new(
+            HostOperatorErrorCode::ShapeUnsupported,
             format!(
                 "V rows of {cols} values cannot hold {kv_head_count} heads of {stride} values \
                  with {value_head_dimension}-value values"
@@ -796,9 +796,9 @@ fn latent_product(
     weight: &HostTensor,
     latent_width: u64,
     what: &str,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let invalid =
-        |reason: String| ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason);
+        |reason: String| HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason);
     let (rows, width) = rows_cols_of(latent, "attention's latent K or V")?;
     let (weight_rows, n) = rows_cols_of(weight, what)?;
     if latent_width == 0 || latent_width > width || weight_rows != latent_width {
@@ -841,9 +841,9 @@ pub fn latent_keys(
     w_k: &HostTensor,
     latent_width: u64,
     head_count: u64,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let invalid =
-        |reason: String| ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason);
+        |reason: String| HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason);
     let (rows, width) = rows_cols_of(latent, "attention's latent K")?;
     if latent_width >= width {
         return Err(invalid(format!(
@@ -870,7 +870,7 @@ pub fn latent_values(
     latent: &HostTensor,
     w_v: &HostTensor,
     latent_width: u64,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     latent_product(latent, w_v, latent_width, "attention's value projection")
 }
 
@@ -884,9 +884,9 @@ pub fn concat_heads(
     second: &HostTensor,
     head_count: u64,
     second_head_count: u64,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let invalid =
-        |reason: String| ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason);
+        |reason: String| HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason);
     let (rows, first_cols) = rows_cols_of(first, "concat's first input")?;
     let (second_rows, second_cols) = rows_cols_of(second, "concat's second input")?;
     if rows != second_rows {

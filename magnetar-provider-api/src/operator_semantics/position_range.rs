@@ -4,15 +4,15 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 // The next-position operation used by attention must also remain exact.
 const MAX_POSITION: u64 = 16_777_215;
 
-fn invalid() -> ReferenceCpuError {
-    ReferenceCpuError::new(
-        ReferenceCpuErrorCode::ShapeUnsupported,
+fn invalid() -> HostOperatorError {
+    HostOperatorError::new(
+        HostOperatorErrorCode::ShapeUnsupported,
         "position-range requires nonempty [tokens, width] and exact f32 positions",
     )
 }
@@ -20,7 +20,7 @@ fn invalid() -> ReferenceCpuError {
 /// Parse the required nonnegative starting position.
 pub fn position_range_offset(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<u64, ReferenceCpuError> {
+) -> Result<u64, HostOperatorError> {
     match attributes.get("position_offset") {
         Some(OperatorAttributeValue::Integer(value)) if *value >= 0 => Ok(*value as u64),
         _ => Err(invalid()),
@@ -28,7 +28,7 @@ pub fn position_range_offset(
 }
 
 /// Validate the anchor shape and the complete range before allocating.
-pub fn position_range_validate(shape: &[u64], offset: u64) -> Result<u64, ReferenceCpuError> {
+pub fn position_range_validate(shape: &[u64], offset: u64) -> Result<u64, HostOperatorError> {
     let [tokens, width] = shape else {
         return Err(invalid());
     };
@@ -44,7 +44,7 @@ pub fn position_range_validate(shape: &[u64], offset: u64) -> Result<u64, Refere
 }
 
 /// Return `[offset, offset + 1, ...]`; anchor values are not read.
-pub fn position_range(input: &HostTensor, offset: u64) -> Result<HostTensor, ReferenceCpuError> {
+pub fn position_range(input: &HostTensor, offset: u64) -> Result<HostTensor, HostOperatorError> {
     let tokens = position_range_validate(&input.shape, offset)?;
     let values: Vec<_> = (0..tokens).map(|row| (offset + row) as f32).collect();
     HostTensor::new([tokens], values)

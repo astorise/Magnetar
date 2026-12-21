@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 pub use super::gated_delta_core::{TaskRunner, ValueHeadOrder, run_in_sequence};
@@ -31,13 +31,13 @@ pub struct GatedDeltaMixer {
     pub value_head_order: ValueHeadOrder,
 }
 
-fn invalid(reason: &str) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason)
+fn invalid(reason: &str) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason)
 }
 
 pub fn gated_delta_mixer_from_attributes(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<GatedDeltaMixer, ReferenceCpuError> {
+) -> Result<GatedDeltaMixer, HostOperatorError> {
     let positive = |name: &str| match attributes.get(name) {
         Some(OperatorAttributeValue::Integer(value)) if *value > 0 => {
             usize::try_from(*value).map_err(|_| invalid("gated-delta geometry is too large"))
@@ -92,7 +92,7 @@ pub fn gated_delta_mixer_from_attributes(
     Ok(config)
 }
 
-fn check(tensor: &HostTensor, shape: &[u64]) -> Result<(), ReferenceCpuError> {
+fn check(tensor: &HostTensor, shape: &[u64]) -> Result<(), HostOperatorError> {
     let count = shape.iter().try_fold(1u64, |count, &dim| {
         count
             .checked_mul(dim)
@@ -115,7 +115,7 @@ fn check(tensor: &HostTensor, shape: &[u64]) -> Result<(), ReferenceCpuError> {
 pub fn gated_delta_mixer(
     inputs: &[HostTensor],
     config: GatedDeltaMixer,
-) -> Result<[HostTensor; 3], ReferenceCpuError> {
+) -> Result<[HostTensor; 3], HostOperatorError> {
     // Twelve inputs: no token mask, every token is valid.
     if !(12..=13).contains(&inputs.len()) {
         return Err(invalid(
@@ -236,7 +236,7 @@ pub fn gated_delta_mixer_from_projections(
     states: [&HostTensor; 2],
     weights: [&HostTensor; 4],
     config: GatedDeltaMixer,
-) -> Result<[HostTensor; 3], ReferenceCpuError> {
+) -> Result<[HostTensor; 3], HostOperatorError> {
     gated_delta_mixer_from_projections_across(
         projections,
         tokens,
@@ -257,7 +257,7 @@ pub fn gated_delta_mixer_from_projections_across(
     weights: [&HostTensor; 4],
     config: GatedDeltaMixer,
     run: TaskRunner<'_>,
-) -> Result<[HostTensor; 3], ReferenceCpuError> {
+) -> Result<[HostTensor; 3], HostOperatorError> {
     let kh = config.key_heads as u64;
     let vh = config.value_heads as u64;
     let kd = config.key_dim as u64;

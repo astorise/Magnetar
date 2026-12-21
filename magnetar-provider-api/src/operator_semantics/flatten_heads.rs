@@ -1,16 +1,16 @@
 //! Flatten a contiguous attention-head tensor into token rows.
 
-use crate::tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode};
+use crate::tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor};
 
-fn invalid() -> ReferenceCpuError {
-    ReferenceCpuError::new(
-        ReferenceCpuErrorCode::ShapeUnsupported,
+fn invalid() -> HostOperatorError {
+    HostOperatorError::new(
+        HostOperatorErrorCode::ShapeUnsupported,
         "flatten-heads requires bounded nonempty [tokens, heads, width]",
     )
 }
 
 /// Return the output shape `[tokens, heads * width]` after checking bounds.
-pub fn flatten_heads_shape(input: &[u64]) -> Result<[u64; 2], ReferenceCpuError> {
+pub fn flatten_heads_shape(input: &[u64]) -> Result<[u64; 2], HostOperatorError> {
     let [tokens, heads, width] = input else {
         return Err(invalid());
     };
@@ -26,7 +26,7 @@ pub fn flatten_heads_shape(input: &[u64]) -> Result<[u64; 2], ReferenceCpuError>
 }
 
 /// Copy the values in their existing row-major order into the flattened shape.
-pub fn flatten_heads(input: &HostTensor) -> Result<HostTensor, ReferenceCpuError> {
+pub fn flatten_heads(input: &HostTensor) -> Result<HostTensor, HostOperatorError> {
     let shape = flatten_heads_shape(&input.shape)?;
     let count = usize::try_from(shape[0] * shape[1]).map_err(|_| invalid())?;
     if input.data.len() != count {

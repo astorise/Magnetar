@@ -4,19 +4,19 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 const MAX_ELEMENTS: u64 = 67_108_864;
 
-fn invalid(reason: &str) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, reason)
+fn invalid(reason: &str) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, reason)
 }
 
 /// Read an explicitly declared positive, finite F32 epsilon.
 pub fn l2_normalize_epsilon(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<f32, ReferenceCpuError> {
+) -> Result<f32, HostOperatorError> {
     match attributes.get("epsilon") {
         Some(OperatorAttributeValue::Float(value))
             if value.is_finite() && (*value as f32).is_finite() && (*value as f32) > 0.0 =>
@@ -28,7 +28,7 @@ pub fn l2_normalize_epsilon(
 }
 
 /// Check shape and return the last-axis width before allocation.
-pub fn l2_normalize_validate(shape: &[u64]) -> Result<usize, ReferenceCpuError> {
+pub fn l2_normalize_validate(shape: &[u64]) -> Result<usize, HostOperatorError> {
     let width = *shape
         .last()
         .ok_or_else(|| invalid("l2-normalize requires a nonempty shape"))?;
@@ -45,7 +45,7 @@ pub fn l2_normalize_validate(shape: &[u64]) -> Result<usize, ReferenceCpuError> 
 
 /// Normalize each last-axis row by `max(sqrt(sum(x*x)), epsilon)`.
 /// Input values and all intermediate/output values must be finite.
-pub fn l2_normalize(input: &HostTensor, epsilon: f32) -> Result<HostTensor, ReferenceCpuError> {
+pub fn l2_normalize(input: &HostTensor, epsilon: f32) -> Result<HostTensor, HostOperatorError> {
     if !epsilon.is_finite() || epsilon <= 0.0 {
         return Err(invalid("l2-normalize requires a positive finite epsilon"));
     }

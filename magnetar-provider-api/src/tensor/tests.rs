@@ -150,7 +150,11 @@ fn reference_cpu_host_tensor_rejects_overflowing_shape() {
 fn reference_cpu_host_tensor_rejects_shape_beyond_address_space() {
     let error = HostTensor::new([u64::MAX], Vec::<f32>::new())
         .expect_err("shape beyond the address space must be rejected");
-    assert_eq!(error.code, ReferenceCpuErrorCode::ShapeUnsupported);
+    assert_eq!(error.code, HostOperatorErrorCode::ShapeUnsupported);
+    // Compatibility aliases remain identical types and codes.
+    let alias_error: ReferenceCpuError = error.clone();
+    assert_eq!(alias_error.code, ReferenceCpuErrorCode::ShapeUnsupported);
+    assert_eq!(alias_error.id(), "reference-cpu-shape-unsupported");
 }
 
 #[test]
