@@ -22,20 +22,20 @@
 //! 2. `MAGNETAR_GEMMA4_E2B_HF_REAL_CHECKPOINT_DIR=<that directory>`, and
 //!    optionally `MAGNETAR_GEMMA4_E2B_REFERENCE_CORPUS` (defaults to the
 //!    checked-in corpus), `MAGNETAR_QUALIFICATION_PROVIDERS` (comma-separated
-//!    among `reference-cpu`, `cpu-native` and `cuda`; default
-//!    `cpu-native,reference-cpu`), `MAGNETAR_CUDA_DEVICES` (GPU ordinals for
-//!    one multi-Device CUDA Provider) and
-//!    `MAGNETAR_QUALIFICATION_REQUIRE_CUDA=1`.
+//!    among `reference-cpu`, `cpu-native` and `cuda`; default `cpu-native`),
+//!    `MAGNETAR_CUDA_DEVICES` (GPU ordinals for one multi-Device CUDA
+//!    Provider) and `MAGNETAR_QUALIFICATION_REQUIRE_CUDA=1`.
 //! 3. `cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
 //!      gemma4_e2b_real_checkpoint -- --include-ignored --nocapture`
 //!
-//! CUDA is selectable but does not fit this repository's GPU runner: the
-//! CUDA Provider admits the BF16 weights at 4 bytes per value (~20.2 GB),
-//! over the two 12 GB Devices' placement budget, and run 50766931858
-//! refused the load ("layer placement: 20200412300 weight bytes do not fit
-//! the Devices' 21231966570-byte budgets") while cpu-native passed
-//! (9.879e-3, identical tokens). Real-weight CUDA coverage for this family
-//! is the QAT Q4_0 GGUF generation smoke test instead.
+//! Neither extra Provider fits this repository's GPU runner: CUDA admits
+//! the BF16 weights at 4 bytes per value (~20.2 GB), over the two 12 GB
+//! Devices' placement budget (run 50766931858 refused the load), and
+//! reference-cpu's f32 copy (~20.5 GB) OOM-killed the 31 GB host (exit 137,
+//! run 50773442428). Both pass on larger hosts: reference-cpu measured
+//! 9.758e-3 with identical tokens on the development workstation, and
+//! cpu-native measured 9.879e-3 on the runner itself. Real-weight CUDA
+//! coverage for this family is the QAT Q4_0 GGUF generation smoke test.
 
 use crate::test_support::real_component_for_architecture_family;
 use crate::tests_real_checkpoint_smoke::{RealCheckpointProfile, verified_profile_source};
@@ -79,14 +79,14 @@ fn corpus_path() -> PathBuf {
         })
 }
 
-/// `MAGNETAR_QUALIFICATION_PROVIDERS` (default: both CPU Providers; `cuda`
-/// is selectable where the admitted weights fit the Devices); `cuda` is
-/// skipped without a CUDA Device unless `MAGNETAR_QUALIFICATION_REQUIRE_CUDA=1`.
-/// `MAGNETAR_CUDA_DEVICES` lists GPU ordinals for one multi-Device CUDA
-/// Provider.
+/// `MAGNETAR_QUALIFICATION_PROVIDERS` (default: the optimized CPU Provider,
+/// the only one that fits the GPU runner; `reference-cpu` and `cuda` are
+/// selectable on larger hosts); `cuda` is skipped without a CUDA Device
+/// unless `MAGNETAR_QUALIFICATION_REQUIRE_CUDA=1`. `MAGNETAR_CUDA_DEVICES`
+/// lists GPU ordinals for one multi-Device CUDA Provider.
 fn providers() -> Vec<(&'static str, Arc<dyn Provider>)> {
-    let selection = std::env::var("MAGNETAR_QUALIFICATION_PROVIDERS")
-        .unwrap_or_else(|_| "cpu-native,reference-cpu".into());
+    let selection =
+        std::env::var("MAGNETAR_QUALIFICATION_PROVIDERS").unwrap_or_else(|_| "cpu-native".into());
     let require_cuda = std::env::var("MAGNETAR_QUALIFICATION_REQUIRE_CUDA").as_deref() == Ok("1");
     let mut providers: Vec<(&'static str, Arc<dyn Provider>)> = Vec::new();
     for name in selection

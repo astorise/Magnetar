@@ -162,10 +162,13 @@ jobs:
           MAGNETAR_GEMMA4_E2B_REFERENCE_CORPUS: ${{ runner.temp }}/qualification-reports/gemma4-e2b/corpus.json
           # No CUDA here: the BF16 weights are admitted at 4 bytes per
           # value (~20.2 GB), over this runner's two 12 GB Devices'
-          # placement budget (run 50766931858 refused the load). The
-          # same-weights comparison runs on both CPU Providers; real-weight
-          # CUDA coverage is the QAT Q4_0 GGUF generation smoke test.
-          MAGNETAR_QUALIFICATION_PROVIDERS: cpu-native,reference-cpu
+          # placement budget (run 50766931858 refused the load). No
+          # reference-cpu either: its f32 copy (~20.5 GB) OOM-killed the
+          # 31 GB runner (exit 137, run 50773442428); it passes on larger
+          # hosts (9.758e-3 locally). The same-weights comparison runs on
+          # cpu-native here; real-weight CUDA coverage is the QAT Q4_0 GGUF
+          # generation smoke test.
+          MAGNETAR_QUALIFICATION_PROVIDERS: cpu-native
         shell: bash
         run: |
           set -o pipefail
