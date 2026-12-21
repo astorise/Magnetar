@@ -1,8 +1,16 @@
 ## 1. Scope and compatibility
 
-- [ ] 1.1 Reconcile C02, C03 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+- [x] 1.1 Reconcile C02, C03 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+  - (a1) Contracts read: `openspec/specs/kernel-execution-plan/spec.md` ("Cached Plan Requires Revalidation", "Plan May Be Stale"); `openspec/specs/execution-graph/spec.md` ("Graph Fusion Requires Kernel Semantic Validation", "Model Component Graphs Must Use Portable Operators", "Qwen Graphs Are Unfused-Compatible").
+  - (a2) Also read: `openspec/specs/memory/spec.md` ("Memory Admission"); `openspec/specs/kernel-cache/spec.md` ("Kernel Artifact Cache"); delta `openspec/changes/cache-and-optimize-prepared-graphs/specs/optimized-prepared-plans/spec.md`, whose C02/C03 scenarios match the proposal.
+  - (b1) Production by default: the four fusions (`matmul-bias`, `matmul-residual`, `silu-mul`, `gated-matmul`) in `magnetar-graph/src/graph_fusion.rs`, applied by `ComponentGraphCache::fuse` when the Provider advertises the Operator (`magnetar-runtime/src/first_native_runtime/production.rs`, `set_fusion_provider`, not env-gated).
+  - (b2) Production by default: plan cache `CachedGraphs` in `magnetar-runtime/src/first_native_runtime/engine/graph_cache.rs`, capacity 8. Tests found by grep, not run: `cached_plans_are_keyed_by_the_device_states_they_were_prepared_for`, `a_cached_binding_to_a_revoked_kernel_is_not_reused`, `cached_plans_are_rechecked_against_the_memory_admission_on_reuse` (`engine/tests/step_tests.rs`).
+  - (b3) Not on a production request by default: `run_graph_passes` (`magnetar-graph/src/graph_passes.rs`) runs only with `MAGNETAR_GRAPH_PASSES=1`. On the Qwen fixture it folds and removes nothing; constant folding has no production source; type/layout propagation checks are not implemented.
+  - (c) Contradictions: design.md "Initial implemented profile" says plans are prepared per request; the later "Prepared plans reused across requests" section supersedes it. Design says tasks 2.1-2.3 stay open, but tasks.md ticks them. Spec trust/ResourceAffinity/admission on reuse: no ResourceAffinity check found by grep in `graph_cache.rs` (trust is revocation only); not verified elsewhere.
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+  - No WIT change was made: `git diff origin/main -- magnetar-runtime/wit` is empty, and design.md "Compatibility and WIT evolution" says "No WIT change is assumed by this draft". `docs/owner-decisions.md` C1 governs any future extension: additive, versioned, negotiated, with an Unsupported path and a migration test before implementation.
+  - Not verified against C1: the fused Operators are added to the portable Operator catalog (`magnetar-core/src/operator.rs`, around lines 1425 and 2233), not to WIT. Whether that needs a C1 record is unverified.
 
 ## 2. C02 Revalidated prepared plan cache
 
