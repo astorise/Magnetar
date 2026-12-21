@@ -39,7 +39,7 @@ use magnetar_loader_huggingface::{
 };
 use magnetar_runtime::model::ModelTrustStore;
 use magnetar_runtime::production_model_ingestion::ProductionModelArtifactIngestor;
-use magnetar_runtime::tokenizer::{EncodeInput, Tokenizer};
+use magnetar_runtime::tokenizer::{EncodeInput, SpecialTokenKind, Tokenizer};
 use magnetar_runtime::{
     GenerationParameters, ProductionGenerationRequest, ProductionLoadedModel, PromptInput,
     Provider, ReferenceCpuProvider, StopConditions, production_model_fixture,
@@ -173,16 +173,27 @@ fn gemma4_e2b_real_checkpoint_logits_match_the_transformers_corpus() {
         Some(GEMMA4_E2B_IT.vocab_size),
     )
     .unwrap();
-    let prompt_token_ids = tokenizer
-        .encode(EncodeInput::new(PROMPT))
-        .expect("the prompt encodes")
-        .token_ids;
+    // The way production encodes a plain-text prompt: the declared
+    // beginning-of-sequence token first (this tokenizer's own
+    // post-processor adds none; without it the instruct checkpoint
+    // degenerates into repeating the prompt), then the raw encoding.
+    let mut prompt_token_ids: Vec<u32> = tokenizer
+        .metadata()
+        .special_token(SpecialTokenKind::Bos)
+        .map(|bos| vec![bos.id])
+        .unwrap_or_default();
+    prompt_token_ids.extend(
+        tokenizer
+            .encode(EncodeInput::new(PROMPT))
+            .expect("the prompt encodes")
+            .token_ids,
+    );
     let corpus: LogitReference =
         serde_json::from_slice(&fs::read(corpus_path()).expect("the corpus is readable"))
             .expect("the corpus parses");
     assert_eq!(
         corpus.prompt_token_ids, prompt_token_ids,
-        "the corpus prompt is the checkpoint's own encoding of the prompt, without special tokens"
+        "the corpus prompt is the checkpoint's own encoding of the prompt, BOS first"
     );
     assert_eq!(
         corpus.checkpoint.weights_digest.as_deref(),

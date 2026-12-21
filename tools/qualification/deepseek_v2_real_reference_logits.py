@@ -10,8 +10,9 @@ GPUs and the host with accelerate's device_map; it stays in bfloat16 (an
 f32 copy would need about 63 GB), and each step's logits are cast to f32 for
 the snapshots.
 
-The prompt is encoded with the checkpoint's own `tokenizer.json`, without
-special tokens, as Magnetar's tokenizer encodes it.
+The prompt is encoded with the checkpoint's own `tokenizer.json`: the
+declared beginning-of-sequence token first, then the raw encoding, as
+Magnetar encodes a plain-text prompt.
 
 Usage: deepseek_v2_real_reference_logits.py <bundle dir> <n_new> <out.json> <prompt text> [max_memory]
   max_memory: optional comma-separated device:size list for accelerate, e.g.
@@ -60,6 +61,23 @@ def snapshot(step, logits, sampled):
             "non_finite_count": int(np.count_nonzero(~np.isfinite(logits)))}, float(top2[1] - top2[0])
 
 
+def prompt_ids(bundle, prompt_text):
+    """The prompt the way production encodes it: the declared beginning-of-
+    sequence token first, then the raw encoding."""
+    tokenizer = Tokenizer.from_file(f"{bundle}/tokenizer.json")
+    ids = tokenizer.encode(prompt_text, add_special_tokens=False).ids
+    config = json.load(open(f"{bundle}/tokenizer_config.json"))
+    bos = config.get("bos_token")
+    if isinstance(bos, dict):
+        bos = bos.get("content")
+    if bos:
+        bos_id = tokenizer.token_to_id(bos)
+        if bos_id is None:
+            raise SystemExit(f"tokenizer_config.json declares bos_token {bos!r} but the tokenizer lacks it")
+        ids = [bos_id] + ids
+    return ids
+
+
 def main():
     bundle, n_new, out_path, prompt_text = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
     max_memory = None
@@ -77,8 +95,7 @@ def main():
             for chunk in iter(lambda: f.read(1 << 24), b""):
                 combined.update(chunk)
     weights_digest = "sha256:" + combined.hexdigest()
-    prompt = Tokenizer.from_file(f"{bundle}/tokenizer.json").encode(
-        prompt_text, add_special_tokens=False).ids
+    prompt = prompt_ids(bundle, prompt_text)
     print("prompt", prompt, flush=True)
     kwargs = {"dtype": torch.bfloat16, "device_map": "balanced"}
     if max_memory:

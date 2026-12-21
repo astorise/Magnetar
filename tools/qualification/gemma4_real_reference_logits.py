@@ -8,14 +8,16 @@ The bundle is the pinned `google/gemma-4-E2B-it` Hugging Face export
 tensors, vision and audio towers left out). The script verifies the
 downloaded weights and tokenizer against their pinned digests before
 trusting them, runs the canonical `Gemma4ForCausalLM` and encodes the
-prompt with the checkpoint's own `tokenizer.json`, without special tokens,
-as Magnetar's tokenizer encodes it.
+prompt with the checkpoint's own `tokenizer.json`: the declared
+beginning-of-sequence token first, then the raw encoding, as Magnetar
+encodes a plain-text prompt.
 
 Usage: gemma4_real_reference_logits.py <bundle dir> <n_new> <out.json> <prompt text>
 Requires torch, transformers (5.23.0 was used), tokenizers, safetensors, numpy.
 """
 import hashlib
 import json
+import re
 import sys
 
 import numpy as np
@@ -77,8 +79,27 @@ def load_model(bundle):
     state["lm_head.weight"] = state["model.embed_tokens.weight"]
     missing, unexpected = model.load_state_dict(state, strict=False, assign=True)
     missing = [m for m in missing if m != "lm_head.weight"]
-    if missing or unexpected:
-        raise SystemExit(f"checkpoint does not match the model: missing {missing}, unexpected {unexpected}")
+    # The export stores k/v projections for the KV-reuse layers too, but
+    # the model builds no weight matrices for them ("Layers sharing kv
+    # states don't need any weight matrices") and their forward reads the
+    # producer's states, so those tensors are dead weight the real loading
+    # also ignores. Every unexpected tensor must be one of those; fail on
+    # anything else. (v_norm has no weight anywhere in this architecture,
+    # so the dead set is not exhaustive by construction.)
+    first_shared = text["num_hidden_layers"] - text.get("num_kv_shared_layers", 0)
+    dead_pattern = re.compile(
+        r"model\.layers\.(\d+)\.self_attn\.(k_proj|v_proj|k_norm|v_norm)\.weight$"
+    )
+
+    def is_dead(key):
+        match = dead_pattern.match(key)
+        return match is not None and int(match.group(1)) >= first_shared
+
+    if missing or not all(is_dead(key) for key in unexpected):
+        raise SystemExit(
+            f"checkpoint does not match the model: missing {missing}, "
+            f"unexpected {[key for key in unexpected if not is_dead(key)]}"
+        )
     del tensors, state
     with torch.no_grad():
         for parameter in model.parameters():
@@ -89,14 +110,32 @@ def load_model(bundle):
     return model
 
 
+def prompt_ids(bundle, prompt_text):
+    """The prompt the way production encodes it: the declared beginning-of-
+    sequence token first (the tokenizer.json's own post-processor adds
+    none), then the raw encoding. Without the BOS this instruct checkpoint
+    degenerates into repeating the prompt's last tokens."""
+    tokenizer = Tokenizer.from_file(f"{bundle}/tokenizer.json")
+    ids = tokenizer.encode(prompt_text, add_special_tokens=False).ids
+    config = json.load(open(f"{bundle}/tokenizer_config.json"))
+    bos = config.get("bos_token")
+    if isinstance(bos, dict):
+        bos = bos.get("content")
+    if bos:
+        bos_id = tokenizer.token_to_id(bos)
+        if bos_id is None:
+            raise SystemExit(f"tokenizer_config.json declares bos_token {bos!r} but the tokenizer lacks it")
+        ids = [bos_id] + ids
+    return ids
+
+
 def main():
     bundle, n_new, out_path, prompt_text = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
     if sha256_file(f"{bundle}/model.safetensors") != WEIGHTS_SHA256:
         raise SystemExit("model.safetensors does not match the pinned digest")
     if sha256_file(f"{bundle}/tokenizer.json") != TOKENIZER_SHA256:
         raise SystemExit("tokenizer.json does not match the pinned digest")
-    prompt = Tokenizer.from_file(f"{bundle}/tokenizer.json").encode(
-        prompt_text, add_special_tokens=False).ids
+    prompt = prompt_ids(bundle, prompt_text)
     print("prompt", prompt, flush=True)
     model = load_model(bundle)
     generated, steps = [], []
