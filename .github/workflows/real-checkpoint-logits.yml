@@ -159,7 +159,7 @@ jobs:
         if: ${{ !cancelled() && env.TARGET_GEMMA4_E2B == 'true' }}
         env:
           MAGNETAR_GEMMA4_E2B_HF_REAL_CHECKPOINT_DIR: ${{ env.MAGNETAR_GEMMA4_E2B_HF_DIR }}
-          MAGNETAR_GEMMA4_E2B_REFERENCE_CORPUS: ${{ env.RUNNER_TEMP }}/qualification-reports/gemma4-e2b/corpus.json
+          MAGNETAR_GEMMA4_E2B_REFERENCE_CORPUS: ${{ runner.temp }}/qualification-reports/gemma4-e2b/corpus.json
           MAGNETAR_QUALIFICATION_PROVIDERS: cpu-native,cuda
           MAGNETAR_CUDA_DEVICES: "0,1"
           MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
@@ -237,7 +237,7 @@ jobs:
         if: ${{ !cancelled() && env.TARGET_DEEPSEEK_V2_LITE == 'true' }}
         env:
           MAGNETAR_DEEPSEEK_V2_LITE_GGUF_Q8_0_REAL_CHECKPOINT_DIR: ${{ env.MAGNETAR_DEEPSEEK_V2_LITE_GGUF_DIR }}
-          MAGNETAR_DEEPSEEK_V2_LITE_REFERENCE_CORPUS: ${{ env.RUNNER_TEMP }}/qualification-reports/deepseek-v2-lite/corpus.json
+          MAGNETAR_DEEPSEEK_V2_LITE_REFERENCE_CORPUS: ${{ runner.temp }}/qualification-reports/deepseek-v2-lite/corpus.json
           MAGNETAR_QUALIFICATION_PROVIDERS: cuda,cpu-native
           MAGNETAR_CUDA_DEVICES: "0,1"
           MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
@@ -256,5 +256,5 @@ jobs:
         with:
           name: real-checkpoint-logits-${{ github.run_number }}
           path: |
-            ${{ env.RUNNER_TEMP }}/qualification-reports/
+            ${{ runner.temp }}/qualification-reports/
           retention-days: 90
