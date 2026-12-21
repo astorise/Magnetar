@@ -4,22 +4,22 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 use super::mamba3_core::{Geometry, Parameters, State, Token, step};
 
 const MAX_ELEMENTS: usize = 67_108_864;
 
-fn invalid(message: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message)
+fn invalid(message: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message)
 }
 
 /// Decode the mandatory Mamba-3 geometry. No family-specific defaults are
 /// inferred from a missing or malformed graph attribute.
 pub fn mamba3_mimo_from_attributes(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<Geometry, ReferenceCpuError> {
+) -> Result<Geometry, HostOperatorError> {
     let positive = |name: &str| match attributes.get(name) {
         Some(OperatorAttributeValue::Integer(value)) if *value > 0 => usize::try_from(*value)
             .map_err(|_| invalid(format!("mamba3-mimo {name} exceeds platform limits"))),
@@ -39,7 +39,7 @@ pub fn mamba3_mimo_from_attributes(
     Ok(geometry)
 }
 
-fn check_tensor(tensor: &HostTensor, shape: &[usize]) -> Result<(), ReferenceCpuError> {
+fn check_tensor(tensor: &HostTensor, shape: &[usize]) -> Result<(), HostOperatorError> {
     let count = shape.iter().try_fold(1usize, |count, &dim| {
         count
             .checked_mul(dim)
@@ -69,7 +69,7 @@ fn check_tensor(tensor: &HostTensor, shape: &[usize]) -> Result<(), ReferenceCpu
 pub fn mamba3_mimo(
     inputs: &[HostTensor],
     geometry: Geometry,
-) -> Result<[HostTensor; 5], ReferenceCpuError> {
+) -> Result<[HostTensor; 5], HostOperatorError> {
     geometry
         .validate()
         .map_err(|error| invalid(error.to_string()))?;

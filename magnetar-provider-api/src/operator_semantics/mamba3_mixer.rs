@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 use super::{Mamba3Mimo, mamba3_mimo, mamba3_mimo_from_attributes};
@@ -20,14 +20,14 @@ pub struct Mamba3Mixer {
     pub zero_centered_norm: bool,
 }
 
-fn invalid(message: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message)
+fn invalid(message: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message)
 }
 
 /// Decode all required geometry and normalization attributes.
 pub fn mamba3_mixer_from_attributes(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<Mamba3Mixer, ReferenceCpuError> {
+) -> Result<Mamba3Mixer, HostOperatorError> {
     let geometry = mamba3_mimo_from_attributes(attributes)?;
     let positive = |name: &str| match attributes.get(name) {
         Some(OperatorAttributeValue::Float(value))
@@ -59,7 +59,7 @@ pub fn mamba3_mixer_from_attributes(
     })
 }
 
-fn product(dimensions: &[usize]) -> Result<usize, ReferenceCpuError> {
+fn product(dimensions: &[usize]) -> Result<usize, HostOperatorError> {
     dimensions.iter().try_fold(1usize, |count, &dim| {
         count
             .checked_mul(dim)
@@ -68,7 +68,7 @@ fn product(dimensions: &[usize]) -> Result<usize, ReferenceCpuError> {
     })
 }
 
-fn check(tensor: &HostTensor, shape: &[usize]) -> Result<(), ReferenceCpuError> {
+fn check(tensor: &HostTensor, shape: &[usize]) -> Result<(), HostOperatorError> {
     let count = product(shape)?;
     if tensor.shape.len() != shape.len()
         || tensor
@@ -103,7 +103,7 @@ fn sigmoid(value: f32) -> f32 {
     }
 }
 
-fn tensor(shape: &[usize], values: Vec<f32>) -> Result<HostTensor, ReferenceCpuError> {
+fn tensor(shape: &[usize], values: Vec<f32>) -> Result<HostTensor, HostOperatorError> {
     HostTensor::new(
         shape.iter().map(|&value| value as u64).collect::<Vec<_>>(),
         values,
@@ -117,7 +117,7 @@ fn tensor(shape: &[usize], values: Vec<f32>) -> Result<HostTensor, ReferenceCpuE
 pub fn mamba3_mixer(
     inputs: &[HostTensor],
     config: Mamba3Mixer,
-) -> Result<[HostTensor; 5], ReferenceCpuError> {
+) -> Result<[HostTensor; 5], HostOperatorError> {
     if inputs.len() != 16 {
         return Err(invalid("mamba3-mixer requires 16 inputs"));
     }

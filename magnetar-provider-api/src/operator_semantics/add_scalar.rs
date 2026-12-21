@@ -4,31 +4,31 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 /// Read a finite scalar that remains finite when rounded to f32.
 pub fn add_scalar_value(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<f32, ReferenceCpuError> {
+) -> Result<f32, HostOperatorError> {
     match attributes.get("value") {
         Some(OperatorAttributeValue::Float(value))
             if value.is_finite() && (*value as f32).is_finite() =>
         {
             Ok(*value as f32)
         }
-        _ => Err(ReferenceCpuError::new(
-            ReferenceCpuErrorCode::ShapeUnsupported,
+        _ => Err(HostOperatorError::new(
+            HostOperatorErrorCode::ShapeUnsupported,
             "add-scalar requires a finite f32 value",
         )),
     }
 }
 
 /// Add `value` to every element in f32, preserving shape and IEEE behavior.
-pub fn add_scalar(input: &HostTensor, value: f32) -> Result<HostTensor, ReferenceCpuError> {
+pub fn add_scalar(input: &HostTensor, value: f32) -> Result<HostTensor, HostOperatorError> {
     if !value.is_finite() {
-        return Err(ReferenceCpuError::new(
-            ReferenceCpuErrorCode::ShapeUnsupported,
+        return Err(HostOperatorError::new(
+            HostOperatorErrorCode::ShapeUnsupported,
             "add-scalar requires a finite value",
         ));
     }

@@ -249,7 +249,7 @@ impl E2eRuntimeModelExecutionEngine {
             // committed histories and pooled stores have different names.
             let binding = failure_state
                 .provider
-                .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+                .unwrap_or_else(|| default_host_provider_binding(runtime));
             if let Ok(provider) = resolve_kernel_execution_provider(runtime, &binding) {
                 for layer in 0..self.fixture.config.kv_layer_count() as u64 {
                     for role in ["k", "v"] {

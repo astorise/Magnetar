@@ -20,10 +20,12 @@ web-component-engine = []
 magnetar-core = { path = "../magnetar-core", version = "=1.0.0" }
 magnetar-graph = { path = "../magnetar-graph", version = "=1.0.0" }
 magnetar-model = { path = "../magnetar-model", version = "=1.0.0" }
-ed25519-dalek = { version = "3.0.0", features = ["signature"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_norway = "0.9"
 sha2 = "0.11"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["anyhow", "runtime", "component-model", "component-model-async", "cranelift", "std", "wat"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "3.0.0", features = ["signature"] }

@@ -279,7 +279,7 @@ pub(super) fn committed_store_capacity(
     let binding = committed
         .provider
         .clone()
-        .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+        .unwrap_or_else(|| default_host_provider_binding(runtime));
     let executor = resolve_kernel_execution_provider(runtime, &binding)?;
     committed
         .layer_kv

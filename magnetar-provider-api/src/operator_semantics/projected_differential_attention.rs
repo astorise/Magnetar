@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 use super::{
@@ -28,14 +28,14 @@ pub struct ProjectedDifferentialAttention {
     pub attention: DifferentialAttention,
 }
 
-fn invalid(message: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message)
+fn invalid(message: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message)
 }
 
 /// Decode the complete profile and validate all required attributes.
 pub fn projected_differential_attention_from_attributes(
     attrs: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<ProjectedDifferentialAttention, ReferenceCpuError> {
+) -> Result<ProjectedDifferentialAttention, HostOperatorError> {
     let integer = |name: &str, nonzero: bool| match attrs.get(name) {
         Some(OperatorAttributeValue::Integer(value)) if *value >= 0 && (!nonzero || *value > 0) => {
             usize::try_from(*value).map_err(|_| invalid(format!("invalid {name}")))
@@ -68,7 +68,7 @@ pub fn projected_differential_attention_from_attributes(
     Ok(config)
 }
 
-fn product(dims: &[usize]) -> Result<usize, ReferenceCpuError> {
+fn product(dims: &[usize]) -> Result<usize, HostOperatorError> {
     dims.iter()
         .try_fold(1usize, |n, &dim| {
             n.checked_mul(dim).filter(|&size| size <= MAX_ELEMENTS)
@@ -76,7 +76,7 @@ fn product(dims: &[usize]) -> Result<usize, ReferenceCpuError> {
         .ok_or_else(|| invalid("projected attention dimensions exceed the reference limit"))
 }
 
-fn validate_config(config: ProjectedDifferentialAttention) -> Result<(), ReferenceCpuError> {
+fn validate_config(config: ProjectedDifferentialAttention) -> Result<(), HostOperatorError> {
     if config.kv_heads == 0
         || config.query_heads / config.kv_heads < 2
         || !config.query_heads.is_multiple_of(config.kv_heads)
@@ -95,7 +95,7 @@ fn validate_config(config: ProjectedDifferentialAttention) -> Result<(), Referen
     Ok(())
 }
 
-fn check(tensor: &HostTensor, shape: &[usize]) -> Result<(), ReferenceCpuError> {
+fn check(tensor: &HostTensor, shape: &[usize]) -> Result<(), HostOperatorError> {
     let count = product(shape)?;
     if tensor.shape != shape.iter().map(|&n| n as u64).collect::<Vec<_>>()
         || tensor.data.len() != count
@@ -108,7 +108,7 @@ fn check(tensor: &HostTensor, shape: &[usize]) -> Result<(), ReferenceCpuError> 
     Ok(())
 }
 
-fn tensor(shape: &[usize], data: Vec<f32>) -> Result<HostTensor, ReferenceCpuError> {
+fn tensor(shape: &[usize], data: Vec<f32>) -> Result<HostTensor, HostOperatorError> {
     HostTensor::new(shape.iter().map(|&n| n as u64).collect::<Vec<_>>(), data)
 }
 
@@ -118,7 +118,7 @@ fn project(
     tokens: usize,
     width: usize,
     columns: usize,
-) -> Result<Vec<f32>, ReferenceCpuError> {
+) -> Result<Vec<f32>, HostOperatorError> {
     let mut result = vec![0.0; product(&[tokens, columns])?];
     for token in 0..tokens {
         for column in 0..columns {
@@ -140,7 +140,7 @@ fn normalize(
     weights: &[f32],
     epsilon: f32,
     zero_centered: bool,
-) -> Result<(), ReferenceCpuError> {
+) -> Result<(), HostOperatorError> {
     let width = weights.len();
     for head in values.chunks_exact_mut(width) {
         let variance = head.iter().map(|v| v * v).sum::<f32>() / width as f32;
@@ -166,7 +166,7 @@ fn normalize(
 pub fn projected_differential_attention(
     inputs: &[HostTensor],
     config: ProjectedDifferentialAttention,
-) -> Result<[HostTensor; 5], ReferenceCpuError> {
+) -> Result<[HostTensor; 5], HostOperatorError> {
     projected_attention(inputs, config, false)
 }
 
@@ -175,7 +175,7 @@ pub fn projected_differential_attention(
 pub fn windowed_projected_differential_attention(
     inputs: &[HostTensor],
     config: ProjectedDifferentialAttention,
-) -> Result<[HostTensor; 5], ReferenceCpuError> {
+) -> Result<[HostTensor; 5], HostOperatorError> {
     projected_attention(inputs, config, true)
 }
 
@@ -183,7 +183,7 @@ fn projected_attention(
     inputs: &[HostTensor],
     config: ProjectedDifferentialAttention,
     bounded: bool,
-) -> Result<[HostTensor; 5], ReferenceCpuError> {
+) -> Result<[HostTensor; 5], HostOperatorError> {
     if inputs.len() != 17 {
         return Err(invalid("projected attention requires 17 inputs"));
     }
@@ -333,7 +333,7 @@ fn projected_attention(
             }
         }
     }
-    let history = |old: &HostTensor, new: HostTensor| -> Result<HostTensor, ReferenceCpuError> {
+    let history = |old: &HostTensor, new: HostTensor| -> Result<HostTensor, HostOperatorError> {
         let mut data = Vec::with_capacity(product(&[total, hk, d])?);
         if past > 0 {
             data.extend_from_slice(&old.data);
@@ -357,7 +357,7 @@ fn projected_attention(
     } else {
         total
     };
-    let trim = |history: HostTensor| -> Result<HostTensor, ReferenceCpuError> {
+    let trim = |history: HostTensor| -> Result<HostTensor, HostOperatorError> {
         if retained == total {
             return Ok(history);
         }

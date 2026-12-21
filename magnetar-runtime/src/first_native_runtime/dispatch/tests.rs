@@ -566,8 +566,9 @@ fn resolved_resource_affinity_matches_a_non_reference_cpu_plan_binding() {
     .with_device(device.clone());
     plan.add_node_binding(binding).unwrap();
 
+    let runtime = Runtime::builder().build().unwrap();
     let context = ExecutionContextId::new(1);
-    let affinity = resolved_resource_affinity(Some(&plan), &node, context);
+    let affinity = resolved_resource_affinity(&runtime, Some(&plan), &node, context);
 
     assert_eq!(
         affinity.provider(),
@@ -577,15 +578,16 @@ fn resolved_resource_affinity_matches_a_non_reference_cpu_plan_binding() {
 }
 
 /// Companion to the above: no Prepared Plan, or a Plan with no binding for
-/// this node, must still fall back to the Reference CPU default -- every
-/// existing direct-dispatch/test caller without a Plan relies on this
-/// unchanged behavior.
+/// this node, must still fall back to the Reference CPU default when no
+/// host-capable provider is registered -- every existing direct-dispatch/test
+/// caller without a Plan relies on this unchanged behavior.
 #[test]
 fn resolved_resource_affinity_falls_back_to_reference_cpu_without_a_binding() {
+    let runtime = Runtime::builder().build().unwrap();
     let node = ExecutionNodeId::new("some.node");
     let context = ExecutionContextId::new(1);
 
-    let no_plan = resolved_resource_affinity(None, &node, context);
+    let no_plan = resolved_resource_affinity(&runtime, None, &node, context);
     assert_eq!(
         no_plan.provider(),
         Some(&ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME))
@@ -598,11 +600,107 @@ fn resolved_resource_affinity_falls_back_to_reference_cpu_without_a_binding() {
         PreparedExecutionPlanScope::for_phase(PreparedExecutionPhase::Prefill),
     )
     .unwrap();
-    let no_binding = resolved_resource_affinity(Some(&plan), &node, context);
+    let no_binding = resolved_resource_affinity(&runtime, Some(&plan), &node, context);
     assert_eq!(
         no_binding.provider(),
         Some(&ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME))
     );
+}
+
+#[test]
+fn default_host_provider_binding_resolves_custom_host_providers_without_reference_cpu() {
+    let node = ExecutionNodeId::new("some.node");
+    let context = ExecutionContextId::new(1);
+
+    // 1. Custom CPU provider registered under an arbitrary name is selected.
+    {
+        let custom_name = "acme:provider/fast-cpu";
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            custom_name,
+            Some((
+                DeviceId::new("fast-cpu:0"),
+                DeviceType::Cpu,
+                &[KernelMemoryClass::Host],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        assert_eq!(
+            default_host_provider_binding(&runtime),
+            ProviderBinding::new(custom_name)
+        );
+        assert_eq!(
+            resolved_output_placement(&runtime, None, &node),
+            MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(custom_name))
+        );
+        assert_eq!(
+            resolved_resource_affinity(&runtime, None, &node, context).provider(),
+            Some(&ProviderBinding::new(custom_name))
+        );
+    }
+
+    // 2. Device-less provider advertising exclusively host memory classes is selected.
+    {
+        let custom_name = "acme:provider/host-only";
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            custom_name,
+            None,
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        assert_eq!(
+            default_host_provider_binding(&runtime),
+            ProviderBinding::new(custom_name)
+        );
+    }
+
+    // 3. GPU-only runtime does not redirect implicit host fallback to the GPU provider.
+    {
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            "acme:provider/gpu",
+            Some((
+                DeviceId::new("gpu:0"),
+                DeviceType::Gpu,
+                &[KernelMemoryClass::Device],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Device],
+        );
+        assert_eq!(
+            default_host_provider_binding(&runtime),
+            ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
+        );
+    }
+
+    // 4. When both a custom CPU provider and Reference CPU are registered,
+    //    Reference CPU remains the default for backward compatibility.
+    {
+        let mut runtime = Runtime::builder().build().unwrap();
+        register_custom_provider(
+            &mut runtime,
+            "acme:provider/fast-cpu",
+            Some((
+                DeviceId::new("fast-cpu:0"),
+                DeviceType::Cpu,
+                &[KernelMemoryClass::Host],
+            )),
+            Some("matmul"),
+            &[KernelMemoryClass::Host],
+        );
+        runtime
+            .register_provider(Arc::new(ReferenceCpuProvider::new()))
+            .unwrap();
+        assert_eq!(
+            default_host_provider_binding(&runtime),
+            ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
+        );
+    }
 }
 
 /// `make-first-native-cuda-hot-path-device-resident` task 1.6: a Resident
