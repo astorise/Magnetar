@@ -1,4 +1,4 @@
-Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1, 2.3, 3.2 to 3.5 and 4.1 and 4.3 are implemented and tested. Open items are marked `[ ]` with their reason on the following line. Decisions applied: `docs/owner-decisions.md` C4, C7, D1.
+Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1, 2.3, 3.1 to 3.4 and 4.1 and 4.3 are implemented and tested. Open items are marked `[ ]` with their reason on the following line. Decisions applied: `docs/owner-decisions.md` C4, C7, D1.
 
 ## 1. Kernel Artifact Source
 
@@ -17,10 +17,16 @@ Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1, 2.3, 3.2 to 3.5 and 4.1
 
 ## 3. Tests
 
-- [ ] 3.1 Sources (open: the corrupt-archive scenario is not tested; it needs the archive extraction path with a destination directory):
+- [x] 3.1 Sources (the corrupt-archive scenario is tested at the archive extraction path, `extract_kernel_exchange_archive`, which is where a corrupt archive is actually caught):
   - an in-memory source and a scripted adversarial source: size lie, oversized chunk, endless reads, past the deadline, wrong digest, corrupt archive;
   - each scenario of `kernel-artifact-source` as a test;
   - a repacked bundle resolving to the same identity.
+
+  Evidence: `cargo test -p magnetar-kernel corrupt` → 4 passed, 0 failed (the 3 new corrupt-archive tests plus `kernel_exchange_bundle_rejects_corrupted_blob`); `cargo test -p magnetar-kernel` → 372 passed, 0 failed (full crate suite, shared CARGO_TARGET_DIR).
+  - in-memory source: `bounded_read_stages_exact_bytes_and_hashes_them`; scripted adversarial source (magnetar-kernel/src/kernel_artifact_source/tests.rs): size lie `declared_size_is_a_claim_checked_against_actual_bytes` and `source_that_keeps_returning_bytes_past_the_quota_fails_at_the_quota`, oversized chunk `oversized_chunk_is_rejected_before_any_byte_is_kept`, endless reads `endless_source_is_stopped_by_the_chunk_limit`, past the deadline `source_answering_past_the_deadline_is_cancelled`, wrong digest `wrong_pinned_transport_digest_is_refused`;
+  - corrupt archive (new, magnetar-kernel/src/kernel_artifact_manifest/tests.rs): `kernel_exchange_archive_corrupt_tar_truncated_mid_entry_leaves_partial_extraction`, `kernel_exchange_archive_corrupt_non_tar_bytes_are_rejected`, `kernel_exchange_archive_corrupt_invalid_gzip_stream_is_rejected`. Behavior pinned: extraction streams entries to disk as they are read, so an archive corrupted mid-stream returns a structured Err (`KernelManifestError::InternalError`) but leaves a PARTIAL extraction on disk — every entry completed before the corruption point in full, and the cut entry with only the bytes read before the cut (the tar reader reports the short read as end-of-entry; the failure only surfaces on the next header, "unexpected EOF during skip"). The destination must never be treated as a valid bundle after an Err: validation rejects the truncated blob (`BundleBlobSizeMismatch` / `BundleBlobDigestMismatch`). Non-tar bytes (header checksum unparseable) and an invalid gzip stream ("invalid gzip header") fail before any byte is written;
+  - scenarios of the `kernel-artifact-source` spec: "a source serves a bundle" → `bounded_read_stages_exact_bytes_and_hashes_them`, `successful_read_moves_the_transaction_to_staged`; "a source cannot redirect the Runtime" → `locators_outside_the_source_authority_are_refused`; "the declared size is a lie" → `declared_size_is_a_claim_checked_against_actual_bytes`; "an oversized chunk" → `oversized_chunk_is_rejected_before_any_byte_is_kept`; "a source that never finishes" → `endless_source_is_stopped_by_the_chunk_limit`, `source_answering_past_the_deadline_is_cancelled`; "a repacked bundle" → `transport_digest_does_not_change_the_bundle_identity`; "a transport digest is not trust" → trust evaluation is keyed on the manifest digest only (`pinned_manifest_digest_does_not_trust_another_manifest`, `signature_over_another_digest_is_invalid`) and the read path refuses a wrong transport pin (`wrong_pinned_transport_digest_is_refused`); the delivery-lifecycle scenarios ("delivery does not execute", "a skipped stage is refused", "a kernel-package Component asks to register") are covered under task 3.4 (`receiving_bytes_does_not_imply_preparation`, `checked_preparation_skips_are_still_refused_before_trust_is_read`, `component_registration_authority_still_cannot_register_kernels`);
+  - repacked bundle resolving to the same identity: `transport_digest_does_not_change_the_bundle_identity`.
 - [x] 3.2 Trust:
   - a valid signature, a signature over another digest, a revoked key, envelope metadata alone, a pinned digest;
   - a trusted Component serving an unsigned bundle;
