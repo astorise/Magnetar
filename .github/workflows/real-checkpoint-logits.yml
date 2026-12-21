@@ -100,6 +100,13 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala providers/qnn
+      - name: Install Rust
+        # As gpu-runner-smoke.yml: the container image carries no toolchain.
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Rust toolchain
+        run: rustup show
       - name: The machine
         run: |
           set -eux
@@ -214,11 +221,15 @@ jobs:
           dir="$RUNNER_TEMP/qualification-reports/deepseek-v2-lite"
           mkdir -p "$dir"
           # The BF16 weights (31.4 GB) are sharded across both GPUs and the
-          # host; eight greedy steps keep the campaign bounded.
+          # host; eight greedy steps keep the campaign bounded. The GPU
+          # limits leave headroom for the loading-time conversions
+          # (transformers concatenates the checkpoint's separate expert
+          # tensors into its fused gate_up_proj; 10 GiB limits OOMed there
+          # on run 50757152046).
           "$RUNNER_TEMP/qual-venv/bin/python" \
             tools/qualification/deepseek_v2_real_reference_logits.py \
             "$MAGNETAR_DEEPSEEK_V2_LITE_HF_DIR" 8 "$dir/corpus.json" \
-            "The capital of France is" "0:10GiB,1:10GiB,cpu:24GiB" \
+            "The capital of France is" "0:8GiB,1:8GiB,cpu:20GiB" \
             2>&1 | tee "$dir/reference.log"
           rm -rf "$MAGNETAR_DEEPSEEK_V2_LITE_HF_DIR"
           df -h "$RUNNER_TEMP"
