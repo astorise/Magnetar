@@ -4,17 +4,17 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
-fn invalid(message: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message)
+fn invalid(message: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message)
 }
 
 /// Validate and convert the required positive LayerNorm epsilon.
 pub fn affine_layernorm_epsilon(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<f32, ReferenceCpuError> {
+) -> Result<f32, HostOperatorError> {
     match attributes.get("epsilon") {
         Some(OperatorAttributeValue::Float(value))
             if value.is_finite()
@@ -37,7 +37,7 @@ pub fn affine_layernorm(
     scale: &HostTensor,
     bias: Option<&HostTensor>,
     epsilon: f32,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let [rows, width] = input.shape.as_slice() else {
         return Err(invalid("affine-layernorm input must be [rows, features]"));
     };
@@ -88,7 +88,7 @@ pub fn affine_layernorm(
 /// Error-function GELU (`approximate = none`). The error function uses a
 /// five-coefficient approximation in f64 before conversion to f32; this is
 /// the erf-defined GELU, distinct from the tanh approximation.
-pub fn gelu_exact(input: &HostTensor) -> Result<HostTensor, ReferenceCpuError> {
+pub fn gelu_exact(input: &HostTensor) -> Result<HostTensor, HostOperatorError> {
     if input.data.iter().any(|value| !value.is_finite()) {
         return Err(invalid("gelu-exact requires finite input"));
     }
@@ -117,7 +117,7 @@ pub fn gelu_exact(input: &HostTensor) -> Result<HostTensor, ReferenceCpuError> {
 /// Decode the required nonnegative start and positive slice width.
 pub fn slice_last_attributes(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<(u64, u64), ReferenceCpuError> {
+) -> Result<(u64, u64), HostOperatorError> {
     let integer = |name: &str| match attributes.get(name) {
         Some(OperatorAttributeValue::Integer(value)) if *value >= 0 => Ok(*value as u64),
         _ => Err(invalid(format!(
@@ -137,7 +137,7 @@ pub fn slice_last(
     input: &HostTensor,
     start: u64,
     width: u64,
-) -> Result<HostTensor, ReferenceCpuError> {
+) -> Result<HostTensor, HostOperatorError> {
     let [rows, columns] = input.shape.as_slice() else {
         return Err(invalid("slice-last input must be rank two"));
     };

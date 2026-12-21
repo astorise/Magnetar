@@ -224,7 +224,7 @@ impl ProductionLoadedModel {
         let provider_binding = prefix_kv
             .provider
             .clone()
-            .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+            .unwrap_or_else(|| default_host_provider_binding(&self.runtime));
         let executor = resolve_kernel_execution_provider(&self.runtime, &provider_binding)?;
         let owner = MemoryAllocationOwner::Session(kv.cache.to_string());
         let mut admitted: Vec<TensorResourceId> = Vec::new();

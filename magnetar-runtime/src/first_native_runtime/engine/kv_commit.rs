@@ -332,7 +332,7 @@ impl E2eRuntimeModelExecutionEngine {
         let provider_binding = discarded
             .provider
             .clone()
-            .unwrap_or_else(|| ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
+            .unwrap_or_else(|| default_host_provider_binding(runtime));
         if let Ok(provider) = resolve_kernel_execution_provider(runtime, &provider_binding) {
             // `release_admitted_tensor`, not `release_tensor`: the pending
             // write these resources came from was itself admitted through

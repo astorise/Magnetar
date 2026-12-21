@@ -1,11 +1,11 @@
 //! Pure token-shift mixing with an explicit previous raw-token state.
 
-use crate::tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode};
+use crate::tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor};
 
 const MAX_ELEMENTS: usize = 67_108_864;
 
-fn invalid(message: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message)
+fn invalid(message: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message)
 }
 
 fn sigmoid(value: f32) -> f32 {
@@ -22,7 +22,7 @@ fn sigmoid(value: f32) -> f32 {
 /// The fourth input is `[heads, width]` previous raw state. A start flag of
 /// one suppresses the previous value and the gate for that token. Returns the
 /// mixed sequence and the final *raw* token, without mutating any input.
-pub fn token_shift(inputs: &[HostTensor]) -> Result<[HostTensor; 2], ReferenceCpuError> {
+pub fn token_shift(inputs: &[HostTensor]) -> Result<[HostTensor; 2], HostOperatorError> {
     let [raw, logits, starts, previous] = inputs else {
         return Err(invalid("token-shift requires four inputs"));
     };

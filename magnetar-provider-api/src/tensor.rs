@@ -356,8 +356,10 @@ impl TensorObservation {
 // other consumer instead of owning them. `crate::HostTensor`/
 // `crate::ReferenceCpuError`/`crate::ReferenceCpuErrorCode` (the paths every
 // external caller, including `providers/cpu`/`providers/cuda`, already uses)
-// are unchanged: both this module and `reference_cpu` are glob-re-exported
-// at the crate root, so this move is not an API break.
+// are preserved as SemVer-compatible type aliases for
+// `HostOperatorError`/`HostOperatorErrorCode`: both this module and
+// `reference_cpu` are glob-re-exported at the crate root, so this move and
+// rename are not an API break.
 
 /// A concrete, host-visible tensor. The Provider-agnostic transport type
 /// [`crate::TensorValue::Host`] carries; only whichever Provider owns a given
@@ -373,13 +375,13 @@ impl HostTensor {
     pub fn new(
         shape: impl Into<Vec<u64>>,
         data: impl Into<Vec<f32>>,
-    ) -> Result<Self, ReferenceCpuError> {
+    ) -> Result<Self, HostOperatorError> {
         let shape = shape.into();
         let data = data.into();
         let expected = host_tensor_element_count(&shape)?;
         if expected != data.len() {
-            return Err(ReferenceCpuError::new(
-                ReferenceCpuErrorCode::ShapeUnsupported,
+            return Err(HostOperatorError::new(
+                HostOperatorErrorCode::ShapeUnsupported,
                 format!(
                     "shape {shape:?} expects {expected} elements, got {}",
                     data.len()
@@ -389,11 +391,11 @@ impl HostTensor {
         Ok(Self { shape, data })
     }
 
-    pub fn rows_cols(&self) -> Result<(u64, u64), ReferenceCpuError> {
+    pub fn rows_cols(&self) -> Result<(u64, u64), HostOperatorError> {
         match self.shape.as_slice() {
             [rows, cols] => Ok((*rows, *cols)),
-            other => Err(ReferenceCpuError::new(
-                ReferenceCpuErrorCode::ShapeUnsupported,
+            other => Err(HostOperatorError::new(
+                HostOperatorErrorCode::ShapeUnsupported,
                 format!("expected rank-2 tensor, got shape {other:?}"),
             )),
         }
@@ -425,10 +427,10 @@ impl HostTensor {
 /// targets such as `wasm32-unknown-unknown`. A wrapped count would let a
 /// mismatched buffer pass the length check in [`HostTensor::new`] and turn a
 /// structured shape rejection into a slice-index panic inside a kernel.
-fn host_tensor_element_count(shape: &[u64]) -> Result<usize, ReferenceCpuError> {
+fn host_tensor_element_count(shape: &[u64]) -> Result<usize, HostOperatorError> {
     let overflow = || {
-        ReferenceCpuError::new(
-            ReferenceCpuErrorCode::ShapeUnsupported,
+        HostOperatorError::new(
+            HostOperatorErrorCode::ShapeUnsupported,
             format!("shape {shape:?} element count overflows the host address space"),
         )
     };
@@ -439,8 +441,10 @@ fn host_tensor_element_count(shape: &[u64]) -> Result<usize, ReferenceCpuError> 
         .ok_or_else(overflow)
 }
 
+/// Error code for provider-neutral host tensor and shared operator semantics
+/// helpers.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ReferenceCpuErrorCode {
+pub enum HostOperatorErrorCode {
     ProviderUnavailable,
     ProviderDisabledByPolicy,
     DeviceUnavailable,
@@ -459,7 +463,11 @@ pub enum ReferenceCpuErrorCode {
     Internal,
 }
 
-impl ReferenceCpuErrorCode {
+impl HostOperatorErrorCode {
+    /// Returns the stable error identifier string.
+    ///
+    /// Historical `"reference-cpu-..."` wire identifiers are retained for
+    /// SemVer compatibility with existing diagnostics and tests.
     pub const fn id(self) -> &'static str {
         match self {
             Self::ProviderUnavailable => "reference-cpu-provider-unavailable",
@@ -482,14 +490,16 @@ impl ReferenceCpuErrorCode {
     }
 }
 
+/// Error returned by provider-neutral [`HostTensor`] constructors and shared
+/// host operator semantics helpers.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReferenceCpuError {
-    pub code: ReferenceCpuErrorCode,
+pub struct HostOperatorError {
+    pub code: HostOperatorErrorCode,
     pub reason: String,
 }
 
-impl ReferenceCpuError {
-    pub fn new(code: ReferenceCpuErrorCode, reason: impl Into<String>) -> Self {
+impl HostOperatorError {
+    pub fn new(code: HostOperatorErrorCode, reason: impl Into<String>) -> Self {
         Self {
             code,
             reason: reason.into(),
@@ -501,60 +511,66 @@ impl ReferenceCpuError {
     }
 }
 
-impl fmt::Display for ReferenceCpuError {
+impl fmt::Display for HostOperatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.id(), self.reason)
     }
 }
 
-impl Error for ReferenceCpuError {}
+impl Error for HostOperatorError {}
 
-impl From<ReferenceCpuError> for KernelError {
-    fn from(error: ReferenceCpuError) -> Self {
+impl From<HostOperatorError> for KernelError {
+    fn from(error: HostOperatorError) -> Self {
         match error.code {
-            ReferenceCpuErrorCode::DTypeUnsupported => Self::KernelDTypeUnsupported {
+            HostOperatorErrorCode::DTypeUnsupported => Self::KernelDTypeUnsupported {
                 dtype: error.reason,
             },
-            ReferenceCpuErrorCode::LayoutUnsupported => Self::KernelLayoutUnsupported {
+            HostOperatorErrorCode::LayoutUnsupported => Self::KernelLayoutUnsupported {
                 layout: error.reason,
             },
-            ReferenceCpuErrorCode::ShapeUnsupported => Self::KernelShapeUnsupported {
+            HostOperatorErrorCode::ShapeUnsupported => Self::KernelShapeUnsupported {
                 reason: error.reason,
             },
-            ReferenceCpuErrorCode::MemoryClassUnsupported => Self::KernelMemoryClassUnsupported {
+            HostOperatorErrorCode::MemoryClassUnsupported => Self::KernelMemoryClassUnsupported {
                 memory_class: error.reason,
             },
-            ReferenceCpuErrorCode::WorkspaceUnavailable => Self::KernelWorkspaceUnavailable,
-            ReferenceCpuErrorCode::KernelNotFound => Self::KernelNotFound {
+            HostOperatorErrorCode::WorkspaceUnavailable => Self::KernelWorkspaceUnavailable,
+            HostOperatorErrorCode::KernelNotFound => Self::KernelNotFound {
                 kernel: error.reason,
             },
-            ReferenceCpuErrorCode::DeviceUnavailable => Self::KernelDeviceUnsupported {
+            HostOperatorErrorCode::DeviceUnavailable => Self::KernelDeviceUnsupported {
                 device: error.reason,
             },
-            ReferenceCpuErrorCode::ProviderUnavailable
-            | ReferenceCpuErrorCode::ProviderDisabledByPolicy => Self::KernelProviderUnavailable {
+            HostOperatorErrorCode::ProviderUnavailable
+            | HostOperatorErrorCode::ProviderDisabledByPolicy => Self::KernelProviderUnavailable {
                 provider: error.reason,
             },
-            ReferenceCpuErrorCode::DeterministicModeUnsupported => {
+            HostOperatorErrorCode::DeterministicModeUnsupported => {
                 Self::KernelDeterminismUnsupported
             }
-            ReferenceCpuErrorCode::PrecisionUnsupported => Self::KernelPrecisionUnsupported,
-            ReferenceCpuErrorCode::ConformanceFailed => Self::KernelConformanceFailed {
+            HostOperatorErrorCode::PrecisionUnsupported => Self::KernelPrecisionUnsupported,
+            HostOperatorErrorCode::ConformanceFailed => Self::KernelConformanceFailed {
                 report: error.reason,
             },
-            ReferenceCpuErrorCode::BrowserFeatureUnsupported => {
+            HostOperatorErrorCode::BrowserFeatureUnsupported => {
                 Self::KernelBrowserFeatureUnsupported {
                     feature: error.reason,
                 }
             }
-            ReferenceCpuErrorCode::FallbackDenied
-            | ReferenceCpuErrorCode::ExecutionFailed
-            | ReferenceCpuErrorCode::Internal => Self::KernelExecutionFailed {
+            HostOperatorErrorCode::FallbackDenied
+            | HostOperatorErrorCode::ExecutionFailed
+            | HostOperatorErrorCode::Internal => Self::KernelExecutionFailed {
                 reason: error.reason,
             },
         }
     }
 }
+
+/// SemVer compatibility alias for [`HostOperatorErrorCode`].
+pub type ReferenceCpuErrorCode = HostOperatorErrorCode;
+
+/// SemVer compatibility alias for [`HostOperatorError`].
+pub type ReferenceCpuError = HostOperatorError;
 
 #[cfg(test)]
 mod tests;

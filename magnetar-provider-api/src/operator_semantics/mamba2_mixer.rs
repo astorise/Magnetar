@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     operator::OperatorAttributeValue,
-    tensor::{HostTensor, ReferenceCpuError, ReferenceCpuErrorCode},
+    tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor},
 };
 
 // Bounds each temporary and tensor before allocation. The published
@@ -26,14 +26,14 @@ pub struct Mamba2Mixer {
     pub linear_bias: bool,
 }
 
-fn invalid(message: impl Into<String>) -> ReferenceCpuError {
-    ReferenceCpuError::new(ReferenceCpuErrorCode::ShapeUnsupported, message)
+fn invalid(message: impl Into<String>) -> HostOperatorError {
+    HostOperatorError::new(HostOperatorErrorCode::ShapeUnsupported, message)
 }
 
 /// Decode all attributes explicitly; malformed or missing values are errors.
 pub fn mamba2_mixer_from_attributes(
     attributes: &BTreeMap<String, OperatorAttributeValue>,
-) -> Result<Mamba2Mixer, ReferenceCpuError> {
+) -> Result<Mamba2Mixer, HostOperatorError> {
     let positive = |name: &str| match attributes.get(name) {
         Some(OperatorAttributeValue::Integer(value)) if *value > 0 => usize::try_from(*value)
             .map_err(|_| invalid(format!("mamba2-mixer {name} exceeds platform limits"))),
@@ -73,7 +73,7 @@ pub fn mamba2_mixer_from_attributes(
 }
 
 impl Mamba2Mixer {
-    fn validate(self) -> Result<(), ReferenceCpuError> {
+    fn validate(self) -> Result<(), HostOperatorError> {
         if self.heads == 0
             || self.head_dim == 0
             || self.groups == 0
@@ -93,19 +93,19 @@ impl Mamba2Mixer {
     }
 }
 
-fn product(a: usize, b: usize) -> Result<usize, ReferenceCpuError> {
+fn product(a: usize, b: usize) -> Result<usize, HostOperatorError> {
     a.checked_mul(b)
         .filter(|&value| value <= MAX_ELEMENTS)
         .ok_or_else(|| invalid("mamba2-mixer tensor is too large"))
 }
 
-fn sum(a: usize, b: usize) -> Result<usize, ReferenceCpuError> {
+fn sum(a: usize, b: usize) -> Result<usize, HostOperatorError> {
     a.checked_add(b)
         .filter(|&value| value <= MAX_ELEMENTS)
         .ok_or_else(|| invalid("mamba2-mixer dimension is too large"))
 }
 
-fn validate_tensor(tensor: &HostTensor, shape: &[usize]) -> Result<(), ReferenceCpuError> {
+fn validate_tensor(tensor: &HostTensor, shape: &[usize]) -> Result<(), HostOperatorError> {
     let expected = shape.iter().try_fold(1, |n, &dim| product(n, dim))?;
     if tensor.shape.len() != shape.len()
         || tensor
@@ -135,7 +135,7 @@ fn silu(value: f32) -> f32 {
 pub fn mamba2_mixer(
     inputs: &[HostTensor],
     config: Mamba2Mixer,
-) -> Result<[HostTensor; 3], ReferenceCpuError> {
+) -> Result<[HostTensor; 3], HostOperatorError> {
     config.validate()?;
     let count = 10 + usize::from(config.conv_bias) + 2 * usize::from(config.linear_bias);
     if inputs.len() != count {
