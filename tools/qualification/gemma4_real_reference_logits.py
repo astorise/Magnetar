@@ -83,6 +83,9 @@ def load_model(bundle):
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.data = parameter.data.float()
+        for buffer in model.buffers():
+            if buffer.is_floating_point():
+                buffer.data = buffer.data.float()
     return model
 
 
