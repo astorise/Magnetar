@@ -25,5 +25,5 @@
 
 ## 5. Rankings of our own
 
-- [ ] 5.1 Propose a change that builds a ranking from Magnetar's routing traces (the trace of `MAGNETAR_CUDA_EXPERT_TRACE`, read by `tools/expert_policy_replay.py`), with the prompts it is built from and how a ranking is declared representative.
+- [x] 5.1 Propose a change that builds a ranking from Magnetar's routing traces (the trace of `MAGNETAR_CUDA_EXPERT_TRACE`, read by `tools/expert_policy_replay.py`), with the prompts it is built from and how a ranking is declared representative. Done: the change is [`build-expert-rankings-from-routing-traces`](../build-expert-rankings-from-routing-traces/proposal.md) — a `tools/` builder emitting STRP v1 plus a provenance sidecar, a prompts manifest declaring what a ranking is representative of (design D2), the same 1.20.0 export serving the output with no WIT change, and a held-out-prompt measurement deciding whether a built ranking stays (design D4).
 - [ ] 5.2 Serve its rankings for other mixture-of-experts Components through the same export.
