@@ -440,12 +440,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # External loader lockfiles snapshot the core crates' dependency edges at
+          # their pinned revision (and are verified with `--locked` in each loader's
+          # own CI). Omit `--locked` here so PRs that add/remove core Cargo.toml
+          # dependencies do not deadlock against external lockfiles; the integrated
+          # `submodule-workspace` steps below remain strictly `--locked`.
           for manifest in \
             loaders/huggingface/Cargo.toml \
             loaders/gguf/Cargo.toml
           do
             echo "::group::$manifest"
-            cargo test --locked --manifest-path "$manifest"
+            cargo test --manifest-path "$manifest"
             echo "::endgroup::"
           done
       # `inference-components` and the `integration-tests/*` crates are

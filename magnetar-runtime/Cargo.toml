@@ -25,7 +25,7 @@ include = ["src/**/*.rs", "tests/**/*.rs", "fixtures/**", "wit/**/*.wit"]
 
 [features]
 default = ["wasmtime-component-engine"]
-wasmtime-component-engine = ["dep:wasmtime", "magnetar-engine/wasmtime-component-engine"]
+wasmtime-component-engine = ["magnetar-engine/wasmtime-component-engine"]
 web-component-engine = ["magnetar-engine/web-component-engine"]
 # Correctif 7 / task group 10, task 12.6: a build lacking a real Component
 # engine (`wasmtime-component-engine` off, or the `wasm32` target, which has
@@ -52,16 +52,10 @@ magnetar-graph = { path = "../magnetar-graph", version = "=1.0.0" }
 magnetar-kernel = { path = "../magnetar-kernel", version = "=1.0.0" }
 magnetar-provider-api = { path = "../magnetar-provider-api", version = "=1.0.0" }
 magnetar-model = { path = "../magnetar-model", version = "=1.0.0" }
-ed25519-dalek = { version = "3.0.0", features = ["signature"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_norway = "0.9"
 sha2 = "0.11"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wasmtime = { version = "51.0.0", optional = true, default-features = false, features = ["anyhow", "runtime", "component-model", "component-model-async", "cranelift", "std", "wat"] }
-tar = { version = "0.4", default-features = false }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 # `first_native_runtime` tests inspect Memory Manager bookkeeping.
