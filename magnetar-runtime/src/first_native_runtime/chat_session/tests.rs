@@ -272,3 +272,51 @@ fn e2e_chat_sessions_are_isolated_from_each_other() {
     check_chat_sessions_are_isolated_from_each_other()
         .expect("two chat sessions for the same model are isolated from each other");
 }
+
+/// `turn_with_parameters` forwards the caller's output constraint: a regex
+/// turn emits only text the regex accepts, an unsupported constraint fails
+/// the turn instead of falling back to unconstrained output, and `turn`
+/// still equals the greedy parameterized turn.
+#[test]
+fn chat_turn_with_parameters_forwards_the_output_constraint() {
+    use crate::output_constraints::OutputConstraint;
+
+    let model_ref = ModelRef::new("qwen-test").expect("model ref");
+    let mut chat = FirstNativeChatSession::open(&model_ref).expect("chat opens");
+
+    let constrained = chat
+        .turn_with_parameters(
+            "hi",
+            8,
+            GenerationParameters {
+                output_constraint: Some(OutputConstraint::regex("[a-c]{2,4}")),
+                ..GenerationParameters::greedy()
+            },
+        )
+        .expect("a supported constraint generates");
+    assert!(
+        constrained.text.chars().all(|c| ('a'..='c').contains(&c)),
+        "constrained text left the grammar: {:?}",
+        constrained.text
+    );
+    assert!(!constrained.text.is_empty());
+
+    let rejected = chat.turn_with_parameters(
+        "hi",
+        8,
+        GenerationParameters {
+            output_constraint: Some(OutputConstraint::regex(".")),
+            ..GenerationParameters::greedy()
+        },
+    );
+    assert!(
+        rejected.is_err(),
+        "an unsupported constraint must fail the turn"
+    );
+
+    let plain = chat.turn("hi", 2).expect("turn");
+    let parameterized = chat
+        .turn_with_parameters("hi", 2, GenerationParameters::greedy())
+        .expect("parameterized turn");
+    assert_eq!(plain.text, parameterized.text);
+}
