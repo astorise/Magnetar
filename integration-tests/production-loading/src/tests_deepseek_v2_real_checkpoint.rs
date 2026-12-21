@@ -24,6 +24,12 @@
 //! covers that rounding; identical greedy tokens are still required at every
 //! step. Both checkpoint identities stay recorded in the two documents.
 //!
+//! Runner evidence (run 50766931858, arc-gpu-magnetar): the reference
+//! generates [8913, 13, 185, 185, 40619, 317, 254, 6077] over the 8 steps
+//! and the candidate matches it token for token on CUDA (multi-Device) and
+//! cpu-native, max |logit difference| 3.806e-1 on both, within the 0.5
+//! profile.
+//!
 //! To run:
 //! 1. Download `DeepSeek-V2-Lite-Chat.Q8_0.gguf` from
 //!    `legraphista/DeepSeek-V2-Lite-Chat-IMat-GGUF` at the pinned revision
@@ -80,14 +86,15 @@ fn corpus_path() -> PathBuf {
 
 /// The cross-format profile: the candidate reads the Q8_0 GGUF, the
 /// reference computed on the original BF16 weights in BF16, so the tolerance
-/// covers the quantization and the reference's own rounding, measured on
-/// this pinned pair (see the issue's qualification evidence); identical
-/// greedy tokens are required at every step regardless.
+/// covers the quantization and the reference's own rounding. Measured on
+/// this pinned pair on the GPU runner (run 50766931858): max |logit
+/// difference| 3.806e-1 on both CUDA and cpu-native with identical greedy
+/// tokens over the 8 steps; the tolerance keeps headroom over that.
 fn cross_format_profile() -> NumericalProfile {
     NumericalProfile {
         name: "q8_0-gguf-vs-hf-bf16-v1".into(),
         dtype: "bf16".into(),
-        max_abs_logit_difference: 1.0,
+        max_abs_logit_difference: 0.5,
         require_identical_tokens: true,
         compared_top_k: 8,
     }
