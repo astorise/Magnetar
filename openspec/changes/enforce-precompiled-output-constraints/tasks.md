@@ -26,12 +26,6 @@ NOT supported (each refused with a structured error, never silently ignored):
 
 - [ ] 2.1 Implement E10: JSON Schema, regex and grammar constraints SHALL compile outside token dispatch into bounded validated state and preserve allowed-token, EOS and failure semantics with qualified GPU masking when useful.
   - Open: GPU masking and the wiring of the grammar kind into generation requests are not implemented (see Status). The regex and JSON Schema subsets are implemented as recorded in 1.1. 2026-12-20: the EBNF grammar compiler and its tests exist (`output_grammar.rs`, `tests/output_grammar_tests.rs`); 2.1 stays unticked until the grammar kind is wired and GPU masking is decided.
-- [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
-
-## 2. E10 Precompiled constrained generation
-
-- [ ] 2.1 Implement E10: JSON Schema, regex and grammar constraints SHALL compile outside token dispatch into bounded validated state and preserve allowed-token, EOS and failure semantics with qualified GPU masking when useful.
 - [x] 2.2 Add the positive conformance case: when a supported constraint governs generation, verify every emitted token follows the grammar and output validates against the declared schema subset.
   - Verified: regex `[a-c]{2,4}` on the Qwen fixture finishes on EOS and matches; a boolean schema finishes and validates; an integer-object schema keeps every emitted token on the grammar (prefix); seeded random walks over synthetic and byte vocabularies validate against an independent schema oracle.
 - [x] 2.3 Add the failure/isolation case: when a grammar is unsupported, exceeds compile/state budgets or leaves no valid token, verify the request returns a structured error without unconstrained fallback or decode-loop compilation.
