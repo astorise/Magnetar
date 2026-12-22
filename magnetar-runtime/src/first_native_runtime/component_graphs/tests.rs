@@ -1330,8 +1330,10 @@ fn expert_shaped_config(layers: u32, experts: u32) -> ModelArchitectureConfig {
 
 /// `serve-expert-popularity-from-components` 3.2, request/validate leg: the
 /// Runtime asks the Qwen Component for its ranking with `model-config`
-/// bound, checks what it served, and never asks a Component compiled
-/// against an earlier contract. This registers the checked-in 1.20.0 fixture
+/// bound and checks what it served; for a Component compiled against an
+/// earlier contract the call returns `NotServed`, which does not prove the
+/// export was not invoked (PR #458 review: the wording alternative, not a
+/// call counter). This registers the checked-in 1.20.0 fixture
 /// (`QWEN_REAL_COMPONENT_BYTES`, task 2.4's rebuild) directly, so it runs in
 /// every quality job with no environment variable and no silent skip: it
 /// fails loudly -- at registration, at the call, or at the outcome match --
@@ -1390,7 +1392,8 @@ fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
         ExpertRankingOutcome::NotServed
     );
 
-    // A Component compiled against an earlier contract is not asked.
+    // A Component compiled against an earlier contract returns NotServed;
+    // this does not prove the export was not invoked (PR #458 review).
     let bytes = include_bytes!("../../../fixtures/components/llama-real.component.wasm");
     let legacy = ComponentDigest::sha256(bytes);
     let manifest = include_str!(
