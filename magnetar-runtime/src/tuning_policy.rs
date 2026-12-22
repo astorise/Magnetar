@@ -62,6 +62,17 @@ pub struct TuningPolicy {
     /// decision H1). Off by default: with `false` no free-memory query is made
     /// and the prefill path is unchanged.
     pub early_prefill_refusal: bool,
+    /// Targeted disables of named optimizations
+    /// (`select-kernels-from-measured-context`, task 4.1, C09; typed field per
+    /// owner decision F9). Keys are the operator-facing names
+    /// [`crate::execution_pins::Optimization::name`] gives each optimization,
+    /// values the diagnostic reasons operators declared. Empty by default:
+    /// every path is what it was before the field existed. The names and
+    /// reasons are validated at load
+    /// ([`crate::execution_pins::validate_disabled_optimizations`]) and read
+    /// where the engine chooses between its two paths
+    /// ([`crate::execution_pins::select_path_under`]).
+    pub disabled_optimizations: BTreeMap<String, String>,
     /// Explicit values of the tuning values Providers declare, by Provider name then value name
     /// (design P8): resolved at load before the value's environment variable and its default,
     /// and refused there when a Provider does not declare the name or the value is out of its

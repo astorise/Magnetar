@@ -28,8 +28,11 @@
 //! number from this module's own counter, and the step of the injected
 //! [`GenerationRegistry`] counter. Counters use checked arithmetic.
 //!
-//! This is a pure model. No scheduler, Plan or Provider calls it, so no pin or
-//! disable changes a real execution.
+//! This is a pure model. No scheduler, Plan or Provider calls [`ExecutionPins`]
+//! itself, so no pin or disable changes a real execution. The policy-read
+//! helpers [`select_path_under`] and [`validate_disabled_optimizations`] are
+//! pure functions over a declared disable map; the production load path
+//! consults them where the engine chooses between its two graph paths.
 //!
 //! [`SelectionControls`]: crate::kernel_measured_selection::SelectionControls
 
@@ -571,6 +574,46 @@ impl ExecutionPins {
         self.rollbacks.remove(kernel);
         Ok(to)
     }
+}
+
+/// The path the targeted disables `disabled` make `optimization` take, with
+/// the diagnostic reason when that path is the Reference one.
+///
+/// `disabled` maps operator-facing names ([`Optimization::name`]) to the
+/// reasons operators declared, as
+/// [`TuningPolicy::disabled_optimizations`](crate::tuning_policy::TuningPolicy::disabled_optimizations)
+/// declares them (owner decision F9). The rule is
+/// [`ExecutionPins::select_path`]'s, read from a policy instead of from this
+/// log's own disables: a disabled optimization takes the Reference path,
+/// every other the optimized path. A name that is not an [`Optimization`]
+/// name disables nothing here; [`validate_disabled_optimizations`] refuses it
+/// at load, so a typo fails closed instead of silently disabling nothing.
+pub fn select_path_under(
+    optimization: Optimization,
+    disabled: &BTreeMap<String, String>,
+) -> (OptimizationPath, Option<&str>) {
+    match disabled.get(optimization.name()) {
+        Some(reason) => (OptimizationPath::Reference, Some(reason.as_str())),
+        None => (OptimizationPath::Optimized, None),
+    }
+}
+
+/// Refuses a targeted disable whose name [`Optimization::parse`] does not
+/// know (the error names it) or whose reason is empty. Load-time validation
+/// of
+/// [`TuningPolicy::disabled_optimizations`](crate::tuning_policy::TuningPolicy::disabled_optimizations),
+/// so a mistyped name or a reasonless disable stops the load instead of
+/// silently disabling nothing.
+pub fn validate_disabled_optimizations(
+    disabled: &BTreeMap<String, String>,
+) -> Result<(), ExecutionPinError> {
+    for (name, reason) in disabled {
+        Optimization::parse(name)?;
+        if reason.trim().is_empty() {
+            return Err(ExecutionPinError::EmptyReason);
+        }
+    }
+    Ok(())
 }
 
 /// Checks a pin target against both registries. The first failing check names
