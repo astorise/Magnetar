@@ -1,9 +1,12 @@
 //! Production-path tests of the speculation controller (`verify-speculative-and-
-//! mtp-generation`, task 2.4). The step path runs on the real Qwen Component
-//! fixture over Reference CPU. Each test checks the observable outcome of the
-//! controller: tokens equal the generation loop's, draft lengths follow the
-//! ladder within the bound, low acceptance turns a request target-only for its
-//! remaining steps, and the kill switch keeps a request target-only throughout.
+//! mtp-generation`, tasks 2.4 and 2.5). The step path runs on the real Qwen
+//! Component fixture over Reference CPU. Each test checks the observable
+//! outcome of the controller: tokens equal the generation loop's, draft lengths
+//! follow the ladder within the bound, low acceptance turns a request
+//! target-only for its remaining steps, the kill switch keeps a request
+//! target-only throughout, cancellation during verification leaves the
+//! committed KV unchanged for the next request, and draft histories are built
+//! per request.
 
 use super::super::production::*;
 use super::super::tests::*;
@@ -93,6 +96,26 @@ fn run_steps(
     settings: &SpeculationSettings,
     propose: &mut DraftProposer<'_>,
 ) -> StepGeneration {
+    run_steps_with_callbacks(
+        model,
+        tokens,
+        settings,
+        propose,
+        &mut |_| false,
+        &mut |_| ControlFlow::Continue(()),
+    )
+}
+
+/// Runs the step path under `settings` with `propose` and the cancellation and
+/// consumer callbacks the production loop passes, and returns the generation.
+fn run_steps_with_callbacks(
+    model: &mut ProductionLoadedModel,
+    tokens: &[TokenId],
+    settings: &SpeculationSettings,
+    propose: &mut DraftProposer<'_>,
+    should_cancel: &mut dyn FnMut(usize) -> bool,
+    on_token: &mut dyn FnMut(TokenId) -> ControlFlow<()>,
+) -> StepGeneration {
     model
         .generate_tokens_by_steps(
             tokens,
@@ -105,8 +128,8 @@ fn run_steps(
                 output: EosOutputPolicy::Exclude,
             },
             propose,
-            &mut |_| false,
-            &mut |_| ControlFlow::Continue(()),
+            should_cancel,
+            on_token,
         )
         .expect("speculative generation runs")
 }
@@ -249,4 +272,136 @@ fn kill_switch_leaves_speculation_on_when_unset_or_falsy() {
     assert!(speculation_for_request(&requested, None).enabled);
     assert!(speculation_for_request(&requested, Some("0")).enabled);
     assert!(speculation_for_request(&requested, Some("off")).enabled);
+}
+
+/// Cancellation on the production path is observed between verify steps
+/// (`should_cancel`, the deadline check) and while a verified batch is
+/// delivered (a consumer break); a verify pass itself is atomic, so the
+/// cancellation lands after its commit. Either way the cancelled session's
+/// committed KV leaves the next request unchanged: a fresh request over the
+/// same prompt generates the loop's tokens exactly, on the plain loop and on
+/// the speculative step path.
+#[test]
+fn cancellation_during_verification_leaves_the_committed_kv_unchanged() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &tokens, NEW_TOKENS);
+    assert_eq!(expected.len(), NEW_TOKENS, "reference stopped early");
+
+    // Cancelled between verify steps, once five tokens are delivered.
+    let mut right = correct_drafts(expected.clone(), tokens.len());
+    let mut propose = |history: &[TokenId], k: usize| right(history, k);
+    let cancelled = run_steps_with_callbacks(
+        &mut model,
+        &tokens,
+        &enabled(4),
+        &mut propose,
+        &mut |generated| generated >= 5,
+        &mut |_| ControlFlow::Continue(()),
+    );
+    assert_eq!(cancelled.finish_reason, FinishReason::Cancelled);
+    assert!(!cancelled.tokens.is_empty(), "no token was delivered");
+    assert!(
+        expected.starts_with(&cancelled.tokens),
+        "delivered tokens are the loop's prefix"
+    );
+    assert!(cancelled.tokens.len() < NEW_TOKENS, "the run stopped early");
+
+    // Cancelled while a verified batch is delivered: the consumer breaks on
+    // the third token, inside the first batch, whose remaining rows the
+    // verify pass already committed.
+    let mut right = correct_drafts(expected.clone(), tokens.len());
+    let mut propose = |history: &[TokenId], k: usize| right(history, k);
+    let mut seen = 0usize;
+    let broken = run_steps_with_callbacks(
+        &mut model,
+        &tokens,
+        &enabled(4),
+        &mut propose,
+        &mut |_| false,
+        &mut |_| {
+            seen += 1;
+            if seen == 3 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
+    assert_eq!(broken.finish_reason, FinishReason::Cancelled);
+    assert_eq!(
+        broken.tokens,
+        expected[..3],
+        "only the delivered tokens return"
+    );
+
+    // The next request over the same prompt generates the loop's tokens
+    // exactly, on the plain loop and on the speculative step path: the
+    // cancelled sessions left the committed KV unchanged.
+    assert_eq!(
+        baseline(&mut model, &tokens, NEW_TOKENS),
+        expected,
+        "the plain loop is unchanged after the cancellations"
+    );
+    let mut right = correct_drafts(expected.clone(), tokens.len());
+    let mut propose = |history: &[TokenId], k: usize| right(history, k);
+    let after = run_steps(&mut model, &tokens, &enabled(4), &mut propose);
+    assert_eq!(
+        after.tokens, expected,
+        "the speculative path is unchanged after the cancellations"
+    );
+}
+
+/// The draft history is built per request inside the production loop. After
+/// request A generated on the same model, every history proposed from for
+/// request B is B's prompt followed only by B's own emitted tokens: no draft
+/// input crosses requests.
+#[test]
+fn draft_histories_are_built_per_request() {
+    let mut model = loaded_model();
+    let tokens_a = prompt_tokens(&mut model, "abcdefgh");
+    let expected_a = baseline(&mut model, &tokens_a, NEW_TOKENS);
+    assert_eq!(expected_a.len(), NEW_TOKENS, "reference stopped early");
+
+    // Request A runs to completion, every draft accepted.
+    let mut right_a = correct_drafts(expected_a.clone(), tokens_a.len());
+    let mut propose_a = |history: &[TokenId], k: usize| right_a(history, k);
+    let run_a = run_steps(&mut model, &tokens_a, &enabled(4), &mut propose_a);
+    assert_eq!(run_a.tokens, expected_a);
+
+    // Request B, on a different prompt, records every history it is proposed
+    // from.
+    let tokens_b = prompt_tokens(&mut model, "zyxwvuts");
+    let expected_b = baseline(&mut model, &tokens_b, NEW_TOKENS);
+    assert_eq!(expected_b.len(), NEW_TOKENS, "reference stopped early");
+    let mut seen: Vec<Vec<TokenId>> = Vec::new();
+    let mut right_b = correct_drafts(expected_b.clone(), tokens_b.len());
+    let mut propose_b = |history: &[TokenId], k: usize| {
+        seen.push(history.to_vec());
+        right_b(history, k)
+    };
+    let run_b = run_steps(&mut model, &tokens_b, &enabled(4), &mut propose_b);
+    assert_eq!(run_b.tokens, expected_b);
+
+    assert!(!seen.is_empty(), "request B drafted no step");
+    for history in &seen {
+        assert!(
+            history.starts_with(&tokens_b),
+            "history {history:?} does not start with request B's prompt"
+        );
+        // The history is B's prompt plus only the tokens B emitted so far:
+        // nothing of request A's prompt or generation leaks into B's drafts.
+        let emitted = &history[tokens_b.len()..];
+        assert!(
+            expected_b.starts_with(emitted),
+            "history {history:?} carries tokens that are not request B's own"
+        );
+    }
+    // The first proposal sees the prompt and its first token only.
+    assert_eq!(
+        seen[0].len(),
+        tokens_b.len() + 1,
+        "first history: {:?}",
+        seen[0]
+    );
 }
