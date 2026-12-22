@@ -59,6 +59,7 @@ pub use magnetar_kernel::kernel_cache;
 pub use magnetar_kernel::kernel_compilation;
 pub use magnetar_kernel::kernel_dispatch;
 pub use magnetar_kernel::kernel_execution_plan;
+pub mod kernel_execution_config;
 pub mod kernel_generation_leases;
 pub use magnetar_kernel::kernel_measured_selection;
 pub use magnetar_kernel::kernel_preparation;

@@ -659,3 +659,128 @@ fn adapter_activation_on_the_tracked_instance_refuses_kv_computed_before_it() {
     );
     model.step_cancel(&mut session).expect("cancel");
 }
+
+/// A chunked (span) prefill continues through `take_pending_kv_state`, which
+/// re-verifies the model scope like `decode_kv_state` does: the pending KV a
+/// first span stored under one instance's scope is refused when the
+/// continuation runs under another instance's scope, and taken again when
+/// the opt-in returns to the first scope, which then finishes the prefill
+/// and yields the generation loop's tokens.
+#[test]
+fn span_prefill_continuation_refuses_a_pending_kv_from_another_model_scope() {
+    let mut model = loaded_model();
+    let first = model.model_instance_id().clone();
+    let second = second_serving_instance(&mut model);
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &full, 4);
+
+    model.set_model_bound_prefix_cache(Some(first.clone()));
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(full.clone()), 4)
+        .expect("a step session begins");
+    // Two spans: the first fixes the pass length, the second continues it.
+    let prompt_len = session.prompt_token_count();
+    let first_rows = prompt_len.div_ceil(2);
+    let rest = prompt_len - first_rows;
+    assert!(
+        model
+            .step_prefill_span(&mut session, first_rows)
+            .expect("the first span runs")
+            .is_none(),
+        "the prompt is still arriving after the first span"
+    );
+
+    // The continuation under the second instance's scope is refused at the
+    // take: the pending state carries the first instance's scope.
+    model.set_model_bound_prefix_cache(Some(second));
+    assert!(
+        matches!(
+            model.step_prefill_span(&mut session, rest),
+            Err(InferenceApiError::KvCacheUnavailable { reason })
+                if reason.contains("model scope")
+        ),
+        "a pending KV state from another model scope is refused at take_pending_kv_state"
+    );
+
+    // Back under the first scope the same pending state is taken, the
+    // prefill completes and the generation matches the loop's tokens.
+    model.set_model_bound_prefix_cache(Some(first));
+    let mut logits = model
+        .step_prefill_span(&mut session, rest)
+        .expect("the same scope continues its own prefill")
+        .expect("the last span returns the prompt's logits");
+    let mut produced = Vec::new();
+    for index in 0..4 {
+        let token = crate::first_native_runtime::session_steps::greedy_token_from_logits(&logits)
+            .expect("the logits pick a token");
+        produced.push(token);
+        model
+            .step_commit(&mut session, token)
+            .expect("the token commits");
+        if index + 1 < 4 {
+            logits = model.step_decode(&mut session).expect("decode");
+        }
+    }
+    model.step_finish(&mut session).expect("finish");
+    assert_eq!(
+        produced, expected,
+        "the same-scope continuation yields the loop's tokens"
+    );
+}
+
+/// The scenario task 3.1 named: an adapter activation between two prefill
+/// spans advances the serving generation, so the pending KV the first span
+/// stored is refused at the continuation's take. Cancelling the session
+/// still cleans the refused state up: discard does not re-check the scope.
+#[test]
+fn adapter_activation_between_prefill_spans_refuses_the_pending_kv() {
+    let mut model = loaded_model_with(ProductionLoadOptions {
+        warmup_tracking: true,
+    });
+    let instance = model.model_instance_id().clone();
+    model.set_model_bound_prefix_cache(Some(instance.clone()));
+    let before = model.model_bound_prefix_scope();
+    assert!(
+        before.as_deref().is_some_and(|scope| !scope.is_empty()),
+        "the tracked, serving instance has a non-empty scope"
+    );
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(full.clone()), 4)
+        .expect("a step session begins");
+    let prompt_len = session.prompt_token_count();
+    let first_rows = prompt_len.div_ceil(2);
+    let rest = prompt_len - first_rows;
+    assert!(
+        model
+            .step_prefill_span(&mut session, first_rows)
+            .expect("the first span runs")
+            .is_none(),
+        "the prompt is still arriving after the first span"
+    );
+
+    let adapter = AdapterSetId::from_adapters([AdapterArtifactId::new(
+        AdapterName::new("lora-a").expect("a valid adapter name"),
+        AdapterRevision::new("1").expect("a valid adapter revision"),
+        AdapterDigest::parse(format!("sha256:{}", "a".repeat(64))).expect("a valid digest"),
+    )]);
+    model
+        .runtime
+        .model_instances_mut()
+        .activate_adapters(&instance, adapter, "session:opaque", true)
+        .expect("the adapter set activates");
+    let after = model.model_bound_prefix_scope();
+    assert_ne!(before, after, "the activation advances the scope");
+
+    assert!(
+        matches!(
+            model.step_prefill_span(&mut session, rest),
+            Err(InferenceApiError::KvCacheUnavailable { reason })
+                if reason.contains("model scope")
+        ),
+        "the pending KV computed before the activation is refused at the take"
+    );
+    model
+        .step_cancel(&mut session)
+        .expect("cancel cleans the refused pending state up");
+}
