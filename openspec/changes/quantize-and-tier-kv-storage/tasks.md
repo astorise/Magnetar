@@ -43,7 +43,7 @@ Open, with reasons:
 - 3.1: the tiers are modelled in memory, so no real GPU, RAM or SSD transfer happens; measured prefetch is not implemented, and bounded transfers are a per-page bound only.
 - 4.x: requires real hardware, real checkpoints, licence/SBOM review and the campaigns; none is run here.
 
-Not done: the Qwen greedy-token equality after restore. The existing `export_session_state` / `import_session_state` path has no end-to-end greedy test to extend, and wiring the tier store to a live session was not feasible in this pass, so the restore is verified at the page-pool level only.
+Not done (note corrected 2026-12-21): ~~the Qwen greedy-token equality after restore — the existing `export_session_state` / `import_session_state` path has no end-to-end greedy test to extend~~. That claim is stale: greedy continuation after restore equals uninterrupted generation is tested end to end by `greedy_continuation_after_restore_equals_uninterrupted_generation` (`first_native_runtime/session_steps/state_transfer/tests.rs:260`, commit 1c489711) and its seeded stochastic counterpart (`:297`), plus `greedy_offload_then_restore_continues_like_uninterrupted_generation` and the seeded stochastic one (`session_steps/tests/offload_tests.rs:199` and `:237`). What remains open: wiring the tier store to a live session was not feasible in this pass, so the restore is verified at the page-pool and step-session level only — `offload_step_session` / `restore_step_session` (`session_steps/offload.rs`) and `plan_offload` / `apply_offload_plan` (`kv_offload_policy.rs`) have no caller outside their own modules and tests (grep, 2026-12-21).
 
 Status of the offload pass (3.1, still unticked):
 
