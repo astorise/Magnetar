@@ -14,7 +14,7 @@
 //! - the qualification profile ([`QualificationProfile`], in its existing
 //!   `name@version` [`QualificationProfile::stable_key`] form), its result
 //!   ([`KernelEvidenceStatus`], parsed with the manifest's own status
-//!   vocabulary via [`parse_evidence_status`]) and the oracle identity
+//!   vocabulary via `parse_evidence_status`) and the oracle identity
 //!   ([`CorrectnessOracleIdentity`]);
 //! - optionally a benchmark workload profile ([`BenchmarkProfile`]) and its
 //!   measurements ([`BenchmarkMetrics`]).
