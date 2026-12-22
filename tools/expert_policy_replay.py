@@ -27,8 +27,10 @@ Policies:
                only could keep a matrix an imminent prompt does not need, and beat it there.
   belady-decode the oracle of the decode lookups alone: its next use is the next decode lookup of the matrix, and a
                prompt's misses may be admitted (the prompt loads the matrix anyway) when a decode lookup
-               needs it sooner than the victim's. It is the bound on the decode hit rate that any policy
-               working from this sequence, a ranking or a seed included, has to respect.
+               needs it sooner than the victim's. It bounds the decode hit rate of policies that start from
+               an empty arena and work online from this sequence; a policy seeded from a ranking built on
+               the same trace (lru-profile) starts with residents it did not earn and can exceed it, so the
+               comparison against it is informative, not a validity gate.
 """
 import argparse
 import heapq
@@ -37,6 +39,8 @@ import re
 import struct
 import sys
 from collections import OrderedDict, defaultdict
+
+INF = 1 << 60  # the "no next use" sentinel returned by lookup_nexts
 
 
 def parse(path):
@@ -85,6 +89,36 @@ def episodes(groups):
             cur["prompt_lookups"] += len(lookups)
         cur["last"] = i
     return out
+
+
+def lookup_nexts(groups):
+    """The next use of each lookup's matrix, as (nexts, nexts_decode).
+
+    Lookups are flattened in group order: flat position i is the i-th lookup
+    line of the trace. nexts[i] is the flat position of the next lookup of the
+    same (class, (table, expert)) matrix after i, or INF when there is none.
+    nexts_decode[i] is the next use of the matrix as a decode lookup, whatever
+    kind of lookup asks now (a prompt lookup does not count as a use), or INF.
+    """
+    flat = []
+    is_decode = []
+    for decode, ahead, now, lookups in groups:
+        for (t, e, c, hit) in lookups:
+            flat.append((c, (t, e)))
+            is_decode.append(decode)
+    last = {}
+    nexts = [0] * len(flat)
+    for i in range(len(flat) - 1, -1, -1):
+        nexts[i] = last.get(flat[i], INF)
+        last[flat[i]] = i
+    # the next use of a matrix as a decode lookup, whatever kind of lookup asks now
+    last = {}
+    nexts_decode = [0] * len(flat)
+    for i in range(len(flat) - 1, -1, -1):
+        nexts_decode[i] = last.get(flat[i], INF)
+        if is_decode[i]:
+            last[flat[i]] = i
+    return nexts, nexts_decode
 
 
 def read_profile(path):
@@ -298,27 +332,11 @@ def main():
     print(f"{len(groups)} groups, {n_lookups} lookups, {len(arenas)} arena(s), {len(eps)} episode(s); "
           f"slots {arenas[0][0] if arenas else {}}", file=sys.stderr)
     popularity = defaultdict(int)
-    flat = []
-    is_decode = []
     for decode, ahead, now, lookups in groups:
         for (t, e, c, hit) in lookups:
-            flat.append((c, (t, e)))
-            is_decode.append(decode)
             if decode:
                 popularity[(t, e, c)] += 1
-    last = {}
-    nexts = [0] * len(flat)
-    INF = 1 << 60
-    for i in range(len(flat) - 1, -1, -1):
-        nexts[i] = last.get(flat[i], INF)
-        last[flat[i]] = i
-    # the next use of a matrix as a decode lookup, whatever kind of lookup asks now
-    last = {}
-    nexts_decode = [0] * len(flat)
-    for i in range(len(flat) - 1, -1, -1):
-        nexts_decode[i] = last.get(flat[i], INF)
-        if is_decode[i]:
-            last[flat[i]] = i
+    nexts, nexts_decode = lookup_nexts(groups)
     results = {}
     for policy in args.policies.split(","):
         results[policy] = replay(groups, arenas, policy, args.margin, args.decay, args.seed, popularity,
