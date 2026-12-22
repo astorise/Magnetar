@@ -2,6 +2,7 @@
 
 - [x] 1.1 Reconcile A01, A02, A03, A04, A07, A08 with the existing contracts linked in proposal.md and record the exact initial supported profile. Initial profile recorded in design.md ("Initial implemented profile").
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
+  - Note (2026-12-22, audit finding #432): the cross-format profile `q8_0-gguf-vs-hf-bf16-v1` and its `max_abs_logit_difference: 0.5` in `integration-tests/production-loading/src/tests_deepseek_v2_real_checkpoint.rs` are PROVISIONAL screening only, not a qualification threshold. The 0.5 is anchored to the single measurement of run 50766931858 (max |logit difference| 3.806e-1; tightened from a 1.0 placeholder, git 615c9902 then a5ecb76f); no owner decision A3-A6 ratified it, and a passing run ticks no task. Tasks 1.2 and 7.1-7.3 remain open, and the owner-decision A3 gates (identical greedy tokens over 128 new tokens and the pinned-perplexity delta) and the A08 downstream-quality and lifecycle gates remain open.
 - [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation. No WIT change: the harness only observes the existing streaming boundary.
 
 ## 2. A01 Real checkpoint performance harness

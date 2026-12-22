@@ -63,29 +63,31 @@ impl std::error::Error for KernelExecutionConfigError {}
 /// Loads the declared permissions into the deny-by-default
 /// [`KernelExecutionPolicy`]. Every entry must name a non-empty Provider,
 /// artifact format and publisher; the first invalid entry refuses the whole
-/// load, so a configuration never loads partially.
+/// load, so a configuration never loads partially. Each value is trimmed
+/// before the grant, so a declared `" cuda"` matches the `"cuda"` a
+/// preparation path asks about; a whitespace-only value is empty and is
+/// refused like an empty one.
 pub fn load_kernel_execution_policy(
     config: &KernelExecutionConfig,
 ) -> Result<KernelExecutionPolicy, KernelExecutionConfigError> {
     let mut policy = KernelExecutionPolicy::default();
     for permission in &config.permissions {
+        let provider = permission.provider.trim();
+        let artifact_format = permission.artifact_format.trim();
+        let publisher = permission.publisher.trim();
         for (field, value) in [
-            ("provider", permission.provider.as_str()),
-            ("artifact_format", permission.artifact_format.as_str()),
-            ("publisher", permission.publisher.as_str()),
+            ("provider", provider),
+            ("artifact_format", artifact_format),
+            ("publisher", publisher),
         ] {
-            if value.trim().is_empty() {
+            if value.is_empty() {
                 return Err(KernelExecutionConfigError::EmptyField {
                     permission: permission.clone(),
                     field,
                 });
             }
         }
-        policy = policy.grant(
-            permission.provider.clone(),
-            permission.artifact_format.clone(),
-            permission.publisher.clone(),
-        );
+        policy = policy.grant(provider, artifact_format, publisher);
     }
     Ok(policy)
 }

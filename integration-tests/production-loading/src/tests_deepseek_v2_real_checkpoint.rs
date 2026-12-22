@@ -27,8 +27,18 @@
 //! Runner evidence (run 50766931858, arc-gpu-magnetar): the reference
 //! generates [8913, 13, 185, 185, 40619, 317, 254, 6077] over the 8 steps
 //! and the candidate matches it token for token on CUDA (multi-Device) and
-//! cpu-native, max |logit difference| 3.806e-1 on both, within the 0.5
-//! profile.
+//! cpu-native, max |logit difference| 3.806e-1 on both, within the
+//! provisional 0.5 screening profile.
+//!
+//! Status of that profile: `q8_0-gguf-vs-hf-bf16-v1` and its 0.5
+//! `max_abs_logit_difference` are a PROVISIONAL screening tolerance, not a
+//! qualification threshold. The 0.5 was tightened from a 1.0 placeholder to
+//! sit just above the single measured 3.806e-1 of run 50766931858; no owner
+//! decision (A3-A6) ratified it, and a passing run ticks no task in
+//! `qualify-real-checkpoint-performance`. The owner-decision A3 gates
+//! (identical greedy tokens over 128 new tokens and the pinned-perplexity
+//! delta) and the A08 downstream-quality and lifecycle gates remain open;
+//! this 8-step token-identity comparison is screening evidence only.
 //!
 //! To run:
 //! 1. Download `DeepSeek-V2-Lite-Chat.Q8_0.gguf` from
@@ -90,6 +100,10 @@ fn corpus_path() -> PathBuf {
 /// this pinned pair on the GPU runner (run 50766931858): max |logit
 /// difference| 3.806e-1 on both CUDA and cpu-native with identical greedy
 /// tokens over the 8 steps; the tolerance keeps headroom over that.
+/// PROVISIONAL screening only, not a qualification threshold: the 0.5 is
+/// anchored to that single measurement (tightened from a 1.0 placeholder)
+/// and no owner decision A3-A6 ratified it; a passing run ticks no task.
+/// See this file's module doc for the open A3 and A08 gates.
 fn cross_format_profile() -> NumericalProfile {
     NumericalProfile {
         name: "q8_0-gguf-vs-hf-bf16-v1".into(),

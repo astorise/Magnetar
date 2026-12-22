@@ -77,3 +77,28 @@ fn one_invalid_entry_refuses_the_whole_load() {
         Err(KernelExecutionConfigError::EmptyField { .. })
     ));
 }
+
+#[test]
+fn declared_values_are_trimmed_before_the_grant() {
+    // Regression (audit finding #446 minor): the loader used to store the
+    // declared values untrimmed while only the emptiness check trimmed, so
+    // `" cuda"` was accepted and then never matched the exact triple a
+    // preparation path asks about. Values are now trimmed before the grant.
+    let config = config_with(&[permission(" cuda", "nvidia:cubin ", " kernel-publisher")]);
+    let policy = load_kernel_execution_policy(&config).unwrap();
+    assert!(policy.permits("cuda", "nvidia:cubin", "kernel-publisher"));
+    // The stored grant is the trimmed triple, not the declared spelling.
+    assert!(!policy.permits(" cuda", "nvidia:cubin ", " kernel-publisher"));
+    // A whitespace-only value is still refused as empty.
+    assert!(matches!(
+        load_kernel_execution_policy(&config_with(&[permission(
+            "cuda",
+            "  ",
+            "kernel-publisher"
+        )])),
+        Err(KernelExecutionConfigError::EmptyField {
+            field: "artifact_format",
+            ..
+        })
+    ));
+}

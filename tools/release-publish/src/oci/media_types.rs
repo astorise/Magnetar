@@ -19,7 +19,7 @@ pub const COMPONENT_MANIFEST_MEDIA_TYPE_V1: &str =
     "application/vnd.magnetar.component-manifest.v1+yaml";
 /// `+tar+gzip`, not `+tar+zstd`: every Kernel Exchange Bundle this
 /// workspace can actually produce or ingest is gzip-compressed --
-/// `extract_kernel_exchange_archive` (`magnetar-runtime`) implements
+/// `extract_kernel_exchange_archive` (`magnetar-kernel`) implements
 /// plain tar and tar.gz only, and zstd decompression is not wired into
 /// the ingestion path at all (MAG-09). A real Kernel Exchange Bundle
 /// (the `cpu_reference_matmul` fixture) was already published to GHCR
