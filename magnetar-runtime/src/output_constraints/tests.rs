@@ -836,3 +836,148 @@ fn an_enum_or_const_with_a_type_union_is_unsupported() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// The EBNF kind, wired through the shared `compile` entry (E10, 2.1).
+// ---------------------------------------------------------------------------
+
+fn compile_ebnf(text: &str) -> CompiledConstraint {
+    compile(&OutputGrammar::Ebnf(text.into()), &BUDGETS)
+        .unwrap_or_else(|error| panic!("{text:?} should compile: {error}"))
+}
+
+fn ebnf_error(text: &str, budgets: &ConstraintBudgets) -> OutputConstraintError {
+    compile(&OutputGrammar::Ebnf(text.into()), budgets)
+        .err()
+        .unwrap_or_else(|| panic!("{text:?} should be refused"))
+}
+
+#[test]
+fn ebnf_constructor_carries_the_default_budgets_and_no_vocabulary() {
+    let constraint = OutputConstraint::ebnf("s = \"a\" ;");
+    assert_eq!(
+        constraint.grammar,
+        OutputGrammar::Ebnf("s = \"a\" ;".into())
+    );
+    assert_eq!(constraint.budgets, ConstraintBudgets::default());
+    assert!(constraint.vocabulary.is_none());
+}
+
+#[test]
+fn ebnf_kind_compiles_through_the_shared_entry() {
+    let automaton = compile_ebnf("s = \"a\" \"b\" | \"c\" ;");
+    assert!(automaton.matches(b"ab"));
+    assert!(automaton.matches(b"c"));
+    assert!(!automaton.matches(b"a"));
+    assert!(!automaton.matches(b"abc"));
+}
+
+#[test]
+fn ebnf_tail_recursion_compiles_and_matches() {
+    let automaton = compile_ebnf("s = \"x\" s | \"y\" ;");
+    assert!(automaton.matches(b"y"));
+    assert!(automaton.matches(b"xy"));
+    assert!(automaton.matches(b"xxy"));
+    assert!(!automaton.matches(b"x"));
+}
+
+#[test]
+fn ebnf_kind_serves_the_runtime_semantics_of_the_equivalent_regex() {
+    // `s = "a" "b" ;` over the small vocabulary must traverse the same
+    // allowed-token states as the regex "ab" does in
+    // `masks_follow_the_state_and_allow_eos_only_when_accepting`.
+    let vocabulary = small_vocabulary();
+    let mut runtime = ConstraintRuntime::new(
+        Arc::new(compile_ebnf("s = \"a\" \"b\" ;")),
+        Arc::clone(&vocabulary),
+        &[4],
+        8,
+    )
+    .expect("runtime");
+    assert_eq!(allowed_tokens(&mut runtime, 5), vec![0, 2]);
+    assert_eq!(runtime.advance(0), Ok(ConstraintStep::Continue));
+    assert_eq!(allowed_tokens(&mut runtime, 5), vec![1]);
+    assert_eq!(runtime.advance(1), Ok(ConstraintStep::Continue));
+    assert!(runtime.is_accepting());
+    assert_eq!(allowed_tokens(&mut runtime, 5), vec![4]);
+    assert_eq!(runtime.advance(4), Ok(ConstraintStep::Finished));
+}
+
+#[test]
+fn ebnf_eos_committed_before_acceptance_is_refused() {
+    let mut runtime = ConstraintRuntime::new(
+        Arc::new(compile_ebnf("s = \"a\" \"b\" ;")),
+        small_vocabulary(),
+        &[4],
+        8,
+    )
+    .expect("runtime");
+    assert_eq!(
+        runtime.advance(4),
+        Err(OutputConstraintError::EosNotAccepting {
+            state: runtime.state()
+        })
+    );
+}
+
+#[test]
+fn ebnf_left_recursion_is_refused_by_name() {
+    assert_eq!(
+        ebnf_error("s = s \"a\" | \"b\" ;", &BUDGETS),
+        OutputConstraintError::Unsupported {
+            feature: "left recursion in rule `s`".into()
+        }
+    );
+}
+
+#[test]
+fn ebnf_non_tail_recursion_is_refused_by_name() {
+    assert_eq!(
+        ebnf_error("s = \"(\" s \")\" | \"x\" ;", &BUDGETS),
+        OutputConstraintError::Unsupported {
+            feature: "non-tail recursion: rule `s` refers to rule `s` inside a cycle".into()
+        }
+    );
+}
+
+#[test]
+fn ebnf_undefined_rule_is_refused_by_name() {
+    assert_eq!(
+        ebnf_error("s = \"a\" t ;", &BUDGETS),
+        OutputConstraintError::InvalidGrammar {
+            reason: "rule `t` is referenced but never defined".into()
+        }
+    );
+}
+
+#[test]
+fn ebnf_source_byte_budget_is_enforced_through_the_shared_entry() {
+    let budgets = ConstraintBudgets {
+        max_source_bytes: 8,
+        ..BUDGETS
+    };
+    assert_eq!(
+        ebnf_error("s = \"a\" \"b\" ;", &budgets),
+        OutputConstraintError::BudgetExceeded {
+            budget: "source bytes",
+            limit: 8
+        }
+    );
+}
+
+#[test]
+fn ebnf_default_rule_budget_is_enforced_through_the_shared_entry() {
+    // 66 distinct rule names exceed the default GrammarBudgets::max_rules
+    // (64), which the wired entry applies.
+    let mut text = String::from("s = r0 ;\n");
+    for index in 0..65 {
+        text.push_str(&format!("r{index} = \"a\" ;\n"));
+    }
+    assert_eq!(
+        ebnf_error(&text, &BUDGETS),
+        OutputConstraintError::BudgetExceeded {
+            budget: "grammar rules",
+            limit: 64
+        }
+    );
+}
