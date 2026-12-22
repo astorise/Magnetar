@@ -15,7 +15,13 @@ openspec/changes/build-expert-rankings-from-routing-traces), and emits:
     little-endian uint32 (version 1, layers, experts_per_layer, slots, observed
     pair count), then the observed pairs as two little-endian uint16 each,
     hottest first, then a complete layers*experts i32 inverse rank table
-    (-1 for an unobserved pair, the pair's zero-based rank otherwise);
+    (-1 for an unobserved pair, the pair's zero-based rank otherwise). The
+    header `slots` field (offset 16) is DERIVED as layers*experts_per_layer:
+    all three measured Strata STRP files carry slots == pairs ==
+    layers*experts and no current consumer reads offset 16
+    (replay.read_profile discards it, expert_priors.rs parse ignores it), so
+    its semantics are unverified and no arena scalar is put there (the real
+    trace's per-class arena S values are per-class, not one scalar);
   - a JSON provenance sidecar (schema magnetar:expert-ranking-provenance@1)
     carrying the builder identity, the exact weights, the full manifest
     identity, the SHA-256 of the manifest and of every trace, the shape, the
@@ -43,8 +49,7 @@ remain open, tasks 2.1/2.2):
       "component_digest": "<nonempty string>",
       "model_revision": "<nonempty string>",
       "layers": <positive integer <= 65536>,
-      "experts_per_layer": <positive integer <= 65536>,
-      "slots": <positive integer>
+      "experts_per_layer": <positive integer <= 65536>
     },
     "template": "<string, empty allowed>",
     "questions": [
@@ -55,12 +60,19 @@ remain open, tasks 2.1/2.2):
   }
 
 The shape lives in `checkpoint` because the STRP header needs it and a
-looked-up (layer, expert) outside it is refused. Unknown fields, unknown
-schemas, booleans where integers are expected and malformed shapes are
-refused, so the manifest identity cannot be silently misread.
+looked-up (layer, expert) outside it is refused; it is only `layers` and
+`experts_per_layer` (their product must fit the uint32 header field). There
+is deliberately no arena `slots` field: the real trace's arena sizes are
+per-class S values, not one scalar, and the STRP header's offset-16 field is
+derived as layers*experts_per_layer (see above). Unknown fields (a `slots`
+field included), unknown schemas, booleans where integers are expected and
+malformed shapes are refused, so the manifest identity cannot be silently
+misread.
 
 Every output is serialized in memory before anything is written; output and
-sidecar paths that alias any input (a trace or the manifest) are refused.
+sidecar paths that alias any input (a trace or the manifest) — by normalized
+real path, symlink or hardlink (os.path.samefile on existing files) — or that
+alias each other are refused before either file is opened.
 """
 import argparse
 import hashlib
@@ -120,18 +132,20 @@ def load_manifest(path):
                          f"(expected {MANIFEST_SCHEMA!r})")
     checkpoint = doc["checkpoint"]
     _require_object(checkpoint, "checkpoint",
-                    ["component_digest", "model_revision", "layers", "experts_per_layer", "slots"])
+                    ["component_digest", "model_revision", "layers", "experts_per_layer"])
     _require_nonempty_string(checkpoint["component_digest"], "checkpoint.component_digest")
     _require_nonempty_string(checkpoint["model_revision"], "checkpoint.model_revision")
-    for field in ("layers", "experts_per_layer", "slots"):
+    for field in ("layers", "experts_per_layer"):
         value = checkpoint[field]
         if not _is_int(value) or value <= 0:
             raise BuildError(f"checkpoint.{field} must be a positive integer")
-        if field in ("layers", "experts_per_layer") and value > MAX_PAIR_HALF:
+        if value > MAX_PAIR_HALF:
             raise BuildError(f"checkpoint.{field} must be at most {MAX_PAIR_HALF} "
                              f"(the uint16 half of an STRP pair)")
-        if value > MAX_U32:
-            raise BuildError(f"checkpoint.{field} must fit a uint32 (the STRP header)")
+    product = checkpoint["layers"] * checkpoint["experts_per_layer"]
+    if product > MAX_U32:
+        raise BuildError(f"checkpoint.layers * checkpoint.experts_per_layer = {product} "
+                         f"exceeds the uint32 STRP header field (max {MAX_U32})")
     if not isinstance(doc["template"], str):
         raise BuildError("template must be a string (empty allowed)")
     questions = doc["questions"]
@@ -209,8 +223,19 @@ def rank_pairs(counts, prompt_weight):
 
 
 def emit_strp(shape, ranked):
-    """The STRP v1 bytes: header, observed pairs hottest first, inverse rank table."""
-    layers, experts, slots = shape["layers"], shape["experts_per_layer"], shape["slots"]
+    """The STRP v1 bytes: header, observed pairs hottest first, inverse rank table.
+
+    The header `slots` field (offset 16) is derived as layers*experts_per_layer:
+    all three measured Strata files carry slots == pairs == layers*experts and
+    no current consumer reads offset 16, so no independent arena scalar is
+    emitted there. The product is checked against the uint32 header field
+    before any allocation or packing.
+    """
+    layers, experts = shape["layers"], shape["experts_per_layer"]
+    slots = layers * experts
+    if slots > MAX_U32:
+        raise BuildError(f"layers * experts_per_layer = {slots} exceeds the uint32 "
+                         f"STRP header field (max {MAX_U32})")
     parts = [struct.pack("<4s5I", b"STRP", 1, layers, experts, slots, len(ranked))]
     for layer, expert, _, _, _ in ranked:
         parts.append(struct.pack("<HH", layer, expert))
@@ -230,6 +255,7 @@ def build_sidecar(manifest, manifest_raw, manifest_path, trace_paths, shape,
             traces.append({"path": path, "sha256": hashlib.sha256(f.read()).hexdigest()})
     manifest_digest = hashlib.sha256(manifest_raw).hexdigest()
     trace_digests = " ".join(entry["sha256"] for entry in traces)
+    layers, experts = shape["layers"], shape["experts_per_layer"]
     source = (f"{BUILDER_NAME} {BUILDER_VERSION}, prompts manifest {MANIFEST_SCHEMA} "
               f"sha256 {manifest_digest}, traces sha256 {trace_digests}; display-only "
               f"provenance, representative only for the declared manifest")
@@ -241,9 +267,18 @@ def build_sidecar(manifest, manifest_raw, manifest_path, trace_paths, shape,
         "manifest_path": manifest_path,
         "manifest_sha256": manifest_digest,
         "traces": traces,
-        "shape": dict(shape),
-        "pairs": {"observed": len(ranked),
-                  "total": shape["layers"] * shape["experts_per_layer"]},
+        "shape": {"layers": layers, "experts_per_layer": experts},
+        "strp_slots": layers * experts,
+        "strp_slots_semantics": (
+            "the STRP header slots field (offset 16) is derived as "
+            "layers*experts_per_layer because all three measured Strata STRP files "
+            "carry header slots == pairs == layers*experts (48x512 -> 24576, "
+            "48x256 -> 12288, 40x256 -> 10240) with file size 24 + 4*pairs + "
+            "4*slots; the field's semantics are unverified and no current consumer "
+            "reads offset 16 (expert_policy_replay.read_profile discards it, "
+            "Magnetar-component-Qwen expert_priors.rs parse ignores it), so no "
+            "per-class arena scalar from the trace is emitted there"),
+        "pairs": {"observed": len(ranked), "total": layers * experts},
         "tie_break": TIE_BREAK,
         "ranking": [
             {"rank": rank, "layer": layer, "expert": expert,
@@ -257,8 +292,33 @@ def build_sidecar(manifest, manifest_raw, manifest_path, trace_paths, shape,
     return (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 
-def _abspath(path):
-    return os.path.normcase(os.path.abspath(path))
+def _realpath(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _aliases(first, second):
+    """True when two paths name the same file, symlinks and hardlinks included.
+
+    Existing files are compared by identity with os.path.samefile; when either
+    side does not exist yet (FileNotFoundError) the normalized real paths are
+    compared instead, which still catches a symlinked parent directory. Any
+    other OSError propagates so the caller fails closed.
+    """
+    try:
+        return os.path.samefile(first, second)
+    except FileNotFoundError:
+        return _realpath(first) == _realpath(second)
+
+
+def check_output_paths(output, sidecar, inputs):
+    """Refuses output/sidecar paths aliasing an input or each other, before any write."""
+    for label, path in (("--output", output), ("--sidecar", sidecar)):
+        for input_path in inputs:
+            if _aliases(path, input_path):
+                raise BuildError(f"{label} {path!r} aliases an input file "
+                                 f"({input_path!r}); refusing to overwrite it")
+    if _aliases(output, sidecar):
+        raise BuildError("--output and --sidecar name the same file")
 
 
 def main(argv=None):
@@ -280,19 +340,14 @@ def main(argv=None):
         prompt_weight = parse_prompt_weight(args.prompt_weight)
         manifest, manifest_raw = load_manifest(args.manifest)
         shape = {field: manifest["checkpoint"][field]
-                 for field in ("layers", "experts_per_layer", "slots")}
+                 for field in ("layers", "experts_per_layer")}
         counts = count_lookups(args.traces, shape)
         ranked = rank_pairs(counts, prompt_weight)
         # Everything is serialized before anything is written.
         strp_bytes = emit_strp(shape, ranked)
         sidecar_bytes = build_sidecar(manifest, manifest_raw, args.manifest, args.traces,
                                       shape, prompt_weight, ranked, args.output)
-        inputs = {_abspath(path) for path in args.traces} | {_abspath(args.manifest)}
-        for label, path in (("--output", args.output), ("--sidecar", sidecar_path)):
-            if _abspath(path) in inputs:
-                raise BuildError(f"{label} {path!r} aliases an input file; refusing to overwrite it")
-        if _abspath(args.output) == _abspath(sidecar_path):
-            raise BuildError("--output and --sidecar name the same file")
+        check_output_paths(args.output, sidecar_path, list(args.traces) + [args.manifest])
         with open(args.output, "wb") as f:
             f.write(strp_bytes)
         with open(sidecar_path, "wb") as f:
@@ -302,6 +357,10 @@ def main(argv=None):
         return 1
     except OSError as error:
         print(f"build_expert_ranking: {error}", file=sys.stderr)
+        return 1
+    except (MemoryError, struct.error) as error:
+        print(f"build_expert_ranking: cannot emit the STRP for this shape: {error}",
+              file=sys.stderr)
         return 1
     print(f"wrote {args.output} ({len(ranked)} observed pairs of "
           f"{shape['layers'] * shape['experts_per_layer']}) and {sidecar_path}",

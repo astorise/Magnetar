@@ -23,7 +23,7 @@ import expert_policy_replay as replay  # noqa: E402
 
 REPLAY = os.path.join(TOOLS_DIR, "expert_policy_replay.py")
 
-SHAPE = {"layers": 2, "experts_per_layer": 4, "slots": 8}
+SHAPE = {"layers": 2, "experts_per_layer": 4}
 
 
 def manifest_doc(**overrides):
@@ -34,7 +34,6 @@ def manifest_doc(**overrides):
             "model_revision": "rev-1",
             "layers": SHAPE["layers"],
             "experts_per_layer": SHAPE["experts_per_layer"],
-            "slots": SHAPE["slots"],
         },
         "template": "chat-template",
         "questions": [{"id": "q1", "text": "What is 2+2?", "length_tokens": 5}],
@@ -313,8 +312,9 @@ class RoundTripTest(BuilderCase):
         trace = self.trace(TRACE_A)
         strp, _, _, _ = self.build([trace], weight="1")
         magic, version, layers, experts, slots, n = struct.unpack_from("<4s5I", strp, 0)
-        self.assertEqual((magic, version, layers, experts, slots, n),
-                         (b"STRP", 1, 2, 4, 8, 4))
+        # the header slots field is DERIVED as layers*experts_per_layer
+        self.assertEqual((magic, version, layers, experts, n), (b"STRP", 1, 2, 4, 4))
+        self.assertEqual(slots, layers * experts)
         table_at = 24 + 4 * n
         self.assertEqual(len(strp), table_at + 4 * layers * experts)
         observed = {(0, 0): 0, (1, 1): 1, (0, 1): 2, (1, 0): 3}
@@ -345,6 +345,13 @@ class SidecarTest(BuilderCase):
         self.assertEqual(provenance["schema"], "magnetar:expert-ranking-provenance@1")
         self.assertEqual(provenance["manifest"]["checkpoint"]["component_digest"],
                          "sha256:component-digest")
+        # the sidecar shape carries no arena slots; the derived header value and
+        # its unverified semantics are recorded explicitly
+        self.assertEqual(provenance["shape"], {"layers": 2, "experts_per_layer": 4})
+        self.assertEqual(provenance["strp_slots"], 8)
+        self.assertIn("unverified", provenance["strp_slots_semantics"])
+        self.assertIn("offset 16", provenance["strp_slots_semantics"])
+        self.assertTrue(provenance["strp"])
         # deterministic serialization: sorted keys, indent, trailing newline
         raw = read_bytes(side)
         self.assertTrue(raw.endswith(b"\n"))
@@ -394,7 +401,6 @@ class ManifestValidationTest(BuilderCase):
             lambda d: d["checkpoint"].update(layers=0),
             lambda d: d["checkpoint"].update(layers=70000),
             lambda d: d["checkpoint"].update(experts_per_layer=-1),
-            lambda d: d["checkpoint"].update(slots=0),
             lambda d: d["checkpoint"].update(component_digest=""),
             lambda d: d.update(template=5),
             lambda d: d.update(questions=[]),
@@ -413,6 +419,104 @@ class ManifestValidationTest(BuilderCase):
         loaded, _ = builder.load_manifest(path)
         self.assertEqual(loaded["template"], "")
         self.assertEqual(loaded["questions"][0]["length_tokens"], 0)
+
+
+class FilesystemAliasTest(BuilderCase):
+    """Correction A regressions: symlink/hardlink aliases refused before any write."""
+
+    def test_symlink_output_to_a_trace_is_refused_and_the_trace_is_unchanged(self):
+        trace = self.trace(TRACE_A)
+        link = os.path.join(self.dir, "link.strp")
+        try:
+            os.symlink(trace, link)
+        except OSError as error:
+            self.skipTest(f"this platform cannot create symlinks: {error}")
+        before = read_bytes(trace)
+        code, err = self.run_builder([trace, "--manifest", self.manifest(),
+                                      "--output", link, "--prompt-weight", "1"])
+        self.assertEqual(code, 1)
+        self.assertIn("aliases an input", err)
+        self.assertEqual(read_bytes(trace), before)
+
+    def test_hardlink_output_to_a_trace_is_refused_and_the_trace_is_unchanged(self):
+        trace = self.trace(TRACE_A)
+        link = os.path.join(self.dir, "hard.strp")
+        try:
+            os.link(trace, link)
+        except OSError as error:
+            self.skipTest(f"this platform cannot create hardlinks: {error}")
+        before = read_bytes(trace)
+        code, err = self.run_builder([trace, "--manifest", self.manifest(),
+                                      "--output", link, "--prompt-weight", "1"])
+        self.assertEqual(code, 1)
+        self.assertIn("aliases an input", err)
+        self.assertEqual(read_bytes(trace), before)
+
+    def test_hardlinked_output_and_sidecar_on_one_inode_are_refused_before_either_changes(self):
+        trace = self.trace(TRACE_A)
+        shared = write_file(self.dir, "shared.bin", b"original-shared-bytes")
+        out = os.path.join(self.dir, "out.strp")
+        side = os.path.join(self.dir, "side.json")
+        try:
+            os.link(shared, out)
+            os.link(shared, side)
+        except OSError as error:
+            self.skipTest(f"this platform cannot create hardlinks: {error}")
+        code, err = self.run_builder([trace, "--manifest", self.manifest(),
+                                      "--output", out, "--sidecar", side,
+                                      "--prompt-weight", "1"])
+        self.assertEqual(code, 1)
+        self.assertIn("name the same file", err)
+        # refused before either output was opened: the shared inode is untouched
+        self.assertEqual(read_bytes(shared), b"original-shared-bytes")
+        self.assertEqual(read_bytes(out), b"original-shared-bytes")
+        self.assertEqual(read_bytes(side), b"original-shared-bytes")
+
+
+class StrpHeaderSlotsTest(BuilderCase):
+    """Correction B regressions: the header slots field is derived, not manifest metadata."""
+
+    def test_manifest_without_slots_is_accepted_and_header_slots_is_derived(self):
+        # shape 3x5: any former independent slots value would differ from 15
+        doc = manifest_doc()
+        doc["checkpoint"]["layers"] = 3
+        doc["checkpoint"]["experts_per_layer"] = 5
+        trace = self.trace(TRACE_A)
+        strp, provenance, _, _ = self.build([trace], weight="1", doc=doc)
+        magic, version, layers, experts, slots, n = struct.unpack_from("<4s5I", strp, 0)
+        self.assertEqual((magic, version), (b"STRP", 1))
+        self.assertEqual((layers, experts), (3, 5))
+        self.assertEqual(slots, 15)  # derived layers*experts at header offset 16
+        self.assertEqual(slots, layers * experts)
+        self.assertEqual(provenance["strp_slots"], 15)
+        self.assertNotIn("slots", provenance["shape"])
+        self.assertNotIn("slots", provenance["manifest"]["checkpoint"])
+
+    def test_checkpoint_slots_is_refused_as_an_unknown_field(self):
+        doc = manifest_doc()
+        doc["checkpoint"]["slots"] = 8
+        path = self.manifest(doc)
+        with self.assertRaises(builder.BuildError) as raised:
+            builder.load_manifest(path)
+        self.assertIn("unknown field", str(raised.exception))
+        self.assertIn("slots", str(raised.exception))
+
+    def test_layers_times_experts_above_uint32_is_refused_before_allocation(self):
+        doc = manifest_doc()
+        doc["checkpoint"]["layers"] = 65536
+        doc["checkpoint"]["experts_per_layer"] = 65536
+        path = self.manifest(doc)
+        with self.assertRaises(builder.BuildError) as raised:
+            builder.load_manifest(path)
+        self.assertIn("exceeds the uint32", str(raised.exception))
+        # through the CLI: a clean failure and no output file created
+        trace = self.trace(TRACE_A)
+        out = os.path.join(self.dir, "overflow.strp")
+        code, err = self.run_builder([trace, "--manifest", path, "--output", out,
+                                      "--prompt-weight", "1"])
+        self.assertEqual(code, 1)
+        self.assertIn("exceeds the uint32", err)
+        self.assertFalse(os.path.exists(out))
 
 
 class WeightValidationTest(unittest.TestCase):
