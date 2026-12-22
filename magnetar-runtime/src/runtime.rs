@@ -122,6 +122,14 @@ pub struct RuntimeConfig {
     /// early prefill refusal (`govern-provider-tuning-and-host-memory`).
     /// The default changes no value.
     pub tuning: crate::tuning_policy::TuningPolicy,
+    /// Kernel execution permissions (`define-kernel-artifact-sources`, task
+    /// 2.2, owner decision F9): the (Provider, artifact format, publisher)
+    /// triples the deployment grants, loaded into the deny-by-default
+    /// `KernelExecutionPolicy` by
+    /// [`crate::kernel_execution_config::load_kernel_execution_policy`].
+    /// Empty by default: the loaded policy permits nothing, so no behavior
+    /// changes.
+    pub kernel_execution: crate::kernel_execution_config::KernelExecutionConfig,
     /// Maximum session observations retained before the oldest are evicted.
     ///
     /// Zero retains nothing. Every eviction is counted by
@@ -136,6 +144,7 @@ impl Default for RuntimeConfig {
             resolution_policy: BuiltInResolutionPolicy::default(),
             memory: MemoryManagerConfig::default(),
             tuning: crate::tuning_policy::TuningPolicy::default(),
+            kernel_execution: crate::kernel_execution_config::KernelExecutionConfig::default(),
             session_observation_capacity: DEFAULT_SESSION_OBSERVATION_CAPACITY,
         }
     }
