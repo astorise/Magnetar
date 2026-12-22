@@ -1328,16 +1328,33 @@ fn expert_shaped_config(layers: u32, experts: u32) -> ModelArchitectureConfig {
     config
 }
 
-/// `serve-expert-popularity-from-components` 3.2: the Runtime asks the Qwen
-/// Component for its ranking once per configuration, checks it, and keeps
-/// what it served; a Component compiled against an earlier contract is never
-/// asked.
+/// `serve-expert-popularity-from-components` 3.2, request/validate leg: the
+/// Runtime asks the Qwen Component for its ranking with `model-config`
+/// bound and checks what it served; for a Component compiled against an
+/// earlier contract the call returns `NotServed`, which does not prove the
+/// export was not invoked (PR #458 review: the wording alternative, not a
+/// call counter). This registers the checked-in 1.20.0 fixture
+/// (`QWEN_REAL_COMPONENT_BYTES`, task 2.4's rebuild) directly, so it runs in
+/// every quality job with no environment variable and no silent skip: it
+/// fails loudly -- at registration, at the call, or at the outcome match --
+/// if the fixture cannot register or serve the rankings. It does not prove
+/// the once-per-Model-Instance invocation or the lifetime retention of the
+/// kept ranking; those clauses stay open in task 3.5.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
-    let Some((digest, _turn)) = register_qwen_1_20_component() else {
-        return;
-    };
+    // The tests that use the Qwen Component built for 1.20.0 share one
+    // registered Component and take turns (`qwen_1_20_test_lock`); the
+    // checked-in fixture is that Component as of task 2.4.
+    let _turn = qwen_1_20_test_lock();
+    let digest = register_inference_component_artifact(
+        QWEN_REAL_COMPONENT_BYTES.to_vec(),
+        QWEN_REAL_COMPONENT_MANIFEST_BYTES.to_vec(),
+        &ComponentTrustStore::default()
+            .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value),
+    )
+    .expect("the checked-in Qwen 1.20.0 fixture must register")
+    .digest;
     // The three checkpoints Strata ranked, with their pair counts.
     for (layers, experts, pairs) in [
         (48u32, 512u32, 24_576usize),
@@ -1358,15 +1375,15 @@ fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
             (layers, experts)
         );
         assert!(ranking.source().contains("Strata"), "{}", ranking.source());
-        eprintln!(
-            "PROBE ranking {layers}x{experts}: {} pairs, first {:?}, source {:?}",
-            ranking.len(),
-            ranking.pairs().next(),
-            ranking.source()
-        );
         // Every pair is in range and appears once, as the validator checked.
         let distinct: BTreeSet<_> = ranking.pairs().collect();
         assert_eq!(distinct.len(), pairs);
+        assert!(
+            distinct
+                .iter()
+                .all(|&(layer, expert)| layer < layers && expert < experts),
+            "{layers}x{experts}: a served pair is out of range"
+        );
     }
     // A shape the Component has no ranking for: not served, not an error.
     assert_eq!(
@@ -1375,7 +1392,8 @@ fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
         ExpertRankingOutcome::NotServed
     );
 
-    // A Component compiled against an earlier contract is not asked.
+    // A Component compiled against an earlier contract returns NotServed;
+    // this does not prove the export was not invoked (PR #458 review).
     let bytes = include_bytes!("../../../fixtures/components/llama-real.component.wasm");
     let legacy = ComponentDigest::sha256(bytes);
     let manifest = include_str!(
