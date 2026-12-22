@@ -1978,8 +1978,10 @@ fn qwen_fixture_regex_constraint_emits_only_grammar_tokens_and_finishes_on_eos()
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
-fn qwen_fixture_json_schema_constraint_keeps_every_emitted_token_on_the_grammar() {
-    let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#;
+fn qwen_fixture_json_schema_constraint_finishes_on_eos_with_a_valid_document() {
+    // Deliberately bounded: a free integer can hit MaxNewTokens; the next test keeps that prefix case.
+    let schema =
+        r#"{"type":"object","properties":{"n":{"type":"integer","const":7}},"required":["n"]}"#;
     let automaton = crate::output_constraints::compile(
         &crate::output_constraints::OutputGrammar::JsonSchema(schema.into()),
         &crate::output_constraints::ConstraintBudgets::default(),
