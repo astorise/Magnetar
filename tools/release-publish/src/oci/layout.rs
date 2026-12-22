@@ -78,6 +78,45 @@ pub fn write_oci_layout(
     Ok(())
 }
 
+/// Whether `root` already holds an OCI Image Layout (an `index.json`, an
+/// `oci-layout` marker, or any blob under `blobs/sha256`). An empty
+/// pre-created directory does not count.
+fn layout_already_present(root: &Path) -> bool {
+    if root.join("index.json").exists() || root.join("oci-layout").exists() {
+        return true;
+    }
+    root.join("blobs")
+        .join("sha256")
+        .read_dir()
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
+/// Additive no-overwrite variant of [`write_oci_layout`] (added for
+/// `publish-accelerator-packages` task 1.1's local slice): refuses to
+/// write into a destination that already holds an OCI layout, so a
+/// corrected artifact or evidence document can never silently replace
+/// what a previous run wrote -- per the change's "new digest on
+/// correction" rule, a correction goes to a fresh destination under its
+/// own new digest.
+///
+/// [`write_oci_layout`] itself is deliberately **unchanged**: this guard
+/// is opt-in, and no existing caller's behavior is altered.
+pub fn write_oci_layout_no_overwrite(
+    root: &Path,
+    built: &BuiltArtifactManifest,
+    layer_blobs: &[&[u8]],
+    tag: &str,
+) -> Result<(), ReleasePublishError> {
+    if layout_already_present(root) {
+        return Err(ReleasePublishError::Metadata(format!(
+            "refusing to write an OCI layout into '{}': a layout already exists there -- per the no-overwrite rule, a correction must be written to a fresh destination under its own new digest",
+            root.display()
+        )));
+    }
+    write_oci_layout(root, built, layer_blobs, tag)
+}
+
 /// Reads every blob back from `root` and recomputes its digest, failing if
 /// any recomputed digest disagrees with the filename it was stored under
 /// -- the local equivalent of a registry push/pull round-trip, without a
@@ -202,5 +241,77 @@ mod tests {
         // silently written under the wrong layer's declared digest.
         let result = write_oci_layout(&root, &built, &[manifest_bytes, layer_bytes], "latest");
         assert!(matches!(result, Err(ReleasePublishError::Metadata(_))));
+    }
+
+    #[test]
+    fn no_overwrite_guard_refuses_an_existing_destination_without_touching_it() {
+        let layer_bytes: &[u8] = b"fake wasm component bytes";
+        let manifest_bytes: &[u8] = b"component: {}\n";
+        let built = build_artifact_manifest(
+            ArtifactKind::ComponentArtifact,
+            layer_bytes,
+            "demo",
+            Some(manifest_bytes),
+        )
+        .unwrap();
+        let root = TempDir::new("oci-layout-no-overwrite-refused");
+        write_oci_layout(&root, &built, &[layer_bytes, manifest_bytes], "latest").unwrap();
+        let index_before = fs::read(root.join("index.json")).unwrap();
+
+        // A second write through the guard must fail closed...
+        let result =
+            write_oci_layout_no_overwrite(&root, &built, &[layer_bytes, manifest_bytes], "v2");
+        assert!(matches!(result, Err(ReleasePublishError::Metadata(_))));
+
+        // ...and the existing layout must be byte-for-byte untouched.
+        let index_after = fs::read(root.join("index.json")).unwrap();
+        assert_eq!(index_before, index_after);
+        verify_oci_layout(&root).unwrap();
+    }
+
+    #[test]
+    fn no_overwrite_guard_accepts_a_fresh_destination() {
+        let layer_bytes: &[u8] = b"fake wasm component bytes";
+        let manifest_bytes: &[u8] = b"component: {}\n";
+        let built = build_artifact_manifest(
+            ArtifactKind::ComponentArtifact,
+            layer_bytes,
+            "demo",
+            Some(manifest_bytes),
+        )
+        .unwrap();
+        // TempDir pre-creates an empty directory: that must not count as
+        // an existing layout.
+        let root = TempDir::new("oci-layout-no-overwrite-fresh");
+
+        write_oci_layout_no_overwrite(&root, &built, &[layer_bytes, manifest_bytes], "latest")
+            .unwrap();
+
+        verify_oci_layout(&root).unwrap();
+    }
+
+    #[test]
+    fn plain_write_oci_layout_behavior_is_unchanged_by_the_additive_guard() {
+        // Documents that the pre-existing function still behaves exactly as
+        // before (it overwrites): the no-overwrite rule is opt-in through
+        // write_oci_layout_no_overwrite, not a silent change to every
+        // existing caller.
+        let layer_bytes: &[u8] = b"fake wasm component bytes";
+        let manifest_bytes: &[u8] = b"component: {}\n";
+        let built = build_artifact_manifest(
+            ArtifactKind::ComponentArtifact,
+            layer_bytes,
+            "demo",
+            Some(manifest_bytes),
+        )
+        .unwrap();
+        let root = TempDir::new("oci-layout-plain-unchanged");
+
+        write_oci_layout(&root, &built, &[layer_bytes, manifest_bytes], "first").unwrap();
+        write_oci_layout(&root, &built, &[layer_bytes, manifest_bytes], "second").unwrap();
+
+        let index = fs::read_to_string(root.join("index.json")).unwrap();
+        assert!(index.contains("second"));
+        verify_oci_layout(&root).unwrap();
     }
 }

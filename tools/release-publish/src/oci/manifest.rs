@@ -10,7 +10,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ReleasePublishError, checksum::sha256_hex, oci::media_types::ArtifactKind};
+use crate::{
+    ReleasePublishError,
+    checksum::sha256_hex,
+    oci::media_types::{ArtifactKind, KERNEL_EVIDENCE_MEDIA_TYPE_V1},
+};
 
 const EMPTY_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.empty.v1+json";
 const EMPTY_CONFIG_BYTES: &[u8] = b"{}";
@@ -24,6 +28,15 @@ const OCI_IMAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.
 /// tag as identity.
 pub fn digest_sha256(bytes: &[u8]) -> String {
     format!("sha256:{}", sha256_hex(bytes))
+}
+
+fn is_sha256_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Whether `bytes` starts with the gzip format's own two-byte magic
@@ -47,14 +60,25 @@ pub struct OciDescriptor {
 
 /// An OCI Image Manifest (schema version 2): a config descriptor plus the
 /// artifact's layer descriptors.
+///
+/// `artifact_type` and `subject` are the OCI Image Spec v1.1 referrer
+/// fields (added for `publish-accelerator-packages` task 1.1's local,
+/// credential-free slice). Both are `Option`al and skipped when `None`, so
+/// every manifest built by [`build_artifact_manifest`] serializes to
+/// exactly the same bytes as before this field was added -- existing
+/// published digests are not invalidated.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OciManifest {
     #[serde(rename = "schemaVersion")]
     pub schema_version: u32,
     #[serde(rename = "mediaType")]
     pub media_type: String,
+    #[serde(rename = "artifactType", skip_serializing_if = "Option::is_none")]
+    pub artifact_type: Option<String>,
     pub config: OciDescriptor,
     pub layers: Vec<OciDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<OciDescriptor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub annotations: Option<BTreeMap<String, String>>,
 }
@@ -158,6 +182,7 @@ pub fn build_artifact_manifest(
     let manifest = OciManifest {
         schema_version: 2,
         media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
+        artifact_type: None,
         config: OciDescriptor {
             media_type: EMPTY_CONFIG_MEDIA_TYPE.to_string(),
             digest: config_digest,
@@ -165,6 +190,7 @@ pub fn build_artifact_manifest(
             annotations: None,
         },
         layers,
+        subject: None,
         annotations: Some(annotations),
     };
 
@@ -177,6 +203,76 @@ pub fn build_artifact_manifest(
         manifest_digest,
         layer_digest,
         component_manifest_digest,
+    })
+}
+
+/// Builds an OCI Image Spec v1.1 **referrer** manifest for a kernel
+/// evidence document: the evidence bytes become the single layer, the
+/// manifest carries `artifactType` = [`KERNEL_EVIDENCE_MEDIA_TYPE_V1`] and
+/// `subject` = the descriptor of the kernel bundle manifest it describes,
+/// so the evidence is bound to the exact artifact digest it speaks about
+/// (`publish-accelerator-packages` design D2, spec "Evidence Bound To The
+/// Artifact").
+///
+/// This is the local, credential-free half of task 1.1 only: it constructs
+/// and digests the referrer manifest exactly like [`build_artifact_manifest`]
+/// does for artifacts -- no registry call, no push, no tag identity. The
+/// evidence *document format* itself (task 1.2) is deliberately out of
+/// scope here: `evidence_bytes` are treated as opaque bytes.
+///
+/// `subject` must be the bundle manifest's own descriptor (media type,
+/// `sha256:` digest, size) as it would be pushed; a malformed digest is
+/// refused rather than recorded.
+pub fn build_evidence_referrer_manifest(
+    evidence_bytes: &[u8],
+    subject: &OciDescriptor,
+    title: &str,
+) -> Result<BuiltArtifactManifest, ReleasePublishError> {
+    if !is_sha256_digest(&subject.digest) {
+        return Err(ReleasePublishError::Metadata(format!(
+            "evidence referrer subject digest '{}' is not a sha256 digest -- a referrer must bind to the exact bundle manifest digest it describes",
+            subject.digest
+        )));
+    }
+
+    let layer_digest = digest_sha256(evidence_bytes);
+    let config_digest = digest_sha256(EMPTY_CONFIG_BYTES);
+
+    let mut annotations = BTreeMap::new();
+    annotations.insert(
+        "org.opencontainers.image.title".to_string(),
+        title.to_string(),
+    );
+
+    let manifest = OciManifest {
+        schema_version: 2,
+        media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
+        artifact_type: Some(KERNEL_EVIDENCE_MEDIA_TYPE_V1.to_string()),
+        config: OciDescriptor {
+            media_type: EMPTY_CONFIG_MEDIA_TYPE.to_string(),
+            digest: config_digest,
+            size: EMPTY_CONFIG_BYTES.len() as u64,
+            annotations: None,
+        },
+        layers: vec![OciDescriptor {
+            media_type: KERNEL_EVIDENCE_MEDIA_TYPE_V1.to_string(),
+            digest: layer_digest.clone(),
+            size: evidence_bytes.len() as u64,
+            annotations: None,
+        }],
+        subject: Some(subject.clone()),
+        annotations: Some(annotations),
+    };
+
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    let manifest_digest = digest_sha256(&manifest_bytes);
+
+    Ok(BuiltArtifactManifest {
+        manifest,
+        manifest_bytes,
+        manifest_digest,
+        layer_digest,
+        component_manifest_digest: None,
     })
 }
 
@@ -339,5 +435,120 @@ mod tests {
             built.component_manifest_digest,
             Some(digest_sha256(b"component: {}\n"))
         );
+    }
+
+    #[test]
+    fn existing_artifact_manifests_serialize_without_the_referrer_fields() {
+        // The additive artifactType/subject fields must not change what
+        // existing manifests serialize to -- a changed byte would mean a
+        // changed digest for every artifact built from the same inputs.
+        let built = build_artifact_manifest(
+            ArtifactKind::ComponentArtifact,
+            b"fake wasm bytes",
+            "demo",
+            Some(b"component: {}\n"),
+        )
+        .unwrap();
+        let json = String::from_utf8(built.manifest_bytes.clone()).unwrap();
+        assert!(!json.contains("artifactType"));
+        assert!(!json.contains("subject"));
+        assert!(built.manifest.artifact_type.is_none());
+        assert!(built.manifest.subject.is_none());
+
+        // And they deserialize back to None, so old serialized manifests
+        // remain readable by the new struct shape.
+        let reparsed: OciManifest = serde_json::from_slice(&built.manifest_bytes).unwrap();
+        assert_eq!(reparsed, built.manifest);
+        assert!(reparsed.artifact_type.is_none());
+        assert!(reparsed.subject.is_none());
+    }
+
+    #[test]
+    fn evidence_referrer_carries_artifact_type_subject_and_the_evidence_layer() {
+        let subject = OciDescriptor {
+            media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
+            digest: digest_sha256(b"bundle manifest bytes"),
+            size: 21,
+            annotations: None,
+        };
+        let built = build_evidence_referrer_manifest(
+            br#"{"profile":"baseline-correctness@1"}"#,
+            &subject,
+            "evidence-1",
+        )
+        .unwrap();
+
+        assert_eq!(
+            built.manifest.artifact_type.as_deref(),
+            Some("application/vnd.magnetar.kernel-evidence.v1+json")
+        );
+        assert_eq!(built.manifest.subject, Some(subject.clone()));
+        assert_eq!(built.manifest.layers.len(), 1);
+        assert_eq!(
+            built.manifest.layers[0].media_type,
+            "application/vnd.magnetar.kernel-evidence.v1+json"
+        );
+        assert_eq!(
+            built.manifest.layers[0].digest,
+            digest_sha256(br#"{"profile":"baseline-correctness@1"}"#)
+        );
+        assert_eq!(built.component_manifest_digest, None);
+
+        // The referrer fields really are in the serialized bytes a registry
+        // push would record.
+        let json = String::from_utf8(built.manifest_bytes.clone()).unwrap();
+        assert!(
+            json.contains("\"artifactType\":\"application/vnd.magnetar.kernel-evidence.v1+json\"")
+        );
+        assert!(json.contains("\"subject\":"));
+    }
+
+    #[test]
+    fn evidence_referrer_digest_is_stable_and_subject_bound() {
+        let subject_a = OciDescriptor {
+            media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
+            digest: digest_sha256(b"bundle manifest A"),
+            size: 18,
+            annotations: None,
+        };
+        let subject_b = OciDescriptor {
+            media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
+            digest: digest_sha256(b"bundle manifest B"),
+            size: 18,
+            annotations: None,
+        };
+        let evidence = br#"{"result":"passed"}"#;
+
+        let first = build_evidence_referrer_manifest(evidence, &subject_a, "e").unwrap();
+        let second = build_evidence_referrer_manifest(evidence, &subject_a, "e").unwrap();
+        let other_subject = build_evidence_referrer_manifest(evidence, &subject_b, "e").unwrap();
+
+        assert_eq!(first.manifest_digest, second.manifest_digest);
+        assert_ne!(
+            first.manifest_digest, other_subject.manifest_digest,
+            "the same evidence describing a different bundle must get a different digest"
+        );
+    }
+
+    #[test]
+    fn evidence_referrer_refuses_a_malformed_subject_digest() {
+        for digest in [
+            "sha512:abcd",
+            "sha256:abc",
+            "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "sha256:gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        ] {
+            let subject = OciDescriptor {
+                media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
+                digest: digest.to_string(),
+                size: 4,
+                annotations: None,
+            };
+            let result = build_evidence_referrer_manifest(b"{}", &subject, "e");
+            assert!(
+                matches!(result, Err(ReleasePublishError::Metadata(_))),
+                "malformed subject digest was accepted: {digest}"
+            );
+        }
     }
 }
