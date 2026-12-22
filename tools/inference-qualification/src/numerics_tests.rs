@@ -164,3 +164,54 @@ fn unpaired_observed_steps_are_visible() {
     let reference = recorder.finish(checkpoint(), "cpu", "f32", vec![], vec![1]);
     assert_eq!(reference.steps[1].sampled_token_id, u32::MAX);
 }
+
+#[test]
+fn cross_format_comparison_allows_distinct_digests_but_nothing_else() {
+    let baseline = reference("transformers-f32", |_, _| {});
+    let mut quantized = reference("cuda", |_, values| {
+        for value in values.iter_mut() {
+            *value += 1e-3;
+        }
+    });
+    quantized.checkpoint.weights_digest = Some("sha256:ff".into());
+
+    // The strict comparison refuses the distinct digests.
+    let strict = compare_logit_references(
+        &baseline,
+        &quantized,
+        &NumericalProfile::f32_cross_provider(),
+    );
+    assert!(
+        strict
+            .failures
+            .iter()
+            .any(|failure| failure.contains("different checkpoint digests")),
+        "{:?}",
+        strict.failures
+    );
+
+    // The cross-format comparison accepts them and still checks everything
+    // else: identical tokens and logits within tolerance pass...
+    let across = compare_logit_references_across_formats(
+        &baseline,
+        &quantized,
+        &NumericalProfile::f32_cross_provider(),
+    );
+    assert!(across.passed(), "{:?}", across.failures);
+
+    // ...while a token divergence still fails.
+    quantized.steps[0].sampled_token_id += 1;
+    let diverged = compare_logit_references_across_formats(
+        &baseline,
+        &quantized,
+        &NumericalProfile::f32_cross_provider(),
+    );
+    assert!(
+        diverged
+            .failures
+            .iter()
+            .any(|failure| failure.contains("sampled token")),
+        "{:?}",
+        diverged.failures
+    );
+}

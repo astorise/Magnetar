@@ -73,6 +73,12 @@ use std::{
 };
 #[cfg(test)]
 mod prefill_admission_tests;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine"
+))]
+mod routing_e2e_tests;
 #[cfg(test)]
 mod tests;
 

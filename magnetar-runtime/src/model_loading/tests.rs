@@ -482,6 +482,62 @@ fn transposed_q6_k_projections_stay_packed() {
     );
 }
 
+/// Truncated storage bytes are rejected at the loader, before dispatch
+/// (`execute-direct-quantized-weights` task 2.3): a packed weight needs
+/// exactly its shape's block bytes, so a block cut short fails
+/// materialization instead of being silently dequantized or relabeled as
+/// direct execution.
+#[test]
+fn packed_weight_from_raw_bytes_rejects_truncated_blocks() {
+    use k_quant_golden::*;
+    // Logical `[in, out]` stored transposed, as a projection reads it.
+    let metadata = |dtype: ModelDType, rows: u64, cols: u64, size: usize| ModelTensorMetadata {
+        name: "w".to_string(),
+        shape: vec![rows, cols],
+        storage_dtype: dtype,
+        layout: Some(crate::packed_weight::TRANSPOSED_STORAGE_LAYOUT.to_string()),
+        shard: None,
+        offset_bytes: Some(0),
+        size_bytes: Some(size as u64),
+        quantization: None,
+        expected_compute_dtype: None,
+        digest: None,
+    };
+    // Q4_K: two intact golden super-blocks (2 x 144 bytes) pack; a
+    // truncation mid second super-block (144 + 56 bytes) is refused.
+    let q4k = metadata(ModelDType::Q4K, 256, 2, Q4_K_GOLDEN_BYTES.len());
+    packed_weight_from_raw_bytes(&q4k, &Q4_K_GOLDEN_BYTES)
+        .expect("intact Q4_K bytes are valid")
+        .expect("a transposed Q4_K projection is packed");
+    let error = packed_weight_from_raw_bytes(&q4k, &Q4_K_GOLDEN_BYTES[..200])
+        .expect_err("truncated Q4_K bytes are rejected");
+    assert_eq!(error.code, ModelLoadingErrorCode::MaterializationFailed);
+    assert!(
+        error.message.contains("needs 288 bytes, got 200"),
+        "unexpected message: {}",
+        error.message
+    );
+    // Q8_0: two 34-byte blocks (an f16 scale then 32 quants); cutting the
+    // second block 16 bytes in is refused the same way.
+    let mut q8_0_bytes = Vec::new();
+    for _ in 0..2 {
+        q8_0_bytes.extend_from_slice(&0x3C00_u16.to_le_bytes()); // f16 scale 1.0
+        q8_0_bytes.extend_from_slice(&[7_u8; 32]); // quants
+    }
+    let q8 = metadata(ModelDType::Q8, 32, 2, q8_0_bytes.len());
+    packed_weight_from_raw_bytes(&q8, &q8_0_bytes)
+        .expect("intact Q8_0 bytes are valid")
+        .expect("a transposed Q8_0 projection is packed");
+    let error = packed_weight_from_raw_bytes(&q8, &q8_0_bytes[..50])
+        .expect_err("truncated Q8_0 bytes are rejected");
+    assert_eq!(error.code, ModelLoadingErrorCode::MaterializationFailed);
+    assert!(
+        error.message.contains("needs 68 bytes, got 50"),
+        "unexpected message: {}",
+        error.message
+    );
+}
+
 /// A transposed F32 tensor's declared digest describes its storage bytes:
 /// they are verified before the transpose, and the materialized tensor is
 /// the declared (transposed) matrix.

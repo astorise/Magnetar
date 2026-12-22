@@ -6773,6 +6773,16 @@ pub(super) struct ReplayingExecutor {
     /// Zeroes KV stores "on the Device" (`write_zeroed_tensor`).
     pub(super) zero_on_provider: AtomicBool,
     pub(super) zeroed_tensors: AtomicU64,
+    /// Reports half the default layout formula's bytes from
+    /// `kv_store_stored_bytes` (finding #442 audit fixture,
+    /// `quantize-kv-history`): proves the dispatch admits a store at the
+    /// Provider's overridden report rather than the Runtime's own formula.
+    /// Off unless a test sets it; while off, the gated methods
+    /// (`write_zeroed_kv_store`, `write_zeroed_kv_store_with_exact_head`,
+    /// `kv_store_stored_bytes`) behave exactly as the
+    /// `ProviderExecutionApi` trait defaults did before this fixture
+    /// existed.
+    pub(super) divergent_kv_stored_bytes_report: AtomicBool,
     /// The `a` row count of each invocation writing the logits edge.
     pub(super) logits_rows: Mutex<Vec<u64>>,
 }
@@ -6808,6 +6818,7 @@ impl ReplayingExecutor {
             greedy_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
             zeroed_tensors: AtomicU64::new(0),
+            divergent_kv_stored_bytes_report: AtomicBool::new(false),
             logits_rows: Mutex::default(),
         }
     }
@@ -6968,6 +6979,79 @@ impl ProviderExecutionApi for ReplayingExecutor {
         self.inner
             .write_tensor_value(id.clone(), TensorValue::Host(zeros))
             .map(|()| true)
+    }
+    /// Finding #442 fixture, gated on `divergent_kv_stored_bytes_report`.
+    /// Flag off (the default): exactly the `ProviderExecutionApi` trait
+    /// default -- `Ok(false)`, returned before any `poison_if_recording` or
+    /// inner delegation, so every pre-fixture test keeps its old behavior.
+    /// Flag on: delegates to inner so
+    /// `admission_honors_a_providers_divergent_stored_bytes_report` can
+    /// create bf16 stores through the wrapper.
+    fn write_zeroed_kv_store(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        if !self.divergent_kv_stored_bytes_report.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.poison_if_recording();
+        Ok(self
+            .inner
+            .write_zeroed_kv_store(id, shape, precision, head_dimension))
+    }
+    /// Same gating as `write_zeroed_kv_store`. Flag off returns
+    /// `Ok(false)`, which is also what the trait default net effect was (its
+    /// early branch fell through to `write_zeroed_kv_store`, itself the
+    /// default `Ok(false)`); flag on delegates to inner.
+    fn write_zeroed_kv_store_with_exact_head(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        if !self.divergent_kv_stored_bytes_report.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.poison_if_recording();
+        Ok(self.inner.write_zeroed_kv_store_with_exact_head(
+            id,
+            shape,
+            precision,
+            head_dimension,
+            exact_rows,
+        ))
+    }
+    /// The Provider-reported stored size, gated on
+    /// `divergent_kv_stored_bytes_report`. Flag off answers the trait
+    /// default's own formula path -- `precision.stored_bytes_with_head`,
+    /// exactly as the `ProviderExecutionApi` default implementation
+    /// computes it -- rather than delegating to inner. Flag on delegates to
+    /// inner and halves the report (finding #442 audit fixture,
+    /// `quantize-kv-history`).
+    fn kv_store_stored_bytes(
+        &self,
+        precision: KvStorePrecision,
+        capacity: u64,
+        width: u64,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Option<u64> {
+        if !self.divergent_kv_stored_bytes_report.load(Ordering::SeqCst) {
+            return precision.stored_bytes_with_head(capacity, width, head_dimension, exact_rows);
+        }
+        let reported = self.inner.kv_store_stored_bytes(
+            precision,
+            capacity,
+            width,
+            head_dimension,
+            exact_rows,
+        );
+        reported.map(|bytes| bytes / 2)
     }
     fn write_tensor_value_admitted(
         &self,
@@ -7160,6 +7244,51 @@ impl Provider for ReplayingProvider {
     fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
         Some(self.executor.clone())
     }
+}
+
+/// Finding #442 fixture compatibility (PR #459 review): with
+/// `divergent_kv_stored_bytes_report` off -- the default, as every
+/// pre-fixture test has it -- `ReplayingExecutor` must behave exactly as
+/// before the fixture existed, i.e. as the `ProviderExecutionApi` trait
+/// defaults: both `write_zeroed_kv_store*` methods answer `Ok(false)`
+/// without poisoning or touching inner, and `kv_store_stored_bytes`
+/// answers the trait-default formula
+/// (`KvStorePrecision::stored_bytes_with_head`).
+#[test]
+fn replaying_executor_flag_off_preserves_the_trait_defaults() {
+    let executor = ReplayingExecutor::new();
+    let id = TensorResourceId::new("kv.flag-off-regression.layer0.k.store");
+    let shape = [256u64, 64];
+    // Both write methods keep the old trait-default Ok(false) across the
+    // default's branches: exact_rows == 0, precisions without bits
+    // (f32/bf16), and a bits precision with an exact head (tq4).
+    for precision in [
+        KvStorePrecision::F32,
+        KvStorePrecision::Bf16,
+        KvStorePrecision::Tq4,
+    ] {
+        for exact_rows in [0u64, 64] {
+            let created = executor.write_zeroed_kv_store(&id, &shape, precision, 64);
+            assert!(
+                matches!(created, Ok(false)),
+                "write_zeroed_kv_store flag off"
+            );
+            let created_head = executor
+                .write_zeroed_kv_store_with_exact_head(&id, &shape, precision, 64, exact_rows);
+            assert!(
+                matches!(created_head, Ok(false)),
+                "with_exact_head flag off"
+            );
+        }
+    }
+    // No inner delegation happened: the inner executor never saw the store.
+    assert_eq!(executor.inner.kv_store_precision(&id), None);
+    // Flag off: the report is the trait-default formula path, not inner's
+    // and not halved.
+    assert_eq!(
+        executor.kv_store_stored_bytes(KvStorePrecision::Bf16, 256, 64, 64, 0),
+        KvStorePrecision::Bf16.stored_bytes_with_head(256, 64, 64, 0)
+    );
 }
 
 /// Runs a prefill and `decode_steps` decode steps of one request on a

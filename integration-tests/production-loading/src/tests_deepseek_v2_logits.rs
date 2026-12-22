@@ -129,12 +129,16 @@ const VARIANTS: [(&str, Format, &str); 6] = [
 ];
 
 /// Tiny DeepSeek-V3 decoders with sigmoid routing, a selection bias,
-/// routed scaling and FP8 weights. It declares one group, so this fixture
-/// does not exercise a choice between groups. The reference comes from
-/// the pinned upstream DeepseekV3ForCausalLM used by the Kimi fixture.
+/// routed scaling and FP8 weights. `tiny-top1`/`tiny-top2` declare one
+/// group, so they do not exercise a choice between groups; `tiny-multigroup`
+/// declares `n_group = 2` with `topk_group = 1`, and its generator checked
+/// that the group-limited selection differs from a plain top-k, so a router
+/// that ignored the groups would diverge. The references come from the
+/// pinned upstream DeepseekV3ForCausalLM (the Kimi fixture's for the first
+/// two, `transformers` 5.23's native one for the multi-group one).
 #[test]
 fn a_deepseek_v3_bundle_matches_upstream() {
-    for variant in ["tiny-top1", "tiny-top2"] {
+    for variant in ["tiny-top1", "tiny-top2", "tiny-multigroup"] {
         let difference =
             compare_with_reference("deepseek_v3", variant, Format::HuggingFace, "deepseek_v3");
         eprintln!("deepseek_v3 {variant}: max |logit difference| {difference:.3e}");

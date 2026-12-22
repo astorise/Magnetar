@@ -456,6 +456,29 @@ impl FirstNativeChatSession {
         prompt: &str,
         max_new_tokens: usize,
     ) -> Result<FirstNativeFixtureGeneration, FirstNativeRuntimeError> {
+        self.turn_with_parameters(prompt, max_new_tokens, GenerationParameters::greedy())
+    }
+
+    /// [`Self::turn`] with caller-chosen [`GenerationParameters`], forwarded
+    /// unchanged to the generation request. This is how a service sets an
+    /// output constraint on a chat turn: an unsupported or over-budget
+    /// constraint fails the request before any decode step and never falls
+    /// back to unconstrained output. `turn` is this method with
+    /// `GenerationParameters::greedy()`.
+    pub fn turn_with_parameters(
+        &mut self,
+        prompt: &str,
+        max_new_tokens: usize,
+        mut parameters: GenerationParameters,
+    ) -> Result<FirstNativeFixtureGeneration, FirstNativeRuntimeError> {
+        // A constraint needs this fixture's token vocabulary; without one it
+        // is refused rather than ignored. A no-op for an unconstrained turn.
+        crate::output_constraints::bind_vocabulary(&mut parameters, &self.fixture.tokenizer)
+            .map_err(|error| {
+                FirstNativeRuntimeError::from_conformance(
+                    crate::inference_api::InferenceApiError::from(error).into(),
+                )
+            })?;
         self.next_request += 1;
         let request_id =
             GenerationRequestId::new(format!("first-native-chat-{}", self.next_request))
@@ -544,7 +567,7 @@ impl FirstNativeChatSession {
             generation_tokenizer_reference(&self.fixture),
             tokenized,
             max_new_tokens,
-            GenerationParameters::greedy(),
+            parameters,
             StopConditions {
                 eos: EosPolicy {
                     eos_token_ids: vec![E2E_FIXTURE_EOS_TOKEN],

@@ -4,13 +4,14 @@
 //! rather than Runtime implementation source.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use crate::Provider;
 use crate::ReferenceCpuProvider;
 use crate::device::DeviceId;
 use crate::execution_pins::{
     ExecutionPinError, ExecutionPinEvent, ExecutionPinEventKind, ExecutionPins, Optimization,
-    OptimizationPath, PinScope, StepPhase,
+    OptimizationPath, PinScope, StepPhase, select_path_under, validate_disabled_optimizations,
 };
 use crate::kernel::KernelId;
 use crate::kernel_artifact::PreparedKernelGeneration;
@@ -718,4 +719,56 @@ fn rollback_refuses_when_the_target_changes_during_revalidation() {
     );
     assert_eq!(gens.active(&matmul_kernel()), Some(g(3)));
     assert_eq!(pins.pending_rollback(&matmul_kernel()), Some("regression"));
+}
+
+// Policy-read disables: the same rule, read from a declared disable map
+// (`TuningPolicy::disabled_optimizations`, task 4.1).
+
+#[test]
+fn default_policy_leaves_the_existing_path_selection_unchanged() {
+    let disabled = BTreeMap::new();
+    let pins = ExecutionPins::new();
+    for optimization in Optimization::ALL {
+        assert_eq!(
+            select_path_under(optimization, &disabled),
+            (pins.select_path(optimization), None),
+            "{} takes the path it took before the policy existed",
+            optimization.name()
+        );
+    }
+}
+
+#[test]
+fn policy_disable_takes_the_reference_path_with_its_reason() {
+    let disabled = BTreeMap::from([("fusion".to_owned(), "numeric drift".to_owned())]);
+    assert_eq!(
+        select_path_under(Optimization::Fusion, &disabled),
+        (OptimizationPath::Reference, Some("numeric drift"))
+    );
+    assert_eq!(
+        select_path_under(Optimization::OptimizedAttention, &disabled),
+        (OptimizationPath::Optimized, None)
+    );
+}
+
+#[test]
+fn policy_validation_refuses_unknown_names_and_empty_reasons() {
+    assert_eq!(
+        validate_disabled_optimizations(&BTreeMap::from([(
+            "fusian".to_owned(),
+            "reason".to_owned()
+        )])),
+        Err(ExecutionPinError::UnknownOptimization("fusian".to_owned()))
+    );
+    assert_eq!(
+        validate_disabled_optimizations(&BTreeMap::from([("fusion".to_owned(), "  ".to_owned())])),
+        Err(ExecutionPinError::EmptyReason)
+    );
+    assert_eq!(
+        validate_disabled_optimizations(&BTreeMap::from([(
+            "fusion".to_owned(),
+            "reason".to_owned()
+        )])),
+        Ok(())
+    );
 }

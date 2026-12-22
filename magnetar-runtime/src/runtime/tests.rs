@@ -23,7 +23,7 @@ use crate::device::{Device, DeviceDescriptor, DeviceId, DeviceMetadata, DeviceTy
 use crate::kernel::KernelAdvertisement;
 use crate::memory::MemoryManagerConfig;
 use crate::observability::RuntimeDiagnosticCode;
-use crate::planning::{MemoryPlanningDecision, MemoryPlanningError};
+use crate::planning::{ComputePlanningError, MemoryPlanningDecision, MemoryPlanningError};
 use crate::provider::{
     Provider, ProviderError, ProviderExecutionApi, ProviderMetadata, ProviderRegistry,
 };
@@ -532,6 +532,85 @@ fn provider_execution_rejects_mismatched_provider_request_and_maps_cancellation(
         runtime.cancel_provider_execution(&handle).unwrap(),
         ProviderCancellationOutcome::Accepted
     );
+}
+
+#[test]
+fn planning_refuses_an_unadvertised_half_dtype_before_any_execution() {
+    // execute-native-half-precision task 2.3 failure/isolation case: a graph
+    // whose required operator carries the selected half dtype is refused at
+    // planning when the resolved Provider advertisement does not list that
+    // dtype, and nothing is scheduled or submitted to the Provider.
+    fn half_graph(name: &str, dtype: ComputeDType) -> ComputeGraph {
+        let descriptor = TensorDescriptor::materialized(
+            ShapeDescriptor::new([2, 2]),
+            DTypeDescriptor::portable(dtype),
+        );
+        ComputeGraph::new(ComputeGraphId::new(name)).with_node(
+            ComputeNode::new(
+                ComputeNodeId::new("matmul"),
+                ComputeOperationDescriptor::new(ComputeOperationFamily::LinearAlgebra)
+                    .with_dtype(dtype)
+                    .with_layout(ComputeLayout::Dense),
+            )
+            .with_output(ComputeNodeOutput::new(
+                ComputeOutputId::new("out"),
+                descriptor,
+            )),
+        )
+    }
+
+    let api = Arc::new(TestProviderExecutionApi::new());
+    let mut provider = provider_with_capabilities("portable-compute", [compute_capability()]);
+    provider.execution_api = Some(api.clone());
+    provider.metadata.compute_operation_support.insert(
+        ComputeOperationFamily::LinearAlgebra,
+        ComputeOperationSupport::new()
+            .with_dtypes([ComputeDType::Float32])
+            .with_layouts([ComputeLayout::Dense]),
+    );
+    let runtime = Runtime::builder()
+        .register_provider(Arc::new(provider))
+        .build()
+        .unwrap();
+
+    for (name, dtype) in [
+        ("half-f16", ComputeDType::Float16),
+        ("half-bf16", ComputeDType::BrainFloat16),
+    ] {
+        let graph = half_graph(name, dtype);
+        // Both production doors refuse the selected dtype before an execution
+        // plan or a submission exists.
+        assert!(
+            matches!(
+                runtime.plan_compute_execution(&graph),
+                Err(ComputePlanningError::UnsupportedDType(refused)) if refused == dtype
+            ),
+            "{dtype:?}"
+        );
+        assert!(
+            matches!(
+                runtime.submit_validated_compute_graph("portable-compute", &graph),
+                Err(ComputeValidationError::UnsupportedDType { dtype: refused, .. })
+                    if refused == dtype
+            ),
+            "{dtype:?}"
+        );
+    }
+    // Nothing reached the Provider: no execution was ever submitted.
+    assert!(api.submitted.lock().unwrap().is_empty());
+
+    // Control: the advertised dtype plans, schedules and submits.
+    let graph = half_graph("f32-control", ComputeDType::Float32);
+    let plan = runtime.plan_compute_execution(&graph).unwrap();
+    let mut scheduler = runtime.scheduler(1);
+    let operation_id = runtime
+        .schedule_compute_execution(&mut scheduler, plan)
+        .unwrap();
+    let request = runtime
+        .prepare_provider_execution(scheduler.operation(operation_id).unwrap())
+        .unwrap();
+    runtime.submit_provider_execution(request).unwrap();
+    assert_eq!(api.submitted.lock().unwrap().len(), 1);
 }
 
 #[test]
