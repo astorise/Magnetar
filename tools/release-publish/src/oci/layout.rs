@@ -163,7 +163,7 @@ impl Drop for LayoutReservation {
 /// correction" rule, a correction goes to a fresh destination under its
 /// own new digest.
 ///
-/// The destination is reserved **atomically** (see [`LayoutReservation`])
+/// The destination is reserved **atomically** (see the private `LayoutReservation` guard)
 /// before the existing-layout check, and the reservation is held until
 /// the write completes: two concurrent callers on an initially empty
 /// directory cannot both succeed, and the loser fails closed.
