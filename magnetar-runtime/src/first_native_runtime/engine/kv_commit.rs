@@ -268,8 +268,17 @@ impl E2eRuntimeModelExecutionEngine {
         Ok(())
     }
 
+    /// Takes a generation step's pending (not yet committed) KV state, after
+    /// re-verifying it still belongs to this request and was computed under
+    /// the model scope this engine computes KV with now. The scope re-check
+    /// mirrors `decode_kv_state`: a pending state taken after the scope
+    /// advanced (the opt-in changed, or the instance's generation advanced,
+    /// as an adapter activation between prefill chunks does) is a stale
+    /// reuse, refused here. A refused state stays pending, so retry and
+    /// discard still reach it.
     pub(in crate::first_native_runtime) fn take_pending_kv_state(
         &self,
+        runtime: &Runtime,
         request: &GenerationRequest,
     ) -> Result<FirstNativeExecutionKvState, InferenceApiError> {
         let key = Self::kv_state_key(request);
@@ -281,6 +290,11 @@ impl E2eRuntimeModelExecutionEngine {
                 })?;
         if let Some(state) = states.get(&key) {
             self.validate_kv_state_owner(state, request)?;
+            if state.compatibility.model_scope != self.model_bound_kv_scope(runtime) {
+                return Err(InferenceApiError::KvCacheUnavailable {
+                    reason: "first-native KV state was computed under another model scope".into(),
+                });
+            }
         }
         states
             .remove(&key)

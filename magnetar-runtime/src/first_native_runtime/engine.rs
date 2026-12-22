@@ -545,7 +545,7 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
         _step: &RuntimeModelExecutionStep,
     ) -> Result<(), InferenceApiError> {
         self.validate_kv_request_owner(request)?;
-        let mut state = self.take_pending_kv_state(request)?;
+        let mut state = self.take_pending_kv_state(runtime, request)?;
         if state.generated.0.as_slice() != generated_tokens_before_step {
             self.store_pending_kv_state(request, state)?;
             return Err(InferenceApiError::KvCacheUnavailable {
