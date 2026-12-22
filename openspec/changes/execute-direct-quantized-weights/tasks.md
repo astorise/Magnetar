@@ -10,6 +10,7 @@
 - [x] 2.2 (Q8_0, Q4_K, Q5_K and Q6_K on CUDA and the optimized CPU Provider) Add the positive conformance case: when a real checkpoint in a supported quantized profile generates multiple tokens, verify kernel and residency evidence proves packed-weight computation and quality passes.
 - [ ] 2.3 Add the failure/isolation case: when a block is truncated or quantization metadata is incompatible, verify ingestion or preparation rejects it before dispatch and does not silently relabel dequantized execution as direct.
   - Note (2026-12-20): left unticked. `magnetar-runtime/src/quantized_weight_admission.rs` adds a pure admission rule with named refusals and an explicit fallback marker, but it is not wired into any ingestion or preparation path. The loader path (`packed_weight_from_raw_bytes` to `PackedWeight::new`) already rejects truncated bytes, but has no test for it, and no GPTQ or AWQ loader exists.
+  - Note (2026-12-21): loader sub-proof added and executed. `packed_weight_from_raw_bytes_rejects_truncated_blocks` in `magnetar-runtime/src/model_loading/tests.rs` passes Q4_K bytes truncated mid super-block (200 of 288 bytes) and Q8_0 bytes truncated mid block (50 of 68 bytes) to `packed_weight_from_raw_bytes`; both are rejected before dispatch with `MaterializationFailed` ("needs 288 bytes, got 200" / "needs 68 bytes, got 50"), intact bytes accepted as control. Executed: `cargo test -p magnetar-runtime --lib --no-default-features packed_weight` → 2 passed, 0 failed. Still left unticked: the admission rule is not wired into any ingestion or preparation path, no evidence shows dequantized execution is not silently relabeled as direct, and no GPTQ or AWQ loader exists.
 
 ## 3. B04 Direct GPTQ and AWQ matrix execution
 
@@ -17,6 +18,7 @@
 - [ ] 3.2 Add the positive conformance case: when a declared GPTQ or AWQ checkpoint completes generation, verify logits, downstream quality and memory are compared against its calibrated reference.
 - [ ] 3.3 Add the failure/isolation case: when a group layout or calibration profile is unsupported, verify the loader or planner returns an explicit incompatibility and any dequantized fallback is opt-in and separately measured.
   - Note (2026-12-20): left unticked. `magnetar-runtime/src/quantized_weight_admission.rs` adds a pure admission rule with named refusals and an explicit fallback marker, but it is not wired into any ingestion or preparation path. The loader path (`packed_weight_from_raw_bytes` to `PackedWeight::new`) already rejects truncated bytes, but has no test for it, and no GPTQ or AWQ loader exists.
+  - Note (2026-12-21): the loader truncated-bytes sub-proof named above is now provided and executed (see the 2026-12-21 note on task 2.3: `packed_weight_from_raw_bytes_rejects_truncated_blocks`, `cargo test -p magnetar-runtime --lib --no-default-features packed_weight` → 2 passed, 0 failed). Still left unticked: no GPTQ or AWQ loader or planner exists, so no group layout or calibration profile incompatibility is returned anywhere, and no opt-in dequantized fallback is separately measured.
 
 ## 4. Qualification, rollout and documentation
 
