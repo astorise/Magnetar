@@ -1,9 +1,11 @@
-Status: **Proposed (RFC lot 5, optional).** No task is implemented yet. Requires lots 0 to 4. The library repository is created only on the team's decision.
+Status: **Proposed (RFC lot 5, optional).** No task is fully implemented yet. Requires lots 0 to 4. The library repository is created only on the team's decision.
 
 ## 1. Publication
 
 - [ ] 1.1 `tools/release-publish`: the accelerator package and kernel evidence media types; evidence as OCI referrers; manual-dispatch publication; tests for the media types and the no-overwrite rule.
 - [ ] 1.2 The evidence document format (design D2) and its validation in `magnetar-kernel`; revalidation against the local target.
+
+Partial-slice note (2026-12-22, worktree `Magnetar-publish-oci`, branch `vibe/publish-oci-local`; updated 2026-12-22 after Codex review P2 on PR #449): a **local, credential-free, additive slice of 1.1 only** is implemented in `tools/release-publish`: the exact media type constants `application/vnd.magnetar.accelerator-package.v1+json` and `application/vnd.magnetar.kernel-evidence.v1+json` with non-collision tests; additive OCI 1.1 referrer representation (`artifactType`/`subject` on `OciManifest`, skipped when `None` so existing manifest serialization is unchanged) with a `build_evidence_referrer_manifest` constructor; and an opt-in `write_oci_layout_no_overwrite` guard with tests proving an existing destination is refused and that plain `write_oci_layout` behavior is unchanged. The guard reserves the destination **atomically** (a lock file created with `OpenOptions::create_new(true)`, acquired before the existing-layout check and held until the write finishes, removed by a `Drop` guard in all cases; a lock left behind after a crash conservatively blocks reuse until a human removes it), and a deterministic two-thread `Barrier` test proves that of two concurrent writers on an initially empty directory exactly one succeeds, the other fails closed, `verify_oci_layout` passes and the temporary lock is cleaned up. **Not delivered, and 1.1 stays unchecked:** manual-dispatch publication (no workflow change, no registry push, nothing published), any public CLI for the new kinds, and any `ArtifactKind` variant. **1.2 stays unchecked:** no evidence document format, no `magnetar-kernel` validation, no local-target revalidation, no Runtime wiring. No `Magnetar-accelerators` repository was created.
 
 ## 2. Library
 

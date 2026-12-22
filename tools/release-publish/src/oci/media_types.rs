@@ -30,6 +30,22 @@ pub const COMPONENT_MANIFEST_MEDIA_TYPE_V1: &str =
 pub const KERNEL_BUNDLE_MEDIA_TYPE_V1: &str = "application/vnd.magnetar.kernel-bundle.v1+tar+gzip";
 pub const KERNEL_MANIFEST_MEDIA_TYPE_V1: &str = "application/vnd.magnetar.kernel-manifest.v1+json";
 pub const CONFORMANCE_FIXTURE_MEDIA_TYPE_V1: &str = "application/vnd.magnetar.conformance.v1+json";
+/// Accelerator package envelope (`magnetar:accelerator-package@1`), per
+/// `openspec/changes/publish-accelerator-packages/specs/component-artifact-distribution/spec.md`
+/// ("Accelerator Package And Evidence Media Types"). Defined here as a
+/// versioned constant only: no `ArtifactKind` variant, no CLI kind and no
+/// publication path use it yet -- publish-accelerator-packages task 1.1 is
+/// only partially implemented (local, credential-free contracts; see the
+/// dated note in that change's `tasks.md`).
+pub const ACCELERATOR_PACKAGE_MEDIA_TYPE_V1: &str =
+    "application/vnd.magnetar.accelerator-package.v1+json";
+/// Kernel evidence document (design D2 of `publish-accelerator-packages`),
+/// attached to the kernel bundle it describes as an OCI 1.1 referrer (see
+/// [`crate::oci::manifest::build_evidence_referrer_manifest`]). Same
+/// status as [`ACCELERATOR_PACKAGE_MEDIA_TYPE_V1`]: a constant plus local
+/// manifest construction only -- the evidence document format itself
+/// (task 1.2) and any publication are NOT implemented.
+pub const KERNEL_EVIDENCE_MEDIA_TYPE_V1: &str = "application/vnd.magnetar.kernel-evidence.v1+json";
 
 /// The kind of artifact an OCI manifest is being built for -- each maps to
 /// exactly one layer media type and one manifest-annotation media type, so
@@ -93,5 +109,40 @@ mod tests {
         let hypothetical_v2 = COMPONENT_MANIFEST_MEDIA_TYPE_V1.replace("v1", "v2");
         assert_ne!(COMPONENT_MANIFEST_MEDIA_TYPE_V1, hypothetical_v2);
         assert!(COMPONENT_MANIFEST_MEDIA_TYPE_V1.contains("v1"));
+    }
+
+    #[test]
+    fn accelerator_package_and_kernel_evidence_media_types_match_the_spec_exactly() {
+        // publish-accelerator-packages, specs/component-artifact-distribution/spec.md:
+        // these exact strings are the published identifiers -- any drift
+        // would silently split the ecosystem into two incompatible label
+        // sets (the MAG-09 failure mode).
+        assert_eq!(
+            ACCELERATOR_PACKAGE_MEDIA_TYPE_V1,
+            "application/vnd.magnetar.accelerator-package.v1+json"
+        );
+        assert_eq!(
+            KERNEL_EVIDENCE_MEDIA_TYPE_V1,
+            "application/vnd.magnetar.kernel-evidence.v1+json"
+        );
+    }
+
+    #[test]
+    fn no_two_versioned_media_types_collide() {
+        let all = [
+            COMPONENT_ARTIFACT_MEDIA_TYPE_V1,
+            COMPONENT_MANIFEST_MEDIA_TYPE_V1,
+            KERNEL_BUNDLE_MEDIA_TYPE_V1,
+            KERNEL_MANIFEST_MEDIA_TYPE_V1,
+            CONFORMANCE_FIXTURE_MEDIA_TYPE_V1,
+            ACCELERATOR_PACKAGE_MEDIA_TYPE_V1,
+            KERNEL_EVIDENCE_MEDIA_TYPE_V1,
+        ];
+        for (index, left) in all.iter().enumerate() {
+            assert!(left.contains("v1"), "'{left}' lost its v1 version segment");
+            for right in &all[index + 1..] {
+                assert_ne!(left, right, "media type collision: '{left}'");
+            }
+        }
     }
 }
