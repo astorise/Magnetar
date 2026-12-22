@@ -2204,6 +2204,26 @@ fn recommendation_from_id(id: &str) -> Option<KernelManifestRecommendation> {
     .find(|recommendation| recommendation.id() == id)
 }
 
+/// Parses the portable evidence lifecycle status string. This is the exact
+/// mapping [`parse_evidence`] has always applied to manifest evidence
+/// references ("pending", "passed", "failed", "revoked", "stale"); it is
+/// shared with `kernel_evidence` so the standalone evidence document format
+/// cannot drift from the manifest's own status vocabulary.
+pub(crate) fn parse_evidence_status(
+    text: &str,
+) -> Result<KernelEvidenceStatus, KernelManifestError> {
+    match text {
+        "pending" => Ok(KernelEvidenceStatus::Pending),
+        "passed" => Ok(KernelEvidenceStatus::Passed),
+        "failed" => Ok(KernelEvidenceStatus::Failed),
+        "revoked" => Ok(KernelEvidenceStatus::Revoked),
+        "stale" => Ok(KernelEvidenceStatus::Stale),
+        other => Err(KernelManifestError::EvidenceReferenceInvalid {
+            reason: format!("unknown evidence status '{other}'"),
+        }),
+    }
+}
+
 fn parse_evidence(
     value: &serde_json::Value,
 ) -> Result<KernelEvidenceReference, KernelManifestError> {
@@ -2240,16 +2260,8 @@ fn parse_evidence(
         .map(|value| as_str(value, "evidence.status"))
         .transpose()?
     {
-        Some("pending") | None => KernelEvidenceStatus::Pending,
-        Some("passed") => KernelEvidenceStatus::Passed,
-        Some("failed") => KernelEvidenceStatus::Failed,
-        Some("revoked") => KernelEvidenceStatus::Revoked,
-        Some("stale") => KernelEvidenceStatus::Stale,
-        Some(other) => {
-            return Err(KernelManifestError::EvidenceReferenceInvalid {
-                reason: format!("unknown evidence status '{other}'"),
-            });
-        }
+        None => KernelEvidenceStatus::Pending,
+        Some(text) => parse_evidence_status(text)?,
     };
     let target_compatibility = match object.get("target_compatibility") {
         Some(value) => value
