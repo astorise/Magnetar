@@ -10,7 +10,7 @@
   - their prefills are never padded (buckets and chunking turned off for the model);
   - layer segments refuse them.
 
-  The first-native engine has no cross-request prefix reuse, continuous batching or speculative verification yet, so there is nothing for those refusals to intercept.
+  ~~The first-native engine has no cross-request prefix reuse, continuous batching or speculative verification yet, so there is nothing for those refusals to intercept.~~ Note (2026-12-21): that sentence is stale — all three exist on the first-native engine. Cross-request prefix reuse: `register_prefix` (`first_native_runtime/reuse.rs:244`, commit 5f80b4d3) with `step_prefill_from_prefix` (`session_steps/prefix.rs:84`). Continuous batching: `serve_on_production_model_with` (`session_steps/serving.rs:512`, commit aa13c8ef) and `ContinuousServingLoop` (`serving_loop.rs:409`). Speculative verification: `step_verify` (`session_steps/verify.rs:36`, commit a0531220) and `SpeculativeSession` (`speculative_generation.rs:397`).
 - [x] 1.7 Tests:
   - `recurrent_state_starts_at_zero_and_commits_only_accepted_steps`: zero start, pending versus committed, a failing step, discard, superseded and released values, restart from zero;
   - `recurrent_state_inputs_are_runtime_owned_and_need_a_cache`;
