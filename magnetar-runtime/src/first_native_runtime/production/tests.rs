@@ -2006,9 +2006,15 @@ fn qwen_fixture_json_schema_constraint_finishes_on_eos_with_a_valid_document() {
         String::from_utf8_lossy(&bytes)
     );
     assert_eq!(output.finish_reason, FinishReason::EosToken);
+    assert!(
+        automaton.matches(&bytes),
+        "the complete document must be accepted: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
     let document: serde_json::Value =
         serde_json::from_slice(&bytes).expect("a finished output is JSON");
     assert!(document["n"].is_i64() || document["n"].is_u64());
+    assert_eq!(document["n"], serde_json::json!(7));
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]

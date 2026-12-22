@@ -1427,9 +1427,10 @@ pub fn resident_weight_bytes(tensor: &ModelTensorMetadata) -> u64 {
 
 /// The packed form of a block-quantized 2D weight
 /// (`execute-direct-quantized-weights`), from the tensor's own validated
-/// storage bytes: `Ok(None)` exactly when [`packed_weight_format`] returns
-/// `None` (the storage dtype has no packed form, the tensor is not a 2D
-/// matrix, or its stored rows are not whole blocks). The bytes are checked
+/// storage bytes: `Ok(None)` when [`packed_weight_format`] returns `Ok(None)`
+/// (the storage dtype has no packed form, the tensor is not a 2D matrix, or
+/// its stored rows are not whole blocks). Storage-metadata errors, digest
+/// mismatches and invalid packed bytes return `Err`. The bytes are checked
 /// against the shape and against the declared content digest first, as for
 /// any other storage dtype.
 pub fn packed_weight_from_raw_bytes(
