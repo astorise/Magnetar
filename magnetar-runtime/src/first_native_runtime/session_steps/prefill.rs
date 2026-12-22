@@ -64,7 +64,7 @@ impl ProductionLoadedModel {
             kv
         } else {
             self.execution_engine
-                .take_pending_kv_state(&session.request)?
+                .take_pending_kv_state(&self.runtime, &session.request)?
         };
         let graphs = self.prompt_graphs(span_len)?;
         let ids = &session.request.input_token_ids[start as usize..(start + rows) as usize];
