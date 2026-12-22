@@ -6773,6 +6773,12 @@ pub(super) struct ReplayingExecutor {
     /// Zeroes KV stores "on the Device" (`write_zeroed_tensor`).
     pub(super) zero_on_provider: AtomicBool,
     pub(super) zeroed_tensors: AtomicU64,
+    /// Reports half the default layout formula's bytes from
+    /// `kv_store_stored_bytes` (finding #442 audit fixture,
+    /// `quantize-kv-history`): proves the dispatch admits a store at the
+    /// Provider's overridden report rather than the Runtime's own formula.
+    /// Off unless a test sets it.
+    pub(super) divergent_kv_stored_bytes_report: AtomicBool,
     /// The `a` row count of each invocation writing the logits edge.
     pub(super) logits_rows: Mutex<Vec<u64>>,
 }
@@ -6808,6 +6814,7 @@ impl ReplayingExecutor {
             greedy_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
             zeroed_tensors: AtomicU64::new(0),
+            divergent_kv_stored_bytes_report: AtomicBool::new(false),
             logits_rows: Mutex::default(),
         }
     }
@@ -6968,6 +6975,59 @@ impl ProviderExecutionApi for ReplayingExecutor {
         self.inner
             .write_tensor_value(id.clone(), TensorValue::Host(zeros))
             .map(|()| true)
+    }
+    fn write_zeroed_kv_store(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        self.poison_if_recording();
+        Ok(self
+            .inner
+            .write_zeroed_kv_store(id, shape, precision, head_dimension))
+    }
+    fn write_zeroed_kv_store_with_exact_head(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        self.poison_if_recording();
+        Ok(self.inner.write_zeroed_kv_store_with_exact_head(
+            id,
+            shape,
+            precision,
+            head_dimension,
+            exact_rows,
+        ))
+    }
+    /// The Provider-reported stored size: the default layout formula,
+    /// halved when `divergent_kv_stored_bytes_report` is set
+    /// (finding #442 audit fixture, `quantize-kv-history`).
+    fn kv_store_stored_bytes(
+        &self,
+        precision: KvStorePrecision,
+        capacity: u64,
+        width: u64,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Option<u64> {
+        let reported = self.inner.kv_store_stored_bytes(
+            precision,
+            capacity,
+            width,
+            head_dimension,
+            exact_rows,
+        );
+        if self.divergent_kv_stored_bytes_report.load(Ordering::SeqCst) {
+            reported.map(|bytes| bytes / 2)
+        } else {
+            reported
+        }
     }
     fn write_tensor_value_admitted(
         &self,

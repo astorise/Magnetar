@@ -464,10 +464,13 @@ fn a_refused_admission_reclaims_the_pool_s_free_sets() {
     );
 }
 
-/// `quantize-kv-history` 1.2: a KV store in a compact precision is admitted
-/// through the Memory Manager at the stored size its Provider reports for
-/// it, and the Provider creates the store in that precision, so the admitted
-/// and allocated sizes match.
+/// `quantize-kv-history` 1.2, reported leg only (the allocated leg is open
+/// task 1.5): a KV store in a compact precision is admitted through the
+/// Memory Manager at the stored size its Provider reports for it. The
+/// Provider side is read back as precision metadata
+/// (`ReferenceCpuExecutor::kv_store_precision`) -- this test does not
+/// measure the Provider's physical allocation: the Reference CPU holds f32
+/// host mirrors while reporting the compact formula size.
 #[test]
 fn a_compact_store_is_admitted_at_its_providers_reported_stored_size() {
     let mut harness = Harness::new(None).unwrap();
@@ -509,11 +512,13 @@ fn a_compact_store_is_admitted_at_its_providers_reported_stored_size() {
                 continue;
             };
             let store = pooled_kv_store_id(set, layer, role);
-            // The allocated side: the Provider created the store in bf16.
+            // The Provider-report side: precision metadata says bf16. This
+            // reads metadata only -- not a physical allocation measurement
+            // (the Reference CPU holds an f32 host mirror; open task 1.5).
             assert_eq!(
                 harness.provider.executor().kv_store_precision(&store),
                 Some((KvStorePrecision::Bf16, head)),
-                "layer {layer} {role}: the Provider allocated a bf16 store"
+                "layer {layer} {role}: the Provider reports bf16 precision metadata for the store"
             );
             // The admitted side: the Memory Manager holds the store at the
             // size the Provider reports for it, asked through the same
@@ -553,6 +558,154 @@ fn a_compact_store_is_admitted_at_its_providers_reported_stored_size() {
             assert!(
                 admitted < spec.capacity * width * 4,
                 "layer {layer} {role}: admitted at the stored size, not the f32 descriptor's"
+            );
+        }
+    }
+}
+
+/// Finding #442 audit fixture (`quantize-kv-history`): a Provider whose
+/// `kv_store_stored_bytes` report diverges from the default layout formula
+/// is honored -- the Memory Manager admits every store at the overridden
+/// report, not at the Runtime's own formula.
+///
+/// Scope: this proves individual Memory Manager store admission only. It
+/// does not cover pool-set byte accounting (the pool budget still uses the
+/// Runtime formula -- open task 1.6) and does not measure the Provider's
+/// physical allocation (open task 1.5).
+#[test]
+fn admission_honors_a_providers_divergent_stored_bytes_report() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor
+        .divergent_kv_stored_bytes_report
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let replaying_provider = Arc::new(ReplayingProvider {
+        inner: ReferenceCpuProvider::new(),
+        executor: executor.clone(),
+    });
+    let mut runtime =
+        build_runtime_with_model_execution_engine_and_provider(&fixture, replaying_provider)
+            .unwrap();
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let mut engine = new_kv_lifecycle_engine(&fixture);
+    let cache = ComponentGraphCache::default();
+    cache.set_prefill_buckets(vec![8, 16]);
+    engine.graph_cache = Some(cache);
+    let tokenized = tokenize_prompt_input(
+        &fixture.tokenizer,
+        TokenizationRequest::new(PromptInput::TokenIds(vec![3, 9, 4])),
+        None,
+    )
+    .unwrap();
+    let request = prepare_generation(
+        &runtime,
+        build_generation_request(
+            GenerationRequestId::new("divergent").unwrap(),
+            None,
+            GenerationModelReference::ModelInstance(instance.clone()),
+            generation_tokenizer_reference(&fixture),
+            tokenized,
+            3,
+            GenerationParameters::greedy()
+                .with_kv_precisions(KvPrecisions::uniform(KvStorePrecision::Bf16)),
+            StopConditions::default(),
+            StreamingMode::Disabled,
+        ),
+    )
+    .unwrap();
+    let cache = engine.graph_cache.clone().unwrap();
+    let length = cache.prefill_graph_length(request.input_token_ids.len() as u64);
+    let graphs = match cache.get(length) {
+        Some(graphs) => graphs,
+        None => {
+            let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
+            let graphs = Arc::new(cache.prepare(&runtime, graphs, length));
+            cache.insert(length, Arc::clone(&graphs));
+            graphs
+        }
+    };
+    let mut plans = graphs
+        .prepared_plans(&runtime, &instance, length, &provider())
+        .unwrap();
+    let step = engine
+        .execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
+        .expect("the bf16 prefill runs against the divergent report");
+    engine
+        .commit_generation_step(&mut runtime, &request, &[], 1, &step)
+        .unwrap();
+    let spec = engine
+        .kv_pool
+        .current("divergent")
+        .expect("the pool holds the request's set");
+    let set = spec.pool_set.expect("a bucketed prefill pools its stores");
+    let execution_api = resolve_kernel_execution_provider(&runtime, &provider()).unwrap();
+    // The fixture's per-layer store geometry, as the dispatch reads it.
+    let config = &fixture.config;
+    let key_widths = config.kv_row_widths();
+    let value_widths = config.kv_value_row_widths();
+    let head_dimensions = config.kv_head_dimensions();
+    for layer in 0..key_widths.len() {
+        for (role, width, head) in [
+            (
+                "k",
+                key_widths[layer],
+                head_dimensions[layer].map(|heads| heads.0),
+            ),
+            (
+                "v",
+                value_widths[layer],
+                head_dimensions[layer].map(|heads| heads.1),
+            ),
+        ] {
+            let (Some(width), Some(head)) = (width, head) else {
+                continue;
+            };
+            let store = pooled_kv_store_id(set, layer, role);
+            // Precision metadata only (through the wrapper) -- not a
+            // physical allocation measurement (open task 1.5).
+            assert_eq!(
+                executor.inner.kv_store_precision(&store),
+                Some((KvStorePrecision::Bf16, head)),
+                "layer {layer} {role}: the Provider reports bf16 precision metadata for the store"
+            );
+            let allocation = runtime
+                .memory()
+                .tensor_residency(&store)
+                .and_then(|residency| residency.allocation)
+                .unwrap_or_else(|| panic!("layer {layer} {role}: the store is admitted"));
+            let admitted = runtime
+                .memory()
+                .allocations()
+                .find(|entry| entry.id == allocation)
+                .expect("the allocation is in the ledger")
+                .request
+                .size_bytes;
+            // The overridden report, asked through the same trait object the
+            // dispatch admitted with ...
+            let reported = execution_api
+                .kv_store_stored_bytes(
+                    KvStorePrecision::Bf16,
+                    spec.capacity,
+                    width,
+                    head,
+                    spec.precisions.exact_rows,
+                )
+                .expect("bf16 stores whole heads");
+            // ... and the default layout formula the Runtime computes alone.
+            let formula = KvStorePrecision::Bf16
+                .stored_bytes_with_head(spec.capacity, width, head, spec.precisions.exact_rows)
+                .expect("bf16 stores whole heads");
+            assert_ne!(
+                reported, formula,
+                "layer {layer} {role}: the fixture's report diverges from the formula"
+            );
+            assert_eq!(
+                admitted, reported,
+                "layer {layer} {role}: admitted == the Provider's overridden report"
+            );
+            assert_ne!(
+                admitted, formula,
+                "layer {layer} {role}: admission followed the report, not the Runtime formula"
             );
         }
     }

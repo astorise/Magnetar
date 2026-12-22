@@ -581,15 +581,25 @@ pub trait ProviderExecutionApi: Send + Sync {
         Ok(false)
     }
 
-    /// The bytes a KV store of `capacity` rows of `width` values in
-    /// `precision` takes, whole heads of `head_dimension` values, its first
-    /// `exact_rows` rows kept exact (`quantize-kv-history` 1.2). The Runtime
-    /// admits the store at this size before creating it with
-    /// [`Self::write_zeroed_kv_store_with_exact_head`], so it is the size the
-    /// Provider allocates. The default is the layout every Provider stores
-    /// ([`crate::KvStorePrecision::stored_bytes_with_head`]); a Provider whose
-    /// layout differs overrides it. `None` when the shape cannot be stored
-    /// in `precision`.
+    /// The size the Runtime admits a KV store of `capacity` rows of `width`
+    /// values in `precision` at -- the Provider-reported stored size, whole
+    /// heads of `head_dimension` values, its first `exact_rows` rows kept
+    /// exact (`quantize-kv-history` 1.2) -- asked through this trait object
+    /// before the store is created with
+    /// [`Self::write_zeroed_kv_store_with_exact_head`].
+    ///
+    /// This is a report, not a measurement of physical allocation. The
+    /// default returns the reference layout formula
+    /// ([`crate::KvStorePrecision::stored_bytes_with_head`]), which says
+    /// nothing about what the Provider actually allocates: a Provider whose
+    /// real allocation diverges from that formula -- a different layout, or
+    /// f32 host mirrors held beside a compact store, as the Reference CPU
+    /// currently does -- must override this method to report the size it
+    /// actually allocates. Honoring the spec's "Admission at stored size"
+    /// requirement (`quantize-kv-history`) that the reported size equal the
+    /// Provider's actual allocation is the overriding Provider's
+    /// responsibility; the default establishes the formula only, not the
+    /// allocation. `None` when the shape cannot be stored in `precision`.
     fn kv_store_stored_bytes(
         &self,
         precision: crate::KvStorePrecision,
