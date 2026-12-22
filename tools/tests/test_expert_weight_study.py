@@ -177,6 +177,9 @@ class HappyPathTest(StudyCase):
     def test_selected_weight_and_exact_curve_are_as_constructed(self):
         _, _, _, doc = self.run_happy()
         self.assertEqual(doc["selected_weight"], "1/2")
+        self.assertEqual(doc["evaluation_status"], study.EVALUATION_STATUS)
+        self.assertIn("provisional", doc["evaluation_status"])
+        self.assertIn("held-out", doc["evaluation_status"])
         self.assertEqual(doc["grid"], ["0", "1/8", "1/4", "3/8", "1/2", "5/8", "3/4", "7/8", "1"])
         self.assertEqual(doc["decode_weight"], "1")
         self.assertEqual(len(doc["results"]), 9)
@@ -241,6 +244,7 @@ class HappyPathTest(StudyCase):
     def test_json_identity_and_no_absolute_local_paths(self):
         trace, _, raw, doc = self.run_happy()
         self.assertEqual(doc["schema"], "magnetar:expert-weight-study@1")
+        self.assertEqual(doc["tool"], {"name": "tools/expert_weight_study.py", "version": "0.1.0"})
         self.assertEqual(doc["trace"]["name"], "happy.txt")
         self.assertEqual(doc["trace"]["sha256"], hashlib.sha256(read_bytes(trace)).hexdigest())
         self.assertEqual(doc["trace"]["lookups"], 8)

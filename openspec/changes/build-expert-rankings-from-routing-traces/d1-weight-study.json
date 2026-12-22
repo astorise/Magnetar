@@ -697,6 +697,7 @@
     }
   },
   "decode_weight": "1",
+  "evaluation_status": "provisional in-sample selection on the recorded trace; held-out evaluation is required before treating the selected weight as a default",
   "gates": {
     "harness": {
       "agree": [

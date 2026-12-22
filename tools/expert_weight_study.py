@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Measures the D1 prompt-weight default on a recorded expert-arena trace (task 1.3).
+"""Evaluates the D1 prompt-weight grid on one recorded expert-arena trace (task 1.3).
+
+The mechanical selection is PROVISIONAL and IN-SAMPLE: task 1.3 remains open until
+held-out evidence supports a default.
 
 usage: expert_weight_study.py TRACE --layers N --experts-per-layer M --output JSON
                                    [--expect-sha256 HEX]
@@ -30,16 +33,19 @@ a seeded profile can exceed belady-decode's decode hits (the seed is
 information belady-decode does not have). The JSON records both numbers and
 whether the inequality holds on this trace, whatever the answer.
 
-The selection rule is fixed in advance: maximize overall decode hits, then
-overall prompt hits, then the smallest w. All weights are reported, not only
-the winner; if seeding is worse than plain LRU the JSON says so.
+The mechanical selection rule is fixed in advance: maximize overall decode hits,
+then overall prompt hits, then the smallest w. It is not a measured-general
+default: the ranking and replay use the same trace, so the JSON marks the
+result provisional and in-sample. All weights are reported, not only the
+winner; if seeding is worse than plain LRU the JSON says so.
 
 The output JSON (schema magnetar:expert-weight-study@1, deterministic: sorted
 keys, indent, trailing newline) carries the trace's SHA-256 and basename (never
 an absolute local path), the shape, the arenas, the grid, the mandatory harness
 gate's exact numbers, the informative belady-decode comparison, the
 comparators, every weight's metrics, the selected weight and the selection
-rule. Python stdlib only; it imports build_expert_ranking and
+rule and an explicit provisional/in-sample evaluation status. Python stdlib only;
+it imports build_expert_ranking and
 expert_policy_replay rather than duplicating their parsers, ranking or replay.
 
 Limits, by design: the fit is on this one recorded trace only; no held-out or
@@ -64,6 +70,9 @@ GRID = [Fraction(i, 8) for i in range(9)]  # 0, 1/8, 1/4, ..., 1
 DECODE_WEIGHT = Fraction(1)
 SELECTION_RULE = ("maximize overall decode hits, then overall prompt hits, "
                   "then the smallest prompt weight w")
+EVALUATION_STATUS = ("provisional in-sample selection on the recorded trace; "
+                     "held-out evaluation is required before treating the selected "
+                     "weight as a default")
 HARNESS_RULE = ("the plain lru replay must reproduce the trace's own hit/miss on "
                 "every lookup (agree[0] == agree[1] == total lookups, nonzero)")
 ORACLE_NOTE = ("informative only, never a validity gate: belady-decode starts from an "
@@ -72,7 +81,9 @@ ORACLE_NOTE = ("informative only, never a validity gate: belady-decode starts fr
                "exceed belady-decode's decode hits")
 PROFILE_PAIR_LIMIT = 1 << 30  # as many of the profile's first pairs as fit (the replay CLI default)
 TOP_PAIRS = 10  # how many of each weight's hottest pairs the JSON records as evidence
-MARGIN = 1.5  # replay defaults; unused by the lru / lru-profile / belady-decode policies
+# Required by replay.replay's signature; the lru / lru-profile / belady-decode
+# policies used here do not read these values.
+MARGIN = 1.5
 DECAY = 0.7
 SEED = 1
 
@@ -258,6 +269,7 @@ def run_study(trace_path, shape, expect_sha256=None):
                    for slots, first in arenas],
         "decode_weight": str(DECODE_WEIGHT),
         "grid": [str(w) for w in GRID],
+        "evaluation_status": EVALUATION_STATUS,
         "selection_rule": SELECTION_RULE,
         "selected_weight": str(selected["weight"]),
         "gates": {
@@ -280,7 +292,7 @@ def run_study(trace_path, shape, expect_sha256=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Measure the D1 prompt-weight grid on a recorded expert-arena trace.")
+        description="Evaluate the D1 prompt-weight grid in-sample (provisional selection).")
     parser.add_argument("trace", help="a MAGNETAR_CUDA_EXPERT_TRACE trace")
     parser.add_argument("--layers", type=int, required=True, help="the checkpoint's layers")
     parser.add_argument("--experts-per-layer", type=int, required=True,
@@ -307,7 +319,7 @@ def main(argv=None):
     except OSError as error:
         print(f"expert_weight_study: {error}", file=sys.stderr)
         return 1
-    print(f"wrote {args.output}: selected prompt weight {doc['selected_weight']} "
+    print(f"wrote {args.output}: provisional in-sample selected prompt weight {doc['selected_weight']} "
           f"of grid {doc['grid']} on {doc['trace']['lookups']} lookups "
           f"(sha256 {doc['trace']['sha256']})", file=sys.stderr)
     return 0
