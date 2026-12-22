@@ -1,4 +1,4 @@
-Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1, 2.3, 3.1 to 3.4 and 4.1 and 4.3 are implemented and tested. Open items are marked `[ ]` with their reason on the following line. Decisions applied: `docs/owner-decisions.md` C4, C7, D1.
+Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1, 2.3, 3.1 to 3.5 and 4.1 and 4.3 are implemented and tested. Open items are marked `[ ]` with their reason on the following line. Decisions applied: `docs/owner-decisions.md` C4, C7, D1.
 
 ## 1. Kernel Artifact Source
 
