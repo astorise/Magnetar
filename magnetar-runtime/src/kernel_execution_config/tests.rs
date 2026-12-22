@@ -55,7 +55,7 @@ fn an_empty_field_is_refused_at_load() {
         ("publisher", permission("cuda", "nvidia:cubin", "")),
     ] {
         assert_eq!(
-            load_kernel_execution_policy(&config_with(&[bad.clone()])),
+            load_kernel_execution_policy(&config_with(std::slice::from_ref(&bad))),
             Err(KernelExecutionConfigError::EmptyField {
                 permission: bad,
                 field
