@@ -56,6 +56,8 @@ The gateway, not the source, owns the loop:
 
 One reader shape serves a Component export (lot 2), an OCI blob fetch through `ArtifactSourceAuthority`, a local file and a cache entry, so each is tested against the same bounds.
 
+**Layer boundary (clarified 2026-12-22, audit finding #439).** The discard and nothing-staged scenarios of `kernel-artifact-source` apply to this gateway read loop and `KernelIngestionTransaction`: any failure cancels the transaction, which discards its staged bytes. `extract_kernel_exchange_archive` is a separate, lower layer — it streams archive entries to disk as they are read, so a mid-stream corruption returns a structured Err leaving a partial extraction on disk (pinned by test; downstream bundle validation rejects the truncated blob against the manifest's size and digest, so the state is not silent). It has no production caller and no specified cleanup scenario; whether a failed extraction cleans up its destination is undesigned and out of scope until a production wiring task exists (tasks.md 3.6). No extraction cleanup semantics are added here.
+
 ### D3. Trust and execution permission are two decisions
 
 - **Trust** answers "were these bytes published by someone we trust?". `KernelTrustStore::evaluate(manifest, envelope)` verifies the envelope with `verify_signature`:
