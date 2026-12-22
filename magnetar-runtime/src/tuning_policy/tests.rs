@@ -36,6 +36,7 @@ fn meminfo_kib(kib: u64) -> String {
 fn default_policy_is_unbounded_and_refuses_nothing_early() {
     let policy = TuningPolicy::default();
     assert!(!policy.early_prefill_refusal);
+    assert!(policy.disabled_optimizations.is_empty());
     let quota = policy.host_memory_quota("cuda", 0, &gpus(2)).unwrap();
     assert_eq!(quota.bound(), None);
     assert_eq!(quota.share(&DeviceId::new("gpu0")), None);

@@ -6,6 +6,7 @@ use super::super::tests::*;
 use super::*;
 use std::sync::atomic::Ordering;
 
+mod fusion_disable_tests;
 mod kv_tests;
 mod release_tests;
 mod step_tests;

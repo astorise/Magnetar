@@ -1997,7 +1997,23 @@ impl ProductionLoadedModel {
             }),
             None => ExpertRankingOutcome::NotServed,
         };
-        graph_cache.set_fusion_provider(Some(provider_binding.clone()));
+        // Task 4.1 (C09): the tuning policy's targeted disables choose between
+        // the engine's two graph paths here. A disabled `fusion` keeps every
+        // graph exactly as its Component built it (the Reference path) and
+        // retains the operator's reason on the cache; the default policy
+        // disables nothing, so the fused path is what it was before. A disable
+        // that names no known optimization or declares no reason stops the
+        // load, as a bad tuning value does.
+        crate::execution_pins::validate_disabled_optimizations(
+            &runtime.runtime_config().tuning.disabled_optimizations,
+        )
+        .map_err(|error| InferenceApiError::ModelLoadingFailed {
+            reason: format!("{error:?}"),
+        })?;
+        graph_cache.set_fusion_provider_under_policy(
+            &runtime.runtime_config().tuning,
+            Some(provider_binding.clone()),
+        );
         // Copy-history chunking is experimental and starts disabled. A
         // caller must opt in explicitly via `set_prefill_chunk`. Existing
         // in-place paths retain their configured default.
@@ -2044,10 +2060,14 @@ impl ProductionLoadedModel {
     }
 
     /// Turns graph fusion (`graph_fusion`) on or off for later requests. On
-    /// by default; it only fuses what this instance's Provider advertises.
+    /// by default; it only fuses what this instance's Provider advertises. A
+    /// tuning-policy disable of `fusion` (task 4.1, C09), validated when the
+    /// instance was loaded, wins over this toggle.
     pub fn set_graph_fusion(&mut self, enabled: bool) {
-        self.graph_cache
-            .set_fusion_provider(enabled.then(|| self.provider_binding.clone()));
+        self.graph_cache.set_fusion_provider_under_policy(
+            &self.runtime.runtime_config().tuning,
+            enabled.then(|| self.provider_binding.clone()),
+        );
     }
 
     /// Sets the prompt buckets of later prefills (`replay-bucketed-prefill`):

@@ -39,6 +39,11 @@ pub(crate) struct ComponentGraphCache {
     /// rewrite leaves its graph unoptimized; this counter is the only
     /// trace of it.
     pub(in crate::first_native_runtime) rejected_rewrites: Arc<std::sync::atomic::AtomicU64>,
+    /// The reason the tuning policy disabled graph fusion for this cache,
+    /// when it did (`select-kernels-from-measured-context` task 4.1): the
+    /// operator's diagnostic reason, retained beside the fusion slot it
+    /// emptied. `None` under the default policy, which disables nothing.
+    pub(in crate::first_native_runtime) fusion_disabled_reason: Arc<Mutex<Option<String>>>,
 }
 
 /// Publishes `candidate`, the output of one rewrite of `graph`, only if the
@@ -468,6 +473,31 @@ impl ComponentGraphCache {
         self.entries.lock().unwrap().clear();
     }
 
+    /// Sets the fusion Provider under `tuning`'s targeted disables
+    /// (`select-kernels-from-measured-context` task 4.1, C09): `provider` on
+    /// the optimized path, `None` — every graph stays exactly as its
+    /// Component built it, the Reference path — when the policy disables
+    /// `fusion`, retaining the operator's reason in
+    /// [`Self::fusion_disabled_reason`]. The policy's entries are validated
+    /// at load ([`crate::execution_pins::validate_disabled_optimizations`]);
+    /// this method only reads them. Under the default policy, which disables
+    /// nothing, this is [`Self::set_fusion_provider`] exactly.
+    pub(crate) fn set_fusion_provider_under_policy(
+        &self,
+        tuning: &crate::tuning_policy::TuningPolicy,
+        provider: Option<ProviderBinding>,
+    ) {
+        let (path, reason) = crate::execution_pins::select_path_under(
+            crate::execution_pins::Optimization::Fusion,
+            &tuning.disabled_optimizations,
+        );
+        *self.fusion_disabled_reason.lock().unwrap() = reason.map(str::to_owned);
+        self.set_fusion_provider(match path {
+            crate::execution_pins::OptimizationPath::Optimized => provider,
+            crate::execution_pins::OptimizationPath::Reference => None,
+        });
+    }
+
     pub(crate) fn tensor_parallel(&self) -> bool {
         self.tensor_parallel
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -657,6 +687,12 @@ impl ComponentGraphCache {
     pub(crate) fn rejected_rewrites(&self) -> u64 {
         self.rejected_rewrites
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The reason the tuning policy disabled graph fusion, when it did.
+    #[cfg(test)]
+    pub(crate) fn fusion_disabled_reason(&self) -> Option<String> {
+        self.fusion_disabled_reason.lock().unwrap().clone()
     }
 
     /// Runs constant folding and dead computation removal on `graph`
