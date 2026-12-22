@@ -1,0 +1,3629 @@
+{
+  "arenas": [
+    {
+      "first_group": 0,
+      "slots": {
+        "0": 559,
+        "1": 4479,
+        "2": 6346,
+        "3": 2053
+      }
+    }
+  ],
+  "comparators": {
+    "belady-decode": {
+      "episodes": [
+        {
+          "decode": {
+            "hit_rate": "491/672",
+            "hits": 7365,
+            "lookups": 10080
+          },
+          "episode": 0,
+          "prompt": {
+            "hit_rate": "0",
+            "hits": 0,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "1",
+            "hits": 10080,
+            "lookups": 10080
+          },
+          "episode": 1,
+          "prompt": {
+            "hit_rate": "1",
+            "hits": 4617,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "1",
+            "hits": 10080,
+            "lookups": 10080
+          },
+          "episode": 2,
+          "prompt": {
+            "hit_rate": "1",
+            "hits": 4617,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "1",
+            "hits": 10080,
+            "lookups": 10080
+          },
+          "episode": 3,
+          "prompt": {
+            "hit_rate": "1",
+            "hits": 4617,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "16109/17820",
+            "hits": 128872,
+            "lookups": 142560
+          },
+          "episode": 4,
+          "prompt": {
+            "hit_rate": "5035/21177",
+            "hits": 5035,
+            "lookups": 21177
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "26195/28512",
+            "hits": 130975,
+            "lookups": 142560
+          },
+          "episode": 5,
+          "prompt": {
+            "hit_rate": "8096/21177",
+            "hits": 8096,
+            "lookups": 21177
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "130919/142560",
+            "hits": 130919,
+            "lookups": 142560
+          },
+          "episode": 6,
+          "prompt": {
+            "hit_rate": "2689/7059",
+            "hits": 8067,
+            "lookups": 21177
+          }
+        }
+      ],
+      "first_appearance": [
+        {
+          "episode": 0,
+          "first_decode_group": {
+            "group": 325,
+            "hit_rate": "1/2",
+            "hits": 15,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 0,
+            "hit_rate": "0",
+            "hits": 0,
+            "last_group": 324,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 1,
+          "first_decode_group": {
+            "group": 986,
+            "hit_rate": "1",
+            "hits": 30,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 661,
+            "hit_rate": "1",
+            "hits": 4617,
+            "last_group": 985,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 2,
+          "first_decode_group": {
+            "group": 1647,
+            "hit_rate": "1",
+            "hits": 30,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 1322,
+            "hit_rate": "1",
+            "hits": 4617,
+            "last_group": 1646,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 3,
+          "first_decode_group": {
+            "group": 2308,
+            "hit_rate": "1",
+            "hits": 30,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 1983,
+            "hit_rate": "1",
+            "hits": 4617,
+            "last_group": 2307,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 4,
+          "first_decode_group": {
+            "group": 4074,
+            "hit_rate": "1/5",
+            "hits": 6,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 1430,
+            "first_group": 2644,
+            "hit_rate": "5035/21177",
+            "hits": 5035,
+            "last_group": 4073,
+            "lookups": 21177
+          }
+        },
+        {
+          "episode": 5,
+          "first_decode_group": {
+            "group": 10256,
+            "hit_rate": "1/2",
+            "hits": 15,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 1430,
+            "first_group": 8826,
+            "hit_rate": "8096/21177",
+            "hits": 8096,
+            "last_group": 10255,
+            "lookups": 21177
+          }
+        },
+        {
+          "episode": 6,
+          "first_decode_group": {
+            "group": 16438,
+            "hit_rate": "3/5",
+            "hits": 18,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 1430,
+            "first_group": 15008,
+            "hit_rate": "2689/7059",
+            "hits": 8067,
+            "last_group": 16437,
+            "lookups": 21177
+          }
+        }
+      ],
+      "overall": {
+        "decode": {
+          "hit_rate": "428371/468000",
+          "hits": 428371,
+          "lookups": 468000
+        },
+        "prompt": {
+          "hit_rate": "11683/27333",
+          "hits": 35049,
+          "lookups": 81999
+        }
+      }
+    },
+    "lru": {
+      "episodes": [
+        {
+          "decode": {
+            "hit_rate": "491/672",
+            "hits": 7365,
+            "lookups": 10080
+          },
+          "episode": 0,
+          "prompt": {
+            "hit_rate": "0",
+            "hits": 0,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "1",
+            "hits": 10080,
+            "lookups": 10080
+          },
+          "episode": 1,
+          "prompt": {
+            "hit_rate": "1",
+            "hits": 4617,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "1",
+            "hits": 10080,
+            "lookups": 10080
+          },
+          "episode": 2,
+          "prompt": {
+            "hit_rate": "1",
+            "hits": 4617,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "1",
+            "hits": 10080,
+            "lookups": 10080
+          },
+          "episode": 3,
+          "prompt": {
+            "hit_rate": "1",
+            "hits": 4617,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "111721/142560",
+            "hits": 111721,
+            "lookups": 142560
+          },
+          "episode": 4,
+          "prompt": {
+            "hit_rate": "288/2353",
+            "hits": 2592,
+            "lookups": 21177
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "111721/142560",
+            "hits": 111721,
+            "lookups": 142560
+          },
+          "episode": 5,
+          "prompt": {
+            "hit_rate": "1033/7059",
+            "hits": 3099,
+            "lookups": 21177
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "111721/142560",
+            "hits": 111721,
+            "lookups": 142560
+          },
+          "episode": 6,
+          "prompt": {
+            "hit_rate": "1033/7059",
+            "hits": 3099,
+            "lookups": 21177
+          }
+        }
+      ],
+      "first_appearance": [
+        {
+          "episode": 0,
+          "first_decode_group": {
+            "group": 325,
+            "hit_rate": "1/2",
+            "hits": 15,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 0,
+            "hit_rate": "0",
+            "hits": 0,
+            "last_group": 324,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 1,
+          "first_decode_group": {
+            "group": 986,
+            "hit_rate": "1",
+            "hits": 30,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 661,
+            "hit_rate": "1",
+            "hits": 4617,
+            "last_group": 985,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 2,
+          "first_decode_group": {
+            "group": 1647,
+            "hit_rate": "1",
+            "hits": 30,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 1322,
+            "hit_rate": "1",
+            "hits": 4617,
+            "last_group": 1646,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 3,
+          "first_decode_group": {
+            "group": 2308,
+            "hit_rate": "1",
+            "hits": 30,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 1983,
+            "hit_rate": "1",
+            "hits": 4617,
+            "last_group": 2307,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 4,
+          "first_decode_group": {
+            "group": 4074,
+            "hit_rate": "0",
+            "hits": 0,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 1430,
+            "first_group": 2644,
+            "hit_rate": "288/2353",
+            "hits": 2592,
+            "last_group": 4073,
+            "lookups": 21177
+          }
+        },
+        {
+          "episode": 5,
+          "first_decode_group": {
+            "group": 10256,
+            "hit_rate": "0",
+            "hits": 0,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 1430,
+            "first_group": 8826,
+            "hit_rate": "1033/7059",
+            "hits": 3099,
+            "last_group": 10255,
+            "lookups": 21177
+          }
+        },
+        {
+          "episode": 6,
+          "first_decode_group": {
+            "group": 16438,
+            "hit_rate": "0",
+            "hits": 0,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 1430,
+            "first_group": 15008,
+            "hit_rate": "1033/7059",
+            "hits": 3099,
+            "last_group": 16437,
+            "lookups": 21177
+          }
+        }
+      ],
+      "overall": {
+        "decode": {
+          "hit_rate": "3883/4875",
+          "hits": 372768,
+          "lookups": 468000
+        },
+        "prompt": {
+          "hit_rate": "7547/27333",
+          "hits": 22641,
+          "lookups": 81999
+        }
+      }
+    },
+    "real": {
+      "episodes": [
+        {
+          "decode": {
+            "hit_rate": "491/672",
+            "hits": 7365,
+            "lookups": 10080
+          },
+          "episode": 0,
+          "prompt": {
+            "hit_rate": "0",
+            "hits": 0,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "1",
+            "hits": 10080,
+            "lookups": 10080
+          },
+          "episode": 1,
+          "prompt": {
+            "hit_rate": "1",
+            "hits": 4617,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "1",
+            "hits": 10080,
+            "lookups": 10080
+          },
+          "episode": 2,
+          "prompt": {
+            "hit_rate": "1",
+            "hits": 4617,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "1",
+            "hits": 10080,
+            "lookups": 10080
+          },
+          "episode": 3,
+          "prompt": {
+            "hit_rate": "1",
+            "hits": 4617,
+            "lookups": 4617
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "111721/142560",
+            "hits": 111721,
+            "lookups": 142560
+          },
+          "episode": 4,
+          "prompt": {
+            "hit_rate": "288/2353",
+            "hits": 2592,
+            "lookups": 21177
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "111721/142560",
+            "hits": 111721,
+            "lookups": 142560
+          },
+          "episode": 5,
+          "prompt": {
+            "hit_rate": "1033/7059",
+            "hits": 3099,
+            "lookups": 21177
+          }
+        },
+        {
+          "decode": {
+            "hit_rate": "111721/142560",
+            "hits": 111721,
+            "lookups": 142560
+          },
+          "episode": 6,
+          "prompt": {
+            "hit_rate": "1033/7059",
+            "hits": 3099,
+            "lookups": 21177
+          }
+        }
+      ],
+      "first_appearance": [
+        {
+          "episode": 0,
+          "first_decode_group": {
+            "group": 325,
+            "hit_rate": "1/2",
+            "hits": 15,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 0,
+            "hit_rate": "0",
+            "hits": 0,
+            "last_group": 324,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 1,
+          "first_decode_group": {
+            "group": 986,
+            "hit_rate": "1",
+            "hits": 30,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 661,
+            "hit_rate": "1",
+            "hits": 4617,
+            "last_group": 985,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 2,
+          "first_decode_group": {
+            "group": 1647,
+            "hit_rate": "1",
+            "hits": 30,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 1322,
+            "hit_rate": "1",
+            "hits": 4617,
+            "last_group": 1646,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 3,
+          "first_decode_group": {
+            "group": 2308,
+            "hit_rate": "1",
+            "hits": 30,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 325,
+            "first_group": 1983,
+            "hit_rate": "1",
+            "hits": 4617,
+            "last_group": 2307,
+            "lookups": 4617
+          }
+        },
+        {
+          "episode": 4,
+          "first_decode_group": {
+            "group": 4074,
+            "hit_rate": "0",
+            "hits": 0,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 1430,
+            "first_group": 2644,
+            "hit_rate": "288/2353",
+            "hits": 2592,
+            "last_group": 4073,
+            "lookups": 21177
+          }
+        },
+        {
+          "episode": 5,
+          "first_decode_group": {
+            "group": 10256,
+            "hit_rate": "0",
+            "hits": 0,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 1430,
+            "first_group": 8826,
+            "hit_rate": "1033/7059",
+            "hits": 3099,
+            "last_group": 10255,
+            "lookups": 21177
+          }
+        },
+        {
+          "episode": 6,
+          "first_decode_group": {
+            "group": 16438,
+            "hit_rate": "0",
+            "hits": 0,
+            "lookups": 30
+          },
+          "prompt_groups": {
+            "count": 1430,
+            "first_group": 15008,
+            "hit_rate": "1033/7059",
+            "hits": 3099,
+            "last_group": 16437,
+            "lookups": 21177
+          }
+        }
+      ],
+      "overall": {
+        "decode": {
+          "hit_rate": "3883/4875",
+          "hits": 372768,
+          "lookups": 468000
+        },
+        "prompt": {
+          "hit_rate": "7547/27333",
+          "hits": 22641,
+          "lookups": 81999
+        }
+      }
+    }
+  },
+  "decode_weight": "1",
+  "gates": {
+    "harness": {
+      "agree": [
+        549999,
+        549999
+      ],
+      "passed": true,
+      "rule": "the plain lru replay must reproduce the trace's own hit/miss on every lookup (agree[0] == agree[1] == total lookups, nonzero)",
+      "total_lookups": 549999
+    }
+  },
+  "grid": [
+    "0",
+    "1/8",
+    "1/4",
+    "3/8",
+    "1/2",
+    "5/8",
+    "3/4",
+    "7/8",
+    "1"
+  ],
+  "oracle_comparison": {
+    "belady_decode_at_least_max_lru_profile": true,
+    "belady_decode_overall_decode_hits": 428371,
+    "informative_only": true,
+    "max_lru_profile_overall_decode_hits": 373889,
+    "note": "informative only, never a validity gate: belady-decode starts from an empty arena and works online from the sequence, while lru-profile starts seeded from the ranking built on this same trace, so a seeded profile can exceed belady-decode's decode hits"
+  },
+  "results": [
+    {
+      "metrics": {
+        "episodes": [
+          {
+            "decode": {
+              "hit_rate": "2827/3360",
+              "hits": 8481,
+              "lookups": 10080
+            },
+            "episode": 0,
+            "prompt": {
+              "hit_rate": "2153/4617",
+              "hits": 2153,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 1,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 2,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 3,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 4,
+            "prompt": {
+              "hit_rate": "3520/21177",
+              "hits": 3520,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 5,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 6,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          }
+        ],
+        "first_appearance": [
+          {
+            "episode": 0,
+            "first_decode_group": {
+              "group": 325,
+              "hit_rate": "7/10",
+              "hits": 21,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 0,
+              "hit_rate": "2153/4617",
+              "hits": 2153,
+              "last_group": 324,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 1,
+            "first_decode_group": {
+              "group": 986,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 661,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 985,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 2,
+            "first_decode_group": {
+              "group": 1647,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1322,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 1646,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 3,
+            "first_decode_group": {
+              "group": 2308,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1983,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 2307,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 4,
+            "first_decode_group": {
+              "group": 4074,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 2644,
+              "hit_rate": "3520/21177",
+              "hits": 3520,
+              "last_group": 4073,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 5,
+            "first_decode_group": {
+              "group": 10256,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 8826,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 10255,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 6,
+            "first_decode_group": {
+              "group": 16438,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 15008,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 16437,
+              "lookups": 21177
+            }
+          }
+        ],
+        "overall": {
+          "decode": {
+            "hit_rate": "31157/39000",
+            "hits": 373884,
+            "lookups": 468000
+          },
+          "prompt": {
+            "hit_rate": "2858/9111",
+            "hits": 25722,
+            "lookups": 81999
+          }
+        }
+      },
+      "observed_pairs": 10966,
+      "profile_round_trip": {
+        "experts_per_layer": 512,
+        "layers": 48,
+        "matches_ranking": true,
+        "pairs": 10966
+      },
+      "prompt_weight": "0",
+      "top_pairs": [
+        {
+          "decode_lookups": 639,
+          "expert": 351,
+          "layer": 31,
+          "prompt_lookups": 21,
+          "rank": 0,
+          "weighted_count": "639"
+        },
+        {
+          "decode_lookups": 594,
+          "expert": 288,
+          "layer": 28,
+          "prompt_lookups": 0,
+          "rank": 1,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 573,
+          "expert": 351,
+          "layer": 15,
+          "prompt_lookups": 21,
+          "rank": 2,
+          "weighted_count": "573"
+        },
+        {
+          "decode_lookups": 567,
+          "expert": 393,
+          "layer": 40,
+          "prompt_lookups": 21,
+          "rank": 3,
+          "weighted_count": "567"
+        },
+        {
+          "decode_lookups": 552,
+          "expert": 67,
+          "layer": 39,
+          "prompt_lookups": 21,
+          "rank": 4,
+          "weighted_count": "552"
+        },
+        {
+          "decode_lookups": 534,
+          "expert": 130,
+          "layer": 16,
+          "prompt_lookups": 12,
+          "rank": 5,
+          "weighted_count": "534"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 191,
+          "layer": 8,
+          "prompt_lookups": 0,
+          "rank": 6,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 425,
+          "layer": 46,
+          "prompt_lookups": 21,
+          "rank": 7,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 516,
+          "expert": 507,
+          "layer": 3,
+          "prompt_lookups": 9,
+          "rank": 8,
+          "weighted_count": "516"
+        },
+        {
+          "decode_lookups": 495,
+          "expert": 340,
+          "layer": 15,
+          "prompt_lookups": 9,
+          "rank": 9,
+          "weighted_count": "495"
+        }
+      ]
+    },
+    {
+      "metrics": {
+        "episodes": [
+          {
+            "decode": {
+              "hit_rate": "4243/5040",
+              "hits": 8486,
+              "lookups": 10080
+            },
+            "episode": 0,
+            "prompt": {
+              "hit_rate": "745/1539",
+              "hits": 2235,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 1,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 2,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 3,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 4,
+            "prompt": {
+              "hit_rate": "1208/7059",
+              "hits": 3624,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 5,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 6,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          }
+        ],
+        "first_appearance": [
+          {
+            "episode": 0,
+            "first_decode_group": {
+              "group": 325,
+              "hit_rate": "7/10",
+              "hits": 21,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 0,
+              "hit_rate": "745/1539",
+              "hits": 2235,
+              "last_group": 324,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 1,
+            "first_decode_group": {
+              "group": 986,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 661,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 985,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 2,
+            "first_decode_group": {
+              "group": 1647,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1322,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 1646,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 3,
+            "first_decode_group": {
+              "group": 2308,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1983,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 2307,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 4,
+            "first_decode_group": {
+              "group": 4074,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 2644,
+              "hit_rate": "1208/7059",
+              "hits": 3624,
+              "last_group": 4073,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 5,
+            "first_decode_group": {
+              "group": 10256,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 8826,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 10255,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 6,
+            "first_decode_group": {
+              "group": 16438,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 15008,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 16437,
+              "lookups": 21177
+            }
+          }
+        ],
+        "overall": {
+          "decode": {
+            "hit_rate": "373889/468000",
+            "hits": 373889,
+            "lookups": 468000
+          },
+          "prompt": {
+            "hit_rate": "8636/27333",
+            "hits": 25908,
+            "lookups": 81999
+          }
+        }
+      },
+      "observed_pairs": 10966,
+      "profile_round_trip": {
+        "experts_per_layer": 512,
+        "layers": 48,
+        "matches_ranking": true,
+        "pairs": 10966
+      },
+      "prompt_weight": "1/8",
+      "top_pairs": [
+        {
+          "decode_lookups": 639,
+          "expert": 351,
+          "layer": 31,
+          "prompt_lookups": 21,
+          "rank": 0,
+          "weighted_count": "5133/8"
+        },
+        {
+          "decode_lookups": 594,
+          "expert": 288,
+          "layer": 28,
+          "prompt_lookups": 0,
+          "rank": 1,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 573,
+          "expert": 351,
+          "layer": 15,
+          "prompt_lookups": 21,
+          "rank": 2,
+          "weighted_count": "4605/8"
+        },
+        {
+          "decode_lookups": 567,
+          "expert": 393,
+          "layer": 40,
+          "prompt_lookups": 21,
+          "rank": 3,
+          "weighted_count": "4557/8"
+        },
+        {
+          "decode_lookups": 552,
+          "expert": 67,
+          "layer": 39,
+          "prompt_lookups": 21,
+          "rank": 4,
+          "weighted_count": "4437/8"
+        },
+        {
+          "decode_lookups": 534,
+          "expert": 130,
+          "layer": 16,
+          "prompt_lookups": 12,
+          "rank": 5,
+          "weighted_count": "1071/2"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 425,
+          "layer": 46,
+          "prompt_lookups": 21,
+          "rank": 6,
+          "weighted_count": "4197/8"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 191,
+          "layer": 8,
+          "prompt_lookups": 0,
+          "rank": 7,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 516,
+          "expert": 507,
+          "layer": 3,
+          "prompt_lookups": 9,
+          "rank": 8,
+          "weighted_count": "4137/8"
+        },
+        {
+          "decode_lookups": 495,
+          "expert": 340,
+          "layer": 15,
+          "prompt_lookups": 9,
+          "rank": 9,
+          "weighted_count": "3969/8"
+        }
+      ]
+    },
+    {
+      "metrics": {
+        "episodes": [
+          {
+            "decode": {
+              "hit_rate": "4243/5040",
+              "hits": 8486,
+              "lookups": 10080
+            },
+            "episode": 0,
+            "prompt": {
+              "hit_rate": "2276/4617",
+              "hits": 2276,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 1,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 2,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 3,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 4,
+            "prompt": {
+              "hit_rate": "277/1629",
+              "hits": 3601,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 5,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 6,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          }
+        ],
+        "first_appearance": [
+          {
+            "episode": 0,
+            "first_decode_group": {
+              "group": 325,
+              "hit_rate": "7/10",
+              "hits": 21,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 0,
+              "hit_rate": "2276/4617",
+              "hits": 2276,
+              "last_group": 324,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 1,
+            "first_decode_group": {
+              "group": 986,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 661,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 985,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 2,
+            "first_decode_group": {
+              "group": 1647,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1322,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 1646,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 3,
+            "first_decode_group": {
+              "group": 2308,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1983,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 2307,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 4,
+            "first_decode_group": {
+              "group": 4074,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 2644,
+              "hit_rate": "277/1629",
+              "hits": 3601,
+              "last_group": 4073,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 5,
+            "first_decode_group": {
+              "group": 10256,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 8826,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 10255,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 6,
+            "first_decode_group": {
+              "group": 16438,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 15008,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 16437,
+              "lookups": 21177
+            }
+          }
+        ],
+        "overall": {
+          "decode": {
+            "hit_rate": "373889/468000",
+            "hits": 373889,
+            "lookups": 468000
+          },
+          "prompt": {
+            "hit_rate": "8642/27333",
+            "hits": 25926,
+            "lookups": 81999
+          }
+        }
+      },
+      "observed_pairs": 10966,
+      "profile_round_trip": {
+        "experts_per_layer": 512,
+        "layers": 48,
+        "matches_ranking": true,
+        "pairs": 10966
+      },
+      "prompt_weight": "1/4",
+      "top_pairs": [
+        {
+          "decode_lookups": 639,
+          "expert": 351,
+          "layer": 31,
+          "prompt_lookups": 21,
+          "rank": 0,
+          "weighted_count": "2577/4"
+        },
+        {
+          "decode_lookups": 594,
+          "expert": 288,
+          "layer": 28,
+          "prompt_lookups": 0,
+          "rank": 1,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 573,
+          "expert": 351,
+          "layer": 15,
+          "prompt_lookups": 21,
+          "rank": 2,
+          "weighted_count": "2313/4"
+        },
+        {
+          "decode_lookups": 567,
+          "expert": 393,
+          "layer": 40,
+          "prompt_lookups": 21,
+          "rank": 3,
+          "weighted_count": "2289/4"
+        },
+        {
+          "decode_lookups": 552,
+          "expert": 67,
+          "layer": 39,
+          "prompt_lookups": 21,
+          "rank": 4,
+          "weighted_count": "2229/4"
+        },
+        {
+          "decode_lookups": 534,
+          "expert": 130,
+          "layer": 16,
+          "prompt_lookups": 12,
+          "rank": 5,
+          "weighted_count": "537"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 425,
+          "layer": 46,
+          "prompt_lookups": 21,
+          "rank": 6,
+          "weighted_count": "2109/4"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 191,
+          "layer": 8,
+          "prompt_lookups": 0,
+          "rank": 7,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 516,
+          "expert": 507,
+          "layer": 3,
+          "prompt_lookups": 9,
+          "rank": 8,
+          "weighted_count": "2073/4"
+        },
+        {
+          "decode_lookups": 495,
+          "expert": 340,
+          "layer": 15,
+          "prompt_lookups": 9,
+          "rank": 9,
+          "weighted_count": "1989/4"
+        }
+      ]
+    },
+    {
+      "metrics": {
+        "episodes": [
+          {
+            "decode": {
+              "hit_rate": "1207/1440",
+              "hits": 8449,
+              "lookups": 10080
+            },
+            "episode": 0,
+            "prompt": {
+              "hit_rate": "41/81",
+              "hits": 2337,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 1,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 2,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 3,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 4,
+            "prompt": {
+              "hit_rate": "3590/21177",
+              "hits": 3590,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 5,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 6,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          }
+        ],
+        "first_appearance": [
+          {
+            "episode": 0,
+            "first_decode_group": {
+              "group": 325,
+              "hit_rate": "7/10",
+              "hits": 21,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 0,
+              "hit_rate": "41/81",
+              "hits": 2337,
+              "last_group": 324,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 1,
+            "first_decode_group": {
+              "group": 986,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 661,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 985,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 2,
+            "first_decode_group": {
+              "group": 1647,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1322,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 1646,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 3,
+            "first_decode_group": {
+              "group": 2308,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1983,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 2307,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 4,
+            "first_decode_group": {
+              "group": 4074,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 2644,
+              "hit_rate": "3590/21177",
+              "hits": 3590,
+              "last_group": 4073,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 5,
+            "first_decode_group": {
+              "group": 10256,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 8826,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 10255,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 6,
+            "first_decode_group": {
+              "group": 16438,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 15008,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 16437,
+              "lookups": 21177
+            }
+          }
+        ],
+        "overall": {
+          "decode": {
+            "hit_rate": "93463/117000",
+            "hits": 373852,
+            "lookups": 468000
+          },
+          "prompt": {
+            "hit_rate": "25976/81999",
+            "hits": 25976,
+            "lookups": 81999
+          }
+        }
+      },
+      "observed_pairs": 10966,
+      "profile_round_trip": {
+        "experts_per_layer": 512,
+        "layers": 48,
+        "matches_ranking": true,
+        "pairs": 10966
+      },
+      "prompt_weight": "3/8",
+      "top_pairs": [
+        {
+          "decode_lookups": 639,
+          "expert": 351,
+          "layer": 31,
+          "prompt_lookups": 21,
+          "rank": 0,
+          "weighted_count": "5175/8"
+        },
+        {
+          "decode_lookups": 594,
+          "expert": 288,
+          "layer": 28,
+          "prompt_lookups": 0,
+          "rank": 1,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 573,
+          "expert": 351,
+          "layer": 15,
+          "prompt_lookups": 21,
+          "rank": 2,
+          "weighted_count": "4647/8"
+        },
+        {
+          "decode_lookups": 567,
+          "expert": 393,
+          "layer": 40,
+          "prompt_lookups": 21,
+          "rank": 3,
+          "weighted_count": "4599/8"
+        },
+        {
+          "decode_lookups": 552,
+          "expert": 67,
+          "layer": 39,
+          "prompt_lookups": 21,
+          "rank": 4,
+          "weighted_count": "4479/8"
+        },
+        {
+          "decode_lookups": 534,
+          "expert": 130,
+          "layer": 16,
+          "prompt_lookups": 12,
+          "rank": 5,
+          "weighted_count": "1077/2"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 425,
+          "layer": 46,
+          "prompt_lookups": 21,
+          "rank": 6,
+          "weighted_count": "4239/8"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 191,
+          "layer": 8,
+          "prompt_lookups": 0,
+          "rank": 7,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 516,
+          "expert": 507,
+          "layer": 3,
+          "prompt_lookups": 9,
+          "rank": 8,
+          "weighted_count": "4155/8"
+        },
+        {
+          "decode_lookups": 495,
+          "expert": 340,
+          "layer": 15,
+          "prompt_lookups": 9,
+          "rank": 9,
+          "weighted_count": "3987/8"
+        }
+      ]
+    },
+    {
+      "metrics": {
+        "episodes": [
+          {
+            "decode": {
+              "hit_rate": "939/1120",
+              "hits": 8451,
+              "lookups": 10080
+            },
+            "episode": 0,
+            "prompt": {
+              "hit_rate": "2348/4617",
+              "hits": 2348,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 1,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 2,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 3,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 4,
+            "prompt": {
+              "hit_rate": "3580/21177",
+              "hits": 3580,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 5,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 6,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          }
+        ],
+        "first_appearance": [
+          {
+            "episode": 0,
+            "first_decode_group": {
+              "group": 325,
+              "hit_rate": "7/10",
+              "hits": 21,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 0,
+              "hit_rate": "2348/4617",
+              "hits": 2348,
+              "last_group": 324,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 1,
+            "first_decode_group": {
+              "group": 986,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 661,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 985,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 2,
+            "first_decode_group": {
+              "group": 1647,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1322,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 1646,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 3,
+            "first_decode_group": {
+              "group": 2308,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1983,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 2307,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 4,
+            "first_decode_group": {
+              "group": 4074,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 2644,
+              "hit_rate": "3580/21177",
+              "hits": 3580,
+              "last_group": 4073,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 5,
+            "first_decode_group": {
+              "group": 10256,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 8826,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 10255,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 6,
+            "first_decode_group": {
+              "group": 16438,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 15008,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 16437,
+              "lookups": 21177
+            }
+          }
+        ],
+        "overall": {
+          "decode": {
+            "hit_rate": "4793/6000",
+            "hits": 373854,
+            "lookups": 468000
+          },
+          "prompt": {
+            "hit_rate": "8659/27333",
+            "hits": 25977,
+            "lookups": 81999
+          }
+        }
+      },
+      "observed_pairs": 10966,
+      "profile_round_trip": {
+        "experts_per_layer": 512,
+        "layers": 48,
+        "matches_ranking": true,
+        "pairs": 10966
+      },
+      "prompt_weight": "1/2",
+      "top_pairs": [
+        {
+          "decode_lookups": 639,
+          "expert": 351,
+          "layer": 31,
+          "prompt_lookups": 21,
+          "rank": 0,
+          "weighted_count": "1299/2"
+        },
+        {
+          "decode_lookups": 594,
+          "expert": 288,
+          "layer": 28,
+          "prompt_lookups": 0,
+          "rank": 1,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 573,
+          "expert": 351,
+          "layer": 15,
+          "prompt_lookups": 21,
+          "rank": 2,
+          "weighted_count": "1167/2"
+        },
+        {
+          "decode_lookups": 567,
+          "expert": 393,
+          "layer": 40,
+          "prompt_lookups": 21,
+          "rank": 3,
+          "weighted_count": "1155/2"
+        },
+        {
+          "decode_lookups": 552,
+          "expert": 67,
+          "layer": 39,
+          "prompt_lookups": 21,
+          "rank": 4,
+          "weighted_count": "1125/2"
+        },
+        {
+          "decode_lookups": 534,
+          "expert": 130,
+          "layer": 16,
+          "prompt_lookups": 12,
+          "rank": 5,
+          "weighted_count": "540"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 425,
+          "layer": 46,
+          "prompt_lookups": 21,
+          "rank": 6,
+          "weighted_count": "1065/2"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 191,
+          "layer": 8,
+          "prompt_lookups": 0,
+          "rank": 7,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 516,
+          "expert": 507,
+          "layer": 3,
+          "prompt_lookups": 9,
+          "rank": 8,
+          "weighted_count": "1041/2"
+        },
+        {
+          "decode_lookups": 495,
+          "expert": 340,
+          "layer": 15,
+          "prompt_lookups": 9,
+          "rank": 9,
+          "weighted_count": "999/2"
+        }
+      ]
+    },
+    {
+      "metrics": {
+        "episodes": [
+          {
+            "decode": {
+              "hit_rate": "2113/2520",
+              "hits": 8452,
+              "lookups": 10080
+            },
+            "episode": 0,
+            "prompt": {
+              "hit_rate": "2401/4617",
+              "hits": 2401,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 1,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 2,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 3,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 4,
+            "prompt": {
+              "hit_rate": "1178/7059",
+              "hits": 3534,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 5,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 6,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          }
+        ],
+        "first_appearance": [
+          {
+            "episode": 0,
+            "first_decode_group": {
+              "group": 325,
+              "hit_rate": "7/10",
+              "hits": 21,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 0,
+              "hit_rate": "2401/4617",
+              "hits": 2401,
+              "last_group": 324,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 1,
+            "first_decode_group": {
+              "group": 986,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 661,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 985,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 2,
+            "first_decode_group": {
+              "group": 1647,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1322,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 1646,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 3,
+            "first_decode_group": {
+              "group": 2308,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1983,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 2307,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 4,
+            "first_decode_group": {
+              "group": 4074,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 2644,
+              "hit_rate": "1178/7059",
+              "hits": 3534,
+              "last_group": 4073,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 5,
+            "first_decode_group": {
+              "group": 10256,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 8826,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 10255,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 6,
+            "first_decode_group": {
+              "group": 16438,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 15008,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 16437,
+              "lookups": 21177
+            }
+          }
+        ],
+        "overall": {
+          "decode": {
+            "hit_rate": "74771/93600",
+            "hits": 373855,
+            "lookups": 468000
+          },
+          "prompt": {
+            "hit_rate": "25984/81999",
+            "hits": 25984,
+            "lookups": 81999
+          }
+        }
+      },
+      "observed_pairs": 10966,
+      "profile_round_trip": {
+        "experts_per_layer": 512,
+        "layers": 48,
+        "matches_ranking": true,
+        "pairs": 10966
+      },
+      "prompt_weight": "5/8",
+      "top_pairs": [
+        {
+          "decode_lookups": 639,
+          "expert": 351,
+          "layer": 31,
+          "prompt_lookups": 21,
+          "rank": 0,
+          "weighted_count": "5217/8"
+        },
+        {
+          "decode_lookups": 594,
+          "expert": 288,
+          "layer": 28,
+          "prompt_lookups": 0,
+          "rank": 1,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 573,
+          "expert": 351,
+          "layer": 15,
+          "prompt_lookups": 21,
+          "rank": 2,
+          "weighted_count": "4689/8"
+        },
+        {
+          "decode_lookups": 567,
+          "expert": 393,
+          "layer": 40,
+          "prompt_lookups": 21,
+          "rank": 3,
+          "weighted_count": "4641/8"
+        },
+        {
+          "decode_lookups": 552,
+          "expert": 67,
+          "layer": 39,
+          "prompt_lookups": 21,
+          "rank": 4,
+          "weighted_count": "4521/8"
+        },
+        {
+          "decode_lookups": 534,
+          "expert": 130,
+          "layer": 16,
+          "prompt_lookups": 12,
+          "rank": 5,
+          "weighted_count": "1083/2"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 425,
+          "layer": 46,
+          "prompt_lookups": 21,
+          "rank": 6,
+          "weighted_count": "4281/8"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 191,
+          "layer": 8,
+          "prompt_lookups": 0,
+          "rank": 7,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 516,
+          "expert": 507,
+          "layer": 3,
+          "prompt_lookups": 9,
+          "rank": 8,
+          "weighted_count": "4173/8"
+        },
+        {
+          "decode_lookups": 495,
+          "expert": 340,
+          "layer": 15,
+          "prompt_lookups": 9,
+          "rank": 9,
+          "weighted_count": "4005/8"
+        }
+      ]
+    },
+    {
+      "metrics": {
+        "episodes": [
+          {
+            "decode": {
+              "hit_rate": "4213/5040",
+              "hits": 8426,
+              "lookups": 10080
+            },
+            "episode": 0,
+            "prompt": {
+              "hit_rate": "2426/4617",
+              "hits": 2426,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 1,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 2,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 3,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 4,
+            "prompt": {
+              "hit_rate": "3532/21177",
+              "hits": 3532,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 5,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 6,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          }
+        ],
+        "first_appearance": [
+          {
+            "episode": 0,
+            "first_decode_group": {
+              "group": 325,
+              "hit_rate": "7/10",
+              "hits": 21,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 0,
+              "hit_rate": "2426/4617",
+              "hits": 2426,
+              "last_group": 324,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 1,
+            "first_decode_group": {
+              "group": 986,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 661,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 985,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 2,
+            "first_decode_group": {
+              "group": 1647,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1322,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 1646,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 3,
+            "first_decode_group": {
+              "group": 2308,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1983,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 2307,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 4,
+            "first_decode_group": {
+              "group": 4074,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 2644,
+              "hit_rate": "3532/21177",
+              "hits": 3532,
+              "last_group": 4073,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 5,
+            "first_decode_group": {
+              "group": 10256,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 8826,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 10255,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 6,
+            "first_decode_group": {
+              "group": 16438,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 15008,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 16437,
+              "lookups": 21177
+            }
+          }
+        ],
+        "overall": {
+          "decode": {
+            "hit_rate": "373829/468000",
+            "hits": 373829,
+            "lookups": 468000
+          },
+          "prompt": {
+            "hit_rate": "8669/27333",
+            "hits": 26007,
+            "lookups": 81999
+          }
+        }
+      },
+      "observed_pairs": 10966,
+      "profile_round_trip": {
+        "experts_per_layer": 512,
+        "layers": 48,
+        "matches_ranking": true,
+        "pairs": 10966
+      },
+      "prompt_weight": "3/4",
+      "top_pairs": [
+        {
+          "decode_lookups": 639,
+          "expert": 351,
+          "layer": 31,
+          "prompt_lookups": 21,
+          "rank": 0,
+          "weighted_count": "2619/4"
+        },
+        {
+          "decode_lookups": 594,
+          "expert": 288,
+          "layer": 28,
+          "prompt_lookups": 0,
+          "rank": 1,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 573,
+          "expert": 351,
+          "layer": 15,
+          "prompt_lookups": 21,
+          "rank": 2,
+          "weighted_count": "2355/4"
+        },
+        {
+          "decode_lookups": 567,
+          "expert": 393,
+          "layer": 40,
+          "prompt_lookups": 21,
+          "rank": 3,
+          "weighted_count": "2331/4"
+        },
+        {
+          "decode_lookups": 552,
+          "expert": 67,
+          "layer": 39,
+          "prompt_lookups": 21,
+          "rank": 4,
+          "weighted_count": "2271/4"
+        },
+        {
+          "decode_lookups": 534,
+          "expert": 130,
+          "layer": 16,
+          "prompt_lookups": 12,
+          "rank": 5,
+          "weighted_count": "543"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 425,
+          "layer": 46,
+          "prompt_lookups": 21,
+          "rank": 6,
+          "weighted_count": "2151/4"
+        },
+        {
+          "decode_lookups": 516,
+          "expert": 507,
+          "layer": 3,
+          "prompt_lookups": 9,
+          "rank": 7,
+          "weighted_count": "2091/4"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 191,
+          "layer": 8,
+          "prompt_lookups": 0,
+          "rank": 8,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 495,
+          "expert": 340,
+          "layer": 15,
+          "prompt_lookups": 9,
+          "rank": 9,
+          "weighted_count": "2007/4"
+        }
+      ]
+    },
+    {
+      "metrics": {
+        "episodes": [
+          {
+            "decode": {
+              "hit_rate": "8441/10080",
+              "hits": 8441,
+              "lookups": 10080
+            },
+            "episode": 0,
+            "prompt": {
+              "hit_rate": "2543/4617",
+              "hits": 2543,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 1,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 2,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 3,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 4,
+            "prompt": {
+              "hit_rate": "3434/21177",
+              "hits": 3434,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 5,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 6,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          }
+        ],
+        "first_appearance": [
+          {
+            "episode": 0,
+            "first_decode_group": {
+              "group": 325,
+              "hit_rate": "7/10",
+              "hits": 21,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 0,
+              "hit_rate": "2543/4617",
+              "hits": 2543,
+              "last_group": 324,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 1,
+            "first_decode_group": {
+              "group": 986,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 661,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 985,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 2,
+            "first_decode_group": {
+              "group": 1647,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1322,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 1646,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 3,
+            "first_decode_group": {
+              "group": 2308,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1983,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 2307,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 4,
+            "first_decode_group": {
+              "group": 4074,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 2644,
+              "hit_rate": "3434/21177",
+              "hits": 3434,
+              "last_group": 4073,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 5,
+            "first_decode_group": {
+              "group": 10256,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 8826,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 10255,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 6,
+            "first_decode_group": {
+              "group": 16438,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 15008,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 16437,
+              "lookups": 21177
+            }
+          }
+        ],
+        "overall": {
+          "decode": {
+            "hit_rate": "93461/117000",
+            "hits": 373844,
+            "lookups": 468000
+          },
+          "prompt": {
+            "hit_rate": "26026/81999",
+            "hits": 26026,
+            "lookups": 81999
+          }
+        }
+      },
+      "observed_pairs": 10966,
+      "profile_round_trip": {
+        "experts_per_layer": 512,
+        "layers": 48,
+        "matches_ranking": true,
+        "pairs": 10966
+      },
+      "prompt_weight": "7/8",
+      "top_pairs": [
+        {
+          "decode_lookups": 639,
+          "expert": 351,
+          "layer": 31,
+          "prompt_lookups": 21,
+          "rank": 0,
+          "weighted_count": "5259/8"
+        },
+        {
+          "decode_lookups": 594,
+          "expert": 288,
+          "layer": 28,
+          "prompt_lookups": 0,
+          "rank": 1,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 573,
+          "expert": 351,
+          "layer": 15,
+          "prompt_lookups": 21,
+          "rank": 2,
+          "weighted_count": "4731/8"
+        },
+        {
+          "decode_lookups": 567,
+          "expert": 393,
+          "layer": 40,
+          "prompt_lookups": 21,
+          "rank": 3,
+          "weighted_count": "4683/8"
+        },
+        {
+          "decode_lookups": 552,
+          "expert": 67,
+          "layer": 39,
+          "prompt_lookups": 21,
+          "rank": 4,
+          "weighted_count": "4563/8"
+        },
+        {
+          "decode_lookups": 534,
+          "expert": 130,
+          "layer": 16,
+          "prompt_lookups": 12,
+          "rank": 5,
+          "weighted_count": "1089/2"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 425,
+          "layer": 46,
+          "prompt_lookups": 21,
+          "rank": 6,
+          "weighted_count": "4323/8"
+        },
+        {
+          "decode_lookups": 516,
+          "expert": 507,
+          "layer": 3,
+          "prompt_lookups": 9,
+          "rank": 7,
+          "weighted_count": "4191/8"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 191,
+          "layer": 8,
+          "prompt_lookups": 0,
+          "rank": 8,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 495,
+          "expert": 340,
+          "layer": 15,
+          "prompt_lookups": 9,
+          "rank": 9,
+          "weighted_count": "4023/8"
+        }
+      ]
+    },
+    {
+      "metrics": {
+        "episodes": [
+          {
+            "decode": {
+              "hit_rate": "117/140",
+              "hits": 8424,
+              "lookups": 10080
+            },
+            "episode": 0,
+            "prompt": {
+              "hit_rate": "2606/4617",
+              "hits": 2606,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 1,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 2,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "1",
+              "hits": 10080,
+              "lookups": 10080
+            },
+            "episode": 3,
+            "prompt": {
+              "hit_rate": "1",
+              "hits": 4617,
+              "lookups": 4617
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 4,
+            "prompt": {
+              "hit_rate": "292/1629",
+              "hits": 3796,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 5,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          },
+          {
+            "decode": {
+              "hit_rate": "111721/142560",
+              "hits": 111721,
+              "lookups": 142560
+            },
+            "episode": 6,
+            "prompt": {
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "lookups": 21177
+            }
+          }
+        ],
+        "first_appearance": [
+          {
+            "episode": 0,
+            "first_decode_group": {
+              "group": 325,
+              "hit_rate": "7/10",
+              "hits": 21,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 0,
+              "hit_rate": "2606/4617",
+              "hits": 2606,
+              "last_group": 324,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 1,
+            "first_decode_group": {
+              "group": 986,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 661,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 985,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 2,
+            "first_decode_group": {
+              "group": 1647,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1322,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 1646,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 3,
+            "first_decode_group": {
+              "group": 2308,
+              "hit_rate": "1",
+              "hits": 30,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 325,
+              "first_group": 1983,
+              "hit_rate": "1",
+              "hits": 4617,
+              "last_group": 2307,
+              "lookups": 4617
+            }
+          },
+          {
+            "episode": 4,
+            "first_decode_group": {
+              "group": 4074,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 2644,
+              "hit_rate": "292/1629",
+              "hits": 3796,
+              "last_group": 4073,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 5,
+            "first_decode_group": {
+              "group": 10256,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 8826,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 10255,
+              "lookups": 21177
+            }
+          },
+          {
+            "episode": 6,
+            "first_decode_group": {
+              "group": 16438,
+              "hit_rate": "0",
+              "hits": 0,
+              "lookups": 30
+            },
+            "prompt_groups": {
+              "count": 1430,
+              "first_group": 15008,
+              "hit_rate": "1033/7059",
+              "hits": 3099,
+              "last_group": 16437,
+              "lookups": 21177
+            }
+          }
+        ],
+        "overall": {
+          "decode": {
+            "hit_rate": "124609/156000",
+            "hits": 373827,
+            "lookups": 468000
+          },
+          "prompt": {
+            "hit_rate": "2939/9111",
+            "hits": 26451,
+            "lookups": 81999
+          }
+        }
+      },
+      "observed_pairs": 10966,
+      "profile_round_trip": {
+        "experts_per_layer": 512,
+        "layers": 48,
+        "matches_ranking": true,
+        "pairs": 10966
+      },
+      "prompt_weight": "1",
+      "top_pairs": [
+        {
+          "decode_lookups": 639,
+          "expert": 351,
+          "layer": 31,
+          "prompt_lookups": 21,
+          "rank": 0,
+          "weighted_count": "660"
+        },
+        {
+          "decode_lookups": 573,
+          "expert": 351,
+          "layer": 15,
+          "prompt_lookups": 21,
+          "rank": 1,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 594,
+          "expert": 288,
+          "layer": 28,
+          "prompt_lookups": 0,
+          "rank": 2,
+          "weighted_count": "594"
+        },
+        {
+          "decode_lookups": 567,
+          "expert": 393,
+          "layer": 40,
+          "prompt_lookups": 21,
+          "rank": 3,
+          "weighted_count": "588"
+        },
+        {
+          "decode_lookups": 552,
+          "expert": 67,
+          "layer": 39,
+          "prompt_lookups": 21,
+          "rank": 4,
+          "weighted_count": "573"
+        },
+        {
+          "decode_lookups": 534,
+          "expert": 130,
+          "layer": 16,
+          "prompt_lookups": 12,
+          "rank": 5,
+          "weighted_count": "546"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 425,
+          "layer": 46,
+          "prompt_lookups": 21,
+          "rank": 6,
+          "weighted_count": "543"
+        },
+        {
+          "decode_lookups": 516,
+          "expert": 507,
+          "layer": 3,
+          "prompt_lookups": 9,
+          "rank": 7,
+          "weighted_count": "525"
+        },
+        {
+          "decode_lookups": 522,
+          "expert": 191,
+          "layer": 8,
+          "prompt_lookups": 0,
+          "rank": 8,
+          "weighted_count": "522"
+        },
+        {
+          "decode_lookups": 495,
+          "expert": 340,
+          "layer": 15,
+          "prompt_lookups": 9,
+          "rank": 9,
+          "weighted_count": "504"
+        }
+      ]
+    }
+  ],
+  "schema": "magnetar:expert-weight-study@1",
+  "selected_weight": "1/4",
+  "selection_rule": "maximize overall decode hits, then overall prompt hits, then the smallest prompt weight w",
+  "shape": {
+    "experts_per_layer": 512,
+    "layers": 48
+  },
+  "tool": {
+    "name": "tools/expert_weight_study.py",
+    "version": "0.1.0"
+  },
+  "trace": {
+    "episodes": 7,
+    "groups": 21190,
+    "lookups": 549999,
+    "name": "expert-trace.txt",
+    "sha256": "219835271055b094e1cdc30b2f452d0f2270c3f090fc34eeec245c375a50259f"
+  }
+}

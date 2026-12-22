@@ -46,8 +46,10 @@ prompt lookups weigh exactly --prompt-weight.
 
 --prompt-weight is REQUIRED and accepts an exact rational as a decimal
 ("0.5") or a fraction ("1/2"), with 0 <= weight <= 1. Requiring the weight
-deliberately chooses no D1 default: task 1.3 (the measured default fraction)
-stays open.
+deliberately chooses no D1 default of its own: the measured default (prompt
+weight 1/4, task 1.3) is recorded in design.md D1 of
+openspec/changes/build-expert-rankings-from-routing-traces for callers and
+later use, not wired into this CLI.
 
 Prompts manifest (initial versioned format, schema magnetar:expert-prompts@1;
 the representativeness semantics of design D2 and a larger first manifest
