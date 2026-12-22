@@ -2003,11 +2003,44 @@ fn qwen_fixture_json_schema_constraint_keeps_every_emitted_token_on_the_grammar(
         "emitted bytes left the grammar: {:?}",
         String::from_utf8_lossy(&bytes)
     );
-    if output.finish_reason == FinishReason::EosToken {
-        let document: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("a finished output is JSON");
-        assert!(document["n"].is_i64() || document["n"].is_u64());
-    }
+    assert_eq!(output.finish_reason, FinishReason::EosToken);
+    let document: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("a finished output is JSON");
+    assert!(document["n"].is_i64() || document["n"].is_u64());
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_json_schema_constraint_ends_on_max_new_tokens_with_valid_prefix() {
+    // Deliberately bounded to one token: this covers an incomplete valid prefix,
+    // not the companion EOS/full-document case.
+    let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#;
+    let automaton = crate::output_constraints::compile(
+        &crate::output_constraints::OutputGrammar::JsonSchema(schema.into()),
+        &crate::output_constraints::ConstraintBudgets::default(),
+    )
+    .expect("the schema compiles");
+    let mut model = load_constraint_fixture_model();
+    let generation = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::json_schema(schema),
+                1,
+            ),
+            None,
+        )
+        .expect("constrained generation succeeds");
+    let output = &generation.result.output;
+    assert_eq!(output.finish_reason, FinishReason::MaxNewTokens);
+    let bytes = fixture_output_bytes(&output.generated_token_ids)
+        .expect("every emitted token is a byte token or EOS");
+    assert!(!bytes.is_empty(), "the bounded run must emit a prefix");
+    assert!(
+        automaton.run(automaton.start(), &bytes).is_some(),
+        "emitted bytes left the grammar: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(!automaton.matches(&bytes), "the prefix must be incomplete");
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -2031,7 +2064,7 @@ fn qwen_fixture_constraint_with_no_valid_token_fails_with_a_structured_error() {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
-fn qwen_fixture_unsupported_constraint_is_refused_before_decoding() {
+fn qwen_fixture_unsupported_constraint_fails_with_a_structured_error() {
     let mut model = load_constraint_fixture_model();
     let error = model
         .generate(
@@ -2210,7 +2243,7 @@ fn qwen_fixture_ebnf_alternation_constraint_finishes_on_eos() {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
-fn qwen_fixture_ebnf_unsupported_constraint_is_refused_before_decoding() {
+fn qwen_fixture_ebnf_unsupported_constraint_fails_with_a_structured_error() {
     let mut model = load_constraint_fixture_model();
     let error = model
         .generate(
