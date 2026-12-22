@@ -2122,3 +2122,167 @@ fn qwen_fixture_constraint_over_its_budget_is_a_structured_rejection() {
         "{error:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The EBNF kind (`enforce-precompiled-output-constraints` tasks 2.2 and 2.3)
+// on the Qwen fixture, through the same request path and helpers as the
+// regex and JSON Schema tests above.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_ebnf_constraint_emits_only_grammar_tokens_and_finishes_on_eos() {
+    let grammar = crate::output_constraints::OutputGrammar::Ebnf("s = \"a\" \"b\" ;".into());
+    let automaton = crate::output_constraints::compile(
+        &grammar,
+        &crate::output_constraints::ConstraintBudgets::default(),
+    )
+    .expect("the grammar compiles");
+    let mut model = load_constraint_fixture_model();
+    let generation = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::ebnf("s = \"a\" \"b\" ;"),
+                8,
+            ),
+            None,
+        )
+        .expect("constrained generation succeeds");
+    let output = &generation.result.output;
+    let bytes = fixture_output_bytes(&output.generated_token_ids)
+        .expect("every emitted token is a byte token or EOS");
+    // Every prefix of the output stays on the grammar, and the finished
+    // output is the grammar's only word: in each state exactly one token is
+    // allowed, so the loop emits "a", then "b", then EOS.
+    assert!(
+        automaton.run(automaton.start(), &bytes).is_some(),
+        "emitted bytes left the grammar: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        automaton.matches(&bytes),
+        "{:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(bytes.as_slice(), b"ab".as_slice());
+    assert_eq!(output.finish_reason, FinishReason::EosToken);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_ebnf_alternation_constraint_finishes_on_eos() {
+    let grammar =
+        crate::output_constraints::OutputGrammar::Ebnf("s = \"a\" \"b\" | \"c\" ;".into());
+    let automaton = crate::output_constraints::compile(
+        &grammar,
+        &crate::output_constraints::ConstraintBudgets::default(),
+    )
+    .expect("the grammar compiles");
+    let mut model = load_constraint_fixture_model();
+    let generation = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::ebnf("s = \"a\" \"b\" | \"c\" ;"),
+                8,
+            ),
+            None,
+        )
+        .expect("constrained generation succeeds");
+    let output = &generation.result.output;
+    let bytes = fixture_output_bytes(&output.generated_token_ids)
+        .expect("every emitted token is a byte token or EOS");
+    // Both branches end in an accepting state with no continuation, so EOS
+    // is the only allowed token there and the loop finishes on it.
+    assert!(
+        automaton.run(automaton.start(), &bytes).is_some(),
+        "emitted bytes left the grammar: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        automaton.matches(&bytes),
+        "{:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text == "ab" || text == "c", "unexpected output {text:?}");
+    assert_eq!(output.finish_reason, FinishReason::EosToken);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_ebnf_unsupported_constraint_is_refused_before_decoding() {
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::ebnf("s = s \"a\" | \"b\" ;"),
+                4,
+            ),
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("left recursion is refused"));
+    assert!(
+        matches!(&error, InferenceApiError::Unsupported { reason } if reason.contains("left recursion in rule `s`")),
+        "{error:?}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_ebnf_constraint_over_its_budget_is_a_structured_rejection() {
+    // A shared ConstraintBudgets knob, as the regex budget test above does.
+    let mut shared = crate::output_constraints::OutputConstraint::ebnf("s = \"a\" \"b\" ;");
+    shared.budgets.max_source_bytes = 8;
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(constrained_request(shared, 4), None)
+        .err()
+        .unwrap_or_else(|| panic!("the source-byte budget refuses the grammar"));
+    assert!(
+        matches!(&error, InferenceApiError::GenerationRejected { reason } if reason.contains("source bytes")),
+        "{error:?}"
+    );
+
+    // The default GrammarBudgets rule limit (64) has no request knob:
+    // 66 distinct rule names exceed it through the request path, as in
+    // ebnf_default_rule_budget_is_enforced_through_the_shared_entry.
+    let mut text = String::from("s = r0 ;\n");
+    for index in 0..65 {
+        text.push_str(&format!("r{index} = \"a\" ;\n"));
+    }
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(
+            constrained_request(crate::output_constraints::OutputConstraint::ebnf(text), 4),
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("the rule budget refuses the grammar"));
+    assert!(
+        matches!(&error, InferenceApiError::GenerationRejected { reason } if reason.contains("grammar rules")),
+        "{error:?}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn qwen_fixture_ebnf_constraint_with_no_valid_token_fails_with_a_structured_error() {
+    // The first byte of "é" (0xC3) is not a whole-UTF-8 token in the byte
+    // fixture, so no token can start the output.
+    let mut model = load_constraint_fixture_model();
+    let error = model
+        .generate(
+            constrained_request(
+                crate::output_constraints::OutputConstraint::ebnf("s = \"é\" ;"),
+                4,
+            ),
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("no unconstrained fallback is produced"));
+    assert!(
+        matches!(&error, InferenceApiError::GenerationFailed { reason } if reason.contains("no valid token")),
+        "{error:?}"
+    );
+}
