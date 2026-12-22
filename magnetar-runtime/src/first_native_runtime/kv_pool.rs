@@ -231,6 +231,12 @@ pub(crate) fn kv_set_bytes_with_provider_report(
     precisions: KvPrecisions,
     provider: Option<&dyn ProviderExecutionApi>,
 ) -> u64 {
+    // Without a Provider report, use the original aggregate formula directly.
+    if provider.is_none() {
+        return kv_bytes_per_token(config, precisions)
+            .saturating_mul(capacity)
+            .saturating_add(kv_exact_head_bytes(config, precisions, capacity));
+    }
     let head_dimensions = config.kv_head_dimensions();
     let mut bytes = 0u64;
     // Iterated over the two width vectors, like `kv_exact_head_bytes`: a
