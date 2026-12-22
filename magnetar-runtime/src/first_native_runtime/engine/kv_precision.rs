@@ -151,18 +151,24 @@ impl E2eRuntimeModelExecutionEngine {
         Ok(())
     }
 
-    /// The bytes of one store set of `capacity` rows: the K and V of every
-    /// layer that keeps its own, at that layer's widths
-    /// (`per-layer-kv-geometry`; V's own width under latent attention,
-    /// `express-latent-attention-forms`).
-    /// At their stored size in `precisions` (`turboquant-kv-history`).
-    pub(super) fn kv_set_bytes(&self, capacity: u64, precisions: KvPrecisions) -> u64 {
-        kv_bytes_per_token(&self.fixture.config, precisions)
-            .saturating_mul(capacity)
-            .saturating_add(super::super::kv_pool::kv_exact_head_bytes(
-                &self.fixture.config,
-                precisions,
-                capacity,
-            ))
+    /// The bytes of one store set of `capacity` rows, reconciled with the
+    /// Provider reports the dispatch admits each store at
+    /// (`quantize-kv-history` 1.6): a compact non-f32 store with a head is
+    /// accounted at the same `kv_store_stored_bytes` report, every other
+    /// store at the Runtime formula accounting. The prefill passes the
+    /// resolved execution API, propagating resolution failure; `None` --
+    /// direct callers and tests only -- keeps the formula accounting.
+    pub(super) fn kv_set_bytes(
+        &self,
+        capacity: u64,
+        precisions: KvPrecisions,
+        provider: Option<&dyn ProviderExecutionApi>,
+    ) -> u64 {
+        super::super::kv_pool::kv_set_bytes_with_provider_report(
+            &self.fixture.config,
+            capacity,
+            precisions,
+            provider,
+        )
     }
 }

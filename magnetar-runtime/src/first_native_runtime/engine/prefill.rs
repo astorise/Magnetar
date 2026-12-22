@@ -288,11 +288,18 @@ impl E2eRuntimeModelExecutionEngine {
                     bucket if context >= rows_needed => bucket.min(context),
                     bucket => bucket,
                 };
+                // The pool-set bytes are accounted at the same Provider
+                // report the dispatch admits each store at
+                // (`quantize-kv-history` 1.6). The dispatch resolves the
+                // same execution API and fails without it, so a resolution
+                // failure propagates here rather than silently falling
+                // back to the formula accounting.
+                let execution_api = resolve_kernel_execution_provider(runtime, &provider)?;
                 let (set, dropped) = self.kv_pool.acquire(
                     &key,
                     capacity,
                     precisions,
-                    self.kv_set_bytes(capacity, precisions),
+                    self.kv_set_bytes(capacity, precisions, Some(execution_api.as_ref())),
                     provider,
                 );
                 (set, capacity, dropped)

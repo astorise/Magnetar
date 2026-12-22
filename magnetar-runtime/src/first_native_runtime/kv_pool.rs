@@ -207,6 +207,90 @@ pub(crate) fn kv_exact_head_bytes(
         })
 }
 
+/// The bytes of one store set of `capacity` rows: the K and V of every
+/// layer that keeps its own, at that layer's widths and head widths
+/// (`per-layer-kv-geometry`; V's own width under latent attention,
+/// `express-latent-attention-forms`), in `precisions`
+/// (`turboquant-kv-history`).
+///
+/// Reconciled with the dispatch's per-store admission
+/// (`quantize-kv-history` 1.6): a compact non-f32 store with a head --
+/// exactly the stores the dispatch admits through the Provider -- is
+/// accounted at the same `ProviderExecutionApi::kv_store_stored_bytes`
+/// report the dispatch admits it at, which already includes the store's
+/// exact head (never added twice). Every other store keeps the Runtime
+/// formula accounting of [`kv_bytes_per_token`] and
+/// [`kv_exact_head_bytes`], and so does a store whose report is `None`;
+/// with no execution API passed (`None`, direct callers and tests only --
+/// the prefill propagates resolution failure), every store keeps it. The
+/// default report is that formula, so a Provider that does not override it
+/// leaves the bytes unchanged.
+pub(crate) fn kv_set_bytes_with_provider_report(
+    config: &FirstNativeModelConfig,
+    capacity: u64,
+    precisions: KvPrecisions,
+    provider: Option<&dyn ProviderExecutionApi>,
+) -> u64 {
+    let head_dimensions = config.kv_head_dimensions();
+    let mut bytes = 0u64;
+    // Iterated over the two width vectors, like `kv_exact_head_bytes`: a
+    // layer counts when it keeps both its K and V rows. The head
+    // dimensions are looked up positionally, like `kv_bytes_per_token`'s
+    // three-way zip: a layer beyond their length, or whose entry is
+    // `None`, has no head -- it counts no rows and keeps only its
+    // exact-head bytes, exactly as the two helpers account it.
+    for (layer, (key, value)) in config
+        .kv_row_widths()
+        .into_iter()
+        .zip(config.kv_value_row_widths())
+        .enumerate()
+    {
+        let (Some(key), Some(value)) = (key, value) else {
+            continue;
+        };
+        let heads = head_dimensions.get(layer).copied().flatten();
+        for (precision, width, head) in [
+            (precisions.k, key, heads.map(|heads| heads.0)),
+            (precisions.v, value, heads.map(|heads| heads.1)),
+        ] {
+            // Mirror the dispatch's admission condition: a compact non-f32
+            // store with a head takes the Provider's report, which already
+            // includes its exact head (never added twice). Anything else
+            // keeps the formula accounting -- its rows at the stored size
+            // of its geometry (none without a head dimension; the f32
+            // descriptor's bytes when the precision cannot store the
+            // geometry), plus its exact head kept as f32.
+            let reported = match (head, provider) {
+                (Some(head), Some(provider)) if precision != KvStorePrecision::F32 => provider
+                    .kv_store_stored_bytes(precision, capacity, width, head, precisions.exact_rows),
+                _ => None,
+            };
+            let formula = || -> u64 {
+                let rows = head
+                    .map(|head| {
+                        precision
+                            .stored_bytes(1, width, head)
+                            .unwrap_or_else(|| width.saturating_mul(4))
+                    })
+                    .unwrap_or(0)
+                    .saturating_mul(capacity);
+                let exact = if precision.is_turboquant() {
+                    precisions
+                        .exact_rows
+                        .min(capacity)
+                        .saturating_mul(width)
+                        .saturating_mul(4)
+                } else {
+                    0
+                };
+                rows.saturating_add(exact)
+            };
+            bytes = bytes.saturating_add(reported.unwrap_or_else(formula));
+        }
+    }
+    bytes
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KvStoreSpec {
     pub(crate) capacity: u64,
