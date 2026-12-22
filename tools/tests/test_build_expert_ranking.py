@@ -299,6 +299,11 @@ class RoundTripTest(BuilderCase):
         self.assertEqual(pairs, [(0, 0), (1, 1), (0, 1), (1, 0)])
 
     def test_strp_round_trips_through_the_replay_cli(self):
+        # CLI acceptance/smoke leg ONLY: test_strp_round_trips_through_replay_read_profile
+        # (above) is the test asserting the exact pairs via read_profile. This
+        # subprocess only proves the replay CLI accepts the emitted STRP
+        # end-to-end (exit 0, the policy runs); do NOT rely on its rounded
+        # stdout to assert the ranking.
         trace = self.trace(TRACE_A)
         _, _, out, _ = self.build([trace], weight="1")
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
@@ -366,6 +371,47 @@ class SidecarTest(BuilderCase):
         self.assertEqual((top["layer"], top["expert"]), (0, 0))
         self.assertEqual((top["decode_lookups"], top["prompt_lookups"]), (4, 1))
         self.assertEqual(top["weighted_count"], "5")
+
+
+class SourceManifestIdentityTest(BuilderCase):
+    """PR #455 review (issuecomment-7963821492): the display-only `source`
+    string carries the COMPLETE prompts manifest identity as deterministic
+    canonical JSON, next to the builder/version and all digests."""
+
+    def test_source_carries_the_complete_canonical_manifest_identity(self):
+        doc = manifest_doc()
+        # a second question with non-ASCII text proves every question
+        # id/text/length_tokens is embedded and ensure_ascii=False is used
+        doc["questions"].append({"id": "q2", "text": "Größe?", "length_tokens": 7})
+        trace = self.trace(TRACE_A)
+        _, provenance, _, _ = self.build([trace], weight="1", doc=doc)
+        source = provenance["source"]
+        # the exact canonical manifest JSON of the decided format
+        canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False)
+        self.assertIn(canonical, source)
+        # explicit schema and checkpoint identity
+        self.assertIn('"schema":"magnetar:expert-prompts@1"', source)
+        self.assertIn('"component_digest":"sha256:component-digest"', source)
+        self.assertIn('"model_revision":"rev-1"', source)
+        self.assertIn('"layers":2', source)
+        self.assertIn('"experts_per_layer":4', source)
+        # explicit template and every question id/text/length_tokens
+        self.assertIn('"template":"chat-template"', source)
+        self.assertIn('"id":"q1"', source)
+        self.assertIn('"text":"What is 2+2?"', source)
+        self.assertIn('"length_tokens":5', source)
+        self.assertIn('"id":"q2"', source)
+        self.assertIn('"text":"Größe?"', source)
+        self.assertIn('"length_tokens":7', source)
+        # builder name/version and the manifest/trace digests are still carried
+        self.assertIn(builder.BUILDER_NAME, source)
+        self.assertIn(builder.BUILDER_VERSION, source)
+        self.assertIn(provenance["manifest_sha256"], source)
+        for entry in provenance["traces"]:
+            self.assertIn(entry["sha256"], source)
+        # the display-only framing is preserved
+        self.assertIn("display-only", source)
 
 
 class ManifestValidationTest(BuilderCase):

@@ -12,6 +12,8 @@ Note (2026-12-22, tasks 1.1/1.2 slice): the builder requires an explicit `--prom
 
 A ranking is representative for the prompt distribution its manifest declares — the questions, their template, their lengths, the checkpoint identity — and nothing else. The declaration travels in the `source` string (display-only) and in the provenance sidecar next to the STRP file. A ranking SHALL NOT be described as general unless a measurement on prompts held out from its manifest shows it (task 4 below). This bound comes from the recorded evidence: two questions in the one recorded trace cover each other poorly in both directions.
 
+Note (2026-12-22, PR #455 review issuecomment-7963821492): the `source` string format is DECIDED — the existing spec is satisfied literally, not weakened. `source` carries the COMPLETE prompts manifest identity as deterministic canonical JSON, `json.dumps(manifest, sort_keys=True, separators=(',', ':'), ensure_ascii=False)` — schema, checkpoint `component_digest`/`model_revision`/`layers`/`experts_per_layer`, `template`, and every question `id`/`text`/`length_tokens` — alongside the builder name/version, the manifest SHA-256 and every trace SHA-256, in the format `... prompts manifest sha256 <digest> canonical <json>, traces sha256 ...; display-only ...`. No sidecar field was removed and the schema version is unchanged (`magnetar:expert-ranking-provenance@1`). Limitation: the `source` size scales with the manifest (every question text is embedded), so the Component export bounds remain with tasks 3.1/3.3 and any size cap is a Component-side decision; the Component repin/serving (task 3.2) remains open — the source format is decided, the serving is not.
+
 ## D3. Where the builder lives
 
 `tools/`, next to `tools/expert_policy_replay.py`, which already parses the trace format and reads STRP v1 profiles (`--profile`): the builder emits exactly what the replay reads, so every built ranking is immediately replayable. The builder is a Python tool with no Runtime crate dependency; cross-platform consideration is limited to the tool (paths, digests), not to native Runtime code.
@@ -19,6 +21,10 @@ A ranking is representative for the prompt distribution its manifest declares �
 ## D4. The measurement that earns a ranking
 
 Two arms, mirroring task 4.2 of `serve-expert-popularity-from-components`: (1) replay plain LRU against LRU seeded with the built ranking (`lru-profile`) on prompts held out from the builder's manifest, at the recorded arena size and larger; (2) one GPU run comparing the first appearance of each question with and without the seeding at the same capacity. A built ranking replaces nothing until both arms measure at least as well as the Strata ranking they would sit beside.
+
+## Publication atomicity (open, task 1.4)
+
+Recorded 2026-12-22 (PR #455 review issuecomment-7963821492): the builder currently writes the STRP first and the sidecar second, so a sidecar write failure can leave an STRP without its provenance sidecar. Publication is NOT claimed failure-atomic, and no rushed two-file rename protocol is implemented in the task-1.1 slice. Task 1.4 (open, unticked) requires, before Component bundling (task 3.1): temporary files for both outputs, a documented rename/cleanup protocol that preserves any pre-existing outputs, and fault-injection tests for the failure of each write and each rename.
 
 ## Corrections (2026-12-22, PR #455 review)
 

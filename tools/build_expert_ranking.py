@@ -26,7 +26,17 @@ openspec/changes/build-expert-rankings-from-routing-traces), and emits:
     carrying the builder identity, the exact weights, the full manifest
     identity, the SHA-256 of the manifest and of every trace, the shape, the
     per-pair raw and weighted counts, the tie-break and a display-only
-    `source` string for the Component export (task 3.2).
+    `source` string for the Component export (task 3.2). The `source` string
+    carries the COMPLETE prompts manifest identity as deterministic canonical
+    JSON — json.dumps(manifest, sort_keys=True, separators=(',', ':'),
+    ensure_ascii=False): schema, checkpoint component_digest/model_revision/
+    layers/experts_per_layer, template, and every question
+    id/text/length_tokens — next to the builder name/version, the manifest
+    SHA-256 and every trace SHA-256, in the format '... prompts manifest
+    sha256 <digest> canonical <json>, traces sha256 ...; display-only ...'.
+    Limitation: the `source` size scales with the manifest (every question
+    text is embedded); any export size bound is a Component-side decision
+    (tasks 3.1/3.3), and the Component repin/serving (task 3.2) remains open.
 
 Only observed pairs are emitted, hottest first; no order is invented for
 unobserved pairs. Pairs are ordered by weighted count descending, then layer
@@ -72,7 +82,12 @@ misread.
 Every output is serialized in memory before anything is written; output and
 sidecar paths that alias any input (a trace or the manifest) — by normalized
 real path, symlink or hardlink (os.path.samefile on existing files) — or that
-alias each other are refused before either file is opened.
+alias each other are refused before either file is opened. Publication is NOT
+failure-atomic: the STRP is written first and the sidecar second, so a sidecar
+write failure can leave an STRP without its provenance sidecar (open task 1.4
+requires temporary files and a documented rename/cleanup protocol preserving
+any pre-existing outputs, with fault-injection tests, before Component
+bundling).
 """
 import argparse
 import hashlib
@@ -255,9 +270,18 @@ def build_sidecar(manifest, manifest_raw, manifest_path, trace_paths, shape,
             traces.append({"path": path, "sha256": hashlib.sha256(f.read()).hexdigest()})
     manifest_digest = hashlib.sha256(manifest_raw).hexdigest()
     trace_digests = " ".join(entry["sha256"] for entry in traces)
+    # The COMPLETE prompts manifest identity as deterministic canonical JSON
+    # (decided source format, PR #455 review issuecomment-7963821492): schema,
+    # checkpoint component_digest/model_revision/layers/experts_per_layer,
+    # template, and every question id/text/length_tokens. Limitation: the
+    # source size scales with the manifest; Component export bounds remain
+    # with tasks 3.1/3.3 and the Component repin/serving (task 3.2) is open.
+    canonical_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=False)
     layers, experts = shape["layers"], shape["experts_per_layer"]
     source = (f"{BUILDER_NAME} {BUILDER_VERSION}, prompts manifest {MANIFEST_SCHEMA} "
-              f"sha256 {manifest_digest}, traces sha256 {trace_digests}; display-only "
+              f"sha256 {manifest_digest} canonical {canonical_manifest}, "
+              f"traces sha256 {trace_digests}; display-only "
               f"provenance, representative only for the declared manifest")
     doc = {
         "schema": PROVENANCE_SCHEMA,
