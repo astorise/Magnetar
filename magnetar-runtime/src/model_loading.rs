@@ -1364,11 +1364,12 @@ pub fn read_tensor_payload(
 }
 
 /// The packed format `tensor` keeps when offered packed, `None` when it is
-/// only ever dequantized: its storage dtype has no packed form (`Q8_0`, the
-/// `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K` and `Q6_K` k-quants, and the IQ2, IQ3 and IQ4
-/// i-quants do), it is not a matrix, it is an untransposed k-quant or
-/// i-quant (an embedding table, read row by row), or its stored rows are
-/// not whole blocks.
+/// only ever dequantized: its storage dtype has no packed form (any dtype
+/// the match below does not map, including the unquantized bool, integer
+/// and float dtypes), it is not a 2D matrix, or its stored rows are not whole
+/// blocks. Transposed projections and untransposed tables (such as embedding
+/// tables, read row by row) alike keep the packed form when the stored rows
+/// are whole blocks.
 pub fn packed_weight_format(
     tensor: &ModelTensorMetadata,
 ) -> Result<Option<crate::packed_weight::PackedWeightFormat>, ModelLoadingError> {
@@ -1426,10 +1427,10 @@ pub fn resident_weight_bytes(tensor: &ModelTensorMetadata) -> u64 {
 
 /// The packed form of a block-quantized 2D weight
 /// (`execute-direct-quantized-weights`), from the tensor's own validated
-/// storage bytes: `Ok(None)` when its storage dtype has no packed form
-/// (`Q8_0`, the `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K` and `Q6_K` k-quants, and the
-/// IQ2, IQ3 and IQ4 i-quants), it is not a matrix, or its stored rows are
-/// not whole blocks. The bytes are checked
+/// storage bytes: `Ok(None)` when [`packed_weight_format`] returns `Ok(None)`
+/// (the storage dtype has no packed form, the tensor is not a 2D matrix, or
+/// its stored rows are not whole blocks). Storage-metadata errors, digest
+/// mismatches and invalid packed bytes return `Err`. The bytes are checked
 /// against the shape and against the declared content digest first, as for
 /// any other storage dtype.
 pub fn packed_weight_from_raw_bytes(
