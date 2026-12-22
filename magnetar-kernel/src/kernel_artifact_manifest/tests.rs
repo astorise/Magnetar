@@ -870,6 +870,118 @@ fn kernel_exchange_archive_enforces_entry_count_limit() {
 }
 
 #[test]
+fn kernel_exchange_archive_corrupt_tar_truncated_mid_entry_leaves_partial_extraction() {
+    let (entries, digest) = kernel_bundle_tar_entries(b"corrupt-archive-truncated-blob");
+    let entry_refs: Vec<(&str, &[u8])> = entries.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+    let tar_bytes = build_kernel_bundle_tar(&entry_refs);
+    // Cut the archive in the middle of the second entry's data: the manifest
+    // entry is complete, the blob entry keeps only half of its bytes.
+    let first_entry_padded = entries[0].1.len().div_ceil(512) * 512;
+    let second_entry_data = 512 + first_entry_padded + 512;
+    let cut = second_entry_data + entries[1].1.len() / 2;
+    let truncated = &tar_bytes[..cut];
+
+    let dir = temp_kernel_bundle_dir("archive-corrupt-truncated");
+    let outcome = extract_kernel_exchange_archive(
+        std::io::Cursor::new(truncated),
+        false,
+        &dir,
+        &KernelExchangeArchiveLimits::default(),
+    );
+    assert!(matches!(
+        outcome,
+        Err(KernelManifestError::InternalError { .. })
+    ));
+    // Behavior pin (task 3.1, corrupt archive): extraction streams entries to
+    // disk as they are read, so an archive corrupted mid-stream fails with a
+    // PARTIAL extraction left on disk. Every entry completed before the
+    // corruption point is present in full, and the cut entry is present with
+    // only the bytes read before the cut -- the tar reader reports the short
+    // read as end-of-entry, and the failure only surfaces on the next header.
+    // The destination must never be treated as a valid bundle after an Err.
+    assert!(dir.join(KERNEL_MANIFEST_FILE_NAME).is_file());
+    let blob_path = dir.join("blobs").join("sha256").join(&digest);
+    assert!(blob_path.is_file());
+    assert_eq!(
+        fs::metadata(&blob_path).unwrap().len(),
+        (entries[1].1.len() / 2) as u64
+    );
+    // The partial state is not silent downstream: bundle validation rejects
+    // the truncated blob against the size and digest the manifest declares.
+    let bundle = KernelExchangeBundle::open(&dir);
+    let validation = validate_kernel_exchange_bundle(&bundle, &KernelManifestLimits::default());
+    assert!(matches!(
+        validation,
+        Err(KernelManifestError::BundleBlobSizeMismatch { .. })
+            | Err(KernelManifestError::BundleBlobDigestMismatch { .. })
+    ));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn kernel_exchange_archive_corrupt_non_tar_bytes_are_rejected() {
+    // Well over one 512-byte header block of non-tar bytes: the first header
+    // checksum cannot validate, so extraction fails before any entry is
+    // written.
+    let garbage = b"these bytes are not a tar archive at all".repeat(32);
+    let dir = temp_kernel_bundle_dir("archive-corrupt-not-a-tar");
+    let outcome = extract_kernel_exchange_archive(
+        std::io::Cursor::new(&garbage),
+        false,
+        &dir,
+        &KernelExchangeArchiveLimits::default(),
+    );
+    assert!(matches!(
+        outcome,
+        Err(KernelManifestError::InternalError { .. })
+    ));
+    // Behavior pin: nothing was extracted -- the destination holds no bundle
+    // file, only the directories the test helper pre-created.
+    assert!(!dir.join(KERNEL_MANIFEST_FILE_NAME).exists());
+    assert_eq!(
+        fs::read_dir(dir.join("blobs").join("sha256"))
+            .unwrap()
+            .count(),
+        0
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn kernel_exchange_archive_corrupt_invalid_gzip_stream_is_rejected() {
+    let (entries, _digest) = kernel_bundle_tar_entries(b"corrupt-archive-gzip-blob");
+    let entry_refs: Vec<(&str, &[u8])> = entries.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+    let tar_bytes = build_kernel_bundle_tar(&entry_refs);
+    let mut gz_bytes = gzip_compress(&tar_bytes);
+    // Corrupt the gzip magic: the stream is presented as gzip
+    // (gzip_compressed = true) but is not a valid gzip member, so the decoder
+    // fails on the first read.
+    gz_bytes[0] = 0x00;
+
+    let dir = temp_kernel_bundle_dir("archive-corrupt-gzip");
+    let outcome = extract_kernel_exchange_archive(
+        std::io::Cursor::new(&gz_bytes),
+        true,
+        &dir,
+        &KernelExchangeArchiveLimits::default(),
+    );
+    assert!(matches!(
+        outcome,
+        Err(KernelManifestError::InternalError { .. })
+    ));
+    // Behavior pin: the decoder fails before any entry is read, so nothing
+    // was extracted to the destination.
+    assert!(!dir.join(KERNEL_MANIFEST_FILE_NAME).exists());
+    assert_eq!(
+        fs::read_dir(dir.join("blobs").join("sha256"))
+            .unwrap()
+            .count(),
+        0
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn kernel_manifest_evaluate_trust_pipeline_stage_delegates_to_sole_authority() {
     assert_eq!(
         evaluate_manifest_trust(true),
