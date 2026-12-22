@@ -129,6 +129,7 @@ struct Harness {
     runtime: Runtime,
     instance: ModelInstanceId,
     engine: E2eRuntimeModelExecutionEngine,
+    provider: Arc<ReferenceCpuProvider>,
 }
 
 impl Harness {
@@ -136,9 +137,10 @@ impl Harness {
         let fixture = e2e_fixture().expect("fixture builds");
         let mut config = crate::RuntimeConfig::default();
         config.memory.max_runtime_bytes = max_runtime_bytes;
+        let provider = Arc::new(ReferenceCpuProvider::new());
         let mut runtime = Runtime::builder()
             .config(config)
-            .register_provider(Arc::new(ReferenceCpuProvider::new()))
+            .register_provider(provider.clone())
             .trust_store(
                 ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
             )
@@ -156,16 +158,33 @@ impl Harness {
             runtime,
             instance,
             engine,
+            provider,
         })
     }
 
     fn request(&self, id: &str, prompt: &[TokenId], max_new_tokens: usize) -> GenerationRequest {
+        self.request_in_precisions(id, prompt, max_new_tokens, None)
+    }
+
+    /// [`Self::request`] whose generation asks for KV stores in `precisions`
+    /// (`quantize-kv-history` 1.1).
+    fn request_in_precisions(
+        &self,
+        id: &str,
+        prompt: &[TokenId],
+        max_new_tokens: usize,
+        precisions: Option<KvPrecisions>,
+    ) -> GenerationRequest {
         let tokenized = tokenize_prompt_input(
             &self.fixture.tokenizer,
             TokenizationRequest::new(PromptInput::TokenIds(prompt.to_vec())),
             None,
         )
         .unwrap();
+        let mut parameters = GenerationParameters::greedy();
+        if let Some(precisions) = precisions {
+            parameters = parameters.with_kv_precisions(precisions);
+        }
         prepare_generation(
             &self.runtime,
             build_generation_request(
@@ -175,7 +194,7 @@ impl Harness {
                 generation_tokenizer_reference(&self.fixture),
                 tokenized,
                 max_new_tokens,
-                GenerationParameters::greedy(),
+                parameters,
                 StopConditions::default(),
                 StreamingMode::Disabled,
             ),
@@ -443,6 +462,100 @@ fn a_refused_admission_reclaims_the_pool_s_free_sets() {
         attempt(high, false).is_ok(),
         "no reclaim is needed at this budget"
     );
+}
+
+/// `quantize-kv-history` 1.2: a KV store in a compact precision is admitted
+/// through the Memory Manager at the stored size its Provider reports for
+/// it, and the Provider creates the store in that precision, so the admitted
+/// and allocated sizes match.
+#[test]
+fn a_compact_store_is_admitted_at_its_providers_reported_stored_size() {
+    let mut harness = Harness::new(None).unwrap();
+    let request = harness.request_in_precisions(
+        "bf16",
+        &[3, 9, 4],
+        3,
+        Some(KvPrecisions::uniform(KvStorePrecision::Bf16)),
+    );
+    harness
+        .prefill(&request, true)
+        .expect("the bf16 prefill runs");
+    let spec = harness
+        .engine
+        .kv_pool
+        .current("bf16")
+        .expect("the pool holds the request's set");
+    let set = spec.pool_set.expect("a bucketed prefill pools its stores");
+    let execution_api = resolve_kernel_execution_provider(&harness.runtime, &provider()).unwrap();
+    // The fixture's per-layer store geometry, as the dispatch reads it.
+    let config = &harness.fixture.config;
+    let key_widths = config.kv_row_widths();
+    let value_widths = config.kv_value_row_widths();
+    let head_dimensions = config.kv_head_dimensions();
+    for layer in 0..key_widths.len() {
+        for (role, width, head) in [
+            (
+                "k",
+                key_widths[layer],
+                head_dimensions[layer].map(|heads| heads.0),
+            ),
+            (
+                "v",
+                value_widths[layer],
+                head_dimensions[layer].map(|heads| heads.1),
+            ),
+        ] {
+            let (Some(width), Some(head)) = (width, head) else {
+                continue;
+            };
+            let store = pooled_kv_store_id(set, layer, role);
+            // The allocated side: the Provider created the store in bf16.
+            assert_eq!(
+                harness.provider.executor().kv_store_precision(&store),
+                Some((KvStorePrecision::Bf16, head)),
+                "layer {layer} {role}: the Provider allocated a bf16 store"
+            );
+            // The admitted side: the Memory Manager holds the store at the
+            // size the Provider reports for it, asked through the same
+            // trait object the dispatch admitted with.
+            let allocation = harness
+                .runtime
+                .memory()
+                .tensor_residency(&store)
+                .and_then(|residency| residency.allocation)
+                .unwrap_or_else(|| panic!("layer {layer} {role}: the store is admitted"));
+            assert!(
+                harness.runtime.memory().is_live_allocation(allocation),
+                "layer {layer} {role}: the admission is live"
+            );
+            let admitted = harness
+                .runtime
+                .memory()
+                .allocations()
+                .find(|entry| entry.id == allocation)
+                .expect("the allocation is in the ledger")
+                .request
+                .size_bytes;
+            let reported = execution_api
+                .kv_store_stored_bytes(
+                    KvStorePrecision::Bf16,
+                    spec.capacity,
+                    width,
+                    head,
+                    spec.precisions.exact_rows,
+                )
+                .expect("bf16 stores whole heads");
+            assert_eq!(
+                admitted, reported,
+                "layer {layer} {role}: admitted == the Provider-reported stored size"
+            );
+            // ...and not at the logical f32 descriptor's size.
+            assert!(
+                admitted < spec.capacity * width * 4,
+                "layer {layer} {role}: admitted at the stored size, not the f32 descriptor's"
+            );
+        }
+    }
 }
 
 /// A set serves only requests whose stores use the precisions it was
