@@ -86,6 +86,9 @@ pub enum OutputGrammar {
     Regex(String),
     /// A JSON Schema document in the supported subset.
     JsonSchema(String),
+    /// An EBNF grammar in the supported subset (see [`crate::output_grammar`]),
+    /// matched against the whole output.
+    Ebnf(String),
 }
 
 /// Token id to bytes, indexed by token id (which is the logits index, since
@@ -161,6 +164,16 @@ impl OutputConstraint {
     pub fn json_schema(schema: impl Into<String>) -> Self {
         Self {
             grammar: OutputGrammar::JsonSchema(schema.into()),
+            budgets: ConstraintBudgets::default(),
+            vocabulary: None,
+        }
+    }
+
+    /// An EBNF grammar constraint under the default budgets, with no
+    /// vocabulary yet.
+    pub fn ebnf(text: impl Into<String>) -> Self {
+        Self {
+            grammar: OutputGrammar::Ebnf(text.into()),
             budgets: ConstraintBudgets::default(),
             vocabulary: None,
         }
@@ -1414,14 +1427,26 @@ pub(crate) fn prune(
     Ok(automaton)
 }
 
-/// Compiles `grammar` into a validated byte automaton under `budgets`. This
-/// is the only place the grammar is parsed; it runs before the decode loop.
+/// Compiles `grammar` into a validated byte automaton under `budgets`, before
+/// the decode loop. The regex and JSON Schema front ends parse into the shared
+/// `Node` built here; the EBNF front end (`output_grammar::compile_grammar`)
+/// expands rules and checks regularity itself and returns a validated automaton
+/// under the same `budgets` plus the default
+/// [`GrammarBudgets`](crate::output_grammar::GrammarBudgets) (`OutputConstraint`
+/// carries no grammar-specific budgets today).
 pub fn compile(
     grammar: &OutputGrammar,
     budgets: &ConstraintBudgets,
 ) -> Result<CompiledConstraint, OutputConstraintError> {
     let node = match grammar {
         OutputGrammar::Regex(pattern) => parse_regex(pattern, budgets)?,
+        OutputGrammar::Ebnf(text) => {
+            return crate::output_grammar::compile_grammar(
+                text,
+                budgets,
+                &crate::output_grammar::GrammarBudgets::default(),
+            );
+        }
         OutputGrammar::JsonSchema(text) => {
             if text.len() > budgets.max_source_bytes {
                 return Err(OutputConstraintError::BudgetExceeded {
