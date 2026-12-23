@@ -322,6 +322,16 @@ impl Runtime {
         &self.providers
     }
 
+    /// Replaces the engine of a built Runtime, for tests of a path no
+    /// production load configures.
+    #[cfg(test)]
+    pub(crate) fn replace_model_execution_engine(
+        &mut self,
+        engine: std::sync::Arc<dyn RuntimeModelExecutionEngine>,
+    ) {
+        self.model_execution_engine = Some(SharedRuntimeModelExecutionEngine::new(engine));
+    }
+
     pub(crate) fn model_execution_engine(&self) -> Option<&SharedRuntimeModelExecutionEngine> {
         self.model_execution_engine.as_ref()
     }

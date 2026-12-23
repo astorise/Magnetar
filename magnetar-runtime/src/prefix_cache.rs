@@ -254,6 +254,10 @@ pub struct PrefixCacheCompatibility {
     /// scope is never reused under another. `None` is the unscoped key that
     /// predates model scopes: its fingerprint bytes are unchanged.
     pub model_scope: Option<String>,
+    /// How the KV history the prefix was written in is laid out, when it is not
+    /// in-place contiguous rows. `None` is that layout: its fingerprint bytes
+    /// are unchanged.
+    pub kv_layout: Option<String>,
 }
 
 impl PrefixCacheCompatibility {
@@ -269,6 +273,7 @@ impl PrefixCacheCompatibility {
             quantization_mode: None,
             adapter: None,
             model_scope: None,
+            kv_layout: None,
         }
     }
 
@@ -291,6 +296,9 @@ impl PrefixCacheCompatibility {
             return Err(PrefixCacheError::PrefixPositionMismatch);
         }
         if self.attention_implementation != requested.attention_implementation {
+            return Err(PrefixCacheError::PrefixEntryIncompatible);
+        }
+        if self.kv_layout != requested.kv_layout {
             return Err(PrefixCacheError::PrefixEntryIncompatible);
         }
         if self.quantization_mode != requested.quantization_mode {
@@ -356,6 +364,13 @@ impl PrefixCacheCompatibility {
                 return Err(PrefixCacheError::PrefixFingerprintIncomplete);
             }
             push_canonical_field(&mut header, "model-scope", model_scope);
+        }
+        // Likewise written only when declared: `None` is in-place rows.
+        if let Some(kv_layout) = &self.kv_layout {
+            if kv_layout.is_empty() {
+                return Err(PrefixCacheError::PrefixFingerprintIncomplete);
+            }
+            push_canonical_field(&mut header, "kv-layout", kv_layout);
         }
         push_canonical_field(&mut header, "scope", sharing_scope);
         Ok(header)
@@ -1279,6 +1294,6 @@ fn validate_prefix_cache_identity(value: &str) -> Result<(), PrefixCacheError> {
 }
 
 #[cfg(test)]
-mod lookup_model;
+pub(crate) mod lookup_model;
 #[cfg(test)]
 mod tests;
