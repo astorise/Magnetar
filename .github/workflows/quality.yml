@@ -113,7 +113,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install cargo-deny
-        uses: taiki-e/install-action@9f05aa077ab051af13edafafebe4f67edf00549b # cargo-deny
+        uses: taiki-e/install-action@8f6a02b78a10cd2ed0997ba37a3ac7b0a14bc431 # cargo-deny
       - name: Check advisories, bans, licenses and sources
         run: cargo deny --all-features check
 
@@ -195,7 +195,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install wasm-tools
-        uses: taiki-e/install-action@49a1f663e3f540ef8bd63b8ebede760162738b96 # wasm-tools
+        uses: taiki-e/install-action@bab79afa3e97888c1c97bc1e64ed343fa8db8a77 # wasm-tools
       - name: Validate WIT packages
         shell: bash
         run: |
@@ -556,7 +556,7 @@ jobs:
       # `submodule-workspace` crates below. This job fetches all pinned
       # repositories first, so it checks their dependency graphs here.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@9f05aa077ab051af13edafafebe4f67edf00549b # cargo-deny
+        uses: taiki-e/install-action@8f6a02b78a10cd2ed0997ba37a3ac7b0a14bc431 # cargo-deny
       - name: Check the submodule workspace's dependency graph (advisories, bans, licenses, sources)
         run: cargo deny --manifest-path submodule-workspace/Cargo.toml check
       - name: Check loaders/huggingface's own dependency graph (advisories, bans, licenses, sources)
@@ -637,7 +637,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@5b998cbb89ec98c8b452ad57cba5db9c368e4f55 # cargo-llvm-cov
+        uses: taiki-e/install-action@ada35d8ac753b74491b0587357e6c4c336815a93 # cargo-llvm-cov
       - name: Cache Cargo data
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Prepare coverage output

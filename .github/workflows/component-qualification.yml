@@ -158,7 +158,7 @@ jobs:
             Magnetar/submodule-workspace
             Magnetar/components/${{ inputs.component }}
       - name: Install wasm-tools
-        uses: taiki-e/install-action@49a1f663e3f540ef8bd63b8ebede760162738b96 # wasm-tools
+        uses: taiki-e/install-action@bab79afa3e97888c1c97bc1e64ed343fa8db8a77 # wasm-tools
       - name: Qualify the Component
         working-directory: Magnetar
         env:

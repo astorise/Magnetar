@@ -166,7 +166,7 @@ jobs:
         run: cargo test --locked --manifest-path "$MODULE_PATH/Cargo.toml"
       - name: Install cargo-deny
         if: ${{ inputs.deny }}
-        uses: taiki-e/install-action@9f05aa077ab051af13edafafebe4f67edf00549b # cargo-deny
+        uses: taiki-e/install-action@8f6a02b78a10cd2ed0997ba37a3ac7b0a14bc431 # cargo-deny
       - name: Check the module's dependency graph (advisories, bans, licenses, sources)
         if: ${{ inputs.deny }}
         working-directory: Magnetar
