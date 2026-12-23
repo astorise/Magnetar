@@ -476,6 +476,12 @@ impl KvStorePool {
         self.0.lock().unwrap().resolution.clone()
     }
 
+    /// Whether the pool can hold a set of `bytes`. A request whose set it
+    /// cannot hold owns its stores ([`Self::acquire`]).
+    pub(crate) fn can_hold(&self, bytes: u64) -> bool {
+        bytes <= self.0.lock().unwrap().max_bytes
+    }
+
     /// A store set of `capacity` rows (`bytes` in all) for the request
     /// keyed `key`: its current one when it has one of that capacity, else
     /// the most recently used free one, else a new one. `None` when the

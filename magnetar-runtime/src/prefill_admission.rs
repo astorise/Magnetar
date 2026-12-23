@@ -8,12 +8,20 @@
 //! refusal never rests on an estimate that could be too high. A Device whose
 //! free memory is unknown is never refused.
 //!
-//! Two lower bounds are taken, per Device, and the larger one counts.
+//! Two lower bounds are taken, per Device, and the larger one counts. The first
+//! has two parts, resident together.
 //!
 //! The residual stream: one `rows x hidden_size` f32 block must be resident
 //! for the first layer to run, whatever the attention or the expert routing
 //! needs on top. It holds for a Provider that keeps two bytes a value too: a
 //! layer reads the stream and writes a new one, two blocks of half the size.
+//!
+//! The KV history: a request whose history is kept in place creates every
+//! layer's K and V store in its first pass, each whole, for every row the
+//! request can reach. When the last layer of a Device writes its stream, all
+//! the stores of that Device are resident beside it. They are counted only when
+//! the request certainly creates them (`new_kv_history_bytes`): not when the
+//! pool of stores may already hold them.
 //!
 //! The largest set of activations one node needs at once ([`activation_peaks`]):
 //! while a Kernel runs, its distinct input and output activations are all
@@ -22,16 +30,16 @@
 //! may not be new: weights and tables, graph inputs, KV and recurrent state,
 //! final outputs, views, aliases, edges a fused Kernel could keep inside, and
 //! the LM head rows that are never computed. Where the element width is not
-//! certain it takes the narrowest. The KV rows the pass creates are left out:
-//! whether they are newly allocated depends on the pool, the precision and
-//! the Provider's stored size, none of which the plan fixes.
+//! certain it takes the narrowest. It does not add the KV history: the busiest
+//! node may run before the stores of the layers after it exist.
 //!
 //! On a Provider with several Devices the plan names one Device for every
 //! node, and the Provider runs a Kernel where its weights are. With a layer
 //! placement, a node therefore counts on the Device of its weights, a node
 //! that reads none counts nowhere, and every Device that holds a layer is
-//! checked. Under tensor parallelism each Device holds a share of an
-//! activation, so only the residual stream, which stays whole, is counted.
+//! checked. Its KV stores are those of the layers it holds. Under tensor
+//! parallelism each Device holds a share of an activation and of a store, so
+//! only the residual stream, which stays whole, is counted.
 //!
 //! The check is pure. The caller supplies the free-memory answers, so the same
 //! code runs on the Reference CPU, on a test Provider and on a Device.
@@ -259,6 +267,8 @@ pub struct PrefillRefusal {
 pub enum PrefillDominantPart {
     /// The residual stream block of the pass.
     ResidualStream,
+    /// The KV history the request creates on the Device.
+    KvHistory { bytes: u64 },
     /// The activations one node holds while its Kernel runs.
     Node {
         node: ExecutionNodeId,
@@ -270,6 +280,7 @@ impl fmt::Display for PrefillDominantPart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ResidualStream => f.write_str("the residual stream"),
+            Self::KvHistory { bytes } => write!(f, "the KV history of {bytes} bytes"),
             Self::Node { node, operator } => write!(f, "node '{node}' ({operator})"),
         }
     }
@@ -348,15 +359,24 @@ pub fn admit_prefill(
     Ok(())
 }
 
+/// What the engine knows of a pass beyond its rows.
+#[derive(Default)]
+pub(crate) struct PrefillParts {
+    /// The activations of each Device's busiest node; `None` when the pass
+    /// does not run a graph the plan was prepared for.
+    pub(crate) peaks: Option<Arc<BTreeMap<DeviceId, ActivationPeak>>>,
+    /// The bytes of the KV stores the request certainly creates on each Device.
+    pub(crate) kv_history: BTreeMap<DeviceId, u64>,
+}
+
 /// The check the prefill path runs before its first layer: it bounds a pass of
 /// `rows` rows of `hidden_size` from below, asks the Provider that executes
 /// `plan` for the free memory of the Devices the plan's nodes name, and admits
 /// or refuses.
 ///
-/// The bound of a Device is the larger of the residual stream and, when
-/// `peaks` gives them, the activations of its busiest node. `peaks` is only
-/// called once the policy is known to be on; it returns `None` when the pass
-/// does not run a graph the plan was prepared for.
+/// The bound of a Device is the larger of the residual stream with the KV
+/// history, and the activations of its busiest node, as far as `parts` gives
+/// them. `parts` is only called once the policy is known to be on.
 ///
 /// With the policy off (the default) it returns at once and queries nothing.
 /// The executing Provider is the one the plan binds, as the execution path
@@ -371,7 +391,7 @@ pub(crate) fn admit_runtime_prefill(
     rows: u64,
     hidden_size: u64,
     placement: Option<&LayerPlacement>,
-    peaks: impl FnOnce() -> Option<Arc<BTreeMap<DeviceId, ActivationPeak>>>,
+    parts: impl FnOnce() -> PrefillParts,
 ) -> Result<(), PrefillRefusal> {
     if !runtime.runtime_config().tuning.early_prefill_refusal {
         return Ok(());
@@ -404,15 +424,20 @@ pub(crate) fn admit_runtime_prefill(
         })
         .collect();
     let residual = residual_stream_lower_bound(rows, hidden_size);
-    let peaks = peaks();
-    let mut parts: BTreeMap<&DeviceId, PrefillDominantPart> = BTreeMap::new();
+    let PrefillParts { peaks, kv_history } = parts();
+    let mut dominant: BTreeMap<&DeviceId, PrefillDominantPart> = BTreeMap::new();
     let demands: Vec<PrefillDeviceDemand> = free
         .keys()
         .map(|device| {
-            let mut lower_bound_bytes = residual;
-            let mut part = PrefillDominantPart::ResidualStream;
+            let history = kv_history.get(device).copied().unwrap_or(0);
+            let mut lower_bound_bytes = residual.saturating_add(history);
+            let mut part = if history > residual {
+                PrefillDominantPart::KvHistory { bytes: history }
+            } else {
+                PrefillDominantPart::ResidualStream
+            };
             if let Some(peak) = peaks.as_ref().and_then(|peaks| peaks.get(device))
-                && peak.bytes > residual
+                && peak.bytes > lower_bound_bytes
             {
                 lower_bound_bytes = peak.bytes;
                 part = PrefillDominantPart::Node {
@@ -420,7 +445,7 @@ pub(crate) fn admit_runtime_prefill(
                     operator: peak.operator.clone(),
                 };
             }
-            parts.insert(device, part);
+            dominant.insert(device, part);
             PrefillDeviceDemand {
                 device: device.clone(),
                 lower_bound_bytes,
@@ -428,7 +453,7 @@ pub(crate) fn admit_runtime_prefill(
         })
         .collect();
     admit_prefill(true, |device| free.get(device).copied(), &demands).map_err(|mut refusal| {
-        refusal.dominant = parts.remove(&refusal.device);
+        refusal.dominant = dominant.remove(&refusal.device);
         refusal
     })
 }
