@@ -72,6 +72,12 @@ jobs:
           cargo build --locked --release --manifest-path components/smollm/Cargo.toml --target wasm32-unknown-unknown
           wasm-tools component new components/smollm/target/wasm32-unknown-unknown/release/magnetar_component_smollm.wasm -o "$RUNNER_TEMP/smollm2.component.wasm"
           wasm-tools validate "$RUNNER_TEMP/smollm2.component.wasm" --features component-model
+          if [ -f components/smollm/magnetar-component.qualification.yaml ]; then
+            tools/qualify_component.sh render-manifest \
+              "$RUNNER_TEMP/smollm2.component.wasm" \
+              components/smollm/magnetar-component.qualification.yaml \
+              "$RUNNER_TEMP/smollm2.component.wasm.magnetar-component.yaml"
+          fi
       - name: Run the freshly built SmolLM component in the Magnetar engine
         env:
           MAGNETAR_SMOLLM2_TEST_COMPONENT: ${{ runner.temp }}/smollm2.component.wasm
@@ -101,6 +107,13 @@ jobs:
           wasm-tools component new components/deepseek/target/wasm32-unknown-unknown/release/magnetar_component_deepseek.wasm -o "$RUNNER_TEMP/deepseek.component.wasm"
           for component in qwen llama deepseek; do
             wasm-tools validate "$RUNNER_TEMP/$component.component.wasm" --features component-model
+            template="components/$component/magnetar-component.qualification.yaml"
+            if [ -f "$template" ]; then
+              tools/qualify_component.sh render-manifest \
+                "$RUNNER_TEMP/$component.component.wasm" \
+                "$template" \
+                "$RUNNER_TEMP/$component.component.wasm.magnetar-component.yaml"
+            fi
           done
       - name: Compare freshly built decoder components with reference fixtures
         env:
@@ -117,6 +130,12 @@ jobs:
           cargo build --locked --release --manifest-path components/gemma/Cargo.toml --target wasm32-unknown-unknown
           wasm-tools component new components/gemma/target/wasm32-unknown-unknown/release/magnetar_component_gemma.wasm -o "$RUNNER_TEMP/gemma.component.wasm"
           wasm-tools validate "$RUNNER_TEMP/gemma.component.wasm" --features component-model
+          if [ -f components/gemma/magnetar-component.qualification.yaml ]; then
+            tools/qualify_component.sh render-manifest \
+              "$RUNNER_TEMP/gemma.component.wasm" \
+              components/gemma/magnetar-component.qualification.yaml \
+              "$RUNNER_TEMP/gemma.component.wasm.magnetar-component.yaml"
+          fi
       - name: Check the freshly built Gemma component and reference logits
         env:
           MAGNETAR_GEMMA_TEST_COMPONENT: ${{ runner.temp }}/gemma.component.wasm
@@ -139,6 +158,12 @@ jobs:
           cargo build --locked --release --manifest-path components/mistral/Cargo.toml --target wasm32-unknown-unknown
           wasm-tools component new components/mistral/target/wasm32-unknown-unknown/release/magnetar_component_mistral.wasm -o "$RUNNER_TEMP/mistral.component.wasm"
           wasm-tools validate "$RUNNER_TEMP/mistral.component.wasm" --features component-model
+          if [ -f components/mistral/magnetar-component.qualification.yaml ]; then
+            tools/qualify_component.sh render-manifest \
+              "$RUNNER_TEMP/mistral.component.wasm" \
+              components/mistral/magnetar-component.qualification.yaml \
+              "$RUNNER_TEMP/mistral.component.wasm.magnetar-component.yaml"
+          fi
       - name: Compare Mistral prefill and decode with independent logits
         env:
           MAGNETAR_MISTRAL_TEST_COMPONENT: ${{ runner.temp }}/mistral.component.wasm
@@ -150,6 +175,12 @@ jobs:
           cargo build --locked --release --manifest-path components/olmo/Cargo.toml --target wasm32-unknown-unknown
           wasm-tools component new components/olmo/target/wasm32-unknown-unknown/release/magnetar_component_olmo.wasm -o "$RUNNER_TEMP/olmo.component.wasm"
           wasm-tools validate "$RUNNER_TEMP/olmo.component.wasm" --features component-model
+          if [ -f components/olmo/magnetar-component.qualification.yaml ]; then
+            tools/qualify_component.sh render-manifest \
+              "$RUNNER_TEMP/olmo.component.wasm" \
+              components/olmo/magnetar-component.qualification.yaml \
+              "$RUNNER_TEMP/olmo.component.wasm.magnetar-component.yaml"
+          fi
       - name: Compare OLMo 3 prefill and decode with independent logits
         env:
           MAGNETAR_OLMO_TEST_COMPONENT: ${{ runner.temp }}/olmo.component.wasm

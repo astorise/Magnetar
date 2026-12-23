@@ -135,10 +135,16 @@ path, and runs formatting, Clippy, `cargo test --locked` and
   one, builds it for the Component Model and runs the Runtime's tests that
   read it (`tools/qualify_component.sh list` says which, for each Component).
   The tests stay here; the Component repository only calls the workflow with
-  its name. It can also be dispatched here with a Component repository and a
-  branch, to qualify a branch before the repository calls it. The
-  Components it knows today are `llama` and `smollm`; adding one is a `case`
-  in `tools/qualify_component.sh`.
+  its name. When its WIT contract differs from the checked-in fixture, the
+  Component repository also supplies `magnetar-component.qualification.yaml`:
+  the script injects the fresh artifact's digest into its
+  `__COMPONENT_DIGEST__` placeholder and the Runtime still validates the
+  rendered manifest against the executable. The nightly's fresh-build
+  overrides use the same `render-manifest` subcommand. It can also be
+  dispatched here with a Component repository and a branch, to qualify a
+  branch before the repository calls it. The Components it knows today are
+  `llama` and `smollm`;
+  adding one is a `case` in `tools/qualify_component.sh`.
 - **Kernel timings of a Provider.** The numbers a Provider alone can give
   (the Device time of each kernel, against the bytes it reads) are measured in
   its own repository: `providers/cuda`'s `kernel-timings.yml` dispatches
