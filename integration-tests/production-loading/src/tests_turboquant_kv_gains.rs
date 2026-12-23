@@ -71,16 +71,16 @@ pub(crate) fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
 }
 
-/// A precision of `MAGNETAR_KV_GAINS_PRECISIONS`: `f32`, `tq4` or `tq3`
-/// with the Runtime's default exact head, or `tq4@ROWS` / `tq3@ROWS` with
+/// A precision of `MAGNETAR_KV_GAINS_PRECISIONS`: a block precision (`f32`,
+/// `bf16`, `q8_0`), or `tq4` or `tq3` with the Runtime's default exact head, or `tq4@ROWS` / `tq3@ROWS` with
 /// an exact head of `ROWS` rows (`@0` for none).
-fn parse_precisions(value: &str) -> KvPrecisions {
+pub(crate) fn parse_precisions(value: &str) -> KvPrecisions {
     let (precision, exact_rows) = match value.trim().split_once('@') {
         Some((precision, rows)) => (precision, Some(rows.parse().expect("a row count"))),
         None => (value.trim(), None),
     };
     let precisions =
-        KvPrecisions::uniform(KvStorePrecision::parse(precision).expect("f32, tq4 or tq3"));
+        KvPrecisions::uniform(KvStorePrecision::parse(precision).expect("a KV precision"));
     match exact_rows {
         Some(rows) => precisions.with_exact_rows(rows),
         None => precisions,
@@ -88,9 +88,9 @@ fn parse_precisions(value: &str) -> KvPrecisions {
 }
 
 /// How the report names `precisions`.
-fn precision_label(precisions: &KvPrecisions) -> String {
+pub(crate) fn precision_label(precisions: &KvPrecisions) -> String {
     match (precisions.k, precisions.exact_rows) {
-        (KvStorePrecision::F32, _) => "f32".into(),
+        (precision, _) if !precisions.turboquant() => precision.as_str().into(),
         (precision, 0) => format!("{}, no exact head", precision.as_str()),
         (precision, rows) => format!("{}, exact head {rows}", precision.as_str()),
     }
