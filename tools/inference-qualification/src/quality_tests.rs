@@ -11,8 +11,11 @@ fn dataset(revision: &str) -> QualityDataset {
     }
 }
 
-/// Two texts whose two forced steps give the target `logit` against 0.
+/// Two texts whose two forced steps give the target `logit` against 0, and
+/// whose 128 greedy tokens start with `greedy`.
 fn measurement(path: &str, greedy: &[u32], logit: f32) -> QualityMeasurement {
+    let mut greedy = greedy.to_vec();
+    greedy.resize(COMPARED_NEW_TOKENS, 5);
     let forced = vec![vec![0.0, logit]; 2];
     QualityMeasurement {
         path: path.into(),
@@ -25,9 +28,8 @@ fn measurement(path: &str, greedy: &[u32], logit: f32) -> QualityMeasurement {
             digest_verified: true,
         },
         dataset: dataset("v1"),
-        max_new_tokens: COMPARED_NEW_TOKENS,
         texts: (0..2)
-            .map(|text| TextQuality::new(&[text, 7], &[1, 1], greedy.to_vec(), &forced))
+            .map(|text| TextQuality::new(&[text, 7], &[1, 1], greedy.clone(), &forced))
             .collect(),
     }
 }
@@ -161,7 +163,7 @@ fn missing_or_foreign_evidence_never_passes() {
     assert!(failing(&|c| c.dataset = dataset("v2")).contains("corpus v2"));
     assert!(failing(&|c| c.checkpoint.weights_digest = None).contains("checkpoint digest"));
     assert!(failing(&|c| c.texts.truncate(1)).contains("1 texts of the 2"));
-    assert!(failing(&|c| c.max_new_tokens = 16).contains("up to 16"));
+    assert!(failing(&|c| c.texts[1].greedy_token_ids.truncate(127)).contains("generated 127"));
     assert!(failing(&|c| c.texts[1].input_sha256.clear()).contains("text 1"));
     assert!(failing(&|c| c.texts[0].scored_tokens = 1).contains("text 0"));
     assert!(failing(&|c| c.texts[0].loss_sum = f64::NAN).contains("not finite"));
@@ -173,15 +175,19 @@ fn missing_or_foreign_evidence_never_passes() {
     let mut short = differences(0.0, 0.0);
     short.observe(&[0.0, 0.0], &[0.0]);
     assert!(!with(short).passed());
-    // A baseline that generated nothing, matched by a candidate that did not.
-    let silent = |path| measurement(path, &[], 0.0);
-    let nothing = compare_quality(
-        &silent("kv f32"),
-        &silent("kv bf16"),
-        differences(0.0, 0.0),
-        &default_path(),
-    );
-    assert!(nothing.failures[0].contains("generated no token"));
+    // Both paths stopped early, on the same tokens: not the 128 declared.
+    let stopped = |path| {
+        let mut side = measurement(path, &[1, 2, 3], 0.0);
+        side.texts[0].greedy_token_ids.truncate(3);
+        side
+    };
+    for profile in [default_path(), opt_in_path()] {
+        let (baseline, candidate) = (stopped("kv f32"), stopped("kv bf16"));
+        let short = compare_quality(&baseline, &candidate, differences(0.0, 0.0), &profile);
+        assert!(short.divergences.is_empty());
+        assert!(short.failures[0].contains("kv f32 generated 3 tokens"));
+        assert_eq!(short.selected_path(), "kv f32");
+    }
     // A baseline other than the declared one.
     let other = QualityProfile::default_path("kv bf16", dataset("v1"), 2);
     assert!(!compare_quality(&baseline, &good, differences(0.0, 0.0), &other).passed());

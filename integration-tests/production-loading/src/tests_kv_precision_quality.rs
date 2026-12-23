@@ -33,6 +33,7 @@ use magnetar_inference_qualification::quality::{
 };
 use magnetar_loader_gguf::GgufIngestor;
 use magnetar_loader_huggingface::{HuggingFaceIngestor, HuggingFaceTokenizer};
+use magnetar_runtime::generation::{EosMode, EosPolicy};
 use magnetar_runtime::model::{ModelDigest, ModelTrustStore};
 use magnetar_runtime::production_model_ingestion::{
     ProductionModelArtifactIngestor, ProductionModelSource,
@@ -120,7 +121,6 @@ impl Quality {
                 evidence_class,
                 checkpoint: checkpoint.clone(),
                 dataset: dataset.clone(),
-                max_new_tokens: NEW_TOKENS,
                 texts: Vec::new(),
             },
         }
@@ -211,7 +211,14 @@ fn run(
             ProductionGenerationRequest {
                 prompt: PromptInput::TokenIds(prompt.to_vec()),
                 parameters: GenerationParameters::greedy(),
-                stop_conditions: StopConditions::default(),
+                // All of the tokens A3 compares, past an end token too.
+                stop_conditions: StopConditions {
+                    eos: EosPolicy {
+                        mode: EosMode::Ignore,
+                        ..EosPolicy::default()
+                    },
+                    ..StopConditions::default()
+                },
                 max_new_tokens: Some(NEW_TOKENS),
                 max_generation_millis: None,
             },

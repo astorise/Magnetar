@@ -161,8 +161,6 @@ pub struct QualityMeasurement {
     pub evidence_class: EvidenceClass,
     pub checkpoint: CheckpointIdentity,
     pub dataset: QualityDataset,
-    /// The limit each greedy generation ran with.
-    pub max_new_tokens: usize,
     pub texts: Vec<TextQuality>,
 }
 
@@ -184,7 +182,8 @@ pub struct QualityProfile {
     pub dataset: QualityDataset,
     /// How many of the dataset's texts both paths run: a run cut short fails.
     pub texts: usize,
-    /// The greedy tokens generated after each text.
+    /// The greedy tokens both paths generate after each text, end token or
+    /// not: a generation cut short fails.
     pub new_tokens: usize,
     pub max_relative_perplexity_change: f64,
     /// Whether every text must give the baseline's tokens; reported otherwise.
@@ -317,11 +316,14 @@ pub fn compare_quality(
                 profile.texts
             ));
         }
-        if side.max_new_tokens != profile.new_tokens {
-            failures.push(format!(
-                "{} generated up to {} tokens a text, the profile declares {}",
-                side.path, side.max_new_tokens, profile.new_tokens
-            ));
+        for (text, quality) in side.texts.iter().enumerate() {
+            let generated = quality.greedy_token_ids.len();
+            if generated != profile.new_tokens {
+                failures.push(format!(
+                    "text {text}: {} generated {generated} tokens, the profile declares {}",
+                    side.path, profile.new_tokens
+                ));
+            }
         }
     }
 
@@ -331,9 +333,6 @@ pub fn compare_quality(
             || expected.scored_tokens != actual.scored_tokens
         {
             failures.push(format!("text {text}: the two paths ran different tokens"));
-        }
-        if expected.greedy_token_ids.is_empty() {
-            failures.push(format!("text {text}: the baseline generated no token"));
         }
         if expected.greedy_token_ids != actual.greedy_token_ids {
             divergences.push(TokenDivergence {

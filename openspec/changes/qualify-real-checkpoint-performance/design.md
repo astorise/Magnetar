@@ -43,11 +43,11 @@ They showed where long contexts spend their time (run 41845390146, RTX 3060, Qwe
 
 ### Downstream quality (A08)
 
-`tools/inference-qualification::quality` holds a lower-precision or alternative path to the baseline path of the same checkpoint. Both run each text greedily for 128 tokens, then forced through the 128 tokens that follow it.
+`tools/inference-qualification::quality` holds a lower-precision or alternative path to the baseline path of the same checkpoint. Both run each text greedily for 128 tokens, an end token included, then forced through the 128 tokens that follow it.
 
 - **The dataset.** `integration-tests/production-loading/fixtures/qualification/quality-corpus-v1.txt`: 48 pieces of this repository's documentation, specifications and sources (MIT), about 205,000 characters, as they were at commit `efea80b0`. The harness checks its SHA-256 before use. It never changes: another text is another revision, and perplexities compare within one revision only. Until then the harness read the repository's current files, so two commits measured two texts.
 - **The thresholds.** A `QualityProfile` declares, before the candidate runs, the baseline path, the dataset, the number of texts, the greedy tokens a text and A3's bounds: `a3-default-v1` asks for the same tokens on every text and a perplexity within 0.5 %, `a3-opt-in-v1` for a perplexity within 2 %. A change in either direction counts. A limit on the logits is optional, because those derived so far (A4) do not hold on real checkpoints; without one their largest and mean differences are reported.
-- **A failure.** The comparison keeps both measurements, each diverging text and every reason, and `selected_path` stays on the baseline. Evidence that is missing, not finite, cut short, or taken on another dataset, checkpoint or token limit is a failure, never a pass. A fixture can pass, but `qualifies_production` stays false.
+- **A failure.** The comparison keeps both measurements, each diverging text and every reason, and `selected_path` stays on the baseline. Evidence that is missing, not finite, cut short, or taken on another dataset, checkpoint or number of greedy tokens is a failure, never a pass. A fixture can pass, but `qualifies_production` stays false.
 - **Where it runs.** `tests_kv_precision_quality.rs` uses it for KV precisions: on the synthetic bundle in the per-PR lane, and on real checkpoints through the `quality` input of `turboquant-kv-gains.yml`, which uploads the comparisons as JSON. The measurements `quantize-kv-history` records so far used the earlier, moving texts.
 
 ### Identity, eligibility and recovery
