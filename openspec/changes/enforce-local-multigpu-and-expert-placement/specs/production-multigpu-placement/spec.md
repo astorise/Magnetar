@@ -53,6 +53,16 @@ When the early refusal is turned on, the Runtime SHALL compare, before the first
 - **WHEN** the activations one node of the prefill graph holds on a Device exceed the budgeted share of that Device's free memory
 - **THEN** the request is refused before any Kernel is submitted, and the error names the Device, the shortfall and the node that dominates the bound
 
+#### Scenario: The layers are spread over several Devices
+
+- **WHEN** a layer placement puts the model's layers on several Devices of one Provider
+- **THEN** each Device that holds a layer is checked with the activations of the nodes whose weights it holds, whichever Device the plan names, and a Device that holds no layer does not refuse
+
+#### Scenario: Tensor parallelism splits the activations
+
+- **WHEN** the model is split by tensor parallelism
+- **THEN** only the residual stream, which each Device holds whole, counts in the bound
+
 #### Scenario: Part of the need is uncertain
 
 - **WHEN** a Provider may hold an activation in a narrower type, on another Device or inside a fused Kernel

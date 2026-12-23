@@ -106,6 +106,7 @@ mod activation_peaks {
         ExecutionGraphSemanticFingerprint, PlanNodeBinding, PreparedExecutionPhase,
         PreparedExecutionPlanGeneration, PreparedExecutionPlanId, PreparedExecutionPlanScope,
     };
+    use crate::layer_placement::LayerSegment;
     use crate::operator::{OperatorFamily, OperatorId};
 
     fn descriptor(dtype: ComputeDType, dims: &[u64]) -> TensorDescriptor {
@@ -250,7 +251,7 @@ mod activation_peaks {
         plan: &PreparedExecutionPlan,
         device: &str,
     ) -> (u64, String) {
-        let peaks = activation_peaks(graph, plan);
+        let peaks = activation_peaks(graph, plan, None);
         let peak = peaks.get(&dev(device)).expect("the device has a peak");
         (peak.bytes, peak.node.to_string())
     }
@@ -425,9 +426,66 @@ mod activation_peaks {
     fn a_node_the_plan_does_not_bind_to_a_device_counts_nowhere() {
         let graph = chain(50);
         let plan = plan(&[(&["n1"], "gpu0")]);
-        let peaks = activation_peaks(&graph, &plan);
+        let peaks = activation_peaks(&graph, &plan, None);
         assert_eq!(peaks.len(), 1);
         assert_eq!(peaks[&dev("gpu0")].bytes, 64, "only n1's own output");
+    }
+
+    #[test]
+    fn with_a_layer_placement_a_node_counts_on_the_device_of_its_weights() {
+        // Two layers. A Provider with two Devices advertises its Kernels on
+        // the first one, so the plan names it for every node.
+        let graph = graph(
+            &[
+                ("up0", "matmul", &["h0", "weight.layers.0.up"], &["u0"]),
+                ("mul0", "mul", &["u0", "s0"], &["m0"]),
+                ("act0", "silu", &["u0"], &["s0"]),
+                ("down0", "matmul", &["m0", "weight.layers.0.down"], &["h1"]),
+                ("up1", "matmul", &["h1", "weight.layers.1.up"], &["u1"]),
+                ("down1", "matmul", &["u1", "weight.layers.1.down"], &["h2"]),
+                (
+                    "both",
+                    "matmul",
+                    &["u0", "u1", "weight.layers.0.x", "weight.layers.1.x"],
+                    &["b"],
+                ),
+                ("end", "norm", &["h2", "b", "weight.norm"], &["out"]),
+            ],
+            &[
+                f32_edge("h0", &[4, 8]),
+                f32_edge("h1", &[4, 8]),
+                f32_edge("h2", &[4, 8]),
+                f32_edge("u0", &[4, 32]),
+                f32_edge("s0", &[4, 32]),
+                f32_edge("m0", &[4, 32]),
+                f32_edge("u1", &[4, 64]),
+                f32_edge("b", &[4, 8]),
+                f32_edge("out", &[4, 8]),
+            ],
+        );
+        let plan = plan_on(&graph, "gpu0");
+        let on_one = activation_peaks(&graph, &plan, None);
+        assert_eq!(on_one.len(), 1);
+        assert_eq!(on_one[&dev("gpu0")].node.as_str(), "both");
+
+        let segment = |device: &str, first_layer, end_layer| LayerSegment {
+            device: dev(device),
+            first_layer,
+            end_layer,
+        };
+        let placement =
+            LayerPlacement::new(vec![segment("gpu0", 0, 1), segment("gpu1", 1, 2)], 2).unwrap();
+        let peaks = activation_peaks(&graph, &plan, Some(&placement));
+        // gpu0: `mul0` holds the most (3 x 256 bytes) but reads no weight, so
+        // where it runs is not known; `up0` holds u0, and h1 from `down0`,
+        // whose own input m0 is of a node that counts nowhere, is smaller.
+        assert_eq!(peaks[&dev("gpu0")].bytes, 256);
+        assert_eq!(peaks[&dev("gpu0")].node.as_str(), "up0");
+        // gpu1: `down1` holds u1 and h2; `up1` holds u1, its input h1 being
+        // made on gpu0; `both` has weights on two Devices.
+        assert_eq!(peaks[&dev("gpu1")].bytes, 512 + 64);
+        assert_eq!(peaks[&dev("gpu1")].node.as_str(), "down1");
+        assert_eq!(peaks.len(), 2);
     }
 
     #[test]

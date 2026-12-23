@@ -242,17 +242,26 @@ impl Provider for FreeMemoryProvider {
     }
 
     fn devices(&self) -> Vec<Arc<dyn Device>> {
-        let mut devices = self.inner.devices();
-        if self.unrelated.is_some() {
-            let metadata = DeviceMetadata::new(
-                DeviceId::new(UNRELATED_DEVICE_ID),
-                "Unrelated accelerator",
-                DeviceType::Gpu,
-                REFERENCE_CPU_PROVIDER_NAME,
-            );
-            devices.push(Arc::new(DeviceDescriptor::new(metadata)));
+        if self.unrelated.is_none() {
+            return self.inner.devices();
         }
-        devices
+        let unrelated = DeviceMetadata::new(
+            DeviceId::new(UNRELATED_DEVICE_ID),
+            "Unrelated accelerator",
+            DeviceType::Gpu,
+            REFERENCE_CPU_PROVIDER_NAME,
+        );
+        // With room for the weights, so that a load can place its layers.
+        self.inner
+            .devices()
+            .iter()
+            .map(|device| device.metadata().clone())
+            .chain([unrelated])
+            .map(|mut metadata| {
+                metadata.memory_capacity = 1 << 30;
+                Arc::new(DeviceDescriptor::new(metadata)) as Arc<dyn Device>
+            })
+            .collect()
     }
 
     fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
@@ -532,9 +541,10 @@ fn measured_prefill(rows: usize, free: Option<u64>, tuning: TuningPolicy) -> Mea
         first_native_plans_for_prompt(&runtime, &fixture, &instance, rows as u64).unwrap();
     let graphs = first_native_component_graphs_for_prompt(&fixture, rows as u64).unwrap();
     let device = DeviceId::new(crate::reference_cpu::REFERENCE_CPU_DEVICE_ID);
-    let activations = crate::prefill_admission::activation_peaks(&graphs.prefill, &plans.prefill)
-        .remove(&device)
-        .expect("the plan binds nodes to the Reference CPU Device");
+    let activations =
+        crate::prefill_admission::activation_peaks(&graphs.prefill, &plans.prefill, None)
+            .remove(&device)
+            .expect("the plan binds nodes to the Reference CPU Device");
     let residual = crate::prefill_admission::residual_stream_lower_bound(
         rows as u64,
         fixture.config.architecture.hidden_size,
@@ -674,6 +684,7 @@ fn a_policy_that_is_off_computes_no_bound() {
         &plans.prefill,
         2,
         fixture.config.architecture.hidden_size,
+        None,
         || panic!("the policy is off: nothing may be computed"),
     );
     assert!(result.is_ok());
@@ -686,11 +697,128 @@ fn the_bound_of_a_graph_is_walked_once_per_plan() {
     let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
     let plans = first_native_plans_for_prompt(&runtime, &fixture, &instance, 4).unwrap();
     let graphs = CachedGraphs::new(first_native_component_graphs_for_prompt(&fixture, 4).unwrap());
-    let first = graphs.prefill_activation_peaks(&plans.prefill);
-    let second = graphs.prefill_activation_peaks(&plans.prefill);
+    let first = graphs.prefill_activation_peaks(&plans.prefill, None);
+    let second = graphs.prefill_activation_peaks(&plans.prefill, None);
     assert!(
         Arc::ptr_eq(&first, &second),
         "the second call reuses the walk"
     );
     assert!(!first.is_empty());
+}
+
+/// The first step of a prompt of `rows` tokens on a model whose graph cache
+/// `spread` changed, as the load of a model on several Devices does. `free` is
+/// what the plan's Device has, `other` what the other Device has.
+fn spread_prefill(
+    rows: usize,
+    free: u64,
+    other: u64,
+    spread: impl FnOnce(&ComponentGraphCache),
+) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = runtime_with(&fixture, early_refusal(), Some(free), Some(other));
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let mut engine = new_kv_lifecycle_engine(&fixture);
+    let cache = ComponentGraphCache::default();
+    spread(&cache);
+    let length = rows as u64;
+    let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
+    let graphs = Arc::new(cache.prepare(&runtime, graphs, length));
+    let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    let mut plans = graphs
+        .prepared_plans(&runtime, &instance, length, &provider)
+        .unwrap();
+    cache.insert(length, graphs);
+    engine.graph_cache = Some(cache);
+    let request = kv_lifecycle_test_request(
+        &fixture,
+        &runtime,
+        &instance,
+        "prefill-spread",
+        None,
+        &prompt_of(rows),
+    )
+    .unwrap();
+    engine.execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
+}
+
+/// Every layer on the Device the plan does not name.
+fn all_on_the_other_device(cache: &ComponentGraphCache) {
+    let layers = e2e_fixture()
+        .expect("fixture builds")
+        .config
+        .architecture
+        .layer_count;
+    cache.set_layer_placement(Some(crate::layer_placement::LayerPlacement::single(
+        DeviceId::new(UNRELATED_DEVICE_ID),
+        layers as u32,
+    )));
+}
+
+const ROOM: u64 = 1 << 30;
+
+#[test]
+fn a_device_that_holds_the_layers_is_checked_though_the_plan_names_another() {
+    let refused = spread_prefill(13, ROOM, 1, all_on_the_other_device);
+    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = refused else {
+        panic!("the Device of the layers has one byte free: {refused:?}");
+    };
+    assert!(reason.contains(UNRELATED_DEVICE_ID), "{reason}");
+    assert!(reason.contains("dominated by node"), "{reason}");
+    // The Device the plan names holds no layer here.
+    let admitted = spread_prefill(13, 1, ROOM, all_on_the_other_device);
+    assert!(admitted.is_ok(), "{:?}", admitted.err());
+}
+
+#[test]
+fn under_tensor_parallelism_only_the_residual_stream_is_counted() {
+    let hidden = e2e_fixture()
+        .expect("fixture builds")
+        .config
+        .architecture
+        .hidden_size;
+    let residual = crate::prefill_admission::residual_stream_lower_bound(13, hidden);
+    // Room for the residual stream, not for the busiest node's activations.
+    let free = (residual * 10).div_ceil(9);
+    let whole = spread_prefill(13, free, ROOM, |_| {});
+    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = whole else {
+        panic!("one Device holds the activations whole: {whole:?}");
+    };
+    assert!(reason.contains("dominated by node"), "{reason}");
+    let split = spread_prefill(13, free, ROOM, |cache| cache.set_tensor_parallel(true));
+    assert!(split.is_ok(), "{:?}", split.err());
+    let short = spread_prefill(13, free - 1, ROOM, |cache| cache.set_tensor_parallel(true));
+    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = short else {
+        panic!("the residual stream is whole on each Device: {short:?}");
+    };
+    assert!(
+        reason.contains("dominated by the residual stream"),
+        "{reason}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_load_on_several_devices_keeps_the_placement_the_admission_reads() {
+    let placed = |unrelated| {
+        let (fixture, payload) = production_shaped_canonical_fixture();
+        let trust =
+            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone());
+        let provider = Arc::new(FreeMemoryProvider {
+            inner: ReferenceCpuProvider::new(),
+            free: None,
+            unrelated,
+            peak: None,
+        });
+        let layers = fixture.config.architecture.layer_count as u32;
+        let model = ProductionLoadedModel::load(fixture, &payload, trust, provider).unwrap();
+        (model.graph_cache.layer_placement(), layers)
+    };
+    assert_eq!(placed(None).0, None, "one Device needs no placement");
+    let (placement, layers) = placed(Some(ROOM));
+    let placement = placement.expect("two Devices get a placement");
+    // The one layer goes to the first Device.
+    let first = DeviceId::new(crate::reference_cpu::REFERENCE_CPU_DEVICE_ID);
+    let whole = crate::layer_placement::LayerPlacement::single(first, layers);
+    assert_eq!(*placement, whole);
 }
