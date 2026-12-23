@@ -480,8 +480,18 @@ impl StepReplay {
             .map_or(0, |decodes| decodes.recorded.len())
     }
 
+    /// Turning programs off drops the ones held.
     pub(crate) fn set_program_enabled(&self, enabled: bool) {
         self.0.program_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled && let Ok(mut programs) = self.0.programs.lock() {
+            programs.clear();
+        }
+    }
+
+    /// The requests holding a program or the step that will build one.
+    #[cfg(test)]
+    pub(in crate::first_native_runtime) fn held_programs(&self) -> usize {
+        self.0.programs.lock().map_or(0, |programs| programs.len())
     }
 
     pub(in crate::first_native_runtime) fn program_enabled(&self) -> bool {
