@@ -6,6 +6,8 @@
 //! fail on a device Provider for that reason. A head-wise `concat` that did
 //! made DeepSeek fail at graph planning on CUDA.
 
+pub mod expert_ranking;
+
 use magnetar_runtime::compute_types::TensorResourceId;
 use magnetar_runtime::execution::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionRequest,

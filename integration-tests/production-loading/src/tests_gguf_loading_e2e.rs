@@ -154,6 +154,34 @@ fn llama_cpp_permute_rows(values: &[f32], rows: u64, cols: u64) -> Vec<f32> {
 /// `llama`, the query and key projections are stored in llama.cpp's
 /// permuted row order, as its converter writes them.
 fn write_tiny_gguf_bundle_for(dir: &std::path::Path, architecture: &str) {
+    let experts = (architecture == "qwen2moe").then_some(TinyExperts {
+        count: TINY_MOE_EXPERTS,
+        used: TINY_MOE_EXPERTS,
+        copies_of_the_dense_mlp: true,
+    });
+    write_tiny_gguf_bundle_shaped(dir, architecture, LAYER_COUNT, experts);
+}
+
+/// The routed experts of a tiny `qwen2moe` file.
+#[derive(Clone, Copy)]
+pub(crate) struct TinyExperts {
+    pub(crate) count: u64,
+    /// Experts a token is routed to.
+    pub(crate) used: u64,
+    /// Every expert is the dense MLP with its neurons in another order
+    /// (`tiny_moe_permutation`); otherwise each has values of its own, so which
+    /// experts a token is routed to changes the result.
+    pub(crate) copies_of_the_dense_mlp: bool,
+}
+
+/// [`write_tiny_gguf_bundle_for`] with `layers` layers and, for `qwen2moe`, the
+/// routed experts `experts` describes.
+pub(crate) fn write_tiny_gguf_bundle_shaped(
+    dir: &std::path::Path,
+    architecture: &str,
+    layers: u64,
+    experts: Option<TinyExperts>,
+) {
     let q_dim = ATTENTION_HEAD_COUNT * HEAD_DIMENSION;
     let kv_dim = KV_HEAD_COUNT * HEAD_DIMENSION;
     let key = |name: &str| format!("{architecture}.{name}");
@@ -162,20 +190,16 @@ fn write_tiny_gguf_bundle_for(dir: &std::path::Path, architecture: &str) {
         kv_string("general.architecture", architecture),
         kv_uint32(&key("embedding_length"), HIDDEN_SIZE as u32),
         kv_uint32(&key("feed_forward_length"), INTERMEDIATE_SIZE as u32),
-        kv_uint32(&key("block_count"), LAYER_COUNT as u32),
+        kv_uint32(&key("block_count"), layers as u32),
         kv_uint32(&key("attention.head_count"), ATTENTION_HEAD_COUNT as u32),
         kv_uint32(&key("attention.head_count_kv"), KV_HEAD_COUNT as u32),
         kv_uint32("tokenizer.ggml.bos_token_id", 0),
         kv_uint32("tokenizer.ggml.eos_token_id", 1),
         kv_string("tokenizer.ggml.model", "gpt2"),
     ];
-    let moe = architecture == "qwen2moe";
-    if moe {
-        kvs.push(kv_uint32(&key("expert_count"), TINY_MOE_EXPERTS as u32));
-        kvs.push(kv_uint32(
-            &key("expert_used_count"),
-            TINY_MOE_EXPERTS as u32,
-        ));
+    if let Some(experts) = experts {
+        kvs.push(kv_uint32(&key("expert_count"), experts.count as u32));
+        kvs.push(kv_uint32(&key("expert_used_count"), experts.used as u32));
     }
     let vocab_entries: Vec<&str> = [
         "<bos>", "<eos>", "hi", "h", "i", " ", "t", "e", "r", "wo", "ld", "!", "a", "b", "c", "d",
@@ -207,7 +231,7 @@ fn write_tiny_gguf_bundle_for(dir: &std::path::Path, architecture: &str) {
             vec![HIDDEN_SIZE, VOCAB_SIZE],
         ),
     ];
-    for layer in 0..LAYER_COUNT {
+    for layer in 0..layers {
         entries.push((
             format!("model.layers.{layer}.input_layernorm.weight"),
             format!("blk.{layer}.attn_norm.weight"),
@@ -255,12 +279,12 @@ fn write_tiny_gguf_bundle_for(dir: &std::path::Path, architecture: &str) {
         ));
     }
 
-    if moe {
-        for layer in 0..LAYER_COUNT {
+    if let Some(experts) = experts {
+        for layer in 0..layers {
             entries.push((
                 format!("model.layers.{layer}.mlp.gate.weight"),
                 format!("blk.{layer}.ffn_gate_inp.weight"),
-                vec![HIDDEN_SIZE, TINY_MOE_EXPERTS],
+                vec![HIDDEN_SIZE, experts.count],
             ));
         }
     }
@@ -274,15 +298,20 @@ fn write_tiny_gguf_bundle_for(dir: &std::path::Path, architecture: &str) {
             let dense_mlp = ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]
                 .iter()
                 .any(|suffix| gguf_name.ends_with(suffix));
-            if moe && dense_mlp {
+            if let Some(experts) = experts.filter(|_| dense_mlp) {
                 // Expert `e` is the dense MLP with its intermediate neurons
                 // permuted by `tiny_moe_permutation(e)`: the same function,
                 // different bytes per expert, so a slice or offset mix-up
                 // between experts changes the result.
                 let down = gguf_name.ends_with("ffn_down.weight");
                 let (cols, rows) = (ne[0] as usize, ne[1] as usize);
-                let mut stacked = Vec::with_capacity(values.len() * TINY_MOE_EXPERTS as usize);
-                for expert in 0..TINY_MOE_EXPERTS as usize {
+                let mut stacked = Vec::with_capacity(values.len() * experts.count as usize);
+                for expert in 0..experts.count as usize {
+                    if !experts.copies_of_the_dense_mlp {
+                        let seed = format!("{hf_name_seed}.{expert}");
+                        stacked.extend(tensor_values(&seed, element_count));
+                        continue;
+                    }
                     let neuron = tiny_moe_permutation(expert, INTERMEDIATE_SIZE as usize);
                     for row in 0..rows {
                         for col in 0..cols {
@@ -298,7 +327,7 @@ fn write_tiny_gguf_bundle_for(dir: &std::path::Path, architecture: &str) {
                     }
                 }
                 let mut ne = ne;
-                ne.push(TINY_MOE_EXPERTS);
+                ne.push(experts.count);
                 return GgufTensor {
                     name: gguf_name.replace(".weight", "_exps.weight"),
                     ne,

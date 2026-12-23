@@ -37,6 +37,8 @@ mod tests_deepseek_v2_logits;
 #[cfg(test)]
 mod tests_deepseek_v2_real_checkpoint;
 #[cfg(test)]
+mod tests_expert_ranking;
+#[cfg(test)]
 mod tests_fp8_logits;
 #[cfg(test)]
 mod tests_gemma4_logits;
