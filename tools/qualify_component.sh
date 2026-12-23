@@ -9,12 +9,22 @@
 #
 #   tools/qualify_component.sh list           the Components it knows and what it runs for each
 #   tools/qualify_component.sh <name>         build components/<name>, validate it, run its tests
+#   tools/qualify_component.sh render-manifest <artifact> <template> <output>
+#                                            render a fresh artifact's manifest sidecar
+#                                            (paths resolve from the repository root)
 #
 # It needs, in this checkout: the Component at its path, the Runtime's own
 # dependencies (`tools/repositories.sh fetch` for every other pinned
 # repository), the `wasm32-unknown-unknown` target and `wasm-tools`. The
 # reusable workflow `component-qualification.yml` prepares all of that, for a
 # Component repository's pull request or by hand.
+#
+# When the Component's WIT contract differs from the checked-in fixture, its
+# repository supplies `magnetar-component.qualification.yaml`. The script
+# replaces its `__COMPONENT_DIGEST__` placeholder with the fresh artifact's
+# digest and puts the rendered manifest beside the fresh artifact, where the
+# Runtime tests read it. Registration still checks that manifest's digest and
+# WIT declarations against the executable; the template cannot bypass either.
 #
 # A Component is added by one `case` below: its crate path, the artifact its
 # crate builds, the variable the tests read it through, and the tests.
@@ -25,6 +35,26 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
 die() { echo "qualify_component: $*" >&2; exit 1; }
+
+render_manifest() {
+  local component="$1" template="$2" output="$3" digest
+  [ -f "$component" ] || die "no Component artifact at $component"
+  [ -f "$template" ] || die "no manifest template at $template"
+  [ "$(grep -c 'value: "__COMPONENT_DIGEST__"' "$template")" -eq 1 ] || \
+    die "$template must contain exactly one __COMPONENT_DIGEST__ digest value"
+  if command -v sha256sum > /dev/null; then
+    digest="sha256:$(sha256sum "$component" | awk '{print $1}')" || \
+      die "could not hash $component"
+  elif command -v shasum > /dev/null; then
+    digest="sha256:$(shasum -a 256 "$component" | awk '{print $1}')" || \
+      die "could not hash $component"
+  else
+    die "sha256sum or shasum is required to render $template"
+  fi
+  sed "s/__COMPONENT_DIGEST__/$digest/g" "$template" > "$output" || \
+    die "could not render $template to $output"
+  printf '%s\n' "$digest"
+}
 
 known="llama smollm"
 
@@ -68,8 +98,15 @@ case "${1:-}" in
     exit 0
     ;;
   '' | -h | --help)
-    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" |
+      sed -e '$d' -e 's/^# \{0,1\}//'
     exit 2
+    ;;
+  render-manifest)
+    [ "$#" -eq 4 ] || \
+      die "usage: tools/qualify_component.sh render-manifest <artifact> <template> <output>"
+    render_manifest "$2" "$3" "$4"
+    exit 0
     ;;
 esac
 
@@ -86,6 +123,12 @@ echo "::group::Build $dir for the Component Model"
 cargo build --locked --release --manifest-path "$dir/Cargo.toml" --target wasm32-unknown-unknown
 wasm-tools component new "$dir/target/wasm32-unknown-unknown/release/$artifact" -o "$component"
 wasm-tools validate "$component" --features component-model
+if [ -f "$dir/magnetar-component.qualification.yaml" ]; then
+  template="$dir/magnetar-component.qualification.yaml"
+  digest="$(render_manifest "$component" "$template" "$component.magnetar-component.yaml")" || \
+    die "could not render $template"
+  echo "$name: rendered $template for $digest"
+fi
 echo "$name: $(wc -c < "$component") bytes, a valid Component Model artifact"
 echo "::endgroup::"
 
