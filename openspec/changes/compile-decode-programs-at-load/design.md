@@ -1,3 +1,27 @@
+## Outcome (2026-12-23)
+
+The host replay is built, on by default and measured; the captured segments, the load-time preparation and the new fusion passes are not built and leave this change (decision I5). The sections below keep the reasoning; the ones that describe what is not built say so in their title.
+
+**What a program gives.** The warm decode step of the real `qwen4_exp` export (the second warm pass, 8 tokens, tokens equal to the per-node step's), from the reports of the last three runs of `qwen4exp-cuda.yml` that kept one:
+
+| run | configuration | with programs | per node | Runtime's own time in a replayed step |
+| --- | --- | ---: | ---: | ---: |
+| 49020636710 | one GPU | 42 ms | 59 ms | 4.1 ms |
+| 49020636710 | one GPU, the 4K prompts' job | 40 ms | 59 ms | 3.5 ms |
+| 49020636710 | two GPUs | 41 ms | 63 ms | 3.1 ms |
+| 50594151213 | one GPU | 42 ms | 65 ms | 4.1 ms |
+| 50594151213 | one GPU, the 4K prompts' job | 39 ms | 62 ms | 3.6 ms |
+| 50594151213 | two GPUs | 40 ms | 63 ms | 2.9 ms |
+| 50599087047 | one GPU | 40 ms | 63 ms | 3.7 ms |
+| 50599087047 | one GPU, the 4K prompts' job | 40 ms | 60 ms | 3.9 ms |
+| 50599087047 | two GPUs | 41 ms | 63 ms | 3.0 ms |
+
+The last column is the `StepReplay` leaf of the phase ledger, exclusive of the Kernels' leaves, over the five replayed steps of a pass.
+
+**Why the rest is not built.** The Runtime's own time was 33.1 ms a step when this change was written, and the plan was to remove it with captured segments. The host replay removed 29 to 30 ms of it. What is left to a captured segment on the Runtime's side is 2.9 to 4.1 ms. It would also take the Provider's launches off the host, but the step no longer waits for them: the warm step is at the Device's own time, which `support-qwen38-flash-next` puts at 40.2 ms (the two-GPU cost model's step with no miss; the all-hit steps measured 41 to 43 ms). The protocol's step is 47.5 ms on two GPUs (run 49020636710, shares 5,3), and its difference from 40 ms is the misses' transfers, which a captured segment does not touch. So the whole gain in reach is under the 10 % threshold of decision A3, before paying for 48 barriers a step; and the one mechanism measured that keeps the host out of a layer (the routed decode mode, S2 of the archived `explore-component-kernel-ir-and-device-routing`) gave 76.5 to 62.5 ms on one GPU and lost 3 ms on two.
+
+**When to reopen it.** If a profile shows the `StepReplay` leaf, or the Provider's launches, holding more than 10 % of a step that the Device does not hide: a model with many small nodes and few misses, or a faster Device. The design below is then the starting point.
+
 ## Context
 
 The warm decode step of `qwen4_exp` takes 61 ms on one RTX 3060; Strata takes 43 ms. Repository inspection for this proposal used `011d30d0` (main on 2026-12-03); the measurement is run 47075686626 (the step's timeline). Canonical specs and implemented paths at that revision take precedence over this text. This is proposed work, not a measured result.
@@ -58,7 +82,7 @@ A Component describes a graph through `graph-builder`: operators, attributes, ed
 
 What this change compiles is the graph the Runtime validated: a **decode program**. The Runtime owns it, keys it like a prepared plan (graph fingerprint, instance, mutation version, Provider, Kernel Registry revision) and hands the Provider the parts the Provider executes. A Component cannot request, inspect or influence a program beyond the graph it already builds.
 
-### Three stages
+### Three stages (not built)
 
 1. **Prepare, at load.** While the weights are ingested (about 310 s for this export, mostly digest verification, so this adds nothing to the load time), the Runtime:
    - runs the fusion passes the Provider advertises;
@@ -69,7 +93,7 @@ What this change compiles is the graph the Runtime validated: a **decode program
 
 Prepare stops short of capturing a step at load: the graph a prompt length produces, and the KV and state resources a request owns, exist only with a request. What the prepare stage can move before the first request, and what only the first step can do, is an open question that task 1.3 answers by reading which attributes the decode graph of two prompt lengths differ in.
 
-### Program structure: segments and barriers
+### Program structure: segments and barriers (not built)
 
 A decode program is an ordered list of items:
 
@@ -80,7 +104,7 @@ The Provider declares barriers, per Operator, through an additive member of the 
 
 While recording, the Provider ends the capture before a barrier, lets the barrier run live and begins a new capture after it. The barrier's own launches (a decode step's grouped expert kernels) stay live; making them a replayable graph that reads expert slots from a Device buffer is a later increment (task 2.5) that only needs the arena's slot addresses to stay valid, and an eviction between steps is exactly what invalidation covers.
 
-### Recurrent state under replay
+### Recurrent state under a captured replay (not built)
 
 Today a step reads the pending state of the current attempt, else the committed one, else zeros, and copies its output under an attempt-unique resource (`RECURRENT_STATE_GENERATION`); accepting the token commits the pending values with the KV layers, and discarding the attempt releases them.
 
@@ -88,11 +112,15 @@ A replay cannot allocate a resource per step, so each state edge gets a **pair o
 
 ### Invalidation and fallback
 
-A program is invalidated, and the step runs per node, when any resource a segment touched changes storage, the instance's mutation version, the Provider, the Kernel Registry revision or a store set's binding changes, or when the replay offset leaves a bound the capture recorded (`StepReplayError::Invalidated`). A failed replay runs the step again per node: a step is idempotent, its KV rows land beyond the committed rows and every output is replaced, and the pending state it did not commit is released. `MAGNETAR_STEP_CAPTURE_TRACE=1` names the reason.
+Everything a replay needs is checked before its first Kernel runs, because a step that stops half way would have to run again: the Model Instance's mutation version and the Kernel Registry's revision are the ones the program was built under, each state and history it reads is present, each row table it gathers from is still read by row, and each Kernel is active. When a check fails the step runs per node, is observed, and a new program is built from the steps after it. `MAGNETAR_STEP_CAPTURE_TRACE=1` names the reason.
 
-A disable control turns the program off for a Model Instance (`MAGNETAR_DECODE_PROGRAM=0`, and `ProductionLoadedModel::set_decode_program(false)` beside the existing `set_graph_fusion`). With it off, the step is the per-node step this change is measured against.
+Once the first Kernel has run, an error is the step's error. The program submits the Kernels of the per-node step with the same admissions, so the per-node step would meet the same refusal; running it again would hide a failure or repeat a cancelled step. The program is dropped with the error. A retry is correct because the pending state is staged last, after every Kernel has succeeded and the outputs are read, as on the per-node path; every output is replaced, and KV rows land beyond the committed ones.
 
-### Fusion passes for this model
+A program lives as long as its request. The step takes it out of the engine's map while it runs and holds the Runtime exclusively, so a program is never released under a replay in flight.
+
+A disable control turns programs off for a Model Instance (`MAGNETAR_DECODE_PROGRAM=0`, and `ProductionLoadedModel::set_decode_program(false)` beside the existing `set_graph_fusion`) and drops the ones held. With it off, the step is the per-node step this change is measured against.
+
+### Fusion passes for this model (not built)
 
 New passes use the existing mechanism (a node whose single output feeds one consumer is folded into it, the fused node keeps the consumer's output edge, a pass runs only when the Provider advertises the fused Operator). Candidates are the chains around the dominant nodes: the mixer's small operators (`rope`, `concat`, `split`, `row-scale`, `activation`, `mul`, `residual-add`), `gated-residual` with its `inject` and `final` variants, and the router's `matmul` with the `moe-experts` input. A pass needs evidence of its own, because the dense precedent says a fusion that is bit-identical and removes launches can still lose: `rmsnorm-matmul` removed 49 launches a decode step and moved campaign TPOT from 4.7 to 4.8 ms. Inside a program most launches are already folded into a segment, so a pass is kept only when it also shortens the segment's Device time.
 
@@ -146,14 +174,14 @@ The per-node step stays the reference: a program only ever repeats what the per-
 
 ## Migration and rollback
 
-Land the host profile and the equality tests on the per-node path first. Add the Provider API members with defaults, so every Provider keeps today's behavior. Land segmented capture with barriers on the CUDA Provider behind the disable control, off by default until qualified, then recurrent state, then load-time preparation. Each step can be reverted by the disable control without touching the others, and the per-node step stays the reference path. No public schema changes.
+The host replay landed on by default, behind its disable control; turning it off gives the per-node step. No public schema, WIT or Provider API changes.
 
 ## Open questions
 
-1. Which parts of the decode graph depend on the prompt length? If two lengths differ only in advancing attributes, one program per model serves every request and the prepare stage can capture at load with a synthetic one-token request. If shapes differ, the program is per prompt length and only the Kernel selection and the NVRTC modules move to load. (Answered for consecutive steps of one request, see above; the host replay is built per request from its own steps. Whether one program serves several requests is still open.)
+1. Which parts of the decode graph depend on the prompt length? If two lengths differ only in advancing attributes, one program per model serves every request and the prepare stage can capture at load with a synthetic one-token request. If shapes differ, the program is per prompt length and only the Kernel selection and the NVRTC modules move to load. (Answered for consecutive steps of one request, see above; the host replay is built per request from its own steps. Whether one program serves several requests is not pursued: two per-node steps a request, about 40 ms more than two replayed ones, is what it would save.)
 2. ~~Does the host profile put the cost in the dispatch loop, in the recurrent state staging or in the barrier's handoff?~~ The dispatch loop and the Provider's launches (task 1.1: 33.1 and 27.3 ms of a 62.1 ms step); the barrier's handoff is inside the 10.4 ms of `moe-experts` and the state's staging is part of the 5.7 ms that no leaf covers. The phases keep their order.
-3. Should the barrier's own launches become a replayable graph in this change, or stay with the CUDA Provider's own roadmap (fewer launches per expert, top-k on the Device)?
-4. Which fused nodes does the Provider API name: a closed list in the Runtime, as today, or a Provider-advertised pattern? A closed list keeps Components and Providers decoupled and is the default here.
-5. Do two GPUs (layer placement) cut a program at the segment boundary between Devices, and is that boundary a barrier?
+3. (Closed by F5 and I5: the CUDA Provider's roadmap.) Should the barrier's own launches become a replayable graph in this change, or stay with the CUDA Provider's own roadmap (fewer launches per expert, top-k on the Device)?
+4. (Left to `qualify-fusion-and-optimized-attention`.) Which fused nodes does the Provider API name: a closed list in the Runtime, as today, or a Provider-advertised pattern? A closed list keeps Components and Providers decoupled and is the default here.
+5. (Closed by F5: yes, and the boundary is a barrier; no segment is captured today.) Do two GPUs (layer placement) cut a program at the segment boundary between Devices, and is that boundary a barrier?
 
 Numerical and downstream-quality thresholds, resource budgets and the SLO of the Strata protocol are fixed per qualification profile before promotion; they gate promotion, not the creation of this proposal.
