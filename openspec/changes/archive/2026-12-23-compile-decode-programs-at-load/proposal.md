@@ -62,7 +62,7 @@ Existing contracts to reuse:
 - [`execution-stream`](../../../specs/execution-stream/spec.md)
 - [`kernel-cache`](../../../specs/kernel-cache/spec.md)
 - [`memory`](../../../specs/memory/spec.md)
-- [`cuda-graph-replay`](../../../../providers/cuda/openspec/specs/cuda-graph-replay/spec.md)
+- `cuda-graph-replay`: repository `astorise/Magnetar-provider-CUDA`, `openspec/specs/cuda-graph-replay/spec.md`
 
 ## Dependencies
 
