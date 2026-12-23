@@ -57,6 +57,8 @@ mod tests_kev_real_head;
 #[cfg(test)]
 mod tests_kimi_logits;
 #[cfg(test)]
+mod tests_kv_precision_quality;
+#[cfg(test)]
 mod tests_laya_real_checkpoint;
 #[cfg(test)]
 mod tests_laya_reference;
