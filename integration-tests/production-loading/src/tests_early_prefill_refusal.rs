@@ -7,6 +7,9 @@
 //!
 //! - a context that fits is warmed and measured three times;
 //! - with the option on, a context close to the budget must still run;
+//! - a context between the budget and the free memory, the 10 % the rule keeps
+//!   in reserve, is recorded with and without the option. With it, the context
+//!   may be refused but must not run out of memory on the way;
 //! - a context whose KV history cannot fit is attempted once: without the
 //!   option it fails as it always did, with it it is refused before its
 //!   first layer, with the shortfall named;
@@ -14,7 +17,9 @@
 //!   usable.
 //!
 //! The case is Mistral 7B Q4_K_M on an RTX 3060: 256 KiB of history per
-//! token, so 24,576 tokens fit the budget and 32,768 do not. Each measure is
+//! token. Once a request has run, about 6.5 GiB are free and the budget is
+//! 5.9 GiB: 22,528 tokens fit it, 24,576 fall in the reserve and 32,768 fit
+//! nowhere. Each measure is
 //! printed as it ends and the report is rewritten after it, so a run stopped
 //! by its time limit keeps what it measured. Assertions come last, so a
 //! failed run still leaves its report.
@@ -52,6 +57,7 @@ enum Role {
     Warmup,
     Measured,
     Near,
+    Reserve,
     TooLarge,
     After,
 }
@@ -62,6 +68,7 @@ impl Role {
             Self::Warmup => "warmup",
             Self::Measured => "measured",
             Self::Near => "near the budget",
+            Self::Reserve => "in the reserve",
             Self::TooLarge => "too large",
             Self::After => "after the too large context",
         }
@@ -296,7 +303,8 @@ fn early_prefill_refusal_on_cuda() {
     );
     let label = env_or("MAGNETAR_KV_GAINS_LABEL", "checkpoint");
     let fits = context_from("MAGNETAR_EARLY_REFUSAL_FITS", "4096");
-    let near = context_from("MAGNETAR_EARLY_REFUSAL_NEAR", "24576");
+    let near = context_from("MAGNETAR_EARLY_REFUSAL_NEAR", "22528");
+    let reserve = context_from("MAGNETAR_EARLY_REFUSAL_RESERVE", "24576");
     let too_large = context_from("MAGNETAR_EARLY_REFUSAL_TOO_LARGE", "32768");
     let new_tokens: usize = env_or("MAGNETAR_KV_GAINS_NEW_TOKENS", "64")
         .parse()
@@ -349,8 +357,9 @@ fn early_prefill_refusal_on_cuda() {
             "### Early prefill refusal: {label}\n\n\
              Greedy decoding of {new_tokens} tokens on one GPU with f32 KV history, the \
              checkpoint loaded with `early_prefill_refusal` off and then on. Each load warms and \
-             measures a context of {fits} tokens three times, attempts one of {too_large} tokens \
-             and runs {fits} tokens again; with the option on, {near} tokens run in between."
+             measures a context of {fits} tokens three times, attempts one of {reserve} tokens \
+             and one of {too_large} tokens, and runs {fits} tokens again; with the option on, \
+             {near} tokens run after the measures."
         ),
         free_memory: Vec::new(),
         runs: Vec::new(),
@@ -429,6 +438,7 @@ fn early_prefill_refusal_on_cuda() {
                 new_tokens,
             ));
         }
+        report.note_free_memory(free_memory("after the measured runs"));
         if on {
             report.push(run_once(
                 &mut model,
@@ -437,7 +447,16 @@ fn early_prefill_refusal_on_cuda() {
                 prompt(near),
                 new_tokens,
             ));
+            report.note_free_memory(free_memory("after the context near the budget"));
         }
+        report.push(run_once(
+            &mut model,
+            on,
+            Role::Reserve,
+            prompt(reserve),
+            new_tokens,
+        ));
+        report.note_free_memory(free_memory("after the context in the reserve"));
         report.push(run_once(
             &mut model,
             on,
@@ -516,6 +535,15 @@ fn early_prefill_refusal_on_cuda() {
     assert!(
         near_error.is_none(),
         "{label}: with the option, {near} tokens must run: {near_error:?}"
+    );
+    let reserve_error = report
+        .first(true, Role::Reserve)
+        .expect("the option-on arm attempted the context in the reserve")
+        .error
+        .as_deref();
+    assert!(
+        reserve_error.is_none_or(|error| error.contains(REFUSAL)),
+        "{label}: with the option, {reserve} tokens must run or be refused: {reserve_error:?}"
     );
     let (ttft, tpot) = report
         .ratios()
