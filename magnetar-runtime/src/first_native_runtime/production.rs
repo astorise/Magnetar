@@ -1523,6 +1523,9 @@ pub struct ProductionLoadedModel {
     /// step or Device asks again, and a Provider that ignores it computes the
     /// same tokens.
     pub(super) expert_ranking: ExpertRankingOutcome,
+    /// What became of that ranking at the instance's Provider, offered once
+    /// when the instance was loaded.
+    pub(super) expert_ranking_handoff: ExpertRankingHandoff,
     /// The concrete engine this instance's Runtime executes through, kept
     /// beside it so the step API (`session_steps`) can reach the engine's
     /// own KV state. Shares every map with the registered executor.
@@ -2001,6 +2004,9 @@ impl ProductionLoadedModel {
             }),
             None => ExpertRankingOutcome::NotServed,
         };
+        // Offered once, here: the Provider has its host memory quota and holds
+        // the weights, and no request has run yet.
+        let expert_ranking_handoff = offer_expert_ranking(&expert_ranking, &*provider);
         // Task 4.1 (C09): the tuning policy's targeted disables choose between
         // the engine's two graph paths here. A disabled `fusion` keeps every
         // graph exactly as its Component built it (the Reference path) and
@@ -2038,6 +2044,7 @@ impl ProductionLoadedModel {
             step_replay,
             kv_pool,
             expert_ranking,
+            expert_ranking_handoff,
             execution_engine,
             prefix_store: PrefixStore::default(),
         })
@@ -2047,6 +2054,12 @@ impl ProductionLoadedModel {
     /// any (asked once at load, never per request).
     pub fn expert_ranking(&self) -> &ExpertRankingOutcome {
         &self.expert_ranking
+    }
+
+    /// What became of that ranking at this instance's Provider (offered once at
+    /// load, never per request).
+    pub fn expert_ranking_handoff(&self) -> &ExpertRankingHandoff {
+        &self.expert_ranking_handoff
     }
 
     pub fn model_instance_id(&self) -> &ModelInstanceId {

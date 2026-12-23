@@ -24,6 +24,7 @@ pub(crate) use magnetar_kernel::*;
 
 pub mod compute_support;
 pub mod execution;
+pub mod expert_popularity;
 pub mod expert_table;
 pub mod host_memory;
 pub mod kv_block_codec;
@@ -40,6 +41,7 @@ pub mod turboquant;
 
 pub use compute_support::*;
 pub use execution::*;
+pub use expert_popularity::*;
 pub use expert_table::*;
 pub use host_memory::*;
 pub use layer_placement::*;
