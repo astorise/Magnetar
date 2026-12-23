@@ -1,8 +1,9 @@
-//! The Qwen Component's history prefill exports on the tiny Qwen3.5 hybrid
-//! reference checkpoint (`integration-tests/production-loading/fixtures/
-//! qwen3_5/hybrid`), against the logits `transformers` computed for it.
+//! The Qwen Component's history prefill exports on the tiny checkpoint of the
+//! Qwen3.5 architecture (`integration-tests/production-loading/fixtures/
+//! qwen3_5/hybrid`), against the logits `transformers` computed for it. Its
+//! weights are random: this checks the computation, not a trained model.
 
-use super::tests::{HistoryRig, qwen_1_20_test_lock};
+use super::tests::{HistoryRig, register_qwen_1_20_component};
 use super::*;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -192,7 +193,9 @@ fn graph_facing_weights(raw: BTreeMap<String, HostTensor>) -> BTreeMap<String, H
 }
 
 /// The largest difference between the last row's logits and the reference's
-/// first step (its top logits), after checking that the same token wins.
+/// first step, over the 32 highest of the 64 logits: the reference keeps those
+/// and a digest of all the bytes, which only an identical computation matches.
+/// Checks first that the same token wins.
 fn difference_from_reference(row: &[f32], reference: &Value) -> f32 {
     let step = &reference["steps"][0];
     assert_eq!(step["vocab_size"].as_u64().unwrap() as usize, row.len());
@@ -203,10 +206,9 @@ fn difference_from_reference(row: &[f32], reference: &Value) -> f32 {
         .unwrap()
         .0;
     assert_eq!(winner as u64, step["sampled_token_id"].as_u64().unwrap());
-    step["top"]
-        .as_array()
-        .unwrap()
-        .iter()
+    let top = step["top"].as_array().unwrap();
+    assert_eq!(top.len(), 32);
+    top.iter()
         .map(|entry| {
             let token = entry["token_id"].as_u64().unwrap() as usize;
             (row[token] - entry["logit"].as_f64().unwrap() as f32).abs()
@@ -215,17 +217,8 @@ fn difference_from_reference(row: &[f32], reference: &Value) -> f32 {
 }
 
 #[test]
-fn the_qwen_components_history_prefill_continues_the_qwen3_5_reference_checkpoint() {
-    // The tests that use the Qwen Component built for 1.20.0 take turns.
-    let _turn = qwen_1_20_test_lock();
-    let digest = register_inference_component_artifact(
-        QWEN_REAL_COMPONENT_BYTES.to_vec(),
-        QWEN_REAL_COMPONENT_MANIFEST_BYTES.to_vec(),
-        &ComponentTrustStore::default()
-            .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value),
-    )
-    .expect("the checked-in Qwen 1.20.0 fixture must register")
-    .digest;
+fn the_qwen_components_history_prefill_continues_the_tiny_qwen3_5_checkpoint() {
+    let (digest, _turn) = register_qwen_1_20_component();
 
     let config_json = read_json("config.json");
     let reference = read_json("reference.json");

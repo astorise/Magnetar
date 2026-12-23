@@ -1276,18 +1276,25 @@ pub(super) fn qwen_1_20_test_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Registers the Qwen Component compiled against contract 1.20.0
-/// (`MAGNETAR_QWEN_120_COMPONENT`) the way a caller would, with the
-/// `expert-popularity` import its manifest declares, and holds the lock
-/// above for the test that asked. `None` when the variable is unset: the
-/// probes that need it then skip.
+/// Registers the checked-in Qwen Component, built for contract 1.20.0, and holds
+/// the lock above for the test that asked. `MAGNETAR_QWEN_120_COMPONENT` names
+/// another build to run the same tests on, registered the way a caller would,
+/// with the `expert-popularity` import its manifest declares.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-fn register_qwen_1_20_component() -> Option<(ComponentDigest, std::sync::MutexGuard<'static, ()>)> {
-    let Ok(path) = std::env::var("MAGNETAR_QWEN_120_COMPONENT") else {
-        eprintln!("probe skipped: MAGNETAR_QWEN_120_COMPONENT is not set");
-        return None;
-    };
+pub(super) fn register_qwen_1_20_component() -> (ComponentDigest, std::sync::MutexGuard<'static, ()>)
+{
     let guard = qwen_1_20_test_lock();
+    let Ok(path) = std::env::var("MAGNETAR_QWEN_120_COMPONENT") else {
+        let digest = register_inference_component_artifact(
+            QWEN_REAL_COMPONENT_BYTES.to_vec(),
+            QWEN_REAL_COMPONENT_MANIFEST_BYTES.to_vec(),
+            &ComponentTrustStore::default()
+                .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value),
+        )
+        .expect("the checked-in Qwen 1.20.0 fixture must register")
+        .digest;
+        return (digest, guard);
+    };
     let bytes = std::fs::read(&path).unwrap();
     let digest = ComponentDigest::sha256(&bytes);
     let manifest = include_str!(
@@ -1308,7 +1315,7 @@ fn register_qwen_1_20_component() -> Option<(ComponentDigest, std::sync::MutexGu
         &ComponentTrustStore::default().trust_digest(&digest.value),
     )
     .unwrap();
-    Some((digest, guard))
+    (digest, guard)
 }
 
 /// A mixture-of-experts configuration of `layers` layers of `experts`
@@ -1420,16 +1427,13 @@ fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
     );
 }
 
-/// Exploration only: the whole prompt against the same prompt asked in
-/// history-aware chunks, through a Qwen Component compiled against 1.20.0
-/// (`MAGNETAR_QWEN_120_COMPONENT`), on the reference CPU Provider with the
-/// fixture's real weights. The logits of every row must agree.
+/// The whole prompt against the same prompt asked in history-aware chunks,
+/// through the Qwen Component built for 1.20.0, on the reference CPU Provider
+/// with the fixture's real weights. The logits of every row must agree.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn probe_qwen_1_20_history_prefill_matches_the_whole_prompt() {
-    let Some((digest, _turn)) = register_qwen_1_20_component() else {
-        return;
-    };
+    let (digest, _turn) = register_qwen_1_20_component();
 
     let fixture = e2e_fixture().unwrap();
     let mut config = architecture_config_from_first_native_model_config(&fixture.config);
@@ -1863,16 +1867,14 @@ impl HistoryRig {
     }
 }
 
-/// Exploration only: the same comparison on a tiny Qwen3.5-style hybrid
+/// The same comparison on a tiny Qwen3.5-style hybrid
 /// (a gated-delta layer and a full-attention layer with an output gate),
 /// whose linear layer keeps a convolution and a delta-rule state between
 /// chunks instead of KV rows. The weights are deterministic and synthetic.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn probe_qwen_1_20_hybrid_history_prefill_matches_the_whole_prompt() {
-    let Some((digest, _turn)) = register_qwen_1_20_component() else {
-        return;
-    };
+    let (digest, _turn) = register_qwen_1_20_component();
 
     // Two layers: gated delta, then gated full attention.
     let mut model_config = crate::FirstNativeModelConfig::new(
