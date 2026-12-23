@@ -12,6 +12,12 @@ name: TurboQuant KV gains
 #   and the largest difference of the first step's logits.
 # Each checkpoint's table goes to the run summary and to the uploaded
 # reports. Dispatch only: it downloads several GB and takes a while.
+#
+# With `early_refusal`, the same job runs the early prefill refusal's
+# acceptance test (`early_prefill_refusal_on_cuda`) instead: Mistral 7B loaded
+# with the option off and then on, the refusal of a context that cannot fit,
+# and TTFT and TPOT of one that fits. The default checkpoints then narrow to
+# mistral-7b-q4_k_m; contexts and precisions are not read.
 on:
   workflow_dispatch:
     inputs:
@@ -33,6 +39,13 @@ on:
         description: Greedy tokens generated after each prompt.
         required: false
         default: "64"
+      early_refusal:
+        description: >-
+          Run the early prefill refusal's acceptance test instead of the
+          gains (Mistral 7B only unless checkpoints is changed).
+        type: boolean
+        required: false
+        default: false
 
 # One GPU runner: never alongside the smoke tests.
 concurrency:
@@ -59,7 +72,7 @@ jobs:
       - name: Checkout the submodules the test builds
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/laya components/modernbert components/nemotron components/olala providers/qnn
+          tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala providers/qnn
       - name: Verify GPU is visible
         run: |
           set -eux
@@ -80,6 +93,7 @@ jobs:
           MAGNETAR_KV_GAINS_CONTEXTS: ${{ inputs.contexts }}
           MAGNETAR_KV_GAINS_PRECISIONS: ${{ inputs.precisions }}
           MAGNETAR_KV_GAINS_NEW_TOKENS: ${{ inputs.new_tokens }}
+          EARLY_REFUSAL: ${{ inputs.early_refusal }}
           MAGNETAR_REQUIRE_CUDA: "1"
           # No pooled KV sets: each context's stores are freed after it, so
           # one context's stores never count against the next.
@@ -90,6 +104,16 @@ jobs:
           reports="$RUNNER_TEMP/qualification-reports/turboquant-kv-gains"
           mkdir -p "$reports"
           status=0
+          test=turboquant_kv_gains_on_cuda
+          what=gains
+          if [ "$EARLY_REFUSAL" = "true" ]; then
+            test=early_prefill_refusal_on_cuda
+            what="early refusal"
+            # The case is Mistral 7B's: the default list narrows to it.
+            if [ "$CHECKPOINTS" = "qwen2.5-0.5b-q8_0,gemma-4-e2b-qat-q4_0,mistral-7b-q4_k_m" ]; then
+              CHECKPOINTS=mistral-7b-q4_k_m
+            fi
+          fi
           # label -> repository revision file sha256 (pinned; the sha256 is
           # each file's at that revision, as Hugging Face declares it).
           pinned() {
@@ -124,7 +148,7 @@ jobs:
             MAGNETAR_KV_GAINS_CHECKPOINT_DIR="$dir" \
             MAGNETAR_KV_GAINS_LABEL="$label" \
             MAGNETAR_KV_GAINS_REPORT="$reports/$label.md" \
-              cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml turboquant_kv_gains_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label.log" || { echo "::error::$label: the gains test failed"; status=1; }
+              cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label.log" || { echo "::error::$label: the $what test failed"; status=1; }
             rm -rf "$dir"
           done
           exit "$status"
