@@ -20,10 +20,10 @@ name: TurboQuant KV gains
 # mistral-7b-q4_k_m; contexts and precisions are not read.
 #
 # With `quality`, `kv_precision_quality_on_cuda` runs after the gains on the
-# same checkpoint: the precisions on different texts of this repository, held
-# to the rules of docs/owner-decisions.md (A3, A4) - f32's 128 greedy tokens,
-# the perplexity's change, the logits' differences (`quantize-kv-history`,
-# task 4.1).
+# same checkpoint: the precisions on different texts of this repository -
+# f32's 128 greedy tokens, the perplexity's change, the logits' differences,
+# and what A3 of docs/owner-decisions.md would allow each precision
+# (`quantize-kv-history`, task 4.1). It measures, and gates nothing.
 on:
   workflow_dispatch:
     inputs:
@@ -56,9 +56,10 @@ on:
         default: false
       quality:
         description: >-
-          Also hold the precisions to the rules of a default on texts of this
-          repository: comma-separated TOKENSxTEXTS, such as 600x48,4096x8.
-          Empty for the gains alone; not read with early_refusal.
+          Also measure the precisions' quality on texts of this repository:
+          comma-separated TOKENSxTEXTS, such as 600x48,4096x8. Empty for the
+          gains alone; not read with early_refusal. Mistral 7B takes 25 minutes
+          a precision for 600x48,4096x8,16384x2, of the job's 180.
         required: false
         default: ""
 

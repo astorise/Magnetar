@@ -11,10 +11,16 @@
 //! - forced through the [`NEW_TOKENS`] tokens that follow in the text: the
 //!   loss on them (their perplexity) and every step's logits against f32's.
 //!
-//! The report holds each precision to the rules of `docs/owner-decisions.md`:
-//! a default needs f32's tokens on every prompt and a perplexity within 0.5 %
-//! (A3, A4), an option a perplexity within 2 %. It is a measurement: the test
-//! asserts only that every run generates in the precision asked for.
+//! The report says what A3 of `docs/owner-decisions.md` would allow each
+//! precision: a default needs f32's tokens on every prompt and a perplexity
+//! within 0.5 %, an option a perplexity within 2 %. A4's limits on the logits
+//! are not applied: those derived so far do not hold on real checkpoints.
+//!
+//! It is a measurement, and holds nothing to those rules: the test asserts
+//! only that every run generates in the precision asked for. f32 is the
+//! reference and is compared with nothing; list it twice (`f32,f32,bf16`) to
+//! see what a second run repeats. The texts change with this repository, so
+//! perplexities compare within one run only.
 
 use crate::tests_turboquant_kv_gains::{env_or, parse_precisions, precision_label};
 use magnetar_loader_gguf::GgufIngestor;
@@ -120,8 +126,8 @@ impl Quality {
         (self.losses.iter().sum::<f64>() / self.losses.len() as f64).exp()
     }
 
-    /// What the rules allow this precision, `change` its perplexity's change
-    /// in percent.
+    /// What A3 would allow this precision, `change` its perplexity's change in
+    /// percent.
     fn verdict(&self, texts: usize, change: f64) -> &'static str {
         if self.same_tokens == texts && change.abs() <= DEFAULT_PERCENT {
             "default"
@@ -276,10 +282,21 @@ fn quality_report(label: &str, case: Case, rows: &[(KvPrecisions, Quality)]) -> 
          {NEW_TOKENS} tokens that follow each text. Medians for TTFT and TPOT.\n\n\
          | KV precision | Same {NEW_TOKENS} greedy tokens | Same first token | Perplexity | \
          Change | Max \\|Δ logit\\| | Mean \\|Δ logit\\| | TTFT (ms) | TPOT (ms) | \
-         The rules allow |\n|---|---|---|---|---|---|---|---|---|---|\n",
+         A3 would allow |\n|---|---|---|---|---|---|---|---|---|---|\n",
         case.texts, case.prompt_tokens
     );
     for (index, (precision, row)) in rows.iter().enumerate() {
+        if index == 0 {
+            let _ = writeln!(
+                report,
+                "| {} | - | - | {:.5} | - | - | - | {:.1} | {:.2} | reference |",
+                precision_label(precision),
+                row.perplexity(),
+                median(&row.ttft_ms),
+                median(&row.tpot_ms),
+            );
+            continue;
+        }
         let change = (row.perplexity() / reference - 1.0) * 100.0;
         let _ = writeln!(
             report,
@@ -293,11 +310,7 @@ fn quality_report(label: &str, case: Case, rows: &[(KvPrecisions, Quality)]) -> 
             row.difference_sum / row.compared.max(1) as f64,
             median(&row.ttft_ms),
             median(&row.tpot_ms),
-            if index == 0 {
-                "reference"
-            } else {
-                row.verdict(case.texts, change)
-            }
+            row.verdict(case.texts, change)
         );
     }
     report.push('\n');
@@ -426,7 +439,7 @@ fn kv_precision_quality_on_cuda() {
 }
 
 #[test]
-fn the_rules_judge_a_precision_from_its_runs() {
+fn a_precision_is_judged_from_its_runs() {
     assert_eq!(
         parse_cases("600x48, 4096x8"),
         [(600, 48), (4096, 8)].map(|(prompt_tokens, texts)| Case {
@@ -450,7 +463,21 @@ fn the_rules_judge_a_precision_from_its_runs() {
         }
         let change = (rows[1].perplexity() / rows[0].perplexity() - 1.0) * 100.0;
         let verdict = rows[1].verdict(1, change);
-        let [_, row] = rows;
+        let [f32_row, row] = rows;
+        let rows = [f32_row, row].map(|row| (KvPrecisions::default(), row));
+        let case = Case {
+            prompt_tokens: 2,
+            texts: 1,
+        };
+        let report = quality_report("model", case, &rows);
+        let lines: Vec<&str> = report
+            .lines()
+            .filter(|line| line.starts_with("| f32"))
+            .collect();
+        // Nothing passes for a comparison of f32 with itself unless it ran twice.
+        assert!(lines[0].contains("| - | - |") && lines[0].ends_with("| reference |"));
+        assert!(lines[1].contains(" of 1 |") && lines[1].ends_with(&format!("| {verdict} |")));
+        let [_, (_, row)] = rows;
         (verdict, row)
     };
     assert_eq!(judge(&[1, 2, 3], 0.0).0, "default");
