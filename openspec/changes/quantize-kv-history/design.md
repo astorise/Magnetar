@@ -83,7 +83,33 @@ What this says against the rules (`docs/owner-decisions.md`, A3 and A4):
 - **bf16 is an option, not a default.** The greedy tokens are not f32's on every text, on either checkpoint, so B1's first candidate fails A3. The perplexity change is far inside the 2 % of an option and inside the 0.5 % of a default. f32 stays the default.
 - **The logit limits A4 derived from the synthetic fixture (0.18 and 0.02 for bf16) do not hold on real checkpoints**: the largest error is 3 to 33 times its limit and the mean 1.2 to 3 times, where the perplexity barely moves. They must be derived again from the campaigns before they gate anything; Qwen2.5 1.5B and Llama 3.2 1B have not run.
 - **bf16 doubles the history the Device holds**: 128 KiB a token instead of 256 KiB for Mistral 7B, whose 22,528- and 30,720-token prompts now run on a 12 GB card.
-- **Half the bytes do not make a decode step faster**: 0.97 to 1.01 times f32's speed on both checkpoints. The expectation under "Risks" that long contexts are bandwidth-bound is wrong for these Kernels. [`speed-up-decode-attention-on-codes`](../archive/2026-11-24-speed-up-decode-attention-on-codes/design.md) had seen the f32 and code Kernels cost about the same per key and KV head before its last step halved the code Kernel's time. Reading fewer bytes pays only with a Kernel that is not held back elsewhere, which `q8_0` needs too.
+- **Half the bytes did not make a decode step faster with the Kernels of that run** (the staged ones changed this, see `q8_0` below): 0.97 to 1.01 times f32's speed on both checkpoints. The expectation under "Risks" that long contexts are bandwidth-bound is wrong for these Kernels. [`speed-up-decode-attention-on-codes`](../archive/2026-11-24-speed-up-decode-attention-on-codes/design.md) had seen the f32 and code Kernels cost about the same per key and KV head before its last step halved the code Kernel's time. Reading fewer bytes pays only with a Kernel that is not held back elsewhere, which `q8_0` needs too.
+
+## Evidence: q8_0 on the CUDA Provider
+
+Run 51425932391, one RTX 3060, the CUDA Provider of astorise/Magnetar-provider-CUDA#105 (`0a70b900`), K and V in the same precision, the same kind of texts as above. That Provider also has the staged decode attention of astorise/Magnetar-provider-CUDA#104, so its times per token replace the ones above. The run ended in error on its last case: Mistral 7B's second text of 16,384 tokens ran out of Device memory. The same case had passed with f32 and bf16 alone, so it is the third precision run between them that no longer fits; the cause is not established. The first text's results were not written.
+
+| Checkpoint | Texts | Texts with f32's 128 greedy tokens, bf16 / q8_0 | Perplexity change, bf16 / q8_0 | Mean abs logit error, bf16 / q8_0 |
+|---|---|---|---|---|
+| Mistral 7B `Q4_K_M` | 48 of 600 tokens | 34 / 28 | -0.040 / -0.012 % | 0.025 / 0.028 |
+| | 8 of 4,096 | 8 / 7 | +0.152 / -0.040 % | 0.025 / 0.030 |
+| Qwen2.5 0.5B `Q8_0` | 48 of 600 tokens | 18 / 3 | +0.005 / -0.847 % | 0.061 / 0.219 |
+| | 8 of 4,096 | 3 / 0 | -0.004 / -2.836 % | 0.063 / 0.268 |
+| | 2 of 16,384 | 2 / 0 | -0.082 / -2.331 % | 0.060 / 0.259 |
+
+| Prompt | 4,096 tokens | 16,384 | 22,528 | 30,720 |
+|---|---|---|---|---|
+| Mistral 7B, time to first token, f32 / bf16 / q8_0 | 22.9 / 22.5 / 23.0 s | 101.5 / 95.3 / 101.8 s | out of memory / 134.7 / 146.8 s | not run / 190.1 / 212.7 s |
+| Mistral 7B, time per token | 22.40 / 20.65 / 20.35 ms | 37.36 / 30.69 / 29.08 ms | out of memory / 35.75 / 33.38 ms | not run / 42.34 / 39.22 ms |
+| Qwen2.5 0.5B, time to first token | 1.28 / 1.25 / 1.31 s | 6.56 / 5.88 / 6.66 s | 10.08 / 8.69 / 10.15 s | 15.54 / 12.92 / 15.64 s |
+| Qwen2.5 0.5B, time per token | 4.69 / 4.48 / 4.52 ms | 8.19 / 7.54 / 7.50 ms | 9.92 / 9.07 / 8.93 ms | 12.10 / 10.83 / 10.82 ms |
+
+What this says:
+
+- **`q8_0` is an option for Mistral 7B and not for Qwen2.5 0.5B.** On the first it moves the perplexity by no more than 0.04 %. On the second it moves it by 2.8 and 2.3 % at 4,096 and 16,384 tokens, past the 2 % of an option. The change is a lower perplexity, but A3 bounds the distance to f32, not its sign, and no text of those lengths keeps f32's greedy tokens. The option holds per checkpoint, never for the precision alone.
+- **It holds 3.8 times f32's history**: 68 KiB a token instead of 256 KiB for Mistral 7B.
+- **It buys little speed over `bf16`**: a time per token 5 to 7 % lower on Mistral 7B from 16,384 tokens on, and within 2 % on Qwen2.5 0.5B. Its prefills take as long as f32's, up to 21 % longer than bf16's, because they expand the layer's history to f32 first.
+- **Fewer bytes now make a decode step faster.** With the staged Kernels bf16 decodes 1.22 times as fast as f32 at 16,384 tokens on Mistral 7B and 1.09 times on Qwen2.5 0.5B. The earlier 0.97 to 1.01 was the old Kernel's limit, not the format's.
 
 ## Migration Plan
 
