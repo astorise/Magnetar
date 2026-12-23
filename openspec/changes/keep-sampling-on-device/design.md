@@ -34,6 +34,30 @@ Promotion requires appropriate real hardware and a real checkpoint, error/cancel
 
 Before any sampling moves to the Device, greedy selection without probability metadata, masks, penalties or top-k/top-p takes a one-pass host path (`fast_greedy_selection`), tested against the general path on random scores. On an RTX 3060 with Qwen2.5-0.5B (GPU CI run 41718804397) it cut host sampling from 0.48 to 0.20 ms per token, and campaign TPOT from 5.3 to 5.0 ms (199.0 tok/s), logits and tokens unchanged. What remains is the 151936-value logits download and one pass over it, which this change targets.
 
+### Host stochastic sampling
+
+The general path (`select_next_token`) also ran several passes over the whole vocabulary for a stochastic request. Three of them went, with the same bits in every result field:
+
+- The penalties visit the history's distinct tokens instead of looking up every vocabulary entry.
+- The softmax takes each `exp` once, and reads only what top-k left.
+- Top-p without top-k sorts the scores within 17 of the maximum instead of the whole vocabulary. A term below `exp(-17)` is under half an ulp of a sum that is at least 1, so it cannot change the denominator. The rest is sorted only when the cut reaches it, and a maximum that is not finite or a NaN score takes the full sort as before.
+
+The previous sampler is kept in the tests as the oracle: 12,000 random requests compare every result field by its bits, errors included. Lowering the bound to 10, dropping the tail and reordering the penalties each fail at least three tests.
+
+Median host time for one token, on a shared 4-core development machine whose load moves these figures by about 30 %, two runs each. These are not runner figures, and the bench is not in the repository:
+
+| Vocabulary, peaked logits | Request | Before | After |
+| --- | --- | ---: | ---: |
+| 151,936 | temperature | 2.6 to 3.1 ms | 1.4 to 1.5 ms |
+| 151,936 | temperature, top-p 0.9 | 15.4 to 19.7 ms | 1.0 ms |
+| 151,936 | temperature, repetition penalty over 500 tokens | 4.7 to 5.1 ms | 2.0 to 2.2 ms |
+| 248,320 | temperature, top-p 0.9 | 27.2 to 29.9 ms | 1.8 to 2.2 ms |
+| 248,320 | temperature, repetition penalty over 500 tokens | 7.5 to 9.0 ms | 4.0 to 5.3 ms |
+
+Temperature with top-k 50 gains little or nothing measurable. Top-p over flat logits still sorts nearly the whole vocabulary (about 15 ms at 151,936 and 26 to 32 ms at 248,320); a model's logits are rarely flat.
+
+What this leaves for a Device hook: 1 to 5 ms for a stochastic token, plus the download of the logits. That is a few percent of a decode step of tens of milliseconds, and a fifth or more of the 4.4 ms step below. The hook is therefore still worth designing for small models, and no longer urgent for large ones.
+
 ### Device greedy selection (first step)
 
 A plain greedy step whose logits nobody observes asks the engine to select its token where the logits are. `ProviderExecutionApi::select_greedy_column` (`None` by default) takes the logits resource and row, the excluded columns (special, stop and banned tokens, from the same `excluded_candidate_positions` the host path uses) and the temperature. It returns the column host greedy selection would pick: the highest finite score after the temperature division, ties going to the lowest column. A replayed decode step calls it instead of downloading its logits row. The generation loop then builds the `SamplingResult` the one-pass host path returns. Otherwise, the step downloads its logits and selects on the host as before: when the Provider cannot select, when nothing is eligible, for per-node steps, and for observed logits.
