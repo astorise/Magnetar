@@ -18,6 +18,13 @@
 //!   as version 2, byte for byte as before. A reader that stops at version 2
 //!   refuses a version 4 envelope with `UnsupportedFormatVersion`. Version 3
 //!   is retired and refused the same way.
+//!   Migration from the retired version 3: it was written only by
+//!   `capture_kv_state_with_recurrent` and `encode_envelope` between the commit
+//!   that added the recurrent section and its replacement, and no envelope of
+//!   it is read any more; re-capture the session as version 4. The API moved
+//!   with it: `RecurrentSlotSource` is gone, and `capture_kv_state_with_recurrent`,
+//!   `admit_state_with_recurrent` and `import_with_recurrent` take the recurrent
+//!   expectation and entries of this module instead.
 //! - Schema [`KV_DENSE_F32_SCHEMA`]: dense, contiguous, Float32 K and V blobs
 //!   for every layer of one KV cache that keeps K/V (a layer the section lists
 //!   as keeping none has empty blobs), the committed token count and position
