@@ -103,6 +103,7 @@ jobs:
           EARLY_REFUSAL: ${{ inputs.early_refusal }}
           PACKED_TERMS: ${{ inputs.packed_terms }}
           MAGNETAR_PACKED_TERMS_TEXTS: "48"
+          MAGNETAR_PACKED_TERMS_CONTEXTS: none
           MAGNETAR_REQUIRE_CUDA: "1"
           # No pooled KV sets: each context's stores are freed after it, so
           # one context's stores never count against the next.
@@ -164,14 +165,14 @@ jobs:
             MAGNETAR_KV_GAINS_LABEL="$label" \
             MAGNETAR_KV_GAINS_REPORT="$reports/$label.md" \
               cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label.log" || { echo "::error::$label: the $what test failed"; status=1; }
-            if [ "$PACKED_TERMS" = "true" ] && [ "$label" = "mistral-7b-q4_k_m" ]; then
-              MAGNETAR_PACKED_TERMS_TEXTS=0 \
-              MAGNETAR_PACKED_TERMS_CONTEXTS=none \
-              MAGNETAR_PACKED_TERMS_LONG=22528 \
+            # The same texts with the decode steps' activations in f32: what their rounding to
+            # int8 makes of a small difference in the prompt's history.
+            if [ "$PACKED_TERMS" = "true" ] && [ "$label" = "qwen2.5-0.5b-q8_0" ]; then
+              MAGNETAR_CUDA_INT8_ACTIVATIONS=0 \
               MAGNETAR_KV_GAINS_CHECKPOINT_DIR="$dir" \
-              MAGNETAR_KV_GAINS_LABEL="$label" \
-              MAGNETAR_KV_GAINS_REPORT="$reports/$label-long.md" \
-                cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-long.log" || { echo "::error::$label: the long context failed"; status=1; }
+              MAGNETAR_KV_GAINS_LABEL="$label, f32 activations" \
+              MAGNETAR_KV_GAINS_REPORT="$reports/$label-f32.md" \
+                cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-f32.log" || { echo "::error::$label: the f32 activations failed"; status=1; }
             fi
             rm -rf "$dir"
           done

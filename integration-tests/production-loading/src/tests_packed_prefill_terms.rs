@@ -454,10 +454,17 @@ fn packed_prefill_terms_on_cuda() {
     }
     if !profile && texts > 0 {
         let prompts = repository_prompts(tokenizer.as_ref(), texts);
-        let mut rows: [Quality; 3] = Default::default();
+        // The three terms a second time: what a run repeats of itself.
+        let settings = [
+            (Setting::ThreeTerms, "three terms"),
+            (Setting::ThreeTerms, "three terms, again"),
+            (Setting::TwoTerms, "two terms"),
+            (Setting::Int8, "int8"),
+        ];
+        let mut rows: [Quality; 4] = Default::default();
         for (index, (prompt, following)) in prompts.iter().enumerate() {
             let mut base: Option<Run> = None;
-            for (setting, row) in Setting::ALL.into_iter().zip(&mut rows) {
+            for ((setting, _), row) in settings.iter().zip(&mut rows) {
                 setting.apply();
                 let run = generate(&mut model, prompt, TEXT_NEW_TOKENS);
                 let loss = forced_loss(&mut model, prompt, following);
@@ -478,12 +485,12 @@ fn packed_prefill_terms_on_cuda() {
              |\n|---|---|---|---|---|---|---|",
             prompts.len()
         );
-        for (setting, row) in Setting::ALL.into_iter().zip(&rows) {
+        for ((_, name), row) in settings.iter().zip(&rows) {
             let perplexity = (row.loss / count).exp();
             let _ = writeln!(
                 report,
                 "| {} | {} | {} | {perplexity:.5} | {:+.4} % | {:.2e} | {:.2e} |",
-                setting.name(),
+                name,
                 row.all_agree,
                 row.same_first,
                 (perplexity / reference - 1.0) * 100.0,
@@ -492,13 +499,13 @@ fn packed_prefill_terms_on_cuda() {
             );
         }
         report.push('\n');
-        for (setting, row) in Setting::ALL.into_iter().zip(&rows) {
+        for ((_, name), row) in settings.iter().zip(&rows) {
             for (text, step, margin) in &row.differing {
                 let _ = writeln!(
                     report,
                     "- {}: text {text} differs from token {step}, where three terms preferred \
                      theirs by {margin:.4}",
-                    setting.name()
+                    name
                 );
             }
         }
