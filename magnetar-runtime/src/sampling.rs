@@ -533,6 +533,12 @@ pub fn select_next_token(request: &SamplingRequest) -> Result<SamplingResult, Sa
     apply_penalties(request, &mut candidates)?;
     apply_temperature(request, &mut candidates)?;
     apply_top_k(request.parameters.top_k, &mut candidates);
+    if request.parameters.top_k.is_some() {
+        // Only the eligible candidates are read from here on, in vocabulary
+        // order: drop the ones the cut ruled out, so the passes below see
+        // the few that remain rather than the whole vocabulary.
+        candidates.retain(|candidate| candidate.eligible);
+    }
     apply_top_p(request.parameters.top_p, &mut candidates)?;
 
     let selection_mode = if request.parameters.greedy
@@ -550,26 +556,24 @@ pub fn select_next_token(request: &SamplingRequest) -> Result<SamplingResult, Sa
         // reports it, its probability: computed straight from the eligible
         // candidates, with the same `max`, the same `exp` sum in the same
         // order and the same `candidate_order` as [`softmax`] and
-        // [`rank_for`], so the result is bit-identical without building two
+        // [`rank_at`], so the result is bit-identical without building two
         // vocabulary-sized vectors and taking every `exp` twice.
         SamplingSelectionMode::Greedy | SamplingSelectionMode::ProviderAssisted => {
             greedy_selection(&candidates, probability_allowed)?
         }
         SamplingSelectionMode::Stochastic => {
-            let eligible = candidates
-                .iter()
-                .filter(|candidate| candidate.eligible)
-                .collect::<Vec<_>>();
-            if eligible.is_empty() {
+            let probabilities =
+                softmax_of(candidates.iter().filter(|candidate| candidate.eligible));
+            if probabilities.is_empty() {
                 return Err(SamplingError::NoEligibleToken);
             }
-            let probabilities = softmax(&eligible);
             stream_state = resolve_stream_state(request, &probabilities);
-            let selected = probabilities[sample_index(&probabilities, &mut stream_state)];
+            let index = sample_index(&probabilities, &mut stream_state);
+            let selected = probabilities[index];
             SelectedCandidate {
                 token_id: selected.token_id,
                 probability: selected.probability,
-                rank: rank_for(selected.token_id, &probabilities),
+                rank: rank_at(index, &probabilities),
             }
         }
     };
@@ -753,6 +757,26 @@ fn validate_token_id(token_id: TokenId, request: &SamplingRequest) -> Result<(),
     Ok(())
 }
 
+/// The positions (of `len`) whose candidate carries `token_id`.
+///
+/// Candidates are built as `start.saturating_add(position)`, so a token id is
+/// carried by exactly its own position, except `TokenId::MAX`, which every
+/// position past `TokenId::MAX - start` saturates to.
+fn candidate_positions_of(start: TokenId, token_id: TokenId, len: usize) -> std::ops::Range<usize> {
+    let Some(offset) = token_id.checked_sub(start) else {
+        return 0..0;
+    };
+    let first = offset as usize;
+    if first >= len {
+        return 0..0;
+    }
+    if token_id == TokenId::MAX {
+        first..len
+    } else {
+        first..first + 1
+    }
+}
+
 fn apply_token_constraints(
     request: &SamplingRequest,
     candidates: &mut [Candidate],
@@ -823,21 +847,7 @@ pub(crate) fn excluded_candidate_positions(
     // marks exactly those candidates instead of every candidate of the
     // vocabulary looking itself up in every rule's set.
     let start = tokenizer.token_id_range.start;
-    let positions_of = |token_id: TokenId, len: usize| -> std::ops::Range<usize> {
-        let Some(offset) = token_id.checked_sub(start) else {
-            return 0..0;
-        };
-        let first = offset as usize;
-        if first >= len {
-            return 0..0;
-        }
-        // Positions past `u32::MAX - start` all saturate to `u32::MAX`.
-        if token_id == TokenId::MAX {
-            first..len
-        } else {
-            first..first + 1
-        }
-    };
+    let positions_of = |token_id: TokenId, len: usize| candidate_positions_of(start, token_id, len);
     let mut excluded = Vec::new();
     let mut exclude = |token_id: TokenId| excluded.push(positions_of(token_id, len));
     for (token_id, kind) in special {
@@ -1018,45 +1028,47 @@ fn apply_penalties(
             counts
         },
     );
-    for candidate in candidates {
-        let count = counts.get(&candidate.token_id).copied().unwrap_or_default() as f32;
-        if count == 0.0 {
-            continue;
-        }
-        if let Some(penalty) = request.parameters.repetition_penalty {
-            if penalty <= 0.0 || !penalty.is_finite() {
-                return Err(SamplingError::RepetitionPenaltyInvalid);
+    // Only the candidates of tokens in the history change, each on its own,
+    // so the history's distinct tokens are visited rather than every
+    // candidate of the vocabulary looking itself up in `counts`. A history
+    // token outside the candidates has no position and is ignored.
+    let start = request
+        .tokenizer
+        .as_ref()
+        .map_or(0, |tokenizer| tokenizer.token_id_range.start);
+    let len = candidates.len();
+    for (token_id, count) in counts {
+        let count = count as f32;
+        for candidate in &mut candidates[candidate_positions_of(start, token_id, len)] {
+            if let Some(penalty) = request.parameters.repetition_penalty {
+                if penalty <= 0.0 || !penalty.is_finite() {
+                    return Err(SamplingError::RepetitionPenaltyInvalid);
+                }
+                // Multiplicative, matching Hugging Face's
+                // `RepetitionPenaltyLogitsProcessor`: `1.0` is the no-op
+                // value, a value above `1.0` discourages the token, and a
+                // value below `1.0` encourages it. A positive score is
+                // divided down toward zero (never sign-flipped by the
+                // penalty); a non-positive score is multiplied, which
+                // pushes it further negative.
+                candidate.score = if candidate.score > 0.0 {
+                    candidate.score / penalty
+                } else {
+                    candidate.score * penalty
+                };
             }
-            // Multiplicative, matching Hugging Face's
-            // `RepetitionPenaltyLogitsProcessor`: `1.0` is the no-op value
-            // (dividing/multiplying by 1.0 leaves the score unchanged), a
-            // value above `1.0` discourages the token, and a value below
-            // `1.0` encourages it. A positive score is divided down toward
-            // zero (never sign-flipped by the penalty); a non-positive
-            // score is multiplied, which pushes it further negative --
-            // both directions make a repeated token less attractive
-            // without an additive constant that would need its own scale
-            // relative to the model's logits (#52: the previous `score -=
-            // penalty` had no no-op value other than `0.0`, so the
-            // conventional "no penalty" value `1.0` silently degraded
-            // every generation that passed it).
-            candidate.score = if candidate.score > 0.0 {
-                candidate.score / penalty
-            } else {
-                candidate.score * penalty
-            };
-        }
-        if let Some(penalty) = request.parameters.frequency_penalty {
-            if penalty < 0.0 || !penalty.is_finite() {
-                return Err(SamplingError::FrequencyPenaltyInvalid);
+            if let Some(penalty) = request.parameters.frequency_penalty {
+                if penalty < 0.0 || !penalty.is_finite() {
+                    return Err(SamplingError::FrequencyPenaltyInvalid);
+                }
+                candidate.score -= penalty * count;
             }
-            candidate.score -= penalty * count;
-        }
-        if let Some(penalty) = request.parameters.presence_penalty {
-            if penalty < 0.0 || !penalty.is_finite() {
-                return Err(SamplingError::PresencePenaltyInvalid);
+            if let Some(penalty) = request.parameters.presence_penalty {
+                if penalty < 0.0 || !penalty.is_finite() {
+                    return Err(SamplingError::PresencePenaltyInvalid);
+                }
+                candidate.score -= penalty;
             }
-            candidate.score -= penalty;
         }
     }
     Ok(())
@@ -1137,6 +1149,22 @@ fn apply_top_k(top_k: Option<u32>, candidates: &mut [Candidate]) {
     }
 }
 
+/// Where the nucleus cut stops looking at the sorted candidates one by one.
+///
+/// [`softmax`] sums `exp(score - max)` in ranking order, so the first term is
+/// `exp(0) = 1` and every later term is smaller. A term below `2^-24` (half
+/// an ulp of `1.0`) added to a running sum of at least `1.0` leaves that sum
+/// unchanged under round-to-nearest, and so does every later term, which is
+/// smaller still. `exp(-17)` is about `4.1e-8`, below `2^-24` (about
+/// `5.96e-8`) by a margin far above the error of `exp`. So the candidates
+/// whose `score - max` is below this bound (the tail, which ranks after every
+/// other candidate, `score - max` being monotonic in `score`) add nothing to
+/// the denominator: the sum over the sorted head equals the sum over the
+/// whole sorted list, bit for bit, and only the head needs sorting. The tail
+/// is sorted and scanned only when the running total does not reach top-p in
+/// the head, from the same total and with the same denominator.
+const TOP_P_HEAD_BOUND: f32 = -17.0;
+
 fn apply_top_p(top_p: Option<f32>, candidates: &mut [Candidate]) -> Result<(), SamplingError> {
     let Some(top_p) = top_p else {
         return Ok(());
@@ -1146,15 +1174,75 @@ fn apply_top_p(top_p: Option<f32>, candidates: &mut [Candidate]) -> Result<(), S
             message: "top-p must be within (0, 1]".into(),
         });
     }
+    let order = |left: &Candidate, right: &Candidate| {
+        candidate_order((left.score, left.token_id), (right.score, right.token_id))
+    };
+    let eligible = || candidates.iter().filter(|candidate| candidate.eligible);
+    let max = eligible()
+        .map(|candidate| candidate.score)
+        .fold(f32::NEG_INFINITY, f32::max);
+    // A maximum that is not finite (a tiny temperature can overflow a finite
+    // score) or a NaN score leaves no bound to cut at: rank everything.
+    let cutoff = if max.is_finite() && !eligible().any(|candidate| candidate.score.is_nan()) {
+        let mut head = eligible()
+            .filter(|candidate| candidate.score - max >= TOP_P_HEAD_BOUND)
+            .copied()
+            .collect::<Vec<_>>();
+        head.sort_unstable_by(order);
+        let denom = head
+            .iter()
+            .map(|candidate| (candidate.score - max).exp())
+            .sum::<f32>();
+        let mut cumulative = 0.0;
+        let mut cutoff = None;
+        let mut reached = false;
+        for candidate in &head {
+            cumulative += (candidate.score - max).exp() / denom;
+            cutoff = Some((candidate.score, candidate.token_id));
+            if cumulative >= top_p {
+                reached = true;
+                break;
+            }
+        }
+        if !reached {
+            let mut tail = eligible()
+                .filter(|candidate| candidate.score - max < TOP_P_HEAD_BOUND)
+                .copied()
+                .collect::<Vec<_>>();
+            tail.sort_unstable_by(order);
+            for candidate in &tail {
+                cumulative += (candidate.score - max).exp() / denom;
+                cutoff = Some((candidate.score, candidate.token_id));
+                if cumulative >= top_p {
+                    break;
+                }
+            }
+        }
+        cutoff
+    } else {
+        full_top_p_cutoff(top_p, candidates)
+    };
+    // The kept set is a prefix of the ranking, so everything worse than the
+    // last kept candidate is dropped -- no per-candidate set lookup needed.
+    let Some(cutoff) = cutoff else {
+        return Ok(());
+    };
+    for candidate in candidates.iter_mut().filter(|candidate| candidate.eligible) {
+        if candidate_order((candidate.score, candidate.token_id), cutoff).is_gt() {
+            candidate.eligible = false;
+        }
+    }
+    Ok(())
+}
+
+/// The last kept candidate of the nucleus over the whole ranking, sorted in
+/// full: the cut for scores [`TOP_P_HEAD_BOUND`] cannot bound.
+fn full_top_p_cutoff(top_p: f32, candidates: &[Candidate]) -> Option<(f32, TokenId)> {
     let mut eligible = candidates
         .iter()
         .filter(|candidate| candidate.eligible)
         .copied()
         .collect::<Vec<_>>();
-    // Nucleus selection is inherently ordered: the cut depends on where the
-    // running total crosses top_p, so this sort cannot be reduced to a
-    // partition. When top-k ran first it is a sort of k elements, not of the
-    // whole vocabulary.
     eligible.sort_unstable_by(|left, right| {
         candidate_order((left.score, left.token_id), (right.score, right.token_id))
     });
@@ -1168,17 +1256,7 @@ fn apply_top_p(top_p: Option<f32>, candidates: &mut [Candidate]) -> Result<(), S
             break;
         }
     }
-    // The kept set is a prefix of the ranking, so everything worse than the
-    // last kept candidate is dropped -- no per-candidate set lookup needed.
-    let Some(cutoff) = cutoff else {
-        return Ok(());
-    };
-    for candidate in candidates.iter_mut().filter(|candidate| candidate.eligible) {
-        if candidate_order((candidate.score, candidate.token_id), cutoff).is_gt() {
-            candidate.eligible = false;
-        }
-    }
-    Ok(())
+    cutoff
 }
 
 /// The token a sampling step selected, its rank among the eligible
@@ -1228,22 +1306,34 @@ fn greedy_selection(
 }
 
 pub(crate) fn softmax(candidates: &[&Candidate]) -> Vec<ProbabilityCandidate> {
+    softmax_of(candidates.iter().copied())
+}
+
+/// [`softmax`] over the candidates `candidates` yields, in order. Each
+/// `exp` is taken once and kept in the probability field until the sum is
+/// known, then divided in place: the same values summed in the same order.
+fn softmax_of<'a>(
+    candidates: impl Iterator<Item = &'a Candidate> + Clone,
+) -> Vec<ProbabilityCandidate> {
     let max = candidates
-        .iter()
+        .clone()
         .map(|candidate| candidate.score)
         .fold(f32::NEG_INFINITY, f32::max);
-    let denom = candidates
-        .iter()
-        .map(|candidate| (candidate.score - max).exp())
-        .sum::<f32>();
-    candidates
-        .iter()
+    let mut probabilities = candidates
         .map(|candidate| ProbabilityCandidate {
             token_id: candidate.token_id,
             score: candidate.score,
-            probability: (candidate.score - max).exp() / denom,
+            probability: (candidate.score - max).exp(),
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let denom = probabilities
+        .iter()
+        .map(|candidate| candidate.probability)
+        .sum::<f32>();
+    for candidate in &mut probabilities {
+        candidate.probability /= denom;
+    }
+    probabilities
 }
 
 /// Rank of `token_id` in the candidate ranking, 1 being the highest scoring.
@@ -1251,14 +1341,33 @@ pub(crate) fn softmax(candidates: &[&Candidate]) -> Vec<ProbabilityCandidate> {
 /// Counting how many candidates outrank the selected one is O(n) and allocates
 /// nothing, where cloning and sorting the whole set to read one position was
 /// O(n log n) plus a full copy on every generated token.
+#[cfg(test)]
 fn rank_for(token_id: TokenId, probabilities: &[ProbabilityCandidate]) -> usize {
-    let Some(selected) = probabilities
+    let Some(index) = probabilities
         .iter()
-        .find(|candidate| candidate.token_id == token_id)
+        .position(|candidate| candidate.token_id == token_id)
     else {
         return 1;
     };
-    let selected = (selected.score, selected.token_id);
+    rank_at(index, probabilities)
+}
+
+/// Rank of the candidate at `index`, 1 being the highest scoring.
+///
+/// A token id is carried by one candidate, except `TokenId::MAX`, which every
+/// position past the end of the id range saturates to: its rank is that of
+/// the first candidate carrying it, as a search by token id finds it.
+fn rank_at(index: usize, probabilities: &[ProbabilityCandidate]) -> usize {
+    let token_id = probabilities[index].token_id;
+    let index = if token_id == TokenId::MAX {
+        probabilities
+            .iter()
+            .position(|candidate| candidate.token_id == token_id)
+            .unwrap_or(index)
+    } else {
+        index
+    };
+    let selected = (probabilities[index].score, token_id);
     probabilities
         .iter()
         .filter(|candidate| {
@@ -1655,5 +1764,7 @@ impl From<crate::GenerationError> for SamplingError {
     }
 }
 
+#[cfg(test)]
+mod oracle;
 #[cfg(test)]
 mod tests;
