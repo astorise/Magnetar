@@ -1797,3 +1797,9 @@ mod nemotron_tests;
     feature = "wasmtime-component-engine"
 ))]
 mod olala_tests;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine"
+))]
+mod qwen3_5_tests;
