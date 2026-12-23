@@ -245,7 +245,7 @@ jobs:
           command -v nvcc
           nvcc --version
       - name: Install Rust
-        uses: astorise/Magnetar/.github/actions/install-rustup@main
+        run: Magnetar/tools/install-rustup.sh
       - name: Install pinned Rust toolchain
         working-directory: Magnetar
         run: rustup show

@@ -97,7 +97,7 @@ jobs:
           nvidia-smi
           df -h "$RUNNER_TEMP"
       - name: Install Rust
-        uses: ./.github/actions/install-rustup
+        run: tools/install-rustup.sh
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Build the gains test

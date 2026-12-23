@@ -73,7 +73,7 @@ jobs:
 
       - name: Install rustup
         if: steps.rustup.outputs.found != 'true'
-        uses: ./.github/actions/install-rustup
+        run: tools/install-rustup.sh
 
       - name: Install pinned Rust toolchain and Android target
         run: |

@@ -96,7 +96,7 @@ jobs:
           tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala providers/qnn
       - name: Install Rust
         # As gpu-runner-smoke.yml: the container image carries no toolchain.
-        uses: ./.github/actions/install-rustup
+        run: tools/install-rustup.sh
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: The machine
