@@ -1,10 +1,10 @@
 ## 1. CUDA Provider
 
-- [ ] 1.1 Two terms as an option, off by default (astorise/Magnetar-provider-CUDA#99), with the conformance test that the default gives the three-term values bit for bit.
+- [x] 1.1 Two terms as an option, off by default (astorise/Magnetar-provider-CUDA#99, merged), with the conformance test that the default gives the three-term values bit for bit.
 - [ ] 1.2 Int8 products as an option, off by default, with their conformance test on `Q8_0`, `Q4_K` and `Q6_K`.
 - [ ] 1.3 Pin the Provider that has both.
 
 ## 2. Qualification
 
-- [x] 2.1 Time to first token and 32 greedy tokens over 48 texts, on three checkpoints (run 51358293966, `design.md`).
-- [ ] 2.2 The numbers of A3 for each option: 128 greedy tokens and the perplexity of the 128 tokens that follow each text; an option stays only if its perplexity change is at most 2 %.
+- [x] 2.1 Time to first token on three checkpoints (run 51358293966, `design.md`).
+- [x] 2.2 The numbers of A3 for each option over 48 texts and three checkpoints: 128 greedy tokens, and the perplexity of the 128 tokens that follow, whose change must be at most 2 %. The largest is +0.45 % (run 51367029693, `design.md`).

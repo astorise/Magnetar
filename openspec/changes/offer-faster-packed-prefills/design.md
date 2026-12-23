@@ -8,7 +8,7 @@ astorise/Magnetar-provider-CUDA#98 brought two terms back as the default, on two
 
 ### 1. Options, not defaults
 
-A3 of `docs/owner-decisions.md`: a default Kernel gives identical greedy tokens on the whole qualification set. Over 48 texts of 600 tokens from this repository, 32 tokens generated each, neither does (below). The rule says what follows: opt-in, with the cost written down.
+A3 of `docs/owner-decisions.md`: a default Kernel gives identical greedy tokens on the whole qualification set. Over 48 texts of 600 tokens from this repository, 128 tokens generated each, neither does (below). The rule says what follows: opt-in, with the cost written down.
 
 ### 2. Precise projections win over both
 
@@ -29,15 +29,18 @@ One RTX 3060, chunked prefills of at most 2,048 rows, medians of 3 (run 51358293
 | Qwen2.5 0.5B `Q8_0`, 4,096 tokens | 1,305 ms | 788 ms | 328 ms |
 | Gemma 4 E2B `Q4_0`, 4,096 tokens | 16,098 ms | 13,415 ms | 11,237 ms |
 
-48 texts of 600 tokens, 32 greedy tokens each, against three terms (same run):
+48 texts of 600 tokens from this repository's files, 128 greedy tokens each, against three terms, and the perplexity of the 128 tokens that follow each text, fed one at a time (run 51367029693):
 
-| | Two terms: texts with every token the same | KL of the first step, mean | Int8: texts with every token the same | KL of the first step, mean |
+| | Two terms: texts with every token the same | Perplexity | Int8: texts with every token the same | Perplexity |
 |---|---|---|---|---|
-| Mistral 7B `Q4_K_M` | 39 | 2.2e-8 | 37 | 1.2e-4 |
-| Qwen2.5 0.5B `Q8_0` | 36 | 5.4e-7 | 28 | 2.4e-3 |
-| Gemma 4 E2B `Q4_0` | 45 | 7.5e-8 | 39 | 3.0e-3 |
+| Mistral 7B `Q4_K_M` | 39 | -0.014 % | 34 | -0.023 % |
+| Qwen2.5 0.5B `Q8_0` | 22 | -0.157 % | 15 | +0.446 % |
+| Gemma 4 E2B `Q4_0` | 41 | +0.019 % | 37 | +0.343 % |
 
-The first token is the same on all 48 texts, except on two of them with Qwen and int8.
+- Three terms run a second time give the same tokens and the same logits, bit for bit, on all 144 texts: what differs is the setting's doing.
+- The first token is the same on all 48 texts with two terms, and on 48, 45 and 46 with int8.
+- Two terms change the first step's logits by a KL divergence of 1.1e-5 at most, and still end on another token where three terms preferred theirs by up to 0.2. A small difference in the prompt's history grows over the steps. The decode steps' own rounding of the activations to int8 may be what makes it grow; the control that would show it has not run.
+- Both options are within the 2 % that A3 allows an option. The texts are this repository's, not the pinned slice of A5, which does not exist yet: the numbers must be taken again on it when it does.
 
 ## Risks
 
