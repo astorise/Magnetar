@@ -391,7 +391,11 @@ def _remove_if_present(path):
 
 
 def publish(strp_path, strp_bytes, sidecar_path, sidecar_bytes):
-    """Publishes both outputs or neither (the module's documentation has the protocol)."""
+    """Publishes both outputs; a failure restores the files that were there before.
+
+    A killed process restores nothing: the module's documentation says what it
+    can leave.
+    """
     strp, sidecar = os.path.realpath(strp_path), os.path.realpath(sidecar_path)
     for path in (strp, sidecar):
         if os.path.exists(path) and not os.path.isfile(path):

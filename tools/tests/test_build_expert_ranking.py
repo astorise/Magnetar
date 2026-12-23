@@ -521,7 +521,11 @@ class FilesystemAliasTest(BuilderCase):
 
 
 class PublicationTest(BuilderCase):
-    """Task 1.4: both outputs are published or neither, whatever step fails."""
+    """Task 1.4: a build that fails leaves the files that were there before.
+
+    A killed process undoes nothing: between the two renames it leaves a pair
+    that the sidecar's digest gives away.
+    """
 
     def setUp(self):
         super().setUp()
@@ -541,19 +545,24 @@ class PublicationTest(BuilderCase):
     def failing(self, function, call, error=OSError("injected")):
         """Makes the call number `call` (from 1) of `function` fail; counts the calls."""
         module, name = function
-        real, calls = getattr(module, name), []
+        real, calls = getattr(module, name, open), []
 
         def fake(*args, **kwargs):
+            if name == "open" and args[1] != "xb":
+                return real(*args, **kwargs)
             calls.append(args)
             if len(calls) == call:
                 raise error
             return real(*args, **kwargs)
 
-        return mock.patch.object(module, name, fake), calls
+        return mock.patch.object(module, name, fake, create=name == "open"), calls
 
-    # Every step that can fail, in order: the three writes (each ends with an
-    # fsync; the third is the copy of a sidecar already there), the two renames.
-    STEPS = [((os, "fsync"), 1), ((os, "fsync"), 2), ((os, "fsync"), 3),
+    # Every step that can fail: creating and flushing each of the three
+    # temporary files (the third copies a sidecar already there; a failed flush
+    # stands for a failed write, which leaves the same file behind), then the
+    # two renames.
+    STEPS = [((builder, "open"), 1), ((builder, "open"), 2), ((builder, "open"), 3),
+             ((os, "fsync"), 1), ((os, "fsync"), 2), ((os, "fsync"), 3),
              ((os, "replace"), 1), ((os, "replace"), 2)]
 
     def test_a_failed_step_leaves_the_previous_pair(self):
@@ -581,7 +590,7 @@ class PublicationTest(BuilderCase):
     def test_a_failed_step_of_a_first_build_leaves_no_output(self):
         before = self.files()
         for function, call in self.STEPS:
-            if (function[1], call) == ("fsync", 3):
+            if call == 3:
                 continue  # No sidecar to copy.
             with self.subTest(step=(function[1], call)):
                 patch, calls = self.failing(function, call)
@@ -606,6 +615,40 @@ class PublicationTest(BuilderCase):
                 self.run_builder(self.argv + ["0"])
         self.assertEqual(set(self.files()), set(before))
         self.assertNotEqual(read_bytes(self.out), before["rank.strp"])
+        self.assert_published_pair()
+
+    # Runs the builder and ends the process, without any cleanup, right after
+    # its first rename.
+    KILLED = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import build_expert_ranking as builder
+real = os.replace
+def replace(source, target):
+    real(source, target)
+    os._exit(9)
+os.replace = replace
+builder.main(sys.argv[2:])
+"""
+
+    def test_a_process_killed_between_the_renames_leaves_a_pair_the_digest_gives_away(self):
+        def kill(weight):
+            killed = subprocess.run(
+                [sys.executable, "-B", "-c", self.KILLED, TOOLS_DIR, *self.argv, weight])
+            self.assertEqual(killed.returncode, 9)
+
+        kill("1")
+        self.assertFalse(os.path.exists(self.out), "a first build: a sidecar, no STRP")
+        self.assertTrue(os.path.exists(self.side))
+        self.assertEqual(self.run_builder(self.argv + ["1"])[0], 0)
+        self.assert_published_pair()
+
+        previous = read_bytes(self.out)
+        kill("0")
+        self.assertEqual(read_bytes(self.out), previous)
+        digest = json.loads(read_bytes(self.side))["strp_sha256"]
+        self.assertNotEqual(digest, hashlib.sha256(previous).hexdigest())
+        self.assertEqual(self.run_builder(self.argv + ["0"])[0], 0)
         self.assert_published_pair()
 
     def test_the_sidecar_is_in_place_before_the_strp_appears(self):
