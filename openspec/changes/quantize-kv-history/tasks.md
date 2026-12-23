@@ -9,9 +9,9 @@
 
 ## 2. CUDA Provider: bf16
 
-- [ ] 2.1 `bf16` stores: `kv-write` rounding, capture-safe at the advancing offset; download/expand to f32.
-- [ ] 2.2 Attention variants (split-KV decode, grouped-query 64/128, block, tiled, Tensor Core prefill) reading `bf16` K and V into their shared tiles.
-- [ ] 2.3 Conformance against the Reference CPU on the dequantized history, 1-4,096 keys, causal and windowed, decode and prefill, captured and uncaptured.
+- [x] 2.1 `bf16` stores: `kv-write` rounding, capture-safe at the advancing offset; download/expand to f32 (astorise/Magnetar-provider-CUDA#102, merged): `kv_write_bf16_kernel` and `kv_expand_bf16_kernel`, tested by `a_bf16_kv_store_rounds_like_the_shared_codec` and, on the Runtime's path, `a_bf16_kv_store_is_written_in_place_and_read_anew_on_real_hardware`.
+- [x] 2.2 Attention variants (split-KV decode, grouped-query 64/128, block, tiled, Tensor Core prefill) reading `bf16` K and V into their shared tiles: fifteen Kernels, listed in the Provider's `bf16_attention_kernel` (`attention_tcp_bf16_kernel` and `attention_tcp128_bf16_kernel` for Tensor Core prefills).
+- [x] 2.3 Conformance against the Reference CPU on the dequantized history, 1-4,096 keys, causal and windowed, decode and prefill, captured and uncaptured: `attention_over_bf16_kv_stores_equals_f32_attention_and_matches_the_cpu` (25 shapes, past 4,096 keys, also equal bit for bit to the f32 Kernels over the same values) and `captured_decode_steps_append_to_bf16_stores` (501 replays of a captured step; only decode steps are captured). They need a GPU, and return at once without one: 252 passed on the pinned commit, run 51413804944 of astorise/Magnetar-provider-CUDA.
 
 ## 3. CUDA Provider: q8_0 (then q4_0)
 
@@ -22,7 +22,7 @@
 
 ## 4. Qualification
 
-- [ ] 4.1 Campaigns at 512/4,096/16,384 tokens for Qwen2.5-0.5B/1.5B, Llama 3.2 1B, Mistral 7B: logit error, greedy agreement over 128 tokens, perplexity proxy, VRAM per token, longest admitted context on 12 GB, TPOT, TTFT, per precision against `f32`.
+- [ ] 4.1 Campaigns at 512/4,096/16,384 tokens for Qwen2.5-0.5B/1.5B, Llama 3.2 1B, Mistral 7B: logit error, greedy agreement over 128 tokens, perplexity proxy, VRAM per token, longest admitted context on 12 GB, TPOT, TTFT, per precision against `f32`. Done for `bf16` on Qwen2.5-0.5B and Mistral 7B (run 51401401563, `design.md`); Qwen2.5-1.5B, Llama 3.2 1B and the other precisions remain.
 - [ ] 4.2 Declare thresholds; promote a default per Provider only when every profile passes; record evidence in this design.
 - [ ] 4.3 Tensor-parallel and layer-segment runs with quantized KV (Mistral 7B on two GPUs).
 
