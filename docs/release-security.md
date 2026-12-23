@@ -13,7 +13,7 @@ This document and module do **not** implement full cryptographic signing,
 SLSA compliance, production sandboxing, remote registry authentication,
 model hub security, server authentication, or a legal license-approval
 process (see
-`openspec/changes/define-release-security-and-supply-chain-hardening/proposal.md`'s
+`openspec/changes/archive/2026-08-26-define-release-security-and-supply-chain-hardening/proposal.md`'s
 "Non-Goals" -- a historical scoping statement from the original proposal,
 not a claim that cryptographic signing does not exist anywhere in the
 repository today: real Ed25519 verification now backs both
@@ -327,14 +327,14 @@ a release security observation is always redacted.
 This document's own "Non-Goals" section originally deferred implementing
 full cryptographic signing, SLSA compliance, and remote registry
 authentication to a separate change.
-`openspec/changes/implement-release-publication-automation/` (MAG-06)
+`openspec/changes/archive/2026-10-26-implement-release-publication-automation/` (MAG-06)
 fills part of that gap -- real digest-based artifact identity and a real
 `evaluate_release_security_blocking` evaluation wired into CI, via
 `tools/release-publish` and
 `.github/workflows/release-publication.yml`. See
 [`docs/release-publication.md`](release-publication.md) for details.
 
-`openspec/changes/implement-cryptographic-artifact-signatures/` (MAG-02)
+`openspec/changes/archive/2026-10-26-implement-cryptographic-artifact-signatures/` (MAG-02)
 fills the cryptographic-signing part of that same gap for Component and
 Model Artifacts: Ed25519 signature verification is now available in
 `ComponentTrustStore`/`ModelTrustStore` as a second, independent trust path

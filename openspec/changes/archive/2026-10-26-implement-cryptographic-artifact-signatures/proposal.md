@@ -10,7 +10,7 @@ X" at all.
 
 The design for this (what gets signed, algorithm, key identification,
 trust/revocation, verification precedence) was already settled in
-[`docs/cryptographic-artifact-signatures.md`](../../../docs/cryptographic-artifact-signatures.md)
+[`docs/cryptographic-artifact-signatures.md`](../../../../docs/cryptographic-artifact-signatures.md)
 (tracks GitHub issue #37), whose own header states implementation belongs in
 a separate OpenSpec Change once the design questions were answered. This is
 that Change. `SECURITY.md`'s "Known gaps" section and the round-6

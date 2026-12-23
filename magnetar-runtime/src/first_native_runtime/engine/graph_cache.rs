@@ -35,6 +35,10 @@ pub(crate) struct ComponentGraphCache {
     /// A validated 1.19 Component on the qualified Reference CPU path.
     pub(in crate::first_native_runtime) history_prefill_contract:
         Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a graph the Component built took its history as inputs. It
+    /// holds for the Component, whatever the length, so it outlives the entry
+    /// that showed it.
+    history_inputs: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the validated graph passes (`graph_passes::optimize_graph`)
     /// run on every built graph. Off by default; `MAGNETAR_GRAPH_PASSES=1`
     /// turns them on as well.
@@ -494,7 +498,18 @@ impl ComponentGraphCache {
         self.insert(all_rows_cache_key(length), graphs);
     }
 
+    /// Whether the Component takes its KV history as graph inputs, known from
+    /// the first graph it built.
+    pub(crate) fn takes_history_inputs(&self) -> bool {
+        self.history_inputs
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn insert(&self, prompt_token_count: u64, graphs: Arc<CachedGraphs>) {
+        if graphs.history_input {
+            self.history_inputs
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut entries = self.entries.lock().unwrap();
         entries.retain(|(count, _)| *count != prompt_token_count);
         if entries.len() == COMPONENT_GRAPH_CACHE_CAPACITY {

@@ -36,7 +36,7 @@ Existing contracts to reuse:
 ## Dependencies
 
 - `B03`: [`execute-direct-quantized-weights`](../execute-direct-quantized-weights/proposal.md).
-- `D01`: [`attribute-redacted-inference-costs`](../attribute-redacted-inference-costs/proposal.md).
+- `D01`: [`attribute-redacted-inference-costs`](../archive/2026-12-20-attribute-redacted-inference-costs/proposal.md).
 - `D02`: [`operate-budgeted-weight-residency`](../operate-budgeted-weight-residency/proposal.md).
 - `D05`: [`operate-budgeted-weight-residency`](../operate-budgeted-weight-residency/proposal.md).
 

@@ -123,6 +123,7 @@ fn version_two_fingerprint_binds_every_declared_field() {
             c.attention_implementation = Some("attn-v2".into())
         }),
         ("dtype", |c| c.quantization_mode = Some("bf16".into())),
+        ("kv layout", |c| c.kv_layout = Some("copied".into())),
         ("adapter", |c| c.adapter = Some(adapter_set('a'))),
     ];
     for (field, mutate) in mutations {
@@ -142,6 +143,42 @@ fn version_two_fingerprint_binds_every_declared_field() {
     let other_tokens =
         PrefixCacheFingerprint::from_compatibility(&[11, 22, 34], &base, "scope-a").unwrap();
     assert_ne!(other_tokens, base_fingerprint);
+}
+
+#[test]
+fn an_undeclared_kv_layout_leaves_the_version_two_fingerprint_unchanged() {
+    // Both values were computed before the KV layout field existed.
+    assert_eq!(
+        declared().canonical_header("scope-a").unwrap(),
+        concat!(
+            "fingerprint=1:2;model=281:ModelArtifact(ModelArtifactId { kind: ModelBundle, ",
+            "name: ModelName(\"fp-model\"), revision: ModelRevision(\"r1\"), variant: None, ",
+            "digest: ModelDigest { algorithm: \"sha256\", value: \"sha256:",
+            "0000000000000000000000000000000000000000000000000000000000000002\" }, ",
+            "source: None, shard: None });model-revision=4:m-r1;tokenizer=12:fp-tokenizer;",
+            "tokenizer-revision=4:t-r1;template=7:chat-v1;position=7:rope-v1;",
+            "attention=7:attn-v1;dtype=3:f32;adapter=4:none;scope=7:scope-a;"
+        )
+    );
+    assert_eq!(
+        v2(&declared(), "scope-a").value().as_str(),
+        "sha256:88ff7b7aaccedd2107ebad1ef6ff5adb921ddda79fa731db964ec92bbcf01d83"
+    );
+}
+
+#[test]
+fn a_prefix_in_another_kv_layout_is_refused() {
+    let mut copied = declared();
+    copied.kv_layout = Some("copied".into());
+    assert_eq!(
+        declared().validate_reuse(&copied),
+        Err(PrefixCacheError::PrefixEntryIncompatible)
+    );
+    assert_eq!(
+        copied.validate_reuse(&declared()),
+        Err(PrefixCacheError::PrefixEntryIncompatible)
+    );
+    assert_eq!(copied.validate_reuse(&copied.clone()), Ok(()));
 }
 
 #[test]
@@ -169,6 +206,7 @@ fn version_two_fingerprint_refuses_an_incomplete_declaration() {
             c.attention_implementation = None
         }),
         ("empty template", |c| c.template = Some(String::new())),
+        ("empty KV layout", |c| c.kv_layout = Some(String::new())),
     ];
     for (field, blank) in blanks {
         let mut incomplete = declared();

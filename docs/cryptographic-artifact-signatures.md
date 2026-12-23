@@ -1,7 +1,7 @@
 # Cryptographic Artifact Signatures And Authenticated Publisher Identity
 
 Status: implemented, by
-[`implement-cryptographic-artifact-signatures`](../openspec/changes/implement-cryptographic-artifact-signatures/proposal.md).
+[`implement-cryptographic-artifact-signatures`](../openspec/changes/archive/2026-10-26-implement-cryptographic-artifact-signatures/proposal.md).
 Tracks GitHub issue [#37](https://github.com/astorise/Magnetar/issues/37).
 This document remains the durable design reference -- the sections below
 describe the design as originally settled and are not rewritten here; the
