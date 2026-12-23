@@ -109,3 +109,12 @@ fn a_sidecar_with_the_digest_field_is_accepted() {
 
     assert_eq!(selected, manifest.as_bytes());
 }
+
+#[test]
+fn a_sidecar_with_a_commented_digest_key_and_a_single_quoted_value_is_accepted() {
+    // The rendered template may carry a comment after `digest:` and the value
+    // may be single-quoted; both are valid YAML and pin the Component.
+    let text = "artifact:\n  digest: # artifact checksum\n    value: 'sha256:abc' # pinned\n";
+    assert!(super::manifest_declares_digest(text, "sha256:abc"));
+    assert!(!super::manifest_declares_digest(text, "sha256:def"));
+}

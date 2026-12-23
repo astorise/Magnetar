@@ -55,13 +55,27 @@ fn component_manifest_path(artifact_path: &Path) -> PathBuf {
 /// Whether `manifest_text` declares `digest` in its `artifact.digest.value`
 /// field. Matches the field itself, not the digest appearing anywhere in the
 /// text: a comment that mentions the digest does not pin the Component.
-/// Registration reads the same field (`ComponentManifest::from_yaml_bytes`
+/// A trailing comment after `digest:` or after the value, and single or
+/// double quotes around the value, are accepted, as YAML does. Registration reads the same field (`ComponentManifest::from_yaml_bytes`
 /// then compares `digest`); this reads it line by line because this helper
 /// takes minimal sidecars that registration's full schema would reject.
+/// `line` without a trailing YAML comment (a `#` at the start or after a
+/// space), trimmed. The digest value has no `#`, so no quoting is considered.
+fn without_comment(line: &str) -> &str {
+    let mut end = line.len();
+    for (index, _) in line.match_indices('#') {
+        if index == 0 || line.as_bytes()[index - 1] == b' ' {
+            end = index;
+            break;
+        }
+    }
+    line[..end].trim()
+}
+
 fn manifest_declares_digest(manifest_text: &str, digest: &str) -> bool {
     let mut lines = manifest_text.lines();
     while let Some(line) = lines.next() {
-        if line.trim() != "digest:" {
+        if without_comment(line) != "digest:" {
             continue;
         }
         let key_indent = line.len() - line.trim_start().len();
@@ -74,12 +88,7 @@ fn manifest_declares_digest(manifest_text: &str, digest: &str) -> bool {
                 break;
             }
             if let Some(rest) = trimmed.strip_prefix("value:") {
-                let value = rest
-                    .split('#')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('"');
+                let value = without_comment(rest).trim_matches(['"', '\'']);
                 if value == digest {
                     return true;
                 }
