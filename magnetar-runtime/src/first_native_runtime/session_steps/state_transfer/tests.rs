@@ -797,3 +797,257 @@ fn a_restored_session_decodes_under_the_opted_in_model_scope() {
     let continued = continue_greedy(&mut model, &mut restored, 4);
     assert_eq!(continued, uninterrupted[prefix.len()..]);
 }
+
+// ---- recurrent state: what cannot be described, and another position --------
+
+/// The canonical fixture with a gated-delta linear-attention first layer, which
+/// keeps a convolution and a delta-rule state and no K/V, and synthetic weights
+/// for that geometry.
+fn hybrid_model() -> ProductionLoadedModel {
+    let mut config = crate::e2e_fixture_config();
+    let layer_count = config.architecture.layer_count as usize;
+    config.linear_attention = Some(crate::LinearAttentionConfig {
+        layers: (0..layer_count).map(|layer| layer == 0).collect(),
+        key_heads: 1,
+        value_heads: 2,
+        key_head_dim: 4,
+        value_head_dim: 4,
+        conv_kernel: 3,
+    });
+    config.attention_output_gate = true;
+    config.norm_weight_offset = Some(1.0);
+    config.tied_embeddings = false;
+    let architecture = architecture_config_from_first_native_model_config(&config);
+
+    let (mut fixture, mut payload) = production_shaped_canonical_fixture();
+    let template = fixture.manifest.tensors[0].clone();
+    fixture.manifest.tensors.clear();
+    payload.bytes_by_name.clear();
+    let mut offset = 0;
+    for (name, shape) in weight_shapes_for_architecture_config(&architecture) {
+        let count = shape.iter().product::<u64>();
+        let norm = name.contains("norm");
+        let bytes: Vec<u8> = (0..count)
+            .flat_map(|index| {
+                let step = ((index * 7 + name.len() as u64) % 13) as f32 - 6.0;
+                let value = if norm { 0.01 * step } else { 0.05 * step };
+                value.to_le_bytes()
+            })
+            .collect();
+        let mut tensor = template.clone();
+        tensor.name = name.clone();
+        tensor.shape = shape;
+        tensor.offset_bytes = Some(offset);
+        tensor.size_bytes = Some(bytes.len() as u64);
+        offset += bytes.len() as u64;
+        fixture.manifest.tensors.push(tensor);
+        payload.bytes_by_name.insert(name, bytes);
+    }
+    fixture.manifest.architecture_config = Some(architecture);
+    fixture.config = config;
+
+    let component_trust = ComponentTrustStore::default()
+        .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value);
+    let digest = register_inference_component_artifact(
+        QWEN_REAL_COMPONENT_BYTES.to_vec(),
+        QWEN_REAL_COMPONENT_MANIFEST_BYTES.to_vec(),
+        &component_trust,
+    )
+    .expect("registration succeeds")
+    .digest;
+    let trust = ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone());
+    ProductionLoadedModel::load_with_component(
+        fixture,
+        &payload,
+        trust,
+        Arc::new(ReferenceCpuProvider::new()),
+        Some(digest),
+    )
+    .expect("the hybrid model loads")
+}
+
+/// A committed hybrid session, its committed tokens and its single-use export,
+/// checked to carry recurrent state.
+fn hybrid_export(
+    model: &mut ProductionLoadedModel,
+) -> (FirstNativeStepSession, Vec<TokenId>, Vec<u8>) {
+    let mut source = begin(model, 8);
+    let tokens = commit_greedy(model, &mut source, 3);
+    let bytes = export_hybrid(model, &source).expect("a hybrid session exports");
+    let envelope = decode_envelope(&bytes, &limits()).expect("decodes");
+    assert!(
+        !envelope
+            .recurrent
+            .expect("recurrent state")
+            .slots
+            .is_empty()
+    );
+    (source, tokens, bytes)
+}
+
+fn export_hybrid(
+    model: &mut ProductionLoadedModel,
+    session: &FirstNativeStepSession,
+) -> Result<Vec<u8>, InferenceStateError> {
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    model.step_export_state(session, &rng, single_use_authorization("hybrid"), &limits())
+}
+
+/// The KV cache records and MemoryManager allocations a refusal must leave as
+/// they were.
+fn held(model: &ProductionLoadedModel) -> (usize, usize) {
+    (
+        model.runtime.kv_caches().caches().count(),
+        model.runtime.memory().allocations().count(),
+    )
+}
+
+/// Restores `bytes` into `model` and requires `expected`, with nothing admitted,
+/// consumed or bound.
+fn assert_restore_refused(
+    model: &mut ProductionLoadedModel,
+    bytes: &[u8],
+    tokens: &[TokenId],
+    expected: InferenceStateError,
+) {
+    let before = held(model);
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let refused = model.step_import_state(
+        &mut store,
+        bytes,
+        &limits(),
+        &destination(),
+        PromptInput::PlainText(PROMPT.into()),
+        8,
+        tokens,
+    );
+    assert_eq!(refused.err(), Some(expected));
+    assert_eq!(store.reserved_bytes(), 0);
+    assert_eq!(store.consumed_envelope_count(), 0);
+    assert_eq!(held(model), before);
+}
+
+#[test]
+fn recurrent_state_with_copied_kv_history_is_neither_exported_nor_restored() {
+    let mut model = hybrid_model();
+    let (source, tokens, bytes) = hybrid_export(&mut model);
+
+    model.execution_engine.copy_based_kv = true;
+    let before = held(&model);
+    assert_eq!(
+        export_hybrid(&mut model, &source),
+        Err(InferenceStateError::CaptureUnsupported {
+            reason: "recurrent state with copied K/V history is not transferred"
+        })
+    );
+    assert_eq!(held(&model), before);
+    assert_restore_refused(
+        &mut model,
+        &bytes,
+        &tokens,
+        InferenceStateError::CaptureUnsupported {
+            reason: "restore binds in-place KV history only",
+        },
+    );
+}
+
+#[test]
+fn recurrent_state_with_quantized_kv_is_neither_exported_nor_restored() {
+    let mut model = hybrid_model();
+    let (mut source, tokens, bytes) = hybrid_export(&mut model);
+    let quantized = KvPrecisions::uniform(KvStorePrecision::Tq4);
+    let refusal = InferenceStateError::CaptureUnsupported {
+        reason: "recurrent state with quantized K/V is not transferred",
+    };
+
+    source.request.parameters.kv_precisions = Some(quantized);
+    let before = held(&model);
+    assert_eq!(export_hybrid(&mut model, &source), Err(refusal.clone()));
+    assert_eq!(held(&model), before);
+
+    // The destination's own precisions decide a restore.
+    model.request_kv_precisions(quantized);
+    assert_restore_refused(&mut model, &bytes, &tokens, refusal);
+}
+
+#[test]
+fn recurrent_state_on_several_devices_is_neither_exported_nor_restored() {
+    let mut model = hybrid_model();
+    let (mut source, tokens, bytes) = hybrid_export(&mut model);
+    let refusal = InferenceStateError::CaptureUnsupported {
+        reason: "recurrent state on several Devices is not transferred",
+    };
+    let split = |session: &mut FirstNativeStepSession| {
+        let bindings = &mut session.plans.decode.node_bindings;
+        assert!(bindings.len() > 1);
+        for (index, binding) in bindings.iter_mut().enumerate() {
+            let device = format!("device-{}", index.min(1));
+            binding.device = Some(DeviceBinding::new(DeviceId::new(device)));
+        }
+    };
+
+    split(&mut source);
+    let before = held(&model);
+    assert_eq!(export_hybrid(&mut model, &source), Err(refusal.clone()));
+    assert_eq!(held(&model), before);
+
+    // A restore plans its own session, and this host has one Device: the
+    // binding step is run on a session whose plan spans two.
+    let mut destination_session = begin(&mut model, 8);
+    split(&mut destination_session);
+    let envelope = decode_envelope(&bytes, &limits()).expect("decodes");
+    let before = held(&model);
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let refused = model.bind_restored_session(
+        &mut destination_session,
+        &mut store,
+        &bytes,
+        &limits(),
+        &destination(),
+        &envelope,
+        &tokens,
+    );
+    assert_eq!(refused, Err(refusal));
+    assert_eq!(store.reserved_bytes(), 0);
+    assert_eq!(store.consumed_envelope_count(), 0);
+    assert_eq!(held(&model), before);
+}
+
+#[test]
+fn a_hybrid_snapshot_is_not_restored_at_another_position() {
+    let mut model = hybrid_model();
+    let (source, tokens, bytes) = hybrid_export(&mut model);
+    let envelope = decode_envelope(&bytes, &limits()).expect("decodes");
+
+    // The same rows claimed to start one position later.
+    let mut shifted = envelope.clone();
+    shifted.position.position_start += 1;
+    shifted.position.position_end_exclusive += 1;
+    let shifted = encode_envelope(&shifted, &limits()).expect("re-encodes");
+    assert_restore_refused(
+        &mut model,
+        &shifted,
+        &tokens,
+        InferenceStateError::IncompatibleState {
+            field: "position_start",
+        },
+    );
+
+    // A shorter history whose token identity matches: the state is still the
+    // one of the longer history.
+    let shorter = &tokens[..tokens.len() - 1];
+    let mut relabelled = envelope;
+    relabelled.token_digest = Some(token_identity_digest(
+        &source.request.input_token_ids,
+        shorter,
+    ));
+    let relabelled = encode_envelope(&relabelled, &limits()).expect("re-encodes");
+    assert_restore_refused(
+        &mut model,
+        &relabelled,
+        shorter,
+        InferenceStateError::IncompatibleState {
+            field: "committed_tokens",
+        },
+    );
+}
