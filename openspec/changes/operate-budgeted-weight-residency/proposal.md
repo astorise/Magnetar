@@ -39,8 +39,8 @@ Existing contracts to reuse:
 
 - `A07`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
 - `C02`: [`cache-and-optimize-prepared-graphs`](../cache-and-optimize-prepared-graphs/proposal.md).
-- `D01`: [`attribute-redacted-inference-costs`](../attribute-redacted-inference-costs/proposal.md).
-- `D06`: [`operate-paged-kv-storage`](../operate-paged-kv-storage/proposal.md).
+- `D01`: [`attribute-redacted-inference-costs`](../archive/2026-12-20-attribute-redacted-inference-costs/proposal.md).
+- `D06`: [`operate-paged-kv-storage`](../archive/2026-12-20-operate-paged-kv-storage/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
