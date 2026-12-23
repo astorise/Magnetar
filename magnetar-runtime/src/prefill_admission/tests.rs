@@ -578,5 +578,11 @@ mod activation_peaks {
                 .to_string()
                 .contains("dominated by the residual stream")
         );
+        refusal.dominant = Some(PrefillDominantPart::KvHistory { bytes: 800 });
+        assert!(
+            refusal
+                .to_string()
+                .contains("dominated by the KV history of 800 bytes")
+        );
     }
 }
