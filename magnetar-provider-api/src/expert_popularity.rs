@@ -8,9 +8,18 @@
 //! got its host memory quota and holds the weights, and before any request.
 //!
 //! It is a hint, not a command: a Provider without
-//! [`crate::Provider::expert_popularity_api`] is not offered one, a Provider that
-//! takes it decides what to do with it within the budgets it already has, and no
-//! token depends on it. Nothing here is part of the execution boundary.
+//! [`crate::Provider::expert_popularity_api`] is not offered one, and a Provider that
+//! takes it decides what to do with it within the budgets it already has. The
+//! Runtime does not change any token because of the ranking; a Provider that
+//! acts on it must keep its tokens the same, which its own tests show. Nothing
+//! here is part of the execution boundary.
+//!
+//! No Provider shipped in this repository implements [`ProviderExpertPopularityApi`]
+//! yet, so a load with one ends with the hint not accepted. The Provider that
+//! implements it is `astorise/Magnetar-provider-CUDA`, whose pull request 96
+//! (merged) takes the ranking behind its `expert_priors` switch. The test Providers
+//! in this repository implement it only to record what they are offered
+//! (`integration-tests/resident-provider`, and the unit tests).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -165,9 +174,10 @@ pub trait ProviderExpertPopularityApi: Send + Sync {
     /// quota, and may do nothing.
     ///
     /// An error costs the hint and nothing else: the Runtime keeps it as a
-    /// diagnostic, and the instance runs as if no ranking had been served. What
-    /// goes wrong must therefore come back as an error: as for every Provider
-    /// call, the Runtime does not catch a panic, which would stop the load.
+    /// diagnostic, and the instance runs as if no ranking had been served. A
+    /// panic is caught by the Runtime and kept the same way, as a refusal that
+    /// carries the panic's message, so it does not stop the load; a Provider
+    /// should still return an error rather than panic.
     fn offer_expert_ranking(&self, ranking: &ExpertRanking) -> Result<(), ProviderExecutionError>;
 }
 
