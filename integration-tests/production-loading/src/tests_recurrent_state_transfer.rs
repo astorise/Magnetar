@@ -299,12 +299,14 @@ fn a_refused_hybrid_restore_binds_nothing_and_leaves_the_destination_usable() {
     );
     // A shorter committed history cannot cut the recurrent state back.
     assert!(attempt(&mut destination_model, &bytes, &committed[..2]).is_some());
-    // An envelope stripped of its recurrent section is not a hybrid state.
+    // An envelope stripped of its recurrent section cannot even be written: it
+    // no longer says why some layers have no K/V.
     let mut stripped = decode_envelope(&bytes, &limits()).expect("decodes");
     stripped.recurrent = None;
-    if let Ok(stripped) = encode_envelope(&stripped, &limits()) {
-        assert!(attempt(&mut destination_model, &stripped, &committed).is_some());
-    }
+    assert_eq!(
+        encode_envelope(&stripped, &limits()),
+        Err(InferenceStateError::Malformed { field: "blob_size" })
+    );
 
     // After all of that the destination restores the real envelope and its
     // continuation is the one the source gave.
