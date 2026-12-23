@@ -111,6 +111,25 @@ What this says:
 - **It buys little speed over `bf16`**: a time per token 5 to 7 % lower on Mistral 7B from 16,384 tokens on, and within 2 % on Qwen2.5 0.5B. Its prefills take as long as f32's, up to 21 % longer than bf16's, because they expand the layer's history to f32 first.
 - **Fewer bytes now make a decode step faster.** With the staged Kernels bf16 decodes 1.22 times as fast as f32 at 16,384 tokens on Mistral 7B and 1.09 times on Qwen2.5 0.5B. The earlier 0.97 to 1.01 was the old Kernel's limit, not the format's.
 
+## Evidence: K and V in their own precision
+
+Run 51453753006, green, one RTX 3060, Qwen2.5 0.5B `Q8_0`, the CUDA Provider of astorise/Magnetar-provider-CUDA#108 (`1735189c`). These are the first numbers on the pinned corpus (`magnetar-quality-corpus` v1): its texts are not those of the two campaigns above, so neither are the values.
+
+| K / V | Bytes a token | Perplexity change, 48 texts of 600 tokens | 8 of 4,096 | 2 of 16,384 | Texts of 600 tokens with f32's 128 greedy tokens | Largest logit error, 600 tokens | Time per token at 16,384 |
+|---|---|---|---|---|---|---|---|
+| f32 / f32 | 24,576 | - | - | - | - | - | 7.89 ms |
+| bf16 / bf16 | 12,288 | +0.18 % | +0.13 % | -0.55 % | 15 | 1.5 | 7.31 ms |
+| q8_0 / q8_0 | 6,528 | +2.03 % | +1.36 % | +0.62 % | 1 | 16.4 | 7.19 ms |
+| q8_0 / f32 | 15,552 | +1.86 % | +1.10 % | +0.24 % | 2 | 16.8 | 9.51 ms |
+| f32 / q8_0 | 15,552 | +0.04 % | +0.04 % | -0.18 % | 19 | 1.2 | 9.42 ms |
+| q8_0 / bf16 | 9,408 | +2.04 % | +1.58 % | -0.36 % | 1 | 16.7 | 10.65 ms |
+| bf16 / q8_0 | 9,408 | +0.09 % | -0.30 % | -0.71 % | 17 | 1.0 | 10.62 ms |
+
+- **K carries the loss.** The three rows whose K is `q8_0` have a largest logit error above 16 and one or two texts with f32's tokens. The three others stay near 1, with 15 to 19 texts. `q8_0` in V alone costs no more than `bf16` in both. Why K suffers is not established; values far above the rest of their block of 32, which set its scale, would do it.
+- **`bf16` K with `q8_0` V is the smallest pair that is an option at the three lengths**, 2.6 times under f32. `q8_0` in both, and `q8_0` K with `bf16` V, exceed the 2 % at 600 tokens.
+- **A mixed pair is slow today**, by 45 % against `bf16` in both at 16,384 tokens. The Provider's staged Kernels read K and V in one precision; for any other pair it first expands the compact stores to f32 at every step. A pair worth offering needs its own Kernels.
+- One small checkpoint: nothing here says that another one's K suffers as much. Mistral 7B's does not (above).
+
 ## Migration Plan
 
 `f32` stays the default. `bf16` and `q8_0` land behind the control, are qualified, then a default may be promoted per Provider. Rollback is the control set to `f32`; persisted KV snapshots (D09) carry their precision and are re-prefilled when incompatible.
@@ -129,5 +148,5 @@ These are reconstruction errors on synthetic data, not model quality. Even so, `
 ## Open Questions
 
 - Default after qualification: `bf16` (near-lossless) or `q8_0` (3.8x).
-- Whether K and V defaults differ (`q8_0` K with `q4_0` V).
+- Whether K and V defaults differ. On Qwen2.5 0.5B it is K that needs the bits, so `bf16` K with `q8_0` V rather than `q8_0` K with `q4_0` V.
 - `q4_0` scheme: symmetric blocks or asymmetric per-channel for K.
