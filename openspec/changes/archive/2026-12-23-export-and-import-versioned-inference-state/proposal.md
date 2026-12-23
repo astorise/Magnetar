@@ -9,7 +9,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Define a handle-free state envelope at a committed token boundary containing identity, state schema, positions and RNG plus integrity and authorization context. Snapshot locally first, then support explicit cross-node export/import with bounded parsing, trust checks, destination admission and atomic publication. Authentication and encryption in transit belong to the selected adapter.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
@@ -26,16 +26,16 @@ None by default; profile-specific replacements, where required, are enumerated i
 Owning layer: Runtime local state codec and admission; authorized transport adapters. Implementation may span Magnetar and the appropriate pinned Component, Provider, Format or Loader repositories; submodule revisions are updated only after their own validation. No runtime code, dependencies, WIT or canonical specifications are changed by this proposal.
 
 Existing contracts to reuse:
-- [`session`](../../specs/session/spec.md)
-- [`kv-cache`](../../specs/kv-cache/spec.md)
-- [`model-instance`](../../specs/model-instance/spec.md)
-- [`resource-affinity`](../../specs/resource-affinity/spec.md)
-- [`inference-api`](../../specs/inference-api/spec.md)
+- [`session`](../../../specs/session/spec.md)
+- [`kv-cache`](../../../specs/kv-cache/spec.md)
+- [`model-instance`](../../../specs/model-instance/spec.md)
+- [`resource-affinity`](../../../specs/resource-affinity/spec.md)
+- [`inference-api`](../../../specs/inference-api/spec.md)
 
 ## Dependencies
 
-- `A02`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
-- `D06`: [`operate-paged-kv-storage`](../operate-paged-kv-storage/proposal.md).
+- `A02`: [`qualify-real-checkpoint-performance`](../../qualify-real-checkpoint-performance/proposal.md).
+- `D06`: [`operate-paged-kv-storage`](../2026-12-20-operate-paged-kv-storage/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 

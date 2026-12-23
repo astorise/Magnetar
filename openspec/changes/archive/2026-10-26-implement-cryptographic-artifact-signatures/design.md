@@ -15,7 +15,7 @@ against an operator-trusted key."
 
 The design questions (what gets signed, algorithm, key identification,
 trust/revocation, verification precedence) were already answered in
-[`docs/cryptographic-artifact-signatures.md`](../../../docs/cryptographic-artifact-signatures.md)
+[`docs/cryptographic-artifact-signatures.md`](../../../../docs/cryptographic-artifact-signatures.md)
 before this Change existed. This document is the concrete implementation
 design that follows that document's own "Definition of done" section; it
 does not re-litigate the design questions already settled there, only makes
