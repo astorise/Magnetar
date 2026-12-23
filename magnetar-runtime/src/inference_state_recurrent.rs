@@ -18,9 +18,12 @@
 //!   state), and a layer may hold both K/V and slots.
 //! - The K and V blobs of a layer listed as keeping no K/V stay in their place
 //!   in the body and are empty; every other layer's blobs have the full size.
-//! - The digest covers the layer, slot, dtype, shape and payload, so a payload
-//!   that is altered and then re-sealed with a new envelope checksum is still
-//!   refused.
+//! - The digest covers the layer, slot, dtype, shape and payload. It is an
+//!   unkeyed SHA-256 stored in the envelope, so it detects corruption and a
+//!   payload altered without recomputing it; it does not authenticate the
+//!   envelope, and anyone who recomputes the digest and the envelope checksum
+//!   makes a payload that is accepted. Nothing in this module authenticates a
+//!   payload.
 //! - Readers that only know versions 1 and 2 refuse a version 4 envelope with
 //!   [`InferenceStateError::UnsupportedFormatVersion`], which names the version.
 //!
