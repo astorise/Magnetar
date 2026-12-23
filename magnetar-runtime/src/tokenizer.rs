@@ -61,6 +61,10 @@ impl TokenizerRevision {
         validate_identity(&value, "tokenizer revision")?;
         Ok(Self(value))
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
