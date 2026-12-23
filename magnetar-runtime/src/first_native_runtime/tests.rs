@@ -7417,6 +7417,11 @@ pub(super) struct ReplayingRequest {
 
 impl ReplayingLifecycle {
     pub(super) fn new() -> Self {
+        Self::with_max_runtime_bytes(None)
+    }
+
+    /// A lifecycle whose Memory Manager holds at most `limit` bytes.
+    pub(super) fn with_max_runtime_bytes(limit: Option<u64>) -> Self {
         let fixture = e2e_fixture().expect("fixture builds");
         let executor = Arc::new(ReplayingExecutor::new());
         let provider = Arc::new(ReplayingProvider {
@@ -7425,6 +7430,13 @@ impl ReplayingLifecycle {
         });
         let mut runtime =
             build_runtime_with_model_execution_engine_and_provider(&fixture, provider).unwrap();
+        if limit.is_some() {
+            let config = crate::memory::MemoryManagerConfig {
+                max_runtime_bytes: limit,
+                ..runtime.memory().config().clone()
+            };
+            *runtime.memory_mut() = crate::memory::MemoryManager::new(config);
+        }
         let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
         let engine = new_kv_lifecycle_engine(&fixture);
         engine.step_replay.set_enabled(true);
