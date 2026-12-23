@@ -2793,6 +2793,24 @@ pub(super) const LLAMA_REAL_COMPONENT_BYTES: &[u8] =
 pub(super) const LLAMA_REAL_COMPONENT_MANIFEST_BYTES: &[u8] =
     include_bytes!("../../fixtures/components/llama-real.component.wasm.magnetar-component.yaml");
 
+/// The previous real Llama build, retained for tests that explicitly require
+/// a Component whose contract predates `expert-priors`.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine",
+    test
+))]
+pub(super) const LLAMA_1_8_COMPONENT_BYTES: &[u8] =
+    include_bytes!("../../fixtures/components/llama-1.8.0.component.wasm");
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine",
+    test
+))]
+pub(super) const LLAMA_1_8_COMPONENT_MANIFEST_BYTES: &[u8] =
+    include_bytes!("../../fixtures/components/llama-1.8.0.component.wasm.magnetar-component.yaml");
+
 #[cfg(all(
     test,
     not(target_arch = "wasm32"),
