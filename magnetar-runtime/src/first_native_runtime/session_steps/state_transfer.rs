@@ -10,6 +10,15 @@
 //! Export is refused unless the session is at a committed token boundary
 //! (`Committed`), so no pending step's rows are ever captured.
 //!
+//! A hybrid model keeps fixed-size recurrent state beside, or instead of, the
+//! K/V of some layers. Its slots come from the decode graph's own recurrent
+//! bindings, and the layers that keep no K/V from the model configuration's
+//! row widths ([`ProductionLoadedModel::recurrent_transfer`]); neither is read
+//! from what a cache happens to hold. The state is exact only at the committed
+//! position it was taken, so a pending value, or a cache whose committed rows
+//! differ from the session's, is refused. A model whose history is copied,
+//! whose K/V is quantized, or whose plans span several Devices keeps refusing.
+//!
 //! The envelope's model identity is the loaded model's Model Artifact
 //! digest. A step session's cache record names the Model Instance it runs on,
 //! so the capture reads a copy of the record whose model reference is the
@@ -25,15 +34,17 @@ use super::*;
 use crate::generation::sampling_request_for_parameters;
 use crate::inference_state::{
     ImportDestination, ImportExpectation, InferenceStateEnvelope, InferenceStateError,
-    InferenceStateStore, StateAuthorization, StateBlobKind, StateCodecLimits, capture_kv_state,
-    check_token_identity, decode_envelope, encode_envelope, identity_from_cache, state_layout_of,
+    InferenceStateStore, RestoredBindings, StateAuthorization, StateBlobKind, StateCodecLimits,
+    bind_recurrent_slots, capture_kv_state_with_recurrent, check_token_identity, decode_envelope,
+    encode_envelope, identity_from_cache, kv_less_layers_of, state_layout_of,
     token_identity_digest,
 };
+use crate::inference_state_recurrent::RecurrentExpectation;
 use crate::sampling::SamplingPolicy;
 use crate::tensor::HostTensor;
 use crate::{
     GenerationModelReference, KvLayerResourceBinding, MemoryAllocationClass, MemoryAllocationOwner,
-    ModelArtifactId, SamplingRngState,
+    ModelArtifactId, RecurrentStateResourceBinding, SamplingRngState,
 };
 use magnetar_provider_api::provider_api::ProviderExecutionApi;
 
@@ -115,6 +126,66 @@ impl FirstNativeStepSession {
 }
 
 impl ProductionLoadedModel {
+    /// The recurrent state `session`'s model transfers: the slots its decode
+    /// graph declares, and the layers `layout` (the model configuration's
+    /// geometry) says keep no K/V. A model with neither returns the empty
+    /// expectation, which is the K/V-only transfer.
+    ///
+    /// Refused, with the reason, for a model that carries recurrent state and
+    /// also copies its K/V history, quantizes its K/V, or runs on several
+    /// Devices: the state would not be the dense, single-Device, in-place store
+    /// the envelope describes.
+    fn recurrent_transfer(
+        &mut self,
+        session: &FirstNativeStepSession,
+        layout: &KvCacheLayoutMetadata,
+    ) -> Result<RecurrentExpectation, InferenceStateError> {
+        let kv_less_layers = kv_less_layers_of(layout)?;
+        let length = self
+            .execution_engine
+            .prefill_graph_length(session.prompt_token_count());
+        let graphs = self
+            .prompt_graphs(length)
+            .map_err(|_| InferenceStateError::Binding { field: "graphs" })?;
+        if !graphs.recurrent {
+            return Ok(RecurrentExpectation {
+                kv_less_layers,
+                slots: Vec::new(),
+            });
+        }
+        if graphs.history_input || self.execution_engine.copy_based_kv {
+            return Err(InferenceStateError::CaptureUnsupported {
+                reason: "recurrent state with copied K/V history is not transferred",
+            });
+        }
+        let provider = session
+            .plans
+            .prefill
+            .node_bindings
+            .first()
+            .map(|binding| binding.provider.clone());
+        let (precisions, _) = self.execution_engine.request_kv_precisions(
+            &self.runtime,
+            &session.request,
+            provider.as_ref(),
+        );
+        if kv_quantization_mode(precisions).is_some() {
+            return Err(InferenceStateError::CaptureUnsupported {
+                reason: "recurrent state with quantized K/V is not transferred",
+            });
+        }
+        if plan_device_ids(&session.plans.prefill).len() > 1
+            || plan_device_ids(&session.plans.decode).len() > 1
+        {
+            return Err(InferenceStateError::CaptureUnsupported {
+                reason: "recurrent state on several Devices is not transferred",
+            });
+        }
+        let bindings = recurrent_bindings(&graphs.decode)
+            .map_err(|_| InferenceStateError::Binding { field: "graphs" })?;
+        RecurrentExpectation::from_bindings(&bindings, kv_less_layers)
+    }
+
     /// Encodes the committed K/V of `session` at its committed token boundary
     /// into a state envelope.
     ///
@@ -155,7 +226,26 @@ impl ProductionLoadedModel {
             }
         })?;
         let view = artifact_view(cache, &self.fixture.manifest.id);
-        let mut envelope = capture_kv_state(provider.as_ref(), &view, rng, authorization, limits)?;
+        let recurrent = self.recurrent_transfer(session, &view.layout)?;
+        // The recurrent state is the state after exactly the committed rows: the
+        // prompt plus every committed token but the last. A cache at another
+        // length holds state of another position.
+        if !recurrent.slots.is_empty()
+            && u64::from(view.layout.current_token_length)
+                != (session.prompt_token_count() + session.committed.len() as u64).saturating_sub(1)
+        {
+            return Err(InferenceStateError::CaptureUnsupported {
+                reason: "the cache's committed rows differ from the session's",
+            });
+        }
+        let mut envelope = capture_kv_state_with_recurrent(
+            provider.as_ref(),
+            &view,
+            rng,
+            authorization,
+            limits,
+            &recurrent,
+        )?;
         // The token identity: the prompt this session was begun with and every
         // token committed since, so a restore must supply exactly these.
         envelope.token_digest = Some(token_identity_digest(
@@ -352,6 +442,7 @@ impl ProductionLoadedModel {
         // Identity is read from the same view the capture used (`artifact_view`),
         // so both sides compute the same model and component identities.
         let view = artifact_view(&template, &self.fixture.manifest.id);
+        let recurrent = self.recurrent_transfer(session, &view.layout)?;
         let expectation = ImportExpectation {
             identity: identity_from_cache(&view)?,
             layout: state_layout_of(&view.layout)?,
@@ -364,7 +455,13 @@ impl ProductionLoadedModel {
         };
         // Admission publishes the envelope to the caller's store only when every
         // check has passed. Binding below can still fail; then it is released.
-        store.import(session.session.clone(), bytes, limits, &expectation)?;
+        store.import_with_recurrent(
+            session.session.clone(),
+            bytes,
+            limits,
+            &expectation,
+            &recurrent,
+        )?;
         // The restored state must carry the Provider the session's decode plan
         // was prepared for: `prepare_history_decode_step` refuses a state whose
         // Provider differs from the plan's.
@@ -379,6 +476,7 @@ impl ProductionLoadedModel {
             committed_tokens,
             rows,
             binding,
+            &recurrent,
         ) {
             Ok(()) => {
                 session.committed = committed_tokens.to_vec();
@@ -395,6 +493,7 @@ impl ProductionLoadedModel {
     /// Creates the restored cache, admits its K and V stores through the
     /// Provider, and publishes the engine's committed state for `request`. Any
     /// failure releases every resource admitted so far.
+    #[allow(clippy::too_many_arguments)]
     fn bind_restored_cache(
         &mut self,
         template: &KvCache,
@@ -403,6 +502,7 @@ impl ProductionLoadedModel {
         committed_tokens: &[TokenId],
         rows: u64,
         binding: ProviderBinding,
+        recurrent: &RecurrentExpectation,
     ) -> Result<(), InferenceStateError> {
         let provider = resolve_kernel_execution_provider(&self.runtime, &binding)
             .map_err(|_| InferenceStateError::Binding { field: "provider" })?;
@@ -411,16 +511,22 @@ impl ProductionLoadedModel {
             .create_kv_cache(template.clone())
             .map_err(|_| InferenceStateError::QuotaExceeded { field: "kv_cache" })?;
         let mut admitted = Vec::new();
-        let bound = self.bind_restored_layers(&cache, envelope, provider.as_ref(), &mut admitted);
-        let layers = match bound {
-            Ok(layers) => layers,
+        let bound = self.bind_restored_layers(
+            &cache,
+            envelope,
+            recurrent,
+            provider.as_ref(),
+            &mut admitted,
+        );
+        let (layers, slots) = match bound {
+            Ok(bound) => bound,
             Err(error) => {
                 self.discard_restored_cache(&cache, provider.as_ref(), &admitted);
                 return Err(error);
             }
         };
         // Publish the committed bindings and the committed row count together.
-        if let Err(error) = self.publish_restored_cache(&cache, &layers, rows) {
+        if let Err(error) = self.publish_restored_cache(&cache, &layers, slots, rows) {
             self.discard_restored_cache(&cache, provider.as_ref(), &admitted);
             return Err(error);
         }
@@ -468,9 +574,10 @@ impl ProductionLoadedModel {
         &mut self,
         cache: &KvCacheId,
         envelope: &InferenceStateEnvelope,
+        recurrent: &RecurrentExpectation,
         provider: &dyn ProviderExecutionApi,
         admitted: &mut Vec<TensorResourceId>,
-    ) -> Result<BTreeMap<u32, KvLayerResourceBinding>, InferenceStateError> {
+    ) -> Result<RestoredBindings, InferenceStateError> {
         let capacity = u64::from(
             self.runtime
                 .kv_cache(cache)
@@ -481,6 +588,10 @@ impl ProductionLoadedModel {
         let row = u64::from(envelope.layout.row_elements);
         let mut layers = BTreeMap::new();
         for layer in 0..envelope.layout.layer_count {
+            // A layer the configuration says keeps no K/V has no store.
+            if recurrent.kv_less_layers.contains(&layer) {
+                continue;
+            }
             let mut stores = Vec::with_capacity(2);
             for (kind, role) in [(StateBlobKind::Key, "k"), (StateBlobKind::Value, "v")] {
                 let tensor = restored_store(envelope, layer, kind, capacity, row)?;
@@ -517,7 +628,15 @@ impl ProductionLoadedModel {
                 },
             );
         }
-        Ok(layers)
+        let slots = bind_recurrent_slots(
+            provider,
+            self.runtime.memory_mut(),
+            cache,
+            envelope,
+            recurrent,
+            admitted,
+        )?;
+        Ok((layers, slots))
     }
 
     /// Publishes the bindings and the committed row count, through the Runtime's
@@ -526,6 +645,7 @@ impl ProductionLoadedModel {
         &mut self,
         cache: &KvCacheId,
         layers: &BTreeMap<u32, KvLayerResourceBinding>,
+        slots: BTreeMap<String, RecurrentStateResourceBinding>,
         rows: u64,
     ) -> Result<(), InferenceStateError> {
         self.runtime
@@ -541,6 +661,7 @@ impl ProductionLoadedModel {
                 .iter()
                 .map(|(&layer, binding)| (layer, binding.clone())),
         );
+        record.recurrent_resources = slots;
         Ok(())
     }
 

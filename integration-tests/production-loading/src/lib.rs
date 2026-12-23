@@ -95,6 +95,8 @@ mod tests_real_checkpoint_qualification;
 #[cfg(test)]
 mod tests_real_checkpoint_smoke;
 #[cfg(test)]
+mod tests_recurrent_state_transfer;
+#[cfg(test)]
 mod tests_recurrent_step_session;
 #[cfg(test)]
 mod tests_smollm2_logits;
