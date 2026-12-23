@@ -1271,7 +1271,13 @@ fn generic_registry_links_a_same_shape_1_21_0_component() {
 fn probe_qwen_component_at_contract_1_20_0() {
     // Exploration only: reads a Qwen Component compiled against 1.20.0 from
     // MAGNETAR_QWEN_120_COMPONENT and reports, stage by stage, what the Runtime
-    // does with it. It skips when the variable is not set.
+    // does with it. It skips when the variable is not set, silently in CI:
+    // no workflow sets it, so this probe checks nothing there. The enforced
+    // 1.20.0 tests are `probe_qwen_1_20_history_prefill_matches_the_whole_prompt`,
+    // `probe_qwen_1_20_hybrid_history_prefill_matches_the_whole_prompt` and
+    // `the_qwen_components_history_prefill_continues_the_tiny_qwen3_5_checkpoint`
+    // (`qwen3_5_tests.rs`): they do not skip, and run in every `cargo test` on
+    // the checked-in Component.
     let Ok(path) = std::env::var("MAGNETAR_QWEN_120_COMPONENT") else {
         eprintln!("probe skipped: MAGNETAR_QWEN_120_COMPONENT is not set");
         return;
@@ -1604,6 +1610,8 @@ fn the_runtime_requests_and_validates_the_qwen_components_ranking() {
 /// The whole prompt against the same prompt asked in history-aware chunks,
 /// through the Qwen Component built for 1.20.0, on the reference CPU Provider
 /// with the fixture's real weights. The logits of every row must agree.
+/// Enforced in CI: it runs in every `cargo test` on the checked-in Component and
+/// does not skip; `MAGNETAR_QWEN_120_COMPONENT` only swaps in another build.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn probe_qwen_1_20_history_prefill_matches_the_whole_prompt() {
@@ -2045,6 +2053,8 @@ impl HistoryRig {
 /// (a gated-delta layer and a full-attention layer with an output gate),
 /// whose linear layer keeps a convolution and a delta-rule state between
 /// chunks instead of KV rows. The weights are deterministic and synthetic.
+/// Enforced in CI like the dense probe above: it does not skip, and
+/// `MAGNETAR_QWEN_120_COMPONENT` only swaps in another build.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn probe_qwen_1_20_hybrid_history_prefill_matches_the_whole_prompt() {

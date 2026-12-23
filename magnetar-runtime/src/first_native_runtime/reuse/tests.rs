@@ -5,11 +5,14 @@ use super::super::production::*;
 use super::super::session_steps::greedy_token_from_logits;
 use super::super::tests::*;
 use super::*;
+use crate::prefix_cache::lookup_model::{IndexedPrefix, LookupCost, TrieIndex};
 use crate::prefix_cache::{PREFIX_FINGERPRINT_VERSION, PrefixCacheCompatibility};
 use crate::speculative_generation::SpeculationSettings;
 use crate::tokenizer::{FixtureTokenizer, SpecialToken, SpecialTokenKind, Tokenizer};
 use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision};
+use std::hint::black_box;
 use std::ops::ControlFlow;
+use std::time::Instant;
 
 const SCOPE: &str = "tenant-a";
 
@@ -1503,7 +1506,7 @@ fn a_registration_under_any_other_compatibility_field_is_a_safe_miss() {
     let recorded = model.prefix_store.entries[0].fingerprint.clone();
 
     type Mutate = fn(&mut PrefixCacheCompatibility);
-    let mutations: [(&str, Mutate); 7] = [
+    let mutations: [(&str, Mutate); 8] = [
         ("model revision", |c| {
             c.model_revision = Some("other-revision".into())
         }),
@@ -1521,6 +1524,7 @@ fn a_registration_under_any_other_compatibility_field_is_a_safe_miss() {
             c.quantization_mode = Some("kv-precision-other".into())
         }),
         ("adapter set", |c| c.adapter = Some(adapter('a'))),
+        ("KV layout", |c| c.kv_layout = Some("copied".into())),
     ];
     for (field, mutate) in mutations {
         let mut other = base.clone();
@@ -1630,5 +1634,397 @@ fn a_step_session_under_an_adapter_set_labels_its_kv_with_that_adapter() {
             .adapter,
         Some(adapter('a')),
         "committed K/V must carry the adapter the session runs under"
+    );
+}
+
+// -- Tokenizer identity, KV layout and template -------------------------------
+
+#[test]
+fn a_tokenizer_with_the_same_id_and_revision_but_other_content_is_a_safe_miss() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let prefix = full[..full.len() - 2].to_vec();
+    model
+        .register_prefix(SCOPE, None, &prefix)
+        .expect("prefix registers");
+    let base = probe_compatibility(&mut model, &full);
+
+    let original = model.fixture.tokenizer.clone();
+    let mut metadata = original.metadata().clone();
+    metadata.digest = crate::ModelDigest::sha256(b"another tokenizer");
+    assert_eq!(metadata.id, original.metadata().id);
+    assert_eq!(metadata.revision, original.metadata().revision);
+    model.fixture.tokenizer = FixtureTokenizer::wrapping(metadata, Arc::new(original));
+
+    let mut probe = model
+        .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 1, None)
+        .expect("probe session opens");
+    assert_eq!(
+        base.validate_reuse(&model.prefix_compatibility(&probe, None)),
+        Err(crate::PrefixCacheError::PrefixTokenizerMismatch)
+    );
+    let entry = &model.prefix_store.entries[0];
+    assert!(!model.registered_prefix_serves(&probe, entry, &full, None));
+    model
+        .step_cancel(&mut probe)
+        .expect("probe session cancels");
+
+    let expected = baseline(&mut model, &full, 4);
+    let run = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy().with_prefix_scope(SCOPE),
+        4,
+    );
+    assert_eq!(run.result.output.generated_token_ids, expected);
+    assert_eq!(model.prefix_reuse_hits(), 0);
+    assert_eq!(model.prefix_reuse_misses(), 1);
+}
+
+/// Makes `model` keep its KV history by copy, in the engine its steps run on
+/// too. No production load configures this.
+fn keep_history_by_copy(model: &mut ProductionLoadedModel) {
+    model.execution_engine.copy_based_kv = true;
+    model
+        .runtime
+        .replace_model_execution_engine(Arc::new(model.execution_engine.clone()));
+    // Copy-based history never pads, so the plans must not be bucketed.
+    model.graph_cache.set_prefill_buckets(Vec::new());
+}
+
+#[test]
+fn a_prefix_held_by_copy_is_a_safe_miss() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    assert_eq!(probe_compatibility(&mut model, &full).kv_layout, None);
+    let expected = baseline(&mut model, &full, 4);
+    keep_history_by_copy(&mut model);
+    assert_eq!(
+        probe_compatibility(&mut model, &full).kv_layout.as_deref(),
+        Some("copied")
+    );
+    model
+        .register_prefix(SCOPE, None, &full[..full.len() - 2])
+        .expect("prefix registers");
+    let run = generate_with(
+        &mut model,
+        &full,
+        GenerationParameters::greedy().with_prefix_scope(SCOPE),
+        4,
+    );
+    assert_eq!(run.result.output.generated_token_ids, expected);
+    assert_eq!(model.prefix_reuse_hits(), 0);
+    assert_eq!(model.prefix_reuse_misses(), 1);
+}
+
+#[test]
+fn a_registration_in_place_does_not_serve_a_session_that_keeps_history_by_copy() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    model
+        .register_prefix(SCOPE, None, &full[..full.len() - 2])
+        .expect("prefix registers");
+    let mut probe = model
+        .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 1, None)
+        .expect("probe session opens");
+    let serves = |model: &ProductionLoadedModel| {
+        model.registered_prefix_serves(&probe, &model.prefix_store.entries[0], &full, None)
+    };
+    assert!(serves(&model));
+    model.execution_engine.copy_based_kv = true;
+    assert!(!serves(&model));
+    model
+        .step_cancel(&mut probe)
+        .expect("probe session cancels");
+}
+
+#[test]
+fn a_component_taking_history_as_inputs_declares_that_layout() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let mut probe = model
+        .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 1, None)
+        .expect("probe session opens");
+    // The fixture's Component writes in place; its cached graphs are marked as
+    // a history-input Component's would be.
+    let length = model
+        .execution_engine
+        .prefill_graph_length(full.len() as u64);
+    let cached = model.graph_cache.get(length).expect("graphs are cached");
+    let mut marked = CachedGraphs::new(cached.graphs.clone());
+    marked.history_input = true;
+    model.graph_cache.insert(length, Arc::new(marked));
+    assert_eq!(
+        model
+            .prefix_compatibility(&probe, None)
+            .kv_layout
+            .as_deref(),
+        Some("history-inputs")
+    );
+    // The key must not change with what the cache still holds: the graphs go,
+    // the Component's way of keeping its history stays.
+    model.graph_cache.set_fusion_provider(None);
+    assert!(model.graph_cache.get(length).is_none());
+    assert_eq!(
+        model
+            .prefix_compatibility(&probe, None)
+            .kv_layout
+            .as_deref(),
+        Some("history-inputs")
+    );
+    model
+        .step_cancel(&mut probe)
+        .expect("probe session cancels");
+}
+
+#[test]
+fn the_step_api_misses_over_a_prefix_whose_history_is_bound_as_inputs() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let boundary = full.len() - 2;
+    let mut prefix = model
+        .begin_step_session_in_scope(
+            PromptInput::TokenIds(full[..boundary].to_vec()),
+            1,
+            Some(SCOPE),
+        )
+        .expect("prefix session opens");
+    let logits = model.step_prefill(&mut prefix).expect("prefix prefill");
+    let token = prefix.select_token(logits).expect("a token");
+    model
+        .step_commit(&mut prefix, token)
+        .expect("prefix commit");
+    // Its committed layers marked as a history-input Component's would be.
+    for state in model
+        .execution_engine
+        .kv_states
+        .lock()
+        .unwrap()
+        .values_mut()
+    {
+        for layer in state.layer_kv.values_mut() {
+            let role = ("layer".to_string(), "history".to_string(), None);
+            layer.history_schema = Some([role.clone(), role]);
+        }
+    }
+    let mut session = model
+        .begin_step_session_in_scope(PromptInput::TokenIds(full), 1, Some(SCOPE))
+        .expect("session opens");
+    let outcome = model
+        .step_prefill_from_prefix(&mut session, &prefix, boundary)
+        .expect("a safe miss, not an error");
+    assert!(matches!(outcome, FirstNativePrefixPrefill::Miss { .. }));
+    model.step_cancel(&mut session).expect("cancel");
+    model.step_cancel(&mut prefix).expect("cancel prefix");
+}
+
+/// Renders each message as `<tag>content`.
+struct TaggedTemplate(&'static str);
+
+impl crate::ChatTemplateFormatter for TaggedTemplate {
+    fn format(&self, messages: &[crate::ChatMessage]) -> Result<String, InferenceApiError> {
+        Ok(messages
+            .iter()
+            .map(|message| format!("{}{}", self.0, message.content))
+            .collect())
+    }
+}
+
+/// The token ids the production path gives `messages` under `template`.
+fn chat_tokens(
+    model: &mut ProductionLoadedModel,
+    messages: &[crate::ChatMessage],
+    template: &TaggedTemplate,
+) -> Vec<TokenId> {
+    let prepared = model
+        .prepare_generation(
+            ProductionGenerationRequest {
+                prompt: PromptInput::ChatMessages(messages.to_vec()),
+                parameters: GenerationParameters::greedy(),
+                stop_conditions: StopConditions::default(),
+                max_new_tokens: Some(1),
+                max_generation_millis: None,
+            },
+            Some(template),
+        )
+        .expect("prepares");
+    let tokens = prepared.generation_request.input_token_ids.clone();
+    release(model, prepared);
+    tokens
+}
+
+#[test]
+fn a_prefix_rendered_by_another_template_never_matches() {
+    let mut model = loaded_model();
+    let messages = vec![crate::ChatMessage::new("user", "abcdef")];
+    let (registered, requested) = (TaggedTemplate("a:"), TaggedTemplate("b:"));
+    let prefix = chat_tokens(&mut model, &messages, &registered);
+    model
+        .register_prefix(SCOPE, None, &prefix)
+        .expect("prefix registers");
+    let request = ProductionGenerationRequest {
+        prompt: PromptInput::ChatMessages(vec![crate::ChatMessage::new("user", "abcdefgh")]),
+        parameters: GenerationParameters::greedy().with_prefix_scope(SCOPE),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(2),
+        max_generation_millis: None,
+    };
+
+    // The same messages under the registered template reuse it.
+    model
+        .generate(request.clone(), Some(&registered))
+        .expect("generation succeeds");
+    assert_eq!(model.prefix_reuse_hits(), 1);
+
+    // Under the other template the tokens differ, so nothing matches.
+    let other = chat_tokens(&mut model, &messages, &requested);
+    assert_ne!(other, prefix);
+    let compatibility = probe_compatibility(&mut model, &other);
+    assert_ne!(
+        PrefixCacheFingerprint::from_compatibility(&other, &compatibility, SCOPE),
+        PrefixCacheFingerprint::from_compatibility(&prefix, &compatibility, SCOPE)
+    );
+    model
+        .generate(request, Some(&requested))
+        .expect("generation succeeds");
+    assert_eq!(model.prefix_reuse_hits(), 1);
+    assert_eq!(model.prefix_reuse_misses(), 1);
+}
+
+// -- Lookup timing: the registry scan against a token trie ---------------------
+
+/// The median over several samples of the mean time of one `work` call, in
+/// microseconds.
+fn median_microseconds(mut work: impl FnMut()) -> f64 {
+    const SAMPLES: usize = 15;
+    let once = Instant::now();
+    work();
+    // About two milliseconds a sample, so the clock's grain does not show.
+    let calls = (2_000_000 / once.elapsed().as_nanos().max(1)).clamp(1, 100_000) as u32;
+    let mut samples: Vec<f64> = (0..SAMPLES)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..calls {
+                work();
+            }
+            start.elapsed().as_secs_f64() * 1e6 / f64::from(calls)
+        })
+        .collect();
+    samples.sort_by(f64::total_cmp);
+    samples[SAMPLES / 2]
+}
+
+/// Prints the production lookup's time (`reusable_prefix_index`, unchanged)
+/// against a token trie in front of the same compatibility check. In the "hit"
+/// and "miss" rows the registered prefixes share every token but their last, so
+/// a scan compares each one to its end. In the "nested" rows each one extends
+/// the one before it, as the turns of a conversation do: the scan then
+/// fingerprints every candidate.
+#[test]
+#[ignore = "a timing table, not a check: run it in release mode with --ignored --nocapture"]
+fn prefix_lookup_timing_scan_against_trie() {
+    let mut model = loaded_model();
+    let full = prompt_tokens(&mut model, "abcdefgh");
+    let request = model
+        .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 1, None)
+        .expect("request session opens");
+    let compatibility = model.prefix_compatibility(&request, None);
+    let key = sharing_key(SCOPE, None);
+
+    let sizes = [1_usize, 8, 64]
+        .into_iter()
+        .flat_map(|count| [64_usize, 1_024, 4_096].map(|length| (count, length)));
+    println!("registered | tokens | case | scan us | trie us");
+    for (count, length) in sizes {
+        for nested in [false, true] {
+            // One nested prefix is the "hit" row again.
+            if nested && count == 1 {
+                continue;
+            }
+            let tokens_of = |last: usize| {
+                let mut tokens: Vec<TokenId> = (0..length as u32).collect();
+                if nested {
+                    tokens.truncate(length + 1 + last - count);
+                } else {
+                    tokens[length - 1] = 1_000_000 + last as u32;
+                }
+                tokens
+            };
+            let mut indexed = Vec::new();
+            for index in 0..count {
+                let tokens = tokens_of(index);
+                let fingerprint =
+                    PrefixCacheFingerprint::from_compatibility(&tokens, &compatibility, SCOPE)
+                        .expect("declared");
+                indexed.push(IndexedPrefix {
+                    tokens: tokens.clone(),
+                    fingerprint: fingerprint.clone(),
+                });
+                // Pushed past the registration cap, to measure beyond it.
+                let session = model
+                    .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 1, None)
+                    .expect("entry session opens");
+                model.prefix_store.entries.push(RegisteredPrefix {
+                    key: key.clone(),
+                    scope: SCOPE.into(),
+                    fingerprint,
+                    tokens,
+                    session,
+                });
+            }
+            let trie = TrieIndex::new(indexed);
+            // The hit is the last registration, the scan's furthest.
+            let cases = if nested {
+                vec![("nested", count - 1, Some(count - 1))]
+            } else {
+                vec![("hit", count - 1, Some(count - 1)), ("miss", count, None)]
+            };
+            for (case, last, expected) in cases {
+                let mut prompt = tokens_of(last);
+                prompt.extend([1, 2, 3, 4]);
+                let scan = || model.reusable_prefix_index(&request, &prompt, &key, None, None);
+                let indexed_lookup = || {
+                    trie.longest_prefix(&prompt, &mut LookupCost::default())
+                        .filter(|&index| {
+                            let entry = &model.prefix_store.entries[index];
+                            model.registered_prefix_serves(&request, entry, &prompt, None)
+                        })
+                };
+                assert_eq!(scan(), expected);
+                assert_eq!(indexed_lookup(), expected);
+                let scan_time = median_microseconds(|| {
+                    black_box(scan());
+                });
+                let trie_time = median_microseconds(|| {
+                    black_box(indexed_lookup());
+                });
+                println!("{count} | {length} | {case} | {scan_time:.2} | {trie_time:.2}");
+            }
+            for mut entry in std::mem::take(&mut model.prefix_store.entries) {
+                model
+                    .step_cancel(&mut entry.session)
+                    .expect("entry session cancels");
+            }
+        }
+    }
+
+    // For scale: one prefill of this fixture's few tokens through a tiny model.
+    let mut samples: Vec<f64> = (0..15)
+        .map(|_| {
+            let mut session = model
+                .begin_step_session_in_scope(PromptInput::TokenIds(full.clone()), 1, None)
+                .expect("session opens");
+            let start = Instant::now();
+            black_box(model.step_prefill(&mut session).expect("prefill"));
+            let elapsed = start.elapsed().as_secs_f64() * 1e6;
+            model.step_cancel(&mut session).expect("session cancels");
+            elapsed
+        })
+        .collect();
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "one prefill step of {} tokens, fixture model: {:.2} us",
+        full.len(),
+        samples[samples.len() / 2]
     );
 }

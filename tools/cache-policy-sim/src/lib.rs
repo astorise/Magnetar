@@ -1,5 +1,5 @@
 //! Offline cache-policy simulation for
-//! `openspec/changes/attribute-redacted-inference-costs/` (D01).
+//! `openspec/changes/archive/2026-12-20-attribute-redacted-inference-costs/` (D01).
 //!
 //! The crate has three parts. [`trace`] turns an instrumented access trace
 //! into a redacted one: identities become opaque item indices assigned by

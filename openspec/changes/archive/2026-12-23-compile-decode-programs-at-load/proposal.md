@@ -28,7 +28,7 @@ The `support-qwen38-flash-next` change already names the missing piece: task 1.8
 
 ## What Changes
 
-Scope settled on 2026-12-23 (decision I5 of [`docs/owner-decisions.md`](../../../docs/owner-decisions.md)): what follows is what the Runtime does. The part of the first proposal that is not built is listed under "Not built".
+Scope settled on 2026-12-23 (decision I5 of [`docs/owner-decisions.md`](../../../../docs/owner-decisions.md)): what follows is what the Runtime does. The part of the first proposal that is not built is listed under "Not built".
 
 - **A decode program**, built from two consecutive decode steps of a request that the Runtime ran per node. The Runtime records every Kernel submission and Provider-side copy of both steps, accepts the differences a position explains (an advancing attribute, the resource a state or a history input reads, a KV resource's first dimension, the rows of a table read by row), and replays the second step with those patches. It is the Runtime's: a Component supplies the graph only, never sees the program and receives no handle to it.
 - **Recurrent state under replay.** A replayed step binds the state the protocol says is current and stages what it produced as pending, with the code of the per-node step, so accepting or discarding a token has the same effect. That code now stages the states of a step together or not at all: a copy refused half way used to leave some of them pending, which the retry of the step then read, on both paths.
@@ -57,20 +57,20 @@ None by default. The delta specs name the existing requirements this extends (`c
 Owning layer: Runtime first-native execution (`decode_program.rs`, `kv_state.rs`, `recurrent_state.rs`, `engine/step_replay.rs`, `graph_execution.rs`). Neither the Provider API nor a Provider changes.
 
 Existing contracts to reuse:
-- [`execution-graph`](../../specs/execution-graph/spec.md)
-- [`kernel-execution-plan`](../../specs/kernel-execution-plan/spec.md)
-- [`execution-stream`](../../specs/execution-stream/spec.md)
-- [`kernel-cache`](../../specs/kernel-cache/spec.md)
-- [`memory`](../../specs/memory/spec.md)
-- [`cuda-graph-replay`](../../../providers/cuda/openspec/specs/cuda-graph-replay/spec.md)
+- [`execution-graph`](../../../specs/execution-graph/spec.md)
+- [`kernel-execution-plan`](../../../specs/kernel-execution-plan/spec.md)
+- [`execution-stream`](../../../specs/execution-stream/spec.md)
+- [`kernel-cache`](../../../specs/kernel-cache/spec.md)
+- [`memory`](../../../specs/memory/spec.md)
+- `cuda-graph-replay`: repository `astorise/Magnetar-provider-CUDA`, `openspec/specs/cuda-graph-replay/spec.md`
 
 ## Dependencies
 
-- [`capture-and-replay-cuda-graphs`](../archive/2026-11-25-capture-and-replay-cuda-graphs/proposal.md) (C04, implemented): the capture and replay mechanism this change extends.
-- [`reuse-decode-captures-across-requests`](../archive/2026-11-24-reuse-decode-captures-across-requests/proposal.md): the precedent for recording a decode step once and binding it per request.
-- [`cache-and-optimize-prepared-graphs`](../cache-and-optimize-prepared-graphs/proposal.md) (C02, C03): the graph and plan caches and the fusion passes.
-- [`support-qwen38-flash-next`](../support-qwen38-flash-next/proposal.md): the recurrent state protocol (task 1.8) and the `qwen4_exp` export used as the qualification checkpoint.
-- [`execute-and-cache-moe-experts`](../execute-and-cache-moe-experts/proposal.md): the expert tables and the arena the barrier invocation drives.
+- [`capture-and-replay-cuda-graphs`](../2026-11-25-capture-and-replay-cuda-graphs/proposal.md) (C04, implemented): the capture and replay mechanism this change extends.
+- [`reuse-decode-captures-across-requests`](../2026-11-24-reuse-decode-captures-across-requests/proposal.md): the precedent for recording a decode step once and binding it per request.
+- [`cache-and-optimize-prepared-graphs`](../../cache-and-optimize-prepared-graphs/proposal.md) (C02, C03): the graph and plan caches and the fusion passes.
+- [`support-qwen38-flash-next`](../../support-qwen38-flash-next/proposal.md): the recurrent state protocol (task 1.8) and the `qwen4_exp` export used as the qualification checkpoint.
+- [`execute-and-cache-moe-experts`](../../execute-and-cache-moe-experts/proposal.md): the expert tables and the arena the barrier invocation drives.
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
@@ -87,3 +87,13 @@ Every new path has a disable control and falls back to the per-node step, which 
 - No routing on the Device and no change to which experts a token uses; the host routing round trip stays.
 - No work on expert cache misses (the Strata protocol's 94 ms step against the warm 61 ms): that is the arena's admission and prefetch policy, tracked in `support-qwen38-flash-next`.
 - No claim of delivered performance from this proposal alone: the figures above are the measured baseline, not a result.
+
+## Promotion gate (not built)
+
+Removed from the synced main spec (`openspec/specs/compiled-decode-programs/spec.md`) on 2026-12-23: no code or test enforces it. The "performance conflicts with eligibility" scenario in particular (a faster path that violates trust, affinity, memory admission or Component authority is rejected before dispatch) has no enforcement behind it. It stays here as the intended gate for a later change that would build it, and it is not a requirement of the built behaviour.
+
+> This profile SHALL remain proposed, contract-only or experimental until all covered action gates pass on an appropriate real checkpoint and real target hardware. Runtime SHALL preserve trust, authoritative ResourceAffinity and MemoryManager admission before optimization ranking. Components SHALL NOT select native implementations or receive native handles. New paths SHALL have a disable control and a qualified fallback or explicit Unsupported outcome, and SHALL NOT grant ambient external authority.
+>
+> Scenario (not enforced): Evidence is incomplete. WHEN only a contract, fixture, simulated Device, discovery result or hardware skip is available, THEN the support matrix does not label this profile production-validated or claim a measured end-to-end speedup.
+>
+> Scenario (not enforced): Performance conflicts with eligibility. WHEN a proposed faster path violates trust, affinity, memory admission or Component authority, THEN it is rejected before dispatch regardless of measured speed.

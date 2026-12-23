@@ -36,7 +36,7 @@ Existing contracts to reuse:
 
 - `E01`: [`serve-continuous-batches-with-qos`](../serve-continuous-batches-with-qos/proposal.md).
 - `G05`: [`enforce-local-multigpu-and-expert-placement`](../enforce-local-multigpu-and-expert-placement/proposal.md).
-- `G07`: [`export-and-import-versioned-inference-state`](../export-and-import-versioned-inference-state/proposal.md).
+- `G07`: [`export-and-import-versioned-inference-state`](../archive/2026-12-23-export-and-import-versioned-inference-state/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
