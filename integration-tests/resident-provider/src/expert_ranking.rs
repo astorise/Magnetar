@@ -25,6 +25,8 @@ pub struct PopularityProvider {
 /// The rankings a [`PopularityProvider`] was offered.
 pub struct Offers {
     refuse: bool,
+    /// Panics instead of answering, after keeping the ranking.
+    panic: bool,
     rankings: Mutex<Vec<ExpertRanking>>,
     steps: LoadSteps,
 }
@@ -66,6 +68,9 @@ impl ProviderExpertPopularityApi for Offers {
     fn offer_expert_ranking(&self, ranking: &ExpertRanking) -> Result<(), ProviderExecutionError> {
         self.steps.record(LoadStep::Offer);
         self.rankings.lock().unwrap().push(ranking.clone());
+        if self.panic {
+            panic!("the expert cache is gone");
+        }
         if self.refuse {
             return Err(ProviderExecutionError::new(
                 ProviderExecutionErrorCode::UnsupportedOperation,
@@ -82,8 +87,18 @@ impl ProviderExpertPopularityApi for Offers {
 impl PopularityProvider {
     /// A Provider that refuses a ranking or takes it, and what it is offered.
     pub fn new(refuse: bool) -> (Arc<Self>, Arc<Offers>) {
+        Self::with_answer(refuse, false)
+    }
+
+    /// A Provider whose offer panics, after it keeps the ranking.
+    pub fn panicking() -> (Arc<Self>, Arc<Offers>) {
+        Self::with_answer(false, true)
+    }
+
+    fn with_answer(refuse: bool, panic: bool) -> (Arc<Self>, Arc<Offers>) {
         let offers = Arc::new(Offers {
             refuse,
+            panic,
             rankings: Mutex::new(Vec::new()),
             steps: LoadSteps::default(),
         });
@@ -107,6 +122,7 @@ impl PopularityProvider {
             inner,
             offers: Arc::new(Offers {
                 refuse: false,
+                panic: false,
                 rankings: Mutex::new(Vec::new()),
                 steps: steps.clone(),
             }),

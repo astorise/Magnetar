@@ -2068,6 +2068,20 @@ impl ReferenceCpuExecutor {
     }
 
     #[cfg(test)]
+    /// Test-only: holds `tensor` as the f32 mirror of `id` WITHOUT removing a
+    /// compact store under the same id, so a test can build the duplicate
+    /// ownership that `actual_allocation_bytes` must sum. No production path
+    /// does this: the invariant is "an id is in `compact_stores` or
+    /// `storage`, never both".
+    pub(crate) fn persist_mirror_beside_compact_for_test(
+        &self,
+        id: TensorResourceId,
+        tensor: HostTensor,
+    ) {
+        self.storage.lock().unwrap().insert(id, tensor);
+    }
+
+    #[cfg(test)]
     /// The bytes this executor actually persists for `id`, summed over every
     /// map that can hold it -- a block-codec compact store's codec byte
     /// vector, an f32 mirror tensor's data, and a TurboQuant store's offsets

@@ -1,11 +1,16 @@
 # Tiny Qwen3.5 checkpoint and its `transformers` logits
 
-Used by `src/tests_qwen3_5_logits.rs` (`support-qwen38-flash-next`).
+Used by `src/tests_qwen3_5_logits.rs` (`support-qwen38-flash-next`) and by
+`component_graphs/qwen3_5_tests.rs` in `magnetar-runtime`
+(`serve-expert-popularity-from-components`, task 2.2).
 `hybrid/` holds a Hugging Face bundle (`qwen3_5_text`) and `reference.json`.
-The reference holds the logits that `transformers` 5.23's
-`Qwen3_5ForCausalLM` computes in float32
-(`magnetar.inference-qualification.logit-reference/v1`), greedy, with the
-whole sequence recomputed at every step (no cache).
+The reference holds what `transformers` 5.23's `Qwen3_5ForCausalLM` computes in
+float32 (`magnetar.inference-qualification.logit-reference/v1`), greedy, with the
+whole sequence recomputed at every step (no cache). For each step it stores the
+sampled token, the 32 highest of the 64 logits (not all of them), and a SHA-256
+digest of all 64. The Runtime's tests compare the 32 stored logits of step 0,
+within 1e-3; they do not compare the digest, since the Runtime's float32 differs
+from `transformers` by about 6e-6.
 
 The checkpoint is **random**, with weights scaled so that every mechanism
 changes the logits:
