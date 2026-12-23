@@ -87,3 +87,13 @@ Every new path has a disable control and falls back to the per-node step, which 
 - No routing on the Device and no change to which experts a token uses; the host routing round trip stays.
 - No work on expert cache misses (the Strata protocol's 94 ms step against the warm 61 ms): that is the arena's admission and prefetch policy, tracked in `support-qwen38-flash-next`.
 - No claim of delivered performance from this proposal alone: the figures above are the measured baseline, not a result.
+
+## Promotion gate (not built)
+
+Removed from the synced main spec (`openspec/specs/compiled-decode-programs/spec.md`) on 2026-12-23: no code or test enforces it. The "performance conflicts with eligibility" scenario in particular (a faster path that violates trust, affinity, memory admission or Component authority is rejected before dispatch) has no enforcement behind it. It stays here as the intended gate for a later change that would build it, and it is not a requirement of the built behaviour.
+
+> This profile SHALL remain proposed, contract-only or experimental until all covered action gates pass on an appropriate real checkpoint and real target hardware. Runtime SHALL preserve trust, authoritative ResourceAffinity and MemoryManager admission before optimization ranking. Components SHALL NOT select native implementations or receive native handles. New paths SHALL have a disable control and a qualified fallback or explicit Unsupported outcome, and SHALL NOT grant ambient external authority.
+>
+> Scenario (not enforced): Evidence is incomplete. WHEN only a contract, fixture, simulated Device, discovery result or hardware skip is available, THEN the support matrix does not label this profile production-validated or claim a measured end-to-end speedup.
+>
+> Scenario (not enforced): Performance conflicts with eligibility. WHEN a proposed faster path violates trust, affinity, memory admission or Component authority, THEN it is rejected before dispatch regardless of measured speed.

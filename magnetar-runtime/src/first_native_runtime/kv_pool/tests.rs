@@ -907,6 +907,18 @@ fn pool_budget_honors_a_providers_divergent_stored_bytes_report() {
 /// reachable execution API) leaves the bytes unchanged. The end-to-end
 /// fixture's 2-wide heads cannot store TurboQuant, so this exercises the
 /// accounting directly on a TurboQuant-capable geometry.
+///
+/// Limit of the oracle (review finding #464.3): the expected total is built
+/// from the same `ReplayingExecutor` report the accounting calls (the halved
+/// Provider report), not from an independent ledger. This geometry cannot be
+/// driven through a real dispatch -- the end-to-end fixture's 2-wide heads
+/// cannot store TurboQuant -- so no Memory Manager admission ledger exists
+/// here to compare against. The independent Memory Manager oracle for the
+/// same accounting leg is `pool_budget_honors_a_providers_divergent_stored_bytes_report`
+/// (bf16, through real prefills). This test therefore proves that the pool
+/// set total is the sum of the per-store report, exact head never added
+/// twice; it does not prove that the report equals the physical allocation,
+/// which is task 1.5's open TurboQuant gate.
 #[test]
 fn pool_set_bytes_use_the_provider_report_without_double_counting_the_exact_head() {
     // Two layers of 128-wide K and V rows with 64-wide heads.
