@@ -1,5 +1,8 @@
-## ADDED Requirements
+# compiled-decode-programs Specification
 
+## Purpose
+This specification defines decode programs: the Runtime's replay, on the host, of the Kernel submissions a request's own decode steps made, without the work of dispatching each node again. It says when a program is built from two consecutive steps, that a replayed step gives what the per-node step gives, what ends a program, whose error a failure in a replayed step is, and how programs are turned off and counted. It does not cover a step captured on the Device, state buffers in pairs or preparation at load, which decision I5 of `docs/owner-decisions.md` leaves out. It comes from the change `compile-decode-programs-at-load`, archived on 2026-12-23.
+## Requirements
 ### Requirement: Decode programs built from a request's own steps
 
 The Runtime SHALL build a decode program only from two consecutive decode steps of one request that it ran per node, and only when the Kernel submissions and the Provider-side copies of the two steps differ in nothing but: an integer attribute that advances with the position, the resource a recurrent state input or a copied KV history input reads, the first dimension of a KV resource, and the rows a node reads from a row table for the step's tokens. Any other difference SHALL decline the program for the request, which keeps running per node. A request whose steps a Provider's step capture replays SHALL NOT use a program. A Component SHALL NOT supply, select, inspect or receive a handle to a program.
@@ -63,6 +66,11 @@ An error the Provider or the Memory Manager reports once a replayed step has sta
 - **WHEN** a Kernel submission fails after others of the same replayed step have run
 - **THEN** the step fails with that error, no program is held for the request, and a retry of the same step gives the logits of the per-node step
 
+#### Scenario: The Memory Manager refuses in the middle of a replayed step
+
+- **WHEN** the Memory Manager refuses an allocation of a replayed step, before its first Kernel or after some have run
+- **THEN** the step fails with that error and is not run again behind it, no program is held for the request, and a retry once the memory is back gives the logits of the per-node step
+
 #### Scenario: Recurrent state cannot be staged in full
 
 - **WHEN** the copy of one of the step's recurrent states is refused after others have been copied
@@ -90,3 +98,4 @@ This profile SHALL remain proposed, contract-only or experimental until all cove
 
 - **WHEN** a proposed faster path violates trust, affinity, memory admission or Component authority
 - **THEN** it is rejected before dispatch regardless of measured speed
+
