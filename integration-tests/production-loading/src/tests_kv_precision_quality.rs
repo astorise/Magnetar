@@ -202,13 +202,23 @@ fn verdicts(texts: usize, rows: &[(KvPrecisions, Quality)]) -> Vec<(KvPrecisions
     let reference = &rows[0].1;
     rows.iter()
         .skip(1)
-        .map(|(precision, row)| (*precision, row.verdict(texts, change_percent(row, reference))))
+        .map(|(precision, row)| {
+            (
+                *precision,
+                row.verdict(texts, change_percent(row, reference)),
+            )
+        })
         .collect()
 }
 
 /// `1 default, 0 option, 0 neither` over verdicts (the reference is not one).
 fn verdict_summary(verdicts: &[(KvPrecisions, &'static str)]) -> String {
-    let count = |name: &str| verdicts.iter().filter(|(_, verdict)| *verdict == name).count();
+    let count = |name: &str| {
+        verdicts
+            .iter()
+            .filter(|(_, verdict)| *verdict == name)
+            .count()
+    };
     format!(
         "{} default, {} option, {} neither",
         count("default"),
@@ -641,9 +651,21 @@ fn the_reference_row_is_not_in_the_verdict_count() {
     // Two rows are judged: the reference is not one of them.
     assert_eq!(judged.len(), 2);
     assert_eq!(verdict_summary(&judged), "1 default, 1 option, 0 neither");
-    let report = quality_report("model", "abc", Case { prompt_tokens: 2, texts: 1 }, &rows);
+    let report = quality_report(
+        "model",
+        "abc",
+        Case {
+            prompt_tokens: 2,
+            texts: 1,
+        },
+        &rows,
+    );
     assert!(report.contains("Verdicts, reference excluded: 1 default, 1 option, 0 neither."));
-    assert!(report.lines().any(|line| line.starts_with("| f32") && line.ends_with("| reference |")));
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("| f32") && line.ends_with("| reference |"))
+    );
 }
 
 #[test]
@@ -664,7 +686,10 @@ fn a_declared_default_must_be_allowed_by_a3() {
     // tq4 is declared a default but A3 allows it only as an option.
     let failures = declared_default_failures(&measured, &judged, &[tq4]);
     assert_eq!(failures.len(), 1);
-    assert!(failures[0].contains("A3 allows it as option"), "{failures:?}");
+    assert!(
+        failures[0].contains("A3 allows it as option"),
+        "{failures:?}"
+    );
     // A declared precision the run did not measure is a failure too.
     let failures = declared_default_failures(&measured, &judged, &[parse_precisions("tq3")]);
     assert_eq!(failures.len(), 1);
