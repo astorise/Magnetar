@@ -711,6 +711,415 @@ fn admission_honors_a_providers_divergent_stored_bytes_report() {
     }
 }
 
+/// `quantize-kv-history` 1.6: the pool-set byte accounting is reconciled
+/// with the same `ProviderExecutionApi::kv_store_stored_bytes` report the
+/// dispatch admits each store at. A Provider whose report diverges from
+/// the Runtime formula (the finding #442 fixture, halved) makes the pool
+/// hold -- and budget -- at the overridden reports, not the formula; the
+/// default report leaves the bytes unchanged.
+///
+/// Scope: pool accounting only -- the bytes the pool holds and budgets
+/// against -- not the Provider's physical allocation (open task 1.5).
+#[test]
+fn pool_budget_honors_a_providers_divergent_stored_bytes_report() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let precisions = KvPrecisions::uniform(KvStorePrecision::Bf16);
+    // One divergent-report prefill on a fresh Runtime and engine, the pool
+    // bounded to `pool_bytes` when given. Returns the pool's held bytes,
+    // the set's capacity, whether the request was pooled, and the bytes the
+    // Memory Manager admitted for the pooled set's stores -- the
+    // independent oracle: what the dispatch admitted at the Provider's
+    // report.
+    let run = |pool_bytes: Option<u64>| -> (u64, u64, bool, u64) {
+        let executor = Arc::new(ReplayingExecutor::new());
+        executor
+            .divergent_kv_stored_bytes_report
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let replaying_provider = Arc::new(ReplayingProvider {
+            inner: ReferenceCpuProvider::new(),
+            executor: executor.clone(),
+        });
+        let mut runtime =
+            build_runtime_with_model_execution_engine_and_provider(&fixture, replaying_provider)
+                .unwrap();
+        let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+        let mut engine = new_kv_lifecycle_engine(&fixture);
+        if let Some(bytes) = pool_bytes {
+            engine.kv_pool = KvStorePool::with_max_bytes(bytes);
+        }
+        let cache = ComponentGraphCache::default();
+        cache.set_prefill_buckets(vec![8, 16]);
+        engine.graph_cache = Some(cache);
+        let tokenized = tokenize_prompt_input(
+            &fixture.tokenizer,
+            TokenizationRequest::new(PromptInput::TokenIds(vec![3, 9, 4])),
+            None,
+        )
+        .unwrap();
+        let request = prepare_generation(
+            &runtime,
+            build_generation_request(
+                GenerationRequestId::new("pool-budget").unwrap(),
+                None,
+                GenerationModelReference::ModelInstance(instance.clone()),
+                generation_tokenizer_reference(&fixture),
+                tokenized,
+                3,
+                GenerationParameters::greedy().with_kv_precisions(precisions),
+                StopConditions::default(),
+                StreamingMode::Disabled,
+            ),
+        )
+        .unwrap();
+        let cache = engine.graph_cache.clone().unwrap();
+        let length = cache.prefill_graph_length(request.input_token_ids.len() as u64);
+        let graphs = match cache.get(length) {
+            Some(graphs) => graphs,
+            None => {
+                let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
+                let graphs = Arc::new(cache.prepare(&runtime, graphs, length));
+                cache.insert(length, Arc::clone(&graphs));
+                graphs
+            }
+        };
+        let mut plans = graphs
+            .prepared_plans(&runtime, &instance, length, &provider())
+            .unwrap();
+        let step = engine
+            .execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
+            .expect("the bf16 prefill runs against the divergent report");
+        engine
+            .commit_generation_step(&mut runtime, &request, &[], 1, &step)
+            .unwrap();
+        let spec = engine.kv_pool.current("pool-budget");
+        let (capacity, set) = match spec {
+            Some(spec) => (spec.capacity, spec.pool_set),
+            None => (0, None),
+        };
+        let held = engine.kv_pool.held_bytes();
+        // The Memory Manager bytes admitted for the set's stores, summed
+        // over the fixture's per-layer store geometry as the dispatch reads
+        // it.
+        let mut admitted = 0u64;
+        if let Some(set) = set {
+            let config = &fixture.config;
+            let key_widths = config.kv_row_widths();
+            let value_widths = config.kv_value_row_widths();
+            let head_dimensions = config.kv_head_dimensions();
+            for layer in 0..key_widths.len() {
+                for (role, width, head) in [
+                    (
+                        "k",
+                        key_widths[layer],
+                        head_dimensions[layer].map(|heads| heads.0),
+                    ),
+                    (
+                        "v",
+                        value_widths[layer],
+                        head_dimensions[layer].map(|heads| heads.1),
+                    ),
+                ] {
+                    let (Some(_width), Some(_head)) = (width, head) else {
+                        continue;
+                    };
+                    let store = pooled_kv_store_id(set, layer, role);
+                    let allocation = runtime
+                        .memory()
+                        .tensor_residency(&store)
+                        .and_then(|residency| residency.allocation)
+                        .unwrap_or_else(|| panic!("layer {layer} {role}: the store is admitted"));
+                    admitted = admitted.saturating_add(
+                        runtime
+                            .memory()
+                            .allocations()
+                            .find(|entry| entry.id == allocation)
+                            .expect("the allocation is in the ledger")
+                            .request
+                            .size_bytes,
+                    );
+                }
+            }
+        }
+        (held, capacity, set.is_some(), admitted)
+    };
+    // An unbounded pool: the held bytes are the admitted bytes, not the
+    // Runtime formula's.
+    let (held, capacity, pooled, admitted) = run(None);
+    assert!(pooled, "an unbounded pool pools the bucketed prefill");
+    assert!(capacity > 0, "the pooled set has a capacity");
+    // The Runtime formula accounting of the same set, computed alone.
+    let formula_total = kv_bytes_per_token(&fixture.config, precisions)
+        .saturating_mul(capacity)
+        .saturating_add(kv_exact_head_bytes(&fixture.config, precisions, capacity));
+    assert_ne!(
+        admitted, formula_total,
+        "the fixture's divergent report differs from the Runtime formula (non-vacuous)"
+    );
+    assert_eq!(
+        held, admitted,
+        "the pool holds the bytes the dispatch admitted at the Provider's overridden report, \\
+         not the Runtime formula"
+    );
+    // A pool bounded to exactly the Provider-reported bytes still pools
+    // the set: the pre-fix wiring would have required the larger formula
+    // bytes at this bound and refused the set.
+    let (held_bounded, _, pooled_bounded, _) = run(Some(admitted));
+    assert!(
+        pooled_bounded,
+        "a pool bounded to the Provider-reported bytes pools the set"
+    );
+    assert_eq!(
+        held_bounded, admitted,
+        "the pool budgets at the overridden reports"
+    );
+    // The default report -- the formula; the Reference CPU does not
+    // override it -- leaves the pool-set bytes unchanged.
+    let mut harness = Harness::new(None).unwrap();
+    let request = harness.request_in_precisions("default-report", &[3, 9, 4], 3, Some(precisions));
+    harness
+        .prefill(&request, true)
+        .expect("the bf16 prefill runs on the default report");
+    let spec = harness
+        .engine
+        .kv_pool
+        .current("default-report")
+        .expect("the default-report prefill is pooled");
+    assert_eq!(
+        harness.engine.kv_pool.held_bytes(),
+        kv_bytes_per_token(&harness.fixture.config, spec.precisions)
+            .saturating_mul(spec.capacity)
+            .saturating_add(kv_exact_head_bytes(
+                &harness.fixture.config,
+                spec.precisions,
+                spec.capacity
+            )),
+        "the default report leaves the pool-set bytes at the Runtime formula"
+    );
+}
+
+/// `quantize-kv-history` 1.6, exact-head geometry: the pool-set accounting
+/// asks the Provider's `kv_store_stored_bytes` report for every compact
+/// non-f32 store with a head -- the report already includes the store's
+/// exact head, which is never added twice -- and keeps the Runtime formula
+/// accounting for every other store, so the default report (and no
+/// reachable execution API) leaves the bytes unchanged. The end-to-end
+/// fixture's 2-wide heads cannot store TurboQuant, so this exercises the
+/// accounting directly on a TurboQuant-capable geometry.
+#[test]
+fn pool_set_bytes_use_the_provider_report_without_double_counting_the_exact_head() {
+    // Two layers of 128-wide K and V rows with 64-wide heads.
+    let config = FirstNativeModelConfig::new(
+        first_native_architecture_metadata(64, 2, 2, 2, 64, 128, 32, 512),
+        FirstNativeRopeConfig::standard(64),
+    );
+    assert_eq!(config.kv_row_widths(), vec![Some(128), Some(128)]);
+    assert_eq!(config.kv_value_row_widths(), vec![Some(128), Some(128)]);
+    assert_eq!(
+        config.kv_head_dimensions(),
+        vec![Some((64, 64)), Some((64, 64))]
+    );
+    let capacity = 256;
+    let precisions = KvPrecisions::uniform(KvStorePrecision::Tq4);
+    assert_eq!(precisions.exact_rows, DEFAULT_KV_EXACT_ROWS);
+    // The Runtime formula accounting of the set, computed alone.
+    let formula_total = kv_bytes_per_token(&config, precisions)
+        .saturating_mul(capacity)
+        .saturating_add(kv_exact_head_bytes(&config, precisions, capacity));
+    // The overridden report of each of the four stores, asked through the
+    // same trait object the pool accounting asks: the finding #442 fixture
+    // halves the Provider's report, exact head included.
+    let executor = ReplayingExecutor::new();
+    executor
+        .divergent_kv_stored_bytes_report
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut reported_total = 0u64;
+    for _store in 0..4 {
+        let reported = executor
+            .kv_store_stored_bytes(
+                KvStorePrecision::Tq4,
+                capacity,
+                128,
+                64,
+                precisions.exact_rows,
+            )
+            .expect("tq4 stores 64-wide heads");
+        // The report already carries the exact head: the halved codes
+        // alone are smaller.
+        assert!(
+            reported
+                > KvStorePrecision::Tq4
+                    .stored_bytes(capacity, 128, 64)
+                    .expect("tq4 stores 64-wide heads")
+                    / 2,
+            "the overridden report includes the exact-head bytes"
+        );
+        reported_total = reported_total.saturating_add(reported);
+    }
+    let accounted = kv_set_bytes_with_provider_report(
+        &config,
+        capacity,
+        precisions,
+        Some(&executor as &dyn ProviderExecutionApi),
+    );
+    assert_eq!(
+        accounted, reported_total,
+        "every compact store is accounted at the Provider's report, the exact head never \\
+         added twice"
+    );
+    assert_ne!(
+        accounted, formula_total,
+        "the divergent report changes the pool-set bytes (non-vacuous)"
+    );
+    // The default report -- the formula -- and no reachable execution API
+    // both leave the bytes at the Runtime formula accounting.
+    let default_executor = ReplayingExecutor::new();
+    assert_eq!(
+        kv_set_bytes_with_provider_report(
+            &config,
+            capacity,
+            precisions,
+            Some(&default_executor as &dyn ProviderExecutionApi)
+        ),
+        formula_total,
+        "the default report leaves the pool-set bytes unchanged"
+    );
+    assert_eq!(
+        kv_set_bytes_with_provider_report(&config, capacity, precisions, None),
+        formula_total,
+        "without an execution API the formula accounting is used"
+    );
+}
+
+/// `quantize-kv-history` 1.6, default-byte equivalence on every geometry:
+/// with no execution API and with the default report (the formula), the
+/// reconciled accounting equals the old `kv_bytes_per_token * capacity +
+/// kv_exact_head_bytes` total -- on standard layers, on layers that keep
+/// no K/V of their own (missing widths), and on layers without head
+/// dimensions (missing heads), whose exact-head bytes `kv_exact_head_bytes`
+/// counts without them. A divergent report moves only the stores that have
+/// heads; a headless layer keeps its formula accounting.
+#[test]
+fn pool_set_bytes_match_the_formula_on_every_geometry_with_the_default_report() {
+    let capacity = 256;
+    let layer = |kv_source_layer: Option<u32>, num_key_value_heads: u32| crate::LayerSpec {
+        sliding_window: None,
+        head_dim: 64,
+        num_key_value_heads,
+        rope_theta: 10_000.0,
+        partial_rotary_factor: None,
+        value_from_key: false,
+        kv_source_layer,
+        intermediate_size: 128,
+    };
+    let standard = FirstNativeModelConfig::new(
+        first_native_architecture_metadata(64, 2, 2, 2, 64, 128, 32, 512),
+        FirstNativeRopeConfig::standard(64),
+    );
+    // A layer that attends over an earlier layer's K/V keeps no rows of
+    // its own: missing K/V widths.
+    let mut missing_widths = standard.clone();
+    missing_widths.layer_layout = Some(vec![layer(None, 2), layer(Some(0), 2)]);
+    assert_eq!(
+        missing_widths.kv_row_widths(),
+        vec![Some(128), None],
+        "the look-back layer keeps no rows of its own"
+    );
+    // A layout longer than the layer count leaves the trailing layers
+    // without head dimensions: `kv_head_dimensions` stops at the layer
+    // count while the row widths do not -- missing heads with widths.
+    let mut missing_heads = standard.clone();
+    missing_heads.layer_layout = Some(vec![layer(None, 2), layer(None, 2), layer(None, 2)]);
+    assert_eq!(missing_heads.kv_row_widths(), vec![Some(128); 3]);
+    assert_eq!(
+        missing_heads.kv_head_dimensions(),
+        vec![Some((64, 64)); 2],
+        "the trailing layer has widths but no head dimensions"
+    );
+    // A layer whose head count is zero has a `None` head entry beside its
+    // (zero) widths.
+    let mut zero_heads = standard.clone();
+    zero_heads.layer_layout = Some(vec![layer(None, 2), layer(None, 0)]);
+    assert_eq!(
+        zero_heads.kv_head_dimensions(),
+        vec![Some((64, 64)), None],
+        "a zero-head layer has no head dimensions"
+    );
+    let geometries = [
+        ("standard", standard),
+        ("missing widths", missing_widths),
+        ("missing heads", missing_heads.clone()),
+        ("zero heads", zero_heads),
+    ];
+    let precisions_battery = [
+        ("f32", KvPrecisions::default()),
+        ("bf16", KvPrecisions::uniform(KvStorePrecision::Bf16)),
+        ("q8_0", KvPrecisions::uniform(KvStorePrecision::Q8_0)),
+        ("tq4+exact", KvPrecisions::uniform(KvStorePrecision::Tq4)),
+    ];
+    // The default report -- the trait-default formula, which the flag-off
+    // fixture answers -- and no execution API both leave the bytes at the
+    // old formula total on every geometry and precision.
+    let default_executor = ReplayingExecutor::new();
+    for (geometry, config) in &geometries {
+        for (name, precisions) in &precisions_battery {
+            let formula_total = kv_bytes_per_token(config, *precisions)
+                .saturating_mul(capacity)
+                .saturating_add(kv_exact_head_bytes(config, *precisions, capacity));
+            assert_eq!(
+                kv_set_bytes_with_provider_report(config, capacity, *precisions, None),
+                formula_total,
+                "{geometry} {name}: no execution API keeps the formula accounting"
+            );
+            assert_eq!(
+                kv_set_bytes_with_provider_report(
+                    config,
+                    capacity,
+                    *precisions,
+                    Some(&default_executor as &dyn ProviderExecutionApi)
+                ),
+                formula_total,
+                "{geometry} {name}: the default report keeps the formula accounting"
+            );
+        }
+    }
+    // A divergent report on the missing-heads geometry: the four stores
+    // with heads take the halved report; the headless trailing layer keeps
+    // its formula accounting. Its K store has widths but no head
+    // dimensions -- no rows, the exact head as f32, which
+    // `kv_exact_head_bytes` counts without them -- and its V width is
+    // zeroed like an index store's (beyond the decoder layer count).
+    assert_eq!(
+        missing_heads.kv_value_row_widths(),
+        vec![Some(128), Some(128), Some(0)],
+        "the trailing layer's V width is zeroed beyond the decoder layers"
+    );
+    let executor = ReplayingExecutor::new();
+    executor
+        .divergent_kv_stored_bytes_report
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let tq4 = KvPrecisions::uniform(KvStorePrecision::Tq4);
+    let halved = executor
+        .kv_store_stored_bytes(KvStorePrecision::Tq4, capacity, 128, 64, tq4.exact_rows)
+        .expect("tq4 stores 64-wide heads");
+    let headless_k_store = tq4
+        .exact_rows
+        .min(capacity)
+        .saturating_mul(128)
+        .saturating_mul(4);
+    let expected = (4 * halved).saturating_add(headless_k_store);
+    assert_eq!(
+        kv_set_bytes_with_provider_report(
+            &missing_heads,
+            capacity,
+            tq4,
+            Some(&executor as &dyn ProviderExecutionApi)
+        ),
+        expected,
+        "only the stores with heads move to the divergent report; the headless layer keeps \\
+         its formula exact-head bytes"
+    );
+}
+
 /// A set serves only requests whose stores use the precisions it was
 /// created in (`turboquant-kv-history`), and reports them.
 #[test]
