@@ -1,12 +1,14 @@
-//! What two bfloat16 terms of each operand give, instead of three, on a long
-//! prompt's matmuls against packed weights
-//! (`magnetar_provider_cuda::kernels::set_packed_prefill_two_terms`), run by
+//! What two bfloat16 terms of each operand, and int8 products, give instead of
+//! three terms on a long prompt's matmuls against packed weights
+//! (`magnetar_provider_cuda::kernels::set_packed_prefill_two_terms` and
+//! `set_packed_prefill_int8`), run by
 //! `.github/workflows/turboquant-kv-gains.yml` with its `packed_terms` input.
 //!
 //! One real GGUF checkpoint is loaded once on one GPU. For each context
-//! length, both settings are warmed, then measured in turn three times: TTFT,
+//! length, the settings are warmed, then measured in turn three times: TTFT,
 //! the greedy tokens, and the first step's logits against the three-term
-//! ones. With `MAGNETAR_CUDA_NODE_EVENTS=1` the same prompts run once per
+//! ones. Then one longer context (`MAGNETAR_PACKED_TERMS_LONG`) runs once with
+//! each, for which of them has the memory for it. With `MAGNETAR_CUDA_NODE_EVENTS=1` the same prompts run once per
 //! setting for the Device time of each Kernel instead, and nothing else is
 //! reported: the events add to the times.
 //!
@@ -15,7 +17,7 @@
 
 use crate::tests_turboquant_kv_gains::{PARAGRAPH, env_or};
 use magnetar_loader_gguf::GgufIngestor;
-use magnetar_provider_cuda::kernels::set_packed_prefill_two_terms;
+use magnetar_provider_cuda::kernels::{set_packed_prefill_int8, set_packed_prefill_two_terms};
 use magnetar_runtime::model::ModelTrustStore;
 use magnetar_runtime::production_model_ingestion::{
     ProductionModelArtifactIngestor, ProductionModelSource,
@@ -36,8 +38,29 @@ struct Run {
     first_logits: Vec<f32>,
 }
 
-fn setting(two_terms: bool) -> &'static str {
-    if two_terms { "two" } else { "three" }
+#[derive(Clone, Copy)]
+enum Setting {
+    ThreeTerms,
+    TwoTerms,
+    Int8,
+}
+
+impl Setting {
+    /// The first is what the others are compared with.
+    const ALL: [Self; 3] = [Self::ThreeTerms, Self::TwoTerms, Self::Int8];
+
+    fn apply(self) {
+        set_packed_prefill_two_terms(Some(!matches!(self, Self::ThreeTerms)));
+        set_packed_prefill_int8(Some(matches!(self, Self::Int8)));
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ThreeTerms => "three terms",
+            Self::TwoTerms => "two terms",
+            Self::Int8 => "int8",
+        }
+    }
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -53,6 +76,15 @@ fn top(logits: &[f32]) -> (usize, f32) {
 }
 
 fn generate(model: &mut ProductionLoadedModel, prompt: &[u32], new_tokens: usize) -> Run {
+    try_generate(model, prompt, new_tokens)
+        .unwrap_or_else(|error| panic!("{} prompt tokens generate: {error}", prompt.len()))
+}
+
+fn try_generate(
+    model: &mut ProductionLoadedModel,
+    prompt: &[u32],
+    new_tokens: usize,
+) -> Result<Run, String> {
     let mut first_logits: Vec<f32> = Vec::new();
     let mut ttft_ms = 0.0;
     let started = Instant::now();
@@ -80,12 +112,12 @@ fn generate(model: &mut ProductionLoadedModel, prompt: &[u32], new_tokens: usize
                 }
             },
         )
-        .unwrap_or_else(|error| panic!("{} prompt tokens generate: {error}", prompt.len()));
-    Run {
+        .map_err(|error| error.to_string())?;
+    Ok(Run {
         ttft_ms,
         tokens: outcome.result.output.generated_token_ids,
         first_logits,
-    }
+    })
 }
 
 #[test]
@@ -110,6 +142,9 @@ fn packed_prefill_terms_on_cuda() {
         .split(',')
         .map(|value| value.trim().parse().expect("a context length"))
         .collect();
+    let long: usize = env_or("MAGNETAR_PACKED_TERMS_LONG", "22528")
+        .parse()
+        .expect("a context length");
     let new_tokens: usize = env_or("MAGNETAR_KV_GAINS_NEW_TOKENS", "64")
         .parse()
         .expect("a token count");
@@ -165,30 +200,33 @@ fn packed_prefill_terms_on_cuda() {
     .expect("the checkpoint loads");
 
     let mut report = String::new();
-    let mut differs = false;
-    for context in contexts {
-        let prompt: Vec<u32> = opening
+    let mut same = Vec::new();
+    let prompt_of = |context: usize| -> Vec<u32> {
+        opening
             .iter()
             .chain(body.iter().cycle())
             .take(context)
             .copied()
-            .collect();
-        for two_terms in [false, true] {
-            set_packed_prefill_two_terms(Some(two_terms));
+            .collect()
+    };
+    for context in contexts {
+        let prompt = prompt_of(context);
+        for setting in Setting::ALL {
+            setting.apply();
             generate(&mut model, &prompt, 2);
         }
         if profile {
             let executor = cuda.executor().expect("an available Device has one");
-            for two_terms in [false, true] {
-                set_packed_prefill_two_terms(Some(two_terms));
+            for setting in Setting::ALL {
+                setting.apply();
                 executor.reset_kernel_timings();
                 // One token: the prefill alone.
                 let run = generate(&mut model, &prompt, 1);
                 let _ = writeln!(
                     report,
-                    "### {label}, {context} tokens, {} terms, by Kernel\n\nTTFT with the events: \
+                    "### {label}, {context} tokens, {}, by Kernel\n\nTTFT with the events: \
                      {:.0} ms.\n\n| Kernel | Dispatches | Seconds |\n|---|---|---|",
-                    setting(two_terms),
+                    setting.name(),
                     run.ttft_ms
                 );
                 for (name, count, seconds) in executor.kernel_timings().iter().take(24) {
@@ -198,57 +236,82 @@ fn packed_prefill_terms_on_cuda() {
             }
             continue;
         }
-        let mut runs: [Vec<Run>; 2] = [Vec::new(), Vec::new()];
+        let mut runs: [Vec<Run>; 3] = Default::default();
         for _ in 0..ROUNDS {
-            for two_terms in [false, true] {
-                set_packed_prefill_two_terms(Some(two_terms));
+            for (setting, runs) in Setting::ALL.into_iter().zip(&mut runs) {
+                setting.apply();
                 let run = generate(&mut model, &prompt, new_tokens);
                 eprintln!(
-                    "[packed terms] {context} tokens, {} terms: TTFT {:.1} ms",
-                    setting(two_terms),
+                    "[packed terms] {context} tokens, {}: TTFT {:.1} ms",
+                    setting.name(),
                     run.ttft_ms
                 );
-                runs[usize::from(two_terms)].push(run);
+                runs.push(run);
             }
         }
-        let [three, two] = &runs;
-        let difference = three[0]
-            .first_logits
-            .iter()
-            .zip(&two[0].first_logits)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        differs |= difference > 0.0;
-        let agreeing = three[0]
-            .tokens
-            .iter()
-            .zip(&two[0].tokens)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let ((first, margin), (other, _)) =
-            (top(&three[0].first_logits), top(&two[0].first_logits));
         let ttft = |runs: &[Run]| median(runs.iter().map(|run| run.ttft_ms).collect());
-        let (slow, fast) = (ttft(three), ttft(two));
+        let base = &runs[0];
+        let (first, margin) = top(&base[0].first_logits);
         let _ = writeln!(
             report,
-            "### {label}, {context} tokens\n\n\
-             - TTFT, medians of {ROUNDS}: {slow:.1} ms with three terms, {fast:.1} ms with two \
-             ({:.2} times faster)\n\
-             - leading tokens that agree: {agreeing} of {}\n\
-             - first step: largest logit difference {difference:.3e}; the top token is {first} \
-             with three terms, {margin:.3} above the next, and {other} with two\n",
-            slow / fast,
-            three[0].tokens.len()
+            "### {label}, {context} tokens\n\nMedians of {ROUNDS}. With three terms the first \
+             token is {first}, {margin:.3} above the next.\n\n\
+             | Setting | TTFT | Faster | Leading tokens that agree | First token | Largest logit \
+             difference | RMS |\n|---|---|---|---|---|---|---|"
         );
+        for (setting, runs) in Setting::ALL.into_iter().zip(&runs) {
+            let differences = base[0]
+                .first_logits
+                .iter()
+                .zip(&runs[0].first_logits)
+                .map(|(a, b)| (a - b).abs());
+            let largest = differences.clone().fold(0.0_f32, f32::max);
+            let squares: f64 = differences.map(|d| f64::from(d).powi(2)).sum();
+            let rms = (squares / base[0].first_logits.len() as f64).sqrt();
+            if largest == 0.0 && !matches!(setting, Setting::ThreeTerms) {
+                same.push(setting.name());
+            }
+            let agreeing = base[0]
+                .tokens
+                .iter()
+                .zip(&runs[0].tokens)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let _ = writeln!(
+                report,
+                "| {} | {:.1} ms | {:.2} times | {agreeing} of {} | {} | {largest:.3e} | {rms:.3e} |",
+                setting.name(),
+                ttft(runs),
+                ttft(base) / ttft(runs),
+                base[0].tokens.len(),
+                top(&runs[0].first_logits).0
+            );
+        }
+        report.push('\n');
+    }
+    if !profile && long > 0 {
+        let prompt = prompt_of(long);
+        let _ = writeln!(report, "### {label}, {long} tokens, once each\n");
+        // The smallest scratch first: what a setting allocates stays with the Device's pool.
+        for setting in Setting::ALL.into_iter().rev() {
+            setting.apply();
+            let line = match try_generate(&mut model, &prompt, 2) {
+                Ok(run) => format!("TTFT {:.1} s", run.ttft_ms / 1_000.0),
+                Err(error) => format!("fails: {error}"),
+            };
+            eprintln!("[packed terms] {long} tokens, {}: {line}", setting.name());
+            let _ = writeln!(report, "- {}: {line}", setting.name());
+        }
     }
     set_packed_prefill_two_terms(None);
+    set_packed_prefill_int8(None);
     let _ = model.unload();
     eprintln!("{report}");
     if let Some(path) = std::env::var_os("MAGNETAR_KV_GAINS_REPORT") {
         std::fs::write(path, &report).expect("the report writes");
     }
     assert!(
-        profile || differs,
-        "both settings give the same logits: the setting did not reach the Kernels"
+        same.is_empty(),
+        "{same:?} give the three terms' logits: the setting did not reach the Kernels"
     );
 }
