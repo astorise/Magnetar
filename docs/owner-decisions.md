@@ -322,7 +322,9 @@ part. Wall-clock TTFT/TPOT targets are not set here: they need a measured campai
 (task 6.4) and stay a qualification criterion, not a number. The default profile is
 `interactive`, so existing behaviour does not change.
 
-**I5 Scope of compiled decode programs (2026-12-23; replaces F4, keeps F5).**
+**I5 Scope of compiled decode programs (2026-12-23; replaces F4, keeps F5).** Taken by the
+engineering assistant under the delegation at the top of this file; the owner has not
+ratified it separately, and it is reversible like the others.
 `compile-decode-programs-at-load` keeps the host replay of a request's own steps and closes
 without captured segments, paired state buffers or preparation at load. Reason: the host
 replay left the Runtime 2.9 to 4.1 ms of a replayed `qwen4_exp` step (nine configurations of
@@ -331,7 +333,9 @@ gain less than the 10 % of A3, and the step is bound by the Device and the misse
 The one measured mechanism that keeps the host out of a layer (the routed decode mode) lost
 3 ms on two GPUs. Reopen when a profile shows more than 10 % of a step in the Runtime's
 replay or the Provider's launches that the Device does not hide. New fusion passes stay with
-`qualify-fusion-and-optimized-attention`.
+`qualify-fusion-and-optimized-attention`. The tasks it takes out of the change stay unticked,
+marked as descoped, and so does task 1.8 of `support-qwen38-flash-next` (paired state
+buffers), which nothing delivers.
 
 ## What this unblocks
 

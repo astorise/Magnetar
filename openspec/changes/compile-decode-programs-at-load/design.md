@@ -2,6 +2,15 @@
 
 The host replay is built, on by default and measured; the captured segments, the load-time preparation and the new fusion passes are not built and leave this change (decision I5). The sections below keep the reasoning; the ones that describe what is not built say so in their title.
 
+**What the delivered contract gives up.** The first delta spec was written for captured segments. Two of its requirements do not carry over to the host replay, and leave on purpose:
+
+- *"Replay SHALL NOT allocate a resource per step."* A captured graph has the addresses of its buffers in it, so its state needs a fixed pair of buffers. A host replay hands the Provider a new invocation each time, and it does allocate at every step, through the Memory Manager, what the per-node step allocates: a copy of each recurrent state (`copy_tensor_admitted`), the workspaces (`allocate_workspace`), and the outputs whose size follows the position (`admit_kernel_output`). Their cost is inside the 2.9 to 4.1 ms of the table above. Removing them is the work of a captured replay (task 3.1), not of this one.
+- *"Memory admission refuses the program."* A program holds no memory of its own, on the Device or in the arena: there is no budget to check before it is built and nothing to refuse. The admissions of a replayed step are the per-node step's, and a refusal is the step's error ("Invalidation and fallback").
+
+One key of the first design is not compared: the Provider. A program belongs to one request, and the KV cache, the state and the weights that request reads are in the storage of one Provider, so another one cannot take the request over. A change in the Provider's status, features or advertisements moves the Kernel Registry's revision, which is compared. The graph's fingerprint is not compared either: the program comes from two steps of the request's own decode graph.
+
+The *discarded attempt* stays required, and is tested on models with recurrent state (task 3.4).
+
 **What a program gives.** The warm decode step of the real `qwen4_exp` export (the second warm pass, 8 tokens, tokens equal to the per-node step's), from the reports of the last three runs of `qwen4exp-cuda.yml` that kept one:
 
 | run | configuration | with programs | per node | Runtime's own time in a replayed step |
@@ -70,7 +79,7 @@ What the run does not say: the 5.7 ms in no leaf. The ledger has no leaf for the
 
 ## Goals / Non-Goals
 
-Goals: make the decode step of a Model Instance whose Component describes recurrent state and expert routing replayable, prepare as much of it as possible while the weights load, and keep every result equal to the per-node step. Reuse the capture and replay contracts, the plan caches and the fusion pass mechanism. Evidence decides what stays: a pass or a program that does not shorten the measured step is dropped.
+Goals: make the decode step of a Model Instance whose Component describes recurrent state and expert routing replayable, and keep every result equal to the per-node step. (Preparing it while the weights load was a goal too; it leaves with I5.) Reuse the capture and replay contracts, the plan caches and the fusion pass mechanism. Evidence decides what stays: a pass or a program that does not shorten the measured step is dropped.
 
 Non-goals: see `proposal.md`. In particular there is no compilation of the Component's WebAssembly, no WIT change, no routing on the Device and no work on expert cache misses.
 
@@ -80,7 +89,7 @@ Non-goals: see `proposal.md`. In particular there is no compilation of the Compo
 
 A Component describes a graph through `graph-builder`: operators, attributes, edges, weight and KV references. It supplies no executable and, by C04, never selects or receives a native implementation. Wasmtime compiles the Component itself, and it runs once for each graph it builds.
 
-What this change compiles is the graph the Runtime validated: a **decode program**. The Runtime owns it, keys it like a prepared plan (graph fingerprint, instance, mutation version, Provider, Kernel Registry revision) and hands the Provider the parts the Provider executes. A Component cannot request, inspect or influence a program beyond the graph it already builds.
+What this change compiles is the graph the Runtime validated: a **decode program**. The Runtime owns it, binds it to the instance's mutation version and the Kernel Registry's revision, and submits its Kernels to the Provider. A Component cannot request, inspect or influence a program beyond the graph it already builds.
 
 ### Three stages (not built)
 
@@ -108,15 +117,15 @@ While recording, the Provider ends the capture before a barrier, lets the barrie
 
 Today a step reads the pending state of the current attempt, else the committed one, else zeros, and copies its output under an attempt-unique resource (`RECURRENT_STATE_GENERATION`); accepting the token commits the pending values with the KV layers, and discarding the attempt releases them.
 
-A replay cannot allocate a resource per step, so each state edge gets a **pair of buffers**: a step reads the one the protocol says is current and writes the other, and the Runtime swaps their roles when the token is accepted. A discarded attempt leaves the committed buffer untouched because the step never wrote to it. The program holds two executables per segment that touches state (reading A and writing B, and the reverse), or one executable whose state addresses come from a Device-side selector; which one is cheaper in capture memory is measured in task 3.2. This is task 1.8 of `support-qwen38-flash-next`, and that task is checked off when tasks 3.x land.
+A replay cannot allocate a resource per step, so each state edge gets a **pair of buffers**: a step reads the one the protocol says is current and writes the other, and the Runtime swaps their roles when the token is accepted. A discarded attempt leaves the committed buffer untouched because the step never wrote to it. The program holds two executables per segment that touches state (reading A and writing B, and the reverse), or one executable whose state addresses come from a Device-side selector; which one is cheaper in capture memory is measured in task 3.2. This is task 1.8 of `support-qwen38-flash-next`, which stays open: nothing here has the paired buffers it asks for.
 
 ### Invalidation and fallback
 
-Everything a replay needs is checked before its first Kernel runs, because a step that stops half way would have to run again: the Model Instance's mutation version and the Kernel Registry's revision are the ones the program was built under, each state and history it reads is present, each row table it gathers from is still read by row, and each Kernel is active. When a check fails the step runs per node, is observed, and a new program is built from the steps after it. `MAGNETAR_STEP_CAPTURE_TRACE=1` names the reason.
+Everything a replay needs is checked before its first Kernel runs, because a step that stops half way would have to run again: the Model Instance's mutation version and the Kernel Registry's revision are the ones the program was built under, each state and history it reads is present, and each row table it gathers from is still read by row. A Kernel stops being active only under a new revision of the registry, so a program never names a revoked one. When a check fails the step runs per node, is observed, and a new program is built from the steps after it. `MAGNETAR_STEP_CAPTURE_TRACE=1` names the reason.
 
-Once the first Kernel has run, an error is the step's error. The program submits the Kernels of the per-node step with the same admissions, so the per-node step would meet the same refusal; running it again would hide a failure or repeat a cancelled step. The program is dropped with the error. A retry is correct because the pending state is staged last, after every Kernel has succeeded and the outputs are read, as on the per-node path; every output is replaced, and KV rows land beyond the committed ones.
+Once the first Kernel has run, an error is the step's error. The program submits the Kernels of the per-node step with the same admissions, so the per-node step would meet the same refusal; running it again would hide a failure or repeat a cancelled step. The program is dropped with the error. A retry is correct because the pending state is staged last, after every Kernel has succeeded and the outputs are read, as on the per-node path, and is staged whole or not at all; every output is replaced, and KV rows land beyond the committed ones.
 
-A program lives as long as its request. The step takes it out of the engine's map while it runs and holds the Runtime exclusively, so a program is never released under a replay in flight.
+A program lives as long as its request. The step takes it out of the engine's map while it runs and borrows the Runtime exclusively, and every path that releases a program needs that borrow, so a program is not released under a replay in flight. This holds by construction; no test proves it.
 
 A disable control turns programs off for a Model Instance (`MAGNETAR_DECODE_PROGRAM=0`, and `ProductionLoadedModel::set_decode_program(false)` beside the existing `set_graph_fusion`) and drops the ones held. With it off, the step is the per-node step this change is measured against.
 
@@ -128,16 +137,23 @@ New passes use the existing mechanism (a node whose single output feeds one cons
 
 The qualification checkpoint is the real `qwen4_exp` export. A change is accepted when, on the same prompts and the same runner:
 
-- replayed and per-node steps give the same tokens, with logits equal within the tolerance the per-node step has across thread counts and runs (the replay executes the same Kernels in the same order, so bit equality is the expectation and a difference is investigated, not accepted);
+- replayed and per-node steps give the same tokens on the real export, and the same logits and recurrent state bit for bit on the tiny checkpoints (the replay executes the same Kernels in the same order);
 - the warm median step falls, over at least five runs after a warm-up, with the Device-event timeline showing the gaps removed and not moved;
 - the Strata protocol's decode and first-token figures do not get worse;
-- cancellation, a discarded attempt, an arena eviction between two steps and a second request on the same store set behave as on the per-node path.
+- cancellation, a discarded attempt, an arena eviction between two steps and a second request behave as on the per-node path.
 
 ## Risks / Trade-offs
 
-- **The 28 µs a node is attributed (task 1.1), and it is not one cause.** Run 47277808375 puts 33.1 ms a step in the Runtime's per-node work and 27.3 ms in the Provider's launches, 53 % and 44 % of a 62.1 ms step. A change that shortens only the Runtime's walk (caching the validated dispatch of each node, or replaying the Provider's recorded submissions from the host) leaves the 27.3 ms of launches in place, against the Device's 37 ms, so that the barriers' round trips and the variation of a launch decide which of the two bounds the step; a replay of the captured segments removes both, and is the one this change keeps. The order of the phases is unchanged: the barrier first (section 2), the state next (section 3), the load-time preparation and the fusion after.
+Of the host replay:
+
+- **Two per-node steps a request.** A program serves the request it was built from, so each request pays two steps before it replays, about 40 ms on the real export.
+- **A step that fails is not run again.** An error after the first Kernel is the step's, including a Kernel that is found inactive then, which only a change of the registry during the step could cause and the exclusive borrow of the Runtime excludes.
+
+Of the captured replay (not built), kept for the change that would reopen it:
+
+- **The 28 µs a node is attributed (task 1.1), and it is not one cause.** Run 47277808375 puts 33.1 ms a step in the Runtime's per-node work and 27.3 ms in the Provider's launches, 53 % and 44 % of a 62.1 ms step. A change that shortens only the Runtime's walk (caching the validated dispatch of each node, or replaying the Provider's recorded submissions from the host) leaves the 27.3 ms of launches in place, against the Device's 37 ms, so that the barriers' round trips and the variation of a launch decide which of the two bounds the step; a replay of the captured segments would remove both. The host replay delivered here is the first kind.
 - **The gain is bounded by the barriers.** Each of the 48 routing round trips still drains the stream and refills it. A program removes the node-by-node walk between them, not the round trips themselves; a step cannot go below what 48 round trips and the experts' own time cost.
-- **Capture memory and instantiation.** 49 segments and two executables for state-touching ones hold more graph memory than one captured step. The Device has about 2.4 GiB free after the arena in the warm pass; the budget is checked through the Memory Manager before a program is admitted.
+- **Capture memory and instantiation.** 49 segments and two executables for state-touching ones hold more graph memory than one captured step. The Device has about 2.4 GiB free after the arena in the warm pass; that budget would have to be checked through the Memory Manager before such a program is admitted.
 - **Expert arena addresses.** Barriers run live, so no segment holds an expert address. A later increment that captures a barrier's launches has to treat the arena's slot assignment as part of the program's fingerprint.
 - **Equality with the per-node step.** A fused node may sum in another order. The tolerance is the one this model already shows between thread counts, and an unexplained difference blocks the pass.
 - **The first request still records.** A program prepared at load shortens later steps, not the first one's capture. If the prepare stage cannot move the capture itself (open question 1), the first step of a store set costs one per-node step plus the instantiation.
@@ -159,7 +175,7 @@ The Runtime spends 33 ms of a 62 ms warm step (823 nodes) outside the Provider: 
 
 A **host replay** builds the program from two consecutive per-node steps. The Runtime records every Kernel submission and every Provider-side copy of a step (`decode_program.rs`), then diffs the two records one event at a time. A difference is accepted only when it is one of the four above; each is turned into a patch (an attribute advancing from its value, a state or history input bound to the resource the step at hand reads, a first dimension advancing from its value, a row-table input gathered for the step's tokens). Anything else (another Kernel, another attribute, a host-written resource, a bounded history, a shape that changed some other way, a result the Kernels do not write) declines the program for the request, which keeps running per node. A later step replays the second record with the patches applied, submits and completes each Kernel through the same Provider calls, and stages the recurrent state as the per-node step does.
 
-Measured on the real `IQ2_XS` export on the CUDA Provider of the GPU runner (run 47291658105, `qwen4exp-cuda.yml` on this change's branch; the prompt "The capital of France is", 16 tokens, the second warm pass, then the same prompt with `set_decode_program(false)`): the three passes built 3 programs and replayed 39 steps, none declined or invalidated, and the tokens equal the per-node step's.
+Measured on the real `IQ2_XS` export on the CUDA Provider of the GPU runner (run 47291658105, `qwen4exp-cuda.yml` on the branch `claude/decode-program-host-replay`, merged since; the prompt "The capital of France is", 16 tokens, the second warm pass, then the same prompt with `set_decode_program(false)`): the three passes built 3 programs and replayed 39 steps, none declined or invalidated, and the tokens equal the per-node step's.
 
 | configuration | with programs | per node |
 | --- | ---: | ---: |
@@ -170,7 +186,7 @@ Measured on the real `IQ2_XS` export on the CUDA Provider of the GPU runner (run
 
 The step falls by the Runtime's own cost (19 to 23 ms of the 33 ms the host profile measured) while the experts are on the Device. Once their reads from the files dominate (3 GiB of cache, and the Strata protocol's short question: 81 ms on one GPU, 60 ms on two), the step is bound by the storage and a program saves only what the Runtime cost. Strata's 23.3 tokens/s is therefore matched on a warm step whose experts are cached, not on the protocol's decode, whose misses are a non-goal of this change.
 
-The per-node step stays the reference: a program only ever repeats what the per-node step did, the logits and tokens must be those of the per-node step, and `MAGNETAR_DECODE_PROGRAM=0` or `set_decode_program(false)` turns programs off. A request that cannot be replayed by a step capture (its history is kept by copy, or its Provider cannot capture) is a program's candidate; a request the capture serves is not.
+The per-node step stays the reference: a program only ever repeats what the per-node step did, the logits, the state and the tokens must be those of the per-node step, and `MAGNETAR_DECODE_PROGRAM=0` or `set_decode_program(false)` turns programs off. A request that cannot be replayed by a step capture (its history is kept by copy, or its Provider cannot capture) is a program's candidate; a request the capture serves is not.
 
 ## Migration and rollback
 

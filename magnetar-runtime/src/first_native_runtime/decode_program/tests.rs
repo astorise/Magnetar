@@ -2,6 +2,7 @@
 //! against the same steps run per node, bit for bit.
 
 use super::super::tests::*;
+use super::*;
 use crate::ModelInstanceMutationKind;
 use crate::inference_api::RuntimeModelExecutionEngine;
 use std::sync::atomic::Ordering;
@@ -176,4 +177,150 @@ fn a_program_serves_only_the_steps_no_capture_serves() {
     assert_eq!(declined.executor.counts(), (0, 0, 0));
     assert_eq!(counts(&declined), (1, 2, 0, 0));
     assert_eq!(request.steps, per_node(5));
+}
+
+/// Anything that moves the Kernel Registry's revision ends the program, even
+/// when every Kernel it names is still the one the step would use.
+#[test]
+fn a_program_does_not_outlive_the_registry_revision_it_was_built_under() {
+    let mut lifecycle = lifecycle(true);
+    let mut request = lifecycle.start("registry", None);
+    lifecycle.decode(&mut request, 3);
+    assert_eq!(counts(&lifecycle), (1, 1, 0, 0));
+    lifecycle
+        .runtime
+        .kernel_registry_mut()
+        .set_provider_features(
+            ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+            std::collections::BTreeSet::<String>::new(),
+        );
+    lifecycle.decode(&mut request, 1);
+    assert_eq!(counts(&lifecycle), (1, 1, 0, 1));
+    lifecycle.decode(&mut request, 2);
+    assert_eq!(counts(&lifecycle), (2, 2, 0, 1));
+    assert_eq!(request.steps, per_node(6));
+}
+
+/// A Kernel revoked between two steps ends the program before any of its
+/// Kernels runs: the step is the per-node step's refusal, not a replay that
+/// stops at the revoked Kernel.
+#[test]
+fn a_revoked_kernel_ends_the_program_before_a_kernel_runs() {
+    let mut lifecycle = lifecycle(true);
+    let mut request = lifecycle.start("revoked", None);
+    lifecycle.decode(&mut request, 3);
+    let key = E2eRuntimeModelExecutionEngine::kv_state_key(&request.request);
+    let ProgramSlot::Ready(program) = lifecycle.engine.step_replay.take_program(&key) else {
+        panic!("the request has a program");
+    };
+    let last = program
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            ProgramEvent::Submission(submission) => {
+                Some(submission.recorded.invocation.kernel.clone())
+            }
+            ProgramEvent::Copy { .. } => None,
+        })
+        .expect("a program submits Kernels");
+    lifecycle
+        .engine
+        .step_replay
+        .put_program(key, ProgramSlot::Ready(program));
+    lifecycle
+        .runtime
+        .kernel_registry_mut()
+        .revoke_kernel(&last, "revoked between two steps");
+    let mut reference = super::tests::lifecycle(false);
+    let mut per_node = reference.start("revoked", None);
+    reference.decode(&mut per_node, 3);
+    reference
+        .runtime
+        .kernel_registry_mut()
+        .revoke_kernel(&last, "revoked between two steps");
+    let refusal = reference
+        .decode_uncommitted(&mut per_node)
+        .expect_err("the per-node step refuses a revoked Kernel");
+    let error = lifecycle
+        .decode_uncommitted(&mut request)
+        .expect_err("so does the step of a request with a program");
+    assert_eq!(format!("{error:?}"), format!("{refusal:?}"));
+    assert_eq!(counts(&lifecycle), (1, 1, 0, 1));
+}
+
+/// A program reads the KV history the step at hand has. When a layer it reads
+/// has none, it declines the step before any Kernel runs.
+#[test]
+fn a_program_declines_a_step_without_a_history_it_reads() {
+    let mut lifecycle = lifecycle(true);
+    lifecycle.engine = new_copy_based_kv_lifecycle_engine(&lifecycle.fixture);
+    lifecycle.engine.step_replay.set_program_enabled(true);
+    let mut request = lifecycle.start("copied-history", None);
+    lifecycle.decode(&mut request, 4);
+    assert_eq!(counts(&lifecycle), (1, 2, 0, 0));
+
+    let key = E2eRuntimeModelExecutionEngine::kv_state_key(&request.request);
+    let ProgramSlot::Ready(mut program) = lifecycle.engine.step_replay.take_program(&key) else {
+        panic!("the request has a program");
+    };
+    let state = lifecycle
+        .engine
+        .decode_kv_state(&mut lifecycle.runtime, &request.request)
+        .unwrap();
+    let graphs = first_native_component_graphs_for_prompt(&lifecycle.fixture, 2).unwrap();
+    // The first Kernel to run would use this failure up.
+    lifecycle
+        .executor
+        .fail_submission_in
+        .store(1, Ordering::SeqCst);
+    let mut history = state.layer_kv.clone();
+    history.pop_last().expect("the model has layers");
+    let position = program.position() + 2;
+    let declined = replay(
+        &mut lifecycle.runtime,
+        &mut program,
+        ReplayStep {
+            cache: &state.cache,
+            model_instance: &lifecycle.instance,
+            graph: &graphs.decode,
+            kv_history: &history,
+            position,
+            ids: HostTensor::new([1], vec![1.0]).unwrap(),
+            greedy: None,
+        },
+    )
+    .expect("a declined step is not an error");
+    assert!(declined.is_none());
+    assert_eq!(
+        lifecycle.executor.fail_submission_in.load(Ordering::SeqCst),
+        1,
+        "no Kernel ran"
+    );
+    // With its history, the same program replays the step.
+    lifecycle
+        .executor
+        .fail_submission_in
+        .store(0, Ordering::SeqCst);
+    lifecycle
+        .engine
+        .step_replay
+        .put_program(key, ProgramSlot::Ready(program));
+    lifecycle.decode(&mut request, 2);
+    assert_eq!(counts(&lifecycle), (1, 4, 0, 0));
+    assert_eq!(request.steps, per_node(6));
+}
+
+/// A replayed step that is never accepted leaves the request where it was:
+/// the same step run again gives the same logits.
+#[test]
+fn a_replayed_step_that_is_discarded_can_be_run_again() {
+    let mut lifecycle = lifecycle(true);
+    let mut request = lifecycle.start("discarded", None);
+    lifecycle.decode(&mut request, 4);
+    lifecycle.decode_uncommitted(&mut request).unwrap();
+    assert_eq!(counts(&lifecycle), (1, 3, 0, 0));
+    lifecycle.decode(&mut request, 2);
+    assert_eq!(counts(&lifecycle), (1, 5, 0, 0));
+    assert_eq!(request.steps, per_node(6));
 }

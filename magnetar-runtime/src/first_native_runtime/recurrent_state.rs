@@ -100,8 +100,10 @@ pub(super) fn bind_recurrent_inputs(
 }
 
 /// Records each recurrent output's value as the cache's pending state,
-/// copied under an attempt-unique resource, and releases the pending value
-/// it replaces.
+/// copied under an attempt-unique resource, and releases the pending values
+/// they replace. Atomic: on failure every copy made is released and the
+/// cache's pending state is the one before the call, so a retry of the step
+/// reads what the failed attempt read.
 pub(super) fn stage_recurrent_outputs(
     runtime: &mut Runtime,
     executor: &Arc<dyn ProviderExecutionApi>,
@@ -109,55 +111,91 @@ pub(super) fn stage_recurrent_outputs(
     bindings: &[GraphRecurrentStateBinding],
     outputs: &BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
 ) -> Result<(), InferenceApiError> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let mut staged = Vec::with_capacity(bindings.len());
     for binding in bindings {
-        let layout = &binding.layout;
-        let (source, shape) = outputs.get(&binding.output_edge).ok_or_else(|| {
-            InferenceApiError::GraphPlanningFailed {
-                reason: format!(
-                    "graph produced no value for recurrent state '{}'",
-                    layout.resource_id
-                ),
-            }
-        })?;
-        let resource = TensorResourceId::new(format!(
-            "recurrent.{cache}.{}.gen{}",
-            layout.resource_id,
-            RECURRENT_STATE_GENERATION.fetch_add(1, Ordering::Relaxed)
-        ));
-        let allocation = executor
-            .copy_tensor_admitted(
-                runtime.memory_mut(),
-                source,
-                resource.clone(),
-                MemoryAllocationClass::Tensor,
-                MemoryAllocationOwner::Session(cache.to_string()),
-            )
-            .map_err(|error| InferenceApiError::ProviderTensorWriteFailed {
-                reason: format!(
-                    "failed to keep recurrent state '{}': {error:?}",
-                    layout.resource_id
-                ),
-            })?;
-        let staged = RecurrentStateResourceBinding {
-            resource,
-            allocation,
-            shape: shape.clone(),
-            compatibility_key: layout.compatibility_key.clone(),
-        };
-        let replaced = match runtime.kv_caches_mut().cache_mut(cache) {
-            Ok(kv_cache) => kv_cache
-                .pending_recurrent_resources
-                .insert(layout.resource_id.clone(), staged),
+        match copy_recurrent_output(runtime, executor, cache, binding, outputs) {
+            Ok(copy) => staged.push((binding.layout.resource_id.clone(), copy)),
             Err(error) => {
-                release_recurrent_resource(runtime, executor, &staged);
-                return Err(error.into());
+                release_staged(runtime, executor, &staged);
+                return Err(error);
             }
-        };
-        if let Some(replaced) = replaced {
-            release_recurrent_resource(runtime, executor, &replaced);
         }
     }
+    let replaced: Vec<_> = match runtime.kv_caches_mut().cache_mut(cache) {
+        Ok(kv_cache) => staged
+            .into_iter()
+            .filter_map(|(resource_id, copy)| {
+                kv_cache
+                    .pending_recurrent_resources
+                    .insert(resource_id, copy)
+            })
+            .collect(),
+        Err(error) => {
+            release_staged(runtime, executor, &staged);
+            return Err(error.into());
+        }
+    };
+    for previous in &replaced {
+        release_recurrent_resource(runtime, executor, previous);
+    }
     Ok(())
+}
+
+/// Copies one recurrent output under an attempt-unique resource.
+fn copy_recurrent_output(
+    runtime: &mut Runtime,
+    executor: &Arc<dyn ProviderExecutionApi>,
+    cache: &KvCacheId,
+    binding: &GraphRecurrentStateBinding,
+    outputs: &BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
+) -> Result<RecurrentStateResourceBinding, InferenceApiError> {
+    let layout = &binding.layout;
+    let (source, shape) = outputs.get(&binding.output_edge).ok_or_else(|| {
+        InferenceApiError::GraphPlanningFailed {
+            reason: format!(
+                "graph produced no value for recurrent state '{}'",
+                layout.resource_id
+            ),
+        }
+    })?;
+    let resource = TensorResourceId::new(format!(
+        "recurrent.{cache}.{}.gen{}",
+        layout.resource_id,
+        RECURRENT_STATE_GENERATION.fetch_add(1, Ordering::Relaxed)
+    ));
+    let allocation = executor
+        .copy_tensor_admitted(
+            runtime.memory_mut(),
+            source,
+            resource.clone(),
+            MemoryAllocationClass::Tensor,
+            MemoryAllocationOwner::Session(cache.to_string()),
+        )
+        .map_err(|error| InferenceApiError::ProviderTensorWriteFailed {
+            reason: format!(
+                "failed to keep recurrent state '{}': {error:?}",
+                layout.resource_id
+            ),
+        })?;
+    Ok(RecurrentStateResourceBinding {
+        resource,
+        allocation,
+        shape: shape.clone(),
+        compatibility_key: layout.compatibility_key.clone(),
+    })
+}
+
+fn release_staged(
+    runtime: &mut Runtime,
+    executor: &Arc<dyn ProviderExecutionApi>,
+    staged: &[(String, RecurrentStateResourceBinding)],
+) {
+    for (_, copy) in staged {
+        release_recurrent_resource(runtime, executor, copy);
+    }
 }
 
 /// Makes the cache's pending recurrent values its committed state and

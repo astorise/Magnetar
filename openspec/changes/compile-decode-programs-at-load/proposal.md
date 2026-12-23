@@ -24,14 +24,14 @@ The Runtime already has the tools that would remove that overhead, and `qwen4_ex
 - **Graph fusion passes** (`cache-and-optimize-prepared-graphs` C03) cover `matmul-bias`, `matmul-residual`, `silu-mul` and `gated-matmul`, the patterns of a dense Qwen2 layer. None of the nodes that dominate a `qwen4_exp` step matches.
 - **Prepared plans and graphs are cached** per prompt length, so the Component is not asked to rebuild the graph each step and a Kernel is not selected again. What remains per step is the node-by-node walk itself.
 
-The `support-qwen38-flash-next` change already names the missing piece: task 1.8, "step replay with paired committed/pending buffers". This change adds the rest of the path from the Component's graph to a replayable decode step, and moves the preparation to model load, where it overlaps the weight ingestion (about 310 s for this export) instead of costing a step.
+The `support-qwen38-flash-next` change already names the missing piece: task 1.8, "step replay with paired committed/pending buffers". This change set out to add the rest of the path from the Component's graph to a replayable decode step, and to move the preparation to model load, where it would overlap the weight ingestion (about 310 s for this export). It delivers the replay, and neither the paired buffers nor the preparation at load ("Not built" below).
 
 ## What Changes
 
 Scope settled on 2026-12-23 (decision I5 of [`docs/owner-decisions.md`](../../../docs/owner-decisions.md)): what follows is what the Runtime does. The part of the first proposal that is not built is listed under "Not built".
 
 - **A decode program**, built from two consecutive decode steps of a request that the Runtime ran per node. The Runtime records every Kernel submission and Provider-side copy of both steps, accepts the differences a position explains (an advancing attribute, the resource a state or a history input reads, a KV resource's first dimension, the rows of a table read by row), and replays the second step with those patches. It is the Runtime's: a Component supplies the graph only, never sees the program and receives no handle to it.
-- **Recurrent state under replay.** A replayed step binds the state the protocol says is current and stages what it produced as pending, with the code of the per-node step, so accepting or discarding a token has the same effect.
+- **Recurrent state under replay.** A replayed step binds the state the protocol says is current and stages what it produced as pending, with the code of the per-node step, so accepting or discarding a token has the same effect. That code now stages the states of a step together or not at all: a copy refused half way used to leave some of them pending, which the retry of the step then read, on both paths.
 - **What a program is bound to.** The Model Instance's mutation version and the Kernel Registry's revision; when one changes, the step runs per node and a program is built again.
 - **A disable control** (`MAGNETAR_DECODE_PROGRAM=0`, `ProductionLoadedModel::set_decode_program`) that also drops the programs held, and counters with the reason of the latest refusal.
 - **The measurement that came first**: the per-node cost of the Runtime's dispatch loop, 33.1 ms of a 62.1 ms step (task 1.1).
@@ -78,7 +78,7 @@ Dependencies are exit-gate prerequisites, not a ban on independent design or har
 
 No WIT change. A Component keeps building its graph through the `graph-builder` Capability and imports nothing new. It never selects a Provider, a Kernel or a native implementation and never receives a native handle: the decode program is derived by the Runtime from the validated graph, and a fused node is produced only by a Runtime pass, never by a Component.
 
-Every new path has a disable control and falls back to the per-node step, which stays the reference for equality: replayed and per-node steps produce the same tokens, and logits within the tolerance the per-node step is held to.
+Every new path has a disable control and falls back to the per-node step, which stays the reference for equality: replayed and per-node steps produce the same logits, recurrent state and tokens.
 
 ## Non-goals
 

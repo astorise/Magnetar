@@ -18,8 +18,8 @@
   - planner tests in magnetar-graph and magnetar-engine.
 
   Engine-level checks of the guards (no padding, no capture) run with the Qwen3.5 graph in 2.7.
-- [x] 1.8 (1b) Step replay with paired committed/pending buffers, equal to the unreplayed steps. Carried by section 3 of `compile-decode-programs-at-load`.
-  - Closed on 2026-12-23 without the paired buffers (decision I5 of `docs/owner-decisions.md`). The replay equal to the unreplayed steps is delivered by that change's decode programs, which stage the state by a copy as the per-node step does (`a_decode_program_replays_the_tiny_qwen4_exp_steps_like_the_per_node_path`; on the real export, tokens equal and a warm step of 39 to 42 ms against 59 to 65 ms). Paired buffers only serve a captured graph, whose remaining gain is under the threshold.
+- [ ] 1.8 (1b) Step replay with paired committed/pending buffers, equal to the unreplayed steps. Carried by section 3 of `compile-decode-programs-at-load`.
+  - Open (2026-12-23): the paired buffers are not built, and that section is descoped by decision I5 of `docs/owner-decisions.md`. What exists is that change's decode programs: a replay equal to the unreplayed steps bit for bit, state included (`replayed_steps_give_the_per_node_logits_and_state_bit_for_bit`), which stages the state by a copy as the per-node step does. On the real export the tokens are equal and a warm step takes 39 to 42 ms against 59 to 65 ms. Paired buffers would only serve a captured graph.
 
 ## 2. Qwen3.5 hybrid graph (Qwen Component, Providers)
 

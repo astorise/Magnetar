@@ -676,7 +676,9 @@ pub(super) fn replay(
         None
     };
     // Everything the replay needs is checked before the first Kernel runs: a
-    // step that stops half way would have to run again per node.
+    // step that stops half way would have to run again per node. That its
+    // Kernels are still active is the basis' check: a Kernel stops being
+    // active only under a new revision of the registry.
     for event in &program.events {
         let ProgramEvent::Submission(submission) = event else {
             continue;
@@ -704,20 +706,6 @@ pub(super) fn replay(
                 trace_step_capture("decode program", "a layer has no history");
                 return Ok(None);
             }
-        }
-        if runtime
-            .kernel_registry()
-            .active_advertisement(&submission.recorded.invocation.kernel)
-            .is_none()
-        {
-            trace_step_capture(
-                "decode program",
-                format!(
-                    "the Kernel of '{}' is not active",
-                    submission.recorded.operation_id
-                ),
-            );
-            return Ok(None);
         }
     }
     executor
