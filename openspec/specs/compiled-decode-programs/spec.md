@@ -2,6 +2,8 @@
 
 ## Purpose
 This specification defines decode programs: the Runtime's replay, on the host, of the Kernel submissions a request's own decode steps made, without the work of dispatching each node again. It says when a program is built from two consecutive steps, that a replayed step gives what the per-node step gives, what ends a program, whose error a failure in a replayed step is, and how programs are turned off and counted. It does not cover a step captured on the Device, state buffers in pairs or preparation at load, which decision I5 of `docs/owner-decisions.md` leaves out. It comes from the change `compile-decode-programs-at-load`, archived on 2026-12-23.
+
+Descoped by I5, on purpose (the "Outcome" section of the archived `design.md`), so these are not requirements of this spec: "Replay SHALL NOT allocate a resource per step" (a host replay allocates through the Memory Manager what the per-node step allocates; removing that is the work of a captured replay), the memory-admission scenario "Memory admission refuses the program" (a program holds no memory of its own), and the Provider in the program's keys (a program belongs to one request, and a Provider change moves the Kernel Registry revision that is compared). The discarded-attempt requirement stays, as its scenario above; only the paired-buffer wording of its captured form was dropped.
 ## Requirements
 ### Requirement: Decode programs built from a request's own steps
 
@@ -84,18 +86,4 @@ Decode programs SHALL be selectable per Model Instance, through `ProductionLoade
 
 - **WHEN** programs are turned off for a Model Instance
 - **THEN** every later step runs per node and no program is held for the instance
-
-### Requirement: compiled-decode-programs promotion gate
-
-This profile SHALL remain proposed, contract-only or experimental until all covered action gates pass on an appropriate real checkpoint and real target hardware. Runtime SHALL preserve trust, authoritative ResourceAffinity and MemoryManager admission before optimization ranking. Components SHALL NOT select native implementations or receive native handles. New paths SHALL have a disable control and a qualified fallback or explicit Unsupported outcome, and SHALL NOT grant ambient external authority.
-
-#### Scenario: Evidence is incomplete
-
-- **WHEN** only a contract, fixture, simulated Device, discovery result or hardware skip is available
-- **THEN** the support matrix does not label this profile production-validated or claim a measured end-to-end speedup
-
-#### Scenario: Performance conflicts with eligibility
-
-- **WHEN** a proposed faster path violates trust, affinity, memory admission or Component authority
-- **THEN** it is rejected before dispatch regardless of measured speed
 
