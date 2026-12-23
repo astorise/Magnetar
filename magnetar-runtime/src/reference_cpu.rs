@@ -171,7 +171,7 @@ use magnetar_provider_api::kv_block_codec::{
     KV_BLOCK_ELEMENTS, Q2_0_KV_BLOCK_BYTES, Q4_0_KV_BLOCK_BYTES, Q8_0_KV_BLOCK_BYTES,
     decode_kv_row, encode_kv_row, kv_row_bytes,
 };
-use magnetar_provider_api::{KvStorePrecision, TurboQuantStoreState};
+use magnetar_provider_api::{KvStorePrecision, TurboQuantStoreState, kv_store_round_trip};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -2068,25 +2068,35 @@ impl ReferenceCpuExecutor {
     }
 
     #[cfg(test)]
-    /// The bytes this executor actually persists for `id`, measured from the
-    /// real persisted buffers -- a block-codec compact store's codec byte
-    /// vector, an f32 mirror tensor's data, plus a TurboQuant store's
-    /// offsets vector -- never from the layout formula
-    /// (`quantize-kv-history` task 1.5: the independent measurement leg that
-    /// compares the Provider's report against its actual allocation). `None`
-    /// when the executor holds nothing for `id`.
+    /// The bytes this executor actually persists for `id`, summed over every
+    /// map that can hold it -- a block-codec compact store's codec byte
+    /// vector, an f32 mirror tensor's data, and a TurboQuant store's offsets
+    /// vector -- measured from the real persisted buffers, never from the
+    /// layout formula. All three maps are summed rather than early-returning
+    /// on a compact hit, so duplicate ownership of one id across the maps
+    /// cannot be hidden by the measurement; `None` only when the executor
+    /// holds nothing for `id` in any map.
+    ///
+    /// Honest scope of this measurement (`quantize-kv-history` task 1.5): it
+    /// is a real persisted-buffer measurement and so detects f32-mirror or
+    /// residue divergence from the Provider's report, but a compact store's
+    /// byte vector is sized with the same `kv_row_bytes` arithmetic the
+    /// default `kv_store_stored_bytes` report uses, so admitted == report ==
+    /// measured does NOT independently validate that formula -- the
+    /// formula-versus-codec-bytes leg is covered separately by the
+    /// provider-api test `stored_bytes_are_the_bytes_the_codec_writes`.
     ///
     /// For TurboQuant stores this measures the f32 mirror plus offsets that
     /// this slice deliberately retains -- which is exactly why task 1.5
     /// stays open for TurboQuant: the report does not equal this measurement
     /// for them yet.
     pub(crate) fn actual_allocation_bytes(&self, id: &TensorResourceId) -> Option<u64> {
-        {
-            let stores = self.compact_stores.lock().unwrap();
-            if let Some(store) = stores.get(id) {
-                return Some(store.bytes.len() as u64);
-            }
-        }
+        let compact = self
+            .compact_stores
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|store| store.bytes.len() as u64);
         let mirror = self
             .storage
             .lock()
@@ -2099,12 +2109,10 @@ impl ReferenceCpuExecutor {
             .unwrap()
             .get(id)
             .map(|state| state.offsets.len() as u64 * std::mem::size_of::<f32>() as u64);
-        match (mirror, turboquant_offsets) {
-            (Some(mirror), Some(offsets)) => Some(mirror + offsets),
-            (Some(mirror), None) => Some(mirror),
-            (None, Some(offsets)) => Some(offsets),
-            (None, None) => None,
+        if compact.is_none() && mirror.is_none() && turboquant_offsets.is_none() {
+            return None;
         }
+        Some(compact.unwrap_or(0) + mirror.unwrap_or(0) + turboquant_offsets.unwrap_or(0))
     }
 
     pub fn release_tensor(&self, id: &TensorResourceId) -> bool {
@@ -4036,11 +4044,21 @@ impl ReferenceCpuExecutor {
                 // 1.5, block-codec slice) persists the written rows as their
                 // codec bytes and needs no f32 mirror read; the write is
                 // complete once the bytes are spliced in, so this arm returns
-                // early like `split` does. The store map's lock is never held
-                // across `input_tensor`: `read_tensor` takes the same lock,
-                // and std Mutexes are not re-entrant.
-                let compact =
-                    store_id.filter(|id| self.compact_stores.lock().unwrap().contains_key(id));
+                // early like `split` does. The fast path applies ONLY to an
+                // in-place write -- the first output must be the input store
+                // itself: a missing or distinct output id falls through to
+                // the mirror path below, which leaves the compact input
+                // unchanged and stores the computed full tensor under the
+                // distinct output through the normal tail. The store map's
+                // lock is never held across `input_tensor`: `read_tensor`
+                // takes the same lock, and std Mutexes are not re-entrant.
+                let compact = store_id.filter(|id| {
+                    invocation
+                        .outputs
+                        .first()
+                        .is_some_and(|output| output.resource.id == *id)
+                        && self.compact_stores.lock().unwrap().contains_key(id)
+                });
                 if let Some(store_id) = compact {
                     let rows = self.input_tensor(invocation, 1)?;
                     let row_offset = Self::attribute_integer(&invocation.attributes, "row_offset")
@@ -4092,16 +4110,46 @@ impl ReferenceCpuExecutor {
                 // A TurboQuant store keeps its previous behavior this slice
                 // (the remaining task-1.5 gate): it holds each row as its
                 // round trip in the f32 mirror, and a write at row 0 sets its
-                // offsets.
-                if let Some(store) = invocation.inputs.first().and_then(|store| {
-                    self.turboquant_stores
-                        .lock()
-                        .unwrap()
-                        .get_mut(&store.resource.id)
-                        .map(|state| {
+                // offsets. A block-codec compact store reaches this mirror
+                // path only through a non-in-place write (the fast path above
+                // applies only when the first output is the input store
+                // itself); it round-trips the rows through its codec -- the
+                // same values the fast path persists as bytes -- so a
+                // distinct-output write keeps the pre-task-1.5 numerics (the
+                // old f32-mirror path round-tripped through the store's
+                // metadata, which the compact slice moved into
+                // `compact_stores`). Each map's lock is taken and released
+                // inside its own block, never held across another map's
+                // access.
+                if let Some(store) = invocation.inputs.first().and_then(|input| {
+                    let id = &input.resource.id;
+                    let turboquant = {
+                        let mut states = self.turboquant_stores.lock().unwrap();
+                        states.get_mut(id).map(|state| {
                             let stored = state.write(&rows.data, row_offset);
                             (stored, state.precision, state.head_dimension)
                         })
+                    };
+                    turboquant.or_else(|| {
+                        let stores = self.compact_stores.lock().unwrap();
+                        stores.get(id).map(|store| {
+                            // Match TurboQuantStoreState::write's whole-row
+                            // check and KernelAttributeUnsupported error before
+                            // the codec round trip.
+                            let stored = if store.width == 0
+                                || !rows.data.len().is_multiple_of(store.width as usize)
+                            {
+                                None
+                            } else {
+                                kv_store_round_trip(
+                                    &rows.data,
+                                    store.head_dimension,
+                                    store.precision,
+                                )
+                            };
+                            (stored, store.precision, store.head_dimension)
+                        })
+                    })
                 }) {
                     let (stored, precision, head_dimension) = store;
                     rows.data = stored.ok_or_else(|| KernelError::KernelAttributeUnsupported {
