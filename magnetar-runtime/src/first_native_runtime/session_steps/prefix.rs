@@ -361,9 +361,18 @@ impl ProductionLoadedModel {
 
     /// The layout of the KV history this model's sessions write: `None` for
     /// in-place contiguous rows. A copy-based engine, and a Component that
-    /// takes its history as graph inputs, keep it by copy instead. Opening a
-    /// session builds its graphs, so the Component's way is known for every
-    /// key, and it does not depend on which graphs are still cached.
+    /// takes its history as graph inputs, keep it by copy instead.
+    ///
+    /// The layout is read when the key is built, and the Component's way is
+    /// known only once a graph has been built and cached: the first prefill,
+    /// prefix bind or state export builds the graphs. Opening a session does
+    /// not (`begin_step_session` prepares plans only). So before that first
+    /// build the key carries `None`, even for a Component that takes its
+    /// history as graph inputs. Such a key matches no prefix registered with
+    /// the layout, which is a safe miss; `bind_shared_prefix` checks the stores
+    /// themselves in any case. Once built, the answer is kept (the flag is
+    /// never cleared), so the key does not depend on which graphs are still
+    /// cached. The key carries no tenant field; that is left open.
     fn prefix_kv_layout(&self) -> Option<String> {
         if self.execution_engine.copy_based_kv {
             return Some("copied".into());
