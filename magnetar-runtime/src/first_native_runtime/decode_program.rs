@@ -238,9 +238,35 @@ impl StepInputs {
     }
 }
 
+/// What a step's submissions were resolved against besides its request: a
+/// program built under one basis is not replayed under another, since the
+/// weights or the Kernels it names may no longer be the ones a per-node step
+/// would use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ProgramBasis {
+    /// The Model Instance's mutation version.
+    instance_revision: u64,
+    /// The Kernel Registry's revision.
+    registry_revision: u64,
+}
+
+impl ProgramBasis {
+    fn of(runtime: &Runtime, instance: &ModelInstanceId) -> Result<Self, InferenceApiError> {
+        Ok(Self {
+            instance_revision: runtime
+                .model_instance(instance)
+                .map_err(InferenceApiError::from)?
+                .definition
+                .mutation_version,
+            registry_revision: runtime.kernel_registry().revision(),
+        })
+    }
+}
+
 /// A step run per node while its submissions were recorded.
 pub(super) struct ObservedStep {
     pub(super) position: u64,
+    pub(super) basis: ProgramBasis,
     pub(super) events: Vec<RecordedEvent>,
     pub(super) inputs: StepInputs,
     pub(super) layer_kv: LayerKvMap,
@@ -289,6 +315,7 @@ enum ProgramEvent {
 pub(super) struct DecodeProgram {
     /// The position of the step the submissions come from.
     position: u64,
+    basis: ProgramBasis,
     events: Vec<ProgramEvent>,
     recurrent: Vec<GraphRecurrentStateBinding>,
     recurrent_outputs: BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
@@ -403,6 +430,7 @@ impl DecodeProgram {
         }
         Ok(Self {
             position: later.position,
+            basis: later.basis,
             events,
             recurrent: recurrent.to_vec(),
             recurrent_outputs,
@@ -648,7 +676,9 @@ pub(super) fn replay(
         None
     };
     // Everything the replay needs is checked before the first Kernel runs: a
-    // step that stops half way would have to run again per node.
+    // step that stops half way would have to run again per node. That its
+    // Kernels are still active is the basis' check: a Kernel stops being
+    // active only under a new revision of the registry.
     for event in &program.events {
         let ProgramEvent::Submission(submission) = event else {
             continue;
@@ -676,20 +706,6 @@ pub(super) fn replay(
                 trace_step_capture("decode program", "a layer has no history");
                 return Ok(None);
             }
-        }
-        if runtime
-            .kernel_registry()
-            .active_advertisement(&submission.recorded.invocation.kernel)
-            .is_none()
-        {
-            trace_step_capture(
-                "decode program",
-                format!(
-                    "the Kernel of '{}' is not active",
-                    submission.recorded.operation_id
-                ),
-            );
-            return Ok(None);
         }
     }
     executor
@@ -882,14 +898,6 @@ pub(super) fn replay(
             });
         }
     }
-    // The state the step produced becomes the cache's pending state.
-    super::recurrent_state::stage_recurrent_outputs(
-        runtime,
-        &executor,
-        step.cache,
-        &program.recurrent,
-        &program.recurrent_outputs,
-    )?;
     runtime
         .phase_ledger_mut()
         .record(replay_clock, StepPhase::StepReplay);
@@ -917,6 +925,16 @@ pub(super) fn replay(
     runtime
         .phase_ledger_mut()
         .record(materialize_clock, StepPhase::OutputMaterialize);
+    // The state the step produced becomes the cache's pending state, last, as
+    // on the per-node path: a step that failed before this left nothing a
+    // retry would read as its input.
+    super::recurrent_state::stage_recurrent_outputs(
+        runtime,
+        &executor,
+        step.cache,
+        &program.recurrent,
+        &program.recurrent_outputs,
+    )?;
     Ok(Some((
         (
             program.dispatch.clone(),
@@ -963,7 +981,18 @@ impl E2eRuntimeModelExecutionEngine {
         greedy: Option<&DeviceGreedyPlan>,
     ) -> Result<(FirstNativeGraphExecutionOutput, Option<u64>), InferenceApiError> {
         let key = Self::kv_state_key(request);
+        let basis = ProgramBasis::of(runtime, model_instance)?;
         let mut observed = match self.step_replay.take_program(&key) {
+            // This step runs per node and observes again.
+            ProgramSlot::Ready(program) if program.basis != basis => {
+                trace_step_capture(
+                    "decode program",
+                    "the Model Instance or the Kernel Registry changed",
+                );
+                self.step_replay
+                    .count_program(|stats| stats.invalidated += 1);
+                None
+            }
             ProgramSlot::Ready(mut program) => {
                 let replayed = replay(
                     runtime,
@@ -991,6 +1020,11 @@ impl E2eRuntimeModelExecutionEngine {
                             .count_program(|stats| stats.invalidated += 1);
                         None
                     }
+                    // A Provider or memory error is the step's error, as when
+                    // the per-node step meets it: the program submits the same
+                    // Kernels with the same admissions, and running the step
+                    // again here would repeat a cancelled or failing one. The
+                    // program is dropped; a retry of the step observes again.
                     Err(error) => return Err(error),
                 }
             }
@@ -1029,6 +1063,7 @@ impl E2eRuntimeModelExecutionEngine {
         let current = match (events, inputs) {
             (Ok(events), Some(inputs)) => Ok(Box::new(ObservedStep {
                 position: absolute_position,
+                basis,
                 events,
                 inputs,
                 layer_kv: layer_kv.clone(),
@@ -1039,7 +1074,9 @@ impl E2eRuntimeModelExecutionEngine {
             (Ok(_), None) => Err("the state a step reads is not stored".to_string()),
         };
         let slot = match (current, observed.take()) {
-            (Ok(current), Some(previous)) if current.position == previous.position + 1 => {
+            (Ok(current), Some(previous))
+                if current.position == previous.position + 1 && current.basis == previous.basis =>
+            {
                 match resolve_kernel_execution_provider(runtime, &current.provider).and_then(
                     |executor| {
                         DecodeProgram::build(&previous, &current, &recurrent, &executor)
@@ -1112,3 +1149,6 @@ impl E2eRuntimeModelExecutionEngine {
         .map(|output| (output, None))
     }
 }
+
+#[cfg(test)]
+mod tests;

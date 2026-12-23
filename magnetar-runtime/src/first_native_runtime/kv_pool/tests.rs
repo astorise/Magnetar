@@ -464,13 +464,13 @@ fn a_refused_admission_reclaims_the_pool_s_free_sets() {
     );
 }
 
-/// `quantize-kv-history` 1.2, reported leg only (the allocated leg is open
-/// task 1.5): a KV store in a compact precision is admitted through the
-/// Memory Manager at the stored size its Provider reports for it. The
-/// Provider side is read back as precision metadata
-/// (`ReferenceCpuExecutor::kv_store_precision`) -- this test does not
-/// measure the Provider's physical allocation: the Reference CPU holds f32
-/// host mirrors while reporting the compact formula size.
+/// `quantize-kv-history` 1.2, reported leg only: a KV store in a compact
+/// precision is admitted through the Memory Manager at the stored size its
+/// Provider reports for it. The Provider side is read back as precision
+/// metadata (`ReferenceCpuExecutor::kv_store_precision`) -- this test does
+/// not itself measure the Provider's physical allocation. That leg is proven
+/// separately in `kv_store_allocation_tests.rs` for f32 and the block codecs
+/// and remains open for TurboQuant under task 1.5.
 #[test]
 fn a_compact_store_is_admitted_at_its_providers_reported_stored_size() {
     let mut harness = Harness::new(None).unwrap();
@@ -513,8 +513,9 @@ fn a_compact_store_is_admitted_at_its_providers_reported_stored_size() {
             };
             let store = pooled_kv_store_id(set, layer, role);
             // The Provider-report side: precision metadata says bf16. This
-            // reads metadata only -- not a physical allocation measurement
-            // (the Reference CPU holds an f32 host mirror; open task 1.5).
+            // reads metadata only, not a physical allocation measurement;
+            // the separate allocation suite covers bf16 and the other block
+            // codecs, while TurboQuant remains task 1.5's open gate.
             assert_eq!(
                 harness.provider.executor().kv_store_precision(&store),
                 Some((KvStorePrecision::Bf16, head)),
@@ -661,8 +662,9 @@ fn admission_honors_a_providers_divergent_stored_bytes_report() {
                 continue;
             };
             let store = pooled_kv_store_id(set, layer, role);
-            // Precision metadata only (through the wrapper) -- not a
-            // physical allocation measurement (open task 1.5).
+            // Precision metadata only (through the wrapper), not a physical
+            // allocation measurement; see `kv_store_allocation_tests.rs` for
+            // the block-codec proof and task 1.5's remaining TurboQuant gate.
             assert_eq!(
                 executor.inner.kv_store_precision(&store),
                 Some((KvStorePrecision::Bf16, head)),

@@ -6,6 +6,8 @@
 //! fail on a device Provider for that reason. A head-wise `concat` that did
 //! made DeepSeek fail at graph planning on CUDA.
 
+pub mod expert_ranking;
+
 use magnetar_runtime::compute_types::TensorResourceId;
 use magnetar_runtime::execution::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionRequest,
@@ -19,16 +21,72 @@ use magnetar_runtime::operator::OperatorSpec;
 use magnetar_runtime::packed_weight::{PackedWeight, PackedWeightWrite};
 use magnetar_runtime::tensor::HostTensor;
 use magnetar_runtime::{
-    Device, KernelObservation, Provider, ProviderError, ProviderExecutionApi,
-    ProviderExecutionError, ProviderHealth, ProviderMetadata, ProviderRegistry,
-    ReferenceCpuProvider, TensorValue, TensorValueAdmissionError,
+    Device, KernelObservation, Provider, ProviderBinding, ProviderError, ProviderExecutionApi,
+    ProviderExecutionError, ProviderExecutionErrorCode, ProviderExecutionPhase, ProviderHealth,
+    ProviderMetadata, ProviderRegistry, REFERENCE_CPU_PROVIDER_NAME, ReferenceCpuProvider,
+    TensorValue, TensorValueAdmissionError,
 };
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// See the module documentation.
 pub struct ResidentReferenceCpuProvider {
     inner: ReferenceCpuProvider,
     executor: Arc<ResidentExecutor>,
+}
+
+/// What a test asks of a [`ResidentReferenceCpuProvider`] while a model runs
+/// on it, and what it saw: failures at a chosen point of a step, and the
+/// recurrent state each step stages.
+#[derive(Default)]
+pub struct ResidentProbe {
+    fail_submission_in: AtomicU64,
+    fail_state_copy_in: AtomicU64,
+    record_states: AtomicBool,
+    staged_states: Mutex<Vec<(String, Vec<u32>)>>,
+}
+
+/// The prefix of the resources the Runtime keeps recurrent state under.
+const RECURRENT_STATE_PREFIX: &str = "recurrent.";
+
+impl ResidentProbe {
+    /// Fails the Kernel submission this many submissions from now (1 is the
+    /// next one).
+    pub fn fail_submission_in(&self, count: u64) {
+        self.fail_submission_in.store(count, Ordering::SeqCst);
+    }
+
+    /// Refuses the copy of a recurrent state this many such copies from now
+    /// (1 is the next one).
+    pub fn fail_state_copy_in(&self, count: u64) {
+        self.fail_state_copy_in.store(count, Ordering::SeqCst);
+    }
+
+    /// Whether a failure asked for has not happened yet.
+    pub fn failure_is_pending(&self) -> bool {
+        self.fail_submission_in.load(Ordering::SeqCst) > 0
+            || self.fail_state_copy_in.load(Ordering::SeqCst) > 0
+    }
+
+    /// Keeps what each recurrent state copy holds from now on.
+    pub fn record_states(&self) {
+        self.record_states.store(true, Ordering::SeqCst);
+    }
+
+    /// The recurrent state copies since the last call: each resource and the
+    /// bits of its values, in the order they were made.
+    pub fn take_staged_states(&self) -> Vec<(String, Vec<u32>)> {
+        std::mem::take(&mut self.staged_states.lock().expect("staged states"))
+    }
+
+    /// Counts `failure` down; whether this call is the one to fail.
+    fn is_due(failure: &AtomicU64) -> bool {
+        failure
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok_and(|left| left == 1)
+    }
 }
 
 impl ResidentReferenceCpuProvider {
@@ -38,8 +96,22 @@ impl ResidentReferenceCpuProvider {
             inner: inner
                 .execution_api()
                 .expect("the Reference CPU Provider executes Kernels"),
+            probe: Arc::default(),
         });
         Self { inner, executor }
+    }
+
+    /// What a test asks of this Provider and reads from it.
+    pub fn probe(&self) -> Arc<ResidentProbe> {
+        self.executor.probe.clone()
+    }
+
+    /// Whether the resource is held now.
+    pub fn holds(&self, resource: &str) -> bool {
+        self.executor
+            .inner
+            .resident_shape(&TensorResourceId::new(resource))
+            .is_some()
     }
 }
 
@@ -70,9 +142,21 @@ impl Provider for ResidentReferenceCpuProvider {
     }
 }
 
+/// The failure a test asked for.
+fn requested_failure() -> ProviderExecutionError {
+    ProviderExecutionError::new(
+        ProviderExecutionErrorCode::ExecutionFailed,
+        ProviderExecutionPhase::Submit,
+        ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+        None,
+        "a test asked for this failure",
+    )
+}
+
 /// The Reference CPU executor, with every value reported resident.
 struct ResidentExecutor {
     inner: Arc<dyn ProviderExecutionApi>,
+    probe: Arc<ResidentProbe>,
 }
 
 impl ProviderExecutionApi for ResidentExecutor {
@@ -110,6 +194,9 @@ impl ProviderExecutionApi for ResidentExecutor {
         invocation: &KernelInvocation,
         memory: &mut MemoryManager,
     ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
+        if ResidentProbe::is_due(&self.probe.fail_submission_in) {
+            return Err(requested_failure());
+        }
         self.inner
             .submit_kernel(advertisement, operator, invocation, memory)
     }
@@ -241,8 +328,29 @@ impl ProviderExecutionApi for ResidentExecutor {
         class: MemoryAllocationClass,
         owner: MemoryAllocationOwner,
     ) -> Result<MemoryAllocationId, TensorValueAdmissionError> {
-        self.inner
-            .copy_tensor_admitted(memory, from, to, class, owner)
+        if !to.as_str().starts_with(RECURRENT_STATE_PREFIX) {
+            return self
+                .inner
+                .copy_tensor_admitted(memory, from, to, class, owner);
+        }
+        if ResidentProbe::is_due(&self.probe.fail_state_copy_in) {
+            return Err(TensorValueAdmissionError::Provider(requested_failure()));
+        }
+        let allocation = self
+            .inner
+            .copy_tensor_admitted(memory, from, to.clone(), class, owner)?;
+        if self.probe.record_states.load(Ordering::SeqCst) {
+            let state = self.inner.read_tensor(&to).expect("the copy is held");
+            self.probe
+                .staged_states
+                .lock()
+                .expect("staged states")
+                .push((
+                    to.as_str().to_string(),
+                    state.data.iter().map(|value| value.to_bits()).collect(),
+                ));
+        }
+        Ok(allocation)
     }
     fn allocate_workspace(
         &self,
