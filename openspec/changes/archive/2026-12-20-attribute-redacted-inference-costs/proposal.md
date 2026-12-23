@@ -9,7 +9,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Correlate phases with opaque local identifiers and explicit clock domains. Separate overlapping host and Device durations. Export opt-in redacted access sequences for an offline cache simulator; an offline optimum is an oracle bound, never an online policy.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
@@ -26,13 +26,13 @@ None by default; profile-specific replacements, where required, are enumerated i
 Owning layer: Runtime telemetry; Provider timing; offline analysis tools. Implementation may span Magnetar and the appropriate pinned Component, Provider, Format or Loader repositories; submodule revisions are updated only after their own validation. No runtime code, dependencies, WIT or canonical specifications are changed by this proposal.
 
 Existing contracts to reuse:
-- [`observability`](../../specs/observability/spec.md)
-- [`kernel-performance-model`](../../specs/kernel-performance-model/spec.md)
-- [`memory`](../../specs/memory/spec.md)
+- [`observability`](../../../specs/observability/spec.md)
+- [`kernel-performance-model`](../../../specs/kernel-performance-model/spec.md)
+- [`memory`](../../../specs/memory/spec.md)
 
 ## Dependencies
 
-- `A01`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
+- `A01`: [`qualify-real-checkpoint-performance`](../../qualify-real-checkpoint-performance/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
