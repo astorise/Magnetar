@@ -193,9 +193,12 @@ fn graph_facing_weights(raw: BTreeMap<String, HostTensor>) -> BTreeMap<String, H
 }
 
 /// The largest difference between the last row's logits and the reference's
-/// first step, over the 32 highest of the 64 logits: the reference keeps those
-/// and a digest of all the bytes, which only an identical computation matches.
-/// Checks first that the same token wins.
+/// first step, over the 32 logits the reference stores for that step (its top
+/// 32 of the 64). The other 32 are not in `reference.json`, so the whole row is
+/// not compared. The step's `full_digest` is a SHA-256 of all 64 float32 values,
+/// which only a bit-identical computation matches; the Runtime's differs from
+/// `transformers` by about 6e-6, so the digest is not compared either. Checks
+/// first that the same token wins.
 fn difference_from_reference(row: &[f32], reference: &Value) -> f32 {
     let step = &reference["steps"][0];
     assert_eq!(step["vocab_size"].as_u64().unwrap() as usize, row.len());

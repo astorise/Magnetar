@@ -178,7 +178,8 @@ pub enum ExpertRankingHandoff {
 
 /// Offers `outcome`'s ranking, when there is a valid one, to `provider`, when it
 /// declares it can use one (design D3). The ranking is advice, so an error the
-/// Provider answers costs the hint alone and does not stop the load.
+/// Provider answers costs the hint alone and does not stop the load. A panic in
+/// the Provider's call is caught here and kept as a refusal, for the same reason.
 pub fn offer_expert_ranking(
     outcome: &ExpertRankingOutcome,
     provider: &dyn Provider,
@@ -186,13 +187,29 @@ pub fn offer_expert_ranking(
     let Some(ranking) = outcome.ranking() else {
         return ExpertRankingHandoff::NoRanking;
     };
-    let Some(api) = provider.expert_popularity_api() else {
-        return ExpertRankingHandoff::NotAccepted;
-    };
-    match api.offer_expert_ranking(ranking) {
-        Ok(()) => ExpertRankingHandoff::Taken,
-        Err(error) => ExpertRankingHandoff::Refused(error.to_string()),
+    let offered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        provider
+            .expert_popularity_api()
+            .map(|api| api.offer_expert_ranking(ranking))
+    }));
+    match offered {
+        Ok(None) => ExpertRankingHandoff::NotAccepted,
+        Ok(Some(Ok(()))) => ExpertRankingHandoff::Taken,
+        Ok(Some(Err(error))) => ExpertRankingHandoff::Refused(error.to_string()),
+        Err(payload) => ExpertRankingHandoff::Refused(format!(
+            "the Provider panicked: {}",
+            panic_message(payload.as_ref())
+        )),
     }
+}
+
+/// The text of a panic payload, for display.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a panic without a message")
 }
 
 /// Checks a ranking against the Model Instance's configuration (design D2).

@@ -8,7 +8,7 @@
 //! with an unused custom section, or with the header of the bundled ranking
 //! changed so that the Component serves a ranking the Runtime must drop, or none.
 //! The graphs the Component builds are the same in every case, and no Provider here
-//! acts on a ranking, so the tokens must be the same too.
+//! acts on a ranking, so the Runtime must not change any token by it.
 
 use crate::tests_gguf_loading_e2e::{TinyExperts, write_tiny_gguf_bundle_shaped};
 use magnetar_integration_resident_provider::expert_ranking::{LoadStep, PopularityProvider};
@@ -234,11 +234,12 @@ fn the_ranking_is_offered_after_the_quota_and_the_weights() {
     );
 }
 
-/// Tasks 3.3 and 3.4: the Runtime serves the same tokens whatever became of the
+/// Tasks 3.3 and 3.4: the Runtime does not change tokens whatever became of the
 /// ranking: ignored, taken or refused by the Provider, dropped by the Runtime, or
-/// never served. No Provider here acts on a ranking, so this says nothing of one
-/// that does: such a Provider shows it with its own tests. Only a valid ranking
-/// reaches a Provider, and only one that declares it can use it.
+/// never served. It is a claim about the Runtime alone: no Provider here acts on a
+/// ranking, so it says nothing of a Provider that does, which shows its own tokens
+/// with its own tests. Only a valid ranking reaches a Provider, and only one that
+/// declares it can use it.
 #[test]
 fn the_runtime_serves_the_same_tokens_whatever_became_of_the_ranking() {
     let model = ranked_model();
@@ -292,6 +293,29 @@ fn the_runtime_serves_the_same_tokens_whatever_became_of_the_ranking() {
         assert!(offers.rankings().is_empty(), "{case}");
         assert_eq!(serve(&mut without), tokens, "{case}");
     }
+}
+
+/// Task 3.3: a Provider whose offer panics costs the hint and not the load. The
+/// load goes on, the offer is kept as refused, and the tokens are the same.
+#[test]
+fn a_provider_that_panics_on_the_ranking_does_not_stop_the_load() {
+    let model = ranked_model();
+    let served = component("tokens, a panicking Provider", Served::Ranking);
+
+    let mut ignored = load(&model, &served, Arc::new(ReferenceCpuProvider::new()));
+    let tokens = serve(&mut ignored);
+
+    let (provider, offers) = PopularityProvider::panicking();
+    let mut panicked = load(&model, &served, provider);
+    assert_eq!(offers.rankings().len(), 1);
+    let ExpertRankingHandoff::Refused(reason) = panicked.expert_ranking_handoff() else {
+        panic!(
+            "the Provider panicked, got {:?}",
+            panicked.expert_ranking_handoff()
+        );
+    };
+    assert!(reason.contains("panicked"), "{reason}");
+    assert_eq!(serve(&mut panicked), tokens);
 }
 
 /// Task 3.2: a Component compiled against a contract without `expert-priors` is
