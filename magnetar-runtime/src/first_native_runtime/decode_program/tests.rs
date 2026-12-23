@@ -188,9 +188,13 @@ fn refused_for_memory(programs: bool, left: u64) -> (u64, ReplayingRequest) {
 }
 
 /// A refusal of the Memory Manager during a replayed step is the step's error,
-/// as it is per node, whether it comes before the first Kernel or after some
-/// have run: the step is not run again behind it, the program is dropped, and
-/// once the memory is back a retry gives the per-node step's logits.
+/// as it is per node: the step is not run again behind it, the program is
+/// dropped, and once the memory is back a retry gives the per-node step's
+/// logits. What it proves is the workspace refusal path only (`allocate_workspace`
+/// in `decode_program.rs`, reached by the 600,000-byte case after an earlier
+/// Kernel ran). It does not reach the output re-admission (`admit_kernel_output`):
+/// the 0-byte case is refused by the workspace first, so removing that
+/// re-admission does not fail this test.
 #[test]
 fn a_memory_refusal_in_a_replayed_step_is_the_steps_error_and_leaves_a_retry_correct() {
     let reference = per_node(6);
