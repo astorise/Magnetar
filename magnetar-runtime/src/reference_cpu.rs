@@ -2138,7 +2138,7 @@ impl ReferenceCpuExecutor {
     /// exact (`keep-turboquant-kv-head-exact`).
     ///
     /// A block-codec store (`bf16`, `q8_0`, `q4_0`, `q2_0`) is persisted as
-    /// its compact codec bytes ([`CompactKvStore`]) -- the real allocation
+    /// its compact codec bytes (`CompactKvStore`) -- the real allocation
     /// the Provider's `kv_store_stored_bytes` report counts exactly -- not
     /// as an f32 mirror plus metadata (`quantize-kv-history` task 1.5,
     /// block-codec slice). An f32 store keeps the plain zeroed `HostTensor`.
