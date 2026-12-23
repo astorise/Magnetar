@@ -6,7 +6,11 @@
 //! registration both test files need.
 
 use magnetar_runtime::register_qwen_component_artifact;
-use std::{fs, io::Write};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 /// Reads the checked-in, real Qwen Component artifact this repository
 /// ships and registers it for production first-native generation to use
@@ -42,6 +46,53 @@ const REAL_COMPONENTS: [&str; 6] = [
     "olmo-real",
 ];
 
+fn component_manifest_path(artifact_path: &Path) -> PathBuf {
+    let mut path = artifact_path.as_os_str().to_os_string();
+    path.push(".magnetar-component.yaml");
+    PathBuf::from(path)
+}
+
+/// Returns the manifest for the bytes under test. A fresh Component can carry
+/// its own sidecar when its contract differs from the checked-in fixture; the
+/// qualification script renders that sidecar with the fresh digest. Without a
+/// sidecar, the historical behavior replaces the fixture digest and therefore
+/// still requires the fresh executable to have the fixture's WIT contract.
+fn component_manifest_bytes(
+    fixture_path: &Path,
+    original: &[u8],
+    override_path: Option<&Path>,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let digest = magnetar_runtime::ComponentDigest::sha256(bytes);
+    if let Some(override_path) = override_path {
+        let manifest_path = component_manifest_path(override_path);
+        if manifest_path.exists() {
+            let manifest = fs::read(&manifest_path).expect("fresh Component manifest is readable");
+            let manifest_text =
+                std::str::from_utf8(&manifest).expect("fresh Component manifest is UTF-8");
+            assert!(
+                manifest_text.contains(&digest.value),
+                "the fresh Component manifest pins its Component"
+            );
+            return manifest;
+        }
+    }
+
+    let original_digest = magnetar_runtime::ComponentDigest::sha256(original);
+    let manifest = fs::read_to_string(component_manifest_path(fixture_path))
+        .expect("checked-in Component manifest is readable");
+    assert!(
+        manifest.contains(&original_digest.value),
+        "the fixture manifest pins its Component"
+    );
+    manifest
+        .replace(&original_digest.value, &digest.value)
+        .into_bytes()
+}
+
+#[cfg(test)]
+mod tests;
+
 /// Registers [`REAL_COMPONENTS`] and returns the digest of the one whose
 /// manifest declares `family` (`compatibility.architecture_families`) --
 /// the checkpoint's architecture selects its Model Component, never its
@@ -63,22 +114,19 @@ pub(crate) fn real_component_for_architecture_family(
             "mistral-real" => std::env::var_os("MAGNETAR_MISTRAL_TEST_COMPONENT"),
             "olmo-real" => std::env::var_os("MAGNETAR_OLMO_TEST_COMPONENT"),
             _ => None,
-        };
-        let bytes = match override_path {
+        }
+        .map(PathBuf::from);
+        let bytes = match override_path.as_deref() {
             Some(path) => fs::read(path).expect("fresh Model Component is readable"),
             None => original.clone(),
         };
-        let original_digest = magnetar_runtime::ComponentDigest::sha256(&original);
-        let manifest = fs::read_to_string(format!("{path}.magnetar-component.yaml"))
-            .expect("checked-in real Component manifest is readable");
-        let digest = magnetar_runtime::ComponentDigest::sha256(&bytes);
-        assert!(
-            manifest.contains(&original_digest.value),
-            "the fixture manifest pins its Component"
+        let manifest = component_manifest_bytes(
+            Path::new(&path),
+            &original,
+            override_path.as_deref(),
+            &bytes,
         );
-        let manifest = manifest
-            .replace(&original_digest.value, &digest.value)
-            .into_bytes();
+        let digest = magnetar_runtime::ComponentDigest::sha256(&bytes);
         let trust = magnetar_runtime::ComponentTrustStore::default().trust_digest(&digest.value);
         let registered =
             magnetar_runtime::register_inference_component_artifact(bytes, manifest, &trust)
@@ -100,22 +148,19 @@ pub(crate) fn smollm2_component() -> magnetar_runtime::ComponentDigest {
         "{}/../../magnetar-runtime/fixtures/components/smollm2-graph.component.wasm",
         env!("CARGO_MANIFEST_DIR")
     );
-    let path = std::env::var_os("MAGNETAR_SMOLLM2_TEST_COMPONENT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| root.clone().into());
+    let override_path = std::env::var_os("MAGNETAR_SMOLLM2_TEST_COMPONENT").map(PathBuf::from);
+    let path = override_path.as_deref().unwrap_or_else(|| Path::new(&root));
     let bytes = fs::read(path).expect("SmolLM2 graph Component is readable");
     let digest = magnetar_runtime::ComponentDigest::sha256(&bytes);
     let original = fs::read(&root).expect("checked-in SmolLM2 graph Component is readable");
-    let original_digest = magnetar_runtime::ComponentDigest::sha256(&original);
-    let manifest = fs::read_to_string(format!("{root}.magnetar-component.yaml"))
-        .expect("SmolLM2 graph manifest is readable");
-    assert!(
-        manifest.contains(&original_digest.value),
-        "the fixture manifest must pin the checked-in Component"
+    let manifest = component_manifest_bytes(
+        Path::new(&root),
+        &original,
+        override_path.as_deref(),
+        &bytes,
     );
-    let manifest = manifest.replace(&original_digest.value, &digest.value);
     let trust = magnetar_runtime::ComponentTrustStore::default().trust_digest(&digest.value);
-    magnetar_runtime::register_inference_component_artifact(bytes, manifest.into_bytes(), &trust)
+    magnetar_runtime::register_inference_component_artifact(bytes, manifest, &trust)
         .expect("SmolLM2 graph Component registers")
         .digest
 }
