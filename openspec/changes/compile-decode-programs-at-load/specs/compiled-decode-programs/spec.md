@@ -63,6 +63,11 @@ An error the Provider or the Memory Manager reports once a replayed step has sta
 - **WHEN** a Kernel submission fails after others of the same replayed step have run
 - **THEN** the step fails with that error, no program is held for the request, and a retry of the same step gives the logits of the per-node step
 
+#### Scenario: The Memory Manager refuses in the middle of a replayed step
+
+- **WHEN** the Memory Manager refuses an allocation of a replayed step, before its first Kernel or after some have run
+- **THEN** the step fails with that error and is not run again behind it, no program is held for the request, and a retry once the memory is back gives the logits of the per-node step
+
 #### Scenario: Recurrent state cannot be staged in full
 
 - **WHEN** the copy of one of the step's recurrent states is refused after others have been copied

@@ -5,6 +5,9 @@ use super::super::tests::*;
 use super::*;
 use crate::ModelInstanceMutationKind;
 use crate::inference_api::RuntimeModelExecutionEngine;
+use crate::memory::{
+    MemoryAllocationClass, MemoryAllocationOwner, MemoryAllocationRequest, MemoryPlacement,
+};
 use std::sync::atomic::Ordering;
 
 /// A lifecycle whose steps no capture serves: they are a program's, or per
@@ -138,6 +141,67 @@ fn a_failure_in_a_replayed_step_is_the_steps_error_and_leaves_a_retry_correct() 
         assert_eq!(lifecycle.engine.step_replay.held_programs(), 0);
         lifecycle.decode(&mut request, 3);
         assert_eq!(request.steps, reference, "submission {submission}");
+    }
+}
+
+/// A request whose fourth decode step the Memory Manager refuses, because
+/// another owner holds all of the Runtime's memory but `left` bytes, and which
+/// is then run to its sixth. Returns how many Kernels the refused step
+/// submitted, and the request.
+fn refused_for_memory(programs: bool, left: u64) -> (u64, ReplayingRequest) {
+    const LIMIT: u64 = 1 << 22;
+    // Counts the submissions of a step, which has fewer Kernels than this.
+    const UNREACHED: u64 = 1_000;
+    let mut lifecycle = ReplayingLifecycle::with_max_runtime_bytes(Some(LIMIT));
+    lifecycle.engine.step_replay.set_enabled(false);
+    lifecycle.engine.step_replay.set_program_enabled(programs);
+    let mut request = lifecycle.start("refused", None);
+    lifecycle.decode(&mut request, 3);
+    let before = counts(&lifecycle);
+    assert_eq!(before.1, u64::from(programs), "the third step is replayed");
+    let memory = lifecycle.runtime.memory_mut();
+    let used = memory.pressure_snapshot().used_bytes;
+    let other = memory
+        .allocate(MemoryAllocationRequest::new(
+            MemoryAllocationClass::TemporaryWorkspace,
+            LIMIT - used - left,
+            MemoryPlacement::HostOrdinary,
+            MemoryAllocationOwner::Session("other".into()),
+        ))
+        .unwrap();
+    let countdown = &lifecycle.executor.fail_submission_in;
+    countdown.store(UNREACHED, Ordering::SeqCst);
+    let error = lifecycle
+        .decode_uncommitted(&mut request)
+        .expect_err("the step is refused");
+    assert!(
+        format!("{error:?}").contains("memory"),
+        "{left} bytes left: {error:?}"
+    );
+    let countdown = &lifecycle.executor.fail_submission_in;
+    let submitted = UNREACHED - countdown.swap(0, Ordering::SeqCst);
+    assert_eq!(counts(&lifecycle), before);
+    assert_eq!(lifecycle.engine.step_replay.held_programs(), 0);
+    lifecycle.runtime.memory_mut().release(other.id).unwrap();
+    lifecycle.decode(&mut request, 3);
+    (submitted, request)
+}
+
+/// A refusal of the Memory Manager during a replayed step is the step's error,
+/// as it is per node, whether it comes before the first Kernel or after some
+/// have run: the step is not run again behind it, the program is dropped, and
+/// once the memory is back a retry gives the per-node step's logits.
+#[test]
+fn a_memory_refusal_in_a_replayed_step_is_the_steps_error_and_leaves_a_retry_correct() {
+    let reference = per_node(6);
+    // With nothing left, the step's first write is refused. With 600,000
+    // bytes left, the 1 MiB workspace of a later Kernel is.
+    for (left, kernels_run) in [(0, false), (600_000, true)] {
+        let (per_node_submitted, _) = refused_for_memory(false, left);
+        let (submitted, request) = refused_for_memory(true, left);
+        assert_eq!(submitted, per_node_submitted, "{left} bytes left");
+        assert_eq!(submitted > 0, kernels_run, "{submitted} Kernels ran");
+        assert_eq!(request.steps, reference, "{left} bytes left");
     }
 }
 
