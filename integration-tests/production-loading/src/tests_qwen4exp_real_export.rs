@@ -51,8 +51,8 @@ use magnetar_runtime::production_model_ingestion::{
 };
 use magnetar_runtime::tokenizer::{EncodeInput, Tokenizer};
 use magnetar_runtime::{
-    GenerationParameters, ModelArtifactSource, ProductionGenerationRequest, ProductionLoadedModel,
-    PromptInput, StopConditions, production_model_fixture,
+    ExpertRankingHandoff, GenerationParameters, ModelArtifactSource, ProductionGenerationRequest,
+    ProductionLoadedModel, PromptInput, StopConditions, production_model_fixture,
 };
 use std::fmt::Write as _;
 use std::io::Read;
@@ -1574,42 +1574,10 @@ struct CudaRig {
     /// Each GPU's Kernel timings (empty unless nodes are synchronized).
     timings: Box<dyn Fn() -> Vec<KernelTimings>>,
     reset_timings: Box<dyn Fn()>,
-    /// Seeds each GPU's arena with the ranking in force (`set_expert_seed`): for each GPU one
-    /// line of the report, what it admitted or why it admitted nothing, and whether the seed was
-    /// applied (it admitted at least one pair).
-    seed: Box<dyn Fn() -> Vec<(String, bool)>>,
     /// What the routed-decode server has done since the process started, as one line, or an
     /// empty string when the mode is not running (it is off unless `MAGNETAR_CUDA_ROUTED_DECODE=1`
     /// and `CUDA_MODULE_LOADING=EAGER` are set; one GPU only).
     routed: Box<dyn Fn() -> String>,
-}
-
-/// What a seeding of one GPU's arena did, for the report, and whether it was applied: an error,
-/// no ranking in force and a seeding that admitted nothing all leave the arena as an unseeded
-/// run's, so none of them may be reported as the seeded arm.
-fn seed_line<E: std::fmt::Debug>(
-    result: Result<Option<magnetar_provider_cuda::kernels::SeedReport>, E>,
-) -> (String, bool) {
-    let applied = matches!(&result, Ok(Some(report)) if report.pairs > 0);
-    let line = match result {
-        Ok(Some(report)) => format!(
-            "{} pairs admitted ({} matrices, {:.0} MB read) in {:.2} s; left out: {} on another \
-             Device, {} without an arena class, {} without a free slot; already held: {}",
-            report.pairs,
-            report.matrices,
-            report.bytes_read as f64 / 1e6,
-            report.seconds,
-            report.other_device,
-            report.unplanned,
-            report.no_slot,
-            report.held,
-        ),
-        Ok(None) => {
-            "nothing to seed (no ranking in force, or no expert table of its layers)".into()
-        }
-        Err(error) => format!("the seeding failed: {error:?}"),
-    };
-    (line, applied)
 }
 
 /// The rig, or `None` when the CUDA Device(s) are not available.
@@ -1631,8 +1599,7 @@ fn cuda_rig() -> Option<CudaRig> {
             ),
         );
         let executor = multi.executor()?;
-        let (stats, reset, timings, seed, reset_timings) = (
-            executor.clone(),
+        let (stats, reset, timings, reset_timings) = (
             executor.clone(),
             executor.clone(),
             executor.clone(),
@@ -1641,16 +1608,6 @@ fn cuda_rig() -> Option<CudaRig> {
         let provider = multi.clone();
         return Some(CudaRig {
             provider,
-            seed: Box::new(move || {
-                seed.seed_expert_cache()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(gpu, result)| {
-                        let (line, applied) = seed_line(result);
-                        (format!("GPU {gpu}: {line}"), applied)
-                    })
-                    .collect()
-            }),
             stats: Box::new(move || stats.expert_cache_stats()),
             reset: Box::new(move || reset.reset_expert_cache_stats()),
             routed: Box::new(String::new),
@@ -1679,8 +1636,7 @@ fn cuda_rig() -> Option<CudaRig> {
         return None;
     }
     let executor = provider.executor()?;
-    let (stats, reset, timings, seed, reset_timings, routed) = (
-        executor.clone(),
+    let (stats, reset, timings, reset_timings, routed) = (
         executor.clone(),
         executor.clone(),
         executor.clone(),
@@ -1690,7 +1646,6 @@ fn cuda_rig() -> Option<CudaRig> {
     let memory = provider.clone();
     Some(CudaRig {
         provider,
-        seed: Box::new(move || vec![seed_line(seed.seed_expert_cache())]),
         stats: Box::new(move || vec![stats.expert_cache_stats()]),
         reset: Box::new(move || reset.reset_expert_cache_stats()),
         routed: Box::new(move || {
@@ -1707,80 +1662,52 @@ fn cuda_rig() -> Option<CudaRig> {
     })
 }
 
-/// `MAGNETAR_QWEN4EXP_EXPERT_SEED` seeds each GPU's arena with the ranking the Component served
-/// (`expert-priors`), once the model is loaded and before any request
-/// (`serve-expert-popularity-from-components`, task 4.1): `1` hands over the whole ranking, a
-/// number N its first N pairs (the arena takes what has a slot). Unset, `0` or empty seeds
-/// nothing, which is what a Provider does without a ranking. The lines are the report's: what the
-/// ranking was, what each arena admitted and what it then held.
+/// What became of the ranking the Component serves (`expert-priors`), for the report. With
+/// `MAGNETAR_CUDA_EXPERT_PRIORS=1` the CUDA Provider fills each GPU's arena from it when the
+/// Runtime offers it, at the end of the load and before any request
+/// (`serve-expert-popularity-from-components`, task 4.4). Empty without the switch, which is off
+/// by default.
 ///
-/// Asking for a seed the Model Instance does not have is an error, not a silent run without it:
-/// the measurement would compare the baseline with itself.
-fn seed_from_ranking(model: &ProductionLoadedModel, rig: &CudaRig) -> Vec<String> {
-    let Ok(setting) = std::env::var("MAGNETAR_QWEN4EXP_EXPERT_SEED") else {
-        return Vec::new();
-    };
-    let setting = setting.trim();
-    if setting.is_empty() || setting == "0" {
+/// A switch that filled nothing is an error, not a silent run without the ranking: the
+/// measurement would compare the baseline with itself.
+fn offered_ranking_lines(model: &ProductionLoadedModel, rig: &CudaRig) -> Vec<String> {
+    if std::env::var("MAGNETAR_CUDA_EXPERT_PRIORS").as_deref() != Ok("1") {
         return Vec::new();
     }
-    let first = match setting {
-        "1" => usize::MAX,
-        count => count
-            .parse()
-            .expect("MAGNETAR_QWEN4EXP_EXPERT_SEED is 0, 1 or the number of pairs to seed"),
-    };
     let ranking = model.expert_ranking().ranking().unwrap_or_else(|| {
         panic!(
-            "the seed was asked for and the Model Instance has no ranking: {:?}",
+            "expert_priors is on and the Model Instance has no ranking: {:?}",
             model.expert_ranking()
         )
     });
-    let pairs: Vec<u32> = ranking
-        .pairs()
-        .take(first)
-        .map(|(layer, expert)| (layer << 16) | expert)
-        .collect();
-    let taken = pairs.len();
-    let seed = magnetar_provider_cuda::kernels::ExpertSeed::new(
-        ranking.layers(),
-        ranking.experts_per_layer(),
-        pairs,
-    )
-    .unwrap_or_else(|error| panic!("the ranking does not make a seed: {error:?}"));
-    magnetar_provider_cuda::kernels::set_expert_seed(Some(seed));
+    let handoff = model.expert_ranking_handoff();
+    assert_eq!(*handoff, ExpertRankingHandoff::Taken);
+    let stats = (rig.stats)();
     let mut lines = vec![format!(
-        "- expert seed: the Component's ranking ({} layers of {} experts, {} pairs, source {:?}), \
-         the first {taken} handed to the arenas",
+        "- expert ranking: the Component's ({} layers of {} experts, {} pairs, source {:?}), \
+         offered at load",
         ranking.layers(),
         ranking.experts_per_layer(),
         ranking.len(),
         ranking.source(),
     )];
-    let started = Instant::now();
-    let mut not_applied = Vec::new();
-    for (line, applied) in (rig.seed)() {
-        if !applied {
-            not_applied.push(line.clone());
-        }
-        lines.push(format!("- expert seed, {line}"));
-    }
+    lines.extend(stats.iter().enumerate().map(|(gpu, stats)| {
+        format!(
+            "- expert ranking, GPU {gpu}: {} matrices admitted in {:.2} s",
+            stats.seeded, stats.seed_seconds
+        )
+    }));
+    // What the arenas held once loaded, and what the Device had left.
     lines.push(format!(
-        "- expert seed: {:.2} s from the call to the last arena done",
-        started.elapsed().as_secs_f64()
-    ));
-    // The arenas are filled on the copy stream: what they held when the seeding returned, and
-    // what the Device had left.
-    lines.push(format!(
-        "- after the seed: {}; Device memory: {}",
-        cache_lines(&(rig.stats)()).replace('\n', " "),
+        "- after the load: {}; Device memory: {}",
+        cache_lines(&stats).replace('\n', " "),
         (rig.memory)()
     ));
-    // The diagnostics first: a seeding that did not apply fails the run after they are printed,
-    // so it cannot pass as the seeded arm of an A/B.
-    if !not_applied.is_empty() {
+    // The diagnostics first: a run with an arena left empty fails after they are printed, so it
+    // cannot pass as the arm of an A/B that has the ranking.
+    if stats.iter().any(|stats| stats.seeded == 0) {
         eprintln!("{}", lines.join("\n"));
-        panic!("the seed was asked for and was not applied: {not_applied:?}");
+        panic!("expert_priors is on and a GPU's arena took no pair");
     }
     lines
 }
@@ -2003,7 +1930,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
     .unwrap_or_else(|error| panic!("the export loads: {error}"));
     let loading = started.elapsed();
     let memory_after_loading = (rig.memory)();
-    let seeding = seed_from_ranking(&model, &rig);
+    let ranking_lines = offered_ranking_lines(&model, &rig);
     let mapped = experts.mapped.lock().unwrap().clone();
     let whole = experts.read_whole.lock().unwrap().clone();
     let _ = writeln!(
@@ -2014,7 +1941,7 @@ fn qwen4exp_real_export_generates_on_cuda() {
         report,
         "- Device memory after loading: {memory_after_loading}"
     );
-    for line in &seeding {
+    for line in &ranking_lines {
         let _ = writeln!(report, "{line}");
     }
     let _ = writeln!(
