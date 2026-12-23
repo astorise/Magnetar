@@ -495,6 +495,12 @@ fn compact_store_rejects_invalid_writes_without_mutating() {
 /// unguarded early-return behavior this fails non-vacuously: the early return
 /// never stores the output (it reads back absent) and mutates the compact
 /// input in place.
+///
+/// Limit of the oracle (review finding #479.5): `MirrorOracle` is built on
+/// `TurboQuantStoreState::write`, which shares the codec under test. A codec
+/// bug is therefore caught only by the codec tests (the round-trip and
+/// `stored_bytes_are_the_bytes_the_codec_writes` tests), not by this test:
+/// this test pins the routing and the stored values, not the codec itself.
 #[test]
 fn kv_write_with_a_distinct_output_id_leaves_the_compact_input_unchanged() {
     for precision in BLOCK_PRECISIONS {
@@ -1031,4 +1037,151 @@ fn a_prefill_admits_each_store_at_its_report_and_measured_actual() {
             "{request_id}: the prefill checked at least one pooled store (a fixture with no usable width/head must not pass vacuously)"
         );
     }
+}
+
+/// Review finding #479.1: an id held in BOTH `compact_stores` and `storage`
+/// is measured as the SUM of its compact codec bytes and its f32 mirror,
+/// never as the compact entry alone. No production path builds that state
+/// (the invariant is documented on `compact_stores`), so the test builds it
+/// through the `#[cfg(test)]` accessor `persist_mirror_beside_compact_for_test`.
+/// Reverting `actual_allocation_bytes` to an early return on a compact hit
+/// makes the final assertion fail, because the measurement then drops the
+/// mirror's bytes.
+#[test]
+fn actual_allocation_bytes_sums_a_compact_store_and_a_mirror_under_one_id() {
+    let executor = ReferenceCpuExecutor::new();
+    let id = TensorResourceId::new("duplicate-owner");
+    let created = executor.write_zeroed_kv_store_with_exact_head(
+        &id,
+        &[CAPACITY, WIDTH],
+        KvStorePrecision::Q8_0,
+        HEAD,
+        0,
+    );
+    assert!(created, "the compact store is created");
+    let compact_bytes = executor
+        .actual_allocation_bytes(&id)
+        .expect("the compact store is measured");
+    assert!(compact_bytes > 0, "the compact store persists codec bytes");
+    let mirror = HostTensor::new(
+        [CAPACITY, WIDTH],
+        pseudo_random_values((CAPACITY * WIDTH) as usize, 401),
+    )
+    .unwrap();
+    let mirror_bytes = mirror.data.len() as u64 * std::mem::size_of::<f32>() as u64;
+    executor.persist_mirror_beside_compact_for_test(id.clone(), mirror);
+    assert_eq!(
+        executor.actual_allocation_bytes(&id),
+        Some(compact_bytes + mirror_bytes),
+        "an id owned by both maps is measured as the sum of both, not the compact entry alone"
+    );
+}
+
+/// Review finding #479.2: a plain whole-tensor `write_tensor` on a compact id
+/// replaces the compact store with an f32 mirror. Afterwards no compact entry
+/// remains, only the mirror's bytes are measured, and the id reads back the
+/// written f32 values exactly rather than their codec round trip. Reverting
+/// the compact removal in `write_tensor` makes this fail: the read then goes
+/// through the compact codec and the measurement includes its bytes.
+#[test]
+fn a_plain_write_tensor_on_a_compact_id_leaves_no_compact_entry_and_reads_back_the_mirror() {
+    let (executor, _api, id, _memory) =
+        create_admitted_store(KvStorePrecision::Q4_0, 0, "plain-write");
+    let values = pseudo_random_values((CAPACITY * WIDTH) as usize, 419);
+    let tensor = HostTensor::new([CAPACITY, WIDTH], values).unwrap();
+    // Non-vacuity: the codec round trip of these values differs from them,
+    // so a read through the compact store could not pass the bit comparison.
+    let mut round_trip = MirrorOracle::new(KvStorePrecision::Q4_0, 0);
+    round_trip.write(&tensor.data, 0);
+    assert_ne!(
+        bits(&round_trip.mirror),
+        bits(&tensor.data),
+        "the Q4_0 round trip differs from the written values (non-vacuous)"
+    );
+
+    executor.write_tensor(id.clone(), tensor.clone());
+
+    assert!(
+        executor.kv_store_precision(&id).is_none(),
+        "a plain write leaves no compact entry"
+    );
+    assert_eq!(
+        executor.actual_allocation_bytes(&id),
+        Some(CAPACITY * WIDTH * std::mem::size_of::<f32>() as u64),
+        "only the f32 mirror is measured"
+    );
+    let read = executor
+        .read_tensor(&id)
+        .expect("the id reads back after the plain write");
+    assert_eq!(
+        bits(&read.data),
+        bits(&tensor.data),
+        "the id reads back the written f32 mirror, not the codec round trip"
+    );
+}
+
+/// Review finding #479.4 (optional, pinned): the KV commit's presence check
+/// in `promote_pending_kv_layer_role` answers `KvCacheUnavailable` for a
+/// pending resource the Provider does not hold, before any copy is
+/// attempted, and promotes a present compact store, keeping its compact
+/// status. Without the check, a missing pending resource would surface as a
+/// Memory admission error from `copy_tensor_admitted` instead, so the first
+/// assertion fails on reverting the check. The check's `resident_shape`
+/// preference over `read_tensor_value` is not isolated here: that needs a
+/// Provider that answers only the older read path.
+#[test]
+fn the_kv_commit_presence_check_pins_missing_and_present_pending_stores() {
+    let executor = Arc::new(ReferenceCpuExecutor::new());
+    let api: Arc<dyn ProviderExecutionApi> = executor.clone();
+    let mut runtime = Runtime::builder()
+        .config(crate::RuntimeConfig::default())
+        .build()
+        .expect("a bare runtime builds");
+    let cache = crate::kv_cache::KvCacheId::new("presence-check").unwrap();
+    let missing = TensorResourceId::new("presence-missing");
+    let absent = crate::first_native_runtime::kv_state::promote_pending_kv_layer_role(
+        &mut runtime,
+        &api,
+        &provider(),
+        &cache,
+        0,
+        "k",
+        &missing,
+    );
+    assert!(
+        matches!(absent, Err(InferenceApiError::KvCacheUnavailable { .. })),
+        "a missing pending store is KvCacheUnavailable, not a copy failure: {absent:?}"
+    );
+
+    let pending = TensorResourceId::new("presence-pending");
+    let reported = api
+        .kv_store_stored_bytes(KvStorePrecision::Q8_0, CAPACITY, WIDTH, HEAD, 0)
+        .expect("q8_0 stores 64-wide heads");
+    admit_store(runtime.memory_mut(), &pending, reported);
+    assert!(
+        executor.write_zeroed_kv_store_with_exact_head(
+            &pending,
+            &[CAPACITY, WIDTH],
+            KvStorePrecision::Q8_0,
+            HEAD,
+            0,
+        ),
+        "the pending compact store is created"
+    );
+    let (committed, _allocation) =
+        crate::first_native_runtime::kv_state::promote_pending_kv_layer_role(
+            &mut runtime,
+            &api,
+            &provider(),
+            &cache,
+            0,
+            "k",
+            &pending,
+        )
+        .expect("a present compact pending store promotes");
+    assert_eq!(
+        executor.kv_store_precision(&committed),
+        Some((KvStorePrecision::Q8_0, HEAD)),
+        "the promoted store keeps its compact status"
+    );
 }
