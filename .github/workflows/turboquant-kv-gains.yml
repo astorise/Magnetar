@@ -41,7 +41,8 @@ on:
       precisions:
         description: >-
           Comma-separated KV precisions, f32 first (bf16, q8_0, tq4, tq3; one
-          the Provider does not store fails the test).
+          the Provider does not store fails the test). K/V names one for each,
+          such as q8_0/bf16.
         required: false
         default: f32,tq4,tq3
       new_tokens:
