@@ -34,7 +34,7 @@ Before a ranking is handed on, the Runtime checks that `layers` and `experts-per
 
 The Runtime invokes `expert-priors` once, after `model-config` is bound for the Model Instance, and keeps the result. It hands a valid ranking to each Provider that declares it can use one, as an optional hint beside the host-memory quota it already owns (D9 of the exploration change). The Provider decides what to seed and how much, within the quota. A Provider that ignores it computes the same tokens.
 
-What the hint is in the Provider API (a field of the residency or placement request, or a separate call) is left to the implementation tasks, because it must follow `operate-budgeted-weight-residency` and `execute-and-cache-moe-experts`, which own that surface and are not implemented.
+The hint is an optional Provider capability with an absent default, not part of the execution API (owner decision C8): `Provider::expert_popularity_api` returns the API of a Provider that can use a ranking, `None` otherwise. The Runtime calls it once for each Model Instance, after the host-memory quota is applied and the weights are written and before any request, so a Provider seeds an empty cache whose bounds are already known. An error is kept with the instance as a diagnostic and costs the hint alone. The Provider receives the checked ranking in order, not scores (C9).
 
 ### D4. Keyed by shape, selected by the Component
 
@@ -78,8 +78,8 @@ The replay of the proposal predicts a gain on the first appearance only, and a g
 
 ## Open Questions
 
-1. **Where the hint lives in the Provider API** (D3), after the residency changes.
-2. **The size bound of a ranking** (D2): the largest bundled file has 24,576 pairs, 98,304 bytes as a list of `u32`.
+1. **Where the hint lives in the Provider API** (D3). Resolved by owner decision C8: an optional Provider capability.
+2. **The size bound of a ranking** (D2). Resolved by owner decision C8: 24,576 pairs, 98,304 bytes as a list of `u32`, the size of the largest bundled file. A checkpoint with more pairs lists its hottest 24,576.
 3. **The decision rule** of the measurement (ten points of prompt hit rate on the first appearance).
 4. **Whether a ranking should also carry per-pair weights** (a count of routings) for Providers that want to size a tier by coverage. Strata's file stores only the rank, so the bundled rankings cannot.
 5. **A second source of rankings**: who builds them from Magnetar's routing traces, with which prompts, and who declares them representative (the replay's two questions are not).
