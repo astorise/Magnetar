@@ -1,8 +1,8 @@
 ## 1. CUDA Provider
 
 - [x] 1.1 Two terms as an option, off by default (astorise/Magnetar-provider-CUDA#99, merged), with the conformance test that the default gives the three-term values bit for bit.
-- [ ] 1.2 Int8 products as an option, off by default, with their conformance test on `Q8_0`, `Q4_K` and `Q6_K`.
-- [ ] 1.3 Pin the Provider that has both.
+- [x] 1.2 Int8 products as an option, off by default (astorise/Magnetar-provider-CUDA#101, merged), with their conformance test on `Q8_0`, `Q4_K` and `Q6_K`.
+- [x] 1.3 Pin the Provider that has both (`repositories.lock`, 2738eea4).
 
 ## 2. Qualification
 
