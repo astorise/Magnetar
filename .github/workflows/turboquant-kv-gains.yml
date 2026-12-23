@@ -18,6 +18,12 @@ name: TurboQuant KV gains
 # with the option off and then on, the refusal of a context that cannot fit,
 # and TTFT and TPOT of one that fits. The default checkpoints then narrow to
 # mistral-7b-q4_k_m; contexts and precisions are not read.
+#
+# With `quality`, `kv_precision_quality_on_cuda` runs after the gains on the
+# same checkpoint: the precisions on different texts of this repository -
+# f32's 128 greedy tokens, the perplexity's change, the logits' differences,
+# and what A3 of docs/owner-decisions.md would allow each precision
+# (`quantize-kv-history`, task 4.1). It measures, and gates nothing.
 on:
   workflow_dispatch:
     inputs:
@@ -32,7 +38,9 @@ on:
         required: false
         default: 512,4096,16384,32768
       precisions:
-        description: Comma-separated KV precisions, f32 first.
+        description: >-
+          Comma-separated KV precisions, f32 first (bf16, q8_0, tq4, tq3; one
+          the Provider does not store fails the test).
         required: false
         default: f32,tq4,tq3
       new_tokens:
@@ -46,6 +54,14 @@ on:
         type: boolean
         required: false
         default: false
+      quality:
+        description: >-
+          Also measure the precisions' quality on texts of this repository:
+          comma-separated TOKENSxTEXTS, such as 600x48,4096x8. Empty for the
+          gains alone; not read with early_refusal. Mistral 7B takes 25 minutes
+          a precision for 600x48,4096x8,16384x2, of the job's 180.
+        required: false
+        default: ""
 
 # One GPU runner: never alongside the smoke tests.
 concurrency:
@@ -94,6 +110,7 @@ jobs:
           MAGNETAR_KV_GAINS_PRECISIONS: ${{ inputs.precisions }}
           MAGNETAR_KV_GAINS_NEW_TOKENS: ${{ inputs.new_tokens }}
           EARLY_REFUSAL: ${{ inputs.early_refusal }}
+          MAGNETAR_KV_QUALITY_CASES: ${{ inputs.quality }}
           MAGNETAR_REQUIRE_CUDA: "1"
           # No pooled KV sets: each context's stores are freed after it, so
           # one context's stores never count against the next.
@@ -149,6 +166,12 @@ jobs:
             MAGNETAR_KV_GAINS_LABEL="$label" \
             MAGNETAR_KV_GAINS_REPORT="$reports/$label.md" \
               cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label.log" || { echo "::error::$label: the $what test failed"; status=1; }
+            if [ -n "$MAGNETAR_KV_QUALITY_CASES" ] && [ "$EARLY_REFUSAL" != "true" ]; then
+              MAGNETAR_KV_GAINS_CHECKPOINT_DIR="$dir" \
+              MAGNETAR_KV_GAINS_LABEL="$label" \
+              MAGNETAR_KV_GAINS_REPORT="$reports/$label-quality.md" \
+                cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml kv_precision_quality_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-quality.log" || { echo "::error::$label: the quality test failed"; status=1; }
+            fi
             rm -rf "$dir"
           done
           exit "$status"
