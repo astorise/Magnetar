@@ -1761,6 +1761,17 @@ fn a_component_taking_history_as_inputs_declares_that_layout() {
             .as_deref(),
         Some("history-inputs")
     );
+    // The key must not change with what the cache still holds: the graphs go,
+    // the Component's way of keeping its history stays.
+    model.graph_cache.set_fusion_provider(None);
+    assert!(model.graph_cache.get(length).is_none());
+    assert_eq!(
+        model
+            .prefix_compatibility(&probe, None)
+            .kv_layout
+            .as_deref(),
+        Some("history-inputs")
+    );
     model
         .step_cancel(&mut probe)
         .expect("probe session cancels");

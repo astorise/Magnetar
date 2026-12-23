@@ -355,23 +355,21 @@ impl ProductionLoadedModel {
         );
         compatibility.quantization_mode = kv_quantization_mode(precisions);
         compatibility.model_scope = self.model_bound_prefix_scope();
-        compatibility.kv_layout = self.prefix_kv_layout(session);
+        compatibility.kv_layout = self.prefix_kv_layout();
         compatibility
     }
 
-    /// The layout of the KV history `session` writes: `None` for in-place
-    /// contiguous rows. A copy-based engine, and a Component that takes its
-    /// history as graph inputs, keep it by copy instead.
-    fn prefix_kv_layout(&self, session: &FirstNativeStepSession) -> Option<String> {
+    /// The layout of the KV history this model's sessions write: `None` for
+    /// in-place contiguous rows. A copy-based engine, and a Component that
+    /// takes its history as graph inputs, keep it by copy instead. Opening a
+    /// session builds its graphs, so the Component's way is known for every
+    /// key, and it does not depend on which graphs are still cached.
+    fn prefix_kv_layout(&self) -> Option<String> {
         if self.execution_engine.copy_based_kv {
             return Some("copied".into());
         }
-        let graph_length = self
-            .execution_engine
-            .prefill_graph_length(session.request.input_token_ids.len() as u64);
         self.graph_cache
-            .get(graph_length)
-            .is_some_and(|graphs| graphs.history_input)
+            .takes_history_inputs()
             .then(|| "history-inputs".into())
     }
 
