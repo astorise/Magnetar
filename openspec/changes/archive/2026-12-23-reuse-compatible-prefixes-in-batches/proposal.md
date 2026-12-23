@@ -9,7 +9,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Use versioned compatibility keys and policy-scoped sealed page ownership. Compare Radix/Trie indexing empirically; integrate matches into batch admission and measure saved prefill rather than lookup counts.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
@@ -26,16 +26,16 @@ None by default; profile-specific replacements, where required, are enumerated i
 Owning layer: Runtime prefix index and scheduler. Implementation may span Magnetar and the appropriate pinned Component, Provider, Format or Loader repositories; submodule revisions are updated only after their own validation. No runtime code, dependencies, WIT or canonical specifications are changed by this proposal.
 
 Existing contracts to reuse:
-- [`prefix-cache`](../../specs/prefix-cache/spec.md)
-- [`kv-cache`](../../specs/kv-cache/spec.md)
-- [`generation`](../../specs/generation/spec.md)
-- [`continuous-batching`](../../specs/continuous-batching/spec.md)
+- [`prefix-cache`](../../../specs/prefix-cache/spec.md)
+- [`kv-cache`](../../../specs/kv-cache/spec.md)
+- [`generation`](../../../specs/generation/spec.md)
+- [`continuous-batching`](../../../specs/continuous-batching/spec.md)
 
 ## Dependencies
 
-- `A02`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
-- `D06`: [`operate-paged-kv-storage`](../operate-paged-kv-storage/proposal.md).
-- `E01`: [`serve-continuous-batches-with-qos`](../serve-continuous-batches-with-qos/proposal.md).
+- `A02`: [`qualify-real-checkpoint-performance`](../../qualify-real-checkpoint-performance/proposal.md).
+- `D06`: [`operate-paged-kv-storage`](../2026-12-20-operate-paged-kv-storage/proposal.md).
+- `E01`: [`serve-continuous-batches-with-qos`](../../serve-continuous-batches-with-qos/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
