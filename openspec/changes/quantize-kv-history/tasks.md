@@ -9,9 +9,9 @@
 
 ## 2. CUDA Provider: bf16
 
-- [ ] 2.1 `bf16` stores: `kv-write` rounding, capture-safe at the advancing offset; download/expand to f32.
-- [ ] 2.2 Attention variants (split-KV decode, grouped-query 64/128, block, tiled, Tensor Core prefill) reading `bf16` K and V into their shared tiles.
-- [ ] 2.3 Conformance against the Reference CPU on the dequantized history, 1-4,096 keys, causal and windowed, decode and prefill, captured and uncaptured.
+- [x] 2.1 `bf16` stores: `kv-write` rounding, capture-safe at the advancing offset; download/expand to f32 (astorise/Magnetar-provider-CUDA#102, merged).
+- [x] 2.2 Attention variants (split-KV decode, grouped-query 64/128, block, tiled, Tensor Core prefill) reading `bf16` K and V into their shared tiles.
+- [x] 2.3 Conformance against the Reference CPU on the dequantized history, 1-4,096 keys, causal and windowed, decode and prefill, captured and uncaptured.
 
 ## 3. CUDA Provider: q8_0 (then q4_0)
 
