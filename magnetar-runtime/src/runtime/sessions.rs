@@ -4,9 +4,10 @@ use super::*;
 use crate::SamplingRngState;
 use crate::inference_state::{
     ImportDestination, InferenceStateError, InferenceStateStore, RestoreTarget, StateAuthorization,
-    StateCodecLimits, TokenIdentity, capture_kv_state, decode_envelope, encode_envelope,
-    token_identity_digest, verify_token_identity,
+    StateCodecLimits, TokenIdentity, capture_kv_state_with_recurrent, decode_envelope,
+    encode_envelope, token_identity_digest, verify_token_identity,
 };
+use crate::inference_state_recurrent::RecurrentExpectation;
 
 impl Runtime {
     pub fn create_inference_session(
@@ -321,6 +322,30 @@ impl Runtime {
         limits: &StateCodecLimits,
         tokens: Option<TokenIdentity<'_>>,
     ) -> Result<Vec<u8>, InferenceStateError> {
+        self.export_session_state_with_recurrent(
+            session,
+            rng,
+            authorization,
+            limits,
+            tokens,
+            &RecurrentExpectation::default(),
+        )
+    }
+
+    /// [`Self::export_session_state`] for a model that keeps recurrent state.
+    /// `recurrent` names the slots (from the model's decode graph) and the
+    /// layers its configuration says keep no K/V; the session's cache must hold
+    /// exactly that state, committed at its committed length. The envelope is
+    /// then format version 4.
+    pub fn export_session_state_with_recurrent(
+        &self,
+        session: &InferenceSessionId,
+        rng: &SamplingRngState,
+        authorization: StateAuthorization,
+        limits: &StateCodecLimits,
+        tokens: Option<TokenIdentity<'_>>,
+        recurrent: &RecurrentExpectation,
+    ) -> Result<Vec<u8>, InferenceStateError> {
         if self.inference_states.is_none() {
             return Err(InferenceStateError::TransferDisabled);
         }
@@ -354,7 +379,14 @@ impl Runtime {
             .ok_or(InferenceStateError::CaptureUnsupported {
                 reason: "the KV cache's Provider exposes no execution API",
             })?;
-        let mut envelope = capture_kv_state(provider.as_ref(), cache, rng, authorization, limits)?;
+        let mut envelope = capture_kv_state_with_recurrent(
+            provider.as_ref(),
+            cache,
+            rng,
+            authorization,
+            limits,
+            recurrent,
+        )?;
         envelope.token_digest =
             tokens.map(|tokens| token_identity_digest(tokens.prompt, tokens.committed));
         encode_envelope(&envelope, limits)
@@ -385,8 +417,40 @@ impl Runtime {
         bytes: &[u8],
         limits: &StateCodecLimits,
         destination: &ImportDestination,
+        template: KvCache,
+        tokens: Option<TokenIdentity<'_>>,
+    ) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
+        let recurrent = RecurrentExpectation {
+            kv_less_layers: crate::inference_state::kv_less_layers_of(&template.layout)?,
+            slots: Vec::new(),
+        };
+        self.import_session_state_with_recurrent(
+            provider_name,
+            request,
+            bytes,
+            limits,
+            destination,
+            template,
+            tokens,
+            &recurrent,
+        )
+    }
+
+    /// [`Self::import_session_state`] for a destination whose model keeps the
+    /// recurrent state in `recurrent`. The restored slots are bound with the
+    /// K/V, or nothing is: a refusal at any point removes the new session and
+    /// releases every Provider resource and MemoryManager allocation made.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_session_state_with_recurrent(
+        &mut self,
+        provider_name: &str,
+        request: SessionCreationRequest,
+        bytes: &[u8],
+        limits: &StateCodecLimits,
+        destination: &ImportDestination,
         mut template: KvCache,
         tokens: Option<TokenIdentity<'_>>,
+        recurrent: &RecurrentExpectation,
     ) -> Result<(InferenceSessionId, KvCacheId), InferenceStateError> {
         if self.inference_states.is_none() {
             return Err(InferenceStateError::TransferDisabled);
@@ -405,7 +469,7 @@ impl Runtime {
             .create_inference_session(request)
             .map_err(|_| InferenceStateError::Binding { field: "session" })?;
         let restored = match self.inference_states.as_mut() {
-            Some(store) => store.import_bound(
+            Some(store) => store.import_bound_with_recurrent(
                 session.clone(),
                 bytes,
                 limits,
@@ -416,6 +480,7 @@ impl Runtime {
                     memory: &mut self.memory,
                     provider: provider.as_ref(),
                 },
+                recurrent,
             ),
             None => Err(InferenceStateError::TransferDisabled),
         };
