@@ -1281,6 +1281,7 @@ dependencies = [
 name = "magnetar-integration-resident-provider"
 version = "0.1.0"
 dependencies = [
+ "magnetar-provider-api",
  "magnetar-runtime",
 ]
 

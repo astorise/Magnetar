@@ -11,23 +11,20 @@
 //! acts on a ranking, so the tokens must be the same too.
 
 use crate::tests_gguf_loading_e2e::{TinyExperts, write_tiny_gguf_bundle_shaped};
+use magnetar_integration_resident_provider::expert_ranking::{LoadStep, PopularityProvider};
 use magnetar_loader_gguf::GgufIngestor;
-use magnetar_provider_api::HostMemoryQuota;
 use magnetar_runtime::model::ModelTrustStore;
 use magnetar_runtime::production_model_ingestion::{
     ProductionIngestionResult, ProductionModelArtifactIngestor, ProductionModelSource,
 };
 use magnetar_runtime::tokenizer::Tokenizer;
 use magnetar_runtime::{
-    ComponentDigest, ExpertRanking, ExpertRankingHandoff, ExpertRankingOutcome,
-    ExpertRankingRejection, HostTensor, ModelArtifactSource, ProductionLoadedModel, PromptInput,
-    Provider, ProviderCancellationOutcome, ProviderExecutionApi, ProviderExecutionError,
-    ProviderExecutionHandle, ProviderExecutionRequest, ProviderExecutionResult,
-    ProviderExecutionStatus, ProviderExpertPopularityApi, ReferenceCpuProvider, TensorResourceId,
-    TensorValue, production_model_fixture, registered_component_expert_priors_invocations,
+    ComponentDigest, ExpertRankingHandoff, ExpertRankingOutcome, ExpertRankingRejection,
+    ModelArtifactSource, ProductionLoadedModel, PromptInput, Provider, ReferenceCpuProvider,
+    production_model_fixture, registered_component_expert_priors_invocations,
 };
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The shape of one of the three rankings the Component bundles.
 const LAYERS: u32 = 40;
@@ -133,207 +130,6 @@ fn component(case: &str, served: Served) -> ComponentDigest {
         .digest
 }
 
-/// The Reference CPU Provider with an expert popularity API that keeps what it
-/// is offered and then answers as it was told to.
-struct PopularityProvider {
-    inner: ReferenceCpuProvider,
-    offers: Arc<Offers>,
-    /// Stands in for the inner execution API while a load is recorded.
-    recorder: Option<Arc<LoadRecorder>>,
-}
-
-struct Offers {
-    refuse: bool,
-    rankings: Mutex<Vec<ExpertRanking>>,
-    steps: LoadSteps,
-}
-
-/// What a load did with the Provider, in order; a step repeated at once counts
-/// once.
-#[derive(Clone, Default)]
-struct LoadSteps(Arc<Mutex<Vec<LoadStep>>>);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoadStep {
-    Quota,
-    Weights,
-    Offer,
-}
-
-impl LoadSteps {
-    fn record(&self, step: LoadStep) {
-        let mut steps = self.0.lock().unwrap();
-        if steps.last() != Some(&step) {
-            steps.push(step);
-        }
-    }
-}
-
-impl ProviderExpertPopularityApi for Offers {
-    fn offer_expert_ranking(&self, ranking: &ExpertRanking) -> Result<(), ProviderExecutionError> {
-        self.steps.record(LoadStep::Offer);
-        self.rankings.lock().unwrap().push(ranking.clone());
-        if self.refuse {
-            return Err(ProviderExecutionError::new(
-                magnetar_runtime::ProviderExecutionErrorCode::UnsupportedOperation,
-                magnetar_runtime::ProviderExecutionPhase::Submit,
-                magnetar_runtime::ProviderBinding::new("popularity"),
-                None,
-                "no cache to seed",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl PopularityProvider {
-    fn new(refuse: bool) -> (Arc<Self>, Arc<Offers>) {
-        let offers = Arc::new(Offers {
-            refuse,
-            rankings: Mutex::new(Vec::new()),
-            steps: LoadSteps::default(),
-        });
-        let provider = Arc::new(Self {
-            inner: ReferenceCpuProvider::new(),
-            offers: offers.clone(),
-            recorder: None,
-        });
-        (provider, offers)
-    }
-
-    /// A Provider that records its load and can serve no request.
-    fn recording() -> (Arc<Self>, LoadSteps) {
-        let inner = ReferenceCpuProvider::new();
-        let steps = LoadSteps::default();
-        let recorder = LoadRecorder {
-            inner: inner.execution_api().expect("the Reference CPU executes"),
-            steps: steps.clone(),
-        };
-        let provider = Arc::new(Self {
-            inner,
-            offers: Arc::new(Offers {
-                refuse: false,
-                rankings: Mutex::new(Vec::new()),
-                steps: steps.clone(),
-            }),
-            recorder: Some(Arc::new(recorder)),
-        });
-        (provider, steps)
-    }
-}
-
-/// The Reference CPU's execution API, recording the quota and the weight writes.
-/// It passes on what a load calls and leaves the Kernels to the default, which
-/// refuses them.
-struct LoadRecorder {
-    inner: Arc<dyn ProviderExecutionApi>,
-    steps: LoadSteps,
-}
-
-impl ProviderExecutionApi for LoadRecorder {
-    fn apply_host_memory_quota(
-        &self,
-        quota: &HostMemoryQuota,
-    ) -> Result<(), ProviderExecutionError> {
-        self.steps.record(LoadStep::Quota);
-        self.inner.apply_host_memory_quota(quota)
-    }
-
-    fn write_tensor(
-        &self,
-        id: TensorResourceId,
-        tensor: HostTensor,
-    ) -> Result<(), ProviderExecutionError> {
-        self.steps.record(LoadStep::Weights);
-        self.inner.write_tensor(id, tensor)
-    }
-
-    fn write_tensor_value(
-        &self,
-        id: TensorResourceId,
-        value: TensorValue,
-    ) -> Result<(), ProviderExecutionError> {
-        self.steps.record(LoadStep::Weights);
-        self.inner.write_tensor_value(id, value)
-    }
-
-    fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
-        self.inner.read_tensor(id)
-    }
-
-    fn read_tensor_value(&self, id: &TensorResourceId) -> Option<TensorValue> {
-        self.inner.read_tensor_value(id)
-    }
-
-    fn resident_shape(&self, id: &TensorResourceId) -> Option<Vec<u64>> {
-        self.inner.resident_shape(id)
-    }
-
-    fn submit(
-        &self,
-        request: ProviderExecutionRequest,
-    ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
-        self.inner.submit(request)
-    }
-
-    fn status(
-        &self,
-        handle: &ProviderExecutionHandle,
-    ) -> Result<ProviderExecutionStatus, ProviderExecutionError> {
-        self.inner.status(handle)
-    }
-
-    fn cancel(
-        &self,
-        handle: &ProviderExecutionHandle,
-    ) -> Result<ProviderCancellationOutcome, ProviderExecutionError> {
-        self.inner.cancel(handle)
-    }
-
-    fn complete(
-        &self,
-        handle: &ProviderExecutionHandle,
-    ) -> Result<ProviderExecutionResult, ProviderExecutionError> {
-        self.inner.complete(handle)
-    }
-
-    fn release(&self, handle: ProviderExecutionHandle) -> Result<(), ProviderExecutionError> {
-        self.inner.release(handle)
-    }
-}
-
-impl Provider for PopularityProvider {
-    fn metadata(&self) -> magnetar_runtime::ProviderMetadata {
-        self.inner.metadata()
-    }
-
-    fn register(
-        &self,
-        registry: &mut magnetar_runtime::ProviderRegistry,
-    ) -> Result<(), magnetar_runtime::ProviderError> {
-        self.inner.register(registry)
-    }
-
-    fn devices(&self) -> Vec<Arc<dyn magnetar_runtime::Device>> {
-        self.inner.devices()
-    }
-
-    fn kernel_advertisements(&self) -> Vec<magnetar_runtime::KernelAdvertisement> {
-        self.inner.kernel_advertisements()
-    }
-
-    fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
-        match &self.recorder {
-            Some(recorder) => Some(recorder.clone()),
-            None => self.inner.execution_api(),
-        }
-    }
-
-    fn expert_popularity_api(&self) -> Option<Arc<dyn ProviderExpertPopularityApi>> {
-        Some(self.offers.clone())
-    }
-}
-
 fn load(
     model: &Model,
     component: &ComponentDigest,
@@ -411,10 +207,7 @@ fn a_model_instance_asks_for_its_ranking_once_and_keeps_it() {
     serve(&mut loaded);
     assert_eq!(invocations(&component), 1, "a request asked again");
     assert_eq!(loaded.expert_ranking().ranking(), Some(&kept));
-    assert_eq!(
-        *offers.rankings.lock().unwrap(),
-        std::slice::from_ref(&kept)
-    );
+    assert_eq!(offers.rankings(), std::slice::from_ref(&kept));
 
     // Another instance of the same Component asks for itself.
     let second = load(&model, &component, Arc::new(ReferenceCpuProvider::new()));
@@ -436,7 +229,7 @@ fn the_ranking_is_offered_after_the_quota_and_the_weights() {
         ExpertRankingHandoff::Taken
     );
     assert_eq!(
-        *steps.0.lock().unwrap(),
+        steps.recorded(),
         [LoadStep::Quota, LoadStep::Weights, LoadStep::Offer]
     );
 }
@@ -462,7 +255,7 @@ fn the_runtime_serves_the_same_tokens_whatever_became_of_the_ranking() {
     for refuse in [false, true] {
         let (provider, offers) = PopularityProvider::new(refuse);
         let mut offered = load(&model, &served, provider);
-        assert_eq!(offers.rankings.lock().unwrap().len(), 1);
+        assert_eq!(offers.rankings().len(), 1);
         assert_eq!(
             matches!(
                 offered.expert_ranking_handoff(),
@@ -496,7 +289,7 @@ fn the_runtime_serves_the_same_tokens_whatever_became_of_the_ranking() {
             ExpertRankingHandoff::NoRanking,
             "{case}"
         );
-        assert!(offers.rankings.lock().unwrap().is_empty(), "{case}");
+        assert!(offers.rankings().is_empty(), "{case}");
         assert_eq!(serve(&mut without), tokens, "{case}");
     }
 }
@@ -516,5 +309,5 @@ fn a_component_of_an_earlier_contract_is_never_asked() {
     serve(&mut loaded);
     assert_eq!(*loaded.expert_ranking(), ExpertRankingOutcome::NotServed);
     assert_eq!(invocations(&component), 0);
-    assert!(offers.rankings.lock().unwrap().is_empty());
+    assert!(offers.rankings().is_empty());
 }
