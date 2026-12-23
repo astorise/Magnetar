@@ -2,7 +2,7 @@
 //!
 //! This is the Runtime local state codec and admission for `D10` (versioned
 //! state snapshot) and `G07` (authorized portable state export/import) of
-//! `openspec/changes/export-and-import-versioned-inference-state`.
+//! `openspec/specs/inference-state-transfer`.
 //!
 //! Supported profile (initial, explicit):
 //!

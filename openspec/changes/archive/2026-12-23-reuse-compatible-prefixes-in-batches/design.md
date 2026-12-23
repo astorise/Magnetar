@@ -12,6 +12,26 @@ Deliver the explicitly enumerated D07, E07 outcomes through Runtime prefix index
 
 Use versioned compatibility keys and policy-scoped sealed page ownership. Compare Radix/Trie indexing empirically; integrate matches into batch admission and measure saved prefill rather than lookup counts.
 
+### Prefix lookup: linear scan against a token trie (D07)
+
+Measured by hand with `prefix_lookup_timing_scan_against_trie`, which is not run by default: it asserts that both indexes give the right answer and prints the times, which no test bounds. The comparison the test suite checks is the counted one, `counted_lookup_costs_on_a_synthetic_prefix_set` (comparisons per lookup, pinned). Conditions of the table below (release build, host CPU, `Intel Xeon Processor @ 2.30GHz` virtual machine, 4 vCPUs; microseconds per lookup, median of three runs of 15 samples each). "Scan" is the production `reusable_prefix_index`, which recomputes the compatibility and the SHA-256 fingerprint of each candidate that passes the token test and is longer than the best one so far. "Trie" walks an uncompressed token trie and runs the same compatibility check on the one entry it finds. In the hit and miss columns the registered prefixes share every token but the last. In the nested columns each one extends the one before it, as the turns of a conversation registered in order do, so the scan fingerprints all of them. 64 entries is past the production cap of 8.
+
+| registered | tokens | scan, hit | trie, hit | scan, miss | trie, miss | scan, nested | trie, nested |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 64 | 4.40 | 4.65 | 0.01 | 0.35 | - | - |
+| 1 | 1024 | 7.42 | 12.95 | 0.05 | 5.60 | - | - |
+| 1 | 4096 | 17.44 | 41.75 | 0.18 | 22.32 | - | - |
+| 8 | 64 | 4.26 | 4.51 | 0.06 | 0.39 | 35.24 | 4.76 |
+| 8 | 1024 | 9.15 | 15.89 | 0.63 | 6.34 | 82.44 | 15.55 |
+| 8 | 4096 | 24.03 | 45.35 | 1.70 | 24.75 | 165.97 | 47.88 |
+| 64 | 64 | 6.80 | 6.03 | 0.63 | 0.37 | 404.24 | 6.88 |
+| 64 | 1024 | 15.56 | 16.15 | 3.86 | 5.59 | 469.93 | 12.95 |
+| 64 | 4096 | 41.58 | 41.61 | 13.73 | 22.84 | 1124.64 | 40.63 |
+
+The three runs differ by up to 1.6 times on a row.
+
+Decision: the linear scan stays, although the trie is faster for nested prefixes. With unrelated prefixes it is faster than the trie at up to 8 entries, because it compares slices where the trie follows one node per token. Nested prefixes are its worst case: at the cap of 8, 4,096 tokens took 139 to 178 microseconds against 42 to 48 for the trie. That is under 0.2 ms once per request, for a prefill of thousands of tokens avoided. If it ever matters, testing the longest candidate first gives the same answer with one fingerprint and no index. A larger cap would need this measured again. A path-compressed radix tree was not built.
+
 ### Identity, eligibility and recovery
 
 Inputs retain validated artifact/model/Component identities, dtype/layout, phase, shape and version provenance where relevant. Runtime checks trust, ResourceAffinity, capability support and MemoryManager admission before policy ranks candidates. Plans and state reference immutable generations and opaque leases. Cancellation stops future submissions; in-flight work retains its leases until completion. On Device loss or incompatible state, invalidate affected work and replan or fail explicitly; never silently rebind resources or restore an untrusted generation.
