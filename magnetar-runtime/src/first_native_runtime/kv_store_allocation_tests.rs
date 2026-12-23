@@ -13,7 +13,7 @@
 //! (the remaining task-1.5 gate, deferred to a follow-up built on task 1.6's
 //! pool accounting).
 //!
-//! These tests prove, using real persisted buffer lengths rather than the
+//! These tests check, using real persisted buffer lengths rather than the
 //! Runtime layout formula:
 //!
 //! 1. **Admitted == Provider report == measured actual** for `f32` and each
@@ -32,10 +32,21 @@
 //!    matches attention over the oracle's f32 tensors bit for bit.
 //! 3. **Copy/release behavior is preserved**, including that releasing a
 //!    compact store reports it as actually removed (review F1).
+//! 4. **The compact `kv-write` fast path is in-place only**: a write whose
+//!    first output is a distinct resource id falls through to the mirror
+//!    path, leaving the compact input bit-identical to its pre-write zeros
+//!    and storing the computed full tensor under the distinct output.
 //!
-//! The allocation conformance test fails against the pre-task-1.5 behavior
-//! (an f32 mirror measured next to a compact report) -- that mutation failure
-//! is the evidence that the test measures the allocation, not the formula.
+//! Honest scope of the measurement leg: `actual_allocation_bytes` reads real
+//! persisted buffers, so the allocation conformance test fails against the
+//! pre-task-1.5 behavior (an f32 mirror measured next to a compact report) --
+//! that mutation failure is the evidence that the test detects f32-mirror or
+//! residue divergence from the report, not that it validates the layout
+//! formula. A compact store's byte vector is sized with the same
+//! `kv_row_bytes` arithmetic the default `kv_store_stored_bytes` report
+//! uses, so admitted == report == measured does NOT independently validate
+//! that formula; the formula-versus-codec-bytes leg is covered separately by
+//! the provider-api test `stored_bytes_are_the_bytes_the_codec_writes`.
 
 use super::tests::*;
 use super::*;
@@ -160,7 +171,8 @@ fn kv_write_advertisement() -> (KernelAdvertisement, OperatorSpec) {
 /// store at `row_offset`, through the same submission path a Runtime dispatch
 /// uses, and returns the completion result. The store must already exist and
 /// be pre-admitted. `rows`' shape is taken as given, so width-mismatched
-/// writes can be expressed.
+/// writes can be expressed. The invocation's first output is the input store
+/// itself (an in-place write).
 fn dispatch_kv_write(
     executor: &ReferenceCpuExecutor,
     memory: &mut MemoryManager,
@@ -169,12 +181,37 @@ fn dispatch_kv_write(
     rows: &HostTensor,
     row_offset: u64,
 ) -> KernelResult {
+    dispatch_kv_write_to(
+        executor,
+        memory,
+        store_id,
+        store_id.as_str(),
+        rows_id,
+        rows,
+        row_offset,
+    )
+}
+
+/// `dispatch_kv_write` whose first output is `output_id` rather than the
+/// input store, expressing a non-in-place `kv-write`: the computed full
+/// tensor must be stored under the distinct output and the input store left
+/// unchanged.
+fn dispatch_kv_write_to(
+    executor: &ReferenceCpuExecutor,
+    memory: &mut MemoryManager,
+    store_id: &TensorResourceId,
+    output_id: &str,
+    rows_id: &str,
+    rows: &HostTensor,
+    row_offset: u64,
+) -> KernelResult {
     let (advertisement, operator) = kv_write_advertisement();
     let (_, store_resource) = reference_cpu_resource(store_id.as_str(), [CAPACITY, WIDTH]);
     let (rows_resource_id, rows_resource) = reference_cpu_resource(rows_id, rows.shape.clone());
+    let (_, output_resource) = reference_cpu_resource(output_id, [CAPACITY, WIDTH]);
     executor.write_tensor(rows_resource_id, rows.clone());
     let invocation = KernelInvocation::new(
-        KernelInvocationId::new(format!("kv-write-{rows_id}-{row_offset}")),
+        KernelInvocationId::new(format!("kv-write-{rows_id}-{output_id}-{row_offset}")),
         advertisement.implemented_operator.clone(),
         advertisement.id.clone(),
         provider(),
@@ -182,7 +219,7 @@ fn dispatch_kv_write(
     )
     .with_input(store_resource.clone())
     .with_input(rows_resource)
-    .with_output(store_resource)
+    .with_output(output_resource)
     .with_attributes(BTreeMap::from([(
         "row_offset".to_string(),
         OperatorAttributeValue::Integer(row_offset as i64),
@@ -446,6 +483,102 @@ fn compact_store_rejects_invalid_writes_without_mutating() {
             bits(&after.data),
             bits(&before.data),
             "{precision:?}: failed writes leave the store untouched"
+        );
+    }
+}
+
+/// A `kv-write` whose first output is a DISTINCT resource id must not take
+/// the compact fast path (the fast path is in-place only): the write falls
+/// through to the mirror path, which leaves the compact input bit-identical
+/// to its pre-write zeros and stores the computed full tensor under the
+/// distinct output, matching the independent f32-mirror oracle. Against the
+/// unguarded early-return behavior this fails non-vacuously: the early return
+/// never stores the output (it reads back absent) and mutates the compact
+/// input in place.
+#[test]
+fn kv_write_with_a_distinct_output_id_leaves_the_compact_input_unchanged() {
+    for precision in BLOCK_PRECISIONS {
+        let name = format!("distinct-output-{}", precision.as_str());
+        let (executor, _api, id, mut memory) = create_admitted_store(precision, 0, &name);
+        let output_id = TensorResourceId::new(format!("{name}-out"));
+        let rows = pseudo_random_values(3 * WIDTH as usize, 211);
+        let mut oracle = MirrorOracle::new(precision, 0);
+        oracle.write(&rows, 2);
+        let rows_tensor = HostTensor::new([3, WIDTH], rows).unwrap();
+        let result = dispatch_kv_write_to(
+            &executor,
+            &mut memory,
+            &id,
+            output_id.as_str(),
+            &format!("{name}-rows"),
+            &rows_tensor,
+            2,
+        );
+        assert_eq!(
+            result.status,
+            KernelResultStatus::Succeeded,
+            "{precision:?}: a distinct-output kv-write succeeds: {:?}",
+            result.error
+        );
+        // The distinct output holds the computed full tensor, bit-identical
+        // to the independent oracle.
+        let output = executor
+            .read_tensor(&output_id)
+            .unwrap_or_else(|| panic!("{precision:?}: the distinct output is stored"));
+        assert_eq!(output.shape, vec![CAPACITY, WIDTH]);
+        assert_eq!(
+            bits(&output.data),
+            bits(&oracle.mirror),
+            "{precision:?}: the distinct output matches the f32-mirror oracle"
+        );
+        // The compact input is untouched: still its pre-write zeros, bit for
+        // bit, and still compact (not replaced by an f32 mirror).
+        let input = executor
+            .read_tensor(&id)
+            .unwrap_or_else(|| panic!("{precision:?}: the compact input reads back"));
+        assert_eq!(
+            bits(&input.data),
+            bits(&vec![0.0f32; (CAPACITY * WIDTH) as usize]),
+            "{precision:?}: the compact input remains bit-identical to its pre-write zeros"
+        );
+        assert_eq!(
+            executor.kv_store_precision(&id),
+            Some((precision, HEAD)),
+            "{precision:?}: the compact input keeps its compact status"
+        );
+
+        // A head-aligned but not store-width-aligned malformed write keeps
+        // the old mirror path's KernelAttributeUnsupported error, not the
+        // later kv_write ShapeUnsupported error, and mutates nothing.
+        let bad_output_id = TensorResourceId::new(format!("{name}-bad-out"));
+        let malformed =
+            HostTensor::new([1, HEAD], pseudo_random_values(HEAD as usize, 223)).unwrap();
+        let result = dispatch_kv_write_to(
+            &executor,
+            &mut memory,
+            &id,
+            bad_output_id.as_str(),
+            &format!("{name}-malformed"),
+            &malformed,
+            0,
+        );
+        assert_eq!(result.status, KernelResultStatus::Failed);
+        assert!(
+            matches!(
+                result.error,
+                Some(KernelError::KernelAttributeUnsupported { .. })
+            ),
+            "{precision:?}: malformed distinct-output write keeps the old error: {:?}",
+            result.error
+        );
+        assert!(result.output_readiness.is_empty());
+        assert!(result.updated_resources.is_empty());
+        assert!(executor.read_tensor(&bad_output_id).is_none());
+        let input = executor.read_tensor(&id).expect("compact input reads back");
+        assert_eq!(
+            bits(&input.data),
+            bits(&vec![0.0f32; (CAPACITY * WIDTH) as usize]),
+            "{precision:?}: malformed distinct-output write leaves the input unchanged"
         );
     }
 }
@@ -840,6 +973,11 @@ fn a_prefill_admits_each_store_at_its_report_and_measured_actual() {
             .current(request_id)
             .expect("the pool holds the request's set");
         let set = spec.pool_set.expect("a bucketed prefill pools its stores");
+        // Non-vacuity: count the stores actually checked below, so a fixture
+        // whose widths or head dimensions are all missing (every layer
+        // skipped by the `let ... else continue`) cannot make this test
+        // pass without checking a single store.
+        let mut checked_stores = 0u32;
         for layer in 0..key_widths.len() {
             for (role, width, head) in [
                 (
@@ -885,7 +1023,12 @@ fn a_prefill_admits_each_store_at_its_report_and_measured_actual() {
                     measured, reported,
                     "{request_id} layer {layer} {role}: the measured actual allocation == the Provider report (task 1.5)"
                 );
+                checked_stores += 1;
             }
         }
+        assert!(
+            checked_stores > 0,
+            "{request_id}: the prefill checked at least one pooled store (a fixture with no usable width/head must not pass vacuously)"
+        );
     }
 }

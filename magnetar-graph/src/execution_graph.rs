@@ -699,6 +699,17 @@ pub fn validate_execution_graph(
     })
 }
 
+/// Whether `slot` is a name the graph accepts for a recurrent state slot:
+/// one to 64 ASCII letters, digits, `_` or `-`. State transfer applies the
+/// same rule to the slot names it reads from an envelope.
+pub fn is_valid_recurrent_slot_name(slot: &str) -> bool {
+    !slot.is_empty()
+        && slot.len() <= 64
+        && slot
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
 fn validate_recurrent_edges<'a>(
     graph: &'a ExecutionGraph,
     producers: &BTreeMap<&TensorEdgeId, &ExecutionNodeId>,
@@ -713,12 +724,7 @@ fn validate_recurrent_edges<'a>(
         .filter(|edge| edge.recurrent_state.is_some())
     {
         let metadata = edge.recurrent_state.as_ref().expect("filtered above");
-        let slot_valid = !metadata.slot.is_empty()
-            && metadata.slot.len() <= 64
-            && metadata
-                .slot
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+        let slot_valid = is_valid_recurrent_slot_name(&metadata.slot);
         let shape = &edge.descriptor.shape;
         let shape_valid = !shape.dimensions.is_empty()
             && shape.symbolic.is_none()

@@ -345,10 +345,17 @@ pub(super) fn promote_pending_kv_layer_role(
     // caller already has a specific, tested contract for -- not a
     // `copy_tensor_admitted` failure, whose own error shape does not
     // reliably distinguish "missing" from a genuine device-copy failure
-    // across every Provider. `read_tensor_value` is a pure presence check
-    // (never downloads, per its own contract), so this costs nothing on a
-    // device-resident Provider.
-    if executor.read_tensor_value(pending_resource).is_none() {
+    // across every Provider. Metadata first: `resident_shape` answers from
+    // the Provider's own allocation record without materializing any bytes
+    // (on the Reference CPU a compact store's `read_tensor_value` would
+    // fully dequantize it merely to prove presence). Compatibility
+    // fallback: a Provider that implements only the older read path
+    // answers `None` from `resident_shape`'s default, so
+    // `read_tensor_value` is consulted when -- and only when --
+    // `resident_shape` returns `None`.
+    if executor.resident_shape(pending_resource).is_none()
+        && executor.read_tensor_value(pending_resource).is_none()
+    {
         return Err(InferenceApiError::KvCacheUnavailable {
             reason: format!(
                 "no pending KV data to commit for layer {layer} ({role}); already committed or aborted?"
