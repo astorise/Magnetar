@@ -86,10 +86,16 @@ impl KvPrecisions {
     /// From [`KV_PRECISION_ENV`], [`KV_PRECISION_K_ENV`] and
     /// [`KV_PRECISION_V_ENV`]; an unknown value is an error.
     pub(crate) fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::from_env`] over any lookup, so that tests set no process-wide
+    /// variable.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let read = |name: &str| -> Result<Option<KvStorePrecision>, String> {
-            match std::env::var(name) {
-                Err(_) => Ok(None),
-                Ok(value) => KvStorePrecision::parse(&value).map(Some).ok_or_else(|| {
+            match lookup(name) {
+                None => Ok(None),
+                Some(value) => KvStorePrecision::parse(&value).map(Some).ok_or_else(|| {
                     let names: Vec<&str> =
                         KvStorePrecision::ALL.iter().map(|p| p.as_str()).collect();
                     format!(
@@ -100,9 +106,9 @@ impl KvPrecisions {
             }
         };
         let both = read(KV_PRECISION_ENV)?.unwrap_or_default();
-        let exact_rows = match std::env::var(KV_EXACT_ROWS_ENV) {
-            Err(_) => DEFAULT_KV_EXACT_ROWS,
-            Ok(value) => value
+        let exact_rows = match lookup(KV_EXACT_ROWS_ENV) {
+            None => DEFAULT_KV_EXACT_ROWS,
+            Some(value) => value
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("{KV_EXACT_ROWS_ENV}='{value}' is not a row count"))?,

@@ -296,6 +296,58 @@ fn block_kv_precisions_fall_back_to_f32_for_narrow_heads() {
     assert_eq!(model.kv_pool_bytes(), 256 * model.kv_bytes_per_token());
 }
 
+/// K and V are resolved apart (`quantize-kv-history` 1.1): each keeps the
+/// precision asked for it, or falls back alone, and a token's bytes are those
+/// of what was resolved, not of what was asked.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn k_and_v_are_resolved_apart_and_counted_as_resolved() {
+    use KvStorePrecision::{Bf16, F32, Q8_0};
+    let pair = |k, v| KvPrecisions {
+        k,
+        v,
+        exact_rows: 0,
+    };
+    let row = |precision: KvStorePrecision| precision.stored_bytes(1, 64, 32).unwrap();
+    for (k, v) in [(Q8_0, Bf16), (Bf16, Q8_0), (Q8_0, F32), (F32, Q8_0)] {
+        let mut model = load_wide_head_model();
+        model.request_kv_precisions(pair(k, v));
+        generate_three_greedy_tokens(&mut model, GenerationParameters::greedy());
+        let resolution = model.kv_precision_resolution().expect("resolved");
+        assert_eq!(resolution.resolved, pair(k, v));
+        assert!(resolution.fallbacks.is_empty(), "{resolution:?}");
+        assert_eq!(model.kv_bytes_per_token(), 2 * (row(k) + row(v)));
+    }
+
+    // Two-wide heads store bf16 but no block: K alone falls back.
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let mut model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads");
+    let f32_bytes = model.kv_bytes_per_token();
+    model.request_kv_precisions(pair(Q8_0, Bf16));
+    generate_three_greedy_tokens(&mut model, GenerationParameters::greedy());
+    let resolution = model.kv_precision_resolution().expect("resolved");
+    assert_eq!(resolution.requested, pair(Q8_0, Bf16));
+    assert_eq!(resolution.resolved, pair(F32, Bf16));
+    assert_eq!(resolution.fallbacks.len(), 1, "{resolution:?}");
+    assert!(resolution.fallbacks[0].starts_with("K:"), "{resolution:?}");
+    // K and V rows are as wide: V's half of the bytes is halved.
+    assert_eq!(model.kv_bytes_per_token(), f32_bytes / 4 * 3);
+
+    // Heads that could store what a Provider declined: still f32 bytes.
+    let mut model = load_wide_head_model();
+    let f32_bytes = model.kv_bytes_per_token();
+    model.request_kv_precisions(pair(Q8_0, Bf16));
+    let declined = |_| (KvPrecisions::default(), vec!["declined".into()]);
+    model.kv_pool.resolve_precisions(declined);
+    assert_eq!(model.kv_bytes_per_token(), f32_bytes);
+}
+
 /// A KV budget admits the context its model's stored bytes per token allow
 /// (`quantize-kv-history` 1.4): the budget over one token's K and V bytes at
 /// every layer, `f32` until a prefill resolves another precision.
