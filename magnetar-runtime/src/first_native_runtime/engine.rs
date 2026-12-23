@@ -5,6 +5,7 @@ use super::*;
 mod capabilities;
 mod decode_step;
 mod graph_cache;
+mod kv_admission;
 mod kv_commit;
 mod kv_precision;
 mod pooled_kv;
@@ -246,7 +247,9 @@ impl E2eRuntimeModelExecutionEngine {
             // starts a generation is refused here, before its first layer, if
             // its first pass cannot fit the free memory of a Device. The pass
             // is one history chunk when there is one, else the graph's rows.
-            // With the policy off this queries nothing.
+            // With the policy off this queries nothing. A refusal releases
+            // the pool's free store sets and is decided once more
+            // (`execute_step_reclaiming`).
             if generated_tokens.is_empty() {
                 let pass_rows = history_chunk.unwrap_or(graph_length);
                 let graph_cache = self.graph_cache.as_ref();
@@ -264,10 +267,28 @@ impl E2eRuntimeModelExecutionEngine {
                     // chunk (built per chunk, not this one), and its shapes
                     // are a Device's own only without tensor parallelism.
                     || {
-                        (history_chunk.is_none() && !bucketed && !tensor_parallel).then(|| {
-                            component_graphs
-                                .prefill_activation_peaks(execution_plan, placement.as_deref())
-                        })
+                        let own_shapes = history_chunk.is_none() && !tensor_parallel;
+                        super::super::prefill_admission::PrefillParts {
+                            peaks: (own_shapes && !bucketed).then(|| {
+                                component_graphs
+                                    .prefill_activation_peaks(execution_plan, placement.as_deref())
+                            }),
+                            // The stores hold the request's rows, whatever
+                            // the pass's: a bucket's prefill counts too.
+                            kv_history: if own_shapes {
+                                self.new_kv_history_bytes(
+                                    runtime,
+                                    request,
+                                    execution_plan,
+                                    &component_graphs,
+                                    placement.as_deref(),
+                                    bucketed,
+                                    rows_needed,
+                                )
+                            } else {
+                                BTreeMap::new()
+                            },
+                        }
                     },
                 )
                 .map_err(|refusal| InferenceApiError::MemoryAdmissionFailed {
