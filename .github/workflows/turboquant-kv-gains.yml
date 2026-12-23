@@ -78,7 +78,7 @@ jobs:
     name: gpu / turboquant kv gains
     runs-on: arc-gpu-magnetar
     container:
-      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04@sha256:4911635169eb95f61de7336c29d8cef4990505b423491c45c0a6c3518d8c37ef
       options: --gpus all
     env:
       CARGO_TERM_COLOR: always
@@ -97,9 +97,7 @@ jobs:
           nvidia-smi
           df -h "$RUNNER_TEMP"
       - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        uses: ./.github/actions/install-rustup
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Build the gains test

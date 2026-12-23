@@ -56,7 +56,7 @@ on:
         description: Container image for the GPU job.
         required: false
         type: string
-        default: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+        default: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04@sha256:4911635169eb95f61de7336c29d8cef4990505b423491c45c0a6c3518d8c37ef
 
 permissions:
   contents: read
@@ -141,9 +141,7 @@ jobs:
           command -v nvcc
           nvcc --version
       - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        uses: astorise/Magnetar/.github/actions/install-rustup@main
       - name: Install pinned Rust toolchain
         working-directory: Magnetar
         run: rustup show
