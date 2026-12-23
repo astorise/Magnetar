@@ -278,7 +278,10 @@ fn a_model_instance_asks_for_its_ranking_once_and_keeps_it() {
     serve(&mut loaded);
     assert_eq!(invocations(&component), 1, "a request asked again");
     assert_eq!(loaded.expert_ranking().ranking(), Some(&kept));
-    assert_eq!(*offers.rankings.lock().unwrap(), [kept.clone()]);
+    assert_eq!(
+        *offers.rankings.lock().unwrap(),
+        std::slice::from_ref(&kept)
+    );
 
     // Another instance of the same Component asks for itself.
     let second = load(&model, &component, Arc::new(ReferenceCpuProvider::new()));
