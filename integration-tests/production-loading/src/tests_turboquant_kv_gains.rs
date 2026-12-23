@@ -71,9 +71,9 @@ pub(crate) fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
 }
 
-/// A precision of `MAGNETAR_KV_GAINS_PRECISIONS`: a block precision (`f32`,
-/// `bf16`, `q8_0`), or `tq4` or `tq3` with the Runtime's default exact head, or `tq4@ROWS` / `tq3@ROWS` with
-/// an exact head of `ROWS` rows (`@0` for none).
+/// A precision of `MAGNETAR_KV_GAINS_PRECISIONS`: `f32`, `bf16`, `q8_0`,
+/// `tq4` or `tq3` with the Runtime's default exact head, or `tq4@ROWS` /
+/// `tq3@ROWS` with an exact head of `ROWS` rows (`@0` for none).
 pub(crate) fn parse_precisions(value: &str) -> KvPrecisions {
     let (precision, exact_rows) = match value.trim().split_once('@') {
         Some((precision, rows)) => (precision, Some(rows.parse().expect("a row count"))),
