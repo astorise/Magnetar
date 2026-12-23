@@ -46,6 +46,13 @@ on:
         type: boolean
         required: false
         default: false
+      packed_terms:
+        description: >-
+          Measure two bfloat16 terms against three on long packed prefills
+          instead of the gains (Mistral 7B only unless checkpoints is changed).
+        type: boolean
+        required: false
+        default: false
 
 # One GPU runner: never alongside the smoke tests.
 concurrency:
@@ -94,6 +101,7 @@ jobs:
           MAGNETAR_KV_GAINS_PRECISIONS: ${{ inputs.precisions }}
           MAGNETAR_KV_GAINS_NEW_TOKENS: ${{ inputs.new_tokens }}
           EARLY_REFUSAL: ${{ inputs.early_refusal }}
+          PACKED_TERMS: ${{ inputs.packed_terms }}
           MAGNETAR_REQUIRE_CUDA: "1"
           # No pooled KV sets: each context's stores are freed after it, so
           # one context's stores never count against the next.
@@ -109,6 +117,12 @@ jobs:
           if [ "$EARLY_REFUSAL" = "true" ]; then
             test=early_prefill_refusal_on_cuda
             what="early refusal"
+          fi
+          if [ "$PACKED_TERMS" = "true" ]; then
+            test=packed_prefill_terms_on_cuda
+            what="packed terms"
+          fi
+          if [ "$EARLY_REFUSAL" = "true" ] || [ "$PACKED_TERMS" = "true" ]; then
             # The case is Mistral 7B's: the default list narrows to it.
             if [ "$CHECKPOINTS" = "qwen2.5-0.5b-q8_0,gemma-4-e2b-qat-q4_0,mistral-7b-q4_k_m" ]; then
               CHECKPOINTS=mistral-7b-q4_k_m
@@ -149,6 +163,13 @@ jobs:
             MAGNETAR_KV_GAINS_LABEL="$label" \
             MAGNETAR_KV_GAINS_REPORT="$reports/$label.md" \
               cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label.log" || { echo "::error::$label: the $what test failed"; status=1; }
+            if [ "$PACKED_TERMS" = "true" ]; then
+              MAGNETAR_CUDA_NODE_EVENTS=1 \
+              MAGNETAR_KV_GAINS_CHECKPOINT_DIR="$dir" \
+              MAGNETAR_KV_GAINS_LABEL="$label" \
+              MAGNETAR_KV_GAINS_REPORT="$reports/$label-by-kernel.md" \
+                cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-by-kernel.log" || { echo "::error::$label: the profile failed"; status=1; }
+            fi
             rm -rf "$dir"
           done
           exit "$status"
