@@ -249,11 +249,26 @@ impl E2eRuntimeModelExecutionEngine {
             // With the policy off this queries nothing.
             if generated_tokens.is_empty() {
                 let pass_rows = history_chunk.unwrap_or(graph_length);
+                let graph_cache = self.graph_cache.as_ref();
+                let tensor_parallel = graph_cache.is_some_and(|cache| cache.tensor_parallel());
+                let placement = graph_cache.and_then(|cache| cache.layer_placement());
                 super::super::prefill_admission::admit_runtime_prefill(
                     runtime,
                     execution_plan,
                     pass_rows,
                     self.fixture.config.architecture.hidden_size,
+                    placement.as_deref(),
+                    // The graph is the pass's own only when it is neither
+                    // padded to a bucket (its rows would not be the pass's,
+                    // and a recorded one is already resident) nor a history
+                    // chunk (built per chunk, not this one), and its shapes
+                    // are a Device's own only without tensor parallelism.
+                    || {
+                        (history_chunk.is_none() && !bucketed && !tensor_parallel).then(|| {
+                            component_graphs
+                                .prefill_activation_peaks(execution_plan, placement.as_deref())
+                        })
+                    },
                 )
                 .map_err(|refusal| InferenceApiError::MemoryAdmissionFailed {
                     reason: refusal.to_string(),

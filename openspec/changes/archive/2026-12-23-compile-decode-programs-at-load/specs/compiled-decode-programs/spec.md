@@ -1,0 +1,97 @@
+## ADDED Requirements
+
+### Requirement: Decode programs built from a request's own steps
+
+The Runtime SHALL build a decode program only from two consecutive decode steps of one request that it ran per node, and only when the Kernel submissions and the Provider-side copies of the two steps differ in nothing but: an integer attribute that advances with the position, the resource a recurrent state input or a copied KV history input reads, the first dimension of a KV resource, and the rows a node reads from a row table for the step's tokens. Any other difference SHALL decline the program for the request, which keeps running per node. A request whose steps a Provider's step capture replays SHALL NOT use a program. A Component SHALL NOT supply, select, inspect or receive a handle to a program.
+
+#### Scenario: Two consecutive steps make a program
+
+- **GIVEN** a request whose steps no step capture serves, on a Provider that keeps the step's values resident
+- **WHEN** two consecutive decode steps have run per node
+- **THEN** the Runtime builds a program from them, and the next step replays it
+
+#### Scenario: A difference that no patch explains
+
+- **WHEN** the two steps differ in another way, such as a value the host wrote for one of them
+- **THEN** no program is built, the reason is kept, and every step of the request runs per node
+
+### Requirement: A replayed step repeats the per-node step
+
+A replayed step SHALL submit the same Kernels as the per-node step, in the same order and with the same memory admissions, and SHALL produce the same logits, KV rows and pending recurrent state. The recurrent state a replayed step produces SHALL be staged as pending and committed with its token, as on the per-node path, and discarding the attempt SHALL leave the committed state untouched. The states of a step SHALL be staged together or not at all. A row-table input SHALL be gathered for the tokens of the step at hand.
+
+#### Scenario: Replayed steps equal per-node steps
+
+- **GIVEN** a graph with recurrent state and copied KV history
+- **WHEN** the same prompt is generated with programs and with every step run per node
+- **THEN** each step gives the same logits and stages the same recurrent state, bit for bit on a Provider whose Kernels are deterministic, and the tokens are the same
+
+#### Scenario: A discarded attempt
+
+- **WHEN** an attempt is discarded, or a verification pass rejects drafts, after a replayed step
+- **THEN** the committed state is the one before the attempt, and the next step gives the per-node step's result
+
+#### Scenario: A table read by row
+
+- **WHEN** a replayed step reads a row table
+- **THEN** it reads the rows of its own tokens, not those of the steps the program was built from
+
+### Requirement: A program does not outlive what it was built against
+
+Before the first Kernel of a replayed step, the Runtime SHALL check that the Model Instance's mutation version and the Kernel Registry's revision are those the program was built under, and that every state and history it reads is present. The Kernel Registry's revision SHALL change whenever a Kernel stops being active, so that a program never submits a revoked Kernel. When a check fails, the step SHALL run per node, and a new program MAY be built from the steps that follow. A program SHALL be released with its request.
+
+#### Scenario: The Model Instance changes between two steps
+
+- **WHEN** the instance's mutation version changes after a program was built
+- **THEN** the next step runs per node, the old program is never replayed again, and a program built afterwards comes from steps run under the new version
+
+#### Scenario: A Kernel is revoked between two steps
+
+- **WHEN** a Kernel the program submits is revoked after the program was built
+- **THEN** no Kernel of the program runs, and the step gives the per-node step's outcome
+
+#### Scenario: Another request follows
+
+- **WHEN** a request is released and another one starts
+- **THEN** the second request builds its own program and reads nothing of the first one's
+
+### Requirement: An error in a replayed step is the step's error
+
+An error the Provider or the Memory Manager reports once a replayed step has started SHALL be returned as the step's error, as on the per-node path, and SHALL NOT be hidden by running the step again. The program SHALL be dropped, and a retry of the failed step SHALL give the per-node step's result, whatever the failed replay had written.
+
+#### Scenario: A Kernel fails in the middle of a replayed step
+
+- **WHEN** a Kernel submission fails after others of the same replayed step have run
+- **THEN** the step fails with that error, no program is held for the request, and a retry of the same step gives the logits of the per-node step
+
+#### Scenario: The Memory Manager refuses in the middle of a replayed step
+
+- **WHEN** the Memory Manager refuses an allocation of a replayed step, before its first Kernel or after some have run
+- **THEN** the step fails with that error and is not run again behind it, no program is held for the request, and a retry once the memory is back gives the logits of the per-node step
+
+#### Scenario: Recurrent state cannot be staged in full
+
+- **WHEN** the copy of one of the step's recurrent states is refused after others have been copied
+- **THEN** the step fails with that error, none of its states is pending or kept, and a retry of the same step reads the committed state
+
+### Requirement: Disable control and observability
+
+Decode programs SHALL be selectable per Model Instance, through `ProductionLoadedModel::set_decode_program` and, at load, `MAGNETAR_DECODE_PROGRAM=0`. The Runtime SHALL report how many programs were built, how many steps they replayed, how many requests were declined with the latest reason, and how many programs were invalidated. The per-node step SHALL stay the reference for equality.
+
+#### Scenario: Programs are turned off
+
+- **WHEN** programs are turned off for a Model Instance
+- **THEN** every later step runs per node and no program is held for the instance
+
+### Requirement: compiled-decode-programs promotion gate
+
+This profile SHALL remain proposed, contract-only or experimental until all covered action gates pass on an appropriate real checkpoint and real target hardware. Runtime SHALL preserve trust, authoritative ResourceAffinity and MemoryManager admission before optimization ranking. Components SHALL NOT select native implementations or receive native handles. New paths SHALL have a disable control and a qualified fallback or explicit Unsupported outcome, and SHALL NOT grant ambient external authority.
+
+#### Scenario: Evidence is incomplete
+
+- **WHEN** only a contract, fixture, simulated Device, discovery result or hardware skip is available
+- **THEN** the support matrix does not label this profile production-validated or claim a measured end-to-end speedup
+
+#### Scenario: Performance conflicts with eligibility
+
+- **WHEN** a proposed faster path violates trust, affinity, memory admission or Component authority
+- **THEN** it is rejected before dispatch regardless of measured speed

@@ -1746,12 +1746,12 @@ fn production_node_pinned_bound(config: &crate::RuntimeConfig) -> Result<u64, In
 /// policy from [`crate::layer_placement::LayerPlacementPolicy::from_env`], its
 /// spread weighted by `MAGNETAR_LAYER_PLACEMENT_SHARES` when set)
 /// and hands the plan to the Provider before any weight is written. A
-/// single-Device Provider gets no plan.
+/// single-Device Provider gets no plan. Returns the plan handed over.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) fn apply_production_layer_placement(
     provider: &dyn Provider,
     manifest: &ModelManifest,
-) -> Result<(), InferenceApiError> {
+) -> Result<Option<crate::layer_placement::LayerPlacement>, InferenceApiError> {
     use crate::layer_placement::{LayerPlacement, LayerPlacementPolicy};
     let devices: Vec<_> = provider
         .devices()
@@ -1764,14 +1764,14 @@ pub(super) fn apply_production_layer_placement(
         })
         .collect();
     if devices.len() < 2 {
-        return Ok(());
+        return Ok(None);
     }
     let Some(layer_count) = manifest
         .architecture_config
         .as_ref()
         .map(|config| config.num_hidden_layers)
     else {
-        return Ok(());
+        return Ok(None);
     };
     let failed = |reason: String| InferenceApiError::ModelLoadingFailed { reason };
     let execution = provider.execution_api().ok_or_else(|| {
@@ -1813,7 +1813,8 @@ pub(super) fn apply_production_layer_placement(
     .map_err(|error| failed(format!("layer placement: {error}")))?;
     execution
         .apply_layer_placement(&placement)
-        .map_err(|error| failed(format!("layer placement: {error}")))
+        .map_err(|error| failed(format!("layer placement: {error}")))?;
+    Ok(Some(placement))
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -1959,10 +1960,13 @@ impl ProductionLoadedModel {
         // or allocation (`govern-provider-tuning-and-host-memory`, F8).
         apply_production_tuning(&runtime, &*provider)?;
         apply_production_host_memory_quota(&runtime, &*provider)?;
-        if !tensor_parallel {
-            apply_production_layer_placement(&*provider, &fixture.manifest)?;
-        }
+        let placement = if tensor_parallel {
+            None
+        } else {
+            apply_production_layer_placement(&*provider, &fixture.manifest)?
+        };
         graph_cache.set_tensor_parallel(tensor_parallel);
+        graph_cache.set_layer_placement(placement);
         graph_cache.set_prefill_buckets(super::prefill_buckets::buckets_within_context(
             super::prefill_buckets::prefill_buckets_from_env(),
             fixture.config.architecture.context_length,

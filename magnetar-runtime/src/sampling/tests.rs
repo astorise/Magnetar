@@ -426,3 +426,591 @@ fn device_greedy_plan_honours_the_provider_assisted_policy() {
     request.policy.allow_probability_metadata = true;
     assert!(crate::sampling::device_greedy_plan(&request, 16).is_none());
 }
+
+// ---------------------------------------------------------------------------
+// The vocabulary-sized passes were trimmed (penalties over the history's
+// tokens, one `exp` per softmax term, a bounded top-p sort, only the eligible
+// candidates after a cut). Every field of the result must stay what the
+// untrimmed sampler in `oracle` returns, bit for bit.
+// ---------------------------------------------------------------------------
+
+use super::oracle::{
+    oracle_apply_penalties, oracle_apply_top_p, oracle_rank_for, oracle_select_next_token,
+    oracle_softmax,
+};
+
+fn bit_tokenizer(vocabulary: u32, start: TokenId, specials: bool) -> TokenizerMetadata {
+    let mut metadata = fast_path_tokenizer(vocabulary.max(8));
+    metadata.vocabulary_size = vocabulary;
+    metadata.token_id_range = TokenIdRange::new(start, start.saturating_add(vocabulary - 1));
+    if specials {
+        let at = |offset: u32| start.saturating_add(offset);
+        metadata.special_tokens = vec![
+            SpecialToken::new(SpecialTokenKind::Eos, "<eos>", at(vocabulary - 1)),
+            SpecialToken::new(SpecialTokenKind::Pad, "<pad>", at(3)),
+        ];
+        metadata.additional_special_tokens = vec![SpecialToken::new(
+            SpecialTokenKind::Additional,
+            "<extra>",
+            at(vocabulary - 2),
+        )];
+    } else {
+        metadata.special_tokens = Vec::new();
+        metadata.additional_special_tokens = Vec::new();
+    }
+    metadata
+}
+
+fn bits(value: Option<f32>) -> Option<u32> {
+    value.map(f32::to_bits)
+}
+
+/// Every field of the two outcomes, probabilities by their bits.
+fn assert_same_outcome(
+    actual: &Result<SamplingResult, SamplingError>,
+    expected: &Result<SamplingResult, SamplingError>,
+    context: &str,
+) {
+    match (actual, expected) {
+        (Ok(actual), Ok(expected)) => {
+            assert_eq!(
+                actual.selected_token_id, expected.selected_token_id,
+                "{context}"
+            );
+            assert_eq!(actual.selection_mode, expected.selection_mode, "{context}");
+            assert_eq!(actual.token_rank, expected.token_rank, "{context}");
+            assert_eq!(
+                bits(actual.token_probability),
+                bits(expected.token_probability),
+                "{context}"
+            );
+            assert_eq!(
+                bits(actual.token_log_probability),
+                bits(expected.token_log_probability),
+                "{context}"
+            );
+            assert_eq!(actual.finish_hint, expected.finish_hint, "{context}");
+            assert_eq!(actual.diagnostics, expected.diagnostics, "{context}");
+            assert_eq!(
+                format!("{:?}", actual.updated_rng_state),
+                format!("{:?}", expected.updated_rng_state),
+                "{context}"
+            );
+        }
+        (Err(actual), Err(expected)) => {
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{context}");
+        }
+        (actual, expected) => panic!("{context}: {actual:?} against {expected:?}"),
+    }
+}
+
+fn pick<T: Copy>(rng: &mut Rng, choices: &[T]) -> T {
+    choices[(rng.next_u64() % choices.len() as u64) as usize]
+}
+
+fn unit(rng: &mut Rng) -> f64 {
+    ((rng.next_u64() >> 11) as f64 + 0.5) / (1_u64 << 53) as f64
+}
+
+fn normal(rng: &mut Rng) -> f64 {
+    let (a, b) = (unit(rng), unit(rng));
+    (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+}
+
+fn random_scores(rng: &mut Rng, count: usize) -> Vec<f32> {
+    let mut scores: Vec<f32> = match rng.next_u64() % 6 {
+        // Peaked: a spread plus a few clearly higher values.
+        0 => {
+            let mut scores: Vec<f32> = (0..count).map(|_| (3.0 * normal(rng)) as f32).collect();
+            for _ in 0..1 + count / 200 {
+                let at = (rng.next_u64() % count as u64) as usize;
+                scores[at] = 20.0 + (rng.next_u64() % 40) as f32 / 10.0;
+            }
+            scores
+        }
+        // Flat.
+        1 => (0..count).map(|_| (0.5 * normal(rng)) as f32).collect(),
+        // All equal.
+        2 => vec![pick(rng, &[0.0, 1.5, -3.0]); count],
+        // Heavy ties on a coarse grid.
+        3 => (0..count)
+            .map(|_| (rng.next_u64() % 4) as f32 * 0.5)
+            .collect(),
+        // Wide: terms far below the maximum, past the head bound.
+        4 => (0..count).map(|_| (12.0 * normal(rng)) as f32).collect(),
+        _ => (0..count).map(|_| rng.score() * 4.0).collect(),
+    };
+    for _ in 0..rng.next_u64() % 4 {
+        let at = (rng.next_u64() % count as u64) as usize;
+        scores[at] = pick(rng, &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    }
+    scores
+}
+
+fn random_request(rng: &mut Rng, round: usize) -> SamplingRequest {
+    let count = match rng.next_u64() % 4 {
+        0 => 1 + (rng.next_u64() % 12) as usize,
+        1 => 1 + (rng.next_u64() % 200) as usize,
+        2 => 1 + (rng.next_u64() % 1500) as usize,
+        _ => 1 + (rng.next_u64() % 5000) as usize,
+    };
+    let start = pick(rng, &[0, 0, 0, 5, TokenId::MAX - 40]);
+    let specials = count >= 8 && rng.next_u64().is_multiple_of(2);
+    let scores = random_scores(rng, count);
+    let mut request = SamplingRequest::host_scores(
+        SamplingRequestId::new(format!("bits-{round}")).unwrap(),
+        scores,
+        bit_tokenizer(count as u32, start, specials),
+    );
+    let at = |rng: &mut Rng| start.saturating_add((rng.next_u64() % count as u64) as u32);
+    // One round in four draws from invalid parameters too, to compare the
+    // errors; the others are valid requests, which reach the selection.
+    let invalid = round.is_multiple_of(4);
+    let parameters = &mut request.parameters;
+    parameters.temperature = if invalid && rng.next_u64().is_multiple_of(4) {
+        f32::NAN
+    } else {
+        pick(rng, &[1e-38, 1e-3, 0.3, 0.7, 1.0, 1.0, 2.0, 10.0, 0.0])
+    };
+    parameters.greedy = rng.next_u64().is_multiple_of(8);
+    parameters.top_k = pick(
+        rng,
+        &[
+            None,
+            None,
+            Some(1),
+            Some(7),
+            Some(50),
+            Some(count as u32 + 3),
+        ],
+    );
+    parameters.top_p = pick(
+        rng,
+        &[
+            None,
+            None,
+            Some(1.0),
+            Some(0.999_999_94),
+            Some(0.99),
+            Some(0.9),
+            Some(0.5),
+            Some(1e-6),
+        ],
+    );
+    parameters.repetition_penalty = pick(rng, &[None, None, Some(1.1), Some(0.5)]);
+    parameters.frequency_penalty = pick(rng, &[None, None, Some(0.3), Some(2.0)]);
+    parameters.presence_penalty = pick(rng, &[None, None, Some(0.7), Some(0.0)]);
+    if invalid {
+        match rng.next_u64() % 6 {
+            0 => parameters.top_k = Some(0),
+            1 => parameters.top_p = pick(rng, &[Some(0.0), Some(1.5)]),
+            2 => parameters.repetition_penalty = pick(rng, &[Some(-1.0), Some(f32::NAN)]),
+            3 => parameters.frequency_penalty = Some(-0.5),
+            4 => parameters.presence_penalty = pick(rng, &[Some(-0.5), Some(f32::INFINITY)]),
+            _ => {}
+        }
+    }
+    if rng.next_u64().is_multiple_of(5) {
+        parameters.banned_token_ids = (0..1 + rng.next_u64() % 3).map(|_| at(rng)).collect();
+    }
+    if rng.next_u64().is_multiple_of(7) {
+        let ids: Vec<TokenId> = (0..1 + count / 3).map(|_| at(rng)).collect();
+        request.parameters.allowed_token_ids = Some(ids);
+    }
+    // History tokens inside the vocabulary and outside it, on both sides.
+    let history_len = pick(rng, &[0, 0, 3, 40, 500]);
+    request.token_history = (0..history_len)
+        .map(|_| match rng.next_u64() % 8 {
+            0 => TokenId::MAX,
+            1 => start.saturating_add(count as u32 + (rng.next_u64() % 50) as u32),
+            2 => start.wrapping_sub(1 + (rng.next_u64() % 4) as u32),
+            _ => at(rng),
+        })
+        .collect();
+    if rng.next_u64().is_multiple_of(6) {
+        request.allowed_token_mask = Some(
+            (0..count)
+                .map(|_| !rng.next_u64().is_multiple_of(4))
+                .collect(),
+        );
+    }
+    if rng.next_u64().is_multiple_of(6) {
+        request.banned_token_ids = vec![at(rng)];
+    }
+    request.rng_seed = pick(rng, &[None, Some(7), Some(u64::MAX)]);
+    request.deterministic = rng.next_u64().is_multiple_of(2);
+    request.step_index = (rng.next_u64() % 5) as usize;
+    request.policy.allow_probability_metadata = !rng.next_u64().is_multiple_of(3);
+    request.stop.eos_token_ids = vec![at(rng)];
+    request
+}
+
+#[test]
+fn select_next_token_matches_the_untrimmed_sampler_bit_for_bit() {
+    let mut rng = Rng(0x0b17_1de7);
+    let (mut stochastic, mut errors) = (0, 0);
+    for round in 0..12000 {
+        let request = random_request(&mut rng, round);
+        let actual = select_next_token(&request);
+        let expected = oracle_select_next_token(&request);
+        match &actual {
+            Ok(result) if result.selection_mode == SamplingSelectionMode::Stochastic => {
+                stochastic += 1;
+            }
+            Err(_) => errors += 1,
+            _ => {}
+        }
+        assert_same_outcome(&actual, &expected, &format!("round {round}"));
+    }
+    // The comparison reached the paths it exists for.
+    assert!(stochastic > 3000, "{stochastic} stochastic rounds");
+    assert!(errors > 300, "{errors} error rounds");
+}
+
+fn candidates_from(scores: &[f32]) -> Vec<Candidate> {
+    scores
+        .iter()
+        .enumerate()
+        .map(|(index, &score)| Candidate {
+            token_id: index as TokenId,
+            score,
+            eligible: !score.is_nan(),
+        })
+        .collect()
+}
+
+fn same_eligibility(actual: &[Candidate], expected: &[Candidate]) {
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(
+            actual.eligible, expected.eligible,
+            "token {}",
+            actual.token_id
+        );
+        assert_eq!(actual.score.to_bits(), expected.score.to_bits());
+    }
+}
+
+fn assert_top_p_matches_oracle(scores: &[f32], top_p: f32, context: &str) -> usize {
+    let mut actual = candidates_from(scores);
+    let mut expected = actual.clone();
+    let actual_result = apply_top_p(Some(top_p), &mut actual);
+    let expected_result = oracle_apply_top_p(Some(top_p), &mut expected);
+    assert_eq!(
+        format!("{actual_result:?}"),
+        format!("{expected_result:?}"),
+        "{context}"
+    );
+    same_eligibility(&actual, &expected);
+    actual.iter().filter(|candidate| candidate.eligible).count()
+}
+
+#[test]
+fn top_p_matches_the_untrimmed_cut_over_wide_and_tied_scores() {
+    let mut rng = Rng(0x70f_c07);
+    for trial in 0..3000 {
+        let count = 1 + (rng.next_u64() % 600) as usize;
+        let scores = random_scores(&mut rng, count);
+        let top_p = pick(
+            &mut rng,
+            &[1.0, 0.999_999_94, 0.999_99, 0.99, 0.9, 0.5, 1e-6, 1.0],
+        );
+        assert_top_p_matches_oracle(&scores, top_p, &format!("trial {trial}: top_p {top_p}"));
+    }
+}
+
+/// Top-p 1.0 reaches the cutoff only at the end of the ranking, or when the
+/// rounded running total first reaches 1.0, so the cut can leave the head.
+#[test]
+fn top_p_continues_into_the_tail_when_the_head_does_not_reach_it() {
+    let mut rng = Rng(0x7a11);
+    let mut continued = 0;
+    for trial in 0..4000 {
+        let count = 3 + (rng.next_u64() % 400) as usize;
+        let mut scores: Vec<f32> = (0..count)
+            .map(|_| (10.0 * normal(&mut rng)) as f32)
+            .collect();
+        // A tail well past the bound.
+        for _ in 0..1 + count / 4 {
+            let at = (rng.next_u64() % count as u64) as usize;
+            scores[at] -= 30.0;
+        }
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut head: Vec<f32> = scores
+            .iter()
+            .copied()
+            .filter(|score| score - max >= TOP_P_HEAD_BOUND)
+            .collect();
+        head.sort_by(|a, b| compare_f32(*b, *a));
+        let denom = head.iter().map(|s| (s - max).exp()).sum::<f32>();
+        let mut cumulative = 0.0;
+        for score in &head {
+            cumulative += (score - max).exp() / denom;
+        }
+        let has_tail = head.len() < scores.len();
+        let top_p = 1.0;
+        let kept = assert_top_p_matches_oracle(&scores, top_p, &format!("trial {trial}"));
+        if has_tail && cumulative < top_p {
+            continued += 1;
+            assert!(
+                kept > head.len(),
+                "trial {trial}: the cut stayed in the head"
+            );
+        }
+    }
+    assert!(continued > 10, "{continued} trials continued into the tail");
+}
+
+/// Many terms between the bound of the head and the point where a term still
+/// changes the sum (`exp(-12)` each): a bound that is too high changes the
+/// denominator and so the cut.
+#[test]
+fn top_p_denominator_counts_every_term_down_to_the_bound() {
+    let mut scores = vec![0.0_f32];
+    scores.extend(std::iter::repeat_n(-12.0_f32, 1000));
+    scores.extend(std::iter::repeat_n(-25.0_f32, 1000));
+    let kept = assert_top_p_matches_oracle(&scores, 0.996, "band");
+    assert!(
+        kept > 100,
+        "the cut keeps part of the band, not just the maximum: {kept}"
+    );
+    let kept = assert_top_p_matches_oracle(&scores, 0.999, "band, higher top-p");
+    assert!(kept > 100);
+}
+
+#[test]
+fn top_p_treats_a_term_exactly_at_the_bound_as_part_of_the_head() {
+    let below = f32::from_bits((-17.0_f32).to_bits() + 1); // one ulp under -17.0, in magnitude above
+    assert!(below < -17.0);
+    for (extra, top_p) in [
+        (-17.0_f32, 1.0),
+        (below, 1.0),
+        (-17.0, 0.9999999),
+        (below, 0.9999999),
+    ] {
+        let scores = [0.0, -1.0, extra, extra, -40.0];
+        assert_top_p_matches_oracle(&scores, top_p, &format!("{extra:?} {top_p}"));
+    }
+}
+
+#[test]
+fn top_p_falls_back_to_the_full_ranking_when_the_maximum_is_not_finite() {
+    let cases: [&[f32]; 5] = [
+        &[f32::INFINITY, 1.0, 2.0],
+        &[f32::INFINITY, f32::INFINITY, 1.0],
+        &[f32::NEG_INFINITY, f32::NEG_INFINITY],
+        &[f32::NEG_INFINITY, 3.0, -2.0],
+        &[f32::NAN, 1.0, 0.5],
+    ];
+    for scores in cases {
+        for top_p in [1.0, 0.9, 0.1] {
+            let mut actual = candidates_from(scores);
+            for candidate in &mut actual {
+                candidate.eligible = true;
+            }
+            let mut expected = actual.clone();
+            apply_top_p(Some(top_p), &mut actual).unwrap();
+            oracle_apply_top_p(Some(top_p), &mut expected).unwrap();
+            same_eligibility(&actual, &expected);
+        }
+    }
+    // A tiny temperature overflows finite scores through the public entry.
+    let mut request = SamplingRequest::host_scores(
+        SamplingRequestId::new("overflow").unwrap(),
+        vec![3.0e30, 2.0e30, -5.0e30, 0.0],
+        bit_tokenizer(4, 0, false),
+    );
+    request.parameters.temperature = 1e-38;
+    request.parameters.top_p = Some(0.9);
+    request.parameters.seed = Some(5);
+    request.policy.allow_probability_metadata = true;
+    assert_same_outcome(
+        &select_next_token(&request),
+        &oracle_select_next_token(&request),
+        "overflow",
+    );
+}
+
+#[test]
+fn softmax_matches_the_untrimmed_softmax_bit_for_bit() {
+    let mut rng = Rng(0x50f7);
+    for trial in 0..500 {
+        let count = 1 + (rng.next_u64() % 700) as usize;
+        let scores = random_scores(&mut rng, count);
+        let set: Vec<Candidate> = candidates_from(&scores)
+            .into_iter()
+            .filter(|candidate| candidate.score.is_finite())
+            .collect();
+        let refs: Vec<&Candidate> = set.iter().collect();
+        let actual = softmax(&refs);
+        let expected = oracle_softmax(&refs);
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual.token_id, expected.token_id, "trial {trial}");
+            assert_eq!(actual.score.to_bits(), expected.score.to_bits());
+            assert_eq!(
+                actual.probability.to_bits(),
+                expected.probability.to_bits(),
+                "trial {trial}"
+            );
+        }
+        for index in 0..actual.len().min(20) {
+            assert_eq!(
+                rank_at(index, &actual),
+                oracle_rank_for(actual[index].token_id, &actual),
+                "trial {trial}: index {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rank_at_matches_the_search_by_token_id_when_a_token_id_saturates() {
+    // Two candidates carrying `TokenId::MAX` with different scores: the
+    // search by token id finds the first one for both.
+    let set = [
+        Candidate {
+            token_id: TokenId::MAX - 1,
+            score: 1.0,
+            eligible: true,
+        },
+        Candidate {
+            token_id: TokenId::MAX,
+            score: 0.5,
+            eligible: true,
+        },
+        Candidate {
+            token_id: TokenId::MAX,
+            score: 3.0,
+            eligible: true,
+        },
+    ];
+    let probabilities = softmax(&set.iter().collect::<Vec<_>>());
+    for index in 0..3 {
+        assert_eq!(
+            rank_at(index, &probabilities),
+            oracle_rank_for(probabilities[index].token_id, &probabilities),
+            "index {index}"
+        );
+    }
+}
+
+fn penalty_request(history: Vec<TokenId>, start: TokenId, count: usize) -> SamplingRequest {
+    let mut request = SamplingRequest::host_scores(
+        SamplingRequestId::new("penalty").unwrap(),
+        vec![1.0; count],
+        bit_tokenizer(count as u32, start, false),
+    );
+    request.token_history = history;
+    request
+}
+
+fn assert_penalties_match(request: &SamplingRequest, context: &str) {
+    let start = request.tokenizer.as_ref().unwrap().token_id_range.start;
+    let count = request.vocabulary_size as usize;
+    let mut rng = Rng(11);
+    let scores: Vec<Candidate> = (0..count)
+        .map(|index| Candidate {
+            token_id: start.saturating_add(index as u32),
+            score: rng.score(),
+            eligible: true,
+        })
+        .collect();
+    let mut actual = scores.clone();
+    let mut expected = scores;
+    let actual_result = apply_penalties(request, &mut actual);
+    let expected_result = oracle_apply_penalties(request, &mut expected);
+    assert_eq!(
+        format!("{actual_result:?}"),
+        format!("{expected_result:?}"),
+        "{context}"
+    );
+    if actual_result.is_ok() {
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(
+                actual.score.to_bits(),
+                expected.score.to_bits(),
+                "{context}"
+            );
+        }
+    }
+}
+
+#[test]
+fn penalties_match_the_untrimmed_pass_including_errors_and_foreign_tokens() {
+    let mut rng = Rng(0x9e7a);
+    for trial in 0..1500 {
+        let count = 1 + (rng.next_u64() % 300) as usize;
+        let start = pick(&mut rng, &[0, 0, 9, TokenId::MAX - 20]);
+        let history = (0..pick(&mut rng, &[0, 1, 30, 400]))
+            .map(|_| match rng.next_u64() % 6 {
+                0 => TokenId::MAX,
+                1 => start.saturating_add(count as u32 + (rng.next_u64() % 30) as u32),
+                2 => start.wrapping_sub(1),
+                _ => start.saturating_add((rng.next_u64() % count as u64) as u32),
+            })
+            .collect();
+        let mut request = penalty_request(history, start, count);
+        request.parameters.repetition_penalty = pick(
+            &mut rng,
+            &[None, Some(1.1), Some(0.4), Some(0.0), Some(f32::INFINITY)],
+        );
+        request.parameters.frequency_penalty =
+            pick(&mut rng, &[None, Some(0.25), Some(-1.0), Some(f32::NAN)]);
+        request.parameters.presence_penalty = pick(&mut rng, &[None, Some(0.5), Some(-0.1)]);
+        assert_penalties_match(&request, &format!("trial {trial}"));
+    }
+}
+
+#[test]
+fn an_invalid_penalty_is_reported_only_when_a_history_token_is_a_candidate() {
+    let inside = penalty_request(vec![2, 2, 3], 0, 8);
+    let outside = penalty_request(vec![100, 200], 0, 8);
+    for (rep, freq, presence) in [
+        (Some(-1.0), None, None),
+        (None, Some(-1.0), None),
+        (None, None, Some(-1.0)),
+        (Some(-1.0), Some(-1.0), Some(-1.0)),
+    ] {
+        for (request, reports) in [(&inside, true), (&outside, false)] {
+            let mut request = request.clone();
+            request.parameters.repetition_penalty = rep;
+            request.parameters.frequency_penalty = freq;
+            request.parameters.presence_penalty = presence;
+            let mut candidates = candidates_from(&[1.0; 8]);
+            let result = apply_penalties(&request, &mut candidates);
+            assert_eq!(result.is_err(), reports, "{rep:?} {freq:?} {presence:?}");
+            assert_penalties_match(&request, &format!("{rep:?} {freq:?} {presence:?}"));
+        }
+    }
+}
+
+#[test]
+fn penalties_apply_in_the_order_repetition_frequency_presence() {
+    // Scores where the order changes the bits: dividing then subtracting is
+    // not subtracting then dividing.
+    let mut request = penalty_request(vec![0, 0, 0, 1], 0, 4);
+    request.parameters.repetition_penalty = Some(1.3);
+    request.parameters.frequency_penalty = Some(0.37);
+    request.parameters.presence_penalty = Some(0.11);
+    let mut candidates = candidates_from(&[2.5, 0.75, -1.25, 9.0]);
+    apply_penalties(&request, &mut candidates).unwrap();
+    let expected = {
+        let rep = |score: f32| {
+            if score > 0.0 {
+                score / 1.3
+            } else {
+                score * 1.3
+            }
+        };
+        [
+            rep(2.5) - 0.37 * 3.0 - 0.11,
+            rep(0.75) - 0.37 * 1.0 - 0.11,
+            -1.25,
+            9.0,
+        ]
+    };
+    for (candidate, expected) in candidates.iter().zip(expected) {
+        assert_eq!(candidate.score.to_bits(), expected.to_bits());
+    }
+}

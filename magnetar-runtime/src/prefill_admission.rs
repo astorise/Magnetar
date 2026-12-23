@@ -8,20 +8,58 @@
 //! refusal never rests on an estimate that could be too high. A Device whose
 //! free memory is unknown is never refused.
 //!
-//! The lower bound used here is the residual stream: one `rows x hidden_size`
-//! f32 block must be resident for the first layer to run, whatever the
-//! attention or the expert routing needs on top. Nothing smaller can be a
-//! valid peak, so the bound is sound.
+//! Two lower bounds are taken, per Device, and the larger one counts.
+//!
+//! The residual stream: one `rows x hidden_size` f32 block must be resident
+//! for the first layer to run, whatever the attention or the expert routing
+//! needs on top. It holds for a Provider that keeps two bytes a value too: a
+//! layer reads the stream and writes a new one, two blocks of half the size.
+//!
+//! The largest set of activations one node needs at once ([`activation_peaks`]):
+//! while a Kernel runs, its distinct input and output activations are all
+//! resident. The bound is that sum for the node that needs most, on the Device
+//! the plan binds the node to. It leaves out whatever may not be resident or
+//! may not be new: weights and tables, graph inputs, KV and recurrent state,
+//! final outputs, views, aliases, edges a fused Kernel could keep inside, and
+//! the LM head rows that are never computed. Where the element width is not
+//! certain it takes the narrowest. The KV rows the pass creates are left out:
+//! whether they are newly allocated depends on the pool, the precision and
+//! the Provider's stored size, none of which the plan fixes.
+//!
+//! On a Provider with several Devices the plan names one Device for every
+//! node, and the Provider runs a Kernel where its weights are. With a layer
+//! placement, a node therefore counts on the Device of its weights, a node
+//! that reads none counts nowhere, and every Device that holds a layer is
+//! checked. Under tensor parallelism each Device holds a share of an
+//! activation, so only the residual stream, which stays whole, is counted.
 //!
 //! The check is pure. The caller supplies the free-memory answers, so the same
 //! code runs on the Reference CPU, on a test Provider and on a Device.
 
+use crate::compute_types::{ComputeDType, DTypeDescriptor, LayoutDescriptor, TensorDescriptor};
+use crate::execution_graph::{
+    ExecutionGraph, ExecutionNode, ExecutionNodeId, TensorAliasing, TensorEdge, TensorEdgeId,
+};
+use crate::first_native_runtime::prefill_buckets::logits_head;
 use crate::kernel_execution_plan::PreparedExecutionPlan;
+use crate::layer_placement::LayerPlacement;
+use crate::memory::MemoryAllocationClass;
 use crate::runtime::Runtime;
 use crate::tuning_policy::PREFILL_FREE_MEMORY_BUDGET_PERCENT;
 use magnetar_core::DeviceId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
+
+/// What the id of a weight's edge starts with, before the weight's name.
+const WEIGHT_EDGE_PREFIX: &str = "weight.";
+
+/// The graph output whose rows beyond the last are never computed.
+const LOGITS_EDGE: &str = "logits";
+
+/// The narrowest a floating-point activation is kept resident (bf16 or f16),
+/// whatever its descriptor declares: a Provider may hold it compact.
+pub const NARROWEST_FLOAT_ACTIVATION_BYTES: u64 = 2;
 
 /// Bytes of one f32 activation element, the dtype of the residual stream
 /// in the Runtime's host tensors.
@@ -41,6 +79,170 @@ pub fn residual_stream_lower_bound(rows: u64, hidden_size: u64) -> u64 {
         .saturating_mul(RESIDUAL_ELEMENT_BYTES)
 }
 
+/// The most activation bytes one node of a graph holds on one Device.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivationPeak {
+    pub bytes: u64,
+    pub node: ExecutionNodeId,
+    pub operator: String,
+}
+
+/// The bytes an activation edge is resident for, as low as any Provider may
+/// keep it. A packed layout counts its bits; a floating-point element counts
+/// at most [`NARROWEST_FLOAT_ACTIVATION_BYTES`] and a declared storage dtype
+/// narrower than the compute dtype wins; an integer (token ids, positions)
+/// counts at its own width. An overflowing shape counts nothing.
+fn resident_floor_bytes(descriptor: &TensorDescriptor) -> u64 {
+    let Ok(elements) = descriptor.shape.element_count() else {
+        return 0;
+    };
+    if let LayoutDescriptor::PackedQuantized { bits_per_value, .. } = &descriptor.layout {
+        return elements
+            .saturating_mul(u64::from(*bits_per_value))
+            .div_ceil(8);
+    }
+    let mut width = descriptor.dtype.size_bytes();
+    if let Some(storage) = &descriptor.storage_dtype {
+        width = width.min(storage.size_bytes());
+    }
+    let is_float = matches!(
+        &descriptor.dtype,
+        DTypeDescriptor::Portable(
+            ComputeDType::Float16
+                | ComputeDType::BrainFloat16
+                | ComputeDType::Float32
+                | ComputeDType::Float64
+        )
+    );
+    if is_float {
+        width = width.min(NARROWEST_FLOAT_ACTIVATION_BYTES);
+    }
+    elements.saturating_mul(width)
+}
+
+/// Whether `edge` is an activation that is certainly resident, as a new
+/// allocation, while a Kernel that touches it runs: a node output with a
+/// reader, in ordinary tensor memory, that is not a view, an alias, KV or
+/// recurrent state. Weights, tables and graph inputs have no producer here;
+/// final outputs have no reader.
+fn is_new_activation(edge: &TensorEdge) -> bool {
+    edge.memory_class == MemoryAllocationClass::Tensor
+        && edge.aliasing == TensorAliasing::None
+        && edge.descriptor.view.is_none()
+        && edge.kv_cache.is_none()
+        && edge.recurrent_state.is_none()
+        && edge.prefix_cache.is_none()
+}
+
+/// The Device a Provider that follows `placement` certainly runs `node` on: the
+/// one holding its weights. `None` for a node without a weight, whose Device
+/// depends on what ran before it, or with weights on several Devices.
+fn weights_device<'a>(node: &ExecutionNode, placement: &'a LayerPlacement) -> Option<&'a DeviceId> {
+    let mut devices = node
+        .inputs
+        .iter()
+        .filter_map(|edge| edge.as_str().strip_prefix(WEIGHT_EDGE_PREFIX))
+        .map(|weight| placement.device_for_weight(weight));
+    let first = devices.next()?;
+    devices.all(|device| device == first).then_some(first)
+}
+
+/// For each Device the nodes of `graph` run on, the largest set of
+/// activations one such node needs at the same time: the sum of the bytes of
+/// its distinct activation inputs and outputs, all resident while the Kernel
+/// runs (inputs are released only after their last reader finished).
+///
+/// `graph` must be the graph the plan was prepared for, after fusion: an edge
+/// a fusion removed is not in it. A node runs on the Device the plan binds it
+/// to or, with a `placement` over several Devices, on the one that holds its
+/// weights; a node whose Device is not known is skipped. Edges are counted on
+/// the Device of the node that holds them: an output where its producer runs,
+/// an input only when its producer runs on that same Device, since a transfer
+/// may not have copied it. An edge whose producer and readers all sit in one
+/// multi-node binding is left out, a fused Kernel may keep it inside. The LM
+/// head and the row-wise nodes after it are left out: only the last row of
+/// their input is read.
+pub fn activation_peaks(
+    graph: &ExecutionGraph,
+    plan: &PreparedExecutionPlan,
+    placement: Option<&LayerPlacement>,
+) -> BTreeMap<DeviceId, ActivationPeak> {
+    // Where each node runs: the position of its binding and its Device.
+    let mut placed: BTreeMap<&ExecutionNodeId, (usize, &DeviceId)> = BTreeMap::new();
+    for (position, binding) in plan.node_bindings.iter().enumerate() {
+        let Some(device) = binding.device.as_ref() else {
+            continue;
+        };
+        for id in &binding.graph_nodes {
+            let runs_on = match placement {
+                None => Some(device.id()),
+                Some(placement) => graph
+                    .nodes
+                    .get(id)
+                    .and_then(|node| weights_device(node, placement)),
+            };
+            if let Some(runs_on) = runs_on {
+                placed.entry(id).or_insert((position, runs_on));
+            }
+        }
+    }
+    let mut producers: BTreeMap<&TensorEdgeId, Vec<&ExecutionNodeId>> = BTreeMap::new();
+    let mut readers: BTreeMap<&TensorEdgeId, Vec<&ExecutionNodeId>> = BTreeMap::new();
+    for (id, node) in &graph.nodes {
+        for output in &node.outputs {
+            producers.entry(output).or_default().push(id);
+        }
+        for input in &node.inputs {
+            readers.entry(input).or_default().push(id);
+        }
+    }
+    let skipped: BTreeSet<ExecutionNodeId> = logits_head(graph, &TensorEdgeId::new(LOGITS_EDGE))
+        .map(|(head, after)| std::iter::once(head).chain(after).collect())
+        .unwrap_or_default();
+    let mut peaks: BTreeMap<DeviceId, ActivationPeak> = BTreeMap::new();
+    for (id, node) in &graph.nodes {
+        let Some(&(_, device)) = placed.get(id) else {
+            continue;
+        };
+        if skipped.contains(id) {
+            continue;
+        }
+        let edges: BTreeSet<&TensorEdgeId> = node.inputs.iter().chain(&node.outputs).collect();
+        let bytes = edges
+            .into_iter()
+            .filter(|edge_id| {
+                let (Some(edge), Some([producer]), Some(reading)) = (
+                    graph.edges.get(*edge_id),
+                    producers.get(*edge_id).map(Vec::as_slice),
+                    readers.get(*edge_id),
+                ) else {
+                    return false;
+                };
+                let Some(&(binding, producer_device)) = placed.get(*producer) else {
+                    return false;
+                };
+                let kept_inside = plan.node_bindings[binding].graph_nodes.len() > 1
+                    && reading
+                        .iter()
+                        .all(|reader| placed.get(*reader).is_some_and(|(b, _)| *b == binding));
+                producer_device == device && !kept_inside && is_new_activation(edge)
+            })
+            .map(|edge_id| resident_floor_bytes(&graph.edges[edge_id].descriptor))
+            .fold(0_u64, u64::saturating_add);
+        if peaks.get(device).is_none_or(|peak| bytes > peak.bytes) {
+            peaks.insert(
+                device.clone(),
+                ActivationPeak {
+                    bytes,
+                    node: id.clone(),
+                    operator: node.operator.name().to_string(),
+                },
+            );
+        }
+    }
+    peaks
+}
+
 /// A prefill the free memory of a Device cannot hold. Its message names the
 /// Device and the shortfall.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,6 +250,29 @@ pub struct PrefillRefusal {
     pub device: DeviceId,
     pub required_lower_bound_bytes: u64,
     pub free_bytes: u64,
+    /// What the bound is made of, when the caller knows it.
+    pub dominant: Option<PrefillDominantPart>,
+}
+
+/// The part of a Device's bound that is largest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrefillDominantPart {
+    /// The residual stream block of the pass.
+    ResidualStream,
+    /// The activations one node holds while its Kernel runs.
+    Node {
+        node: ExecutionNodeId,
+        operator: String,
+    },
+}
+
+impl fmt::Display for PrefillDominantPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ResidualStream => f.write_str("the residual stream"),
+            Self::Node { node, operator } => write!(f, "node '{node}' ({operator})"),
+        }
+    }
 }
 
 impl PrefillRefusal {
@@ -76,7 +301,11 @@ impl fmt::Display for PrefillRefusal {
             PREFILL_FREE_MEMORY_BUDGET_PERCENT,
             self.free_bytes,
             self.shortfall_bytes(),
-        )
+        )?;
+        if let Some(part) = &self.dominant {
+            write!(f, ", dominated by {part}")?;
+        }
+        Ok(())
     }
 }
 
@@ -112,6 +341,7 @@ pub fn admit_prefill(
                 device: demand.device.clone(),
                 required_lower_bound_bytes: demand.lower_bound_bytes,
                 free_bytes: free,
+                dominant: None,
             });
         }
     }
@@ -123,10 +353,16 @@ pub fn admit_prefill(
 /// `plan` for the free memory of the Devices the plan's nodes name, and admits
 /// or refuses.
 ///
+/// The bound of a Device is the larger of the residual stream and, when
+/// `peaks` gives them, the activations of its busiest node. `peaks` is only
+/// called once the policy is known to be on; it returns `None` when the pass
+/// does not run a graph the plan was prepared for.
+///
 /// With the policy off (the default) it returns at once and queries nothing.
 /// The executing Provider is the one the plan binds, as the execution path
-/// resolves it (its first node binding); only the Devices of the plan are
-/// consulted, so a Device the plan does not use cannot refuse the pass. A Device
+/// resolves it (its first node binding). Only the Devices the pass uses are
+/// consulted, so another one cannot refuse it: those of `placement`, each of
+/// which holds a layer, or without one those the plan names. A Device
 /// that reports no free memory, or a plan that names no Device, is skipped: a
 /// refusal never rests on an unknown answer.
 pub(crate) fn admit_runtime_prefill(
@@ -134,6 +370,8 @@ pub(crate) fn admit_runtime_prefill(
     plan: &PreparedExecutionPlan,
     rows: u64,
     hidden_size: u64,
+    placement: Option<&LayerPlacement>,
+    peaks: impl FnOnce() -> Option<Arc<BTreeMap<DeviceId, ActivationPeak>>>,
 ) -> Result<(), PrefillRefusal> {
     if !runtime.runtime_config().tuning.early_prefill_refusal {
         return Ok(());
@@ -144,25 +382,55 @@ pub(crate) fn admit_runtime_prefill(
     let Some(provider) = runtime.providers().provider(executing.provider.as_str()) else {
         return Ok(());
     };
-    let mut free: BTreeMap<DeviceId, u64> = BTreeMap::new();
-    for binding in &plan.node_bindings {
-        let Some(device) = binding.device.as_ref() else {
-            continue;
-        };
-        let id = device.id().clone();
-        if let Some(bytes) = provider.free_memory_bytes(&id) {
-            free.insert(id, bytes);
-        }
-    }
-    let lower_bound_bytes = residual_stream_lower_bound(rows, hidden_size);
-    let demands: Vec<PrefillDeviceDemand> = free
-        .keys()
-        .map(|device| PrefillDeviceDemand {
-            device: device.clone(),
-            lower_bound_bytes,
+    let devices: BTreeSet<&DeviceId> = match placement {
+        Some(placement) => placement
+            .segments()
+            .iter()
+            .map(|segment| &segment.device)
+            .collect(),
+        None => plan
+            .node_bindings
+            .iter()
+            .filter_map(|binding| binding.device.as_ref())
+            .map(|device| device.id())
+            .collect(),
+    };
+    let free: BTreeMap<DeviceId, u64> = devices
+        .into_iter()
+        .filter_map(|device| {
+            provider
+                .free_memory_bytes(device)
+                .map(|bytes| (device.clone(), bytes))
         })
         .collect();
-    admit_prefill(true, |device| free.get(device).copied(), &demands)
+    let residual = residual_stream_lower_bound(rows, hidden_size);
+    let peaks = peaks();
+    let mut parts: BTreeMap<&DeviceId, PrefillDominantPart> = BTreeMap::new();
+    let demands: Vec<PrefillDeviceDemand> = free
+        .keys()
+        .map(|device| {
+            let mut lower_bound_bytes = residual;
+            let mut part = PrefillDominantPart::ResidualStream;
+            if let Some(peak) = peaks.as_ref().and_then(|peaks| peaks.get(device))
+                && peak.bytes > residual
+            {
+                lower_bound_bytes = peak.bytes;
+                part = PrefillDominantPart::Node {
+                    node: peak.node.clone(),
+                    operator: peak.operator.clone(),
+                };
+            }
+            parts.insert(device, part);
+            PrefillDeviceDemand {
+                device: device.clone(),
+                lower_bound_bytes,
+            }
+        })
+        .collect();
+    admit_prefill(true, |device| free.get(device).copied(), &demands).map_err(|mut refusal| {
+        refusal.dominant = parts.remove(&refusal.device);
+        refusal
+    })
 }
 
 #[cfg(test)]

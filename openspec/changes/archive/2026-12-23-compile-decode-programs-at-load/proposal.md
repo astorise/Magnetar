@@ -24,27 +24,29 @@ The Runtime already has the tools that would remove that overhead, and `qwen4_ex
 - **Graph fusion passes** (`cache-and-optimize-prepared-graphs` C03) cover `matmul-bias`, `matmul-residual`, `silu-mul` and `gated-matmul`, the patterns of a dense Qwen2 layer. None of the nodes that dominate a `qwen4_exp` step matches.
 - **Prepared plans and graphs are cached** per prompt length, so the Component is not asked to rebuild the graph each step and a Kernel is not selected again. What remains per step is the node-by-node walk itself.
 
-The `support-qwen38-flash-next` change already names the missing piece: task 1.8, "step replay with paired committed/pending buffers". This change adds the rest of the path from the Component's graph to a replayable decode step, and moves the preparation to model load, where it overlaps the weight ingestion (about 310 s for this export) instead of costing a step.
+The `support-qwen38-flash-next` change already names the missing piece: task 1.8, "step replay with paired committed/pending buffers". This change set out to add the rest of the path from the Component's graph to a replayable decode step, and to move the preparation to model load, where it would overlap the weight ingestion (about 310 s for this export). It delivers the replay, and neither the paired buffers nor the preparation at load ("Not built" below).
 
 ## What Changes
 
-- **A decode program**, prepared when the model loads, that the Runtime derives from the decode graph a Component built:
-  - the fused nodes its Provider advertises;
-  - the Kernels selected once, with the buffers and weight resources they read;
-  - the cut points where the step needs the host (the barrier invocations, today `moe-experts`).
+Scope settled on 2026-12-23 (decision I5 of [`docs/owner-decisions.md`](../../../docs/owner-decisions.md)): what follows is what the Runtime does. The part of the first proposal that is not built is listed under "Not built".
 
-  The Component supplies the graph only, as before. The program is Runtime-owned and Provider-executed; a Component never sees it, selects it or receives a handle to it.
-- **Segmented capture with barriers.** The captured step becomes an ordered list of captured segments and live barrier invocations. A segment replays as one CUDA graph launch; a barrier runs through its normal path with the attributes the replay advanced. On `qwen4_exp` a step then replays 49 segments and runs 48 barrier invocations (one routing round trip each) instead of walking about 855 nodes.
-- **Recurrent state under replay** (task 1.8 of `support-qwen38-flash-next`): the state's committed and pending buffers alternate, so a replayed step reads one and writes the other, and accepting or discarding a token has the effect it has on an unreplayed step.
-- **Load-time preparation and per-request binding.** The program's kernels, buffers and first capture are prepared while the weights load; a request only binds its KV rows and state buffers, as pooled decode captures already do across requests (`reuse-decode-captures-across-requests`).
-- **Fusion passes for the nodes this model spends its step in**, each kept only where a before/after measurement on the real export shows a gain. The dense-model precedent applies: `rmsnorm-matmul` was bit-identical, removed 49 launches a step and was not kept, because each block repeated the normalization.
-- **A measurement first.** Before the Runtime or the Provider API changes, the per-node cost of the Runtime's dispatch loop is profiled on the host, because 28 µs a node is inferred from Device gaps and not yet attributed to a cause.
+- **A decode program**, built from two consecutive decode steps of a request that the Runtime ran per node. The Runtime records every Kernel submission and Provider-side copy of both steps, accepts the differences a position explains (an advancing attribute, the resource a state or a history input reads, a KV resource's first dimension, the rows of a table read by row), and replays the second step with those patches. It is the Runtime's: a Component supplies the graph only, never sees the program and receives no handle to it.
+- **Recurrent state under replay.** A replayed step binds the state the protocol says is current and stages what it produced as pending, with the code of the per-node step, so accepting or discarding a token has the same effect. That code now stages the states of a step together or not at all: a copy refused half way used to leave some of them pending, which the retry of the step then read, on both paths.
+- **What a program is bound to.** The Model Instance's mutation version and the Kernel Registry's revision; when one changes, the step runs per node and a program is built again.
+- **A disable control** (`MAGNETAR_DECODE_PROGRAM=0`, `ProductionLoadedModel::set_decode_program`) that also drops the programs held, and counters with the reason of the latest refusal.
+- **The measurement that came first**: the per-node cost of the Runtime's dispatch loop, 33.1 ms of a 62.1 ms step (task 1.1).
+
+### Not built
+
+- **Segmented capture with barriers** (a step replayed as 49 CUDA graphs around 48 live expert calls), and the paired state buffers it needs. A replayed step costs the Runtime 2.9 to 4.1 ms (nine configurations, runs 49020636710, 50594151213 and 50599087047), against 47.5 ms for a protocol step on two GPUs: removing all of it would gain less than the 10 % that decision A3 asks for. The CUDA Provider keeps the barrier's mechanism on its own roadmap (F5).
+- **Preparation at load.** The program needs two steps of its own request, whose cost is two per-node steps a request. Nothing is prepared at load, whatever the change's name says.
+- **New fusion passes.** They belong to `qualify-fusion-and-optimized-attention`, which owns the qualification of a pass.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `compiled-decode-programs`: the contract for preparing, replaying, invalidating and disabling a decode program, including barrier invocations and recurrent state.
+- `compiled-decode-programs`: the contract for building, replaying, invalidating and disabling a decode program, recurrent state included.
 
 ### Modified Capabilities
 
@@ -52,7 +54,7 @@ None by default. The delta specs name the existing requirements this extends (`c
 
 ## Impact
 
-Owning layer: Runtime first-native execution (`kv_state.rs`, `recurrent_state.rs`, `engine.rs`, `graph_execution.rs`), the Provider API's step-capture methods (additive), and the CUDA Provider (segment capture, barrier execution, expert slot indirection).
+Owning layer: Runtime first-native execution (`decode_program.rs`, `kv_state.rs`, `recurrent_state.rs`, `engine/step_replay.rs`, `graph_execution.rs`). Neither the Provider API nor a Provider changes.
 
 Existing contracts to reuse:
 - [`execution-graph`](../../specs/execution-graph/spec.md)
@@ -76,12 +78,12 @@ Dependencies are exit-gate prerequisites, not a ban on independent design or har
 
 No WIT change. A Component keeps building its graph through the `graph-builder` Capability and imports nothing new. It never selects a Provider, a Kernel or a native implementation and never receives a native handle: the decode program is derived by the Runtime from the validated graph, and a fused node is produced only by a Runtime pass, never by a Component.
 
-The Provider API's step-capture methods gain additive, defaulted members (a Provider that does not implement them keeps today's behavior and today's `Unsupported` outcome). Every new path has a disable control and falls back to the per-node step, which stays the reference for equality: replayed and per-node steps produce the same tokens and logits within the declared tolerance. A program is invalidated, and the step runs per node, when a resource it touched changes storage, the instance's mutation version, the Provider, the Kernel Registry revision or the arena's expert slot assignment changes.
+Every new path has a disable control and falls back to the per-node step, which stays the reference for equality: replayed and per-node steps produce the same logits, recurrent state and tokens.
 
 ## Non-goals
 
 - No JIT compilation of a Component's WebAssembly: Wasmtime already compiles the Component, which runs once per graph and is not on the decode step's path.
 - No native code, Kernel or handle supplied by a Component.
-- No routing on the Device and no change to which experts a token uses; the host routing round trip stays, and segments are cut at it.
+- No routing on the Device and no change to which experts a token uses; the host routing round trip stays.
 - No work on expert cache misses (the Strata protocol's 94 ms step against the warm 61 ms): that is the arena's admission and prefetch policy, tracked in `support-qwen38-flash-next`.
 - No claim of delivered performance from this proposal alone: the figures above are the measured baseline, not a result.

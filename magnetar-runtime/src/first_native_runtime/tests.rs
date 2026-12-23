@@ -6762,6 +6762,9 @@ pub(super) struct ReplayingExecutor {
     pub(super) state: Mutex<ReplayingState>,
     /// Test hooks.
     pub(super) fail_capture: AtomicBool,
+    /// Fails the Kernel submission this many submissions from now (1 is the
+    /// next one); 0 fails none.
+    pub(super) fail_submission_in: AtomicU64,
     pub(super) invalidate_next_replay: AtomicBool,
     /// Refuses to begin a capture for lack of memory, as a Provider that
     /// cannot reserve the memory a capture needs.
@@ -6811,6 +6814,7 @@ impl ReplayingExecutor {
             inner: ReferenceCpuExecutor::new(),
             state: Mutex::new(ReplayingState::default()),
             fail_capture: AtomicBool::new(false),
+            fail_submission_in: AtomicU64::new(0),
             invalidate_next_replay: AtomicBool::new(false),
             refuse_capture_memory: AtomicBool::new(false),
             capture_attempts: AtomicU64::new(0),
@@ -6880,6 +6884,14 @@ impl ProviderExecutionApi for ReplayingExecutor {
         invocation: &KernelInvocation,
         memory: &mut MemoryManager,
     ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
+        let countdown = self.fail_submission_in.load(Ordering::SeqCst);
+        if countdown > 0 {
+            self.fail_submission_in
+                .store(countdown - 1, Ordering::SeqCst);
+            if countdown == 1 {
+                return Err(Self::failure("a test asked this submission to fail"));
+            }
+        }
         if invocation
             .outputs
             .iter()
@@ -7405,6 +7417,11 @@ pub(super) struct ReplayingRequest {
 
 impl ReplayingLifecycle {
     pub(super) fn new() -> Self {
+        Self::with_max_runtime_bytes(None)
+    }
+
+    /// A lifecycle whose Memory Manager holds at most `limit` bytes.
+    pub(super) fn with_max_runtime_bytes(limit: Option<u64>) -> Self {
         let fixture = e2e_fixture().expect("fixture builds");
         let executor = Arc::new(ReplayingExecutor::new());
         let provider = Arc::new(ReplayingProvider {
@@ -7413,6 +7430,13 @@ impl ReplayingLifecycle {
         });
         let mut runtime =
             build_runtime_with_model_execution_engine_and_provider(&fixture, provider).unwrap();
+        if limit.is_some() {
+            let config = crate::memory::MemoryManagerConfig {
+                max_runtime_bytes: limit,
+                ..runtime.memory().config().clone()
+            };
+            *runtime.memory_mut() = crate::memory::MemoryManager::new(config);
+        }
         let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
         let engine = new_kv_lifecycle_engine(&fixture);
         engine.step_replay.set_enabled(true);
