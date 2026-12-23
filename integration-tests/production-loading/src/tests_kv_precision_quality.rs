@@ -2,46 +2,66 @@
 //! (`quantize-kv-history`, task 4.1), run by
 //! `.github/workflows/turboquant-kv-gains.yml` with its `quality` input.
 //!
-//! One GGUF checkpoint is loaded once on one GPU. Its prompts are different
-//! pieces of this repository's prose and code, of each length asked for, and
-//! every precision of `MAGNETAR_KV_GAINS_PRECISIONS` runs each of them twice:
+//! One GGUF checkpoint is loaded once on one GPU. Its prompts are pieces of a
+//! fixed corpus ([`corpus`]), of each length asked for, and every precision of
+//! `MAGNETAR_KV_GAINS_PRECISIONS` runs each of them twice:
 //!
 //! - greedily, for [`NEW_TOKENS`] tokens: whether they are f32's, TTFT and
 //!   TPOT;
 //! - forced through the [`NEW_TOKENS`] tokens that follow in the text: the
 //!   loss on them (their perplexity) and every step's logits against f32's.
 //!
-//! The report says what A3 of `docs/owner-decisions.md` would allow each
-//! precision: a default needs f32's tokens on every prompt and a perplexity
-//! within 0.5 %, an option a perplexity within 2 %. A4's limits on the logits
-//! are not applied: those derived so far do not hold on real checkpoints.
+//! `magnetar_inference_qualification::quality` then holds each precision to A3
+//! of `docs/owner-decisions.md` (A08 of
+//! `qualify-real-checkpoint-performance`): a default needs f32's tokens on
+//! every prompt and a perplexity within 0.5 %, an option a perplexity within
+//! 2 %, and a precision that is neither leaves f32 selected. A4's limits on
+//! the logits are not applied: those derived so far do not hold on real
+//! checkpoints. The comparisons are written next to the report, as JSON.
 //!
-//! It is a measurement, and holds nothing to those rules: the test asserts
-//! only that every run generates in the precision asked for. f32 is the
-//! reference and is compared with nothing; list it twice (`f32,f32,bf16`) to
-//! see what a second run repeats. The texts change with this repository, so
-//! perplexities compare within one run only.
+//! It is a measurement: the test on real checkpoints asserts only that every
+//! run generates in the precision asked for. f32 is the reference and is
+//! compared with nothing; list it twice (`f32,f32,bf16`) to see what a second
+//! run repeats.
 
+use crate::test_support::{VOCAB_SIZE, register_real_qwen_component, write_tiny_production_bundle};
 use crate::tests_turboquant_kv_gains::{env_or, parse_precisions, precision_label};
+use magnetar_inference_qualification::campaign::{CheckpointIdentity, EvidenceClass};
+use magnetar_inference_qualification::quality::{
+    COMPARED_NEW_TOKENS as NEW_TOKENS, LogitDifferences, QualityComparison, QualityDataset,
+    QualityMeasurement, QualityProfile, TextQuality, compare_quality,
+};
 use magnetar_loader_gguf::GgufIngestor;
-use magnetar_runtime::model::ModelTrustStore;
+use magnetar_loader_huggingface::{HuggingFaceIngestor, HuggingFaceTokenizer};
+use magnetar_runtime::model::{ModelDigest, ModelTrustStore};
 use magnetar_runtime::production_model_ingestion::{
     ProductionModelArtifactIngestor, ProductionModelSource,
 };
 use magnetar_runtime::tokenizer::{EncodeInput, Tokenizer};
 use magnetar_runtime::{
     GenerationParameters, GenerationStreamEvent, KvPrecisions, ModelArtifactSource,
-    ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider, StopConditions,
-    production_model_fixture,
+    ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider,
+    ReferenceCpuProvider, StopConditions, production_model_fixture,
 };
 use std::fmt::Write as _;
 use std::{ops::ControlFlow, path::PathBuf, sync::Arc, time::Instant};
 
-/// The greedy tokens, and the tokens of the text after the prompt, compared.
-const NEW_TOKENS: usize = 128;
-/// The largest perplexity change of a default and of an option, in percent.
-const DEFAULT_PERCENT: f64 = 0.5;
-const OPTION_PERCENT: f64 = 2.0;
+/// 48 pieces of this repository's documentation, specifications and sources
+/// (MIT), 4,300 characters at most each, as they were at commit `efea80b0`.
+const CORPUS: &str = include_str!("../fixtures/qualification/quality-corpus-v1.txt");
+const CORPUS_SHA256: &str = "d39d35235dcb8941548316bc6ddee07f2228857ead156762bb6e33003d392708";
+
+/// The dataset's identity, its bytes checked. Another text is another
+/// revision: perplexities compare within one revision only.
+fn corpus() -> QualityDataset {
+    QualityDataset::verified(
+        "magnetar-quality-corpus",
+        "v1",
+        CORPUS_SHA256,
+        CORPUS.as_bytes(),
+    )
+    .expect("the corpus is the pinned one")
+}
 
 /// The prompts of one length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,76 +94,76 @@ struct Run {
 }
 
 /// One precision over the texts of a case, against f32.
-#[derive(Default)]
 struct Quality {
     ttft_ms: Vec<f64>,
     tpot_ms: Vec<f64>,
-    same_tokens: usize,
     same_first: usize,
-    /// The first differing step of each text whose tokens differ, by text.
-    differing: Vec<(usize, usize)>,
-    /// The mean loss on the forced tokens, a text.
-    losses: Vec<f64>,
-    max_difference: f32,
-    difference_sum: f64,
-    compared: usize,
+    logits: LogitDifferences,
+    measurement: QualityMeasurement,
 }
 
 impl Quality {
-    fn add(&mut self, text: usize, following: &[u32], reference: &Run, run: &Run) {
+    fn new(
+        precision: &KvPrecisions,
+        (provider, evidence_class): (&str, EvidenceClass),
+        checkpoint: &CheckpointIdentity,
+        dataset: &QualityDataset,
+    ) -> Self {
+        Self {
+            ttft_ms: Vec::new(),
+            tpot_ms: Vec::new(),
+            same_first: 0,
+            logits: LogitDifferences::default(),
+            measurement: QualityMeasurement {
+                path: precision_label(precision),
+                provider: provider.into(),
+                evidence_class,
+                checkpoint: checkpoint.clone(),
+                dataset: dataset.clone(),
+                max_new_tokens: NEW_TOKENS,
+                texts: Vec::new(),
+            },
+        }
+    }
+
+    fn add(&mut self, (prompt, following): &(Vec<u32>, Vec<u32>), reference: &Run, run: &Run) {
         self.ttft_ms.push(run.ttft_ms);
         self.tpot_ms.push(run.tpot_ms);
         self.same_first += usize::from(reference.tokens.first() == run.tokens.first());
-        if reference.tokens == run.tokens {
-            self.same_tokens += 1;
-        } else {
-            let agreeing = reference
-                .tokens
-                .iter()
-                .zip(&run.tokens)
-                .take_while(|(a, b)| a == b)
-                .count();
-            self.differing.push((text, agreeing));
-        }
-        let loss: f64 = run
-            .forced
-            .iter()
-            .zip(following)
-            .map(|(logits, token)| loss_on(logits, *token))
-            .sum();
-        self.losses.push(loss / following.len() as f64);
+        self.measurement.texts.push(TextQuality::new(
+            prompt,
+            following,
+            run.tokens.clone(),
+            &run.forced,
+        ));
         for (expected, logits) in reference.forced.iter().zip(&run.forced) {
-            for (a, b) in expected.iter().zip(logits) {
-                let difference = (a - b).abs();
-                self.max_difference = self.max_difference.max(difference);
-                self.difference_sum += f64::from(difference);
-            }
-            self.compared += expected.len();
+            self.logits.observe(expected, logits);
         }
     }
 
-    fn perplexity(&self) -> f64 {
-        (self.losses.iter().sum::<f64>() / self.losses.len() as f64).exp()
-    }
-
-    /// What A3 would allow this precision, `change` its perplexity's change in
-    /// percent.
-    fn verdict(&self, texts: usize, change: f64) -> &'static str {
-        if self.same_tokens == texts && change.abs() <= DEFAULT_PERCENT {
-            "default"
-        } else if change.abs() <= OPTION_PERCENT {
-            "option"
+    /// What A3 allows this precision, and the comparison that says so: the
+    /// default's, then the option's when that one failed.
+    fn judge(&self, reference: &Quality) -> (&'static str, QualityComparison) {
+        let (baseline, texts) = (&reference.measurement, reference.measurement.texts.len());
+        let compare = |profile: fn(String, QualityDataset, usize) -> QualityProfile| {
+            compare_quality(
+                baseline,
+                &self.measurement,
+                self.logits,
+                &profile(baseline.path.clone(), baseline.dataset.clone(), texts),
+            )
+        };
+        let default = compare(QualityProfile::default_path);
+        if default.passed() {
+            return ("default", default);
+        }
+        let option = compare(QualityProfile::opt_in_path);
+        if option.passed() {
+            ("option", option)
         } else {
-            "neither"
+            ("neither", option)
         }
     }
-}
-
-/// The negative log-probability of `token`.
-fn loss_on(logits: &[f32], token: u32) -> f64 {
-    let largest = f64::from(logits.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-    let total: f64 = logits.iter().map(|x| (f64::from(*x) - largest).exp()).sum();
-    total.ln() + largest - f64::from(logits[token as usize])
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -152,57 +172,27 @@ fn median(values: &[f64]) -> f64 {
     values[values.len() / 2]
 }
 
-/// `case`'s prompts, each a piece of a different file of this repository's
-/// documentation, specifications and sources, with the [`NEW_TOKENS`] tokens
-/// that follow it there. A file is read from a third of the way in, or from as
-/// far as leaves it long enough.
-fn repository_prompts(tokenizer: &dyn Tokenizer, case: Case) -> Vec<(Vec<u32>, Vec<u32>)> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut files = Vec::new();
-    let mut folders: Vec<PathBuf> = ["docs", "openspec/specs", "magnetar-runtime/src", "tools"]
-        .iter()
-        .map(|folder| root.join(folder))
-        .collect();
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(&folder).expect("a folder of the repository") {
-            let path = entry.expect("an entry").path();
-            let kind = path.extension().and_then(|extension| extension.to_str());
-            if path.is_dir() {
-                folders.push(path);
-            } else if matches!(kind, Some("md" | "rs" | "py")) {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
+/// `case`'s prompts, each the start of an equal share of the corpus, with the
+/// [`NEW_TOKENS`] tokens that follow it there.
+fn corpus_prompts(tokenizer: &dyn Tokenizer, case: Case) -> Vec<(Vec<u32>, Vec<u32>)> {
+    let characters: Vec<char> = CORPUS.chars().collect();
     let end = case.prompt_tokens + NEW_TOKENS;
-    // More characters than `end` tokens take, and fewer than any file with
-    // that many tokens has.
-    let (most, least) = (8 * end, 2 * end);
-    let encoded: Vec<_> = files
-        .iter()
-        .filter_map(|path| {
-            let characters: Vec<char> = std::fs::read_to_string(path).ok()?.chars().collect();
-            if characters.len() < least {
-                return None;
-            }
-            let start = (characters.len() / 3).min(characters.len().saturating_sub(most));
-            let piece: String = characters[start..].iter().take(most).collect();
-            let tokens = tokenizer.encode(EncodeInput::new(piece)).ok()?.token_ids;
-            (tokens.len() >= end).then(|| {
-                let (prompt, following) = tokens[..end].split_at(case.prompt_tokens);
-                (prompt.to_vec(), following.to_vec())
-            })
+    characters
+        .chunks_exact(characters.len() / case.texts)
+        .take(case.texts)
+        .map(|share| {
+            let tokens = tokenizer
+                .encode(EncodeInput::new(share.iter().collect::<String>()))
+                .expect("the corpus encodes")
+                .token_ids;
+            assert!(
+                tokens.len() >= end,
+                "a share of the corpus has {} tokens, {case:?} needs {end}",
+                tokens.len()
+            );
+            let (prompt, following) = tokens[..end].split_at(case.prompt_tokens);
+            (prompt.to_vec(), following.to_vec())
         })
-        .collect();
-    assert!(
-        encoded.len() >= case.texts,
-        "{} texts have {end} tokens, not {}",
-        encoded.len(),
-        case.texts
-    );
-    (0..case.texts)
-        .map(|index| encoded[index * encoded.len() / case.texts].clone())
         .collect()
 }
 
@@ -273,64 +263,95 @@ fn run(
     }
 }
 
-/// `case`'s table, f32 first.
-fn quality_report(label: &str, case: Case, rows: &[(KvPrecisions, Quality)]) -> String {
-    let reference = rows[0].1.perplexity();
+/// `case`'s table, f32 first, and the comparisons behind it.
+fn quality_report(label: &str, case: Case, rows: &[Quality]) -> (String, Vec<QualityComparison>) {
+    let reference = &rows[0];
+    let dataset = &reference.measurement.dataset;
     let mut report = format!(
         "### KV precision quality: {label}, {} texts of {} tokens\n\n\
-         Greedy tokens and logits against f32's; the logits and the perplexity over the \
+         {} {}. Greedy tokens and logits against f32's; the logits and the perplexity over the \
          {NEW_TOKENS} tokens that follow each text. Medians for TTFT and TPOT.\n\n\
          | KV precision | Same {NEW_TOKENS} greedy tokens | Same first token | Perplexity | \
          Change | Max \\|Δ logit\\| | Mean \\|Δ logit\\| | TTFT (ms) | TPOT (ms) | \
-         A3 would allow |\n|---|---|---|---|---|---|---|---|---|---|\n",
-        case.texts, case.prompt_tokens
+         A3 allows |\n|---|---|---|---|---|---|---|---|---|---|\n\
+         | {} | - | - | {:.5} | - | - | - | {:.1} | {:.2} | reference |\n",
+        case.texts,
+        case.prompt_tokens,
+        dataset.name,
+        dataset.revision,
+        reference.measurement.path,
+        reference.measurement.perplexity(),
+        median(&reference.ttft_ms),
+        median(&reference.tpot_ms),
     );
-    for (index, (precision, row)) in rows.iter().enumerate() {
-        if index == 0 {
-            let _ = writeln!(
-                report,
-                "| {} | - | - | {:.5} | - | - | - | {:.1} | {:.2} | reference |",
-                precision_label(precision),
-                row.perplexity(),
-                median(&row.ttft_ms),
-                median(&row.tpot_ms),
-            );
-            continue;
-        }
-        let change = (row.perplexity() / reference - 1.0) * 100.0;
+    let mut notes = String::new();
+    let mut comparisons = Vec::new();
+    for row in &rows[1..] {
+        let (allowed, comparison) = row.judge(reference);
+        let path = &row.measurement.path;
         let _ = writeln!(
             report,
-            "| {} | {} of {} | {} | {:.5} | {change:+.4} % | {:.3e} | {:.3e} | {:.1} | {:.2} | {} |",
-            precision_label(precision),
-            row.same_tokens,
+            "| {path} | {} of {} | {} | {:.5} | {:+.4} % | {:.3e} | {:.3e} | {:.1} | {:.2} | \
+             {allowed} |",
+            case.texts - comparison.divergences.len(),
             case.texts,
             row.same_first,
-            row.perplexity(),
-            row.max_difference,
-            row.difference_sum / row.compared.max(1) as f64,
+            comparison.candidate_perplexity,
+            comparison.relative_perplexity_change * 100.0,
+            row.logits.max_abs,
+            row.logits.mean_abs(),
             median(&row.ttft_ms),
             median(&row.tpot_ms),
-            row.verdict(case.texts, change)
         );
-    }
-    report.push('\n');
-    for (precision, row) in rows {
-        if !row.differing.is_empty() {
-            let steps: Vec<String> = row
-                .differing
+        if !comparison.divergences.is_empty() {
+            let steps: Vec<String> = comparison
+                .divergences
                 .iter()
-                .map(|(text, step)| format!("{text} from {step}"))
+                .map(|divergence| {
+                    format!("{} from {}", divergence.text, divergence.agreeing_tokens)
+                })
                 .collect();
             let _ = writeln!(
-                report,
-                "- {}: the texts whose tokens differ, and from which one: {}",
-                precision_label(precision),
+                notes,
+                "- {path}: the texts whose tokens differ, and from which one: {}",
                 steps.join(", ")
             );
         }
+        if !comparison.passed() {
+            let _ = writeln!(
+                notes,
+                "- {path}: {} stays selected: {}",
+                comparison.selected_path(),
+                comparison.failures.join("; ")
+            );
+        }
+        comparisons.push(comparison);
     }
-    report.push('\n');
-    report
+    (format!("{report}\n{notes}\n"), comparisons)
+}
+
+/// `prompts` run in every precision, f32 first: the table's rows.
+fn measure(
+    model: &mut ProductionLoadedModel,
+    prompts: &[(Vec<u32>, Vec<u32>)],
+    precisions: &[KvPrecisions],
+    new_row: &dyn Fn(&KvPrecisions) -> Quality,
+    after_text: &mut dyn FnMut(usize, Instant),
+) -> Vec<Quality> {
+    let mut rows: Vec<Quality> = precisions.iter().map(new_row).collect();
+    for (index, text) in prompts.iter().enumerate() {
+        let started = Instant::now();
+        let mut reference = None;
+        for (precision, row) in precisions.iter().zip(&mut rows) {
+            let run = run(model, *precision, &text.0, &text.1);
+            row.add(text, reference.as_ref().unwrap_or(&run), &run);
+            if reference.is_none() {
+                reference = Some(run);
+            }
+        }
+        after_text(index, started);
+    }
+    rows
 }
 
 #[test]
@@ -402,36 +423,42 @@ fn kv_precision_quality_on_cuda() {
     )
     .expect("the checkpoint loads");
 
-    let mut report = String::new();
+    let checkpoint = CheckpointIdentity {
+        name: label.clone(),
+        revision: std::env::var("MAGNETAR_KV_GAINS_REVISION").ok(),
+        weights_digest: Some(manifest.id.digest.value.clone()),
+        // The ingestion hashed the file it reads.
+        digest_verified: true,
+    };
+    let dataset = corpus();
+    let (mut report, mut comparisons) = (String::new(), Vec::new());
     for case in cases {
-        let prompts = repository_prompts(tokenizer.as_ref(), case);
-        let mut rows: Vec<(KvPrecisions, Quality)> = precisions
-            .iter()
-            .map(|precision| (*precision, Quality::default()))
-            .collect();
-        for (index, (prompt, following)) in prompts.iter().enumerate() {
-            let started = Instant::now();
-            let mut reference = None;
-            for (precision, row) in &mut rows {
-                let run = run(&mut model, *precision, prompt, following);
-                let expected = reference.as_ref().unwrap_or(&run);
-                row.add(index, following, expected, &run);
-                if reference.is_none() {
-                    reference = Some(run);
-                }
-            }
-            eprintln!(
-                "[kv quality] {label}, {} tokens, text {} of {}: {:.0} s",
-                case.prompt_tokens,
-                index + 1,
-                case.texts,
-                started.elapsed().as_secs_f64()
-            );
-        }
-        report.push_str(&quality_report(&label, case, &rows));
+        let rows = measure(
+            &mut model,
+            &corpus_prompts(tokenizer.as_ref(), case),
+            &precisions,
+            &|precision| {
+                let source = ("cuda", EvidenceClass::RealCheckpoint);
+                Quality::new(precision, source, &checkpoint, &dataset)
+            },
+            &mut |index, started| {
+                eprintln!(
+                    "[kv quality] {label}, {} tokens, text {} of {}: {:.0} s",
+                    case.prompt_tokens,
+                    index + 1,
+                    case.texts,
+                    started.elapsed().as_secs_f64()
+                );
+            },
+        );
+        let (table, compared) = quality_report(&label, case, &rows);
+        report.push_str(&table);
+        comparisons.extend(compared);
         // The cases so far: a run stopped by its time limit keeps them.
-        if let Some(path) = std::env::var_os("MAGNETAR_KV_GAINS_REPORT") {
-            std::fs::write(path, &report).expect("the report is writable");
+        if let Some(path) = std::env::var_os("MAGNETAR_KV_GAINS_REPORT").map(PathBuf::from) {
+            std::fs::write(&path, &report).expect("the report is writable");
+            let evidence = serde_json::to_vec_pretty(&comparisons).expect("the evidence is JSON");
+            std::fs::write(path.with_extension("json"), evidence).expect("the evidence is written");
         }
     }
     let _ = model.unload();
@@ -439,7 +466,7 @@ fn kv_precision_quality_on_cuda() {
 }
 
 #[test]
-fn a_precision_is_judged_from_its_runs() {
+fn the_cases_and_the_corpus_are_read_as_declared() {
     assert_eq!(
         parse_cases("600x48, 4096x8"),
         [(600, 48), (4096, 8)].map(|(prompt_tokens, texts)| Case {
@@ -447,48 +474,116 @@ fn a_precision_is_judged_from_its_runs() {
             texts
         })
     );
-    // Two equal logits: each token has half the probability.
-    assert!((loss_on(&[3.0, 3.0], 1) - 2.0_f64.ln()).abs() < 1e-12);
-    let run = |tokens: &[u32], logit: f32| Run {
-        ttft_ms: 1.0,
-        tpot_ms: 1.0,
-        tokens: tokens.to_vec(),
-        forced: vec![vec![0.0, logit]; 2],
+    assert_eq!(corpus().sha256, CORPUS_SHA256);
+}
+
+/// The fast lane, on the tiny synthetic bundle and the Reference CPU: `bf16`
+/// histories are held to A3 against f32's, and a threshold tighter than their
+/// rounding leaves f32 selected although every token is the same.
+#[test]
+fn fixture_kv_quality_is_held_to_its_profile() {
+    register_real_qwen_component();
+    let dir = tempfile::tempdir().unwrap();
+    write_tiny_production_bundle(dir.path());
+    let source = ProductionModelSource::authorized_local_bundle(
+        ModelArtifactSource::LocalPath(dir.path().to_path_buf()),
+        dir.path().to_path_buf(),
+    );
+    let ingested = HuggingFaceIngestor::new().ingest(&source).unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_bytes(
+        &std::fs::read(dir.path().join("tokenizer.json")).unwrap(),
+        None,
+        "quality-fixture",
+        Some(VOCAB_SIZE),
+    )
+    .unwrap();
+    let metadata = tokenizer.metadata().clone();
+    let digest = ingested.manifest.id.digest.value.clone();
+    let mut model = ProductionLoadedModel::load(
+        production_model_fixture(ingested.manifest.clone(), metadata, Arc::new(tokenizer)).unwrap(),
+        ingested.payload_source.as_ref(),
+        ModelTrustStore::default().trust_digest(digest.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .unwrap();
+
+    // Token ids of its 16-token vocabulary, past the special ones.
+    let ids = |seed: usize, count: usize| -> Vec<u32> {
+        (0..count)
+            .map(|index| 2 + ((seed + index * index) % 14) as u32)
+            .collect()
     };
-    let reference = run(&[1, 2, 3], 0.0);
-    let judge = |tokens: &[u32], logit: f32| {
-        let mut rows = [Quality::default(), Quality::default()];
-        for (row, run) in rows.iter_mut().zip([&reference, &run(tokens, logit)]) {
-            row.add(0, &[1, 1], &reference, run);
-        }
-        let change = (rows[1].perplexity() / rows[0].perplexity() - 1.0) * 100.0;
-        let verdict = rows[1].verdict(1, change);
-        let [f32_row, row] = rows;
-        let rows = [f32_row, row].map(|row| (KvPrecisions::default(), row));
-        let case = Case {
-            prompt_tokens: 2,
-            texts: 1,
-        };
-        let report = quality_report("model", case, &rows);
-        let lines: Vec<&str> = report
-            .lines()
-            .filter(|line| line.starts_with("| f32"))
-            .collect();
-        // Nothing passes for a comparison of f32 with itself unless it ran twice.
-        assert!(lines[0].contains("| - | - |") && lines[0].ends_with("| reference |"));
-        assert!(lines[1].contains(" of 1 |") && lines[1].ends_with(&format!("| {verdict} |")));
-        let [_, (_, row)] = rows;
-        (verdict, row)
+    let prompts: Vec<_> = (0..3)
+        .map(|text| (ids(text, 24), ids(text + 5, 16)))
+        .collect();
+    let dataset = QualityDataset {
+        name: "synthetic-token-ids".into(),
+        revision: "v1".into(),
+        sha256: ModelDigest::sha256(format!("{prompts:?}").as_bytes()).value,
     };
-    assert_eq!(judge(&[1, 2, 3], 0.0).0, "default");
-    // The same tokens and a perplexity 1 % lower, then other tokens.
-    assert_eq!(judge(&[1, 2, 3], 0.02).0, "option");
-    let (verdict, row) = judge(&[1, 9, 3], 0.001);
-    assert_eq!(verdict, "option");
-    assert_eq!((row.same_tokens, row.same_first), (0, 1));
-    assert_eq!(row.differing, [(0, 1)]);
-    let (verdict, row) = judge(&[1, 2, 3], 1.0);
-    assert_eq!(verdict, "neither");
-    assert_eq!((row.max_difference, row.difference_sum), (1.0, 2.0));
-    assert_eq!(row.compared, 4);
+    let checkpoint = CheckpointIdentity {
+        name: "tiny-synthetic-production-bundle".into(),
+        revision: None,
+        weights_digest: Some(digest),
+        digest_verified: false,
+    };
+    let precisions = ["f32", "bf16"].map(parse_precisions);
+    let rows = measure(
+        &mut model,
+        &prompts,
+        &precisions,
+        &|precision| {
+            let source = ("reference-cpu", EvidenceClass::FixtureOnly);
+            Quality::new(precision, source, &checkpoint, &dataset)
+        },
+        &mut |_, _| {},
+    );
+
+    let (allowed, comparison) = rows[1].judge(&rows[0]);
+    assert_eq!(allowed, "default", "{:?}", comparison.failures);
+    assert_eq!(comparison.selected_path(), "bf16");
+    assert!(comparison.logits.max_abs > 0.0, "bf16 stores round");
+    assert!(!comparison.qualifies_production(), "a fixture never does");
+
+    let tight = compare_quality(
+        &rows[0].measurement,
+        &rows[1].measurement,
+        rows[1].logits,
+        &QualityProfile {
+            max_relative_perplexity_change: comparison.relative_perplexity_change.abs() / 2.0,
+            ..comparison.profile.clone()
+        },
+    );
+    assert!(tight.divergences.is_empty());
+    assert!(
+        tight
+            .failures
+            .iter()
+            .any(|failure| failure.contains("perplexity"))
+    );
+    assert_eq!(tight.selected_path(), "f32");
+    // The fallback is a path that runs: f32 again, bit for bit.
+    let again = run(
+        &mut model,
+        parse_precisions(tight.selected_path()),
+        &prompts[0].0,
+        &prompts[0].1,
+    );
+    let text = TextQuality::new(&prompts[0].0, &prompts[0].1, again.tokens, &again.forced);
+    assert_eq!(text, rows[0].measurement.texts[0]);
+
+    let case = Case {
+        prompt_tokens: 24,
+        texts: 3,
+    };
+    let (report, comparisons) = quality_report("tiny", case, &rows);
+    assert_eq!(comparisons, [comparison]);
+    let lines: Vec<&str> = report
+        .lines()
+        .filter(|line| line.starts_with("| "))
+        .collect();
+    // f32 is compared with nothing unless it ran twice.
+    assert!(lines[1].starts_with("| f32 | - | - |") && lines[1].ends_with("| reference |"));
+    assert!(lines[2].starts_with("| bf16 | 3 of 3 | 3 |") && lines[2].ends_with("| default |"));
+    let _ = model.unload();
 }
