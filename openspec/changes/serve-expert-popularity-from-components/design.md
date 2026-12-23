@@ -79,7 +79,7 @@ The replay of the proposal predicts a gain on the first appearance only, and a g
 ## Open Questions
 
 1. **Where the hint lives in the Provider API** (D3). Resolved by owner decision C8: an optional Provider capability.
-2. **The size bound of a ranking** (D2). Resolved by owner decision C8: 24,576 pairs, 98,304 bytes as a list of `u32`, the size of the largest bundled file. A checkpoint with more pairs lists its hottest 24,576.
+2. **The size bound of a ranking** (D2). Resolved by owner decision C8: 24,576 pairs, 98,304 bytes as a list of `u32`, the size of the largest bundled file. A Component whose checkpoint has more pairs must itself list only its hottest 24,576: the Runtime does not truncate, it drops a longer ranking whole (`TooLong`), and the instance runs without one.
 3. **The decision rule** of the measurement (ten points of prompt hit rate on the first appearance).
 4. **Whether a ranking should also carry per-pair weights** (a count of routings) for Providers that want to size a tier by coverage. Strata's file stores only the rank, so the bundled rankings cannot.
 5. **A second source of rankings**: who builds them from Magnetar's routing traces, with which prompts, and who declares them representative (the replay's two questions are not).

@@ -165,7 +165,9 @@ pub trait ProviderExpertPopularityApi: Send + Sync {
     /// quota, and may do nothing.
     ///
     /// An error costs the hint and nothing else: the Runtime keeps it as a
-    /// diagnostic, and the instance runs as if no ranking had been served.
+    /// diagnostic, and the instance runs as if no ranking had been served. What
+    /// goes wrong must therefore come back as an error: as for every Provider
+    /// call, the Runtime does not catch a panic, which would stop the load.
     fn offer_expert_ranking(&self, ranking: &ExpertRanking) -> Result<(), ProviderExecutionError>;
 }
 

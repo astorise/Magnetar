@@ -177,8 +177,8 @@ pub enum ExpertRankingHandoff {
 }
 
 /// Offers `outcome`'s ranking, when there is a valid one, to `provider`, when it
-/// declares it can use one (design D3). Never fails: the ranking is advice, so
-/// what goes wrong costs the hint alone.
+/// declares it can use one (design D3). The ranking is advice, so an error the
+/// Provider answers costs the hint alone and does not stop the load.
 pub fn offer_expert_ranking(
     outcome: &ExpertRankingOutcome,
     provider: &dyn Provider,

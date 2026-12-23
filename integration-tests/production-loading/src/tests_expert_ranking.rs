@@ -7,11 +7,12 @@
 //! that its count of `expert-priors` invocations is that case's alone: the bytes
 //! with an unused custom section, or with the header of the bundled ranking
 //! changed so that the Component serves a ranking the Runtime must drop, or none.
-//! The graphs the Component builds are the same in every case, and so must the
-//! tokens be.
+//! The graphs the Component builds are the same in every case, and no Provider here
+//! acts on a ranking, so the tokens must be the same too.
 
 use crate::tests_gguf_loading_e2e::{TinyExperts, write_tiny_gguf_bundle_shaped};
 use magnetar_loader_gguf::GgufIngestor;
+use magnetar_provider_api::HostMemoryQuota;
 use magnetar_runtime::model::ModelTrustStore;
 use magnetar_runtime::production_model_ingestion::{
     ProductionIngestionResult, ProductionModelArtifactIngestor, ProductionModelSource,
@@ -19,9 +20,11 @@ use magnetar_runtime::production_model_ingestion::{
 use magnetar_runtime::tokenizer::Tokenizer;
 use magnetar_runtime::{
     ComponentDigest, ExpertRanking, ExpertRankingHandoff, ExpertRankingOutcome,
-    ExpertRankingRejection, ModelArtifactSource, ProductionLoadedModel, PromptInput, Provider,
-    ProviderExecutionApi, ProviderExecutionError, ProviderExpertPopularityApi,
-    ReferenceCpuProvider, production_model_fixture, registered_component_expert_priors_invocations,
+    ExpertRankingRejection, HostTensor, ModelArtifactSource, ProductionLoadedModel, PromptInput,
+    Provider, ProviderCancellationOutcome, ProviderExecutionApi, ProviderExecutionError,
+    ProviderExecutionHandle, ProviderExecutionRequest, ProviderExecutionResult,
+    ProviderExecutionStatus, ProviderExpertPopularityApi, ReferenceCpuProvider, TensorResourceId,
+    TensorValue, production_model_fixture, registered_component_expert_priors_invocations,
 };
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -135,15 +138,40 @@ fn component(case: &str, served: Served) -> ComponentDigest {
 struct PopularityProvider {
     inner: ReferenceCpuProvider,
     offers: Arc<Offers>,
+    /// Stands in for the inner execution API while a load is recorded.
+    recorder: Option<Arc<LoadRecorder>>,
 }
 
 struct Offers {
     refuse: bool,
     rankings: Mutex<Vec<ExpertRanking>>,
+    steps: LoadSteps,
+}
+
+/// What a load did with the Provider, in order; a step repeated at once counts
+/// once.
+#[derive(Clone, Default)]
+struct LoadSteps(Arc<Mutex<Vec<LoadStep>>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadStep {
+    Quota,
+    Weights,
+    Offer,
+}
+
+impl LoadSteps {
+    fn record(&self, step: LoadStep) {
+        let mut steps = self.0.lock().unwrap();
+        if steps.last() != Some(&step) {
+            steps.push(step);
+        }
+    }
 }
 
 impl ProviderExpertPopularityApi for Offers {
     fn offer_expert_ranking(&self, ranking: &ExpertRanking) -> Result<(), ProviderExecutionError> {
+        self.steps.record(LoadStep::Offer);
         self.rankings.lock().unwrap().push(ranking.clone());
         if self.refuse {
             return Err(ProviderExecutionError::new(
@@ -163,12 +191,114 @@ impl PopularityProvider {
         let offers = Arc::new(Offers {
             refuse,
             rankings: Mutex::new(Vec::new()),
+            steps: LoadSteps::default(),
         });
         let provider = Arc::new(Self {
             inner: ReferenceCpuProvider::new(),
             offers: offers.clone(),
+            recorder: None,
         });
         (provider, offers)
+    }
+
+    /// A Provider that records its load and can serve no request.
+    fn recording() -> (Arc<Self>, LoadSteps) {
+        let inner = ReferenceCpuProvider::new();
+        let steps = LoadSteps::default();
+        let recorder = LoadRecorder {
+            inner: inner.execution_api().expect("the Reference CPU executes"),
+            steps: steps.clone(),
+        };
+        let provider = Arc::new(Self {
+            inner,
+            offers: Arc::new(Offers {
+                refuse: false,
+                rankings: Mutex::new(Vec::new()),
+                steps: steps.clone(),
+            }),
+            recorder: Some(Arc::new(recorder)),
+        });
+        (provider, steps)
+    }
+}
+
+/// The Reference CPU's execution API, recording the quota and the weight writes.
+/// It passes on what a load calls and leaves the Kernels to the default, which
+/// refuses them.
+struct LoadRecorder {
+    inner: Arc<dyn ProviderExecutionApi>,
+    steps: LoadSteps,
+}
+
+impl ProviderExecutionApi for LoadRecorder {
+    fn apply_host_memory_quota(
+        &self,
+        quota: &HostMemoryQuota,
+    ) -> Result<(), ProviderExecutionError> {
+        self.steps.record(LoadStep::Quota);
+        self.inner.apply_host_memory_quota(quota)
+    }
+
+    fn write_tensor(
+        &self,
+        id: TensorResourceId,
+        tensor: HostTensor,
+    ) -> Result<(), ProviderExecutionError> {
+        self.steps.record(LoadStep::Weights);
+        self.inner.write_tensor(id, tensor)
+    }
+
+    fn write_tensor_value(
+        &self,
+        id: TensorResourceId,
+        value: TensorValue,
+    ) -> Result<(), ProviderExecutionError> {
+        self.steps.record(LoadStep::Weights);
+        self.inner.write_tensor_value(id, value)
+    }
+
+    fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
+        self.inner.read_tensor(id)
+    }
+
+    fn read_tensor_value(&self, id: &TensorResourceId) -> Option<TensorValue> {
+        self.inner.read_tensor_value(id)
+    }
+
+    fn resident_shape(&self, id: &TensorResourceId) -> Option<Vec<u64>> {
+        self.inner.resident_shape(id)
+    }
+
+    fn submit(
+        &self,
+        request: ProviderExecutionRequest,
+    ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
+        self.inner.submit(request)
+    }
+
+    fn status(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<ProviderExecutionStatus, ProviderExecutionError> {
+        self.inner.status(handle)
+    }
+
+    fn cancel(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<ProviderCancellationOutcome, ProviderExecutionError> {
+        self.inner.cancel(handle)
+    }
+
+    fn complete(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<ProviderExecutionResult, ProviderExecutionError> {
+        self.inner.complete(handle)
+    }
+
+    fn release(&self, handle: ProviderExecutionHandle) -> Result<(), ProviderExecutionError> {
+        self.inner.release(handle)
     }
 }
 
@@ -193,7 +323,10 @@ impl Provider for PopularityProvider {
     }
 
     fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
-        self.inner.execution_api()
+        match &self.recorder {
+            Some(recorder) => Some(recorder.clone()),
+            None => self.inner.execution_api(),
+        }
     }
 
     fn expert_popularity_api(&self) -> Option<Arc<dyn ProviderExpertPopularityApi>> {
@@ -289,11 +422,32 @@ fn a_model_instance_asks_for_its_ranking_once_and_keeps_it() {
     assert_eq!(second.expert_ranking().ranking(), Some(&kept));
 }
 
-/// Tasks 3.3 and 3.4: the tokens are the same with a ranking a Provider ignores,
-/// takes or refuses, with one the Runtime drops, and with none. Only a valid
-/// ranking reaches a Provider, and only one that declares it can use it.
+/// Task 3.3: the Provider has its host memory quota and holds the weights when it
+/// is offered the ranking. The load returns after the offer, so no request can
+/// have run.
 #[test]
-fn no_token_depends_on_the_ranking() {
+fn the_ranking_is_offered_after_the_quota_and_the_weights() {
+    let model = ranked_model();
+    let component = component("offered last", Served::Ranking);
+    let (provider, steps) = PopularityProvider::recording();
+    let loaded = load(&model, &component, provider);
+    assert_eq!(
+        *loaded.expert_ranking_handoff(),
+        ExpertRankingHandoff::Taken
+    );
+    assert_eq!(
+        *steps.0.lock().unwrap(),
+        [LoadStep::Quota, LoadStep::Weights, LoadStep::Offer]
+    );
+}
+
+/// Tasks 3.3 and 3.4: the Runtime serves the same tokens whatever became of the
+/// ranking: ignored, taken or refused by the Provider, dropped by the Runtime, or
+/// never served. No Provider here acts on a ranking, so this says nothing of one
+/// that does: such a Provider shows it with its own tests. Only a valid ranking
+/// reaches a Provider, and only one that declares it can use it.
+#[test]
+fn the_runtime_serves_the_same_tokens_whatever_became_of_the_ranking() {
     let model = ranked_model();
     let served = component("tokens, a ranking", Served::Ranking);
 
