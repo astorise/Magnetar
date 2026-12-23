@@ -8,7 +8,12 @@
 //! length, the settings are warmed, then measured in turn three times: TTFT,
 //! the greedy tokens, and the first step's logits against the three-term
 //! ones. Then one longer context (`MAGNETAR_PACKED_TERMS_LONG`) runs once with
-//! each, for which of them has the memory for it. With `MAGNETAR_CUDA_NODE_EVENTS=1` the same prompts run once per
+//! each, for which of them has the memory for it; with no other context
+//! (`MAGNETAR_PACKED_TERMS_CONTEXTS=none`) nothing an earlier setting
+//! allocated counts against the first, the int8 products. Then
+//! `MAGNETAR_PACKED_TERMS_TEXTS` prompts of 600 tokens, each a different piece
+//! of this repository's prose and code: the first step's distribution against
+//! the three-term one, and the loss on the token that follows in the text. With `MAGNETAR_CUDA_NODE_EVENTS=1` the same prompts run once per
 //! setting for the Device time of each Kernel instead, and nothing else is
 //! reported: the events add to the times.
 //!
@@ -61,6 +66,93 @@ impl Setting {
             Self::Int8 => "int8",
         }
     }
+}
+
+const TEXT_TOKENS: usize = 600;
+const TEXT_NEW_TOKENS: usize = 32;
+
+/// What a setting gave over the texts, against the three terms.
+#[derive(Clone, Copy, Default)]
+struct Quality {
+    same_first: usize,
+    divergence: f64,
+    largest_divergence: f64,
+    loss: f64,
+    agreeing: usize,
+    all_agree: usize,
+}
+
+impl Quality {
+    fn add(&mut self, reference: &Run, run: &Run, next: u32) {
+        let (p, q) = (
+            log_softmax(&reference.first_logits),
+            log_softmax(&run.first_logits),
+        );
+        let divergence: f64 = p.iter().zip(&q).map(|(p, q)| p.exp() * (p - q)).sum();
+        self.same_first += usize::from(top(&reference.first_logits).0 == top(&run.first_logits).0);
+        self.divergence += divergence;
+        self.largest_divergence = self.largest_divergence.max(divergence);
+        self.loss -= q[next as usize];
+        let agreeing = reference
+            .tokens
+            .iter()
+            .zip(&run.tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.agreeing += agreeing;
+        self.all_agree += usize::from(agreeing == reference.tokens.len());
+    }
+}
+
+fn log_softmax(logits: &[f32]) -> Vec<f64> {
+    let largest = f64::from(logits.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    let total: f64 = logits.iter().map(|x| (f64::from(*x) - largest).exp()).sum();
+    logits
+        .iter()
+        .map(|x| f64::from(*x) - largest - total.ln())
+        .collect()
+}
+
+/// `count` prompts of [`TEXT_TOKENS`] tokens, each from the middle of a different file of this
+/// repository's documentation, specifications and sources, with the token that follows it there.
+fn repository_prompts(tokenizer: &dyn Tokenizer, count: usize) -> Vec<(Vec<u32>, u32)> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    let mut folders: Vec<PathBuf> = ["docs", "openspec/specs", "magnetar-runtime/src", "tools"]
+        .iter()
+        .map(|folder| root.join(folder))
+        .collect();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("a folder of the repository") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| ["md", "rs", "py"].iter().any(|kind| extension == *kind))
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let encoded = files.iter().filter_map(|path| {
+        let text = std::fs::read_to_string(path).ok()?;
+        let characters: Vec<char> = text.chars().collect();
+        let start = characters.len() / 3;
+        let piece: String = characters[start..].iter().take(6_000).collect();
+        let tokens = tokenizer.encode(EncodeInput::new(piece)).ok()?.token_ids;
+        (tokens.len() > TEXT_TOKENS).then(|| (tokens[..TEXT_TOKENS].to_vec(), tokens[TEXT_TOKENS]))
+    });
+    let encoded: Vec<_> = encoded.collect();
+    assert!(
+        encoded.len() >= count,
+        "{} texts are long enough",
+        encoded.len()
+    );
+    (0..count)
+        .map(|index| encoded[index * encoded.len() / count].clone())
+        .collect()
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -140,9 +232,13 @@ fn packed_prefill_terms_on_cuda() {
     let label = env_or("MAGNETAR_KV_GAINS_LABEL", "checkpoint");
     let contexts: Vec<usize> = env_or("MAGNETAR_PACKED_TERMS_CONTEXTS", "512,4096")
         .split(',')
+        .filter(|value| *value != "none")
         .map(|value| value.trim().parse().expect("a context length"))
         .collect();
-    let long: usize = env_or("MAGNETAR_PACKED_TERMS_LONG", "22528")
+    let texts: usize = env_or("MAGNETAR_PACKED_TERMS_TEXTS", "0")
+        .parse()
+        .expect("a count of texts");
+    let long: usize = env_or("MAGNETAR_PACKED_TERMS_LONG", "0")
         .parse()
         .expect("a context length");
     let new_tokens: usize = env_or("MAGNETAR_KV_GAINS_NEW_TOKENS", "64")
@@ -302,6 +398,45 @@ fn packed_prefill_terms_on_cuda() {
             eprintln!("[packed terms] {long} tokens, {}: {line}", setting.name());
             let _ = writeln!(report, "- {}: {line}", setting.name());
         }
+    }
+    if !profile && texts > 0 {
+        let prompts = repository_prompts(tokenizer.as_ref(), texts);
+        let mut rows = [Quality::default(); 3];
+        for (prompt, next) in &prompts {
+            let mut base: Option<Run> = None;
+            for (setting, row) in Setting::ALL.into_iter().zip(&mut rows) {
+                setting.apply();
+                let run = generate(&mut model, prompt, TEXT_NEW_TOKENS);
+                let reference = base.as_ref().unwrap_or(&run);
+                row.add(reference, &run, *next);
+                if base.is_none() {
+                    base = Some(run);
+                }
+            }
+        }
+        let count = prompts.len() as f64;
+        let _ = writeln!(
+            report,
+            "### {label}, {} texts of {TEXT_TOKENS} tokens\n\n\
+             | Setting | Same first token | KL from three terms, mean | largest | Loss on the \
+             text's next token | Greedy tokens before the first that differs, mean of \
+             {TEXT_NEW_TOKENS} | Texts with all the same |\n|---|---|---|---|---|---|---|",
+            prompts.len()
+        );
+        for (setting, row) in Setting::ALL.into_iter().zip(&rows) {
+            let _ = writeln!(
+                report,
+                "| {} | {} | {:.2e} | {:.2e} | {:.4} | {:.1} | {} |",
+                setting.name(),
+                row.same_first,
+                row.divergence / count,
+                row.largest_divergence,
+                row.loss / count,
+                row.agreeing as f64 / count,
+                row.all_agree
+            );
+        }
+        report.push('\n');
     }
     set_packed_prefill_two_terms(None);
     set_packed_prefill_int8(None);
