@@ -593,9 +593,13 @@ pub trait ProviderExecutionApi: Send + Sync {
     /// ([`crate::KvStorePrecision::stored_bytes_with_head`]), which says
     /// nothing about what the Provider actually allocates: a Provider whose
     /// real allocation diverges from that formula -- a different layout, or
-    /// f32 host mirrors held beside a compact store, as the Reference CPU
-    /// currently does -- must override this method to report the size it
-    /// actually allocates. Honoring the spec's "Admission at stored size"
+    /// f32 host mirrors held beside a compact report -- must override this
+    /// method to report the size it actually allocates. (As of
+    /// `quantize-kv-history` task 1.5's block-codec slice the Reference CPU
+    /// persists its `bf16`/`q8_0`/`q4_0`/`q2_0` stores as exactly these
+    /// formula bytes and needs no override; its TurboQuant stores still hold
+    /// f32 mirrors beside the formula report -- that precision family remains
+    /// task 1.5's open gate.) Honoring the spec's "Admission at stored size"
     /// requirement (`quantize-kv-history`) that the reported size equal the
     /// Provider's actual allocation is the overriding Provider's
     /// responsibility; the default establishes the formula only, not the
