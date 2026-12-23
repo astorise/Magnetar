@@ -1,0 +1,891 @@
+//! Independent actual-allocation evidence for the Reference CPU's compact KV
+//! stores (`quantize-kv-history` task 1.5, block-codec slice, opened from the
+//! 2026-12-22 audit, finding #442).
+//!
+//! Before task 1.5 the Reference CPU's `write_zeroed_kv_store_with_exact_head`
+//! persisted a full f32 `HostTensor` mirror plus precision metadata while its
+//! `kv_store_stored_bytes` report counted only the compact layout formula, so
+//! the report was not the Provider's actual allocation. In this slice the
+//! block-codec precisions (`bf16`, `q8_0`, `q4_0`, `q2_0`) are physically
+//! persisted as their compact codec bytes (the `CompactKvStore` of
+//! `reference_cpu.rs`) and dequantized on read through the reference codecs;
+//! TurboQuant precisions deliberately keep their previous f32-mirror behavior
+//! (the remaining task-1.5 gate, deferred to a follow-up built on task 1.6's
+//! pool accounting).
+//!
+//! These tests prove, using real persisted buffer lengths rather than the
+//! Runtime layout formula:
+//!
+//! 1. **Admitted == Provider report == measured actual** for `f32` and each
+//!    block-codec precision, with exact-head and multi-row cases: the Memory
+//!    Manager ledger admission, the `kv_store_stored_bytes` report asked
+//!    through the same `Arc<dyn ProviderExecutionApi>` a dispatch would admit
+//!    with, and [`ReferenceCpuExecutor::actual_allocation_bytes`] -- a
+//!    `#[cfg(test)]` accessor measuring the real persisted buffers -- all
+//!    agree, at the executor level and through a real bucketed prefill.
+//! 2. **Read-back and attention numerics are unchanged**: stores written
+//!    through real `kv-write` kernel dispatches read back bit-identically to
+//!    an independent oracle that recomputes the pre-task-1.5 f32-mirror
+//!    algorithm from the public reference codecs (`TurboQuantStoreState` +
+//!    `kv_write`), for the block codecs AND for TurboQuant (whose retained
+//!    path must be byte-for-byte unchanged), and attention over the stores
+//!    matches attention over the oracle's f32 tensors bit for bit.
+//! 3. **Copy/release behavior is preserved**, including that releasing a
+//!    compact store reports it as actually removed (review F1).
+//!
+//! The allocation conformance test fails against the pre-task-1.5 behavior
+//! (an f32 mirror measured next to a compact report) -- that mutation failure
+//! is the evidence that the test measures the allocation, not the formula.
+
+use super::tests::*;
+use super::*;
+use crate::reference_cpu::{
+    REFERENCE_CPU_PROVIDER_NAME, ReferenceCpuExecutor, ReferenceCpuProvider,
+    reference_cpu_kernel_advertisements,
+};
+use crate::tests::reference_cpu_resource;
+use magnetar_provider_api::TurboQuantStoreState;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+fn provider() -> ProviderBinding {
+    ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME)
+}
+
+/// The store geometry every executor-level test here uses: two 64-wide heads
+/// per row -- a multiple of 32 for the block precisions and a power of two of
+/// at least 8 for TurboQuant, so every precision supports it.
+const HEAD: u64 = 64;
+const HEADS: u64 = 2;
+const WIDTH: u64 = HEAD * HEADS;
+const CAPACITY: u64 = 8;
+
+/// The block-codec precisions this slice persists compactly.
+const BLOCK_PRECISIONS: [KvStorePrecision; 4] = [
+    KvStorePrecision::Bf16,
+    KvStorePrecision::Q8_0,
+    KvStorePrecision::Q4_0,
+    KvStorePrecision::Q2_0,
+];
+
+/// `f32` and each block-codec precision, each with no exact head and with
+/// one. (For the block codecs an exact head is a no-op -- `with_exact_rows`
+/// keeps none for them -- so these cases prove the report, the layout and
+/// the read-back all treat it consistently.)
+fn allocation_precisions_and_exact_heads() -> Vec<(KvStorePrecision, u64)> {
+    let mut all = vec![(KvStorePrecision::F32, 0u64), (KvStorePrecision::F32, 3u64)];
+    for precision in BLOCK_PRECISIONS {
+        for exact_rows in [0u64, 3] {
+            all.push((precision, exact_rows));
+        }
+    }
+    all
+}
+
+/// Every non-f32 precision, for the numerics-preservation tests: the block
+/// codecs (new compact path) and TurboQuant (retained previous path, which
+/// must be unchanged).
+fn numerics_precisions_and_exact_heads() -> Vec<(KvStorePrecision, u64)> {
+    let mut all = Vec::new();
+    for precision in BLOCK_PRECISIONS
+        .into_iter()
+        .chain([KvStorePrecision::Tq4, KvStorePrecision::Tq3])
+    {
+        for exact_rows in [0u64, 3] {
+            all.push((precision, exact_rows));
+        }
+    }
+    all
+}
+
+/// Pseudo-random values, deterministic per seed, with an outlier channel
+/// every 16 values as keys have.
+fn pseudo_random_values(count: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed;
+    (0..count)
+        .map(|index| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let uniform = |shift: u32| ((state >> shift) & 0xffff) as f32 / 65_535.0 - 0.5;
+            let value = uniform(16) + uniform(32) + uniform(48);
+            if index % 16 == 3 { value * 12.0 } else { value }
+        })
+        .collect()
+}
+
+/// The Memory Manager admission ledger's size for `id`, as the dispatch
+/// records it.
+fn admitted_bytes(memory: &MemoryManager, id: &TensorResourceId) -> u64 {
+    let allocation = memory
+        .tensor_residency(id)
+        .and_then(|residency| residency.allocation)
+        .unwrap_or_else(|| panic!("{id} is admitted"));
+    memory
+        .allocations()
+        .find(|entry| entry.id == allocation)
+        .expect("the allocation is in the ledger")
+        .request
+        .size_bytes
+}
+
+/// Admits `id` at `byte_size` exactly as `graph_execution.rs` admits a
+/// compact KV store before creating it.
+fn admit_store(memory: &mut MemoryManager, id: &TensorResourceId, byte_size: u64) {
+    memory
+        .admit_kernel_output_bytes(
+            id.clone(),
+            byte_size,
+            MemoryPlacement::ProviderOwnedOpaque(provider()),
+            MemoryAllocationOwner::Session("kv-store-allocation-tests".into()),
+            ResourceAffinity::new(FallbackClass::Transparent),
+        )
+        .expect("the store admission succeeds");
+}
+
+/// The `kv-write` advertisement and its Operator spec.
+fn kv_write_advertisement() -> (KernelAdvertisement, OperatorSpec) {
+    let advertisement = reference_cpu_kernel_advertisements()
+        .into_iter()
+        .find(|advertisement| advertisement.id.name == "kv-write")
+        .expect("Reference CPU advertises kv-write");
+    let operator = initial_operator_catalog()
+        .get(&advertisement.implemented_operator)
+        .expect("kv-write is in the catalog")
+        .clone();
+    (advertisement, operator)
+}
+
+/// Dispatches one real `kv-write` kernel invocation writing `rows` into the
+/// store at `row_offset`, through the same submission path a Runtime dispatch
+/// uses, and returns the completion result. The store must already exist and
+/// be pre-admitted. `rows`' shape is taken as given, so width-mismatched
+/// writes can be expressed.
+fn dispatch_kv_write(
+    executor: &ReferenceCpuExecutor,
+    memory: &mut MemoryManager,
+    store_id: &TensorResourceId,
+    rows_id: &str,
+    rows: &HostTensor,
+    row_offset: u64,
+) -> KernelResult {
+    let (advertisement, operator) = kv_write_advertisement();
+    let (_, store_resource) = reference_cpu_resource(store_id.as_str(), [CAPACITY, WIDTH]);
+    let (rows_resource_id, rows_resource) = reference_cpu_resource(rows_id, rows.shape.clone());
+    executor.write_tensor(rows_resource_id, rows.clone());
+    let invocation = KernelInvocation::new(
+        KernelInvocationId::new(format!("kv-write-{rows_id}-{row_offset}")),
+        advertisement.implemented_operator.clone(),
+        advertisement.id.clone(),
+        provider(),
+        ResourceAffinity::new(FallbackClass::Transparent),
+    )
+    .with_input(store_resource.clone())
+    .with_input(rows_resource)
+    .with_output(store_resource)
+    .with_attributes(BTreeMap::from([(
+        "row_offset".to_string(),
+        OperatorAttributeValue::Integer(row_offset as i64),
+    )]));
+    let handle = executor.submit_kernel_invocation(&advertisement, &operator, &invocation, memory);
+    executor
+        .complete_kernel_invocation(&handle)
+        .expect("a submitted invocation completes")
+}
+
+/// Dispatches a `kv-write` of whole `WIDTH`-wide rows and asserts it
+/// succeeded.
+fn dispatch_kv_write_ok(
+    executor: &ReferenceCpuExecutor,
+    memory: &mut MemoryManager,
+    store_id: &TensorResourceId,
+    rows_id: &str,
+    rows: &[f32],
+    row_offset: u64,
+) {
+    let count = rows.len() as u64 / WIDTH;
+    let rows = HostTensor::new([count, WIDTH], rows.to_vec()).unwrap();
+    let result = dispatch_kv_write(executor, memory, store_id, rows_id, &rows, row_offset);
+    assert_eq!(
+        result.status,
+        KernelResultStatus::Succeeded,
+        "kv-write at {row_offset} succeeds: {:?}",
+        result.error
+    );
+}
+
+/// The pre-task-1.5 f32-mirror algorithm, recomputed here from the public
+/// reference codecs as an independent oracle: a zeroed f32 mirror plus a
+/// `TurboQuantStoreState`, each write round-tripped through `state.write` and
+/// spliced in with `kv_write`'s own splice. Bit-identical read-back against
+/// this oracle is the numerics-preservation evidence.
+struct MirrorOracle {
+    mirror: Vec<f32>,
+    state: TurboQuantStoreState,
+}
+
+impl MirrorOracle {
+    fn new(precision: KvStorePrecision, exact_rows: u64) -> Self {
+        Self {
+            mirror: vec![0.0; (CAPACITY * WIDTH) as usize],
+            state: TurboQuantStoreState::new(precision, HEAD, WIDTH).with_exact_rows(exact_rows),
+        }
+    }
+
+    fn write(&mut self, rows: &[f32], row_offset: u64) {
+        let stored = self
+            .state
+            .write(rows, row_offset)
+            .expect("whole rows into the oracle");
+        let start = (row_offset * WIDTH) as usize;
+        self.mirror[start..start + stored.len()].copy_from_slice(&stored);
+    }
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|value| value.to_bits()).collect()
+}
+
+/// Creates a store of `precision` through the trait object a dispatch uses,
+/// pre-admitted at the Provider's own report, and returns the executor, the
+/// trait object, the store id and the Memory Manager.
+fn create_admitted_store(
+    precision: KvStorePrecision,
+    exact_rows: u64,
+    name: &str,
+) -> (
+    Arc<ReferenceCpuExecutor>,
+    Arc<dyn ProviderExecutionApi>,
+    TensorResourceId,
+    MemoryManager,
+) {
+    let executor = Arc::new(ReferenceCpuExecutor::new());
+    let api: Arc<dyn ProviderExecutionApi> = executor.clone();
+    let id = TensorResourceId::new(name);
+    let mut memory = MemoryManager::new(MemoryManagerConfig::default());
+    let reported = api
+        .kv_store_stored_bytes(precision, CAPACITY, WIDTH, HEAD, exact_rows)
+        .unwrap_or_else(|| panic!("{precision:?} stores {HEAD}-wide heads"));
+    admit_store(&mut memory, &id, reported);
+    let created = api
+        .write_zeroed_kv_store_with_exact_head(&id, &[CAPACITY, WIDTH], precision, HEAD, exact_rows)
+        .expect("the store creation answers");
+    assert!(created, "{precision:?} store created");
+    (executor, api, id, memory)
+}
+
+/// Task 1.5's core conformance test for this slice, at the executor + Memory
+/// Manager level the dispatch uses: for `f32` and each block-codec precision,
+/// with and without an exact head, the Memory Manager admission, the
+/// Provider's `kv_store_stored_bytes` report (asked through the same trait
+/// object a dispatch admits with) and the measured actual allocation -- real
+/// persisted buffer lengths, not the layout formula -- all agree, before and
+/// after real multi-row `kv-write` dispatches.
+///
+/// Against the pre-task-1.5 behavior this fails for every block-codec
+/// precision: the measured allocation was the f32 mirror while the report
+/// counted the compact formula (mutation-checked; see the task-1.5 evidence
+/// in `openspec/changes/quantize-kv-history/tasks.md`).
+#[test]
+fn admitted_report_and_measured_actual_agree_for_f32_and_every_block_codec_precision() {
+    for (precision, exact_rows) in allocation_precisions_and_exact_heads() {
+        let name = format!("alloc-{}-{exact_rows}", precision.as_str());
+        let (executor, api, id, mut memory) = create_admitted_store(precision, exact_rows, &name);
+        let reported = api
+            .kv_store_stored_bytes(precision, CAPACITY, WIDTH, HEAD, exact_rows)
+            .expect("the report exists");
+        let admitted = admitted_bytes(&memory, &id);
+        let measured = executor
+            .actual_allocation_bytes(&id)
+            .expect("the executor holds the store");
+        assert_eq!(
+            admitted, reported,
+            "{precision:?} exact_rows={exact_rows}: admitted == the Provider report"
+        );
+        assert_eq!(
+            measured, reported,
+            "{precision:?} exact_rows={exact_rows}: the measured actual allocation == the Provider report (task 1.5)"
+        );
+        // The savings are real: a compact store occupies strictly less than
+        // its logical f32 descriptor, and f32 exactly its descriptor.
+        let f32_size = CAPACITY * WIDTH * 4;
+        if precision == KvStorePrecision::F32 {
+            assert_eq!(measured, f32_size, "f32 occupies its descriptor");
+        } else {
+            assert!(
+                measured < f32_size,
+                "{precision:?}: {measured} compact bytes below the {f32_size} f32 descriptor"
+            );
+        }
+        // Real multi-row kv-write dispatches change no byte count: the layout
+        // is fixed at creation, and the admission still matches.
+        let rows = pseudo_random_values(3 * WIDTH as usize, 7);
+        dispatch_kv_write_ok(
+            &executor,
+            &mut memory,
+            &id,
+            &format!("{name}-rows-a"),
+            &rows,
+            0,
+        );
+        let rows = pseudo_random_values(2 * WIDTH as usize, 11);
+        dispatch_kv_write_ok(
+            &executor,
+            &mut memory,
+            &id,
+            &format!("{name}-rows-b"),
+            &rows,
+            3,
+        );
+        assert_eq!(
+            executor.actual_allocation_bytes(&id),
+            Some(reported),
+            "{precision:?} exact_rows={exact_rows}: writes do not grow the allocation"
+        );
+        assert_eq!(
+            admitted_bytes(&memory, &id),
+            reported,
+            "{precision:?} exact_rows={exact_rows}: the admission still matches after writes"
+        );
+    }
+}
+
+/// Read-back numerics are unchanged: a store written through real `kv-write`
+/// dispatches reads back bit-identically to the independent f32-mirror
+/// oracle, for every block-codec precision (new compact path) AND for
+/// TurboQuant (retained previous path), with and without an exact head,
+/// including rows never written (which read back as the zeroed store created
+/// them, `+0.0` bit for bit) and multi-row writes that straddle the exact
+/// head's end.
+#[test]
+fn store_read_back_matches_the_round_trip_oracle_bit_for_bit() {
+    for (precision, exact_rows) in numerics_precisions_and_exact_heads() {
+        let name = format!("readback-{}-{exact_rows}", precision.as_str());
+        let (executor, _api, id, mut memory) = create_admitted_store(precision, exact_rows, &name);
+        let mut oracle = MirrorOracle::new(precision, exact_rows);
+        // Three writes: a first write at row 0 (which starts the history and,
+        // for TurboQuant, sets the offsets), a second write, and a write that
+        // straddles the exact head's end when there is one. Row 7 is never
+        // written.
+        let writes: [(u64, u64); 3] = [(0, 5), (5, 2), (3, 1)];
+        for (index, (row_offset, count)) in writes.iter().enumerate() {
+            let rows = pseudo_random_values(*count as usize * WIDTH as usize, 100 + index as u64);
+            oracle.write(&rows, *row_offset);
+            dispatch_kv_write_ok(
+                &executor,
+                &mut memory,
+                &id,
+                &format!("{name}-rows-{index}"),
+                &rows,
+                *row_offset,
+            );
+        }
+        let read_back = executor
+            .read_tensor(&id)
+            .unwrap_or_else(|| panic!("{precision:?} store reads back"));
+        assert_eq!(read_back.shape, vec![CAPACITY, WIDTH]);
+        assert_eq!(
+            bits(&read_back.data),
+            bits(&oracle.mirror),
+            "{precision:?} exact_rows={exact_rows}: read-back is bit-identical to the f32-mirror oracle"
+        );
+    }
+}
+
+/// Invalid writes are rejected without mutating the store (review F2:
+/// validate before any mutation): a width-mismatched write and an
+/// out-of-bounds write both fail, and the store reads back exactly as before.
+#[test]
+fn compact_store_rejects_invalid_writes_without_mutating() {
+    for precision in BLOCK_PRECISIONS {
+        let name = format!("invalid-{}", precision.as_str());
+        let (executor, _api, id, mut memory) = create_admitted_store(precision, 0, &name);
+        let rows = pseudo_random_values(2 * WIDTH as usize, 131);
+        dispatch_kv_write_ok(&executor, &mut memory, &id, &format!("{name}-ok"), &rows, 0);
+        let before = executor.read_tensor(&id).expect("reads back");
+
+        // Width-mismatched rows whose data length is still a whole number of
+        // store rows: the whole-rows check passes, the width check fails.
+        let bad_width = HostTensor::new(
+            [2, WIDTH / 2],
+            pseudo_random_values(2 * (WIDTH / 2) as usize, 137),
+        )
+        .unwrap();
+        let result = dispatch_kv_write(
+            &executor,
+            &mut memory,
+            &id,
+            &format!("{name}-bad-width"),
+            &bad_width,
+            2,
+        );
+        assert_eq!(
+            result.status,
+            KernelResultStatus::Failed,
+            "{precision:?}: a width-mismatched write fails"
+        );
+
+        // Out-of-bounds write.
+        let rows = HostTensor::new([1, WIDTH], pseudo_random_values(WIDTH as usize, 139)).unwrap();
+        let result = dispatch_kv_write(
+            &executor,
+            &mut memory,
+            &id,
+            &format!("{name}-oob"),
+            &rows,
+            CAPACITY,
+        );
+        assert_eq!(
+            result.status,
+            KernelResultStatus::Failed,
+            "{precision:?}: an out-of-bounds write fails"
+        );
+
+        let after = executor.read_tensor(&id).expect("reads back");
+        assert_eq!(
+            bits(&after.data),
+            bits(&before.data),
+            "{precision:?}: failed writes leave the store untouched"
+        );
+    }
+}
+
+/// Attention over the stores is bit-identical to attention over the oracle's
+/// f32 tensors, for the block codecs (dequantized from their compact bytes)
+/// and for TurboQuant (retained mirror path): external attention numerics are
+/// unchanged.
+#[test]
+fn attention_over_stores_matches_the_f32_oracle_bit_for_bit() {
+    for precision in BLOCK_PRECISIONS
+        .into_iter()
+        .chain([KvStorePrecision::Tq4, KvStorePrecision::Tq3])
+    {
+        let name = format!("attention-{}", precision.as_str());
+        let executor = Arc::new(ReferenceCpuExecutor::new());
+        let api: Arc<dyn ProviderExecutionApi> = executor.clone();
+        let mut memory = MemoryManager::new(MemoryManagerConfig::default());
+        let mut oracles = Vec::new();
+        let mut store_ids = Vec::new();
+        for (role, seed) in [("k", 31u64), ("v", 41u64)] {
+            let id = TensorResourceId::new(format!("{name}-{role}"));
+            let reported = api
+                .kv_store_stored_bytes(precision, CAPACITY, WIDTH, HEAD, 0)
+                .expect("the report exists");
+            admit_store(&mut memory, &id, reported);
+            let created = api
+                .write_zeroed_kv_store_with_exact_head(&id, &[CAPACITY, WIDTH], precision, HEAD, 0)
+                .expect("the store creation answers");
+            assert!(created, "{precision:?} {role} store created");
+            let mut oracle = MirrorOracle::new(precision, 0);
+            for (index, (row_offset, count)) in [(0u64, 5u64), (5, 2)].iter().enumerate() {
+                let rows =
+                    pseudo_random_values(*count as usize * WIDTH as usize, seed + index as u64);
+                oracle.write(&rows, *row_offset);
+                dispatch_kv_write_ok(
+                    &executor,
+                    &mut memory,
+                    &id,
+                    &format!("{name}-{role}-rows-{index}"),
+                    &rows,
+                    *row_offset,
+                );
+            }
+            oracles.push(oracle);
+            store_ids.push(id);
+        }
+        // The query: two rows, two heads of HEAD values.
+        let q_values = pseudo_random_values(2 * WIDTH as usize, 53);
+        let (q_resource_id, q_resource) = reference_cpu_resource(&format!("{name}-q"), [2, WIDTH]);
+        executor.write_tensor(
+            q_resource_id,
+            HostTensor::new([2, WIDTH], q_values.clone()).unwrap(),
+        );
+        let (_, k_resource) = reference_cpu_resource(store_ids[0].as_str(), [CAPACITY, WIDTH]);
+        let (_, v_resource) = reference_cpu_resource(store_ids[1].as_str(), [CAPACITY, WIDTH]);
+        let (out_id, out_resource) = reference_cpu_resource(&format!("{name}-out"), [2, WIDTH]);
+        let advertisement = reference_cpu_kernel_advertisements()
+            .into_iter()
+            .find(|advertisement| advertisement.id.name == "attention")
+            .expect("Reference CPU advertises attention");
+        let operator = initial_operator_catalog()
+            .get(&advertisement.implemented_operator)
+            .expect("attention is in the catalog")
+            .clone();
+        let key_count = 7u64;
+        // Attention advertises a required Host workspace: request it through
+        // the Memory Manager and attach it, as the Runtime does.
+        let workspace = executor
+            .allocate_workspace(&mut memory, 4096)
+            .expect("the workspace allocates");
+        let invocation = KernelInvocation::new(
+            KernelInvocationId::new(format!("{name}-attention")),
+            advertisement.implemented_operator.clone(),
+            advertisement.id.clone(),
+            provider(),
+            ResourceAffinity::new(FallbackClass::Transparent),
+        )
+        .with_input(q_resource)
+        .with_input(k_resource)
+        .with_input(v_resource)
+        .with_output(out_resource)
+        .with_workspace(workspace)
+        .with_attributes(BTreeMap::from([
+            (
+                "head_count".to_string(),
+                OperatorAttributeValue::Integer(HEADS as i64),
+            ),
+            (
+                "head_dimension".to_string(),
+                OperatorAttributeValue::Integer(HEAD as i64),
+            ),
+            ("causal".to_string(), OperatorAttributeValue::Boolean(true)),
+            (
+                "key_count".to_string(),
+                OperatorAttributeValue::Integer(key_count as i64),
+            ),
+        ]));
+        let handle =
+            executor.submit_kernel_invocation(&advertisement, &operator, &invocation, &mut memory);
+        let result = executor
+            .complete_kernel_invocation(&handle)
+            .expect("the attention invocation completes");
+        assert_eq!(
+            result.status,
+            KernelResultStatus::Succeeded,
+            "{precision:?} attention succeeds: {:?}",
+            result.error
+        );
+        let actual = executor.read_tensor(&out_id).expect("attention output");
+        // The oracle: the same attention over the oracle's f32 K and V,
+        // restricted to the same key_count rows.
+        let q = HostTensor::new([2, WIDTH], q_values).unwrap();
+        let k = HostTensor::new([CAPACITY, WIDTH], oracles[0].mirror.clone()).unwrap();
+        let v = HostTensor::new([CAPACITY, WIDTH], oracles[1].mirror.clone()).unwrap();
+        let expected = crate::reference_cpu::attention(
+            &q,
+            &crate::reference_cpu::leading_rows(&k, key_count).unwrap(),
+            &crate::reference_cpu::leading_rows(&v, key_count).unwrap(),
+            HEADS,
+            HEAD,
+            Some(HEADS),
+            None,
+            true,
+        )
+        .expect("oracle attention");
+        assert_eq!(
+            bits(&actual.data),
+            bits(&expected.data),
+            "{precision:?}: attention over the stores is bit-identical to attention over the f32 oracle"
+        );
+    }
+}
+
+/// Copy and release behavior is preserved. For the block codecs a copy keeps
+/// the compact bytes (same measured size, admitted at that real compact size,
+/// bit-identical read-back, precision metadata kept) and a release reports
+/// the store as actually removed (review F1). For TurboQuant the copy keeps
+/// the previous behavior: mirror clone, metadata cloned, bit-identical
+/// read-back.
+#[test]
+fn store_copy_and_release_preserve_behavior() {
+    for (precision, exact_rows) in numerics_precisions_and_exact_heads() {
+        let name = format!("copy-{}-{exact_rows}", precision.as_str());
+        let (executor, _api, id, mut memory) = create_admitted_store(precision, exact_rows, &name);
+        let mut oracle = MirrorOracle::new(precision, exact_rows);
+        let rows = pseudo_random_values(4 * WIDTH as usize, 23);
+        oracle.write(&rows, 0);
+        dispatch_kv_write_ok(
+            &executor,
+            &mut memory,
+            &id,
+            &format!("{name}-rows"),
+            &rows,
+            0,
+        );
+        let rows = pseudo_random_values(2 * WIDTH as usize, 29);
+        oracle.write(&rows, 4);
+        dispatch_kv_write_ok(
+            &executor,
+            &mut memory,
+            &id,
+            &format!("{name}-rows-2"),
+            &rows,
+            4,
+        );
+
+        let measured = executor.actual_allocation_bytes(&id).expect("measured");
+        assert_eq!(
+            executor.kv_store_precision(&id),
+            Some((precision, HEAD)),
+            "{precision:?}: precision metadata"
+        );
+
+        let copy_id = TensorResourceId::new(format!("{name}-copy"));
+        let allocation = executor
+            .copy_tensor_admitted(
+                &mut memory,
+                &id,
+                copy_id.clone(),
+                MemoryAllocationClass::Tensor,
+                MemoryAllocationOwner::Session("kv-store-allocation-tests".into()),
+            )
+            .expect("the copy is admitted");
+        assert_eq!(
+            executor.kv_store_precision(&copy_id),
+            Some((precision, HEAD)),
+            "{precision:?}: the copy keeps its precision metadata"
+        );
+        let original = executor.read_tensor(&id).expect("original reads back");
+        let copied = executor.read_tensor(&copy_id).expect("copy reads back");
+        assert_eq!(
+            bits(&copied.data),
+            bits(&original.data),
+            "{precision:?} exact_rows={exact_rows}: the copy reads back bit-identically"
+        );
+        assert_eq!(
+            bits(&copied.data),
+            bits(&oracle.mirror),
+            "{precision:?} exact_rows={exact_rows}: the copy matches the oracle"
+        );
+        if precision.is_turboquant() {
+            // TurboQuant keeps its previous behavior this slice: the copy is
+            // a mirror clone admitted at the mirror's f32 size (the remaining
+            // task-1.5 gate), with its metadata cloned.
+            assert_eq!(
+                executor.actual_allocation_bytes(&copy_id),
+                Some(CAPACITY * WIDTH * 4 + WIDTH * 4),
+                "{precision:?}: the TurboQuant copy keeps its f32 mirror plus offsets"
+            );
+            assert_eq!(
+                memory
+                    .allocations()
+                    .find(|entry| entry.id == allocation)
+                    .expect("the copy's allocation is in the ledger")
+                    .request
+                    .size_bytes,
+                CAPACITY * WIDTH * 4,
+                "{precision:?}: the TurboQuant copy is admitted at its mirror's f32 size, as before"
+            );
+        } else {
+            assert_eq!(
+                executor.actual_allocation_bytes(&copy_id),
+                Some(measured),
+                "{precision:?} exact_rows={exact_rows}: the copy occupies the same compact bytes"
+            );
+            assert_eq!(
+                memory
+                    .allocations()
+                    .find(|entry| entry.id == allocation)
+                    .expect("the copy's allocation is in the ledger")
+                    .request
+                    .size_bytes,
+                measured,
+                "{precision:?} exact_rows={exact_rows}: the copy is admitted at its real compact size"
+            );
+        }
+
+        // A release frees the store completely and reports it removed (F1).
+        assert!(
+            executor.release_tensor(&copy_id),
+            "{precision:?}: releasing a held store returns true"
+        );
+        assert_eq!(executor.actual_allocation_bytes(&copy_id), None);
+        assert_eq!(executor.kv_store_precision(&copy_id), None);
+        assert!(executor.read_tensor(&copy_id).is_none());
+        assert!(
+            !executor.release_tensor(&copy_id),
+            "{precision:?}: releasing an absent store returns false"
+        );
+    }
+}
+
+/// TurboQuant keeps its previous f32-mirror behavior in this slice -- the
+/// explicit remaining gate of task 1.5: its stores still hold an f32 mirror
+/// plus offsets metadata, so the measured actual allocation is the mirror
+/// (plus offsets), NOT the compact formula report. This test pins that
+/// retained behavior so the slice cannot silently change it; it disappears
+/// when the TurboQuant compact layout lands in a follow-up built on task 1.6's
+/// reconciliation.
+#[test]
+fn turboquant_stores_keep_their_previous_f32_mirror_behavior_in_this_slice() {
+    for precision in [KvStorePrecision::Tq4, KvStorePrecision::Tq3] {
+        let name = format!("tq-gate-{}", precision.as_str());
+        let (executor, api, id, mut memory) = create_admitted_store(precision, 0, &name);
+        let mut oracle = MirrorOracle::new(precision, 0);
+        let rows = pseudo_random_values(3 * WIDTH as usize, 151);
+        oracle.write(&rows, 0);
+        dispatch_kv_write_ok(
+            &executor,
+            &mut memory,
+            &id,
+            &format!("{name}-rows"),
+            &rows,
+            0,
+        );
+        // Read-back is unchanged (bit-identical to the oracle) ...
+        let read_back = executor.read_tensor(&id).expect("reads back");
+        assert_eq!(
+            bits(&read_back.data),
+            bits(&oracle.mirror),
+            "{precision:?}: TurboQuant read-back is unchanged"
+        );
+        // ... but the measured actual allocation is still the f32 mirror plus
+        // the offsets metadata, not the compact formula report: the gate.
+        let reported = api
+            .kv_store_stored_bytes(precision, CAPACITY, WIDTH, HEAD, 0)
+            .expect("the report exists");
+        let measured = executor.actual_allocation_bytes(&id).expect("measured");
+        assert_eq!(
+            measured,
+            CAPACITY * WIDTH * 4 + WIDTH * 4,
+            "{precision:?}: the retained behavior measures the f32 mirror plus offsets"
+        );
+        assert_ne!(
+            measured, reported,
+            "{precision:?}: the report still diverges from the measured allocation -- task 1.5's remaining TurboQuant gate"
+        );
+    }
+}
+
+/// The runtime-level chain, through `graph_execution`'s own admission: a
+/// bucketed prefill admits every pooled store at the Provider's report, and
+/// the measured actual allocation equals both, for `f32` and `bf16`. The
+/// canonical fixture's heads are 2 wide, so `bf16` (any width) is the compact
+/// precision it supports; the block and TurboQuant precisions are covered at
+/// the executor level above (and the block codecs also by the wasmtime-gated
+/// production tests in CI).
+#[test]
+fn a_prefill_admits_each_store_at_its_report_and_measured_actual() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let reference_provider = Arc::new(ReferenceCpuProvider::new());
+    let mut config = crate::RuntimeConfig::default();
+    config.memory.max_runtime_bytes = None;
+    let mut runtime = Runtime::builder()
+        .config(config)
+        .register_provider(reference_provider.clone())
+        .trust_store(
+            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        )
+        .build()
+        .expect("the runtime builds");
+    register_reference_cpu_prepared_kernels(&mut runtime);
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).expect("loads");
+    let mut engine = new_kv_lifecycle_engine(&fixture);
+    let cache = ComponentGraphCache::default();
+    cache.set_prefill_buckets(vec![8, 16]);
+    engine.graph_cache = Some(cache);
+
+    let execution_api =
+        super::graph_execution::resolve_kernel_execution_provider(&runtime, &provider())
+            .expect("the execution provider resolves");
+    let model_config = &fixture.config;
+    let key_widths = model_config.kv_row_widths();
+    let value_widths = model_config.kv_value_row_widths();
+    let head_dimensions = model_config.kv_head_dimensions();
+
+    for (request_id, precisions) in [
+        ("alloc-f32", None),
+        (
+            "alloc-bf16",
+            Some(KvPrecisions::uniform(KvStorePrecision::Bf16)),
+        ),
+    ] {
+        let tokenized = tokenize_prompt_input(
+            &fixture.tokenizer,
+            TokenizationRequest::new(PromptInput::TokenIds(vec![3, 9, 4])),
+            None,
+        )
+        .unwrap();
+        let mut parameters = GenerationParameters::greedy();
+        if let Some(precisions) = precisions {
+            parameters = parameters.with_kv_precisions(precisions);
+        }
+        let request = prepare_generation(
+            &runtime,
+            build_generation_request(
+                GenerationRequestId::new(request_id).unwrap(),
+                None,
+                GenerationModelReference::ModelInstance(instance.clone()),
+                generation_tokenizer_reference(&fixture),
+                tokenized,
+                3,
+                parameters,
+                StopConditions::default(),
+                StreamingMode::Disabled,
+            ),
+        )
+        .unwrap();
+        let graph_cache = engine.graph_cache.clone().unwrap();
+        let length = graph_cache.prefill_graph_length(request.input_token_ids.len() as u64);
+        let graphs = match graph_cache.get(length) {
+            Some(graphs) => graphs,
+            None => {
+                let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
+                let graphs = Arc::new(graph_cache.prepare(&runtime, graphs, length));
+                graph_cache.insert(length, Arc::clone(&graphs));
+                graphs
+            }
+        };
+        let mut plans = graphs
+            .prepared_plans(&runtime, &instance, length, &provider())
+            .unwrap();
+        let step = engine
+            .execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
+            .expect("the prefill runs");
+        engine
+            .commit_generation_step(&mut runtime, &request, &[], 1, &step)
+            .unwrap();
+        let spec = engine
+            .kv_pool
+            .current(request_id)
+            .expect("the pool holds the request's set");
+        let set = spec.pool_set.expect("a bucketed prefill pools its stores");
+        for layer in 0..key_widths.len() {
+            for (role, width, head) in [
+                (
+                    "k",
+                    key_widths[layer],
+                    head_dimensions[layer].map(|heads| heads.0),
+                ),
+                (
+                    "v",
+                    value_widths[layer],
+                    head_dimensions[layer].map(|heads| heads.1),
+                ),
+            ] {
+                let (Some(width), Some(head)) = (width, head) else {
+                    continue;
+                };
+                let store = super::kv_pool::pooled_kv_store_id(set, layer, role);
+                let precision = match role {
+                    "k" => spec.precisions.k,
+                    _ => spec.precisions.v,
+                };
+                let admitted = admitted_bytes(runtime.memory(), &store);
+                let reported = execution_api
+                    .kv_store_stored_bytes(
+                        precision,
+                        spec.capacity,
+                        width,
+                        head,
+                        spec.precisions.exact_rows,
+                    )
+                    .expect("the report exists");
+                let measured = reference_provider
+                    .executor()
+                    .actual_allocation_bytes(&store)
+                    .unwrap_or_else(|| {
+                        panic!("layer {layer} {role}: the executor holds the store")
+                    });
+                assert_eq!(
+                    admitted, reported,
+                    "{request_id} layer {layer} {role}: admitted == the Provider report"
+                );
+                assert_eq!(
+                    measured, reported,
+                    "{request_id} layer {layer} {role}: the measured actual allocation == the Provider report (task 1.5)"
+                );
+            }
+        }
+    }
+}

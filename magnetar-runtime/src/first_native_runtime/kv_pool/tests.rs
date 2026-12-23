@@ -464,13 +464,13 @@ fn a_refused_admission_reclaims_the_pool_s_free_sets() {
     );
 }
 
-/// `quantize-kv-history` 1.2, reported leg only (the allocated leg is open
-/// task 1.5): a KV store in a compact precision is admitted through the
-/// Memory Manager at the stored size its Provider reports for it. The
-/// Provider side is read back as precision metadata
-/// (`ReferenceCpuExecutor::kv_store_precision`) -- this test does not
-/// measure the Provider's physical allocation: the Reference CPU holds f32
-/// host mirrors while reporting the compact formula size.
+/// `quantize-kv-history` 1.2, reported leg only: a KV store in a compact
+/// precision is admitted through the Memory Manager at the stored size its
+/// Provider reports for it. The Provider side is read back as precision
+/// metadata (`ReferenceCpuExecutor::kv_store_precision`) -- this test does
+/// not itself measure the Provider's physical allocation. That leg is proven
+/// separately in `kv_store_allocation_tests.rs` for f32 and the block codecs
+/// and remains open for TurboQuant under task 1.5.
 #[test]
 fn a_compact_store_is_admitted_at_its_providers_reported_stored_size() {
     let mut harness = Harness::new(None).unwrap();
@@ -513,8 +513,9 @@ fn a_compact_store_is_admitted_at_its_providers_reported_stored_size() {
             };
             let store = pooled_kv_store_id(set, layer, role);
             // The Provider-report side: precision metadata says bf16. This
-            // reads metadata only -- not a physical allocation measurement
-            // (the Reference CPU holds an f32 host mirror; open task 1.5).
+            // reads metadata only, not a physical allocation measurement;
+            // the separate allocation suite covers bf16 and the other block
+            // codecs, while TurboQuant remains task 1.5's open gate.
             assert_eq!(
                 harness.provider.executor().kv_store_precision(&store),
                 Some((KvStorePrecision::Bf16, head)),
@@ -661,8 +662,9 @@ fn admission_honors_a_providers_divergent_stored_bytes_report() {
                 continue;
             };
             let store = pooled_kv_store_id(set, layer, role);
-            // Precision metadata only (through the wrapper) -- not a
-            // physical allocation measurement (open task 1.5).
+            // Precision metadata only (through the wrapper), not a physical
+            // allocation measurement; see `kv_store_allocation_tests.rs` for
+            // the block-codec proof and task 1.5's remaining TurboQuant gate.
             assert_eq!(
                 executor.inner.kv_store_precision(&store),
                 Some((KvStorePrecision::Bf16, head)),
@@ -1214,5 +1216,49 @@ fn kv_quantization_modes_name_turboquant_precisions_only() {
     assert_eq!(
         KvPrecisions::uniform(KvStorePrecision::F32).with_exact_rows(64),
         KvPrecisions::default()
+    );
+}
+
+/// `quantize-kv-history` 1.6 audit item 1: the pool accounts a compact
+/// non-f32 store with a head at the Provider's report, and a refused report
+/// is the error the dispatch refuses the store with -- not the Runtime
+/// formula. Pinned on a geometry whose 2-wide heads TurboQuant cannot store,
+/// so the default report (the formula's own stored-bytes) is `None`.
+#[test]
+fn a_compact_store_the_report_refuses_is_an_error_not_a_formula_fallback() {
+    // Two layers of 128-wide K and V rows with 2-wide heads.
+    let config = FirstNativeModelConfig::new(
+        first_native_architecture_metadata(64, 2, 2, 2, 2, 128, 32, 512),
+        FirstNativeRopeConfig::standard(64),
+    );
+    assert_eq!(
+        config.kv_head_dimensions(),
+        vec![Some((2, 2)), Some((2, 2))]
+    );
+    let capacity = 256;
+    let precisions = KvPrecisions::uniform(KvStorePrecision::Tq4);
+    assert_eq!(
+        KvStorePrecision::Tq4.stored_bytes_with_head(capacity, 128, 2, precisions.exact_rows),
+        None,
+        "the precondition: TurboQuant cannot store 2-wide heads"
+    );
+    let executor = ReferenceCpuExecutor::new();
+    let refused = try_kv_set_bytes_with_provider_report(
+        &config,
+        capacity,
+        precisions,
+        Some(&executor as &dyn ProviderExecutionApi),
+    );
+    match refused {
+        Err(InferenceApiError::KvCacheUnavailable { reason }) => assert!(
+            reason.contains("cannot hold 2-wide heads"),
+            "the reason names the refused store: {reason}"
+        ),
+        other => panic!("a refused compact store must be KvCacheUnavailable, got {other:?}"),
+    }
+    // Without an execution API nothing is asked, so the formula stands.
+    assert!(
+        try_kv_set_bytes_with_provider_report(&config, capacity, precisions, None).is_ok(),
+        "no execution API keeps the formula accounting"
     );
 }
