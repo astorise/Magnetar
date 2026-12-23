@@ -167,6 +167,10 @@ use crate::tensor::{
     HostTensor, ReferenceCpuError, ReferenceCpuErrorCode, TensorLifecycleState, TensorReadiness,
     TensorResource,
 };
+use magnetar_provider_api::kv_block_codec::{
+    KV_BLOCK_ELEMENTS, Q2_0_KV_BLOCK_BYTES, Q4_0_KV_BLOCK_BYTES, Q8_0_KV_BLOCK_BYTES,
+    decode_kv_row, encode_kv_row, kv_row_bytes,
+};
 use magnetar_provider_api::{KvStorePrecision, TurboQuantStoreState};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1533,12 +1537,15 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         .id
         .features
         .insert(crate::operator::ATTENTION_TOKEN_SELECTION_FEATURE.to_string());
-    // Reads TurboQuant stores: they hold f32 values (`turboquant-kv-history`).
+    // Reads TurboQuant stores: they hold f32 values (`turboquant-kv-history`;
+    // TurboQuant keeps its f32 mirror in the task-1.5 block-codec slice).
     attention
         .id
         .features
         .insert(crate::operator::ATTENTION_TURBOQUANT_KV_FEATURE.to_string());
-    // Reads the block and bf16 stores as their round trip (`quantize-kv-history`).
+    // Reads the block and bf16 stores dequantized from their compact codec
+    // bytes (`quantize-kv-history` task 1.5, block-codec slice) -- the same
+    // values their round trip held.
     for feature in [
         crate::operator::ATTENTION_BF16_KV_FEATURE,
         crate::operator::ATTENTION_Q8_0_KV_FEATURE,
@@ -1754,6 +1761,212 @@ fn reference_cpu_tensor_resource_conformance_check() -> ReferenceCpuConformanceC
 // Executor: opaque host storage + ProviderExecutionApi + KernelInvocation execution
 // ---------------------------------------------------------------------------
 
+/// A KV store in a block-codec precision (`bf16`, `q8_0`, `q4_0`, `q2_0`)
+/// physically persisted as its compact codec bytes (`quantize-kv-history`
+/// task 1.5, block-codec slice): the codec bytes themselves, not an f32
+/// mirror of them.
+///
+/// Before task 1.5 the Reference CPU's `write_zeroed_kv_store_with_exact_head`
+/// persisted a full f32 `HostTensor` mirror (`vec![0.0; capacity * width]`)
+/// plus precision metadata while its `kv_store_stored_bytes` report counted
+/// only the compact layout formula, so the report was not the Provider's
+/// actual allocation. For the block-codec precisions this type is the real
+/// allocation: `bytes` holds exactly what the store occupies -- `capacity`
+/// row records back to back, each row exactly [`encode_kv_row`]'s bytes for
+/// that row -- which is exactly the default `kv_store_stored_bytes` formula,
+/// so no report override is needed. Reads dequantize `bytes` through
+/// [`decode_kv_row`], bit-identically to the round trip the f32 mirror used
+/// to hold.
+///
+/// A row never written holds its canonical zero pattern (below), which
+/// decodes to `+0.0` for every value, bit for bit like the f32 mirror's
+/// `vec![0.0; ..]` initialization did.
+///
+/// TurboQuant precisions (`tq4`, `tq3`) are deliberately NOT persisted this
+/// way in this slice: they keep the previous behavior (an f32 mirror plus
+/// `TurboQuantStoreState` metadata, in the executor's `turboquant_stores`
+/// map), because their compact layout would change the Provider report and
+/// must preserve the pool accounting reconciled by task 1.6. That remains
+/// the explicit remaining gate of task 1.5.
+#[derive(Clone, Debug)]
+struct CompactKvStore {
+    /// The block-codec precision this store persists.
+    precision: KvStorePrecision,
+    head_dimension: u64,
+    capacity: u64,
+    width: u64,
+    /// Bytes one row's record takes: `heads * kv_row_bytes(precision,
+    /// head_dimension)`, factored once so row arithmetic has one source.
+    row_bytes: usize,
+    /// The persisted compact bytes: `capacity` row records back to back.
+    bytes: Vec<u8>,
+}
+
+impl CompactKvStore {
+    /// Bytes one row of `width` values takes in `precision`, its heads
+    /// `head_dimension` wide; `None` when the geometry is unsupported.
+    fn row_bytes(precision: KvStorePrecision, head_dimension: u64, width: u64) -> Option<usize> {
+        let per_head = kv_row_bytes(precision, head_dimension)? as usize;
+        let heads = usize::try_from(width / head_dimension).ok()?;
+        per_head.checked_mul(heads)
+    }
+
+    /// The byte offset of row `row`'s record in `bytes`.
+    fn row_offset(&self, row: usize) -> usize {
+        row * self.row_bytes
+    }
+
+    /// A store of `capacity` rows of `width` values in `precision`, zeroed:
+    /// every row holds its canonical zero pattern. `None` when the geometry
+    /// is unsupported, the precision is not a block codec, or the byte sizes
+    /// overflow.
+    fn new(
+        precision: KvStorePrecision,
+        head_dimension: u64,
+        capacity: u64,
+        width: u64,
+    ) -> Option<Self> {
+        if precision.bits().is_some()
+            || precision == KvStorePrecision::F32
+            || !precision.supports_head_dimension(head_dimension)
+            || width == 0
+            || !width.is_multiple_of(head_dimension)
+        {
+            return None;
+        }
+        let row_bytes = Self::row_bytes(precision, head_dimension, width)?;
+        let capacity_usize = usize::try_from(capacity).ok()?;
+        let total = capacity_usize.checked_mul(row_bytes)?;
+        let pattern = canonical_zero_row_bytes(precision, width)?;
+        debug_assert_eq!(pattern.len(), row_bytes);
+        let mut bytes = vec![0u8; total];
+        for row in 0..capacity_usize {
+            let start = row * row_bytes;
+            bytes[start..start + row_bytes].copy_from_slice(&pattern);
+        }
+        Some(Self {
+            precision,
+            head_dimension,
+            capacity,
+            width,
+            row_bytes,
+            bytes,
+        })
+    }
+
+    /// The store read back as the f32 values attention computes with:
+    /// [`decode_kv_row`] over the persisted bytes, bit-identical to the round
+    /// trip the old f32 mirror held. `None` when the persisted bytes are not
+    /// whole records.
+    fn read_back(&self) -> Option<HostTensor> {
+        let data = decode_kv_row(&self.bytes, self.precision)?;
+        HostTensor::new([self.capacity, self.width], data).ok()
+    }
+
+    /// Persists `rows` written at `row_offset` as their codec bytes.
+    ///
+    /// Every check runs before any byte is mutated (review F2): the
+    /// whole-rows check lives in the dispatch arm (it maps to the same
+    /// `KernelAttributeUnsupported` error the f32-mirror path produced), and
+    /// this method validates the row width and bounds -- `kv_write`'s own
+    /// checks, in its order and with its messages -- before splicing anything
+    /// in. Rows outside the written range are untouched, so rollback stays
+    /// copy-free: rows past the committed count are overwritten later.
+    fn write_rows(&mut self, rows: &HostTensor, row_offset: u64) -> Result<(), ReferenceCpuError> {
+        let (count, row_width) = rows.rows_cols()?;
+        if row_width != self.width {
+            return Err(ReferenceCpuError::new(
+                ReferenceCpuErrorCode::ShapeUnsupported,
+                format!(
+                    "kv-write rows have width {row_width}, the store {}",
+                    self.width
+                ),
+            ));
+        }
+        if row_offset
+            .checked_add(count)
+            .is_none_or(|end| end > self.capacity)
+        {
+            return Err(ReferenceCpuError::new(
+                ReferenceCpuErrorCode::ShapeUnsupported,
+                format!(
+                    "kv-write of {count} rows at {row_offset} exceeds the store's {} rows",
+                    self.capacity
+                ),
+            ));
+        }
+        debug_assert!(rows.data.len().is_multiple_of(self.width as usize));
+        for (index, row) in rows.data.chunks_exact(self.width as usize).enumerate() {
+            let encoded = encode_kv_row(row, self.precision).ok_or_else(|| {
+                ReferenceCpuError::new(
+                    ReferenceCpuErrorCode::ShapeUnsupported,
+                    format!(
+                        "kv-write rows of {:?} into a {} store of {}-wide heads",
+                        rows.shape,
+                        self.precision.as_str(),
+                        self.head_dimension
+                    ),
+                )
+            })?;
+            debug_assert_eq!(encoded.len(), self.row_bytes);
+            let start = self.row_offset(row_offset as usize + index);
+            self.bytes[start..start + self.row_bytes].copy_from_slice(&encoded);
+        }
+        Ok(())
+    }
+}
+
+/// The bytes a never-written row of `width` values holds in `precision`:
+/// a pattern that decodes to `+0.0` for every value, bit-identical to the
+/// f32 mirror's `vec![0.0; ..]` initialization. `None` for precisions this
+/// store does not encode or a width that is not whole blocks.
+///
+/// The patterns were verified against `decode_kv_row` semantics: `bf16`
+/// all-zero bytes (each `+0.0`); `q8_0` all-zero blocks (`+0.0` scale, code
+/// 0, `+0.0 * 0`); `q4_0` a `+0.0` scale with every code 8 (`+0.0 * (8 - 8)`);
+/// `q2_0` a `+0.0` scale with every code 1 (`+0.0 * (1 - 1)`). A written
+/// all-zero row can encode differently (a `q4_0` zero row stores a `-0.0`
+/// scale and reads back `-0.0`) -- exactly what the old mirror held through
+/// the same encode/decode -- so written rows always go through
+/// [`encode_kv_row`], never through these patterns.
+fn canonical_zero_row_bytes(precision: KvStorePrecision, width: u64) -> Option<Vec<u8>> {
+    let width = width as usize;
+    match precision {
+        KvStorePrecision::Bf16 => Some(vec![0u8; width * 2]),
+        KvStorePrecision::Q8_0 => {
+            if !width.is_multiple_of(KV_BLOCK_ELEMENTS) {
+                return None;
+            }
+            Some(vec![0u8; width / KV_BLOCK_ELEMENTS * Q8_0_KV_BLOCK_BYTES])
+        }
+        KvStorePrecision::Q4_0 => {
+            if !width.is_multiple_of(KV_BLOCK_ELEMENTS) {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(width / KV_BLOCK_ELEMENTS * Q4_0_KV_BLOCK_BYTES);
+            for _ in 0..width / KV_BLOCK_ELEMENTS {
+                bytes.extend_from_slice(&0u16.to_le_bytes()); // +0.0 scale
+                // Every code 8: +0.0 * (8 - 8) = +0.0.
+                bytes.extend(std::iter::repeat_n(0x88u8, Q4_0_KV_BLOCK_BYTES - 2));
+            }
+            Some(bytes)
+        }
+        KvStorePrecision::Q2_0 => {
+            if !width.is_multiple_of(KV_BLOCK_ELEMENTS) {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(width / KV_BLOCK_ELEMENTS * Q2_0_KV_BLOCK_BYTES);
+            for _ in 0..width / KV_BLOCK_ELEMENTS {
+                bytes.extend_from_slice(&0u16.to_le_bytes()); // +0.0 scale
+                // Every code 1: +0.0 * (1 - 1) = +0.0.
+                bytes.extend(std::iter::repeat_n(0x55u8, Q2_0_KV_BLOCK_BYTES - 2));
+            }
+            Some(bytes)
+        }
+        KvStorePrecision::F32 | KvStorePrecision::Tq4 | KvStorePrecision::Tq3 => None,
+    }
+}
+
 /// Reference CPU's execution boundary. Holds Provider-owned, opaque tensor
 /// storage keyed by [`TensorResourceId`]; the Runtime only ever references
 /// resources by identity.
@@ -1774,9 +1987,23 @@ pub struct ReferenceCpuExecutor {
     /// plain [`Self::write_tensor`] are never tracked here -- that path
     /// remains genuinely unadmitted, unchanged.
     resource_allocations: Mutex<BTreeMap<TensorResourceId, MemoryAllocationId>>,
-    /// The KV stores created in a TurboQuant precision, with their head
-    /// width and offsets (`turboquant-kv-history`): `kv-write` stores
-    /// their rows as their TurboQuant round trip.
+    /// The KV stores created in a block-codec precision (`bf16`, `q8_0`,
+    /// `q4_0`, `q2_0`), physically persisted as their compact codec bytes
+    /// ([`CompactKvStore`]) -- the Provider's real allocation, which its
+    /// `kv_store_stored_bytes` report counts exactly
+    /// (`quantize-kv-history` task 1.5, block-codec slice). An id is either
+    /// here or in `storage`, never both: a whole-tensor write replaces a
+    /// compact store with an f32 mirror, and
+    /// `write_zeroed_kv_store_with_exact_head` replaces a mirror with a
+    /// compact store.
+    compact_stores: Mutex<BTreeMap<TensorResourceId, CompactKvStore>>,
+    /// The KV stores created in a TurboQuant precision (`tq4`, `tq3`), with
+    /// their head width and offsets (`turboquant-kv-history`): `kv-write`
+    /// stores their rows as their TurboQuant round trip in the f32 mirror in
+    /// `storage`. TurboQuant keeps this previous behavior in the task-1.5
+    /// block-codec slice -- its compact layout would change the Provider
+    /// report and must preserve the pool accounting reconciled by task 1.6, so
+    /// it remains task 1.5's explicit remaining gate.
     turboquant_stores: Mutex<BTreeMap<TensorResourceId, TurboQuantStoreState>>,
     next_execution_ordinal: AtomicU64,
 }
@@ -1789,6 +2016,7 @@ impl Default for ReferenceCpuExecutor {
             submitted: Mutex::new(BTreeMap::new()),
             kernel_executions: Mutex::new(BTreeMap::new()),
             resource_allocations: Mutex::new(BTreeMap::new()),
+            compact_stores: Mutex::new(BTreeMap::new()),
             turboquant_stores: Mutex::new(BTreeMap::new()),
             next_execution_ordinal: AtomicU64::new(0),
         }
@@ -1801,10 +2029,26 @@ impl ReferenceCpuExecutor {
     }
 
     pub fn write_tensor(&self, id: TensorResourceId, tensor: HostTensor) {
+        // A tensor written whole is f32, whatever the id held before: a
+        // block-codec compact store is replaced by the f32 mirror, keeping
+        // the invariant that an id is in `compact_stores` or `storage`,
+        // never both (review F4: this is deliberate and required -- leaving
+        // the compact entry would make the mirror write invisible to
+        // `read_tensor`). TurboQuant metadata in `turboquant_stores` is left
+        // untouched, exactly as before this slice.
+        self.compact_stores.lock().unwrap().remove(&id);
         self.storage.lock().unwrap().insert(id, tensor);
     }
 
     pub fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
+        // A compact store reads back through its codecs: the dequantized
+        // values, bit-identical to the f32 mirror it replaces.
+        {
+            let stores = self.compact_stores.lock().unwrap();
+            if let Some(store) = stores.get(id) {
+                return store.read_back();
+            }
+        }
         self.storage.lock().unwrap().get(id).cloned()
     }
 
@@ -1817,20 +2061,68 @@ impl ReferenceCpuExecutor {
     }
 
     #[cfg(test)]
-    /// How many tensors this executor's opaque storage currently holds.
+    /// How many tensors this executor's opaque storage currently holds,
+    /// compact KV stores included (review F9: they are held resources too).
     pub(crate) fn stored_tensor_count(&self) -> usize {
-        self.storage.lock().unwrap().len()
+        self.storage.lock().unwrap().len() + self.compact_stores.lock().unwrap().len()
+    }
+
+    #[cfg(test)]
+    /// The bytes this executor actually persists for `id`, measured from the
+    /// real persisted buffers -- a block-codec compact store's codec byte
+    /// vector, an f32 mirror tensor's data, plus a TurboQuant store's
+    /// offsets vector -- never from the layout formula
+    /// (`quantize-kv-history` task 1.5: the independent measurement leg that
+    /// compares the Provider's report against its actual allocation). `None`
+    /// when the executor holds nothing for `id`.
+    ///
+    /// For TurboQuant stores this measures the f32 mirror plus offsets that
+    /// this slice deliberately retains -- which is exactly why task 1.5
+    /// stays open for TurboQuant: the report does not equal this measurement
+    /// for them yet.
+    pub(crate) fn actual_allocation_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        {
+            let stores = self.compact_stores.lock().unwrap();
+            if let Some(store) = stores.get(id) {
+                return Some(store.bytes.len() as u64);
+            }
+        }
+        let mirror = self
+            .storage
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|tensor| tensor.data.len() as u64 * std::mem::size_of::<f32>() as u64);
+        let turboquant_offsets = self
+            .turboquant_stores
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|state| state.offsets.len() as u64 * std::mem::size_of::<f32>() as u64);
+        match (mirror, turboquant_offsets) {
+            (Some(mirror), Some(offsets)) => Some(mirror + offsets),
+            (Some(mirror), None) => Some(mirror),
+            (None, Some(offsets)) => Some(offsets),
+            (None, None) => None,
+        }
     }
 
     pub fn release_tensor(&self, id: &TensorResourceId) -> bool {
-        self.turboquant_stores.lock().unwrap().remove(id);
-        self.storage.lock().unwrap().remove(id).is_some()
+        // Review F1: a removed compact store (or TurboQuant metadata) counts
+        // as "actually present and removed", not only a mirror tensor.
+        let compact = self.compact_stores.lock().unwrap().remove(id).is_some();
+        let turboquant = self.turboquant_stores.lock().unwrap().remove(id).is_some();
+        let mirror = self.storage.lock().unwrap().remove(id).is_some();
+        compact || turboquant || mirror
     }
 
-    /// See [`ProviderExecutionApi::write_zeroed_kv_store`]: an f32 store of
-    /// zeros whose `kv-write` rows are stored as their TurboQuant round trip
-    /// (`turboquant-kv-history`). `false` for a shape that is not
-    /// `[capacity, whole heads]` or an unsupported head width.
+    /// See [`ProviderExecutionApi::write_zeroed_kv_store`]: a store of zeros
+    /// whose `kv-write` rows are persisted as their compact codec bytes for
+    /// the block-codec precisions (`quantize-kv-history` task 1.5,
+    /// block-codec slice) and as their TurboQuant round trip in an f32
+    /// mirror for TurboQuant precisions (the remaining task-1.5 gate).
+    /// `false` for a shape that is not `[capacity, whole heads]` or an
+    /// unsupported head width.
     pub fn write_zeroed_kv_store(
         &self,
         id: &TensorResourceId,
@@ -1844,6 +2136,16 @@ impl ReferenceCpuExecutor {
     /// See [`ProviderExecutionApi::write_zeroed_kv_store_with_exact_head`]:
     /// [`Self::write_zeroed_kv_store`] whose first `exact_rows` rows stay
     /// exact (`keep-turboquant-kv-head-exact`).
+    ///
+    /// A block-codec store (`bf16`, `q8_0`, `q4_0`, `q2_0`) is persisted as
+    /// its compact codec bytes ([`CompactKvStore`]) -- the real allocation
+    /// the Provider's `kv_store_stored_bytes` report counts exactly -- not
+    /// as an f32 mirror plus metadata (`quantize-kv-history` task 1.5,
+    /// block-codec slice). An f32 store keeps the plain zeroed `HostTensor`.
+    /// A TurboQuant store keeps the previous behavior -- an f32 mirror plus
+    /// `TurboQuantStoreState` metadata -- which remains task 1.5's explicit
+    /// remaining gate (its compact layout would change the report and must
+    /// preserve the pool accounting reconciled by task 1.6).
     pub fn write_zeroed_kv_store_with_exact_head(
         &self,
         id: &TensorResourceId,
@@ -1860,32 +2162,60 @@ impl ReferenceCpuExecutor {
         {
             return false;
         }
-        let Ok(zeros) = HostTensor::new(
-            [*capacity, *width],
-            vec![0.0; (*capacity * *width) as usize],
-        ) else {
+        if precision == KvStorePrecision::F32 {
+            let Ok(zeros) = HostTensor::new(
+                [*capacity, *width],
+                vec![0.0; (*capacity * *width) as usize],
+            ) else {
+                return false;
+            };
+            self.compact_stores.lock().unwrap().remove(id);
+            self.turboquant_stores.lock().unwrap().remove(id);
+            self.write_tensor(id.clone(), zeros);
+            return true;
+        }
+        if precision.is_turboquant() {
+            // TurboQuant keeps its previous behavior in this slice: the f32
+            // mirror plus precision metadata (the remaining task-1.5 gate).
+            let Ok(zeros) = HostTensor::new(
+                [*capacity, *width],
+                vec![0.0; (*capacity * *width) as usize],
+            ) else {
+                return false;
+            };
+            self.compact_stores.lock().unwrap().remove(id);
+            self.write_tensor(id.clone(), zeros);
+            self.turboquant_stores.lock().unwrap().insert(
+                id.clone(),
+                TurboQuantStoreState::new(precision, head_dimension, *width)
+                    .with_exact_rows(exact_rows),
+            );
+            return true;
+        }
+        let Some(store) = CompactKvStore::new(precision, head_dimension, *capacity, *width) else {
             return false;
         };
-        self.write_tensor(id.clone(), zeros);
-        let mut stores = self.turboquant_stores.lock().unwrap();
-        match precision {
-            KvStorePrecision::F32 => {
-                stores.remove(id);
-            }
-            _ => {
-                stores.insert(
-                    id.clone(),
-                    TurboQuantStoreState::new(precision, head_dimension, *width)
-                        .with_exact_rows(exact_rows),
-                );
-            }
-        }
+        // The compact store replaces whatever the id held: no f32 mirror is
+        // kept beside it (that mirror was the unreported allocation task 1.5
+        // removes for the block codecs).
+        self.storage.lock().unwrap().remove(id);
+        self.turboquant_stores.lock().unwrap().remove(id);
+        self.compact_stores
+            .lock()
+            .unwrap()
+            .insert(id.clone(), store);
         true
     }
 
     /// The precision a KV store was created in, with its head width, when
     /// it is not f32.
     pub fn kv_store_precision(&self, id: &TensorResourceId) -> Option<(KvStorePrecision, u64)> {
+        {
+            let stores = self.compact_stores.lock().unwrap();
+            if let Some(store) = stores.get(id) {
+                return Some((store.precision, store.head_dimension));
+            }
+        }
         self.turboquant_stores
             .lock()
             .unwrap()
@@ -1905,8 +2235,12 @@ impl ReferenceCpuExecutor {
         if let Some(allocation) = self.resource_allocations.lock().unwrap().remove(id) {
             let _ = memory.release(allocation);
         }
-        self.turboquant_stores.lock().unwrap().remove(id);
-        self.storage.lock().unwrap().remove(id).is_some()
+        // Review F1: a removed compact store (or TurboQuant metadata) counts
+        // as "actually present and removed", not only a mirror tensor.
+        let compact = self.compact_stores.lock().unwrap().remove(id).is_some();
+        let turboquant = self.turboquant_stores.lock().unwrap().remove(id).is_some();
+        let mirror = self.storage.lock().unwrap().remove(id).is_some();
+        compact || turboquant || mirror
     }
 
     /// See [`ProviderExecutionApi::write_tensor_admitted`]: admits `tensor`
@@ -1935,7 +2269,7 @@ impl ReferenceCpuExecutor {
         if let Some(previous) = previous {
             let _ = memory.release(previous);
         }
-        self.storage.lock().unwrap().insert(id, tensor);
+        self.write_tensor(id, tensor);
         Ok(())
     }
 
@@ -1948,6 +2282,12 @@ impl ReferenceCpuExecutor {
 
     /// See [`ProviderExecutionApi::resident_shape`].
     pub fn resident_shape(&self, id: &TensorResourceId) -> Option<Vec<u64>> {
+        {
+            let stores = self.compact_stores.lock().unwrap();
+            if let Some(store) = stores.get(id) {
+                return Some(vec![store.capacity, store.width]);
+            }
+        }
         self.storage
             .lock()
             .unwrap()
@@ -1955,11 +2295,17 @@ impl ReferenceCpuExecutor {
             .map(|tensor| tensor.shape.clone())
     }
 
-    /// See [`ProviderExecutionApi::copy_tensor_admitted`]: a `HostTensor`
-    /// clone under the new id, admitted with the same admit-then-store
-    /// shape [`Self::write_tensor_admitted`] uses, but returning the
-    /// allocation id (`write_tensor_admitted`'s own signature predates
-    /// this need and stays unchanged for its existing callers).
+    /// See [`ProviderExecutionApi::copy_tensor_admitted`]: a copy under the
+    /// new id, admitted with the same admit-then-store shape
+    /// [`Self::write_tensor_admitted`] uses, but returning the allocation id
+    /// (`write_tensor_admitted`'s own signature predates this need and stays
+    /// unchanged for its existing callers). A block-codec compact KV store
+    /// is copied as its compact bytes and admitted at its real compact size;
+    /// any other tensor -- an f32 mirror, a TurboQuant store (which keeps
+    /// its previous mirror-plus-metadata behavior this slice) -- is a
+    /// `HostTensor` clone admitted at its f32 size, as before, with its
+    /// TurboQuant metadata cloned exactly as before (review F9: the source
+    /// is read once).
     pub fn copy_tensor_admitted(
         &self,
         memory: &mut MemoryManager,
@@ -1968,12 +2314,23 @@ impl ReferenceCpuExecutor {
         class: MemoryAllocationClass,
         owner: MemoryAllocationOwner,
     ) -> Result<MemoryAllocationId, TensorValueAdmissionError> {
-        let tensor = self.read_tensor(from).ok_or_else(|| {
-            TensorValueAdmissionError::Memory(MemoryError::AllocationDenied {
-                reason: format!("copy_tensor_admitted: source resource '{from}' not found"),
-            })
-        })?;
-        let byte_size = tensor.data.len() as u64 * std::mem::size_of::<f32>() as u64;
+        // Read the source once (review F9): a block-codec compact store's
+        // bytes, or the mirror tensor every other resource holds.
+        let compact = self.compact_stores.lock().unwrap().get(from).cloned();
+        let mirror = if compact.is_none() {
+            Some(self.read_tensor(from).ok_or_else(|| {
+                TensorValueAdmissionError::Memory(MemoryError::AllocationDenied {
+                    reason: format!("copy_tensor_admitted: source resource '{from}' not found"),
+                })
+            })?)
+        } else {
+            None
+        };
+        let byte_size = match (&compact, &mirror) {
+            (Some(store), None) => store.bytes.len() as u64,
+            (None, Some(tensor)) => tensor.data.len() as u64 * std::mem::size_of::<f32>() as u64,
+            _ => unreachable!("exactly one of compact and mirror is Some"),
+        };
         let allocation = memory
             .allocate(MemoryAllocationRequest::new(
                 class,
@@ -1992,15 +2349,28 @@ impl ReferenceCpuExecutor {
         if let Some(previous) = previous {
             let _ = memory.release(previous);
         }
-        // A copied KV store keeps its precision and offsets.
-        {
-            let mut stores = self.turboquant_stores.lock().unwrap();
-            match stores.get(from).cloned() {
-                Some(store) => stores.insert(to.clone(), store),
-                None => stores.remove(&to),
-            };
+        match (compact, mirror) {
+            (Some(store), None) => {
+                // A copied block-codec store keeps its compact bytes, not an
+                // f32 mirror of them; it carries no TurboQuant metadata.
+                self.storage.lock().unwrap().remove(&to);
+                self.turboquant_stores.lock().unwrap().remove(&to);
+                self.compact_stores.lock().unwrap().insert(to, store);
+            }
+            (None, Some(tensor)) => {
+                // A copied KV store keeps its precision and offsets, exactly
+                // as before this slice (TurboQuant stores included).
+                let mut stores = self.turboquant_stores.lock().unwrap();
+                match stores.get(from).cloned() {
+                    Some(store) => stores.insert(to.clone(), store),
+                    None => stores.remove(&to),
+                };
+                drop(stores);
+                self.compact_stores.lock().unwrap().remove(&to);
+                self.storage.lock().unwrap().insert(to, tensor);
+            }
+            _ => unreachable!("exactly one of compact and mirror is Some"),
         }
-        self.storage.lock().unwrap().insert(to, tensor);
         Ok(allocation.id)
     }
 
@@ -2021,6 +2391,7 @@ impl ReferenceCpuExecutor {
     ) -> Result<(), ProviderExecutionError> {
         if let TensorValue::Host(tensor) = value {
             // A tensor written whole is f32, whatever the id held before.
+            self.compact_stores.lock().unwrap().remove(&id);
             self.turboquant_stores.lock().unwrap().remove(&id);
             self.write_tensor(id, tensor);
         }
@@ -3657,14 +4028,70 @@ impl ReferenceCpuExecutor {
                 }
             }
             "kv-write" => {
+                let store_id = invocation
+                    .inputs
+                    .first()
+                    .map(|input| input.resource.id.clone());
+                // A block-codec compact store (`quantize-kv-history` task
+                // 1.5, block-codec slice) persists the written rows as their
+                // codec bytes and needs no f32 mirror read; the write is
+                // complete once the bytes are spliced in, so this arm returns
+                // early like `split` does. The store map's lock is never held
+                // across `input_tensor`: `read_tensor` takes the same lock,
+                // and std Mutexes are not re-entrant.
+                let compact =
+                    store_id.filter(|id| self.compact_stores.lock().unwrap().contains_key(id));
+                if let Some(store_id) = compact {
+                    let rows = self.input_tensor(invocation, 1)?;
+                    let row_offset = Self::attribute_integer(&invocation.attributes, "row_offset")
+                        .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                            attribute: "row_offset".into(),
+                        })?;
+                    let mut stores = self.compact_stores.lock().unwrap();
+                    if let Some(store) = stores.get_mut(&store_id) {
+                        // The whole-rows check the f32-mirror path ran first
+                        // (through `TurboQuantStoreState::write`) and mapped
+                        // to this error; it runs before any byte is mutated
+                        // (review F2).
+                        let width = store.width as usize;
+                        if width == 0 || !rows.data.len().is_multiple_of(width) {
+                            return Err(KernelError::KernelAttributeUnsupported {
+                                attribute: format!(
+                                    "kv-write rows of {:?} into a {} store of {}-wide heads",
+                                    rows.shape,
+                                    store.precision.as_str(),
+                                    store.head_dimension
+                                ),
+                            });
+                        }
+                        store
+                            .write_rows(&rows, row_offset)
+                            .map_err(KernelError::from)?;
+                        drop(stores);
+                        let output = invocation.outputs.first().ok_or_else(|| {
+                            KernelError::KernelExecutionFailed {
+                                reason: "missing output at index 0".into(),
+                            }
+                        })?;
+                        result
+                            .output_readiness
+                            .insert(output.resource.id.to_string(), true);
+                        result.updated_resources.push(output.resource.clone());
+                        return Ok(result);
+                    }
+                    // The store was released between the check and the write:
+                    // fall through to the mirror path, which reports the
+                    // missing input.
+                }
                 let store = self.input_tensor(invocation, 0)?;
                 let mut rows = self.input_tensor(invocation, 1)?;
                 let row_offset = Self::attribute_integer(&invocation.attributes, "row_offset")
                     .ok_or_else(|| KernelError::KernelAttributeUnsupported {
                         attribute: "row_offset".into(),
                     })?;
-                // A TurboQuant store holds each row as its round trip
-                // (`turboquant-kv-history`); a write at row 0 sets its
+                // A TurboQuant store keeps its previous behavior this slice
+                // (the remaining task-1.5 gate): it holds each row as its
+                // round trip in the f32 mirror, and a write at row 0 sets its
                 // offsets.
                 if let Some(store) = invocation.inputs.first().and_then(|store| {
                     self.turboquant_stores
