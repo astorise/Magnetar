@@ -85,17 +85,33 @@ misread.
 Every output is serialized in memory before anything is written; output and
 sidecar paths that alias any input (a trace or the manifest) — by normalized
 real path, symlink or hardlink (os.path.samefile on existing files) — or that
-alias each other are refused before either file is opened. Publication is NOT
-failure-atomic: the STRP is written first and the sidecar second, so a sidecar
-write failure can leave an STRP without its provenance sidecar (open task 1.4
-requires temporary files and a documented rename/cleanup protocol preserving
-any pre-existing outputs, with fault-injection tests, before Component
-bundling).
+alias each other are refused before either file is opened.
+
+Publication (task 1.4): the sidecar carries the STRP's digest (`strp_sha256`),
+and a pair is published when the STRP's bytes have that digest. Both outputs
+are written and flushed to temporary files beside their targets, a sidecar
+already there is copied to a third one, then the sidecar is renamed into place
+and the STRP after it. So:
+
+  - any failure leaves the files that were there before, or none: when the
+    second rename fails, the previous sidecar is put back (or the new one
+    removed), and the temporary files are removed;
+  - an STRP never appears without a sidecar beside it. A process killed between
+    the two renames leaves the new sidecar with the previous STRP, or with
+    none: the digest tells, and building again repairs it. A killed build can
+    also leave temporary files, named `.<output>.<hex>.tmp`;
+  - two builds of the same output at once can leave one's sidecar with the
+    other's STRP: the digest tells.
+
+An output that exists and is not a regular file is refused; a symbolic link is
+followed and its target replaced.
 """
 import argparse
 import hashlib
 import json
 import os
+import secrets
+import shutil
 import struct
 import sys
 from fractions import Fraction
@@ -103,7 +119,7 @@ from fractions import Fraction
 import expert_policy_replay as replay
 
 BUILDER_NAME = "tools/build_expert_ranking.py"
-BUILDER_VERSION = "0.1.0"
+BUILDER_VERSION = "0.2.0"
 MANIFEST_SCHEMA = "magnetar:expert-prompts@1"
 PROVENANCE_SCHEMA = "magnetar:expert-ranking-provenance@1"
 TIE_BREAK = "weighted count descending, then layer ascending, then expert ascending"
@@ -265,7 +281,7 @@ def emit_strp(shape, ranked):
 
 
 def build_sidecar(manifest, manifest_raw, manifest_path, trace_paths, shape,
-                  prompt_weight, ranked, strp_path):
+                  prompt_weight, ranked, strp_path, strp_bytes):
     """The deterministic provenance sidecar bytes (sorted keys, indent, newline)."""
     traces = []
     for path in trace_paths:
@@ -314,6 +330,7 @@ def build_sidecar(manifest, manifest_raw, manifest_path, trace_paths, shape,
             for rank, (layer, expert, decode, prompt, weighted) in enumerate(ranked)
         ],
         "strp": strp_path,
+        "strp_sha256": hashlib.sha256(strp_bytes).hexdigest(),
         "source": source,
     }
     return (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
@@ -348,6 +365,73 @@ def check_output_paths(output, sidecar, inputs):
         raise BuildError("--output and --sidecar name the same file")
 
 
+def _write_temporary(target, data):
+    """Writes `data`, flushed to disk, to a new file beside `target`; returns its path."""
+    directory, name = os.path.split(target)
+    temporary = os.path.join(directory, f".{name}.{secrets.token_hex(8)}.tmp")
+    f = open(temporary, "xb")
+    try:
+        with f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(target):
+            shutil.copymode(target, temporary)
+    except BaseException:
+        _remove_if_present(temporary)
+        raise
+    return temporary
+
+
+def _remove_if_present(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def publish(strp_path, strp_bytes, sidecar_path, sidecar_bytes):
+    """Publishes both outputs; a failure restores the files that were there before.
+
+    A killed process restores nothing: the module's documentation says what it
+    can leave.
+    """
+    strp, sidecar = os.path.realpath(strp_path), os.path.realpath(sidecar_path)
+    for path in (strp, sidecar):
+        if os.path.exists(path) and not os.path.isfile(path):
+            raise BuildError(f"{path!r} exists and is not a regular file")
+    new_strp = new_sidecar = previous_sidecar = None
+    try:
+        new_strp = _write_temporary(strp, strp_bytes)
+        new_sidecar = _write_temporary(sidecar, sidecar_bytes)
+        if os.path.exists(sidecar):
+            with open(sidecar, "rb") as f:
+                previous_sidecar = _write_temporary(sidecar, f.read())
+        os.replace(new_sidecar, sidecar)
+        os.replace(new_strp, strp)
+    except BaseException as error:
+        # A rename takes its temporary file away: the sidecar's gone and the
+        # STRP's still there is the one state to undo.
+        if (new_sidecar is not None and not os.path.exists(new_sidecar)
+                and os.path.exists(new_strp)):
+            try:
+                if previous_sidecar is None:
+                    os.remove(sidecar)
+                else:
+                    os.replace(previous_sidecar, sidecar)
+            except OSError as undo:
+                kept, previous_sidecar = previous_sidecar, None
+                raise BuildError(
+                    f"{strp!r} was not published ({error}) and {sidecar!r}, which is the "
+                    f"new sidecar, could not be undone ({undo})"
+                    + (f"; the previous one is in {kept!r}" if kept else "")) from error
+        raise
+    finally:
+        for temporary in (new_strp, new_sidecar, previous_sidecar):
+            if temporary is not None:
+                _remove_if_present(temporary)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Build an STRP v1 expert ranking from routing traces and a prompts manifest.")
@@ -373,12 +457,10 @@ def main(argv=None):
         # Everything is serialized before anything is written.
         strp_bytes = emit_strp(shape, ranked)
         sidecar_bytes = build_sidecar(manifest, manifest_raw, args.manifest, args.traces,
-                                      shape, prompt_weight, ranked, args.output)
+                                      shape, prompt_weight, ranked, args.output,
+                                      strp_bytes)
         check_output_paths(args.output, sidecar_path, list(args.traces) + [args.manifest])
-        with open(args.output, "wb") as f:
-            f.write(strp_bytes)
-        with open(sidecar_path, "wb") as f:
-            f.write(sidecar_bytes)
+        publish(args.output, strp_bytes, sidecar_path, sidecar_bytes)
     except BuildError as error:
         print(f"build_expert_ranking: {error}", file=sys.stderr)
         return 1
