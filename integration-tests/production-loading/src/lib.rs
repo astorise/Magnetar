@@ -31,9 +31,13 @@ mod test_support;
 #[cfg(test)]
 mod tests_chunked_prefill;
 #[cfg(test)]
+mod tests_decode_program_state;
+#[cfg(test)]
 mod tests_deepseek_v2_logits;
 #[cfg(test)]
 mod tests_deepseek_v2_real_checkpoint;
+#[cfg(test)]
+mod tests_expert_ranking;
 #[cfg(test)]
 mod tests_fp8_logits;
 #[cfg(test)]
@@ -94,6 +98,8 @@ mod tests_real_checkpoint_numerics;
 mod tests_real_checkpoint_qualification;
 #[cfg(test)]
 mod tests_real_checkpoint_smoke;
+#[cfg(test)]
+mod tests_recurrent_state_transfer;
 #[cfg(test)]
 mod tests_recurrent_step_session;
 #[cfg(test)]

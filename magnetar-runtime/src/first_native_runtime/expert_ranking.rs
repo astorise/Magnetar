@@ -6,18 +6,18 @@
 //! and a description of its source (`serve-expert-popularity-from-components`).
 //!
 //! What a Component returns is untrusted data (design D2). [`validate_expert_ranking`]
-//! is the only way to an [`ExpertRanking`]; a ranking that fails it is dropped
-//! with a diagnostic and the Model Instance runs as if the export were absent.
+//! is the Runtime's only way from it to an [`ExpertRanking`]; a ranking that fails it is
+//! dropped with a diagnostic and the Model Instance runs as if the export were absent.
 //! The Runtime asks once per Model Instance (D3), after `model-config` is
-//! bound, and keeps the outcome with the instance.
+//! bound, keeps the outcome with the instance, and offers a valid ranking once
+//! to the instance's Provider ([`offer_expert_ranking`]).
 
 use super::*;
-use std::collections::HashSet;
 use std::fmt;
 
-/// The most pairs a ranking may hold whatever the model's shape: a 4 MiB list
-/// of `u32`, forty times the largest bundled ranking (24,576 pairs).
-pub const MAX_EXPERT_RANKING_PAIRS: u64 = 1 << 20;
+pub use magnetar_provider_api::{
+    ExpertRanking, ExpertRankingError, MAX_EXPERT_RANKING_PAIRS, ProviderExpertPopularityApi,
+};
 
 /// The bytes of `source` the Runtime accepts; it is only ever displayed.
 pub const MAX_EXPERT_RANKING_SOURCE_BYTES: usize = 1024;
@@ -30,46 +30,6 @@ pub struct UncheckedExpertRanking {
     /// `layer << 16 | expert`, the most routed first.
     pub pairs: Vec<u32>,
     pub source: String,
-}
-
-/// A ranking the Runtime has checked against the Model Instance's
-/// `model-config`: its shape matches, every pair is in range and appears
-/// once, and it is within the size bounds. Advisory: a Provider that ignores
-/// it computes the same tokens.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExpertRanking {
-    layers: u32,
-    experts_per_layer: u32,
-    pairs: Vec<u32>,
-    source: String,
-}
-
-impl ExpertRanking {
-    pub fn layers(&self) -> u32 {
-        self.layers
-    }
-
-    pub fn experts_per_layer(&self) -> u32 {
-        self.experts_per_layer
-    }
-
-    pub fn len(&self) -> usize {
-        self.pairs.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pairs.is_empty()
-    }
-
-    /// The `(layer, expert)` pairs, the most routed first.
-    pub fn pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.pairs.iter().map(|&pair| (pair >> 16, pair & 0xFFFF))
-    }
-
-    /// Where the ranking comes from, for display only.
-    pub fn source(&self) -> &str {
-        &self.source
-    }
 }
 
 /// Why a ranking was not kept.
@@ -149,6 +109,32 @@ impl fmt::Display for ExpertRankingRejection {
 
 impl std::error::Error for ExpertRankingRejection {}
 
+impl From<ExpertRankingError> for ExpertRankingRejection {
+    fn from(error: ExpertRankingError) -> Self {
+        match error {
+            ExpertRankingError::TooLong { pairs, limit } => Self::TooLong { pairs, limit },
+            ExpertRankingError::PairOutOfRange {
+                rank,
+                layer,
+                expert,
+            } => Self::PairOutOfRange {
+                rank,
+                layer,
+                expert,
+            },
+            ExpertRankingError::RepeatedPair {
+                rank,
+                layer,
+                expert,
+            } => Self::RepeatedPair {
+                rank,
+                layer,
+                expert,
+            },
+        }
+    }
+}
+
 /// What the Runtime keeps with a Model Instance after asking its Component
 /// once.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -174,6 +160,58 @@ impl ExpertRankingOutcome {
     }
 }
 
+/// What became of a Model Instance's ranking at its Provider.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ExpertRankingHandoff {
+    /// There was no valid ranking, so nothing was offered.
+    #[default]
+    NoRanking,
+    /// The Provider exposes no [`ProviderExpertPopularityApi`]: it was offered
+    /// nothing.
+    NotAccepted,
+    /// The Provider took the ranking. What it did with it is its own report.
+    Taken,
+    /// The Provider answered with an error, kept here for display. The Model
+    /// Instance runs as if no ranking had been served.
+    Refused(String),
+}
+
+/// Offers `outcome`'s ranking, when there is a valid one, to `provider`, when it
+/// declares it can use one (design D3). The ranking is advice, so an error the
+/// Provider answers costs the hint alone and does not stop the load. A panic in
+/// the Provider's call is caught here and kept as a refusal, for the same reason.
+pub fn offer_expert_ranking(
+    outcome: &ExpertRankingOutcome,
+    provider: &dyn Provider,
+) -> ExpertRankingHandoff {
+    let Some(ranking) = outcome.ranking() else {
+        return ExpertRankingHandoff::NoRanking;
+    };
+    let offered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        provider
+            .expert_popularity_api()
+            .map(|api| api.offer_expert_ranking(ranking))
+    }));
+    match offered {
+        Ok(None) => ExpertRankingHandoff::NotAccepted,
+        Ok(Some(Ok(()))) => ExpertRankingHandoff::Taken,
+        Ok(Some(Err(error))) => ExpertRankingHandoff::Refused(error.to_string()),
+        Err(payload) => ExpertRankingHandoff::Refused(format!(
+            "the Provider panicked: {}",
+            panic_message(payload.as_ref())
+        )),
+    }
+}
+
+/// The text of a panic payload, for display.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a panic without a message")
+}
+
 /// Checks a ranking against the Model Instance's configuration (design D2).
 /// `config` is the `model-config` the Component read when it made the ranking.
 pub fn validate_expert_ranking(
@@ -189,40 +227,17 @@ pub fn validate_expert_ranking(
     if declared != expected {
         return Err(ExpertRankingRejection::ShapeMismatch { declared, expected });
     }
-    let limit = (u64::from(expected.0) * u64::from(expected.1)).min(MAX_EXPERT_RANKING_PAIRS);
-    let pairs = unchecked.pairs.len() as u64;
-    if pairs > limit {
-        return Err(ExpertRankingRejection::TooLong { pairs, limit });
-    }
     if unchecked.source.len() > MAX_EXPERT_RANKING_SOURCE_BYTES {
         return Err(ExpertRankingRejection::SourceTooLong {
             bytes: unchecked.source.len(),
         });
     }
-    let mut seen = HashSet::with_capacity(unchecked.pairs.len());
-    for (rank, &pair) in unchecked.pairs.iter().enumerate() {
-        let (layer, expert) = (pair >> 16, pair & 0xFFFF);
-        if layer >= expected.0 || expert >= expected.1 {
-            return Err(ExpertRankingRejection::PairOutOfRange {
-                rank,
-                layer,
-                expert,
-            });
-        }
-        if !seen.insert(pair) {
-            return Err(ExpertRankingRejection::RepeatedPair {
-                rank,
-                layer,
-                expert,
-            });
-        }
-    }
-    Ok(ExpertRanking {
-        layers: unchecked.layers,
-        experts_per_layer: unchecked.experts_per_layer,
-        pairs: unchecked.pairs,
-        source: unchecked.source,
-    })
+    Ok(ExpertRanking::new(
+        unchecked.layers,
+        unchecked.experts_per_layer,
+        unchecked.pairs,
+        unchecked.source,
+    )?)
 }
 
 /// Reads the result of `expert-priors`, an `option<expert-ranking>`.
@@ -320,6 +335,9 @@ pub fn request_expert_ranking_from_named_component(
     runtime
         .model_config_capability
         .bind_config(&engine_key, config.clone());
+    runtime
+        .expert_priors_invocations
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let result = manager
         .invoke(ComponentInvocation::new(
             instance,
@@ -334,6 +352,19 @@ pub fn request_expert_ranking_from_named_component(
     runtime.model_config_capability.clear_config(&engine_key);
     let _ = manager.destroy_instance(instance);
     Ok(expert_ranking_outcome(result, config))
+}
+
+/// How many times the Runtime has invoked `expert-priors` on the Component
+/// registered under `digest`, since it was registered: one for each Model Instance
+/// loaded with it, and none for a Component compiled against an earlier contract,
+/// which has no such export. A diagnostic.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn registered_component_expert_priors_invocations(
+    digest: &ComponentDigest,
+) -> Result<u64, E2eConformanceError> {
+    Ok(named_component_runtime(digest)?
+        .expert_priors_invocations
+        .load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]

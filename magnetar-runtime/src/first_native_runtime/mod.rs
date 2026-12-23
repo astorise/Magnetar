@@ -72,6 +72,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(test)]
+mod kv_store_allocation_tests;
+#[cfg(test)]
 mod prefill_admission_tests;
 #[cfg(all(
     test,
@@ -105,7 +107,7 @@ mod kv_pool;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub mod kv_qualification;
 mod kv_state;
-mod prefill_buckets;
+pub(crate) mod prefill_buckets;
 mod prefill_chunks;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 mod prefill_observation;

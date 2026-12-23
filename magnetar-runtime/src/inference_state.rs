@@ -2,7 +2,7 @@
 //!
 //! This is the Runtime local state codec and admission for `D10` (versioned
 //! state snapshot) and `G07` (authorized portable state export/import) of
-//! `openspec/changes/export-and-import-versioned-inference-state`.
+//! `openspec/specs/inference-state-transfer`.
 //!
 //! Supported profile (initial, explicit):
 //!
@@ -12,13 +12,15 @@
 //!   appends an optional token digest ([`token_identity_digest`]) to the body.
 //!   Version 1 envelopes have no such field and decode with no token identity,
 //!   which a restore refuses unless its destination opts in.
-//! - Format version [`RECURRENT_STATE_FORMAT_VERSION`] (3) is written only when
+//! - Format version [`RECURRENT_STATE_FORMAT_VERSION`] (4) is written only when
 //!   an envelope carries a recurrent state section
 //!   ([`crate::inference_state_recurrent`]). Envelopes without one are written
 //!   as version 2, byte for byte as before. A reader that stops at version 2
-//!   refuses a version 3 envelope with `UnsupportedFormatVersion`.
+//!   refuses a version 4 envelope with `UnsupportedFormatVersion`. Version 3
+//!   is retired and refused the same way.
 //! - Schema [`KV_DENSE_F32_SCHEMA`]: dense, contiguous, Float32 K and V blobs
-//!   for every layer of one KV cache, the committed token count and position
+//!   for every layer of one KV cache that keeps K/V (a layer the section lists
+//!   as keeping none has empty blobs), the committed token count and position
 //!   range, and the sampling RNG state when the source exposes it.
 //! - Capture ([`capture_kv_state`]) reads the live K/V tensors through
 //!   `Provider::read_tensor`. Restore admits the payload host-side
@@ -38,16 +40,16 @@
 //! transit belong to the transport adapter, outside this module.
 
 use crate::inference_state_recurrent::{
-    RECURRENT_STATE_FORMAT_VERSION, RecurrentLayerSpec, RecurrentSection, RecurrentSlotSource,
-    admit_recurrent, capture_recurrent_section, read_section, write_section,
+    RECURRENT_STATE_FORMAT_VERSION, RETIRED_RECURRENT_FORMAT_VERSION, RecurrentExpectation,
+    RecurrentSection, admit_recurrent, capture_recurrent_section, read_section, write_section,
 };
 use crate::tensor::HostTensor;
 use crate::{
     AdapterSetId, ComputeDType, DTypeDescriptor, GenerationModelReference, InferenceSessionId,
     KvCache, KvCacheError, KvCacheId, KvCacheLayoutFormat, KvCacheLayoutMetadata,
     KvCacheLifecycleState, KvCacheManager, KvLayerResourceBinding, MemoryAllocationClass,
-    MemoryAllocationId, MemoryAllocationOwner, MemoryManager, SamplingRngState, TensorResourceId,
-    TokenId,
+    MemoryAllocationId, MemoryAllocationOwner, MemoryManager, RecurrentStateResourceBinding,
+    SamplingRngState, TensorResourceId, TokenId,
 };
 use magnetar_provider_api::provider_api::{ProviderExecutionApi, TensorValueAdmissionError};
 use sha2::{Digest, Sha256};
@@ -62,9 +64,10 @@ use std::{
 pub const STATE_ENVELOPE_MAGIC: [u8; 8] = *b"MGSTATE\x01";
 /// The format version this build writes.
 pub const STATE_FORMAT_VERSION: u16 = 2;
-/// The format versions this build can read. Widening this range is a public
-/// compatibility change and needs its own migration note.
-pub const SUPPORTED_STATE_FORMAT_VERSIONS: RangeInclusive<u16> = 1..=3;
+/// The format versions this build can read, except the retired version 3
+/// that [`decode_envelope_within`] refuses inside this range. Widening this
+/// range is a public compatibility change and needs its own migration note.
+pub const SUPPORTED_STATE_FORMAT_VERSIONS: RangeInclusive<u16> = 1..=4;
 /// The first format version that carries the optional token digest.
 const TOKEN_DIGEST_FORMAT_VERSION: u16 = 2;
 /// Domain tag of the token identity digest, so it cannot collide with another
@@ -431,6 +434,14 @@ impl InferenceStateEnvelope {
             text_ok(destination, "destination_nodes", limits)?;
         }
 
+        if let Some(section) = &self.recurrent {
+            section.validate(
+                self.layout.layer_count,
+                self.position.committed_tokens,
+                limits,
+            )?;
+        }
+
         let expected_blobs = u64::from(self.layout.layer_count) * 2;
         if expected_blobs > u64::from(limits.max_blobs) {
             return Err(InferenceStateError::LimitExceeded { field: "blobs" });
@@ -445,6 +456,10 @@ impl InferenceStateEnvelope {
         if expected_bytes > limits.max_blob_bytes {
             return Err(InferenceStateError::LimitExceeded { field: "blob" });
         }
+        let kv_less: &[u32] = self
+            .recurrent
+            .as_ref()
+            .map_or(&[], |section| section.kv_less_layers.as_slice());
         for (index, blob) in self.blobs.iter().enumerate() {
             let layer = (index / 2) as u32;
             let kind = if index % 2 == 0 {
@@ -457,16 +472,16 @@ impl InferenceStateEnvelope {
                     field: "blob_order",
                 });
             }
-            if blob.bytes.len() as u64 != expected_bytes {
+            // A blob is empty if and only if its layer is listed as keeping no
+            // K/V: the list is the only way a layer's K/V is declared absent.
+            let size = if kv_less.contains(&layer) {
+                0
+            } else {
+                expected_bytes
+            };
+            if blob.bytes.len() as u64 != size {
                 return Err(InferenceStateError::Malformed { field: "blob_size" });
             }
-        }
-        if let Some(section) = &self.recurrent {
-            section.validate(
-                self.layout.layer_count,
-                self.position.committed_tokens,
-                limits,
-            )?;
         }
         Ok(())
     }
@@ -687,8 +702,9 @@ pub fn decode_envelope(
 }
 
 /// [`decode_envelope`] for a reader that accepts only the format versions in
-/// `supported`. A build that stops at version 2 passes `1..=2`, so a version 3
-/// envelope is refused with `UnsupportedFormatVersion`.
+/// `supported`. A build that stops at version 2 passes `1..=2`, so a version 4
+/// envelope is refused with `UnsupportedFormatVersion`. The retired version 3 is
+/// refused whatever `supported` says.
 pub fn decode_envelope_within(
     bytes: &[u8],
     limits: &StateCodecLimits,
@@ -704,7 +720,7 @@ pub fn decode_envelope_within(
         return Err(InferenceStateError::BadMagic);
     }
     let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-    if !supported.contains(&version) {
+    if !supported.contains(&version) || version == RETIRED_RECURRENT_FORMAT_VERSION {
         return Err(InferenceStateError::UnsupportedFormatVersion { found: version });
     }
     if bytes[10] != 0 || bytes[11] != 0 {
@@ -901,6 +917,39 @@ fn adapter_set_digest(adapter: &AdapterSetId) -> String {
     format!("sha256:{hex}")
 }
 
+/// The layers a layout declares as keeping no K/V, strictly ascending. The
+/// layout comes from the model's own configuration (`kv_row_widths`), so a
+/// layer is listed because the configuration says it keeps none, never because
+/// a binding is missing.
+///
+/// Per-layer geometry is otherwise outside the schema: every layer that does
+/// keep K/V must have the uniform row width of the layout, and K and V must
+/// agree on which layers keep none. This also refuses windows, latent
+/// attention (whose V width is zero), index stores and heterogeneous layers.
+pub fn kv_less_layers_of(layout: &KvCacheLayoutMetadata) -> Result<Vec<u32>, InferenceStateError> {
+    let unsupported = InferenceStateError::CaptureUnsupported {
+        reason: "per-layer geometry is outside schema v1",
+    };
+    let (keys, values) = match (&layout.layer_row_widths, &layout.layer_value_row_widths) {
+        (None, None) => return Ok(Vec::new()),
+        (Some(keys), Some(values)) => (keys, values),
+        _ => return Err(unsupported),
+    };
+    let row = u64::from(layout.key_head_count) * u64::from(layout.head_dimension);
+    if keys.len() != layout.layer_count as usize || values.len() != keys.len() {
+        return Err(unsupported);
+    }
+    let mut kv_less = Vec::new();
+    for (layer, (key, value)) in keys.iter().zip(values).enumerate() {
+        match (key, value) {
+            (None, None) => kv_less.push(layer as u32),
+            (Some(key), Some(value)) if *key == row && *value == row => {}
+            _ => return Err(unsupported),
+        }
+    }
+    Ok(kv_less)
+}
+
 /// The payload geometry a KV layout produces, or the reason it cannot be
 /// described faithfully. Shared by capture and restore, so both sides refuse
 /// the same layouts.
@@ -915,11 +964,8 @@ pub fn state_layout_of(layout: &KvCacheLayoutMetadata) -> Result<StateLayout, In
             reason: "only Float32 storage is captured",
         });
     }
-    if layout.layer_row_widths.is_some() || layout.layer_value_row_widths.is_some() {
-        return Err(InferenceStateError::CaptureUnsupported {
-            reason: "per-layer geometry is outside schema v1",
-        });
-    }
+    // Refuses any per-layer geometry other than "no K/V on this layer".
+    kv_less_layers_of(layout)?;
     if layout.key_head_count != layout.value_head_count {
         return Err(InferenceStateError::CaptureUnsupported {
             reason: "asymmetric K and V head counts are outside schema v1",
@@ -1036,23 +1082,33 @@ pub fn capture_kv_state(
     authorization: StateAuthorization,
     limits: &StateCodecLimits,
 ) -> Result<InferenceStateEnvelope, InferenceStateError> {
-    capture_kv_state_with_recurrent(provider, cache, rng, authorization, limits, &[])
+    capture_kv_state_with_recurrent(
+        provider,
+        cache,
+        rng,
+        authorization,
+        limits,
+        &RecurrentExpectation::default(),
+    )
 }
 
 /// [`capture_kv_state`] that also captures the cache's recurrent state.
 ///
-/// `recurrent` names every committed recurrent slot and its layer. With an
-/// empty list, a cache that holds recurrent state is refused, which is the
-/// behavior of [`capture_kv_state`]: an envelope never silently drops state.
-/// With a non-empty list the envelope carries a recurrent section and is
-/// written as format version 3.
+/// `recurrent` names every committed recurrent slot, from the model's decode
+/// graph, and the layers its configuration says keep no K/V. With no slots, a
+/// cache that holds recurrent state is refused, which is the behavior of
+/// [`capture_kv_state`]: an envelope never silently drops state. With slots the
+/// envelope carries a recurrent section and is written as format version 4.
+/// A layer that keeps K/V must have its binding, and a layer listed as keeping
+/// none must not: the list is checked against the cache's own layout, and a
+/// missing binding is never read as "keeps no K/V".
 pub fn capture_kv_state_with_recurrent(
     provider: &dyn ProviderExecutionApi,
     cache: &KvCache,
     rng: &SamplingRngState,
     authorization: StateAuthorization,
     limits: &StateCodecLimits,
-    recurrent: &[RecurrentSlotSource<'_>],
+    recurrent: &RecurrentExpectation,
 ) -> Result<InferenceStateEnvelope, InferenceStateError> {
     if !matches!(
         cache.lifecycle,
@@ -1064,10 +1120,20 @@ pub fn capture_kv_state_with_recurrent(
             reason: "cache is not at a committed boundary",
         });
     }
-    let recurrent_section = if recurrent.is_empty() {
+    if recurrent.kv_less_layers != kv_less_layers_of(&cache.layout)? {
+        return Err(InferenceStateError::CaptureUnsupported {
+            reason: "layers without K/V differ from the cache layout",
+        });
+    }
+    let recurrent_section = if recurrent.slots.is_empty() {
         if !cache.pending_recurrent_resources.is_empty() || !cache.recurrent_resources.is_empty() {
             return Err(InferenceStateError::CaptureUnsupported {
                 reason: "recurrent state is outside schema v1",
+            });
+        }
+        if !recurrent.kv_less_layers.is_empty() {
+            return Err(InferenceStateError::CaptureUnsupported {
+                reason: "layers without K/V need recurrent state to declare them",
             });
         }
         None
@@ -1083,9 +1149,11 @@ pub fn capture_kv_state_with_recurrent(
     let layout = &cache.layout;
     let geometry = state_layout_of(layout)?;
     let row_elements = geometry.row_elements;
+    let keeps_kv = |layer: &u32| !recurrent.kv_less_layers.contains(layer);
     if layout.layer_count == 0
-        || cache.layer_resources.len() != layout.layer_count as usize
-        || !(0..layout.layer_count).all(|layer| cache.layer_resources.contains_key(&layer))
+        || cache.layer_resources.len() != (0..layout.layer_count).filter(keeps_kv).count()
+        || !(0..layout.layer_count)
+            .all(|layer| cache.layer_resources.contains_key(&layer) == keeps_kv(&layer))
     {
         return Err(InferenceStateError::CaptureUnsupported {
             reason: "layer bindings do not cover every layer",
@@ -1101,7 +1169,17 @@ pub fn capture_kv_state_with_recurrent(
 
     let mut blobs = Vec::with_capacity(layout.layer_count as usize * 2);
     for layer in 0..layout.layer_count {
-        let binding = &cache.layer_resources[&layer];
+        // The layer keeps no K/V: its blobs keep their place and are empty.
+        let Some(binding) = cache.layer_resources.get(&layer) else {
+            for kind in [StateBlobKind::Key, StateBlobKind::Value] {
+                blobs.push(StateBlob {
+                    layer,
+                    kind,
+                    bytes: Vec::new(),
+                });
+            }
+            continue;
+        };
         for (kind, resource) in [
             (StateBlobKind::Key, &binding.k),
             (StateBlobKind::Value, &binding.v),
@@ -1179,20 +1257,26 @@ pub fn admit_state(
     expectation: &ImportExpectation,
     consumed: &BTreeSet<String>,
 ) -> Result<InferenceStateEnvelope, InferenceStateError> {
-    admit_state_with_recurrent(bytes, limits, expectation, consumed, &[])
+    admit_state_with_recurrent(
+        bytes,
+        limits,
+        expectation,
+        consumed,
+        &RecurrentExpectation::default(),
+    )
 }
 
-/// [`admit_state`] for a destination that expects the recurrent layers in
-/// `recurrent` (strictly ascending by layer). An envelope whose recurrent
-/// section does not list exactly those layers, with the same dtype and shape,
-/// is refused. An envelope with a section is refused by [`admit_state`], which
-/// passes no expected layers.
+/// [`admit_state`] for a destination that expects the recurrent slots in
+/// `recurrent` (strictly ascending by layer and slot). An envelope whose
+/// recurrent section does not list exactly those slots, with the same dtype and
+/// shape, and exactly the layers `recurrent` says keep no K/V, is refused. An
+/// envelope with a section is refused by [`admit_state`], which expects none.
 pub fn admit_state_with_recurrent(
     bytes: &[u8],
     limits: &StateCodecLimits,
     expectation: &ImportExpectation,
     consumed: &BTreeSet<String>,
-    recurrent: &[RecurrentLayerSpec],
+    recurrent: &RecurrentExpectation,
 ) -> Result<InferenceStateEnvelope, InferenceStateError> {
     let envelope = decode_envelope(bytes, limits)?;
     let auth = &envelope.authorization;
@@ -1297,19 +1381,25 @@ impl InferenceStateStore {
         limits: &StateCodecLimits,
         expectation: &ImportExpectation,
     ) -> Result<(), InferenceStateError> {
-        self.import_with_recurrent(session, bytes, limits, expectation, &[])
+        self.import_with_recurrent(
+            session,
+            bytes,
+            limits,
+            expectation,
+            &RecurrentExpectation::default(),
+        )
     }
 
     /// [`InferenceStateStore::import`] for a destination that expects the
-    /// recurrent layers in `recurrent`. Refused, and nothing is published or
-    /// consumed, unless the envelope's recurrent section matches them.
+    /// recurrent state in `recurrent`. Refused, and nothing is published or
+    /// consumed, unless the envelope's recurrent section matches it.
     pub fn import_with_recurrent(
         &mut self,
         session: InferenceSessionId,
         bytes: &[u8],
         limits: &StateCodecLimits,
         expectation: &ImportExpectation,
-        recurrent: &[RecurrentLayerSpec],
+        recurrent: &RecurrentExpectation,
     ) -> Result<(), InferenceStateError> {
         if self.sessions.contains_key(&session) {
             return Err(InferenceStateError::SessionAlreadyPresent);
@@ -1407,6 +1497,43 @@ impl InferenceStateStore {
         template: KvCache,
         target: RestoreTarget<'_>,
     ) -> Result<KvCacheId, InferenceStateError> {
+        // A destination that declares no recurrent state: an envelope with a
+        // section, or a template with layers that keep no K/V, is refused.
+        let recurrent = RecurrentExpectation {
+            kv_less_layers: kv_less_layers_of(&template.layout)?,
+            slots: Vec::new(),
+        };
+        self.import_bound_with_recurrent(
+            session,
+            bytes,
+            limits,
+            destination,
+            template,
+            target,
+            &recurrent,
+        )
+    }
+
+    /// [`InferenceStateStore::import_bound`] for a destination whose model
+    /// keeps the recurrent state in `recurrent`. The restored tensors are
+    /// admitted under [`MemoryAllocationClass::Tensor`], owned by the new
+    /// cache's session, and published with the K/V bindings in one step: a
+    /// refusal at any point releases every resource admitted so far.
+    ///
+    /// `recurrent.kv_less_layers` must be the template's own list
+    /// ([`kv_less_layers_of`]); a difference is refused before the envelope is
+    /// read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_bound_with_recurrent(
+        &mut self,
+        session: InferenceSessionId,
+        bytes: &[u8],
+        limits: &StateCodecLimits,
+        destination: &ImportDestination,
+        template: KvCache,
+        target: RestoreTarget<'_>,
+        recurrent: &RecurrentExpectation,
+    ) -> Result<KvCacheId, InferenceStateError> {
         if self.sessions.contains_key(&session) {
             return Err(InferenceStateError::SessionAlreadyPresent);
         }
@@ -1420,7 +1547,13 @@ impl InferenceStateStore {
             max_committed_tokens: destination.max_committed_tokens,
             max_state_bytes: destination.max_state_bytes,
         };
-        let envelope = admit_state(bytes, limits, &expectation, &self.consumed)?;
+        if recurrent.kv_less_layers != kv_less_layers_of(&template.layout)? {
+            return Err(InferenceStateError::IncompatibleState {
+                field: "kv_less_layers",
+            });
+        }
+        let envelope =
+            admit_state_with_recurrent(bytes, limits, &expectation, &self.consumed, recurrent)?;
         let size = envelope.payload_bytes();
         let reserved = self
             .reserved_bytes
@@ -1434,7 +1567,7 @@ impl InferenceStateStore {
                 field: "kv_capacity",
             });
         }
-        let cache = bind_restored_cache(template, &envelope, target)?;
+        let cache = bind_restored_cache(template, &envelope, target, recurrent)?;
         // Commit point: nothing below can fail.
         if envelope.authorization.single_use {
             self.consumed
@@ -1453,6 +1586,7 @@ fn bind_restored_cache(
     mut cache: KvCache,
     envelope: &InferenceStateEnvelope,
     target: RestoreTarget<'_>,
+    recurrent: &RecurrentExpectation,
 ) -> Result<KvCacheId, InferenceStateError> {
     let RestoreTarget {
         kv,
@@ -1470,14 +1604,22 @@ fn bind_restored_cache(
     cache.pending_recurrent_resources.clear();
     let id = kv.create(cache).map_err(cache_admission_error)?;
     let mut admitted = Vec::new();
-    let bound =
-        bind_layers(kv, memory, provider, &id, envelope, &mut admitted).and_then(|bindings| {
-            // Publish: the committed bindings appear together, or not at all.
-            kv.cache_mut(&id)
-                .map_err(cache_admission_error)?
-                .layer_resources = bindings;
-            Ok(())
-        });
+    let bound = bind_layers(
+        kv,
+        memory,
+        provider,
+        &id,
+        envelope,
+        recurrent,
+        &mut admitted,
+    )
+    .and_then(|(bindings, slots)| {
+        // Publish: the committed bindings appear together, or not at all.
+        let cache = kv.cache_mut(&id).map_err(cache_admission_error)?;
+        cache.layer_resources = bindings;
+        cache.recurrent_resources = slots;
+        Ok(())
+    });
     match bound {
         Ok(()) => Ok(id),
         Err(error) => {
@@ -1496,14 +1638,21 @@ fn bind_restored_cache(
     }
 }
 
+/// The K/V stores and the recurrent slots a restore bound, published together.
+pub(crate) type RestoredBindings = (
+    BTreeMap<u32, KvLayerResourceBinding>,
+    BTreeMap<String, RecurrentStateResourceBinding>,
+);
+
 fn bind_layers(
     kv: &mut KvCacheManager,
     memory: &mut MemoryManager,
     provider: &dyn ProviderExecutionApi,
     id: &KvCacheId,
     envelope: &InferenceStateEnvelope,
+    recurrent: &RecurrentExpectation,
     admitted: &mut Vec<TensorResourceId>,
-) -> Result<BTreeMap<u32, KvLayerResourceBinding>, InferenceStateError> {
+) -> Result<RestoredBindings, InferenceStateError> {
     kv.allocate_memory(id, memory)
         .map_err(cache_admission_error)?;
     kv.prefill_completed(id, envelope.position.committed_tokens)
@@ -1536,6 +1685,10 @@ fn bind_layers(
     let row = u64::from(envelope.layout.row_elements);
     let mut bindings = BTreeMap::new();
     for layer in 0..envelope.layout.layer_count {
+        // A layer the configuration says keeps no K/V has no store to bind.
+        if recurrent.kv_less_layers.contains(&layer) {
+            continue;
+        }
         let key = restored_store(envelope, layer, StateBlobKind::Key, capacity, row)?;
         let (k, k_allocation) = admit_store(provider, memory, id, layer, "k", key, admitted)?;
         let value = restored_store(envelope, layer, StateBlobKind::Value, capacity, row)?;
@@ -1550,7 +1703,85 @@ fn bind_layers(
             },
         );
     }
-    Ok(bindings)
+    let slots = bind_recurrent_slots(provider, memory, id, envelope, recurrent, admitted)?;
+    Ok((bindings, slots))
+}
+
+/// Writes each recurrent slot the envelope carries through an admitted
+/// Provider copy, under the destination's own resource id and layout key. The
+/// envelope's slots were admitted against `recurrent`, so they correspond one
+/// to one.
+pub(crate) fn bind_recurrent_slots(
+    provider: &dyn ProviderExecutionApi,
+    memory: &mut MemoryManager,
+    id: &KvCacheId,
+    envelope: &InferenceStateEnvelope,
+    recurrent: &RecurrentExpectation,
+    admitted: &mut Vec<TensorResourceId>,
+) -> Result<BTreeMap<String, RecurrentStateResourceBinding>, InferenceStateError> {
+    let mut slots = BTreeMap::new();
+    let Some(section) = &envelope.recurrent else {
+        return Ok(slots);
+    };
+    if section.slots.len() != recurrent.slots.len() {
+        return Err(InferenceStateError::Binding {
+            field: "recurrent_state",
+        });
+    }
+    for (state, target) in section.slots.iter().zip(&recurrent.slots) {
+        let (chunks, remainder) = state.bytes.as_chunks::<4>();
+        if !remainder.is_empty() {
+            return Err(InferenceStateError::Malformed {
+                field: "recurrent_blob",
+            });
+        }
+        let data: Vec<f32> = chunks
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        let tensor = HostTensor {
+            shape: target.spec.shape.clone(),
+            data,
+        };
+        let staging = TensorResourceId::new(format!(
+            "recurrent-restore.{id}.{}.staging",
+            target.resource_id
+        ));
+        provider
+            .write_tensor(staging.clone(), tensor)
+            .map_err(|_| InferenceStateError::Binding {
+                field: "recurrent_state",
+            })?;
+        let destination =
+            TensorResourceId::new(format!("recurrent.{id}.{}.restored", target.resource_id));
+        let copied = provider.copy_tensor_admitted(
+            memory,
+            &staging,
+            destination.clone(),
+            MemoryAllocationClass::Tensor,
+            MemoryAllocationOwner::Session(id.to_string()),
+        );
+        let _ = provider.release_admitted_tensor(memory, &staging);
+        let allocation = copied.map_err(|error| match error {
+            TensorValueAdmissionError::Memory(_) => {
+                InferenceStateError::QuotaExceeded { field: "memory" }
+            }
+            TensorValueAdmissionError::Provider(_) => InferenceStateError::Binding {
+                field: "recurrent_state",
+            },
+        })?;
+        admitted.push(destination.clone());
+        slots.insert(
+            target.resource_id.clone(),
+            RecurrentStateResourceBinding {
+                resource: destination,
+                allocation,
+                shape: target.spec.shape.clone(),
+                compatibility_key: target.compatibility_key.clone(),
+            },
+        );
+    }
+    Ok(slots)
 }
 
 /// One layer's K or V store, `[capacity, row]`: the committed rows from the
@@ -1632,7 +1863,7 @@ fn cache_admission_error(error: KvCacheError) -> InferenceStateError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "tests/inference_state_roundtrip_tests.rs"]

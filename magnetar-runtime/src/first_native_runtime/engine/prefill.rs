@@ -288,11 +288,33 @@ impl E2eRuntimeModelExecutionEngine {
                     bucket if context >= rows_needed => bucket.min(context),
                     bucket => bucket,
                 };
+                // The pool-set bytes are accounted at the same Provider
+                // report the dispatch admits each store at
+                // (`quantize-kv-history` 1.6). The dispatch resolves the
+                // same execution API and fails without it, so a resolution
+                // failure propagates here rather than silently falling
+                // back to the formula accounting. This resolution runs for
+                // f32 stores too (where no report is asked): the dispatch
+                // resolves the same binding from the same registration
+                // right after (`graph_execution.rs`, `provider_binding`), so
+                // a request that resolves here fails no earlier than it
+                // would have, and one that would fail there fails here
+                // with the same error.
+                //
+                // One Provider per plan (`node_bindings.first()` is the
+                // Provider of every store): the dispatch admits every node
+                // through the single executor resolved from that same first
+                // binding (`graph_execution.rs`, "Every node in this graph
+                // binds to the same Provider"), so accounting each store at
+                // this Provider is accounting it at the Provider it is
+                // admitted at. A store the report refuses is an error, not
+                // a formula fallback (`kv_set_bytes`).
+                let execution_api = resolve_kernel_execution_provider(runtime, &provider)?;
                 let (set, dropped) = self.kv_pool.acquire(
                     &key,
                     capacity,
                     precisions,
-                    self.kv_set_bytes(capacity, precisions),
+                    self.kv_set_bytes(capacity, precisions, Some(execution_api.as_ref()))?,
                     provider,
                 );
                 (set, capacity, dropped)

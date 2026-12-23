@@ -20,6 +20,20 @@ Inputs retain validated artifact/model/Component identities, dtype/layout, phase
 
 Preserve existing F32 and single-Device baseline fixtures and public request semantics. Reuse current WIT and Rust contracts first. Before implementation requires new graph operators, state envelopes or result types, record their exact versioned portable schema, negotiation, unsupported behavior and migration tests; native API types are prohibited. A new precision or model profile is opt-in until its validation evidence supports promotion. Vendor implementations stay in their repositories, followed by an explicit parent submodule pin update.
 
+### Recurrent state of hybrid models (format version 4)
+
+A hybrid model keeps fixed-size recurrent state beside, or instead of, the K/V of some layers. Decided 2026-12-23, under the owner's delegation (`docs/owner-decisions.md`):
+
+- **One entry per (layer, slot).** The Qwen3.5 linear-attention layers keep two states each, a convolution state and a delta-rule state. Version 3 held one entry per layer and could not describe them. No session or Runtime path ever wrote version 3, so it is retired and refused by name, rather than read by a second decoder nobody needs.
+- **Layers without K/V are declared.** The section lists them, and their K and V blobs keep their place and are empty. A blob is empty if and only if its layer is listed, so a missing K/V is never read as "this layer keeps none".
+- **The destination derives what it expects.** The slots come from its own decode graph's recurrent bindings and the list of layers from its model configuration. The envelope is compared with both and decides neither.
+- **All or nothing.** The K/V stores and the recurrent slots are copied, then published together. A failure at any copy releases everything admitted so far.
+- **K/V-only state does not change.** It is still written as version 2, byte for byte.
+
+Alternatives rejected: reading the layers without K/V from the bindings the cache happens to have (a lost binding would export as a valid, wrong state), and cutting a recurrent state back to a shorter history (it cannot be: the state is exact only at the position it was taken).
+
+Still refused with a reason: recurrent state together with copied K/V history, with quantized K/V or on several Devices; K/V rows of different widths, latent attention and token-selection stores.
+
 ### Authority and isolation
 
 Tools and service/transport adapters use caller-authorized inputs and bounded operations. Inference and Components gain no ambient filesystem, network, process, source-control or secret authority. Local source streaming checks artifact ranges and identity. External campaigns/artifacts are untrusted until verified. Snapshot or distributed data remains tenant-scoped and requires authorization in addition to checksums; signing keys and credentials never enter reports.
