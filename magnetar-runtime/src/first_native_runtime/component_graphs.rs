@@ -340,9 +340,14 @@ pub fn register_inference_component_artifact(
     // `1.19.0` adds history-aware prefill exports.
     // `1.20.0` adds the optional `expert-priors` export and the types-only
     // `expert-popularity` interface it returns.
+    // `1.21.0` (`verify-speculative-and-mtp-generation`) adds the optional
+    // `build-extend-graph` world export; the Runtime authorizes the version
+    // so a `1.21.0`-compiled Component links, but does not consume that
+    // export yet.
     for version in [
         "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.11.0",
         "1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0", "1.19.0", "1.20.0",
+        "1.21.0",
     ] {
         manager.provide_capability(
             WitInterface::new("magnetar:model-component-graph/graph-builder", version),
@@ -354,11 +359,15 @@ pub fn register_inference_component_artifact(
         );
     }
     // A types-only interface has no function to serve, so it is declared
-    // provided (and so authorized) without a capability behind it.
-    manager.provide_interface(WitInterface::new(
-        "magnetar:model-component-graph/expert-popularity",
-        "1.20.0",
-    ));
+    // provided (and so authorized) without a capability behind it, at every
+    // version a Component may import it at (`1.20.0` introduced it;
+    // `1.21.0` keeps it unchanged).
+    for version in ["1.20.0", "1.21.0"] {
+        manager.provide_interface(WitInterface::new(
+            "magnetar:model-component-graph/expert-popularity",
+            version,
+        ));
+    }
     let package = ComponentArtifactPackage::new(
         component_bytes,
         manifest_bytes,

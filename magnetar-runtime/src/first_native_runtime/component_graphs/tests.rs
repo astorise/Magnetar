@@ -1092,6 +1092,180 @@ fn build_first_native_graphs_from_named_component_fails_closed_for_an_unregister
     }
 }
 
+/// Contract `1.21.0` generic-authorization and linking evidence
+/// (`verify-speculative-and-mtp-generation`): the generic registry must
+/// authorize `graph-builder`/`model-config` at `1.21.0` and the types-only
+/// `expert-popularity` interface at `1.21.0`, so same-shape 1.21.0 imports
+/// can be authorized, linked under real Wasmtime, and used to build graphs.
+///
+/// The checked-in Qwen Component is compiled against `1.20.0`, and 1.21.0's
+/// only contract delta over 1.20.0 is the optional `build-extend-graph`
+/// world export, which earlier Components need not export -- so the two
+/// versions' import *shapes* are identical. Because `1.20.0` and `1.21.0`
+/// are equal-length strings, replacing every byte occurrence of the version
+/// in the checked-in binary's versioned component-type metadata
+/// relinks that very same executable against `1.21.0` imports: a synthetic,
+/// same-shape 1.21.0 Component whose digest is real -- computed from the
+/// patched bytes, never claimed -- so it registers as a fresh generic-
+/// registry entry rather than hitting the digest-locked singleton or any
+/// already-registered cache entry.
+///
+/// This proves same-shape contract relinking ONLY. Registration validates
+/// digest, manifest/executable contract and trust; the first instantiate/link
+/// fails closed without the 1.21.0 provisions (`UnauthorizedImport` from the
+/// link plan). A registered relinked Component links its 1.21.0 imports for
+/// real, builds prefill/decode graphs identical to the untouched singleton's,
+/// and serves `expert-priors` under the 1.21.0 `expert-popularity`
+/// authorization. A still-unauthorized 1.22.0 relink registers but cannot
+/// instantiate. This does NOT prove the new `build-extend-graph` export: this
+/// binary does not contain it, and the Runtime does not consume it yet.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn generic_registry_links_a_same_shape_1_21_0_component() {
+    // Same-length byte replacement keeps every offset in the component
+    // binary valid. Registration compares the manifest with the executable's
+    // actual imports, and the graph/expert-priors assertions below exercise
+    // the relinked imports; this is not a manifest-only version bump.
+    fn relink_version(bytes: &[u8], from: &[u8], to: &[u8]) -> (Vec<u8>, usize) {
+        assert_eq!(
+            from.len(),
+            to.len(),
+            "the replacement must keep the binary's length"
+        );
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut rest = bytes;
+        let mut replacements = 0;
+        while let Some(position) = rest.windows(from.len()).position(|window| window == from) {
+            out.extend_from_slice(&rest[..position]);
+            out.extend_from_slice(to);
+            rest = &rest[position + from.len()..];
+            replacements += 1;
+        }
+        out.extend_from_slice(rest);
+        (out, replacements)
+    }
+
+    let (relinked, replacements) = relink_version(QWEN_REAL_COMPONENT_BYTES, b"1.20.0", b"1.21.0");
+    assert!(
+        replacements > 0,
+        "the checked-in Component must import the 1.20.0 contract"
+    );
+    let digest = ComponentDigest::sha256(&relinked);
+    assert_ne!(
+        digest.value, QWEN_REAL_COMPONENT_DIGEST,
+        "the relinked bytes are a fresh artifact with their own real digest"
+    );
+    let manifest = String::from_utf8(QWEN_REAL_COMPONENT_MANIFEST_BYTES.to_vec())
+        .expect("the checked-in manifest is UTF-8")
+        .replace("1.20.0", "1.21.0")
+        .replace(QWEN_REAL_COMPONENT_DIGEST, &digest.value);
+    assert!(
+        !manifest.contains("1.20.0"),
+        "the manifest must declare only 1.21.0 imports, matching the relinked executable"
+    );
+
+    // A fresh digest, so this registration compiles and links the relinked
+    // Component for real -- no already-registered cache entry can make the
+    // assertions below vacuous.
+    let registered = register_inference_component_artifact(
+        relinked,
+        manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&digest.value),
+    )
+    .expect("a same-shape 1.21.0 Component must register through the generic registry");
+    assert_eq!(registered.digest, digest);
+    assert!(
+        registered_component_targets_history_prefill_contract(&digest).unwrap(),
+        "1.21.0 imports satisfy the 1.19.0 history-prefill gate"
+    );
+
+    // Real Wasmtime linking at 1.21.0: the relinked Component builds
+    // prefill/decode graphs through its 1.21.0 graph-builder/model-config
+    // imports, identical to the untouched, digest-locked singleton running
+    // the original 1.20.0 bytes on the same config.
+    let fixture = e2e_fixture().expect("fixture builds");
+    let config = architecture_config_from_first_native_model_config(&fixture.config);
+    let prompt_token_count = 2u64;
+    let (relinked_graphs, _, _) = build_first_native_graphs_from_named_component(
+        &digest,
+        &config,
+        &fixture.identity,
+        prompt_token_count,
+    )
+    .expect("the relinked 1.21.0 Component builds graphs through real Wasmtime imports");
+    let (singleton_graphs, _, _) =
+        build_first_native_graphs_from_real_qwen_component(&fixture, prompt_token_count)
+            .expect("singleton-path graph production succeeds");
+    assert_eq!(
+        relinked_graphs.prefill_node_count, singleton_graphs.prefill_node_count,
+        "relinking the same executable against 1.21.0 imports must not change its graphs"
+    );
+    assert_eq!(
+        relinked_graphs.decode_node_count,
+        singleton_graphs.decode_node_count
+    );
+    let relinked_prefill_hash =
+        qwen_operator_sequence_hash(&qwen_graph_operator_codes(&relinked_graphs.prefill).unwrap());
+    let singleton_prefill_hash =
+        qwen_operator_sequence_hash(&qwen_graph_operator_codes(&singleton_graphs.prefill).unwrap());
+    assert_eq!(relinked_prefill_hash, singleton_prefill_hash);
+    let relinked_decode_hash =
+        qwen_operator_sequence_hash(&qwen_graph_operator_codes(&relinked_graphs.decode).unwrap());
+    let singleton_decode_hash =
+        qwen_operator_sequence_hash(&qwen_graph_operator_codes(&singleton_graphs.decode).unwrap());
+    assert_eq!(relinked_decode_hash, singleton_decode_hash);
+
+    // The types-only `expert-popularity` interface is authorized at 1.21.0
+    // too: the relinked Component imports it at that version, the Runtime
+    // treats the Component as targeting the 1.20.0-or-later expert-priors
+    // contract, asks it once, and validates what it serves.
+    let outcome =
+        request_expert_ranking_from_named_component(&digest, &expert_shaped_config(48, 512))
+            .expect("the expert-priors request succeeds for the relinked Component");
+    let ExpertRankingOutcome::Valid(ranking) = &outcome else {
+        panic!("expected a valid ranking from the relinked 1.21.0 Component, got {outcome:?}");
+    };
+    assert_eq!(ranking.len(), 24_576);
+    assert_eq!((ranking.layers(), ranking.experts_per_layer()), (48, 512));
+    assert_eq!(
+        registered_component_expert_priors_invocations(&digest).unwrap(),
+        1,
+        "the Runtime asked the relinked Component for its ranking exactly once"
+    );
+
+    // Registration validates digest, manifest/executable contract and trust,
+    // not import authorization. The first instantiate/link is therefore the
+    // fail-closed boundary for a version still absent from the allow-list.
+    let (unauthorized, unauthorized_replacements) =
+        relink_version(QWEN_REAL_COMPONENT_BYTES, b"1.20.0", b"1.22.0");
+    assert_eq!(unauthorized_replacements, replacements);
+    let unauthorized_digest = ComponentDigest::sha256(&unauthorized);
+    let unauthorized_manifest = String::from_utf8(QWEN_REAL_COMPONENT_MANIFEST_BYTES.to_vec())
+        .expect("the checked-in manifest is UTF-8")
+        .replace("1.20.0", "1.22.0")
+        .replace(QWEN_REAL_COMPONENT_DIGEST, &unauthorized_digest.value);
+    register_inference_component_artifact(
+        unauthorized,
+        unauthorized_manifest.into_bytes(),
+        &ComponentTrustStore::default().trust_digest(&unauthorized_digest.value),
+    )
+    .expect("registration validates the artifact before import authorization");
+    let error = build_first_native_graphs_from_named_component(
+        &unauthorized_digest,
+        &config,
+        &fixture.identity,
+        prompt_token_count,
+    )
+    .map(|_| ())
+    .expect_err("a still-unauthorized 1.22.0 Component must not instantiate")
+    .to_string();
+    assert!(
+        error.contains("is not authorized to import WIT interface"),
+        "{error}"
+    );
+    assert!(error.contains("1.22.0"), "{error}");
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn probe_qwen_component_at_contract_1_20_0() {

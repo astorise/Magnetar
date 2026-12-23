@@ -1,4 +1,4 @@
-package magnetar:model-component-graph@1.20.0;
+package magnetar:model-component-graph@1.21.0;
 
 /// Runtime-owned graph-builder Capability (`model-component-graph-contract`):
 /// a Model Component calls these operations to incrementally describe an
@@ -819,6 +819,31 @@ world model-component-graph-producer {
   /// `build-decode-graph-segment(cached-token-count, 0,
   /// num-hidden-layers)`.
   export build-decode-graph-segment: func(cached-token-count: u64, start-layer: u32, end-layer: u32) -> string;
+
+  /// Builds a decode-phase graph that extends the cached committed tokens
+  /// with `sequence-length` new token positions, for speculative decoding
+  /// and multi-token prediction (MTP): one accepted token plus drafted
+  /// tokens the Runtime may accept or reject.
+  ///
+  /// `build-extend-graph(cached-token-count, 1)` is exactly
+  /// `build-decode-graph(cached-token-count)` -- source-identical, not
+  /// merely output-equivalent. A `sequence-length` greater than one
+  /// builds the graph for the drafted tokens beyond the next accepted
+  /// one, reading the same committed recurrent and KV state through their
+  /// separately declared resources and producing successor state for the
+  /// positions the Runtime accepts.
+  ///
+  /// Note the parameter order: `cached-token-count` comes first,
+  /// `sequence-length` second -- unlike `build-prefill-graph-with-history`,
+  /// whose length comes first.
+  ///
+  /// `sequence-length` must be positive, `cached-token-count` plus
+  /// `sequence-length` must not overflow or exceed the active
+  /// configuration's context limit, and the Runtime must reject an
+  /// incompatible or missing committed history. Added in 1.21.0
+  /// (`verify-speculative-and-mtp-generation`); earlier Components need
+  /// not export this function.
+  export build-extend-graph: func(cached-token-count: u64, sequence-length: u64) -> string;
 
   /// Builds a prefill graph for `sequence-length` real tokens after exactly
   /// `cached-token-count` previously committed tokens. The count is the
