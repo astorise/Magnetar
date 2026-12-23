@@ -1255,6 +1255,7 @@ dependencies = [
  "magnetar-integration-resident-provider",
  "magnetar-loader-gguf",
  "magnetar-loader-huggingface",
+ "magnetar-provider-api",
  "magnetar-provider-cpu",
  "magnetar-provider-cuda",
  "magnetar-runtime",
@@ -1280,6 +1281,7 @@ dependencies = [
 name = "magnetar-integration-resident-provider"
 version = "0.1.0"
 dependencies = [
+ "magnetar-provider-api",
  "magnetar-runtime",
 ]
 

@@ -138,6 +138,15 @@ pub trait Provider: Send + Sync {
     ) -> Option<&dyn crate::kernel_preparation::ProviderKernelPreparationApi> {
         None
     }
+    /// Optional API for the ranking of a mixture-of-experts model's experts
+    /// (`serve-expert-popularity-from-components`, D3). A Provider that can use
+    /// one to choose what its expert cache holds first returns it here; the
+    /// default, `None`, is a Provider the Runtime offers no ranking.
+    fn expert_popularity_api(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::expert_popularity::ProviderExpertPopularityApi>> {
+        None
+    }
     /// Whether this Provider can service a generation request needing more
     /// than one decode step (`close-tachyon-scope-audit-gaps` task group
     /// 4). Defaults to `true` so every existing implementor's behavior is
