@@ -15,6 +15,11 @@ Prefix reuse SHALL use versioned tokenized fingerprints including model, tokeniz
 - **WHEN** tokens match but adapter, tenant scope or model identity differs
 - **THEN** the lookup is a safe miss and no cross-session state is exposed
 
+#### Scenario: D07 Template carried by the tokens
+
+- **WHEN** the fingerprint is taken over token ids a template already rendered, and two templates render the same messages to different tokens
+- **THEN** a prefix registered under one template is never reused under the other, without a separate template name in the key
+
 ### Requirement: E07 Measured prefix savings in batches
 
 Batch scheduling SHALL integrate compatible prefix reuse and report actual avoided prefill tokens/time separately from cache lookups and prefetch hits.

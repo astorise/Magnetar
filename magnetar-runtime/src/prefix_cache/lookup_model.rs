@@ -16,7 +16,9 @@
 //! tokens alone. `TrieIndex` is the trie-shaped alternative over the same
 //! entries. Both return the same answers, which the tests check on every query.
 //!
-//! This module is test-only. It is not a production index.
+//! This module is test-only. It is not a production index. The timed
+//! comparison, against the production registry scan, is
+//! `prefix_lookup_timing_scan_against_trie` in the reuse path's tests.
 
 use super::PrefixCacheFingerprint;
 use crate::TokenId;

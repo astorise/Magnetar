@@ -76,11 +76,11 @@ impl ProductionLoadedModel {
     /// rows the prefix session still owns. The suffix then runs as ordinary
     /// span prefill from `boundary`. Invalid boundaries, a prefix that is not
     /// a committed prefill of exactly the boundary, a different scope or model,
-    /// and non-f32 stores are safe misses. So are recurrent graphs whose prefix
-    /// has no committed state at the boundary, or whose spans do not divide the
-    /// suffix (`recurrent_frontier_miss`). Otherwise the prefix's committed
-    /// recurrent state is forked into the session. A miss changes nothing, and
-    /// the caller prefills the whole prompt.
+    /// non-f32 stores and history not kept in place are safe misses. So are
+    /// recurrent graphs whose prefix has no committed state at the boundary, or
+    /// whose spans do not divide the suffix (`recurrent_frontier_miss`).
+    /// Otherwise the prefix's committed recurrent state is forked into the
+    /// session. A miss changes nothing, and the caller prefills the whole prompt.
     pub fn step_prefill_from_prefix(
         &mut self,
         session: &mut FirstNativeStepSession,
@@ -129,6 +129,15 @@ impl ProductionLoadedModel {
             Ok(state) => state,
             Err(_) => return Ok(Some("prefix has no committed KV state")),
         };
+        if prefix_kv
+            .layer_kv
+            .values()
+            .any(|layer| layer.rows.is_none() || layer.history_schema.is_some())
+        {
+            return Ok(Some(
+                "prefix reuse copies in-place KV rows only; this history is not in place",
+            ));
+        }
         // Resolved against the Provider the prefill plan runs on, as the
         // stores themselves are: an unresolved Provider would fall back to f32.
         let provider = session
@@ -304,9 +313,9 @@ impl ProductionLoadedModel {
 
     /// The v2 compatibility of a production prefix computed under `session`:
     /// the loaded Component identity and configuration, the Component digest,
-    /// the request's model and tokenizer revision, the KV precision the
-    /// session's stores resolve to, and the adapter set. Two prefixes match
-    /// only when every one of these agrees.
+    /// the request's model, its tokenizer's revision and content digest, the KV
+    /// layout and precision of the session's stores, and the adapter set. Two
+    /// prefixes match only when every one of these agrees.
     pub(crate) fn prefix_compatibility(
         &self,
         session: &FirstNativeStepSession,
@@ -318,9 +327,7 @@ impl ProductionLoadedModel {
             &self.fixture.config,
             request.model.clone(),
             request.tokenizer.tokenizer_id.clone(),
-            // `TokenizerRevision` has no text accessor; its derived `Debug` is
-            // deterministic for a given revision and is compared in-process only.
-            Some(format!("{:?}", request.tokenizer.metadata.revision)),
+            Some(production_tokenizer_revision(&request.tokenizer.metadata)),
             adapter_set,
         );
         let component = self
@@ -348,7 +355,24 @@ impl ProductionLoadedModel {
         );
         compatibility.quantization_mode = kv_quantization_mode(precisions);
         compatibility.model_scope = self.model_bound_prefix_scope();
+        compatibility.kv_layout = self.prefix_kv_layout(session);
         compatibility
+    }
+
+    /// The layout of the KV history `session` writes: `None` for in-place
+    /// contiguous rows. A copy-based engine, and a Component that takes its
+    /// history as graph inputs, keep it by copy instead.
+    fn prefix_kv_layout(&self, session: &FirstNativeStepSession) -> Option<String> {
+        if self.execution_engine.copy_based_kv {
+            return Some("copied".into());
+        }
+        let graph_length = self
+            .execution_engine
+            .prefill_graph_length(session.request.input_token_ids.len() as u64);
+        self.graph_cache
+            .get(graph_length)
+            .is_some_and(|graphs| graphs.history_input)
+            .then(|| "history-inputs".into())
     }
 
     /// The model-bound scope of this model's prefix keys: `None` while the
@@ -372,6 +396,23 @@ impl ProductionLoadedModel {
         let compatibility = self.prefix_compatibility(session, adapter_set);
         PrefixCacheFingerprint::from_compatibility(tokens, &compatibility, scope)
     }
+}
+
+/// The tokenizer's identity beyond its id: the loaders give every tokenizer the
+/// same revision, so the content digest is what tells two of them apart. Each
+/// part is length-prefixed so that no two pairs read alike.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn production_tokenizer_revision(metadata: &crate::TokenizerMetadata) -> String {
+    let revision = metadata.revision.as_str();
+    let digest = &metadata.digest;
+    format!(
+        "{}:{revision}{}:{}{}:{}",
+        revision.len(),
+        digest.algorithm.len(),
+        digest.algorithm,
+        digest.value.len(),
+        digest.value
+    )
 }
 
 /// The template a production prefix is registered under. A prefix is given as
