@@ -513,21 +513,64 @@ struct MeasuredPrefill {
     /// The bytes of the busiest node's own inputs and outputs that were
     /// resident when its Kernel had run.
     measured_node: u64,
+    /// The KV history the check counts on the Reference CPU Device.
+    history: u64,
+    /// The bytes of the KV stores resident after the pass.
+    measured_history: u64,
 }
 
-impl MeasuredPrefill {
-    /// The bound the check compares to the free memory: the larger of the two.
-    fn bound(&self) -> u64 {
-        self.activations.bytes.max(self.residual)
+/// How an engine keeps a request's KV history: in stores of the request's
+/// rows, which the check counts, or in tensors copied at each step, which it
+/// does not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum History {
+    InPlace,
+    Copied,
+}
+
+impl History {
+    fn engine(self, fixture: &E2eFixture) -> E2eRuntimeModelExecutionEngine {
+        match self {
+            Self::InPlace => new_kv_lifecycle_engine(fixture),
+            Self::Copied => new_copy_based_kv_lifecycle_engine(fixture),
+        }
     }
 }
 
-fn measured_prefill(rows: usize, free: Option<u64>, tuning: TuningPolicy) -> MeasuredPrefill {
+/// The bytes of the KV stores `runtime`'s memory manager holds.
+fn resident_kv_stores(runtime: &Runtime) -> u64 {
+    let memory = runtime.memory();
+    memory
+        .tensor_residencies()
+        .filter(|residency| {
+            residency.tensor.as_str().starts_with("kv.")
+                && residency.tensor.as_str().ends_with(".store")
+        })
+        .filter_map(|residency| residency.allocation)
+        .filter_map(|id| memory.allocations().find(|allocation| allocation.id == id))
+        .map(|allocation| allocation.request.size_bytes)
+        .sum()
+}
+
+impl MeasuredPrefill {
+    /// The bound the check compares to the free memory: the residual stream
+    /// with the history, or the activations when they are more.
+    fn bound(&self) -> u64 {
+        self.activations.bytes.max(self.residual + self.history)
+    }
+}
+
+fn measured_prefill(
+    rows: usize,
+    free: Option<u64>,
+    tuning: TuningPolicy,
+    kept: History,
+) -> MeasuredPrefill {
     let fixture = e2e_fixture().expect("fixture builds");
     let peak = Arc::new(ActivationMeasure::default());
     let mut runtime = runtime_measuring(&fixture, tuning, free, None, Some(Arc::clone(&peak)));
     let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
-    let engine = new_kv_lifecycle_engine(&fixture);
+    let engine = kept.engine(&fixture);
     let request = kv_lifecycle_test_request(
         &fixture,
         &runtime,
@@ -539,8 +582,21 @@ fn measured_prefill(rows: usize, free: Option<u64>, tuning: TuningPolicy) -> Mea
     .unwrap();
     let mut plans =
         first_native_plans_for_prompt(&runtime, &fixture, &instance, rows as u64).unwrap();
-    let graphs = first_native_component_graphs_for_prompt(&fixture, rows as u64).unwrap();
+    let graphs =
+        CachedGraphs::new(first_native_component_graphs_for_prompt(&fixture, rows as u64).unwrap());
     let device = DeviceId::new(crate::reference_cpu::REFERENCE_CPU_DEVICE_ID);
+    let history = engine
+        .new_kv_history_bytes(
+            &runtime,
+            &request,
+            &plans.prefill,
+            &graphs,
+            None,
+            false,
+            (rows + request.max_new_tokens) as u64,
+        )
+        .remove(&device)
+        .unwrap_or(0);
     let activations =
         crate::prefill_admission::activation_peaks(&graphs.prefill, &plans.prefill, None)
             .remove(&device)
@@ -575,6 +631,8 @@ fn measured_prefill(rows: usize, free: Option<u64>, tuning: TuningPolicy) -> Mea
         residual,
         measured_peak: peak.live.load(AtomicOrdering::Relaxed),
         measured_node,
+        history,
+        measured_history: resident_kv_stores(&runtime),
     }
 }
 
@@ -585,7 +643,7 @@ fn the_activation_bound_never_exceeds_the_measured_peak() {
     // peak. The bound counts one node's activations at the narrowest width,
     // so it must sit at or below that figure.
     for rows in [1, 2, 3, 5, 8, 13] {
-        let run = measured_prefill(rows, Some(1 << 30), early_refusal());
+        let run = measured_prefill(rows, Some(1 << 30), early_refusal(), History::InPlace);
         assert!(run.result.is_ok(), "{rows} rows: {:?}", run.result.err());
         assert!(
             run.activations.bytes > 0,
@@ -610,14 +668,23 @@ fn the_activation_bound_never_exceeds_the_measured_peak() {
 
 #[test]
 fn a_prompt_is_refused_just_under_the_bounds_threshold_and_admitted_just_above() {
-    for rows in [2, 5, 13] {
+    let kinds = [History::InPlace, History::Copied];
+    for (rows, kept) in [2, 5, 13]
+        .into_iter()
+        .flat_map(|rows| kinds.map(|kind| (rows, kind)))
+    {
         // A free figure F admits the pass when bound x 100 <= F x 90.
-        let probe = measured_prefill(rows, None, early_refusal());
+        let probe = measured_prefill(rows, None, early_refusal(), kept);
+        assert_eq!(
+            probe.history > 0,
+            kept == History::InPlace,
+            "{rows} rows, {kept:?}"
+        );
         let bound = probe.bound();
         let admitted = (bound * 10).div_ceil(9);
         let refused = admitted - 1;
 
-        let under = measured_prefill(rows, Some(refused), early_refusal());
+        let under = measured_prefill(rows, Some(refused), early_refusal(), kept);
         match under.result {
             Err(InferenceApiError::MemoryAdmissionFailed { reason }) => {
                 assert!(reason.contains("before its first layer"), "{reason}");
@@ -638,7 +705,7 @@ fn a_prompt_is_refused_just_under_the_bounds_threshold_and_admitted_just_above()
             other => panic!("{rows} rows at {refused} free: expected a refusal, got {other:?}"),
         }
 
-        let over = measured_prefill(rows, Some(admitted), early_refusal());
+        let over = measured_prefill(rows, Some(admitted), early_refusal(), kept);
         assert!(
             over.result.is_ok(),
             "{rows} rows at {admitted} free: {:?}",
@@ -652,14 +719,19 @@ fn the_refusal_names_the_node_when_the_activations_dominate() {
     // The Reference CPU keeps 4 bytes per element and the fixture's feed
     // forward is wider than its hidden size, so for some length a node's
     // activations exceed the residual stream; the refusal must say which.
-    let run = measured_prefill(13, None, early_refusal());
+    let run = measured_prefill(13, None, early_refusal(), History::Copied);
     assert!(
         run.activations.bytes > run.residual,
         "the fixture should have a node above the residual stream: {} vs {}",
         run.activations.bytes,
         run.residual
     );
-    let refused = measured_prefill(13, Some(run.bound() * 9 / 10 - 1), early_refusal());
+    let refused = measured_prefill(
+        13,
+        Some(run.bound() * 9 / 10 - 1),
+        early_refusal(),
+        History::Copied,
+    );
     let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = refused.result else {
         panic!("expected a refusal");
     };
@@ -670,6 +742,164 @@ fn the_refusal_names_the_node_when_the_activations_dominate() {
         )),
         "{reason}"
     );
+}
+
+#[test]
+fn the_history_counted_is_the_stores_the_prefill_creates() {
+    for rows in [1, 2, 5, 13] {
+        let run = measured_prefill(rows, Some(1 << 30), early_refusal(), History::InPlace);
+        assert!(run.result.is_ok(), "{rows} rows: {:?}", run.result.err());
+        assert!(
+            run.history > 0,
+            "{rows} rows: a history kept in place counts"
+        );
+        assert_eq!(run.history, run.measured_history, "{rows} rows");
+        let copied = measured_prefill(rows, Some(1 << 30), early_refusal(), History::Copied);
+        assert_eq!((copied.history, copied.measured_history), (0, 0));
+    }
+}
+
+/// A request on the fixture with `new_tokens` tokens to generate, and what the
+/// check needs to bound it.
+struct BoundedRequest {
+    runtime: Runtime,
+    engine: E2eRuntimeModelExecutionEngine,
+    request: GenerationRequest,
+    plans: FirstNativePreparedPlans,
+    graphs: CachedGraphs,
+}
+
+impl BoundedRequest {
+    fn new(fixture: &E2eFixture, free: u64, new_tokens: usize) -> Self {
+        let mut runtime = runtime_with(fixture, early_refusal(), Some(free), None);
+        let instance =
+            load_fixture_instance_with_weights(fixture, &mut runtime, &fixture.weights).unwrap();
+        let mut request = kv_lifecycle_test_request(
+            fixture,
+            &runtime,
+            &instance,
+            "prefill-history",
+            None,
+            &prompt_of(2),
+        )
+        .unwrap();
+        request.max_new_tokens = new_tokens;
+        let plans = first_native_plans_for_prompt(&runtime, fixture, &instance, 2).unwrap();
+        let graphs = first_native_component_graphs_for_prompt(fixture, 2).unwrap();
+        Self {
+            engine: new_kv_lifecycle_engine(fixture),
+            runtime,
+            request,
+            plans,
+            graphs: CachedGraphs::new(graphs),
+        }
+    }
+
+    fn history(
+        &self,
+        placement: Option<&crate::layer_placement::LayerPlacement>,
+        bucketed: bool,
+    ) -> BTreeMap<DeviceId, u64> {
+        self.engine.new_kv_history_bytes(
+            &self.runtime,
+            &self.request,
+            &self.plans.prefill,
+            &self.graphs,
+            placement,
+            bucketed,
+            2 + self.request.max_new_tokens as u64,
+        )
+    }
+
+    fn first_step(&mut self) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
+        self.engine.execute_generation_step(
+            &mut self.runtime,
+            &self.request,
+            &[],
+            Some(&mut self.plans.prefill),
+        )
+    }
+}
+
+#[test]
+fn a_short_prompt_whose_answer_cannot_fit_is_refused_for_its_history() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    // The prompt's own pass needs little: the same request with a short
+    // answer runs.
+    const FREE: u64 = 4096;
+    let short = BoundedRequest::new(&fixture, FREE, 4).first_step();
+    assert!(short.is_ok(), "{:?}", short.err());
+    let mut long = BoundedRequest::new(&fixture, FREE, 1000);
+    let history: u64 = long.history(None, false).values().sum();
+    assert!(history > FREE);
+    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = long.first_step() else {
+        panic!("a history of {history} bytes cannot fit {FREE}");
+    };
+    assert!(
+        reason.contains(&format!("dominated by the KV history of {history} bytes")),
+        "{reason}"
+    );
+    assert_eq!(resident_kv_stores(&long.runtime), 0, "no store was created");
+}
+
+#[test]
+fn a_history_the_pool_may_already_hold_is_not_counted() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut bounded = BoundedRequest::new(&fixture, 1 << 30, 4);
+    let owned = bounded.history(None, false);
+    assert!(owned.values().sum::<u64>() > 0);
+    // A bucket's request takes a set of the pool when the pool can hold it,
+    // and that set may be a free one.
+    assert!(bounded.history(None, true).is_empty());
+    // A set the pool cannot hold is the request's own.
+    bounded.engine.kv_pool = KvStorePool::with_max_bytes(0);
+    assert_eq!(bounded.history(None, true), owned);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn each_device_counts_the_history_of_the_layers_it_holds() {
+    use crate::layer_placement::{LayerPlacement, LayerSegment};
+    let fixture = two_layer_segment_test_fixture().expect("fixture builds");
+    let bounded = BoundedRequest::new(&fixture, 1 << 30, 4);
+    let (first, second) = (DeviceId::new("gpu:0"), DeviceId::new("gpu:1"));
+    let segment = |device: &DeviceId, first_layer, end_layer| LayerSegment {
+        device: device.clone(),
+        first_layer,
+        end_layer,
+    };
+    let whole: u64 = bounded.history(None, false).values().sum();
+    let split = LayerPlacement::new(vec![segment(&first, 0, 1), segment(&second, 1, 2)], 2)
+        .expect("two layers on two Devices");
+    assert_eq!(
+        bounded.history(Some(&split), false),
+        BTreeMap::from([(first, whole / 2), (second.clone(), whole / 2)])
+    );
+    let together = LayerPlacement::single(second.clone(), 2);
+    assert_eq!(
+        bounded.history(Some(&together), false),
+        BTreeMap::from([(second, whole)])
+    );
+}
+
+#[test]
+fn a_refusal_gives_back_the_pools_free_sets_before_it_stands() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut bounded = BoundedRequest::new(&fixture, 1, 4);
+    let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    let pool = bounded.engine.kv_pool.clone();
+    pool.acquire("earlier", 16, KvPrecisions::default(), 512, provider);
+    pool.release("earlier");
+    assert_eq!(pool.held_bytes(), 512);
+    let refused = bounded.first_step();
+    assert!(
+        matches!(
+            refused,
+            Err(InferenceApiError::MemoryAdmissionFailed { .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(pool.held_bytes(), 0, "the free set was given back first");
 }
 
 #[test]
@@ -713,12 +943,13 @@ fn spread_prefill(
     rows: usize,
     free: u64,
     other: u64,
+    kept: History,
     spread: impl FnOnce(&ComponentGraphCache),
 ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
     let fixture = e2e_fixture().expect("fixture builds");
     let mut runtime = runtime_with(&fixture, early_refusal(), Some(free), Some(other));
     let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
-    let mut engine = new_kv_lifecycle_engine(&fixture);
+    let mut engine = kept.engine(&fixture);
     let cache = ComponentGraphCache::default();
     spread(&cache);
     let length = rows as u64;
@@ -759,15 +990,20 @@ const ROOM: u64 = 1 << 30;
 
 #[test]
 fn a_device_that_holds_the_layers_is_checked_though_the_plan_names_another() {
-    let refused = spread_prefill(13, ROOM, 1, all_on_the_other_device);
-    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = refused else {
-        panic!("the Device of the layers has one byte free: {refused:?}");
-    };
-    assert!(reason.contains(UNRELATED_DEVICE_ID), "{reason}");
-    assert!(reason.contains("dominated by node"), "{reason}");
-    // The Device the plan names holds no layer here.
-    let admitted = spread_prefill(13, 1, ROOM, all_on_the_other_device);
-    assert!(admitted.is_ok(), "{:?}", admitted.err());
+    for (kept, part) in [
+        (History::Copied, "dominated by node"),
+        (History::InPlace, "dominated by the KV history"),
+    ] {
+        let refused = spread_prefill(13, ROOM, 1, kept, all_on_the_other_device);
+        let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = refused else {
+            panic!("the Device of the layers has one byte free: {refused:?}");
+        };
+        assert!(reason.contains(UNRELATED_DEVICE_ID), "{reason}");
+        assert!(reason.contains(part), "{reason}");
+        // The Device the plan names holds no layer here.
+        let admitted = spread_prefill(13, 1, ROOM, kept, all_on_the_other_device);
+        assert!(admitted.is_ok(), "{:?}", admitted.err());
+    }
 }
 
 #[test]
@@ -778,16 +1014,23 @@ fn under_tensor_parallelism_only_the_residual_stream_is_counted() {
         .architecture
         .hidden_size;
     let residual = crate::prefill_admission::residual_stream_lower_bound(13, hidden);
-    // Room for the residual stream, not for the busiest node's activations.
+    // Room for the residual stream, not for the busiest node's activations nor
+    // for the history.
     let free = (residual * 10).div_ceil(9);
-    let whole = spread_prefill(13, free, ROOM, |_| {});
-    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = whole else {
-        panic!("one Device holds the activations whole: {whole:?}");
-    };
-    assert!(reason.contains("dominated by node"), "{reason}");
-    let split = spread_prefill(13, free, ROOM, |cache| cache.set_tensor_parallel(true));
-    assert!(split.is_ok(), "{:?}", split.err());
-    let short = spread_prefill(13, free - 1, ROOM, |cache| cache.set_tensor_parallel(true));
+    let tensor_parallel = |cache: &ComponentGraphCache| cache.set_tensor_parallel(true);
+    for (kept, part) in [
+        (History::Copied, "dominated by node"),
+        (History::InPlace, "dominated by the KV history"),
+    ] {
+        let whole = spread_prefill(13, free, ROOM, kept, |_| {});
+        let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = whole else {
+            panic!("one Device holds everything whole: {whole:?}");
+        };
+        assert!(reason.contains(part), "{reason}");
+        let split = spread_prefill(13, free, ROOM, kept, tensor_parallel);
+        assert!(split.is_ok(), "{:?}", split.err());
+    }
+    let short = spread_prefill(13, free - 1, ROOM, History::InPlace, tensor_parallel);
     let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = short else {
         panic!("the residual stream is whole on each Device: {short:?}");
     };

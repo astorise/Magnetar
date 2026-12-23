@@ -258,6 +258,17 @@ impl E2eRuntimeModelExecutionEngine {
         )))
     }
 
+    /// The rows of the pooled store set a request of `rows_needed` rows
+    /// takes: its capacity bucket, never past the model's context when that
+    /// holds the request.
+    pub(super) fn pooled_kv_capacity(&self, rows_needed: u64) -> u64 {
+        let context = self.fixture.config.architecture.context_length;
+        match kv_capacity_bucket(rows_needed) {
+            bucket if context >= rows_needed => bucket.min(context),
+            bucket => bucket,
+        }
+    }
+
     /// A prefill's in-place KV stores: a pooled store set of the request's
     /// capacity bucket for a bucketed prefill (`replay-bucketed-prefill`),
     /// stores of exactly `rows_needed` rows owned by the request otherwise,
@@ -282,12 +293,7 @@ impl E2eRuntimeModelExecutionEngine {
         }
         let (set, capacity, dropped) = match (bucketed, provider) {
             (true, Some(provider)) => {
-                // Never past the model's context, when that holds the request.
-                let context = self.fixture.config.architecture.context_length;
-                let capacity = match kv_capacity_bucket(rows_needed) {
-                    bucket if context >= rows_needed => bucket.min(context),
-                    bucket => bucket,
-                };
+                let capacity = self.pooled_kv_capacity(rows_needed);
                 // The pool-set bytes are accounted at the same Provider
                 // report the dispatch admits each store at
                 // (`quantize-kv-history` 1.6). The dispatch resolves the
