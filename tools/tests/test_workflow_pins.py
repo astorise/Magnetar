@@ -1,14 +1,14 @@
 """The workflows run nothing fetched without a fixed version and checksum.
 
-rustup comes from .github/actions/install-rustup, which checks it against its
-SHA-256, and a container image is named with its digest: a tag can be moved.
+rustup comes from tools/install-rustup.sh, which checks it against its SHA-256,
+and a container image is named with its digest: a tag can be moved.
 """
 import re
 import unittest
 from pathlib import Path
 
-GITHUB = Path(__file__).resolve().parents[2] / ".github"
-FILES = sorted([*GITHUB.glob("workflows/*.yml"), *GITHUB.glob("actions/*/action.yml")])
+ROOT = Path(__file__).resolve().parents[2]
+FILES = sorted([*ROOT.glob(".github/workflows/*.yml"), *ROOT.glob("tools/*.sh")])
 # `image: name` of a container, or the `default: name` of an image input.
 IMAGE = re.compile(r"^\s*(?:image|default):\s*[\"']?([\w.-]+/[\w./-]+:[^\s\"']+)", re.M)
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")

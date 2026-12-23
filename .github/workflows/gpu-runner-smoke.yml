@@ -149,7 +149,7 @@ jobs:
           ls /proc/driver/nvidia/gpus 2>/dev/null || true
           test -d "${CUDA_HOME:-/usr/local/cuda}"
       - name: Install Rust
-        uses: ./.github/actions/install-rustup
+        run: tools/install-rustup.sh
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Build and test the real first-native Qwen Component against a real CudaProvider
