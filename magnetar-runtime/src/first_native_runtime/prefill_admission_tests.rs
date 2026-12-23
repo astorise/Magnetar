@@ -577,15 +577,6 @@ fn the_activation_bound_never_exceeds_the_measured_peak() {
     for rows in [1, 2, 3, 5, 8, 13] {
         let run = measured_prefill(rows, Some(1 << 30), early_refusal());
         assert!(run.result.is_ok(), "{rows} rows: {:?}", run.result.err());
-        eprintln!(
-            "{rows} rows: bound {} (residual {}, node {} {}), its edges {}, live peak {}",
-            run.activations.bytes,
-            run.residual,
-            run.activations.node,
-            run.activations.operator,
-            run.measured_node,
-            run.measured_peak
-        );
         assert!(
             run.activations.bytes > 0,
             "{rows} rows: the bound says something"

@@ -12,7 +12,8 @@
 //!
 //! The residual stream: one `rows x hidden_size` f32 block must be resident
 //! for the first layer to run, whatever the attention or the expert routing
-//! needs on top.
+//! needs on top. It holds for a Provider that keeps two bytes a value too: a
+//! layer reads the stream and writes a new one, two blocks of half the size.
 //!
 //! The largest set of activations one node needs at once ([`activation_peaks`]):
 //! while a Kernel runs, its distinct input and output activations are all
