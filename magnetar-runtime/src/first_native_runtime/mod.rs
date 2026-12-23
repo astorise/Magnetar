@@ -105,7 +105,7 @@ mod kv_pool;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub mod kv_qualification;
 mod kv_state;
-mod prefill_buckets;
+pub(crate) mod prefill_buckets;
 mod prefill_chunks;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 mod prefill_observation;

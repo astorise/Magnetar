@@ -254,6 +254,14 @@ impl E2eRuntimeModelExecutionEngine {
                     execution_plan,
                     pass_rows,
                     self.fixture.config.architecture.hidden_size,
+                    // The graph is the pass's own only when it is neither
+                    // padded to a bucket (its rows would not be the pass's,
+                    // and a recorded one is already resident) nor a history
+                    // chunk (built per chunk, not this one).
+                    || {
+                        (history_chunk.is_none() && !bucketed)
+                            .then(|| component_graphs.prefill_activation_peaks(execution_plan))
+                    },
                 )
                 .map_err(|refusal| InferenceApiError::MemoryAdmissionFailed {
                     reason: refusal.to_string(),

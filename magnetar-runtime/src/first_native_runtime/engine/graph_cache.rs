@@ -117,6 +117,10 @@ impl GraphExecutionMemo {
     }
 }
 
+/// Activation peaks per Device, see `prefill_admission::activation_peaks`.
+pub(crate) type PrefillActivationPeaks =
+    BTreeMap<DeviceId, crate::prefill_admission::ActivationPeak>;
+
 /// A loaded model's graphs for one prompt length, with each graph's
 /// [`GraphExecutionMemo`]. Only ever shared behind an `Arc`, so the graphs
 /// cannot change after a memo was filled.
@@ -146,6 +150,10 @@ pub(crate) struct CachedGraphs {
     /// of selecting a Kernel for every node again.
     pub(in crate::first_native_runtime) plans:
         std::sync::Mutex<Option<(FirstNativePlanCacheKey, FirstNativePreparedPlans)>>,
+    /// The activation peaks of the prefill graph against the plan with this
+    /// fingerprint (`prefill_admission::activation_peaks`), walked once per
+    /// plan. The fingerprint covers the plan's bindings, so a rebind misses.
+    prefill_peaks: std::sync::Mutex<Option<(String, Arc<PrefillActivationPeaks>)>>,
     /// How many times `prepared_plans` had to prepare (tests).
     pub(in crate::first_native_runtime) preparations: std::sync::atomic::AtomicU64,
     /// How many cached plan generations were dropped as stale (tests).
@@ -327,9 +335,31 @@ impl CachedGraphs {
             decode_memo: GraphExecutionMemo::default(),
             fingerprint,
             plans: std::sync::Mutex::new(None),
+            prefill_peaks: std::sync::Mutex::new(None),
             preparations: std::sync::atomic::AtomicU64::new(0),
             invalidations: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The activation peaks per Device of the prefill graph under `plan`,
+    /// for the early prefill refusal. Only called with the policy on.
+    pub(crate) fn prefill_activation_peaks(
+        &self,
+        plan: &PreparedExecutionPlan,
+    ) -> Arc<PrefillActivationPeaks> {
+        let key = plan.fingerprint.as_str();
+        let mut cached = self.prefill_peaks.lock().unwrap();
+        if let Some((fingerprint, peaks)) = cached.as_ref()
+            && fingerprint == key
+        {
+            return Arc::clone(peaks);
+        }
+        let peaks = Arc::new(crate::prefill_admission::activation_peaks(
+            &self.graphs.prefill,
+            plan,
+        ));
+        *cached = Some((key.to_string(), Arc::clone(&peaks)));
+        peaks
     }
 
     /// Prepared plans for these graphs: a copy of the cached ones when
