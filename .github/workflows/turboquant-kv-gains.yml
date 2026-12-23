@@ -170,7 +170,7 @@ jobs:
             if [ "$PACKED_TERMS" = "true" ] && [ "$label" = "qwen2.5-0.5b-q8_0" ]; then
               MAGNETAR_CUDA_INT8_ACTIVATIONS=0 \
               MAGNETAR_KV_GAINS_CHECKPOINT_DIR="$dir" \
-              MAGNETAR_KV_GAINS_LABEL="$label, f32 activations" \
+              MAGNETAR_KV_GAINS_LABEL="$label-f32" \
               MAGNETAR_KV_GAINS_REPORT="$reports/$label-f32.md" \
                 cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-f32.log" || { echo "::error::$label: the f32 activations failed"; status=1; }
             fi
