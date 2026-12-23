@@ -78,10 +78,11 @@ on:
         description: "The 4K prompt's rounds, each run once with every variant in turn in the same process (the drive varies by a factor of two between two jobs): a comma-separated list, each variant a plus-joined list of preload (the layer's experts loaded while the host waits for the router), readersN (N threads for the prompt's reads), int8 (the mixers' packed projections read as int8 codes on the Tensor Cores), tierN (N GiB of page-locked host memory keeping the first expert tables a prompt reads) and other (a different text of the same size), base being none of them. E.g. base,tier12,tier16,tier16+int8,tier16+other. Empty runs the prompt as the environment has it."
         required: false
         default: ""
-      expert_seed:
-        description: "After the one-GPU step, run it again in its own process with each arena seeded by the ranking the Qwen Component serves (`expert-priors`) before any request - the A/B of serve-expert-popularity-from-components task 4.2. `1` hands over the whole ranking, a number N its first N pairs. The first run is the baseline, nothing else changes. Empty skips it."
+      expert_priors:
+        description: "After the one-GPU step, run it again in its own process with the CUDA Provider's switch expert_priors on (MAGNETAR_CUDA_EXPERT_PRIORS=1): the arena is filled at load from the ranking the Qwen Component serves, before any request. The first run is the baseline, nothing else changes."
         required: false
-        default: ""
+        type: boolean
+        default: false
       cpu_lane:
         description: Run only S1 of explore-component-kernel-ir-and-device-routing - the CPU Provider's costs of a routed expert's three matrices on this runner, with its CPU quota (no GPU, no download). Skips the tiny checkpoints and the real export.
         required: false
@@ -792,11 +793,11 @@ jobs:
           cat "$report/report.md" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Qwen3.8-Flash-Next IQ2_XS on the CUDA Provider, arena seeded by the ranking
         # The one-GPU step again, in a process of its own (a cold arena, as the
-        # baseline's), with the arena seeded from the Component's ranking once the
-        # model is loaded. The same prompts, arena and settings: the ranking is
-        # the only change. A ranking the Model Instance does not have fails the
-        # step, so it never reports the baseline as the seeded run.
-        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.expert_seed != '' }}
+        # baseline's), with the arena filled at load from the ranking the Runtime
+        # offers. The same prompts, arena and settings: the ranking is the only
+        # change. No ranking, or an arena that took none of it, fails the step,
+        # so it never reports the baseline as the seeded run.
+        if: ${{ !cancelled() && steps.one-gpu.conclusion != 'skipped' && inputs.expert_priors == true }}
         timeout-minutes: 180
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
@@ -806,14 +807,10 @@ jobs:
           MAGNETAR_CUDA_EXPERT_CACHE_BYTES: ${{ inputs.arena_bytes }}
           MAGNETAR_QWEN4EXP_PROMPT: ${{ inputs.prompt || 'The capital of France is' }}
           MAGNETAR_QWEN4EXP_MAX_TOKENS: ${{ inputs.max_tokens || '8' }}
-          EXPERT_SEED: ${{ inputs.expert_seed }}
+          MAGNETAR_CUDA_EXPERT_PRIORS: "1"
         shell: bash
         run: |
           set -o pipefail
-          case "$EXPERT_SEED" in
-            ''|*[!0-9]*) echo "::error::expert_seed is 1 or the number of pairs to seed, not '$EXPERT_SEED'"; exit 1 ;;
-          esac
-          export MAGNETAR_QWEN4EXP_EXPERT_SEED="$EXPERT_SEED"
           report="$RUNNER_TEMP/qwen4exp-report/seeded"
           mkdir -p "$report"
           export MAGNETAR_QWEN4EXP_REPORT="$report/report.md"
