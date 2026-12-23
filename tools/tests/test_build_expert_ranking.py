@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from fractions import Fraction
+from unittest import mock
 
 TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, TOOLS_DIR)
@@ -517,6 +518,193 @@ class FilesystemAliasTest(BuilderCase):
         self.assertEqual(read_bytes(shared), b"original-shared-bytes")
         self.assertEqual(read_bytes(out), b"original-shared-bytes")
         self.assertEqual(read_bytes(side), b"original-shared-bytes")
+
+
+class PublicationTest(BuilderCase):
+    """Task 1.4: a build that fails leaves the files that were there before.
+
+    A killed process undoes nothing: between the two renames it leaves a pair
+    that the sidecar's digest gives away.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.out = os.path.join(self.dir, "rank.strp")
+        self.side = self.out + ".provenance.json"
+        self.argv = [self.trace(TRACE_B), "--manifest", self.manifest(),
+                     "--output", self.out, "--prompt-weight"]
+
+    def files(self):
+        return {name: read_bytes(os.path.join(self.dir, name))
+                for name in os.listdir(self.dir)}
+
+    def assert_published_pair(self):
+        digest = json.loads(read_bytes(self.side))["strp_sha256"]
+        self.assertEqual(digest, hashlib.sha256(read_bytes(self.out)).hexdigest())
+
+    def failing(self, function, call, error=OSError("injected")):
+        """Makes the call number `call` (from 1) of `function` fail; counts the calls."""
+        module, name = function
+        real, calls = getattr(module, name, open), []
+
+        def fake(*args, **kwargs):
+            if name == "open" and args[1] != "xb":
+                return real(*args, **kwargs)
+            calls.append(args)
+            if len(calls) == call:
+                raise error
+            return real(*args, **kwargs)
+
+        return mock.patch.object(module, name, fake, create=name == "open"), calls
+
+    # Every step that can fail: creating and flushing each of the three
+    # temporary files (the third copies a sidecar already there; a failed flush
+    # stands for a failed write, which leaves the same file behind), then the
+    # two renames.
+    STEPS = [((builder, "open"), 1), ((builder, "open"), 2), ((builder, "open"), 3),
+             ((os, "fsync"), 1), ((os, "fsync"), 2), ((os, "fsync"), 3),
+             ((os, "replace"), 1), ((os, "replace"), 2)]
+
+    def test_a_failed_step_leaves_the_previous_pair(self):
+        self.assertEqual(self.run_builder(self.argv + ["1"])[0], 0)
+        before = self.files()
+        for error in (OSError("injected"), KeyboardInterrupt()):
+            for function, call in self.STEPS:
+                with self.subTest(step=(function[1], call), error=type(error).__name__):
+                    patch, calls = self.failing(function, call, error)
+                    with patch:
+                        if isinstance(error, OSError):
+                            code, err = self.run_builder(self.argv + ["0"])
+                            self.assertEqual(code, 1)
+                            self.assertIn("injected", err)
+                        else:
+                            with self.assertRaises(KeyboardInterrupt):
+                                self.run_builder(self.argv + ["0"])
+                    self.assertGreaterEqual(len(calls), call)
+                    self.assertEqual(self.files(), before)
+        self.assertEqual(self.run_builder(self.argv + ["0"])[0], 0)
+        self.assertEqual(set(self.files()), set(before), "no temporary file is left")
+        self.assertNotEqual(read_bytes(self.out), before["rank.strp"])
+        self.assert_published_pair()
+
+    def test_a_failed_step_of_a_first_build_leaves_no_output(self):
+        before = self.files()
+        for function, call in self.STEPS:
+            if call == 3:
+                continue  # No sidecar to copy.
+            with self.subTest(step=(function[1], call)):
+                patch, calls = self.failing(function, call)
+                with patch:
+                    self.assertEqual(self.run_builder(self.argv + ["1"])[0], 1)
+                self.assertGreaterEqual(len(calls), call)
+                self.assertEqual(self.files(), before)
+
+    def test_an_interruption_after_the_last_rename_keeps_the_new_pair(self):
+        self.assertEqual(self.run_builder(self.argv + ["1"])[0], 0)
+        before = self.files()
+        real, calls = os.replace, []
+
+        def replace(source, target):
+            real(source, target)
+            calls.append(target)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(os, "replace", replace):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_builder(self.argv + ["0"])
+        self.assertEqual(set(self.files()), set(before))
+        self.assertNotEqual(read_bytes(self.out), before["rank.strp"])
+        self.assert_published_pair()
+
+    # Runs the builder and ends the process, without any cleanup, right after
+    # its first rename.
+    KILLED = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import build_expert_ranking as builder
+real = os.replace
+def replace(source, target):
+    real(source, target)
+    os._exit(9)
+os.replace = replace
+builder.main(sys.argv[2:])
+"""
+
+    def test_a_process_killed_between_the_renames_leaves_a_pair_the_digest_gives_away(self):
+        def kill(weight):
+            killed = subprocess.run(
+                [sys.executable, "-B", "-c", self.KILLED, TOOLS_DIR, *self.argv, weight])
+            self.assertEqual(killed.returncode, 9)
+
+        kill("1")
+        self.assertFalse(os.path.exists(self.out), "a first build: a sidecar, no STRP")
+        self.assertTrue(os.path.exists(self.side))
+        self.assertEqual(self.run_builder(self.argv + ["1"])[0], 0)
+        self.assert_published_pair()
+
+        previous = read_bytes(self.out)
+        kill("0")
+        self.assertEqual(read_bytes(self.out), previous)
+        digest = json.loads(read_bytes(self.side))["strp_sha256"]
+        self.assertNotEqual(digest, hashlib.sha256(previous).hexdigest())
+        self.assertEqual(self.run_builder(self.argv + ["0"])[0], 0)
+        self.assert_published_pair()
+
+    def test_the_sidecar_is_in_place_before_the_strp_appears(self):
+        real, seen = os.replace, []
+
+        def replace(source, target):
+            if target == os.path.realpath(self.out):
+                digest = json.loads(read_bytes(self.side))["strp_sha256"]
+                seen.append(digest == hashlib.sha256(read_bytes(source)).hexdigest())
+            real(source, target)
+
+        with mock.patch.object(os, "replace", replace):
+            self.assertEqual(self.run_builder(self.argv + ["1"])[0], 0)
+        self.assertEqual(seen, [True])
+        self.assert_published_pair()
+
+    def test_a_failed_undo_names_the_file_that_keeps_the_previous_sidecar(self):
+        self.assertEqual(self.run_builder(self.argv + ["1"])[0], 0)
+        before = self.files()
+        real, calls = os.replace, []
+
+        def replace(source, target):
+            calls.append(target)
+            if len(calls) >= 2:
+                raise OSError(f"injected {len(calls)}")
+            real(source, target)
+
+        with mock.patch.object(os, "replace", replace):
+            code, err = self.run_builder(self.argv + ["0"])
+        self.assertEqual(code, 1)
+        self.assertIn("injected 2", err)
+        self.assertIn("injected 3", err)
+        after = self.files()
+        kept = set(after) - set(before)
+        self.assertEqual(len(kept), 1)
+        self.assertIn(next(iter(kept)), err)
+        self.assertEqual(after[next(iter(kept))], before["rank.strp.provenance.json"])
+        self.assertEqual(after["rank.strp"], before["rank.strp"])
+
+    def test_an_output_that_is_not_a_regular_file_is_refused(self):
+        os.mkdir(self.side)
+        before = os.listdir(self.dir)
+        code, err = self.run_builder(self.argv + ["1"])
+        self.assertEqual(code, 1)
+        self.assertIn("not a regular file", err)
+        self.assertEqual(os.listdir(self.dir), before)
+
+    @unittest.skipIf(os.name == "nt", "POSIX links and permissions")
+    def test_a_link_is_followed_and_permissions_are_kept(self):
+        target = write_file(self.dir, "target.strp", b"previous")
+        os.chmod(target, 0o640)
+        os.symlink(target, self.out)
+        self.assertEqual(self.run_builder(self.argv + ["1"])[0], 0)
+        self.assertTrue(os.path.islink(self.out))
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o640)
+        self.assert_published_pair()
 
 
 class StrpHeaderSlotsTest(BuilderCase):
