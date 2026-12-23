@@ -6762,6 +6762,9 @@ pub(super) struct ReplayingExecutor {
     pub(super) state: Mutex<ReplayingState>,
     /// Test hooks.
     pub(super) fail_capture: AtomicBool,
+    /// Fails the Kernel submission this many submissions from now (1 is the
+    /// next one); 0 fails none.
+    pub(super) fail_submission_in: AtomicU64,
     pub(super) invalidate_next_replay: AtomicBool,
     /// Refuses to begin a capture for lack of memory, as a Provider that
     /// cannot reserve the memory a capture needs.
@@ -6811,6 +6814,7 @@ impl ReplayingExecutor {
             inner: ReferenceCpuExecutor::new(),
             state: Mutex::new(ReplayingState::default()),
             fail_capture: AtomicBool::new(false),
+            fail_submission_in: AtomicU64::new(0),
             invalidate_next_replay: AtomicBool::new(false),
             refuse_capture_memory: AtomicBool::new(false),
             capture_attempts: AtomicU64::new(0),
@@ -6880,6 +6884,14 @@ impl ProviderExecutionApi for ReplayingExecutor {
         invocation: &KernelInvocation,
         memory: &mut MemoryManager,
     ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
+        let countdown = self.fail_submission_in.load(Ordering::SeqCst);
+        if countdown > 0 {
+            self.fail_submission_in
+                .store(countdown - 1, Ordering::SeqCst);
+            if countdown == 1 {
+                return Err(Self::failure("a test asked this submission to fail"));
+            }
+        }
         if invocation
             .outputs
             .iter()

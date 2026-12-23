@@ -43,3 +43,32 @@ This profile SHALL remain proposed, contract-only or experimental until all cove
 
 - **WHEN** a proposed faster path violates trust, affinity, memory admission or Component authority
 - **THEN** it is rejected before dispatch regardless of measured speed
+
+### Requirement: Early Prefill Refusal
+
+When the early refusal is turned on, the Runtime SHALL compare, before the first prefill submission of a request, a lower bound of the memory the pass needs on each Device of its plan with that Device's free memory, and SHALL refuse the request when a bound exceeds the budgeted share of the free memory. The bound SHALL NOT count memory that the pass may not need or may not allocate anew. A Device whose free memory is unknown SHALL NOT cause a refusal. The refusal SHALL be off by default, and with it off the Runtime SHALL NOT query free memory.
+
+#### Scenario: A prefill that cannot fit
+
+- **WHEN** the activations one node of the prefill graph holds on a Device exceed the budgeted share of that Device's free memory
+- **THEN** the request is refused before any Kernel is submitted, and the error names the Device, the shortfall and the node that dominates the bound
+
+#### Scenario: The layers are spread over several Devices
+
+- **WHEN** a layer placement puts the model's layers on several Devices of one Provider
+- **THEN** each Device that holds a layer is checked with the activations of the nodes whose weights it holds, whichever Device the plan names, and a Device that holds no layer does not refuse
+
+#### Scenario: Tensor parallelism splits the activations
+
+- **WHEN** the model is split by tensor parallelism
+- **THEN** only the residual stream, which each Device holds whole, counts in the bound
+
+#### Scenario: Part of the need is uncertain
+
+- **WHEN** a Provider may hold an activation in a narrower type, on another Device or inside a fused Kernel
+- **THEN** the bound counts the smallest amount certain to be resident on that Device, and stays at or under the measured peak
+
+#### Scenario: Free memory is unknown
+
+- **WHEN** the Provider reports no free memory for a Device
+- **THEN** the request is admitted as if the refusal were off

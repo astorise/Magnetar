@@ -6,10 +6,16 @@ use super::tests::*;
 use super::*;
 use crate::affinity::{ProviderHealth, ProviderStatusSnapshot};
 use crate::device::{Device, DeviceDescriptor, DeviceId, DeviceMetadata, DeviceType};
-use crate::kernel::KernelAdvertisement;
+use crate::execution::{
+    ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionRequest,
+    ProviderExecutionStatus,
+};
+use crate::kernel::{KernelAdvertisement, KernelInvocation, KernelObservation, KernelResult};
+use crate::operator::OperatorSpec;
 use crate::tuning_policy::TuningPolicy;
 use crate::{Provider, ProviderError, ProviderExecutionApi, ProviderMetadata, ProviderRegistry};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// A Device the prefill plan never names, listed by the same Provider.
 const UNRELATED_DEVICE_ID: &str = "unrelated-accelerator:0";
@@ -21,6 +27,201 @@ struct FreeMemoryProvider {
     inner: ReferenceCpuProvider,
     free: Option<u64>,
     unrelated: Option<u64>,
+    /// When set, the execution API measures resident activations.
+    peak: Option<Arc<ActivationMeasure>>,
+}
+
+/// What the memory manager held of node outputs (`edge.*` resources: not
+/// weights, KV or graph inputs) whenever a Kernel had just run.
+#[derive(Default)]
+struct ActivationMeasure {
+    /// The most bytes of all live node outputs at once.
+    live: AtomicU64,
+    /// The live node outputs, by resource id, when each Kernel had run.
+    by_kernel: std::sync::Mutex<BTreeMap<String, BTreeMap<String, u64>>>,
+}
+
+/// The Reference CPU's execution API, which records after each Kernel the
+/// bytes of live node-output allocations, the highest of which is the
+/// measured peak. Every call is the Reference CPU's own.
+struct PeakMeasuringApi {
+    inner: Arc<dyn ProviderExecutionApi>,
+    peak: Arc<ActivationMeasure>,
+}
+
+impl ProviderExecutionApi for PeakMeasuringApi {
+    fn submit(
+        &self,
+        request: ProviderExecutionRequest,
+    ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
+        self.inner.submit(request)
+    }
+    fn status(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<ProviderExecutionStatus, ProviderExecutionError> {
+        self.inner.status(handle)
+    }
+    fn cancel(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<ProviderCancellationOutcome, ProviderExecutionError> {
+        self.inner.cancel(handle)
+    }
+    fn complete(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<ProviderExecutionResult, ProviderExecutionError> {
+        self.inner.complete(handle)
+    }
+    fn release(&self, handle: ProviderExecutionHandle) -> Result<(), ProviderExecutionError> {
+        self.inner.release(handle)
+    }
+    fn submit_kernel(
+        &self,
+        advertisement: &KernelAdvertisement,
+        operator: &OperatorSpec,
+        invocation: &KernelInvocation,
+        memory: &mut MemoryManager,
+    ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
+        let handle = self
+            .inner
+            .submit_kernel(advertisement, operator, invocation, memory)?;
+        // The Kernel has run: its inputs are still live and its outputs admitted.
+        let resident = |id: &TensorResourceId| -> u64 {
+            memory
+                .tensor_residency(id)
+                .and_then(|residency| residency.allocation)
+                .and_then(|id| memory.allocations().find(|allocation| allocation.id == id))
+                .filter(|allocation| allocation.state == MemoryAllocationState::Active)
+                .map_or(0, |allocation| allocation.request.size_bytes)
+        };
+        let live: u64 = memory
+            .tensor_residencies()
+            .filter(|residency| residency.tensor.as_str().starts_with("edge."))
+            .map(|residency| resident(&residency.tensor))
+            .sum();
+        self.peak.live.fetch_max(live, AtomicOrdering::Relaxed);
+        let snapshot = memory
+            .tensor_residencies()
+            .filter(|residency| residency.tensor.as_str().starts_with("edge."))
+            .map(|residency| (residency.tensor.to_string(), resident(&residency.tensor)))
+            .collect();
+        self.peak
+            .by_kernel
+            .lock()
+            .unwrap()
+            .insert(invocation.id.as_str().to_string(), snapshot);
+        Ok(handle)
+    }
+    fn complete_kernel(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<KernelResult, ProviderExecutionError> {
+        self.inner.complete_kernel(handle)
+    }
+    fn write_tensor(
+        &self,
+        id: TensorResourceId,
+        tensor: HostTensor,
+    ) -> Result<(), ProviderExecutionError> {
+        self.inner.write_tensor(id, tensor)
+    }
+    fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
+        self.inner.read_tensor(id)
+    }
+    fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
+        self.inner.release_tensor(id)
+    }
+    fn release_admitted_tensor(
+        &self,
+        memory: &mut MemoryManager,
+        id: &TensorResourceId,
+    ) -> Result<bool, ProviderExecutionError> {
+        self.inner.release_admitted_tensor(memory, id)
+    }
+    fn write_tensor_admitted(
+        &self,
+        memory: &mut MemoryManager,
+        resource_id: TensorResourceId,
+        tensor: HostTensor,
+        class: MemoryAllocationClass,
+        owner: MemoryAllocationOwner,
+    ) -> Result<(), MemoryError> {
+        self.inner
+            .write_tensor_admitted(memory, resource_id, tensor, class, owner)
+    }
+    fn read_tensor_value(&self, id: &TensorResourceId) -> Option<TensorValue> {
+        self.inner.read_tensor_value(id)
+    }
+    fn resident_shape(&self, id: &TensorResourceId) -> Option<Vec<u64>> {
+        self.inner.resident_shape(id)
+    }
+    fn write_tensor_value(
+        &self,
+        id: TensorResourceId,
+        value: TensorValue,
+    ) -> Result<(), ProviderExecutionError> {
+        self.inner.write_tensor_value(id, value)
+    }
+    fn write_tensor_value_admitted(
+        &self,
+        memory: &mut MemoryManager,
+        resource_id: TensorResourceId,
+        value: TensorValue,
+        class: MemoryAllocationClass,
+        owner: MemoryAllocationOwner,
+    ) -> Result<(), TensorValueAdmissionError> {
+        self.inner
+            .write_tensor_value_admitted(memory, resource_id, value, class, owner)
+    }
+    fn copy_tensor_admitted(
+        &self,
+        memory: &mut MemoryManager,
+        from: &TensorResourceId,
+        to: TensorResourceId,
+        class: MemoryAllocationClass,
+        owner: MemoryAllocationOwner,
+    ) -> Result<MemoryAllocationId, TensorValueAdmissionError> {
+        self.inner
+            .copy_tensor_admitted(memory, from, to, class, owner)
+    }
+    fn write_zeroed_kv_store(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        self.inner
+            .write_zeroed_kv_store(id, shape, precision, head_dimension)
+    }
+    fn write_zeroed_kv_store_with_exact_head(
+        &self,
+        id: &TensorResourceId,
+        shape: &[u64],
+        precision: KvStorePrecision,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Result<bool, ProviderExecutionError> {
+        self.inner.write_zeroed_kv_store_with_exact_head(
+            id,
+            shape,
+            precision,
+            head_dimension,
+            exact_rows,
+        )
+    }
+    fn allocate_workspace(
+        &self,
+        memory: &mut MemoryManager,
+        size_bytes: u64,
+    ) -> Result<MemoryAllocationId, MemoryError> {
+        self.inner.allocate_workspace(memory, size_bytes)
+    }
+    fn observations(&self) -> Vec<KernelObservation> {
+        self.inner.observations()
+    }
 }
 
 impl Provider for FreeMemoryProvider {
@@ -41,17 +242,26 @@ impl Provider for FreeMemoryProvider {
     }
 
     fn devices(&self) -> Vec<Arc<dyn Device>> {
-        let mut devices = self.inner.devices();
-        if self.unrelated.is_some() {
-            let metadata = DeviceMetadata::new(
-                DeviceId::new(UNRELATED_DEVICE_ID),
-                "Unrelated accelerator",
-                DeviceType::Gpu,
-                REFERENCE_CPU_PROVIDER_NAME,
-            );
-            devices.push(Arc::new(DeviceDescriptor::new(metadata)));
+        if self.unrelated.is_none() {
+            return self.inner.devices();
         }
-        devices
+        let unrelated = DeviceMetadata::new(
+            DeviceId::new(UNRELATED_DEVICE_ID),
+            "Unrelated accelerator",
+            DeviceType::Gpu,
+            REFERENCE_CPU_PROVIDER_NAME,
+        );
+        // With room for the weights, so that a load can place its layers.
+        self.inner
+            .devices()
+            .iter()
+            .map(|device| device.metadata().clone())
+            .chain([unrelated])
+            .map(|mut metadata| {
+                metadata.memory_capacity = 1 << 30;
+                Arc::new(DeviceDescriptor::new(metadata)) as Arc<dyn Device>
+            })
+            .collect()
     }
 
     fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
@@ -67,7 +277,14 @@ impl Provider for FreeMemoryProvider {
     }
 
     fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
-        self.inner.execution_api()
+        let inner = self.inner.execution_api()?;
+        Some(match &self.peak {
+            Some(peak) => Arc::new(PeakMeasuringApi {
+                inner,
+                peak: Arc::clone(peak),
+            }),
+            None => inner,
+        })
     }
 
     fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
@@ -85,6 +302,16 @@ fn runtime_with(
     free: Option<u64>,
     unrelated: Option<u64>,
 ) -> Runtime {
+    runtime_measuring(fixture, tuning, free, unrelated, None)
+}
+
+fn runtime_measuring(
+    fixture: &E2eFixture,
+    tuning: TuningPolicy,
+    free: Option<u64>,
+    unrelated: Option<u64>,
+    peak: Option<Arc<ActivationMeasure>>,
+) -> Runtime {
     let config = RuntimeConfig {
         tuning,
         ..RuntimeConfig::default()
@@ -95,6 +322,7 @@ fn runtime_with(
             inner: ReferenceCpuProvider::new(),
             free,
             unrelated,
+            peak,
         }))
         .model_execution_engine(Arc::new(E2eRuntimeModelExecutionEngine {
             fixture: fixture.clone(),
@@ -265,4 +493,332 @@ fn the_plan_device_is_still_checked_when_an_unused_device_has_room() {
         "the plan's own Device must still refuse: {result:?}"
     );
     assert_eq!(before, after, "a refused prefill submits no kernel");
+}
+
+/// A prompt of `rows` tokens the fixture's vocabulary holds.
+fn prompt_of(rows: usize) -> Vec<TokenId> {
+    (0..rows).map(|row| 1 + (row % 2) as TokenId).collect()
+}
+
+/// What the first step of a prompt of `rows` tokens gave, with the bound the
+/// Runtime computed for it and the peak the memory manager measured.
+struct MeasuredPrefill {
+    result: Result<RuntimeModelExecutionStep, InferenceApiError>,
+    /// The activation peak of the busiest node on the Reference CPU Device.
+    activations: crate::prefill_admission::ActivationPeak,
+    /// The residual stream bound, which the check also takes.
+    residual: u64,
+    /// The most bytes of node outputs live at once.
+    measured_peak: u64,
+    /// The bytes of the busiest node's own inputs and outputs that were
+    /// resident when its Kernel had run.
+    measured_node: u64,
+}
+
+impl MeasuredPrefill {
+    /// The bound the check compares to the free memory: the larger of the two.
+    fn bound(&self) -> u64 {
+        self.activations.bytes.max(self.residual)
+    }
+}
+
+fn measured_prefill(rows: usize, free: Option<u64>, tuning: TuningPolicy) -> MeasuredPrefill {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let peak = Arc::new(ActivationMeasure::default());
+    let mut runtime = runtime_measuring(&fixture, tuning, free, None, Some(Arc::clone(&peak)));
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let engine = new_kv_lifecycle_engine(&fixture);
+    let request = kv_lifecycle_test_request(
+        &fixture,
+        &runtime,
+        &instance,
+        "prefill-peak",
+        None,
+        &prompt_of(rows),
+    )
+    .unwrap();
+    let mut plans =
+        first_native_plans_for_prompt(&runtime, &fixture, &instance, rows as u64).unwrap();
+    let graphs = first_native_component_graphs_for_prompt(&fixture, rows as u64).unwrap();
+    let device = DeviceId::new(crate::reference_cpu::REFERENCE_CPU_DEVICE_ID);
+    let activations =
+        crate::prefill_admission::activation_peaks(&graphs.prefill, &plans.prefill, None)
+            .remove(&device)
+            .expect("the plan binds nodes to the Reference CPU Device");
+    let residual = crate::prefill_admission::residual_stream_lower_bound(
+        rows as u64,
+        fixture.config.architecture.hidden_size,
+    );
+    let result =
+        engine.execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill));
+    // The edges of the node that sets the bound, as the memory manager held
+    // them when that node's Kernel had run.
+    let measured_node = graphs.prefill.nodes[&activations.node]
+        .inputs
+        .iter()
+        .chain(&graphs.prefill.nodes[&activations.node].outputs)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|edge| {
+            let kernel = format!("e2e-runtime-{}-invocation", activations.node);
+            peak.by_kernel
+                .lock()
+                .unwrap()
+                .get(&kernel)?
+                .get(&format!("edge.{edge}"))
+                .copied()
+        })
+        .sum();
+    MeasuredPrefill {
+        result,
+        activations,
+        residual,
+        measured_peak: peak.live.load(AtomicOrdering::Relaxed),
+        measured_node,
+    }
+}
+
+#[test]
+fn the_activation_bound_never_exceeds_the_measured_peak() {
+    // The memory manager's live node-output bytes after each Kernel of a real
+    // prefill (inputs still live, outputs admitted) are a floor on the pass's
+    // peak. The bound counts one node's activations at the narrowest width,
+    // so it must sit at or below that figure.
+    for rows in [1, 2, 3, 5, 8, 13] {
+        let run = measured_prefill(rows, Some(1 << 30), early_refusal());
+        assert!(run.result.is_ok(), "{rows} rows: {:?}", run.result.err());
+        assert!(
+            run.activations.bytes > 0,
+            "{rows} rows: the bound says something"
+        );
+        assert!(
+            run.activations.bytes <= run.measured_peak,
+            "{rows} rows: bound {} above the measured peak {}",
+            run.activations.bytes,
+            run.measured_peak
+        );
+        // The bound counts a float at 2 bytes where the Reference CPU keeps
+        // 4: the busiest node's edges, measured when its Kernel had run, are
+        // exactly twice the bound, so the bound neither misses nor adds an edge.
+        assert_eq!(
+            run.measured_node,
+            2 * run.activations.bytes,
+            "{rows} rows: the node's measured edges against its bound"
+        );
+    }
+}
+
+#[test]
+fn a_prompt_is_refused_just_under_the_bounds_threshold_and_admitted_just_above() {
+    for rows in [2, 5, 13] {
+        // A free figure F admits the pass when bound x 100 <= F x 90.
+        let probe = measured_prefill(rows, None, early_refusal());
+        let bound = probe.bound();
+        let admitted = (bound * 10).div_ceil(9);
+        let refused = admitted - 1;
+
+        let under = measured_prefill(rows, Some(refused), early_refusal());
+        match under.result {
+            Err(InferenceApiError::MemoryAdmissionFailed { reason }) => {
+                assert!(reason.contains("before its first layer"), "{reason}");
+                assert!(
+                    reason.contains(crate::reference_cpu::REFERENCE_CPU_DEVICE_ID),
+                    "{reason}"
+                );
+                assert!(
+                    reason.contains(&format!("needs at least {bound} bytes")),
+                    "{rows} rows, bound {bound}: {reason}"
+                );
+                assert!(
+                    reason.contains(&format!("shortfall {} bytes", bound - refused * 90 / 100)),
+                    "{reason}"
+                );
+                assert!(reason.contains("dominated by"), "{reason}");
+            }
+            other => panic!("{rows} rows at {refused} free: expected a refusal, got {other:?}"),
+        }
+
+        let over = measured_prefill(rows, Some(admitted), early_refusal());
+        assert!(
+            over.result.is_ok(),
+            "{rows} rows at {admitted} free: {:?}",
+            over.result.err()
+        );
+    }
+}
+
+#[test]
+fn the_refusal_names_the_node_when_the_activations_dominate() {
+    // The Reference CPU keeps 4 bytes per element and the fixture's feed
+    // forward is wider than its hidden size, so for some length a node's
+    // activations exceed the residual stream; the refusal must say which.
+    let run = measured_prefill(13, None, early_refusal());
+    assert!(
+        run.activations.bytes > run.residual,
+        "the fixture should have a node above the residual stream: {} vs {}",
+        run.activations.bytes,
+        run.residual
+    );
+    let refused = measured_prefill(13, Some(run.bound() * 9 / 10 - 1), early_refusal());
+    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = refused.result else {
+        panic!("expected a refusal");
+    };
+    assert!(
+        reason.contains(&format!(
+            "dominated by node '{}' ({})",
+            run.activations.node, run.activations.operator
+        )),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_policy_that_is_off_computes_no_bound() {
+    // The bound is behind a closure that only runs once the policy is on.
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = runtime_with(&fixture, TuningPolicy::default(), Some(1), None);
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let plans = first_native_plans_for_prompt(&runtime, &fixture, &instance, 2).unwrap();
+    let result = crate::prefill_admission::admit_runtime_prefill(
+        &runtime,
+        &plans.prefill,
+        2,
+        fixture.config.architecture.hidden_size,
+        None,
+        || panic!("the policy is off: nothing may be computed"),
+    );
+    assert!(result.is_ok());
+}
+
+#[test]
+fn the_bound_of_a_graph_is_walked_once_per_plan() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = runtime_with(&fixture, early_refusal(), Some(1 << 30), None);
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let plans = first_native_plans_for_prompt(&runtime, &fixture, &instance, 4).unwrap();
+    let graphs = CachedGraphs::new(first_native_component_graphs_for_prompt(&fixture, 4).unwrap());
+    let first = graphs.prefill_activation_peaks(&plans.prefill, None);
+    let second = graphs.prefill_activation_peaks(&plans.prefill, None);
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "the second call reuses the walk"
+    );
+    assert!(!first.is_empty());
+}
+
+/// The first step of a prompt of `rows` tokens on a model whose graph cache
+/// `spread` changed, as the load of a model on several Devices does. `free` is
+/// what the plan's Device has, `other` what the other Device has.
+fn spread_prefill(
+    rows: usize,
+    free: u64,
+    other: u64,
+    spread: impl FnOnce(&ComponentGraphCache),
+) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = runtime_with(&fixture, early_refusal(), Some(free), Some(other));
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let mut engine = new_kv_lifecycle_engine(&fixture);
+    let cache = ComponentGraphCache::default();
+    spread(&cache);
+    let length = rows as u64;
+    let graphs = first_native_component_graphs_for_prompt(&fixture, length).unwrap();
+    let graphs = Arc::new(cache.prepare(&runtime, graphs, length));
+    let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    let mut plans = graphs
+        .prepared_plans(&runtime, &instance, length, &provider)
+        .unwrap();
+    cache.insert(length, graphs);
+    engine.graph_cache = Some(cache);
+    let request = kv_lifecycle_test_request(
+        &fixture,
+        &runtime,
+        &instance,
+        "prefill-spread",
+        None,
+        &prompt_of(rows),
+    )
+    .unwrap();
+    engine.execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
+}
+
+/// Every layer on the Device the plan does not name.
+fn all_on_the_other_device(cache: &ComponentGraphCache) {
+    let layers = e2e_fixture()
+        .expect("fixture builds")
+        .config
+        .architecture
+        .layer_count;
+    cache.set_layer_placement(Some(crate::layer_placement::LayerPlacement::single(
+        DeviceId::new(UNRELATED_DEVICE_ID),
+        layers as u32,
+    )));
+}
+
+const ROOM: u64 = 1 << 30;
+
+#[test]
+fn a_device_that_holds_the_layers_is_checked_though_the_plan_names_another() {
+    let refused = spread_prefill(13, ROOM, 1, all_on_the_other_device);
+    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = refused else {
+        panic!("the Device of the layers has one byte free: {refused:?}");
+    };
+    assert!(reason.contains(UNRELATED_DEVICE_ID), "{reason}");
+    assert!(reason.contains("dominated by node"), "{reason}");
+    // The Device the plan names holds no layer here.
+    let admitted = spread_prefill(13, 1, ROOM, all_on_the_other_device);
+    assert!(admitted.is_ok(), "{:?}", admitted.err());
+}
+
+#[test]
+fn under_tensor_parallelism_only_the_residual_stream_is_counted() {
+    let hidden = e2e_fixture()
+        .expect("fixture builds")
+        .config
+        .architecture
+        .hidden_size;
+    let residual = crate::prefill_admission::residual_stream_lower_bound(13, hidden);
+    // Room for the residual stream, not for the busiest node's activations.
+    let free = (residual * 10).div_ceil(9);
+    let whole = spread_prefill(13, free, ROOM, |_| {});
+    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = whole else {
+        panic!("one Device holds the activations whole: {whole:?}");
+    };
+    assert!(reason.contains("dominated by node"), "{reason}");
+    let split = spread_prefill(13, free, ROOM, |cache| cache.set_tensor_parallel(true));
+    assert!(split.is_ok(), "{:?}", split.err());
+    let short = spread_prefill(13, free - 1, ROOM, |cache| cache.set_tensor_parallel(true));
+    let Err(InferenceApiError::MemoryAdmissionFailed { reason }) = short else {
+        panic!("the residual stream is whole on each Device: {short:?}");
+    };
+    assert!(
+        reason.contains("dominated by the residual stream"),
+        "{reason}"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_load_on_several_devices_keeps_the_placement_the_admission_reads() {
+    let placed = |unrelated| {
+        let (fixture, payload) = production_shaped_canonical_fixture();
+        let trust =
+            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone());
+        let provider = Arc::new(FreeMemoryProvider {
+            inner: ReferenceCpuProvider::new(),
+            free: None,
+            unrelated,
+            peak: None,
+        });
+        let layers = fixture.config.architecture.layer_count as u32;
+        let model = ProductionLoadedModel::load(fixture, &payload, trust, provider).unwrap();
+        (model.graph_cache.layer_placement(), layers)
+    };
+    assert_eq!(placed(None).0, None, "one Device needs no placement");
+    let (placement, layers) = placed(Some(ROOM));
+    let placement = placement.expect("two Devices get a placement");
+    // The one layer goes to the first Device.
+    let first = DeviceId::new(crate::reference_cpu::REFERENCE_CPU_DEVICE_ID);
+    let whole = crate::layer_placement::LayerPlacement::single(first, layers);
+    assert_eq!(*placement, whole);
 }

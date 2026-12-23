@@ -21,6 +21,10 @@ pub(crate) struct ComponentGraphCache {
     /// Whether the Provider splits the model by tensor parallelism, so
     /// row-parallel matmuls must keep their addends unfused.
     pub(in crate::first_native_runtime) tensor_parallel: Arc<std::sync::atomic::AtomicBool>,
+    /// Where the Runtime placed the model's layers, on a Provider with
+    /// several Devices; `None` when one Device runs every Kernel.
+    pub(in crate::first_native_runtime) layer_placement:
+        Arc<Mutex<Option<Arc<crate::layer_placement::LayerPlacement>>>>,
     /// The prompt buckets of a bucketed prefill (`replay-bucketed-prefill`),
     /// ascending; empty when prefills run at the prompt's exact length.
     pub(in crate::first_native_runtime) prefill_buckets: Arc<Mutex<Vec<u64>>>,
@@ -117,6 +121,10 @@ impl GraphExecutionMemo {
     }
 }
 
+/// Activation peaks per Device, see `prefill_admission::activation_peaks`.
+pub(crate) type PrefillActivationPeaks =
+    BTreeMap<DeviceId, crate::prefill_admission::ActivationPeak>;
+
 /// A loaded model's graphs for one prompt length, with each graph's
 /// [`GraphExecutionMemo`]. Only ever shared behind an `Arc`, so the graphs
 /// cannot change after a memo was filled.
@@ -146,6 +154,11 @@ pub(crate) struct CachedGraphs {
     /// of selecting a Kernel for every node again.
     pub(in crate::first_native_runtime) plans:
         std::sync::Mutex<Option<(FirstNativePlanCacheKey, FirstNativePreparedPlans)>>,
+    /// The activation peaks of the prefill graph against the plan with this
+    /// fingerprint (`prefill_admission::activation_peaks`), walked once per
+    /// plan. The fingerprint covers the plan's bindings, so a rebind misses;
+    /// the layer placement is the model's, set before any graph is cached.
+    prefill_peaks: std::sync::Mutex<Option<(String, Arc<PrefillActivationPeaks>)>>,
     /// How many times `prepared_plans` had to prepare (tests).
     pub(in crate::first_native_runtime) preparations: std::sync::atomic::AtomicU64,
     /// How many cached plan generations were dropped as stale (tests).
@@ -327,9 +340,34 @@ impl CachedGraphs {
             decode_memo: GraphExecutionMemo::default(),
             fingerprint,
             plans: std::sync::Mutex::new(None),
+            prefill_peaks: std::sync::Mutex::new(None),
             preparations: std::sync::atomic::AtomicU64::new(0),
             invalidations: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The activation peaks per Device of the prefill graph under `plan` and
+    /// `placement`, for the early prefill refusal. Only called with the policy
+    /// on.
+    pub(crate) fn prefill_activation_peaks(
+        &self,
+        plan: &PreparedExecutionPlan,
+        placement: Option<&crate::layer_placement::LayerPlacement>,
+    ) -> Arc<PrefillActivationPeaks> {
+        let key = plan.fingerprint.as_str();
+        let mut cached = self.prefill_peaks.lock().unwrap();
+        if let Some((fingerprint, peaks)) = cached.as_ref()
+            && fingerprint == key
+        {
+            return Arc::clone(peaks);
+        }
+        let peaks = Arc::new(crate::prefill_admission::activation_peaks(
+            &self.graphs.prefill,
+            plan,
+            placement,
+        ));
+        *cached = Some((key.to_string(), Arc::clone(&peaks)));
+        peaks
     }
 
     /// Prepared plans for these graphs: a copy of the cached ones when
@@ -508,6 +546,20 @@ impl ComponentGraphCache {
     pub(crate) fn set_tensor_parallel(&self, enabled: bool) {
         self.tensor_parallel
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.entries.lock().unwrap().clear();
+    }
+
+    pub(crate) fn layer_placement(&self) -> Option<Arc<crate::layer_placement::LayerPlacement>> {
+        self.layer_placement.lock().unwrap().clone()
+    }
+
+    /// Records where the model's layers are. Forgets every cached graph, with
+    /// the activation peaks computed for another placement.
+    pub(crate) fn set_layer_placement(
+        &self,
+        placement: Option<crate::layer_placement::LayerPlacement>,
+    ) {
+        *self.layer_placement.lock().unwrap() = placement.map(Arc::new);
         self.entries.lock().unwrap().clear();
     }
 
