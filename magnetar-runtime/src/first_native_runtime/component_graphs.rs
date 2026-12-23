@@ -173,6 +173,9 @@ pub(super) struct RegisteredComponentRuntime {
     /// contract exports `expert-priors`, one compiled against an earlier
     /// contract does not and is never asked.
     pub(super) expert_priors_contract: bool,
+    /// The invocations of `expert-priors` since registration
+    /// ([`registered_component_expert_priors_invocations`]).
+    pub(super) expert_priors_invocations: std::sync::atomic::AtomicU64,
     /// This Component's own declared [`ComponentManifest::
     /// supported_architecture_families`] (astorise/Magnetar#83 steps 6-7),
     /// captured at registration time so a later caller holding only this
@@ -393,6 +396,7 @@ pub fn register_inference_component_artifact(
             definition,
             history_prefill_contract,
             expert_priors_contract,
+            expert_priors_invocations: std::sync::atomic::AtomicU64::new(0),
             supported_architecture_families: manifest.supported_architecture_families.clone(),
             supported_artifact_formats: manifest.supported_artifact_formats.clone(),
         })

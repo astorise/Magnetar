@@ -102,7 +102,9 @@ fn a_ranking_longer_than_the_model_is_rejected() {
 
 #[test]
 fn the_size_bound_holds_whatever_the_models_shape() {
-    // 2,048 layers of 1,024 experts would allow 2,097,152 pairs.
+    // 2,048 layers of 1,024 experts would allow 2,097,152 pairs; the bound is
+    // the 24,576 of owner decision C8.
+    assert_eq!(MAX_EXPERT_RANKING_PAIRS, 24_576);
     let model = config(2_048, 1_024);
     let pairs = (MAX_EXPERT_RANKING_PAIRS + 1) as usize;
     let long = UncheckedExpertRanking {
@@ -261,4 +263,116 @@ fn a_failed_call_and_a_malformed_result_are_dropped_with_a_diagnostic() {
     ] {
         assert!(!rejection.to_string().is_empty());
     }
+}
+
+/// What a [`PopularityProvider`] does with a ranking.
+#[derive(Clone, Copy)]
+enum Answer {
+    Take,
+    Refuse,
+}
+
+/// A Provider that records the rankings it is offered, and nothing else.
+struct PopularityProvider {
+    offered: std::sync::Arc<Offered>,
+}
+
+struct Offered {
+    answer: Answer,
+    rankings: std::sync::Mutex<Vec<ExpertRanking>>,
+}
+
+impl ProviderExpertPopularityApi for Offered {
+    fn offer_expert_ranking(&self, ranking: &ExpertRanking) -> Result<(), ProviderExecutionError> {
+        self.rankings.lock().unwrap().push(ranking.clone());
+        match self.answer {
+            Answer::Take => Ok(()),
+            Answer::Refuse => Err(ProviderExecutionError::new(
+                ProviderExecutionErrorCode::UnsupportedOperation,
+                ProviderExecutionPhase::Submit,
+                ProviderBinding::new("popularity"),
+                None,
+                "no cache to seed",
+            )),
+        }
+    }
+}
+
+impl PopularityProvider {
+    fn new(answer: Answer) -> Self {
+        Self {
+            offered: std::sync::Arc::new(Offered {
+                answer,
+                rankings: std::sync::Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    fn rankings(&self) -> Vec<ExpertRanking> {
+        self.offered.rankings.lock().unwrap().clone()
+    }
+}
+
+impl Provider for PopularityProvider {
+    fn metadata(&self) -> ProviderMetadata {
+        ReferenceCpuProvider::new().metadata()
+    }
+
+    fn register(&self, _registry: &mut ProviderRegistry) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    fn expert_popularity_api(&self) -> Option<std::sync::Arc<dyn ProviderExpertPopularityApi>> {
+        Some(self.offered.clone())
+    }
+}
+
+#[test]
+fn a_valid_ranking_is_offered_once_as_it_was_checked() {
+    let ranking = validate_expert_ranking(full_ranking(), &config(3, 4)).unwrap();
+    let outcome = ExpertRankingOutcome::Valid(ranking.clone());
+    let provider = PopularityProvider::new(Answer::Take);
+    assert_eq!(
+        offer_expert_ranking(&outcome, &provider),
+        ExpertRankingHandoff::Taken
+    );
+    assert_eq!(provider.rankings(), [ranking]);
+}
+
+#[test]
+fn a_provider_that_refuses_a_ranking_costs_the_hint_alone() {
+    let ranking = validate_expert_ranking(full_ranking(), &config(3, 4)).unwrap();
+    let provider = PopularityProvider::new(Answer::Refuse);
+    let handoff = offer_expert_ranking(&ExpertRankingOutcome::Valid(ranking), &provider);
+    let ExpertRankingHandoff::Refused(reason) = handoff else {
+        panic!("the Provider refused, got {handoff:?}");
+    };
+    assert!(reason.contains("no cache to seed"), "{reason}");
+}
+
+#[test]
+fn a_provider_without_the_api_is_offered_nothing() {
+    let ranking = validate_expert_ranking(full_ranking(), &config(3, 4)).unwrap();
+    assert_eq!(
+        offer_expert_ranking(
+            &ExpertRankingOutcome::Valid(ranking),
+            &ReferenceCpuProvider::new()
+        ),
+        ExpertRankingHandoff::NotAccepted
+    );
+}
+
+#[test]
+fn an_absent_or_dropped_ranking_reaches_no_provider() {
+    let provider = PopularityProvider::new(Answer::Take);
+    for outcome in [
+        ExpertRankingOutcome::NotServed,
+        ExpertRankingOutcome::Dropped(ExpertRankingRejection::NoMixtureOfExperts),
+    ] {
+        assert_eq!(
+            offer_expert_ranking(&outcome, &provider),
+            ExpertRankingHandoff::NoRanking
+        );
+    }
+    assert!(provider.rankings().is_empty());
 }
