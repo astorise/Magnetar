@@ -270,6 +270,7 @@ fn a_failed_call_and_a_malformed_result_are_dropped_with_a_diagnostic() {
 enum Answer {
     Take,
     Refuse,
+    Panic,
 }
 
 /// A Provider that records the rankings it is offered, and nothing else.
@@ -294,6 +295,7 @@ impl ProviderExpertPopularityApi for Offered {
                 None,
                 "no cache to seed",
             )),
+            Answer::Panic => panic!("the expert cache is gone"),
         }
     }
 }
@@ -348,6 +350,19 @@ fn a_provider_that_refuses_a_ranking_costs_the_hint_alone() {
         panic!("the Provider refused, got {handoff:?}");
     };
     assert!(reason.contains("no cache to seed"), "{reason}");
+}
+
+#[test]
+fn a_provider_that_panics_on_a_ranking_costs_the_hint_alone() {
+    let ranking = validate_expert_ranking(full_ranking(), &config(3, 4)).unwrap();
+    let provider = PopularityProvider::new(Answer::Panic);
+    let handoff = offer_expert_ranking(&ExpertRankingOutcome::Valid(ranking.clone()), &provider);
+    let ExpertRankingHandoff::Refused(reason) = handoff else {
+        panic!("the Provider panicked, got {handoff:?}");
+    };
+    assert!(reason.contains("the expert cache is gone"), "{reason}");
+    // The offer was made, and it is recorded as refused: the load goes on.
+    assert_eq!(provider.rankings(), [ranking]);
 }
 
 #[test]
