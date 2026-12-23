@@ -176,7 +176,7 @@ fn bad_magic_is_rejected() {
 
 #[test]
 fn unsupported_format_versions_are_rejected_even_with_a_valid_checksum() {
-    for found in [0u16, 4, 0xffff] {
+    for found in [0u16, 5, 0xffff] {
         let mut body_bytes = encoded();
         body_bytes[8..10].copy_from_slice(&found.to_le_bytes());
         let split = body_bytes.len() - CHECKSUM_BYTES;
@@ -1390,14 +1390,14 @@ fn restore_refuses_a_non_f32_destination_before_admitting_anything() {
 
 /// A Reference CPU Provider whose `copy_tensor_admitted` fails for one chosen
 /// call (1-based), and otherwise behaves exactly like the Reference CPU.
-struct CopyFailingProvider {
-    inner: crate::reference_cpu::ReferenceCpuExecutor,
+pub(crate) struct CopyFailingProvider {
+    pub(crate) inner: crate::reference_cpu::ReferenceCpuExecutor,
     fail_on_copy: usize,
-    copies: std::sync::atomic::AtomicUsize,
+    pub(crate) copies: std::sync::atomic::AtomicUsize,
 }
 
 impl CopyFailingProvider {
-    fn failing_on(fail_on_copy: usize) -> Self {
+    pub(crate) fn failing_on(fail_on_copy: usize) -> Self {
         Self {
             inner: crate::reference_cpu::ReferenceCpuExecutor::new(),
             fail_on_copy,

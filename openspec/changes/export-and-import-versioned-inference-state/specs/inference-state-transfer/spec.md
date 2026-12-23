@@ -15,6 +15,30 @@ Local serialization SHALL capture a consistent committed token boundary and mode
 - **WHEN** the snapshot is truncated, incompatible, untrusted or exceeds destination quotas
 - **THEN** restore rejects before publishing session state and releases only safely completed allocations
 
+### Requirement: Recurrent state in a snapshot
+
+A snapshot of a model that keeps recurrent state SHALL carry every recurrent slot its decode graph declares, each with its layer, slot name, dtype, shape and content digest, at the committed position of its K/V, and SHALL declare the layers that keep no K/V. The destination SHALL derive the slots and those layers from its own graph and configuration and SHALL refuse a snapshot that differs. A state with a pending step SHALL NOT be captured, and a snapshot SHALL NOT be restored at another position than its own.
+
+#### Scenario: A hybrid session is restored
+
+- **WHEN** a session of a hybrid model is exported at a committed token boundary and restored on a compatible destination
+- **THEN** its next steps give the logits, bit for bit on the same Provider, and the tokens of the session that was never exported
+
+#### Scenario: A layer has no K/V
+
+- **WHEN** a K or V blob of the snapshot is empty for a layer the snapshot does not list, or has bytes for a layer it lists
+- **THEN** the snapshot is refused
+
+#### Scenario: A restore fails half-way
+
+- **WHEN** the copy of one slot fails or exceeds the memory quota
+- **THEN** nothing is published, and every K/V store and slot admitted so far is released
+
+#### Scenario: The recurrent state cannot be described
+
+- **WHEN** the model copies its K/V history, quantizes its K/V or runs on several Devices
+- **THEN** export and restore refuse, and the reason names the cause
+
 ### Requirement: G07 Authorized portable state export import
 
 InferenceStateExport/Import SHALL define a versioned bounded envelope with model digests, dtype/layout, positions, component/adapter/tokenizer and state identities, integrity and explicit source/destination authorization; native handles SHALL NOT cross nodes.
