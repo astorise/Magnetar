@@ -12,10 +12,12 @@
 //! (`MAGNETAR_PACKED_TERMS_CONTEXTS=none`) nothing an earlier setting
 //! allocated counts against the first, the int8 products. Then
 //! `MAGNETAR_PACKED_TERMS_TEXTS` prompts of 600 tokens, each a different piece
-//! of this repository's prose and code: the first step's distribution against
-//! the three-term one, and the loss on the token that follows in the text. With `MAGNETAR_CUDA_NODE_EVENTS=1` the same prompts run once per
-//! setting for the Device time of each Kernel instead, and nothing else is
-//! reported: the events add to the times.
+//! of this repository's prose and code, are held to the rule a default Kernel
+//! must pass (`docs/owner-decisions.md`, A3): the same 128 greedy tokens as the
+//! three terms on every prompt, and a perplexity of the 128 tokens that follow
+//! in the text within 0.5 % of theirs. With `MAGNETAR_CUDA_NODE_EVENTS=1` the
+//! same prompts run once per setting for the Device time of each Kernel
+//! instead, and nothing else is reported: the events add to the times.
 //!
 //! This is a measurement. It asserts only that every run generates and that
 //! the setting reached the Kernels.
@@ -41,6 +43,8 @@ struct Run {
     ttft_ms: f64,
     tokens: Vec<u32>,
     first_logits: Vec<f32>,
+    /// How far the second logit is below the first, a step.
+    margins: Vec<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,39 +73,71 @@ impl Setting {
 }
 
 const TEXT_TOKENS: usize = 600;
-const TEXT_NEW_TOKENS: usize = 32;
+/// The greedy tokens, and the tokens of the text after the prompt, that A3 compares.
+const TEXT_NEW_TOKENS: usize = 128;
 
 /// What a setting gave over the texts, against the three terms.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Quality {
     same_first: usize,
     divergence: f64,
     largest_divergence: f64,
     loss: f64,
-    agreeing: usize,
     all_agree: usize,
+    /// For each text whose greedy tokens differ: its index, the first step that does, and by how
+    /// much the three terms preferred their token there.
+    differing: Vec<(usize, usize, f32)>,
 }
 
 impl Quality {
-    fn add(&mut self, reference: &Run, run: &Run, next: u32) {
+    fn add(&mut self, text: usize, reference: &Run, run: &Run, loss: f64) {
         let (p, q) = (
             log_softmax(&reference.first_logits),
             log_softmax(&run.first_logits),
         );
         let divergence: f64 = p.iter().zip(&q).map(|(p, q)| p.exp() * (p - q)).sum();
-        self.same_first += usize::from(top(&reference.first_logits).0 == top(&run.first_logits).0);
+        self.same_first += usize::from(reference.tokens.first() == run.tokens.first());
         self.divergence += divergence;
         self.largest_divergence = self.largest_divergence.max(divergence);
-        self.loss -= q[next as usize];
+        self.loss += loss;
         let agreeing = reference
             .tokens
             .iter()
             .zip(&run.tokens)
             .take_while(|(a, b)| a == b)
             .count();
-        self.agreeing += agreeing;
-        self.all_agree += usize::from(agreeing == reference.tokens.len());
+        if agreeing == reference.tokens.len() && agreeing == run.tokens.len() {
+            self.all_agree += 1;
+        } else {
+            let margin = reference.margins.get(agreeing).copied().unwrap_or(f32::NAN);
+            self.differing.push((text, agreeing, margin));
+        }
     }
+}
+
+/// The mean loss on `following`, each token read from the logits of the step before it: the
+/// prompt's prefill, then a decode step a token of the text.
+fn forced_loss(model: &mut ProductionLoadedModel, prompt: &[u32], following: &[u32]) -> f64 {
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(prompt.to_vec()), following.len() + 1)
+        .expect("the session begins");
+    let mut logits = model
+        .step_prefill(&mut session)
+        .expect("the prompt prefills");
+    let mut loss = 0.0;
+    for (index, token) in following.iter().enumerate() {
+        loss -= log_softmax(&logits)[*token as usize];
+        model
+            .step_commit(&mut session, *token)
+            .expect("the token commits");
+        if index + 1 < following.len() {
+            logits = model.step_decode(&mut session).expect("the step decodes");
+        }
+    }
+    model
+        .step_finish(&mut session)
+        .expect("the session finishes");
+    loss / following.len() as f64
 }
 
 fn log_softmax(logits: &[f32]) -> Vec<f64> {
@@ -114,8 +150,9 @@ fn log_softmax(logits: &[f32]) -> Vec<f64> {
 }
 
 /// `count` prompts of [`TEXT_TOKENS`] tokens, each from the middle of a different file of this
-/// repository's documentation, specifications and sources, with the token that follows it there.
-fn repository_prompts(tokenizer: &dyn Tokenizer, count: usize) -> Vec<(Vec<u32>, u32)> {
+/// repository's documentation, specifications and sources, with the [`TEXT_NEW_TOKENS`] tokens
+/// that follow it there.
+fn repository_prompts(tokenizer: &dyn Tokenizer, count: usize) -> Vec<(Vec<u32>, Vec<u32>)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     let mut folders: Vec<PathBuf> = ["docs", "openspec/specs", "magnetar-runtime/src", "tools"]
@@ -142,7 +179,13 @@ fn repository_prompts(tokenizer: &dyn Tokenizer, count: usize) -> Vec<(Vec<u32>,
         let start = characters.len() / 3;
         let piece: String = characters[start..].iter().take(6_000).collect();
         let tokens = tokenizer.encode(EncodeInput::new(piece)).ok()?.token_ids;
-        (tokens.len() > TEXT_TOKENS).then(|| (tokens[..TEXT_TOKENS].to_vec(), tokens[TEXT_TOKENS]))
+        let end = TEXT_TOKENS + TEXT_NEW_TOKENS;
+        (tokens.len() > end).then(|| {
+            (
+                tokens[..TEXT_TOKENS].to_vec(),
+                tokens[TEXT_TOKENS..end].to_vec(),
+            )
+        })
     });
     let encoded: Vec<_> = encoded.collect();
     assert!(
@@ -162,9 +205,16 @@ fn median(mut values: Vec<f64>) -> f64 {
 
 /// The largest logit and how far the second one is below it.
 fn top(logits: &[f32]) -> (usize, f32) {
-    let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
-    (order[0], logits[order[0]] - logits[order[1]])
+    let (mut best, mut second) = ((0, f32::NEG_INFINITY), f32::NEG_INFINITY);
+    for (index, value) in logits.iter().copied().enumerate() {
+        if value > best.1 {
+            second = best.1;
+            best = (index, value);
+        } else if value > second {
+            second = value;
+        }
+    }
+    (best.0, best.1 - second)
 }
 
 fn generate(model: &mut ProductionLoadedModel, prompt: &[u32], new_tokens: usize) -> Run {
@@ -178,6 +228,7 @@ fn try_generate(
     new_tokens: usize,
 ) -> Result<Run, String> {
     let mut first_logits: Vec<f32> = Vec::new();
+    let mut margins = Vec::new();
     let mut ttft_ms = 0.0;
     let started = Instant::now();
     let outcome = model
@@ -202,6 +253,7 @@ fn try_generate(
                 if first_logits.is_empty() {
                     first_logits = logits.to_vec();
                 }
+                margins.push(top(logits).1);
             },
         )
         .map_err(|error| error.to_string())?;
@@ -209,6 +261,7 @@ fn try_generate(
         ttft_ms,
         tokens: outcome.result.output.generated_token_ids,
         first_logits,
+        margins,
     })
 }
 
@@ -401,40 +454,53 @@ fn packed_prefill_terms_on_cuda() {
     }
     if !profile && texts > 0 {
         let prompts = repository_prompts(tokenizer.as_ref(), texts);
-        let mut rows = [Quality::default(); 3];
-        for (prompt, next) in &prompts {
+        let mut rows: [Quality; 3] = Default::default();
+        for (index, (prompt, following)) in prompts.iter().enumerate() {
             let mut base: Option<Run> = None;
             for (setting, row) in Setting::ALL.into_iter().zip(&mut rows) {
                 setting.apply();
                 let run = generate(&mut model, prompt, TEXT_NEW_TOKENS);
-                let reference = base.as_ref().unwrap_or(&run);
-                row.add(reference, &run, *next);
+                let loss = forced_loss(&mut model, prompt, following);
+                row.add(index, base.as_ref().unwrap_or(&run), &run, loss);
                 if base.is_none() {
                     base = Some(run);
                 }
             }
+            eprintln!("[packed terms] text {} of {}", index + 1, prompts.len());
         }
         let count = prompts.len() as f64;
+        let reference = (rows[0].loss / count).exp();
         let _ = writeln!(
             report,
             "### {label}, {} texts of {TEXT_TOKENS} tokens\n\n\
-             | Setting | Same first token | KL from three terms, mean | largest | Loss on the \
-             text's next token | Greedy tokens before the first that differs, mean of \
-             {TEXT_NEW_TOKENS} | Texts with all the same |\n|---|---|---|---|---|---|---|",
+             | Setting | Same {TEXT_NEW_TOKENS} greedy tokens | Same first token | Perplexity of \
+             the next {TEXT_NEW_TOKENS} tokens | Change | KL of the first step, mean | largest \
+             |\n|---|---|---|---|---|---|---|",
             prompts.len()
         );
         for (setting, row) in Setting::ALL.into_iter().zip(&rows) {
+            let perplexity = (row.loss / count).exp();
             let _ = writeln!(
                 report,
-                "| {} | {} | {:.2e} | {:.2e} | {:.4} | {:.1} | {} |",
+                "| {} | {} | {} | {perplexity:.5} | {:+.4} % | {:.2e} | {:.2e} |",
                 setting.name(),
+                row.all_agree,
                 row.same_first,
+                (perplexity / reference - 1.0) * 100.0,
                 row.divergence / count,
-                row.largest_divergence,
-                row.loss / count,
-                row.agreeing as f64 / count,
-                row.all_agree
+                row.largest_divergence
             );
+        }
+        report.push('\n');
+        for (setting, row) in Setting::ALL.into_iter().zip(&rows) {
+            for (text, step, margin) in &row.differing {
+                let _ = writeln!(
+                    report,
+                    "- {}: text {text} differs from token {step}, where three terms preferred \
+                     theirs by {margin:.4}",
+                    setting.name()
+                );
+            }
         }
         report.push('\n');
     }
