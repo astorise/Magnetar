@@ -35,7 +35,7 @@ use magnetar_runtime::{
 };
 use std::{ops::ControlFlow, path::PathBuf, sync::Arc, time::Instant};
 
-const PARAGRAPH: &str = "The history of the city stretches back more than two thousand \
+pub(crate) const PARAGRAPH: &str = "The history of the city stretches back more than two thousand \
     years. Its river carried traders, scholars and armies, and each left something \
     behind: a bridge, a library, a market square that still fills every morning. \
     Visitors walk the old streets, read the inscriptions on the walls, and ask how \
@@ -67,7 +67,7 @@ struct PrecisionRuns {
     measures: Vec<Measure>,
 }
 
-fn env_or(name: &str, default: &str) -> String {
+pub(crate) fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
 }
 
