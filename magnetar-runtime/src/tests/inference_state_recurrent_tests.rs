@@ -19,7 +19,8 @@ use crate::inference_state::{
 };
 use crate::inference_state_recurrent::{
     RECURRENT_STATE_FORMAT_VERSION, RecurrentExpectation, RecurrentLayerSpec, RecurrentLayerState,
-    RecurrentSection, RecurrentSlotTarget, recurrent_digest, write_section,
+    RecurrentSection, RecurrentSlotTarget, admit_recurrent, capture_recurrent_section,
+    recurrent_digest, write_section,
 };
 use crate::reference_cpu::ReferenceCpuExecutor;
 use crate::tensor::HostTensor;
@@ -1178,11 +1179,18 @@ fn every_one_bit_change_in_the_recurrent_section_is_refused() {
     let template = record("restore-template");
     let consumed = BTreeSet::new();
     let mut refused = 0;
+    // The envelope is re-sealed after every flip, so the outer checksum cannot
+    // refuse any of them. Which check does refuse one is the section's own:
+    // a flip in a payload is caught by the slot's digest (the last 16 bytes are
+    // layer 2's `raw` payload, pinned below); a flip in a length, count, tag,
+    // name or shape is caught by the field parser or by admission, before or
+    // instead of the digest. The payload case is also in
+    // `a_corrupted_recurrent_payload_is_refused_by_its_digest_even_when_resealed`.
+    let raw_payload = tail.len() - 16;
     for byte in 0..tail.len() {
         for bit in 0..8 {
             let mut altered = tail.clone();
             altered[byte] ^= 1 << bit;
-            // Re-sealed, so the outer checksum cannot be what refuses it.
             let forged = forged_section_envelope(&prefix, &altered);
             let admitted = admit_state_with_recurrent(
                 &forged,
@@ -1195,6 +1203,13 @@ fn every_one_bit_change_in_the_recurrent_section_is_refused() {
                 admitted.is_err(),
                 "flipping bit {bit} of section byte {byte} was accepted"
             );
+            if byte >= raw_payload {
+                assert_eq!(
+                    admitted,
+                    Err(InferenceStateError::RecurrentDigestMismatch { layer: 2 }),
+                    "a payload flip (bit {bit} of byte {byte}) is caught by the digest"
+                );
+            }
             refused += 1;
         }
     }
@@ -1204,10 +1219,22 @@ fn every_one_bit_change_in_the_recurrent_section_is_refused() {
 #[test]
 fn every_one_bit_change_and_every_truncation_of_the_envelope_is_refused_without_a_panic() {
     let (_, bytes) = capture_recurrent("hostile", false);
+    // Not re-sealed: a flip anywhere in the body (the K/V and the recurrent
+    // section alike) is caught by the outer checksum, which runs before any
+    // field is parsed. Header and trailer flips are refused by the framing and
+    // the checksum before that.
+    let checksum_at = bytes.len() - 32;
     for byte in 0..bytes.len() {
         let mut altered = bytes.clone();
         altered[byte] ^= 0x10;
         assert!(decode_envelope(&altered, &limits()).is_err(), "byte {byte}");
+        if (HEADER_BYTES..checksum_at).contains(&byte) {
+            assert_eq!(
+                decode_envelope(&altered, &limits()),
+                Err(InferenceStateError::IntegrityMismatch),
+                "body byte {byte} is caught by the outer checksum"
+            );
+        }
     }
     for length in 0..bytes.len() {
         assert!(
@@ -1705,7 +1732,10 @@ fn every_refusal_before_binding_leaves_the_memory_manager_and_the_provider_untou
     attempts.push(("a corrupted section", corrupt, expected()));
     let mut digest = envelope.clone();
     digest.recurrent.as_mut().unwrap().slots[1].digest[3] ^= 0x01;
-    assert!(encode_envelope(&digest, &limits()).is_err());
+    assert!(matches!(
+        encode_envelope(&digest, &limits()),
+        Err(InferenceStateError::RecurrentDigestMismatch { layer: 0 })
+    ));
     let mut tenant = envelope.clone();
     tenant.authorization.tenant = "tenant-b".into();
     attempts.push((
@@ -1931,11 +1961,127 @@ fn the_fixture_has_the_slots_and_layers_the_expectation_describes() {
             (2, StateBlobKind::Value)
         ]
     );
-    // Admission needs the expected list ascending, which the fixture's is.
-    assert!(
-        crate::inference_state_recurrent::admit_recurrent(None, &RecurrentExpectation::default())
-            .is_ok()
+    // Admission compares what the envelope carries with what the destination
+    // expects. Nothing carried and nothing expected is admitted; the fixture's
+    // three expected slots are not satisfied by an envelope without a section;
+    // and an expectation that is not strictly ascending is refused before any
+    // comparison.
+    let (envelope, _) = capture_recurrent("admission", false);
+    assert_eq!(
+        admit_recurrent(None, &RecurrentExpectation::default()),
+        Ok(())
     );
+    assert_eq!(
+        admit_recurrent(None, &expected()),
+        Err(InferenceStateError::IncompatibleState {
+            field: "recurrent_layers"
+        })
+    );
+    assert_eq!(
+        admit_recurrent(envelope.recurrent.as_ref(), &expected()),
+        Ok(())
+    );
+    let mut unordered = expected();
+    unordered.slots.swap(0, 2);
+    assert_eq!(
+        admit_recurrent(envelope.recurrent.as_ref(), &unordered),
+        Err(InferenceStateError::Malformed {
+            field: "expected_recurrent_layers"
+        })
+    );
+}
+
+/// The restored slots of a bound import, captured again from the destination's
+/// Provider. Compared with the envelope's section, this is the round trip: a
+/// restore that changes any slot's bytes or order changes this capture.
+fn recaptured_slots(
+    side: &ReferenceCpuExecutor,
+    kv: &KvCacheManager,
+    id: &KvCacheId,
+) -> RecurrentSection {
+    let restored = kv.cache(id).expect("the restored cache");
+    capture_recurrent_section(side, restored, &expected(), 3).expect("the restored state captures")
+}
+
+#[test]
+fn a_restore_that_leaves_a_slot_zeroed_differs_from_the_captured_state() {
+    let (envelope, bytes) = capture_recurrent("zeroed-restore", false);
+    let captured = envelope.recurrent.as_ref().expect("a section");
+    let side = ReferenceCpuExecutor::new();
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(MemoryManagerConfig::default());
+    let mut store = InferenceStateStore::new(1 << 20);
+    let id = bound_import(
+        &mut store,
+        "zeroed-restore",
+        &bytes,
+        record("restore-template"),
+        &expected(),
+        &mut kv,
+        &mut memory,
+        &side,
+    )
+    .expect("the hybrid state restores");
+
+    // The captured state is not zeros, so a restore that leaves zeros differs.
+    for state in &captured.slots {
+        assert!(
+            state.bytes.iter().any(|byte| *byte != 0),
+            "{} was captured as zeros",
+            state.spec.slot
+        );
+    }
+    let restored = recaptured_slots(&side, &kv, &id);
+    for (want, got) in captured.slots.iter().zip(&restored.slots) {
+        assert!(
+            got.bytes.iter().any(|byte| *byte != 0),
+            "{} was restored as zeros",
+            want.spec.slot
+        );
+    }
+    assert_eq!(
+        restored.slots, captured.slots,
+        "the restored state is the captured state"
+    );
+}
+
+#[test]
+fn slots_exchanged_on_restore_are_caught_by_the_per_slot_round_trip_comparison() {
+    let (envelope, bytes) = capture_recurrent("exchanged-restore", false);
+    let captured = envelope.recurrent.as_ref().expect("a section");
+    // `conv` and `delta` are the same size, so an exchange of their payloads
+    // restores without any size error. Their captured values differ, so the
+    // comparison below can tell the exchange apart.
+    assert_ne!(
+        captured.slots[0].bytes, captured.slots[1].bytes,
+        "conv and delta differ, so an exchange of them is visible"
+    );
+    let side = ReferenceCpuExecutor::new();
+    let mut kv = KvCacheManager::new();
+    let mut memory = MemoryManager::new(MemoryManagerConfig::default());
+    let mut store = InferenceStateStore::new(1 << 20);
+    let id = bound_import(
+        &mut store,
+        "exchanged-restore",
+        &bytes,
+        record("restore-template"),
+        &expected(),
+        &mut kv,
+        &mut memory,
+        &side,
+    )
+    .expect("the hybrid state restores");
+
+    let restored = recaptured_slots(&side, &kv, &id);
+    assert_eq!(restored.slots.len(), captured.slots.len());
+    for (index, (want, got)) in captured.slots.iter().zip(&restored.slots).enumerate() {
+        assert_eq!(got.spec, want.spec, "slot {index} keeps its geometry");
+        assert_eq!(
+            got.bytes, want.bytes,
+            "slot {index} ({}) holds its own captured state",
+            want.spec.slot
+        );
+    }
 }
 
 fn hybrid_runtime() -> crate::Runtime {
