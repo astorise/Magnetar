@@ -553,6 +553,79 @@ fn a_quota_refusal_leaves_a_single_use_envelope_unspent() {
     );
 }
 
+#[test]
+fn a_completed_single_use_restore_stays_spent_after_its_session_is_released() {
+    let mut model = loaded_model();
+    let mut source = begin(&mut model, 8);
+    let prefix = committed_greedy_prefix(&mut model, &mut source, 3);
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    let bytes = model
+        .step_export_state(&source, &rng, single_use_authorization("spent"), &limits())
+        .expect("export");
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let restore = |model: &mut ProductionLoadedModel, store: &mut InferenceStateStore| {
+        model.step_import_state(
+            store,
+            &bytes,
+            &limits(),
+            &destination(),
+            PromptInput::PlainText(PROMPT.into()),
+            8,
+            &prefix,
+        )
+    };
+    let (restored, _) = restore(&mut model, &mut store).expect("restore");
+    assert!(store.release(restored.session_id()));
+    assert_eq!(store.reserved_bytes(), 0);
+    assert!(matches!(
+        restore(&mut model, &mut store).err(),
+        Some(InferenceStateError::Replayed)
+    ));
+}
+
+#[test]
+fn a_restore_refused_its_cache_leaves_the_envelope_unspent() {
+    let mut model = loaded_model();
+    let mut source = begin(&mut model, 8);
+    let prefix = committed_greedy_prefix(&mut model, &mut source, 3);
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    let bytes = model
+        .step_export_state(
+            &source,
+            &rng,
+            single_use_authorization("no-cache"),
+            &limits(),
+        )
+        .expect("export");
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let restore = |model: &mut ProductionLoadedModel, store: &mut InferenceStateStore| {
+        model.step_import_state(
+            store,
+            &bytes,
+            &limits(),
+            &destination(),
+            PromptInput::PlainText(PROMPT.into()),
+            8,
+            &prefix,
+        )
+    };
+    // A page ledger of one page of one token cannot hold the three rows.
+    let pages = crate::kv_page_pool::KvPagePool::new_ledger(1, 1).expect("a page ledger");
+    let roomy = std::mem::replace(
+        model.runtime.kv_caches_mut(),
+        crate::KvCacheManager::with_page_pool(pages),
+    );
+    assert_eq!(
+        restore(&mut model, &mut store).err(),
+        Some(InferenceStateError::QuotaExceeded { field: "kv_cache" })
+    );
+    assert_eq!(model.runtime.kv_caches().caches().count(), 0);
+    assert_eq!(store.reserved_bytes(), 0);
+    assert_eq!(store.consumed_envelope_count(), 0);
+    *model.runtime.kv_caches_mut() = roomy;
+    assert!(restore(&mut model, &mut store).is_ok());
+}
+
 /// Raises the memory limit from zero until `bytes` restores into `model`. Every
 /// limit below refuses the restore at another point, and each refusal must
 /// release what was admitted before it and leave the single-use envelope
