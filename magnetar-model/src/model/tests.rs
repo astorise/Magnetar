@@ -773,3 +773,31 @@ fn geodesic_hybrid_rejects_inconsistent_or_unrepresentable_profiles() {
     invalid(|c| c.rope_layers = Some(vec![false, true]));
     invalid(|c| c.attention_bias = true);
 }
+
+#[test]
+fn a_quantization_format_is_read_back_from_its_name() {
+    for name in [
+        "q2_k",
+        "q3_k",
+        "iq4_nl",
+        "iq4_xs",
+        "iq2_xxs",
+        "iq2_xs",
+        "iq2_s",
+        "iq3_xxs",
+        "iq3_s",
+        "iq1_m",
+        "q2_0",
+        "q4_k",
+        "q5_k",
+        "q6_k",
+        "q4_0",
+        "q8_0",
+        "gptq",
+        "awq",
+        "bitsandbytes",
+    ] {
+        let format = ModelQuantizationFormat::parse(name).expect(name);
+        assert_eq!(format.as_str(), name);
+    }
+}
