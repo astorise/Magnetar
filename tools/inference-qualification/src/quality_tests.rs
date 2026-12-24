@@ -207,3 +207,67 @@ fn a_fixture_or_an_unverified_checkpoint_never_qualifies_production() {
         assert!(!comparison.qualifies_production());
     }
 }
+
+/// A pass against a looser profile, on a real checkpoint too, is no evidence
+/// for a default.
+#[test]
+fn only_a3s_rule_for_a_default_qualifies_production() {
+    let good = measurement("kv bf16", &[1, 2, 3], 0.0);
+    let default = default_path();
+    let looser = [
+        opt_in_path(),
+        QualityProfile {
+            require_identical_tokens: false,
+            ..default.clone()
+        },
+        QualityProfile {
+            max_relative_perplexity_change: OPT_IN_PERPLEXITY_CHANGE,
+            ..default.clone()
+        },
+    ];
+    for profile in looser {
+        let comparison = judge(&good, 0.0, &profile);
+        assert!(comparison.passed(), "{:?}", comparison.failures);
+        assert!(!comparison.qualifies_production(), "{profile:?}");
+    }
+    // Fewer tokens than A3 compares, all of them generated and identical.
+    let short = |path| {
+        let mut short = measurement(path, &[1, 2, 3], 0.0);
+        for text in &mut short.texts {
+            text.greedy_token_ids.truncate(8);
+        }
+        short
+    };
+    let profile = QualityProfile {
+        new_tokens: 8,
+        ..default
+    };
+    let comparison = compare_quality(
+        &short("kv f32"),
+        &short("kv bf16"),
+        differences(0.0, 0.0),
+        &profile,
+    );
+    assert!(comparison.passed(), "{:?}", comparison.failures);
+    assert!(!comparison.qualifies_production());
+}
+
+/// The constants are the owner's: another figure in the decision, or here,
+/// fails this test.
+#[test]
+fn the_thresholds_are_those_of_decision_a3() {
+    let decisions = include_str!("../../../docs/owner-decisions.md");
+    let rule = |gate: &str| {
+        decisions
+            .lines()
+            .find(|line| line.starts_with(&format!("| {gate} |")))
+            .unwrap_or_else(|| panic!("A3 has no row {gate:?}"))
+    };
+    let default = rule("Default format or kernel");
+    assert!(default.contains("Greedy tokens identical on the whole qualification set"));
+    assert!(default.contains(&format!("({COMPARED_NEW_TOKENS} new tokens, every prompt)")));
+    let percent = |change: f64| format!("at most {} % relative", change * 100.0);
+    assert!(default.contains(&percent(DEFAULT_PERPLEXITY_CHANGE)));
+    let option = rule("Opt-in format");
+    assert!(option.contains(&percent(OPT_IN_PERPLEXITY_CHANGE)));
+}
