@@ -355,7 +355,7 @@ fn a_program_declines_a_step_without_a_history_it_reads() {
             kv_history: &history,
             position,
             ids: HostTensor::new([1], vec![1.0]).unwrap(),
-            greedy: None,
+            selecting: None,
         },
     )
     .expect("a declined step is not an error");

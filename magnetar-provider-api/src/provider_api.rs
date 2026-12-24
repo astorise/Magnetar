@@ -910,6 +910,50 @@ pub trait ProviderExecutionApi: Send + Sync {
         let _ = (logits, row, excluded, temperature);
         None
     }
+
+    /// The scores of `logits`' row `row` a sampling step can still choose
+    /// from (`keep-sampling-on-device` B10), so that the host finishes the
+    /// step without the whole row: see [`SamplingCandidateRequest`] for which
+    /// ones. The scores are the row's own, untouched.
+    ///
+    /// `None` when this Provider does not select on the Device, when no
+    /// column outside `excluded` and `always` is finite, or when more than
+    /// `limit` columns are within the margin: the caller then downloads the
+    /// row.
+    fn select_sampling_candidates(
+        &self,
+        logits: &TensorResourceId,
+        row: u64,
+        request: &SamplingCandidateRequest,
+    ) -> Option<SamplingCandidates> {
+        let _ = (logits, row, request);
+        None
+    }
+}
+
+/// Which columns [`ProviderExecutionApi::select_sampling_candidates`]
+/// returns: those of finite score, outside `excluded`, that are in `always`
+/// or whose score is at least `maximum - margin`, `maximum` being the highest
+/// finite score outside `excluded` and `always`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SamplingCandidateRequest {
+    pub excluded: Vec<std::ops::Range<u64>>,
+    /// Distinct columns in ascending order, returned whatever their score:
+    /// those the host will change (a penalty) before it ranks them.
+    pub always: Vec<u32>,
+    pub margin: f32,
+    /// The most columns to return besides `always`.
+    pub limit: u32,
+}
+
+/// The answer to a [`SamplingCandidateRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SamplingCandidates {
+    /// `maximum - margin`, as the Provider computed it: every eligible column
+    /// that is not returned scores less.
+    pub cut: f32,
+    /// Each column with its score, in ascending column order.
+    pub scores: Vec<(u32, f32)>,
 }
 
 fn step_capture_unsupported(phase: ProviderExecutionPhase) -> ProviderExecutionError {

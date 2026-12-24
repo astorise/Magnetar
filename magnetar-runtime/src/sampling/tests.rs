@@ -1014,3 +1014,202 @@ fn penalties_apply_in_the_order_repetition_frequency_presence() {
         assert_eq!(candidate.score.to_bits(), expected.to_bits());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Candidates selected on the Device (`keep-sampling-on-device`): when the host
+// accepts them, every field of the result is what the whole row gives.
+// ---------------------------------------------------------------------------
+
+use super::device::candidates_after_cuts;
+use magnetar_provider_api::provider_api::{SamplingCandidateRequest, SamplingCandidates};
+
+/// What `ProviderExecutionApi::select_sampling_candidates` specifies, over
+/// host scores.
+fn provider_candidates(
+    scores: &[f32],
+    request: &SamplingCandidateRequest,
+) -> Option<SamplingCandidates> {
+    let eligible = |column: usize| {
+        scores[column].is_finite()
+            && !request
+                .excluded
+                .iter()
+                .any(|range| range.contains(&(column as u64)))
+    };
+    let always = |column: usize| request.always.binary_search(&(column as u32)).is_ok();
+    let maximum = (0..scores.len())
+        .filter(|column| eligible(*column) && !always(*column))
+        .map(|column| scores[column])
+        .reduce(f32::max)?;
+    let cut = maximum - request.margin;
+    let kept = (0..scores.len())
+        .filter(|column| eligible(*column) && (always(*column) || scores[*column] >= cut))
+        .map(|column| (column as u32, scores[column]))
+        .collect::<Vec<_>>();
+    let counted = kept
+        .iter()
+        .filter(|(column, _)| !always(*column as usize))
+        .count();
+    (counted <= request.limit as usize).then_some(SamplingCandidates { cut, scores: kept })
+}
+
+/// The result of `request` from Device candidates; `None` where the row is
+/// downloaded.
+fn device_outcome(request: &SamplingRequest) -> Option<Result<SamplingResult, SamplingError>> {
+    let Some(LogitsReference::HostScores(scores)) = &request.logits else {
+        panic!("host scores");
+    };
+    let mut without_logits = request.clone();
+    without_logits.logits = Some(LogitsReference::HostScores(Vec::new()));
+    without_logits.vocabulary_size = 0;
+    let plan = device_selection_plan(&without_logits, scores.len())?;
+    let DeviceSelectionPlan::Candidates {
+        sampling,
+        request: asked,
+    } = plan
+    else {
+        return None;
+    };
+    let returned = provider_candidates(scores, &asked)?;
+    let kept = candidates_after_cuts(sampling, &returned)?;
+    Some(device_selection_result(
+        sampling,
+        &DeviceSelection::Candidates(kept),
+    ))
+}
+
+#[test]
+fn device_candidates_give_the_whole_rows_result_bit_for_bit() {
+    let mut rng = Rng(0xd371_ce5e);
+    let (mut drawn, mut greedy, mut penalized) = (0, 0, 0);
+    for round in 0..24_000 {
+        let request = random_request(&mut rng, round);
+        let Some(actual) = device_outcome(&request) else {
+            continue;
+        };
+        let expected = oracle_select_next_token(&request);
+        assert_same_outcome(&actual, &expected, &format!("round {round}"));
+        let mode = actual
+            .expect("an accepted selection has a token")
+            .selection_mode;
+        match mode {
+            SamplingSelectionMode::Stochastic => drawn += 1,
+            _ => greedy += 1,
+        }
+        penalized += usize::from(penalties_enabled(&request.parameters));
+    }
+    assert!(drawn > 1_500, "{drawn} drawn");
+    assert!(greedy > 150, "{greedy} greedy with penalties or cuts");
+    assert!(penalized > 1_500, "{penalized} penalized");
+}
+
+/// Scores as a model gives them: most columns far below the best ones. Every
+/// usual request is settled by a few candidates.
+#[test]
+fn a_peaked_row_is_settled_by_few_device_candidates() {
+    let mut rng = Rng(0x9ea4_ed);
+    let columns = 20_000;
+    let mut settled = 0;
+    for round in 0..200 {
+        let mut scores: Vec<f32> = (0..columns)
+            .map(|_| (2.0 * normal(&mut rng)) as f32)
+            .collect();
+        for _ in 0..60 {
+            let at = (rng.next_u64() % columns as u64) as usize;
+            scores[at] = 16.0 + (normal(&mut rng) * 3.0) as f32;
+        }
+        let mut request = SamplingRequest::host_scores(
+            SamplingRequestId::new(format!("peaked-{round}")).unwrap(),
+            scores.clone(),
+            bit_tokenizer(columns as u32, 0, true),
+        );
+        request.parameters.temperature = pick(&mut rng, &[0.6, 0.7, 0.8]);
+        request.parameters.top_p = pick(&mut rng, &[Some(0.8), Some(0.95)]);
+        request.parameters.top_k = pick(&mut rng, &[None, Some(20)]);
+        request.parameters.repetition_penalty = pick(&mut rng, &[None, Some(1.1)]);
+        request.token_history = (0..300)
+            .map(|_| (rng.next_u64() % columns as u64) as u32)
+            .collect();
+        request.rng_seed = Some(round);
+        let Some(DeviceSelectionPlan::Candidates { request: asked, .. }) =
+            device_selection_plan(&request, columns)
+        else {
+            panic!("a request with cuts is offered to the Provider");
+        };
+        let returned = provider_candidates(&scores, &asked).expect("few candidates");
+        assert!(returned.scores.len() < columns / 10, "round {round}");
+        let actual = device_outcome(&request).expect("the candidates settle the step");
+        assert_same_outcome(
+            &actual,
+            &oracle_select_next_token(&request),
+            &format!("round {round}"),
+        );
+        settled += 1;
+    }
+    assert_eq!(settled, 200);
+}
+
+/// The temperature can make two scores equal: a column left out, just under
+/// the cut, may then tie with the best one returned and come first.
+#[test]
+fn a_score_the_temperature_brings_down_to_the_cut_settles_nothing() {
+    let cut = 1.99_f32;
+    let next = f32::from_bits(cut.to_bits() + 1);
+    let temperature = (0..1000)
+        .map(|step| 1.5 + step as f32 * 0.001)
+        .find(|temperature| next / temperature == cut / temperature)
+        .expect("a division that rounds the two scores to one");
+    let mut request = SamplingRequest::host_scores(
+        SamplingRequestId::new("tie").unwrap(),
+        Vec::new(),
+        bit_tokenizer(16, 0, false),
+    );
+    request.parameters.temperature = temperature;
+    request.parameters.top_k = Some(1);
+    let returned = |score| SamplingCandidates {
+        cut,
+        scores: vec![(5, score)],
+    };
+    assert_eq!(candidates_after_cuts(&request, &returned(next)), None);
+    let kept = candidates_after_cuts(&request, &returned(cut + 1.0)).expect("clear of the cut");
+    assert_eq!(kept.len(), 1);
+    // The same for a greedy step.
+    request.parameters.top_k = None;
+    request.parameters.greedy = true;
+    assert_eq!(candidates_after_cuts(&request, &returned(next)), None);
+}
+
+/// Requests a few candidates cannot settle keep the whole row.
+#[test]
+fn a_rule_over_the_whole_row_is_not_offered_to_the_device() {
+    let base = || {
+        let mut request = SamplingRequest::host_scores(
+            SamplingRequestId::new("whole-row").unwrap(),
+            Vec::new(),
+            fast_path_tokenizer(16),
+        );
+        request.parameters.temperature = 0.8;
+        request.parameters.top_p = Some(0.9);
+        request
+    };
+    assert!(device_selection_plan(&base(), 16).is_some());
+    let refused: [fn(&mut SamplingRequest); 6] = [
+        |request| request.policy.allow_provider_assisted = false,
+        |request| request.parameters.top_p = None,
+        |request| request.allowed_token_mask = Some(vec![true; 16]),
+        |request| request.parameters.allowed_token_ids = Some(vec![5]),
+        |request| request.parameters.temperature = f32::NAN,
+        |request| {
+            request.parameters.greedy = true;
+            request.policy.allow_probability_metadata = true;
+        },
+    ];
+    for (index, change) in refused.into_iter().enumerate() {
+        let mut request = base();
+        change(&mut request);
+        assert!(
+            device_selection_plan(&request, 16).is_none(),
+            "change {index}"
+        );
+    }
+}

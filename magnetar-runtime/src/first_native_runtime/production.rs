@@ -1514,6 +1514,8 @@ pub struct ProductionLoadedModel {
     pub(super) graph_cache: ComponentGraphCache,
     /// Shared with this instance's execution engine.
     pub(super) step_replay: StepReplay,
+    /// The policy of every step this instance samples.
+    pub(super) sampling_policy: SamplingPolicy,
     /// Pooled in-place KV stores of bucketed prefills, shared with the
     /// engine (`replay-bucketed-prefill`).
     pub(super) kv_pool: KvStorePool,
@@ -2047,6 +2049,11 @@ impl ProductionLoadedModel {
             component_digest,
             graph_cache,
             step_replay,
+            sampling_policy: SamplingPolicy {
+                allow_provider_assisted: std::env::var("MAGNETAR_DEVICE_SELECTION").as_deref()
+                    != Ok("0"),
+                ..SamplingPolicy::default()
+            },
             kv_pool,
             expert_ranking,
             expert_ranking_handoff,
@@ -2169,6 +2176,14 @@ impl ProductionLoadedModel {
         self.step_replay.set_enabled(enabled);
     }
 
+    /// Whether the Provider may select a step's token, or the candidates it
+    /// is drawn from, where the logits are (`keep-sampling-on-device`), for
+    /// later requests. On by default, off with `MAGNETAR_DEVICE_SELECTION=0`;
+    /// the tokens are the same either way.
+    pub fn set_device_selection(&mut self, enabled: bool) {
+        self.sampling_policy.allow_provider_assisted = enabled;
+    }
+
     /// Turns decode programs (`compile-decode-programs-at-load`) on or off
     /// for later steps. On by default unless `MAGNETAR_DECODE_PROGRAM=0`; a
     /// request whose steps cannot be a program's runs every step per node.
@@ -2267,7 +2282,7 @@ impl ProductionLoadedModel {
         let generation_result = run_generation_loop_with_execution_plans(
             &mut self.runtime,
             &prepared.generation_request,
-            SamplingPolicy::default(),
+            self.sampling_policy.clone(),
             CacheUsageSummary::default(),
             |_generated_so_far| {
                 max_generation_duration
@@ -2383,7 +2398,7 @@ impl ProductionLoadedModel {
                 crate::inference_api::run_generation_loop_with_execution_plans_streaming_and_logits(
                     &mut self.runtime,
                     &prepared.generation_request,
-                    SamplingPolicy::default(),
+                    self.sampling_policy.clone(),
                     CacheUsageSummary::default(),
                     should_cancel,
                     &mut prepared.observer,
@@ -2395,7 +2410,7 @@ impl ProductionLoadedModel {
             None => run_generation_loop_with_execution_plans_streaming(
                 &mut self.runtime,
                 &prepared.generation_request,
-                SamplingPolicy::default(),
+                self.sampling_policy.clone(),
                 CacheUsageSummary::default(),
                 should_cancel,
                 &mut prepared.observer,
