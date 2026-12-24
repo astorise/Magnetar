@@ -1,8 +1,8 @@
 ## 1. Contract and operators
 
-- [ ] 1.1 Add `build-extend-graph(cached-token-count, sequence-length)` to `model-component-graph@1.21.0` (additive); validate old/new linking; export it from `components/qwen` and `components/llama`; rebuild and repin their fixtures.
+- [x] 1.1 Add `build-extend-graph(cached-token-count, sequence-length)` to `model-component-graph@1.21.0` (additive); validate old/new linking; export it from `components/qwen` and `components/llama`; rebuild and repin their fixtures.
 - [ ] 1.2 Check `attention` with `T` queries over `cached + T` keys (causal aligned to the last key) in Reference CPU, `providers/cpu` and `providers/cuda` against the reference; extend any Provider that lacks it.
-- [ ] 1.3 Report speculation Unsupported for instances whose Component lacks the export.
+- [x] 1.3 Report speculation Unsupported for instances whose Component lacks the export.
 
 ## 2. Verification and n-gram drafts (stage 1)
 
@@ -32,7 +32,31 @@
 - [ ] 5.2 Document the controls, the exactness guarantee, the measured gains per prompt class and the limits (no prefill effect, acceptance-dependent).
 - [x] 5.3 Update the roadmap coverage index (E08 for stages 1-2, F03 and E09 for stage 3) only with qualified evidence. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.27.1). Carried there, not verified in this repository.
 
-## Implementation status (runtime slice, Reference CPU not yet driven)
+## Implementation status (executable extend-graph runtime slice, 2026-12-24)
+
+This current-status section supersedes the historical statements below that say `build-extend-graph` is not detected, invoked or consumed, and that old Components have no export check.
+
+Ticked in this pass: 1.1 and 1.3.
+- 1.1: the contract 1.21 pins/fixtures section below records the additive WIT export, rebuilt Qwen/Llama fixtures and old/new pins. This slice adds Runtime detection through the Engine-inspected executable contract, real Qwen 1.20/1.21 linking and export-detection tests, and validated extend-graph construction/invocation. `generic_registry_links_real_1_20_and_1_21_components_and_rejects_1_22` passed, as did the focused `extend_` tests (4 passed). `build_first_native_graphs_from_named_component_serves_a_real_second_architecture_family` also passed and now asserts the real Llama 1.21.0 executable's extend export.
+- 1.3: a Component without the export returns structured `Unsupported` before KV access; production generation continues target-only with a diagnostic and zero proposer calls. `a_component_without_extend_graph_reports_unsupported_and_generates_target_only` passed. Quantized-KV fallback reports the same diagnostic instead of silently ignoring speculation.
+
+Evidence executed on this slice:
+- `cargo fmt --all -- --check` and the equivalent integration-crate check passed; `cargo clippy -p magnetar-runtime -p magnetar-engine --all-targets -- -D warnings` and integration `cargo clippy --all-targets --no-deps -- -D warnings` passed.
+- `cargo test -p magnetar-runtime --lib extend_ -- --nocapture`: 4 passed, 0 failed. `verify_rejects_execution_reported_kv_row_count_mismatch` passed (1 test), and the real Llama architecture-family test passed (1 test).
+- Focused real-Component/production tests: 15 passed, covering real 1.20/1.21 linking, correct/wrong drafts, greedy identity for k = 1/2/4, scripted all-accepted/all-rejected steps, verify protocol, cancellation, bf16/q8 diagnostics and seven controller tests.
+- `cargo check -p magnetar-runtime --lib --no-default-features && cargo check -p magnetar-runtime --lib --target wasm32-unknown-unknown --all-features`: both passed.
+- `cargo test --manifest-path integration-tests/cuda-first-native/Cargo.toml real_qwen_extend_over_history_matches_the_full_sequence_reference_on_cpu_providers -- --nocapture`: 1 passed, 0 failed on the final rebased diff. Every extend logit row from both Runtime Reference CPU and external `providers/cpu` matched the full-sequence Reference CPU oracle within the declared 1e-2 tolerance, and every layer's in-place KV row count advanced from 3 to 6.
+- Graphs and prepared plans are cached by `sequence-length`; absolute position is supplied at execution. A length-cache miss builds an adjacent position and refuses nodes/edges that depend on `cached-token-count`. Plan reuse revalidates bindings and live guards on every pass.
+
+Not ticked, with reasons:
+- 1.2: Reference CPU and external `providers/cpu` now pass the full-sequence comparison above. The CUDA leg has not run on real hardware; the local CUDA test skipped and is not evidence. The GPU workflow now sets `MAGNETAR_REQUIRE_CUDA=1`, so that leg fails instead of silently skipping when no Device is available. Tick only after the CUDA runner executes and passes it.
+- 2.1: the production verify step now uses the executable extend graph over the pending token plus drafts, with greedy acceptance, target correction and accepted-rows-only KV commit; the focused Reference CPU tests pass. It remains open until the provider qualification required by 1.2, including CUDA, is complete.
+- 2.4: adaptive length and per-request fallback were already on the production path; capture and replay of verify steps remains open.
+- 2.5: the real-checkpoint CUDA identity leg and campaign evidence in 2.6 remain open. No GPU or performance result is claimed here.
+
+Known fail-closed limits recorded in design.md: Provider qualification is not yet an admission flag, so an unqualified Provider fails the request instead of falling back after pending writes; draft length is not yet clamped to remaining context positions; and adjacent-position qualification refuses `cached == 0 && length == max_positions` because no distinct valid adjacent graph exists. Execution-reported KV layers must match the committed layer set and their rows must equal `start + length`; neither is overwritten. `verify_rejects_execution_reported_kv_row_count_mismatch` covers nominal, divergent, copy-based, empty and omitted-layer state.
+
+## Historical implementation status (runtime slice, Reference CPU not yet driven)
 
 Ticked: 2.2 (n-gram source, earlier change). Changed without ticking: `GenerationUsage.speculation` is populated from `SpeculativeSession` stats via `SpeculativeOutput::usage` (2.3 part); the env disable mirror `MAGNETAR_DISABLE_SPECULATION` is applied in `SpeculativeSession::new`. The commit rule was reviewed: the spec and design now both state that the pending token and accepted drafts are committed by a step, and the correction becomes the next pending token (measured: the rule does not change verify passes per token).
 

@@ -2317,6 +2317,19 @@ impl ComponentManager {
             .map(|instance| instance.engine_instance().engine_key())
     }
 
+    /// The executable contract inspected when `definition_id` was prepared.
+    /// This comes from the Component Engine, not from the artifact manifest:
+    /// callers detecting an optional root export must not mistake an import
+    /// version or a manifest declaration for proof that the export exists.
+    pub fn prepared_contract(
+        &self,
+        definition_id: ComponentDefinitionId,
+    ) -> Option<&ComponentContract> {
+        self.prepared
+            .get(&definition_id)
+            .map(PreparedComponent::contract)
+    }
+
     pub fn link_plan(&self, name: &str) -> Result<ComponentLinkPlan, ComponentError> {
         let definition = self
             .definitions
