@@ -136,6 +136,49 @@ fn q4_0_is_the_gguf_block_and_reads_back_within_one_step() {
 }
 
 #[test]
+fn q8_0_rounds_a_code_tie_half_away_from_zero() {
+    // amax 127 stores d = 1 exactly, so each code is the value itself and
+    // 0.5, -0.5 and 2.5 land exactly on a half.
+    let mut block = [0.0f32; 32];
+    block[0] = 127.0;
+    block[1] = 0.5;
+    block[2] = -0.5;
+    block[3] = 2.5;
+    let mut bytes = Vec::new();
+    encode_q8_0_block(&block, &mut bytes);
+    assert_eq!(bytes[..2], [0x00, 0x3C], "d is binary16 1.0");
+    let codes: Vec<i8> = bytes[2..].iter().map(|byte| *byte as i8).collect();
+    assert_eq!(codes[0], 127);
+    assert_eq!(codes[1], 1, "0.5 rounds to 1, away from zero");
+    assert_eq!(codes[2], -1, "-0.5 rounds to -1, away from zero");
+    assert_eq!(codes[3], 3, "2.5 rounds to 3, away from zero");
+}
+
+#[test]
+fn q4_0_rounds_a_code_tie_half_away_from_zero() {
+    // The largest magnitude -8 stores d = 1, so each code is round(v + 8):
+    // 0.5 is the tie 8.5 (code 9, not 8) and 2.5 the tie 10.5 (code 11).
+    let mut block = [0.0f32; 32];
+    block[0] = -8.0;
+    block[1] = 0.5;
+    block[2] = 2.5;
+    let mut bytes = Vec::new();
+    encode_q4_0_block(&block, &mut bytes);
+    assert_eq!(bytes[..2], [0x00, 0x3C], "d is binary16 1.0");
+    assert_eq!(bytes[2] & 0x0F, 0, "-8 is code 0");
+    assert_eq!(
+        bytes[2 + 1] & 0x0F,
+        9,
+        "0.5 rounds to code 9, away from zero"
+    );
+    assert_eq!(
+        bytes[2 + 2] & 0x0F,
+        11,
+        "2.5 rounds to code 11, away from zero"
+    );
+}
+
+#[test]
 fn q2_0_reads_back_within_half_the_block_maximum() {
     let row = sample_row(32 * 64, 17);
     let bytes = encode_kv_row(&row, KvStorePrecision::Q2_0).unwrap();
