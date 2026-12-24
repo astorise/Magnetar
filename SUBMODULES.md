@@ -140,11 +140,13 @@ path, and runs formatting, Clippy, `cargo test --locked` and
   the script injects the fresh artifact's digest into its
   `__COMPONENT_DIGEST__` placeholder and the Runtime still validates the
   rendered manifest against the executable. The nightly's fresh-build
-  overrides use the same `render-manifest` subcommand. It can also be
-  dispatched here with a Component repository and a branch, to qualify a
-  branch before the repository calls it. The Components it knows today are
-  `llama` and `smollm`;
-  adding one is a `case` in `tools/qualify_component.sh`.
+  overrides use the same `render-manifest` subcommand. While a Component has
+  no template, the nightly prints a `::warning::` naming it and the legacy
+  fixture-digest replacement applies to its fresh artifact; no Component has
+  a template yet, so this is not an error. It can also be dispatched here
+  with a Component repository and a branch, to qualify a branch before the
+  repository calls it. The Components it knows today are `llama` and
+  `smollm`; adding one is a `case` in `tools/qualify_component.sh`.
 - **Kernel timings of a Provider.** The numbers a Provider alone can give
   (the Device time of each kernel, against the bytes it reads) are measured in
   its own repository: `providers/cuda`'s `kernel-timings.yml` dispatches

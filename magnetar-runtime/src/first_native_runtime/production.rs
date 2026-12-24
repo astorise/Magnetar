@@ -2171,6 +2171,13 @@ impl ProductionLoadedModel {
         self.step_replay.set_program_enabled(enabled);
     }
 
+    /// The form every weight was stored in: kept packed, or dequantized to
+    /// `f32` and why (`execute-direct-quantized-weights`).
+    pub fn weight_storage(&self) -> Option<&crate::weight_storage::WeightStorageReport> {
+        let instance = self.runtime.model_instance(&self.instance).ok()?;
+        Some(instance.weight_storage())
+    }
+
     /// What the decode programs did since this model was loaded.
     pub fn decode_program_stats(&self) -> super::engine::DecodeProgramStats {
         self.step_replay.program_stats()

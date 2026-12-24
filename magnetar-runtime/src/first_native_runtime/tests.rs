@@ -410,6 +410,8 @@ pub(super) struct FailableProviderExecutionApi {
     pub(super) inner: ReferenceCpuExecutor,
     pub(super) fail_write: AtomicBool,
     pub(super) fail_release: AtomicBool,
+    /// Whether it stores packed weights and expert tables, or declines them.
+    pub(super) stores_packed: AtomicBool,
 }
 
 impl FailableProviderExecutionApi {
@@ -418,6 +420,7 @@ impl FailableProviderExecutionApi {
             inner: ReferenceCpuExecutor::new(),
             fail_write: AtomicBool::new(false),
             fail_release: AtomicBool::new(false),
+            stores_packed: AtomicBool::new(false),
         }
     }
     pub(super) fn simulated_error(&self, phase: ProviderExecutionPhase) -> ProviderExecutionError {
@@ -480,6 +483,27 @@ impl ProviderExecutionApi for FailableProviderExecutionApi {
         }
         self.inner.write_tensor(id, tensor);
         Ok(())
+    }
+    fn write_packed_weight_tensor(
+        &self,
+        id: TensorResourceId,
+        weight: crate::packed_weight::PackedWeight,
+    ) -> Result<crate::packed_weight::PackedWeightWrite, ProviderExecutionError> {
+        if !self.stores_packed.load(Ordering::SeqCst) {
+            return Ok(crate::packed_weight::PackedWeightWrite::Declined);
+        }
+        self.inner.write_tensor(id, weight.dequantize());
+        Ok(crate::packed_weight::PackedWeightWrite::Stored)
+    }
+    fn reads_expert_tables(&self) -> bool {
+        self.stores_packed.load(Ordering::SeqCst)
+    }
+    fn write_expert_table(
+        &self,
+        _id: TensorResourceId,
+        _table: magnetar_provider_api::ExpertTable,
+    ) -> Result<magnetar_provider_api::ExpertTableWrite, ProviderExecutionError> {
+        Ok(magnetar_provider_api::ExpertTableWrite::Stored)
     }
     fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
         self.inner.read_tensor(id)

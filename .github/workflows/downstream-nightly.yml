@@ -77,6 +77,8 @@ jobs:
               "$RUNNER_TEMP/smollm2.component.wasm" \
               components/smollm/magnetar-component.qualification.yaml \
               "$RUNNER_TEMP/smollm2.component.wasm.magnetar-component.yaml"
+          else
+            echo "::warning::Component smollm has no magnetar-component.qualification.yaml: the legacy fixture-digest replacement applies to its fresh artifact"
           fi
       - name: Run the freshly built SmolLM component in the Magnetar engine
         env:
@@ -113,6 +115,8 @@ jobs:
                 "$RUNNER_TEMP/$component.component.wasm" \
                 "$template" \
                 "$RUNNER_TEMP/$component.component.wasm.magnetar-component.yaml"
+            else
+              echo "::warning::Component $component has no magnetar-component.qualification.yaml: the legacy fixture-digest replacement applies to its fresh artifact"
             fi
           done
       - name: Compare freshly built decoder components with reference fixtures
@@ -135,6 +139,8 @@ jobs:
               "$RUNNER_TEMP/gemma.component.wasm" \
               components/gemma/magnetar-component.qualification.yaml \
               "$RUNNER_TEMP/gemma.component.wasm.magnetar-component.yaml"
+          else
+            echo "::warning::Component gemma has no magnetar-component.qualification.yaml: the legacy fixture-digest replacement applies to its fresh artifact"
           fi
       - name: Check the freshly built Gemma component and reference logits
         env:
@@ -163,6 +169,8 @@ jobs:
               "$RUNNER_TEMP/mistral.component.wasm" \
               components/mistral/magnetar-component.qualification.yaml \
               "$RUNNER_TEMP/mistral.component.wasm.magnetar-component.yaml"
+          else
+            echo "::warning::Component mistral has no magnetar-component.qualification.yaml: the legacy fixture-digest replacement applies to its fresh artifact"
           fi
       - name: Compare Mistral prefill and decode with independent logits
         env:
@@ -180,6 +188,8 @@ jobs:
               "$RUNNER_TEMP/olmo.component.wasm" \
               components/olmo/magnetar-component.qualification.yaml \
               "$RUNNER_TEMP/olmo.component.wasm.magnetar-component.yaml"
+          else
+            echo "::warning::Component olmo has no magnetar-component.qualification.yaml: the legacy fixture-digest replacement applies to its fresh artifact"
           fi
       - name: Compare OLMo 3 prefill and decode with independent logits
         env:

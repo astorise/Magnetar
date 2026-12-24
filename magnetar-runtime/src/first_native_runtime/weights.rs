@@ -1,6 +1,7 @@
 //! Weight binding and transactional weight materialization for a Model Instance.
 
 use super::*;
+use crate::weight_storage::{DequantizedReason, WeightStorage, WeightStorageForm};
 use crate::{ProductionPayloadRange, RowTable, RowTableDType, RowTableHandle};
 
 /// Rejects a weight payload whose bytes do not match the known-correct
@@ -426,7 +427,10 @@ fn stage_expert_table(
         instance,
         artifact_owner,
         &tensor.name,
-        EXPERT_TABLE_ACCOUNTED_BYTES,
+        WeightStorage {
+            form: WeightStorageForm::ExpertTable(format),
+            bytes: EXPERT_TABLE_ACCOUNTED_BYTES,
+        },
         |executor, resource_id| {
             executor
                 .write_expert_table(resource_id, table)
@@ -515,12 +519,16 @@ pub(super) struct WeightMaterializationTransaction {
     /// (`support-qwen38-flash-next`, design D8); published by `commit`,
     /// dropped by `abort`.
     pub(super) row_tables: Vec<(String, RowTableHandle)>,
+    /// The weights the Provider declined packed in this attempt: `stage_weight`
+    /// then gets their `f32` values.
+    pub(super) declined_packed: BTreeSet<String>,
 }
 
 pub(super) struct StagedWeight {
     pub(super) name: String,
     pub(super) resource_id: TensorResourceId,
     pub(super) allocation: MemoryAllocationId,
+    pub(super) storage: WeightStorage,
 }
 
 impl WeightMaterializationTransaction {
@@ -549,6 +557,7 @@ impl WeightMaterializationTransaction {
             executor,
             staged: Vec::new(),
             row_tables: Vec::new(),
+            declined_packed: BTreeSet::new(),
         })
     }
 
@@ -635,10 +644,8 @@ impl WeightMaterializationTransaction {
         // re-checking here would be structurally wrong, not merely
         // redundant. That original-bytes check already happened inside
         // `host_tensors_from_artifact_bytes` (Decision 8).
-        let storage_dtype_is_f32 = matches!(
-            declared_storage_dtype.map(|(_, dtype)| dtype),
-            None | Some(ModelDType::F32)
-        );
+        let declared_dtype = declared_storage_dtype.map(|(_, dtype)| dtype);
+        let storage_dtype_is_f32 = matches!(declared_dtype, None | Some(ModelDType::F32));
         if storage_dtype_is_f32
             && let Some(expected_digest) = runtime
                 .model_instance(instance)
@@ -655,13 +662,27 @@ impl WeightMaterializationTransaction {
                 ),
             });
         }
-        let byte_size = tensor.data.len() as u64 * std::mem::size_of::<f32>() as u64;
+        let form = match declared_dtype.and_then(crate::model_loading::block_format) {
+            Some(from) => WeightStorageForm::Dequantized {
+                from,
+                reason: if self.declined_packed.contains(name) {
+                    DequantizedReason::DeclinedByProvider
+                } else {
+                    DequantizedReason::NotOffered
+                },
+            },
+            None => WeightStorageForm::FullPrecision,
+        };
+        let storage = WeightStorage {
+            form,
+            bytes: tensor.data.len() as u64 * std::mem::size_of::<f32>() as u64,
+        };
         self.admit_and_write(
             runtime,
             instance,
             artifact_owner,
             name,
-            byte_size,
+            storage,
             |executor, resource_id| {
                 executor
                     .write_weight_tensor(resource_id, tensor.clone())
@@ -703,22 +724,29 @@ impl WeightMaterializationTransaction {
                 ),
             });
         }
-        let byte_size = weight.bytes().len() as u64;
-        self.admit_and_write(
+        let storage = WeightStorage {
+            form: WeightStorageForm::Packed(weight.format()),
+            bytes: weight.bytes().len() as u64,
+        };
+        let stored = self.admit_and_write(
             runtime,
             instance,
             artifact_owner,
             name,
-            byte_size,
+            storage,
             |executor, resource_id| {
                 executor
                     .write_packed_weight_tensor(resource_id, weight)
                     .map(|written| written == crate::packed_weight::PackedWeightWrite::Stored)
             },
-        )
+        )?;
+        if !stored {
+            self.declined_packed.insert(name.to_string());
+        }
+        Ok(stored)
     }
 
-    /// Admits `byte_size` bytes for `name` through the Memory Manager, runs
+    /// Admits `storage`'s bytes for `name` through the Memory Manager, runs
     /// `write` against the Provider, then registers the resource's
     /// residency -- in that order, each step's error surfacing immediately.
     /// `write` answers whether the Provider stored the resource; `false`
@@ -730,7 +758,7 @@ impl WeightMaterializationTransaction {
         instance: &ModelInstanceId,
         artifact_owner: &str,
         name: &str,
-        byte_size: u64,
+        storage: WeightStorage,
         write: impl FnOnce(
             &dyn ProviderExecutionApi,
             TensorResourceId,
@@ -744,7 +772,7 @@ impl WeightMaterializationTransaction {
             .memory_mut()
             .allocate(MemoryAllocationRequest::new(
                 MemoryAllocationClass::ModelArtifact,
-                byte_size,
+                storage.bytes,
                 MemoryPlacement::ProviderOwnedOpaque(self.provider_binding.clone()),
                 MemoryAllocationOwner::InferenceArtifact(artifact_owner.into()),
             ))
@@ -800,6 +828,7 @@ impl WeightMaterializationTransaction {
             name: name.to_string(),
             resource_id,
             allocation: allocation.id,
+            storage,
         });
         Ok(true)
     }
@@ -870,6 +899,17 @@ impl WeightMaterializationTransaction {
                     .resource_bindings
                     .row_tables
                     .insert(name.clone(), table.clone());
+                model_instance
+                    .definition
+                    .resource_bindings
+                    .weight_storage
+                    .record(
+                        name.clone(),
+                        WeightStorage {
+                            form: WeightStorageForm::RowTable,
+                            bytes: 0,
+                        },
+                    );
             }
             for staged in &self.staged {
                 model_instance
@@ -877,6 +917,11 @@ impl WeightMaterializationTransaction {
                     .resource_bindings
                     .weights
                     .insert(staged.name.clone(), staged.resource_id.clone());
+                model_instance
+                    .definition
+                    .resource_bindings
+                    .weight_storage
+                    .record(staged.name.clone(), staged.storage);
                 model_instance
                     .definition
                     .resource_bindings

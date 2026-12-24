@@ -1363,34 +1363,41 @@ pub fn read_tensor_payload(
     })
 }
 
+/// The block format of a quantized storage dtype, `None` for the others.
+pub(crate) fn block_format(dtype: ModelDType) -> Option<crate::packed_weight::PackedWeightFormat> {
+    use crate::packed_weight::PackedWeightFormat;
+    Some(match dtype {
+        ModelDType::Q8 => PackedWeightFormat::Q8_0,
+        ModelDType::Q4 => PackedWeightFormat::Q4_0,
+        ModelDType::Q4K => PackedWeightFormat::Q4K,
+        ModelDType::Q5K => PackedWeightFormat::Q5K,
+        ModelDType::Q6K => PackedWeightFormat::Q6K,
+        ModelDType::Q2K => PackedWeightFormat::Q2K,
+        ModelDType::Q3K => PackedWeightFormat::Q3K,
+        ModelDType::Iq4Nl => PackedWeightFormat::Iq4Nl,
+        ModelDType::Iq4Xs => PackedWeightFormat::Iq4Xs,
+        ModelDType::Iq2Xxs => PackedWeightFormat::Iq2Xxs,
+        ModelDType::Iq2Xs => PackedWeightFormat::Iq2Xs,
+        ModelDType::Iq2S => PackedWeightFormat::Iq2S,
+        ModelDType::Iq3Xxs => PackedWeightFormat::Iq3Xxs,
+        ModelDType::Iq3S => PackedWeightFormat::Iq3S,
+        ModelDType::Iq1M => PackedWeightFormat::Iq1M,
+        ModelDType::Q2 => PackedWeightFormat::Q2_0,
+        _ => return None,
+    })
+}
+
 /// The packed format `tensor` keeps when offered packed, `None` when it is
-/// only ever dequantized: its storage dtype has no packed form (any dtype
-/// the match below does not map, including the unquantized bool, integer
-/// and float dtypes), it is not a 2D matrix, or its stored rows are not whole
+/// only ever dequantized: its storage dtype has no packed form
+/// (`block_format`), it is not a 2D matrix, or its stored rows are not whole
 /// blocks. Transposed projections and untransposed tables (such as embedding
 /// tables, read row by row) alike keep the packed form when the stored rows
 /// are whole blocks.
 pub fn packed_weight_format(
     tensor: &ModelTensorMetadata,
 ) -> Result<Option<crate::packed_weight::PackedWeightFormat>, ModelLoadingError> {
-    let format = match tensor.storage_dtype {
-        ModelDType::Q8 => crate::packed_weight::PackedWeightFormat::Q8_0,
-        ModelDType::Q4 => crate::packed_weight::PackedWeightFormat::Q4_0,
-        ModelDType::Q4K => crate::packed_weight::PackedWeightFormat::Q4K,
-        ModelDType::Q5K => crate::packed_weight::PackedWeightFormat::Q5K,
-        ModelDType::Q6K => crate::packed_weight::PackedWeightFormat::Q6K,
-        ModelDType::Q2K => crate::packed_weight::PackedWeightFormat::Q2K,
-        ModelDType::Q3K => crate::packed_weight::PackedWeightFormat::Q3K,
-        ModelDType::Iq4Nl => crate::packed_weight::PackedWeightFormat::Iq4Nl,
-        ModelDType::Iq4Xs => crate::packed_weight::PackedWeightFormat::Iq4Xs,
-        ModelDType::Iq2Xxs => crate::packed_weight::PackedWeightFormat::Iq2Xxs,
-        ModelDType::Iq2Xs => crate::packed_weight::PackedWeightFormat::Iq2Xs,
-        ModelDType::Iq2S => crate::packed_weight::PackedWeightFormat::Iq2S,
-        ModelDType::Iq3Xxs => crate::packed_weight::PackedWeightFormat::Iq3Xxs,
-        ModelDType::Iq3S => crate::packed_weight::PackedWeightFormat::Iq3S,
-        ModelDType::Iq1M => crate::packed_weight::PackedWeightFormat::Iq1M,
-        ModelDType::Q2 => crate::packed_weight::PackedWeightFormat::Q2_0,
-        _ => return Ok(None),
+    let Some(format) = block_format(tensor.storage_dtype) else {
+        return Ok(None);
     };
     let [rows, cols] = tensor.shape.as_slice() else {
         return Ok(None);
