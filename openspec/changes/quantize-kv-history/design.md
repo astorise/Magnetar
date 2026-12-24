@@ -133,7 +133,7 @@ Run 51453753006, green, one RTX 3060, Qwen2.5 0.5B `Q8_0`, the CUDA Provider of 
 
 ## Evidence: Kernels for bf16 K beside q8_0 V
 
-Run 51541869853, green, one RTX 3060, the CUDA Provider of astorise/Magnetar-provider-CUDA#111 (`49323f84`), 64 tokens after one prompt a length. Milliseconds per token:
+Run 51541869853, green, one RTX 3060, the CUDA Provider of astorise/Magnetar-provider-CUDA#111 (`49323f84`), 64 tokens after one prompt a length. The pin is that change's merge, `331a122e`: since the measured commit its `kernels.cu` has not changed, and `decode_attention_kernel` picks the same Kernel for each of the pairs measured. Milliseconds per token:
 
 | Checkpoint | Prompt | f32 | bf16 | q8_0 | bf16 / q8_0 |
 |---|---|---|---|---|---|
@@ -142,9 +142,9 @@ Run 51541869853, green, one RTX 3060, the CUDA Provider of astorise/Magnetar-pro
 | Mistral 7B `Q4_K_M` | 4,096 | 22.58 | 20.78 | 20.41 | 20.27 |
 | | 16,384 | 37.49 | 30.78 | 29.17 | 29.40 |
 
-- **The pair no longer costs speed.** At 16,384 tokens it decodes within 1 % of `bf16` in both on Qwen2.5 0.5B, where it took 45 % longer, and 4 % faster on Mistral 7B, for 1.3 times fewer bytes.
+- **The pair no longer costs speed.** At 16,384 tokens it decodes within 1 % of `bf16` in both on Qwen2.5 0.5B, where it took 45 % longer, and in 4.5 % less time on Mistral 7B, for 1.3 times fewer bytes.
 - **Its quality is the one measured above**: these Kernels give, bit for bit, what the f32 ones give on the same stored values. On Mistral 7B the pair's quality has not been measured.
-- **Its prefill still goes through f32**, a layer at a time, and takes as long as f32's: 6.62 s against 5.86 s for `bf16` at 16,384 tokens on Qwen2.5 0.5B, 101.6 against 95.3 s on Mistral 7B.
+- **Its prefill still goes through f32** (`attention_valued` expands the history of the layer it computes) and takes as long as f32's: 6.62 s against 5.86 s for `bf16` at 16,384 tokens on Qwen2.5 0.5B, 101.6 against 95.3 s on Mistral 7B.
 
 ## Migration Plan
 
