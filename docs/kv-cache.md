@@ -146,7 +146,7 @@ does ([`owner-decisions.md`](owner-decisions.md), A3).
 | Mistral 7B `Q4_K_M` | `bf16` / `bf16` | 2.0x | -0.04 / +0.15 / -0.01 % (*) | yes |
 | | `q8_0` / `q8_0` | 3.8x | -0.01 / -0.04 % (*) / not measured | yes, up to 4,096 tokens |
 | | `bf16` / `q8_0` | 2.6x | +0.01 / -0.02 % / not measured | yes, up to 4,096 tokens |
-| | `bf16` / `q4_0` | 3.1x | -0.07 / -0.10 % / not measured | yes, up to 4,096 tokens |
+| | `bf16` / `q4_0` | 3.1x | -0.07 / -0.10 / +0.22 % | yes |
 | Qwen2.5 0.5B `Q8_0` | `bf16` / `bf16` | 2.0x | -0.02 / -0.16 / +0.55 % | yes |
 | | `bf16` / `q8_0` | 2.6x | -0.04 / +0.03 / -0.43 % | yes |
 | | `bf16` / `q4_0` | 3.1x | +0.59 / +1.14 / +0.44 % | yes |

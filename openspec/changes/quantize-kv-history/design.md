@@ -162,12 +162,13 @@ Run 51541869853, green, one RTX 3060, the CUDA Provider of astorise/Magnetar-pro
 
 ## Evidence: bf16 K beside q4_0 V, and Qwen2.5 on its own tokens
 
-Two runs on one RTX 3060, with a CUDA Provider that reads a `q4_0` V in place beside a `bf16` K (`013e4d27`; its KV Kernels compile to the same code as those of `19ecf2cd`, the merge of astorise/Magnetar-provider-CUDA#124):
+Three runs on one RTX 3060. The first two use a CUDA Provider that reads a `q4_0` V in place beside a `bf16` K (`013e4d27`; its KV Kernels compile to the same code as those of `19ecf2cd`, the merge of astorise/Magnetar-provider-CUDA#124), the third `19ecf2cd` itself:
 
 - Run 51600952404, green, Qwen2.5 0.5B `Q8_0`. The loader of that run splits text as the checkpoint asks (astorise/Magnetar-loader-GGUF#40). These numbers replace the earlier ones of this checkpoint, whose texts were cut wrong.
-- Run 51656629202, Mistral 7B `Q4_K_M`. It ended in error on its last case, the second text of 16,384 tokens: no Device memory was left at layer 31. The first text had passed, but its results are written with the second's. Everything below was measured before that.
+- Run 51656629202, Mistral 7B `Q4_K_M`. It ended in error on its last case, the second text of 16,384 tokens: no Device memory was left at layer 31. The first text had passed, but its results are written with the second's. Everything below but its last case was measured before that.
+- Run 51674657269, green, that last case with f32 and `bf16` K beside `q4_0` V alone.
 
-Both use `magnetar-quality-corpus` v1, and score the 128 tokens that follow each text.
+All use `magnetar-quality-corpus` v1, and score the 128 tokens that follow each text.
 
 | Checkpoint | K / V | Bytes a token | Perplexity change, 48 texts of 512 tokens | 8 of 4,096 | 2 of 16,384 | Texts of 512 tokens with f32's 128 greedy tokens | Mean abs logit error, 512 tokens |
 |---|---|---|---|---|---|---|---|
@@ -176,7 +177,7 @@ Both use `magnetar-quality-corpus` v1, and score the 128 tokens that follow each
 | | bf16 / q8_0 | 9,408 | -0.04 % | +0.03 % | -0.43 % | 31 | 0.063 |
 | | bf16 / q4_0 | 7,872 | +0.59 % | +1.14 % | +0.44 % | 8 | 0.164 |
 | Mistral 7B | bf16 / q8_0 | 100,352 | +0.01 % | -0.02 % | not measured | 33 | 0.025 |
-| | bf16 / q4_0 | 83,968 | -0.07 % | -0.10 % | not measured | 15 | 0.073 |
+| | bf16 / q4_0 | 83,968 | -0.07 % | -0.10 % | +0.22 % | 15 | 0.073 |
 
 Milliseconds per token, 64 tokens after one prompt a length:
 
@@ -188,11 +189,12 @@ Milliseconds per token, 64 tokens after one prompt a length:
 | | 16,384 | 37.45 | not run | not run | 29.51 | 29.10 |
 
 - **`bf16` K with `q4_0` V is an option on both checkpoints**, within A3's 2 % at every length measured, for 3.12 times fewer bytes than f32. No precision is a default: each changes the greedy tokens of some texts.
+- **On Mistral 7B's two texts of 16,384 tokens** (run 51674657269), one keeps f32's 128 greedy tokens and the other leaves them at the 58th; the mean absolute logit error is 0.064. Over those tokens a step takes 29.50 ms against 37.67 for f32, 22 % less.
 - **It is no faster than `bf16` K with `q8_0` V**, within 3 % either way. What it buys is memory: 1.2 times fewer bytes.
 - **On Qwen2.5 0.5B the bits still matter more in K than in V.** `bf16` K with a 4-bit V costs less perplexity than `q8_0` in both, which exceeds the 2 % at 4,096 tokens and stays no option.
 - **On its own tokens, Qwen2.5 0.5B gives the same verdicts as before**: `bf16`, and `bf16` K with `q8_0` V, are options; `q8_0` in both is not.
 - **Its prefill goes through f32**, like `q8_0`'s, and takes as long as f32's: 6.6 s at 16,384 tokens on Qwen2.5 0.5B, 101.6 s on Mistral 7B.
-- **The memory error is the one of run 51425932391**: the same case, in a run of three precisions too. With f32 and `bf16` alone it had passed. The log does not name the precision that failed. The Device's allocation pool then had 10.5 GiB in use, where the weights and the largest history, f32's, take about 8.1, and no KV store was kept between runs (`MAGNETAR_KV_POOL_BYTES=0`). What holds the rest is not established.
+- **The memory error is the one of run 51425932391**: the same case, in a run of three precisions too. With f32 and `bf16` alone it had passed. The case passed again with f32 and `bf16` K beside `q4_0` V alone (run 51674657269). The log does not name the precision that failed. The Device's allocation pool then had 10.5 GiB in use, where the weights and the largest history, f32's, take about 8.1, and no KV store was kept between runs (`MAGNETAR_KV_POOL_BYTES=0`). What holds the rest is not established.
 
 ## Migration Plan
 
