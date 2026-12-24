@@ -4,7 +4,7 @@ artifact:
   kind: component
   digest:
     algorithm: sha256
-    value: "sha256:9504b5e4ba7caf491432a6df0459c1d12ac80aeff1938861ee0f038760c33616"
+    value: "sha256:c5001a3f619849ef88e6d5ba2ffc63521a6bd48ce6a95b7abc37b1f13cee2b6b"
 component:
   name: "magnetar.qwen.real"
   version: "0.6.0"
@@ -31,13 +31,13 @@ wit:
   imports:
     - package: "magnetar:model-component-graph"
       interface: "graph-builder"
-      version: "1.20.0"
+      version: "1.21.0"
     - package: "magnetar:model-component-graph"
       interface: "model-config"
-      version: "1.20.0"
+      version: "1.21.0"
     - package: "magnetar:model-component-graph"
       interface: "expert-popularity"
-      version: "1.20.0"
+      version: "1.21.0"
   exports: []
 capabilities:
   requires: []

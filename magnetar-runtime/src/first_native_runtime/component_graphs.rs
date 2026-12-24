@@ -53,12 +53,14 @@ pub(super) fn qwen_real_component_runtime()
     // `linear-attention`, `decoder-variants` and recurrent resources;
     // `1.14.0`: Qwen4-Exp's residual streams, token selection and linear
     // gate.
-    // `1.20.0` (`serve-expert-popularity-from-components`): the checked-in
-    // Component is built against the 1.20.0 contract, so it imports
-    // `graph-builder` and `model-config` at that version and the types-only
-    // `expert-popularity`, which has no function to serve and is only
-    // declared provided.
-    for version in ["1.14.0", "1.20.0"] {
+    // `1.20.0` (`serve-expert-popularity-from-components`) added the
+    // types-only `expert-popularity` import. `1.21.0`
+    // (`verify-speculative-and-mtp-generation`) added the optional
+    // `build-extend-graph` export: the checked-in Component is built against
+    // 1.21.0, so it imports `graph-builder`, `model-config` and
+    // `expert-popularity` at that version. The Runtime authorizes those
+    // imports but does not consume `build-extend-graph` yet.
+    for version in ["1.14.0", "1.20.0", "1.21.0"] {
         manager.provide_capability(
             WitInterface::new("magnetar:model-component-graph/graph-builder", version),
             capability.clone() as Arc<dyn HostCapability>,
@@ -68,10 +70,12 @@ pub(super) fn qwen_real_component_runtime()
             model_config_capability.clone() as Arc<dyn HostCapability>,
         );
     }
-    manager.provide_interface(WitInterface::new(
-        "magnetar:model-component-graph/expert-popularity",
-        "1.20.0",
-    ));
+    for version in ["1.20.0", "1.21.0"] {
+        manager.provide_interface(WitInterface::new(
+            "magnetar:model-component-graph/expert-popularity",
+            version,
+        ));
+    }
     let definition = manager
         .prepare_pushed_package(qwen_real_component_package()?)
         .map_err(|error| E2eConformanceError::ModelComponentFailed {
@@ -109,6 +113,24 @@ pub(super) const QWEN_REAL_COMPONENT_BYTES: &[u8] =
 ))]
 pub(super) const QWEN_REAL_COMPONENT_MANIFEST_BYTES: &[u8] =
     include_bytes!("../../fixtures/components/qwen-real.component.wasm.magnetar-component.yaml");
+
+/// The previous real Qwen build, retained so contract-1.20 history-prefill
+/// tests keep exercising 1.20 rather than silently moving to the 1.21 fixture.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine",
+    test
+))]
+pub(super) const QWEN_1_20_COMPONENT_BYTES: &[u8] =
+    include_bytes!("../../fixtures/components/qwen-1.20.0.component.wasm");
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine",
+    test
+))]
+pub(super) const QWEN_1_20_COMPONENT_MANIFEST_BYTES: &[u8] =
+    include_bytes!("../../fixtures/components/qwen-1.20.0.component.wasm.magnetar-component.yaml");
 
 #[cfg(all(
     not(target_arch = "wasm32"),
