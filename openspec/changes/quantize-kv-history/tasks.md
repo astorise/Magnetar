@@ -33,7 +33,7 @@
 
 Evidence for 1.1, 1.3 and 1.4 (recorded 2026-12-23, astorise/Magnetar#503 point 8). Each behaviour below was broken in turn; the test named fails when it is.
 
-- 1.1, the setting: `the_environment_names_the_precision_of_both_roles_or_of_each`, `a_misspelt_kv_precision_is_refused_and_recorded` and `a_models_pool_reads_the_environment`. No test read `MAGNETAR_KV_PRECISION`, `_K` or `_V` before these three.
+- 1.1, the setting: `the_environment_names_the_precision_of_both_roles_or_of_each`, `a_misspelt_kv_precision_is_refused_and_recorded` and `a_models_pool_reads_the_environment`. No test read `MAGNETAR_KV_PRECISION`, `_K` or `_V` before these three. A loaded model refuses a misspelt value outright: `a_misspelt_kv_precision_stops_the_load`, from the variable to the error (it was a line on stderr and f32 stores before).
 - 1.1, K and V apart: `k_and_v_are_resolved_apart_and_counted_as_resolved` and `each_roles_stores_are_created_in_its_own_precision`. V taking the precision asked for K passed every test before them.
 - 1.1, the fallbacks and the request's override: `kv_precisions_need_a_provider_that_advertises_them`, `block_kv_precisions_fall_back_to_f32_for_narrow_heads` and `a_request_kv_override_admits_its_stores_at_their_stored_size`.
 - 1.3, the metadata and the refusal: `a_kv_history_is_only_continued_in_its_recorded_precisions`, which now also reads a `bf16` history's key and layout (the layout was not checked), and `kv_quantization_modes_name_every_non_f32_precision_apart`.

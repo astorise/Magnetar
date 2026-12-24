@@ -443,6 +443,12 @@ impl KvStorePool {
         state.resolution = None;
     }
 
+    /// Why the precisions the environment names could not be read, if so: a
+    /// model is not loaded with a misspelt one.
+    pub(crate) fn unreadable_precisions(&self) -> Option<String> {
+        self.0.lock().unwrap().requested_precisions.clone().err()
+    }
+
     /// The precisions in use, resolved once by `resolve` from the
     /// requested ones; an unreadable request resolves to f32 with its
     /// reason. One loaded model keeps one resolution, so its pooled sets
