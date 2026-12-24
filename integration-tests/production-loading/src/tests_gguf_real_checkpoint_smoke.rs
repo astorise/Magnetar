@@ -31,11 +31,12 @@ use crate::test_support::register_real_qwen_component;
 use magnetar_loader_gguf::{GgufIngestor, GgufTokenizer};
 use magnetar_runtime::model::{ModelDigest, ModelTrustStore};
 use magnetar_runtime::production_model_ingestion::{
-    ProductionModelArtifactIngestor, ProductionModelSource,
+    ProductionIngestionResult, ProductionModelArtifactIngestor, ProductionModelSource,
 };
 use magnetar_runtime::tokenizer::Tokenizer;
+use magnetar_runtime::weight_storage::WeightStorageReport;
 use magnetar_runtime::{ModelArtifactSource, production_model_fixture};
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
 /// `Qwen/Qwen2.5-0.5B-Instruct-GGUF`'s exact pinned commit on Hugging
 /// Face: <https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/commit/9217f5db79a29953eb74d5343926648285ec7e67>.
@@ -360,6 +361,19 @@ const GEMMA4_12B_PROMPT: &str = "<|turn>user\nWhat is the capital of France?<tur
 /// file is never read whole: ingestion streams its digest, checked against
 /// the pinned one before anything is trusted.
 fn generate_q8_0_gguf_on_cuda(checkpoint: &CudaQ8Checkpoint) {
+    if let Some((cuda, device_count)) = cuda_provider() {
+        generate_gguf_with(
+            checkpoint,
+            cuda,
+            device_count,
+            &format!("{device_count} GPU(s)"),
+        );
+    }
+}
+
+/// The CUDA Provider and how many GPUs it spans, or `None`, said once, when
+/// there is none and `MAGNETAR_REQUIRE_CUDA` does not ask for one.
+pub(crate) fn cuda_provider() -> Option<(Arc<dyn magnetar_runtime::Provider>, usize)> {
     use magnetar_runtime::Provider;
 
     // `MAGNETAR_CUDA_DEVICES=0,1`: one Provider spanning those GPUs, the
@@ -396,32 +410,31 @@ fn generate_q8_0_gguf_on_cuda(checkpoint: &CudaQ8Checkpoint) {
             "MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available"
         );
         eprintln!("skipped: no CUDA-capable Device");
-        return;
+        return None;
     }
-    generate_gguf_with(
-        checkpoint,
-        cuda,
-        device_count,
-        &format!("{device_count} GPU(s)"),
-    );
+    Some((cuda, device_count))
 }
 
 /// The real GGUF checkpoint on the optimized CPU Provider
 /// (`execute-quantized-weights-on-cpu`): packed weights stay in host memory
 /// in their checkpoint encoding.
 fn generate_gguf_on_native_cpu(checkpoint: &CudaQ8Checkpoint) {
+    let (provider, devices) = native_cpu_provider();
+    generate_gguf_with(checkpoint, provider, 1, &devices);
+}
+
+/// The optimized CPU Provider and what it runs on.
+pub(crate) fn native_cpu_provider() -> (Arc<dyn magnetar_runtime::Provider>, String) {
     let executor = magnetar_provider_cpu::native::NativeCpuExecutor::new();
-    let threads = executor.threads();
-    let provider = magnetar_provider_cpu::native::NativeCpuProvider::with_executor(executor);
-    generate_gguf_with(
-        checkpoint,
-        Arc::new(provider),
-        1,
-        &format!(
-            "cpu-native {threads} thread(s) {:?}",
-            magnetar_provider_cpu::native::simd_level()
-        ),
+    let devices = format!(
+        "cpu-native {} thread(s) {:?}",
+        executor.threads(),
+        magnetar_provider_cpu::native::simd_level()
     );
+    (
+        Arc::new(magnetar_provider_cpu::native::NativeCpuProvider::with_executor(executor)),
+        devices,
+    )
 }
 
 fn generate_gguf_with(
@@ -430,13 +443,6 @@ fn generate_gguf_with(
     device_count: usize,
     devices: &str,
 ) {
-    use magnetar_runtime::{
-        GenerationParameters, GenerationStreamEvent, ProductionGenerationRequest,
-        ProductionLoadedModel, PromptInput, StopConditions,
-    };
-    use std::{ops::ControlFlow, time::Instant};
-
-    let label = checkpoint.label;
     let dir = std::env::var_os(checkpoint.dir_env)
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -454,7 +460,7 @@ fn generate_gguf_with(
         dir.clone(),
     );
     let load_started = Instant::now();
-    let mut ingested = GgufIngestor::new()
+    let ingested = GgufIngestor::new()
         .ingest(&source)
         .expect("the real quantized GGUF file ingests");
     assert_eq!(
@@ -469,18 +475,49 @@ fn generate_gguf_with(
         .as_ref()
         .expect("architecture config was normalized")
         .vocab_size;
-    ingested.manifest.generation = Some(magnetar_runtime::model::ModelGenerationDefaults {
-        max_tokens: Some(64),
-        ..Default::default()
-    });
     let tokenizer = magnetar_loader_gguf::load_gguf_tokenizer(
         &source,
         format!("{}-tokenizer", ingested.manifest.id.name.as_str()),
         Some(vocab_size),
     )
     .expect("real tokenizer builds from the checkpoint's own embedded vocabulary");
+    generate_ingested(
+        checkpoint.label,
+        checkpoint.prompt,
+        ingested,
+        Arc::new(tokenizer),
+        load_started,
+        cuda,
+        device_count,
+        devices,
+    );
+}
+
+/// Loads `ingested` on `provider`, generates from `prompt`, and reports the
+/// load since `load_started`, the speed, the forms of the weights and the
+/// tokens. Returns those forms.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_ingested(
+    label: &str,
+    prompt: &str,
+    mut ingested: ProductionIngestionResult,
+    tokenizer: Arc<dyn Tokenizer + Send + Sync>,
+    load_started: Instant,
+    provider: Arc<dyn magnetar_runtime::Provider>,
+    device_count: usize,
+    devices: &str,
+) -> WeightStorageReport {
+    use magnetar_runtime::{
+        GenerationParameters, GenerationStreamEvent, ProductionGenerationRequest,
+        ProductionLoadedModel, PromptInput, StopConditions,
+    };
+    use std::ops::ControlFlow;
+
+    ingested.manifest.generation = Some(magnetar_runtime::model::ModelGenerationDefaults {
+        max_tokens: Some(64),
+        ..Default::default()
+    });
     let tokenizer_metadata = tokenizer.metadata().clone();
-    let tokenizer: Arc<dyn Tokenizer + Send + Sync> = Arc::new(tokenizer);
     let trust_store =
         ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone());
     let component = crate::test_support::real_component_for_architecture_family(
@@ -491,13 +528,13 @@ fn generate_gguf_with(
         tokenizer_metadata,
         Arc::clone(&tokenizer),
     )
-    .expect("production fixture builds from the real ingested quantized GGUF checkpoint");
+    .expect("production fixture builds from the real ingested quantized checkpoint");
 
     let mut model = ProductionLoadedModel::load_with_component(
         fixture,
         ingested.payload_source.as_ref(),
         trust_store,
-        cuda,
+        provider,
         Some(component),
     )
     .expect("the real quantized checkpoint loads");
@@ -510,7 +547,7 @@ fn generate_gguf_with(
     }
     let load_ms = load_started.elapsed().as_secs_f64() * 1_000.0;
     let request = |max_new_tokens| ProductionGenerationRequest {
-        prompt: PromptInput::PlainText(checkpoint.prompt.into()),
+        prompt: PromptInput::PlainText(prompt.into()),
         parameters: GenerationParameters::greedy(),
         stop_conditions: StopConditions::default(),
         max_new_tokens: Some(max_new_tokens),
@@ -609,12 +646,12 @@ fn generate_gguf_with(
             }
         );
     }
-    if let Some(weights) = model.weight_storage() {
-        eprintln!("[{label}] {weights}");
-    }
+    let weights = model.weight_storage().cloned().unwrap_or_default();
+    eprintln!("[{label}] {weights}");
     eprintln!("[{label}] generated token ids {tokens:?}");
     eprintln!("[{label}] generated text {:?}", outcome.text);
     model.unload().expect("the real checkpoint unloads");
+    weights
 }
 
 /// The real `Qwen2.5-0.5B-Instruct` `Q8_0` export on the optimized CPU
