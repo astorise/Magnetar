@@ -1050,6 +1050,57 @@ fn a_prefill_admits_each_store_at_its_report_and_measured_actual() {
     }
 }
 
+/// The pool's budget for a set of stores is what the Reference CPU allocates
+/// for them, for every compact precision, TurboQuant and its exact rows
+/// included. The canonical fixture's heads are 2 wide, so no prefill of it
+/// holds a TurboQuant store: this creates the stores of a wide-headed
+/// configuration, and measures their buffers.
+#[test]
+fn the_pool_budget_of_a_set_is_what_its_stores_allocate() {
+    // Two layers of 128-wide K and V rows with 64-wide heads.
+    let config = FirstNativeModelConfig::new(
+        first_native_architecture_metadata(64, 2, 2, 2, 64, 128, 32, 512),
+        FirstNativeRopeConfig::standard(64),
+    );
+    let capacity = 40;
+    for (k, v) in [
+        (KvStorePrecision::Bf16, KvStorePrecision::Q8_0),
+        (KvStorePrecision::Q4_0, KvStorePrecision::Q2_0),
+        (KvStorePrecision::Tq4, KvStorePrecision::Tq3),
+        (KvStorePrecision::Bf16, KvStorePrecision::Tq4),
+    ] {
+        for exact_rows in [0, 3, capacity + 1] {
+            let precisions = KvPrecisions { k, v, exact_rows };
+            let executor = ReferenceCpuExecutor::new();
+            let budget = super::kv_pool::try_kv_set_bytes_with_provider_report(
+                &config,
+                capacity,
+                precisions,
+                Some(&executor),
+            )
+            .expect("every store of the set has a size");
+            let mut allocated = 0;
+            for layer in 0..2 {
+                for (role, precision) in [("k", k), ("v", v)] {
+                    let id = TensorResourceId::new(format!("{layer}-{role}"));
+                    let created = executor.write_zeroed_kv_store_with_exact_head(
+                        &id,
+                        &[capacity, 128],
+                        precision,
+                        64,
+                        exact_rows,
+                    );
+                    assert!(created, "{precision:?}");
+                    allocated += executor
+                        .actual_allocation_bytes(&id)
+                        .expect("the executor holds the store");
+                }
+            }
+            assert_eq!(budget, allocated, "{k:?}/{v:?}, {exact_rows} exact rows");
+        }
+    }
+}
+
 /// Review finding #479.1: an id held in BOTH `compact_stores` and `storage`
 /// is measured as the SUM of its compact codec bytes and its f32 mirror,
 /// never as the compact entry alone. No production path builds that state

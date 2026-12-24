@@ -917,8 +917,9 @@ fn pool_budget_honors_a_providers_divergent_stored_bytes_report() {
 /// same accounting leg is `pool_budget_honors_a_providers_divergent_stored_bytes_report`
 /// (bf16, through real prefills). This test therefore proves that the pool
 /// set total is the sum of the per-store report, exact head never added
-/// twice; it does not prove that the report equals the physical allocation,
-/// which is task 1.5's open TurboQuant gate.
+/// twice. That the total is what the stores allocate is
+/// `the_pool_budget_of_a_set_is_what_its_stores_allocate`
+/// (`kv_store_allocation_tests.rs`), on the Reference CPU's real buffers.
 #[test]
 fn pool_set_bytes_use_the_provider_report_without_double_counting_the_exact_head() {
     // Two layers of 128-wide K and V rows with 64-wide heads.

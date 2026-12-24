@@ -154,9 +154,9 @@ compare with each other. On an earlier set of texts `q8_0` moved Qwen2.5 0.5B by
 2.8 % at 4,096 tokens, also past the limit. On that checkpoint it is K that needs
 the bits, not V.
 
-On the CUDA Provider a decode step reads `bf16`, `q8_0`, and `bf16` K beside
-`q8_0` V in place: at 16,384 tokens each takes 8 to 22 % less time a token than
-f32 on these two checkpoints. Any other mix of `f32`, `bf16` and `q8_0` is first
+On the CUDA Provider a decode step reads three choices in place: `bf16` for both
+K and V, `q8_0` for both, and `bf16` K with `q8_0` V. At 16,384 tokens each takes
+8 to 22 % less time a token than f32 on these two checkpoints. Any other mix of `f32`, `bf16` and `q8_0` is first
 expanded to f32 at every step, and on Qwen2.5 0.5B a step took 19 to 35 % longer
 than f32's (run 51453753006). Expanding changes nothing over the same stored
 values, but the stored values are rounded: `q8_0` K beside f32 V moves that
