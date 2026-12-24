@@ -100,24 +100,81 @@ fn table_with_scale(expert: usize, block: usize, bits: u16) -> (ExpertTable, Arc
     (table, memory)
 }
 
-/// An expert whose block holds a NaN or infinite scale is refused by `read_expert_into`, naming
-/// the expert and the block, and the destination keeps its fill: the check runs on the source
-/// before any byte is copied.
+/// An expert whose block holds a NaN or infinite scale is refused by `read_expert_into` on every
+/// call, naming the expert and the block, and the destination keeps its fill: the check runs on
+/// the source before any byte is copied, and a refused expert is never marked verified.
 #[test]
 fn read_expert_into_refuses_a_non_finite_scale_and_leaves_the_destination_untouched() {
     for (block, bits) in [(0, 0x7e00_u16), (4, 0x7c00), (5, 0xfc00)] {
         let (table, _) = table_with_scale(2, block, bits);
-        let mut destination = vec![0xaa_u8; 108];
-        let error = table
-            .read_expert_into(2, &mut destination)
-            .expect_err("a non-finite scale");
-        assert!(error.contains("expert 2"), "{error}");
-        assert!(
-            error.contains(&format!("block {block} of a q4_0 weight")),
-            "{error}"
-        );
-        assert_eq!(destination, vec![0xaa_u8; 108], "destination after refusal");
+        for _ in 0..2 {
+            let mut destination = vec![0xaa_u8; 108];
+            let error = table
+                .read_expert_into(2, &mut destination)
+                .expect_err("a non-finite scale");
+            assert!(error.contains("expert 2"), "{error}");
+            assert!(
+                error.contains(&format!("block {block} of a q4_0 weight")),
+                "{error}"
+            );
+            assert_eq!(destination, vec![0xaa_u8; 108], "destination after refusal");
+            assert!(!table.is_verified(2));
+        }
     }
+}
+
+/// A byte source that records the length of every read.
+#[derive(Debug)]
+struct Counting {
+    inner: Memory,
+    reads: Mutex<Vec<usize>>,
+}
+
+impl ExpertBytes for Counting {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        self.reads.lock().unwrap().push(out.len());
+        self.inner.read_at(offset, out)
+    }
+
+    fn prefetch(&self, spans: &[(u64, u64)]) {
+        self.inner.prefetch(spans);
+    }
+}
+
+/// A good expert's first read verifies it and reads its bytes once into the staging buffer; its
+/// second read goes straight to `out`, one read of the same length, and both copies equal the
+/// file's bytes. The check is not repeated.
+#[test]
+fn a_verified_expert_is_read_once_per_call_without_checking_again() {
+    let (_, memory) = table();
+    let counting = Arc::new(Counting {
+        inner: Memory {
+            bytes: memory.bytes.clone(),
+            hints: Mutex::new(Vec::new()),
+        },
+        reads: Mutex::new(Vec::new()),
+    });
+    let table = ExpertTable::new(counting.clone(), PackedWeightFormat::Q4_0, 4, 3, 64).unwrap();
+    let expert = 1u64;
+    let file_bytes = &memory.bytes[108..216];
+    assert!(!table.is_verified(expert));
+
+    let mut first = vec![0xaa_u8; 108];
+    table.read_expert_into(expert, &mut first).unwrap();
+    assert!(table.is_verified(expert), "the first read verifies");
+    assert_eq!(first, file_bytes);
+    assert_eq!(*counting.reads.lock().unwrap(), [108]);
+
+    let mut second = vec![0xbb_u8; 108];
+    table.read_expert_into(expert, &mut second).unwrap();
+    assert_eq!(second, file_bytes);
+    assert_eq!(*counting.reads.lock().unwrap(), [108, 108]);
+    // The other experts are not verified by this read.
+    assert!(!table.is_verified(0));
 }
 
 /// A finite expert read into a destination is copied byte for byte, and so is the expert

@@ -11,12 +11,17 @@
 //! expert order.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::packed_weight::{PackedWeight, PackedWeightFormat, check_finite_scales};
 
 /// The bytes of a table, read at an offset: what a mapping of the artifact's
 /// file gives. Owned by whoever mapped it, so the Provider never holds a
 /// path or a handle.
+///
+/// Contract: the bytes of a table never change while it lives. An
+/// [`ExpertTable`] relies on this to verify an expert once and then read it
+/// again without checking it.
 pub trait ExpertBytes: Send + Sync + std::fmt::Debug {
     /// The length of the whole table in bytes.
     fn len(&self) -> u64;
@@ -44,6 +49,9 @@ pub struct ExpertTable {
     experts: u64,
     rows_per_expert: u64,
     stored_cols: u64,
+    /// One flag per expert: set once its block scales have passed
+    /// [`check_finite_scales`]. Shared by clones, which share `bytes`.
+    verified: Arc<[AtomicBool]>,
 }
 
 impl ExpertTable {
@@ -78,12 +86,14 @@ impl ExpertTable {
                 bytes.len()
             ));
         }
+        let verified = (0..experts).map(|_| AtomicBool::new(false)).collect();
         Ok(Self {
             bytes,
             format,
             experts,
             rows_per_expert,
             stored_cols,
+            verified,
         })
     }
 
@@ -149,11 +159,16 @@ impl ExpertTable {
     /// Copies expert `expert`'s matrix bytes (the stored blocks, `expert_bytes()`
     /// of them) into `out`, which must be that long: a Provider that stages
     /// them in memory of its own (page-locked, for a copy to a Device) passes
-    /// that memory here. The bytes are read into a buffer of this table's own
-    /// and their block scales checked (as [`PackedWeight::new`] checks them)
-    /// before any byte is copied: a refused expert leaves `out` untouched, and
-    /// `out` is only ever written, never read back. The buffer is one
-    /// expert's bytes, allocated per call.
+    /// that memory here. `out` is only ever written, never read back.
+    ///
+    /// The first read of each expert reads its bytes into a buffer of this
+    /// table's own, checks their block scales (as [`PackedWeight::new`] checks
+    /// them) and only then copies them into `out`; it allocates one expert's
+    /// bytes on the first read of each expert only. A refused expert leaves
+    /// `out` untouched and is checked again on the next read. Once an expert
+    /// has passed, its reads go straight from the bytes to `out`, with no
+    /// allocation and no scan (see [`ExpertBytes`] for why its bytes cannot
+    /// change).
     pub fn read_expert_into(&self, expert: u64, out: &mut [u8]) -> Result<(), String> {
         let (offset, length) = self.span(expert)?;
         if out.len() as u64 != length {
@@ -162,12 +177,24 @@ impl ExpertTable {
                 out.len()
             ));
         }
+        let flag = &self.verified[expert as usize];
+        if flag.load(Ordering::Relaxed) {
+            return self.bytes.read_at(offset, out);
+        }
         let mut source = vec![0u8; length as usize];
         self.bytes.read_at(offset, &mut source)?;
         check_finite_scales(self.format, &source)
             .map_err(|error| format!("expert {expert}: {error}"))?;
         out.copy_from_slice(&source);
+        flag.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether expert `expert` has passed its scale check (see
+    /// [`ExpertTable::read_expert_into`]).
+    #[cfg(test)]
+    pub(crate) fn is_verified(&self, expert: u64) -> bool {
+        self.verified[expert as usize].load(Ordering::Relaxed)
     }
 
     /// Expert `expert`'s matrix, read from the table, in the transposed
