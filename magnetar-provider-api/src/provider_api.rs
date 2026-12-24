@@ -907,6 +907,57 @@ pub trait ProviderExecutionApi: Send + Sync {
         let _ = (logits, row, excluded, temperature);
         None
     }
+
+    /// The scores of `logits`' row `row` a sampling step can still choose
+    /// from (`keep-sampling-on-device` B10), so that the host finishes the
+    /// step without the whole row: see [`SamplingCandidateRequest`] for which
+    /// ones. The scores are the row's own, untouched.
+    ///
+    /// `None` when this Provider does not select on the Device, when no
+    /// column outside `excluded` and `always` is finite, or when more than
+    /// `limit` columns are within the margin: the caller then downloads the
+    /// row.
+    fn select_sampling_candidates(
+        &self,
+        logits: &TensorResourceId,
+        row: u64,
+        request: &SamplingCandidateRequest,
+    ) -> Option<SamplingCandidates> {
+        let _ = (logits, row, request);
+        None
+    }
+}
+
+/// Which columns [`ProviderExecutionApi::select_sampling_candidates`]
+/// returns: every column of `always` that is outside `excluded` and has a
+/// finite score, whatever that score is, and every other column outside
+/// `excluded` and of finite score whose score is at least
+/// `maximum - margin`. `maximum` is the highest finite score outside
+/// `excluded` and `always`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SamplingCandidateRequest {
+    pub excluded: Vec<std::ops::Range<u64>>,
+    /// Distinct columns in ascending order. Each is returned whatever its
+    /// score, unless it is in `excluded` or its score is not finite (those
+    /// are ineligible on the host too). These are the columns the host will
+    /// change (a penalty) before it ranks them.
+    pub always: Vec<u32>,
+    pub margin: f32,
+    /// The most columns to return besides `always`.
+    pub limit: u32,
+}
+
+/// The answer to a [`SamplingCandidateRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SamplingCandidates {
+    /// `maximum - margin`, as the Provider computed it: every eligible column
+    /// that is not returned scores less.
+    pub cut: f32,
+    /// Each returned column with its score, in ascending column order. The
+    /// columns follow [`SamplingCandidateRequest`]: none is outside
+    /// `excluded` or has a non-finite score, and every `always` column that
+    /// passes that is here.
+    pub scores: Vec<(u32, f32)>,
 }
 
 fn step_capture_unsupported(phase: ProviderExecutionPhase) -> ProviderExecutionError {
