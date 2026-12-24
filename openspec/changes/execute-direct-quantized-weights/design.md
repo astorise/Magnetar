@@ -288,7 +288,8 @@ handling, not bytes; their value is fitting larger models.
 One RTX 3060; the CPU rows are the optimized CPU Provider with 3 threads on
 the same node. 64 greedy tokens after "The capital of France is", second
 request of the process. "Forms" is what the load recorded for each weight
-(task 2.3).
+(task 2.3). The steps cited here passed; the run is marked failed because of
+its GPTQ quality step, which was repeated since (below).
 
 | Checkpoint | Provider | Forms | Load | TTFT | TPOT |
 |---|---|---|---|---|---|
@@ -307,7 +308,13 @@ same run. Its step was not captured. The gated product had one Kernel for two
 matrices of one format among some formats only; `Q5_K`, `Q6_K` and mixed
 pairs took two products and a combination, whose outputs are allocated, which
 a captured step forbids. The whole step then runs node by node. The cause is
-in the CUDA Provider and does not change a result; its fix is measured apart.
+in the CUDA Provider and does not change a result.
+
+astorise/Magnetar-provider-CUDA#117 gives those products a buffer that a
+captured step may use. With it, at commit `794ed40`, the same checkpoint and
+prompt take 6.87 ms a token and 14.3 ms to the first one, and the 63 decode
+steps are replayed (run 51598350707, branch `claude/measure-gated-capture`,
+commit `0b530cfa`). This change does not pin that commit yet.
 
 ## Evidence: GPTQ-Int4 as `Q4_0` blocks
 
@@ -331,29 +338,36 @@ same values. One RTX 3060, 64 tokens, second request, run 51583923653:
 - The full precision part is the embedding and the output head, which this
   export does not quantize.
 
-**Against the unquantized checkpoint.** The first 3 texts of the pinned
-corpus, 600 tokens each, 128 tokens scored after each; optimized CPU Provider,
-4 threads, on a shared development machine whose load moves the times:
+**Against the unquantized checkpoint.** 48 texts of the pinned corpus, 512
+tokens each, 128 tokens scored after each; one RTX 3060, run 51598350707, job
+159480632411, on commit `0b530cfa` of the measurement branch
+`claude/measure-gated-capture`. Its tests, loader and Runtime are this
+change's; it also pins the CUDA Provider at `794ed40`, whose fix does not touch
+`Q4_0`.
 
-| | Unquantized | GPTQ, packed |
-|---|---|---|
-| Weights | 2403.9 MiB | 1230.9 MiB |
-| Perplexity over 384 tokens | 9.223 | 10.286 (+11.5 %) |
-| Median TTFT | 4572 ms | 4144 ms |
-| TPOT | 48.01 ms | 56.20 ms |
+| | Unquantized | GPTQ, packed | GPTQ, dequantized |
+|---|---|---|---|
+| Weights | 2403.9 MiB | 1230.9 MiB | 2403.9 MiB |
+| Perplexity over 6,144 tokens | 8.310 | 9.242 (+11.2 %) | 9.237 (+11.2 %) |
+| Median TTFT | 53.9 ms | 192.3 ms | 244.8 ms |
+| TPOT | 4.48 ms | 3.47 ms | 6.46 ms |
+| Mean, largest logit difference | | 0.675, 11.09 | 0.673, 11.15 |
+| Same most likely token | | 5,258 of 6,144 | 5,262 of 6,144 |
 
-The logits differ by 0.69 on average and 11.05 at most, the most likely token
-is the same at 312 of 384 positions, and no text keeps the same 128 greedy
-tokens.
+- No text keeps the 128 greedy tokens of the unquantized model.
+- Packed and dequantized differ by 0.06 % in perplexity, the rounding of the
+  activations to int8.
+- Packed, a token takes 23 % less time than unquantized and 46 % less than
+  dequantized. The first token takes over three times the unquantized time: a
+  prompt of more than 64 rows dequantizes the weights it multiplies.
 
 The loss is the export's, not the reading's. A separate decoder (NumPy, from
 the GPTQ layout alone) compared all 168 projections with the original weights:
 the relative error has a median of 0.150 and a maximum of 0.243, which is what
-4 bits with one scale per 128 weights leaves. A3 sets no threshold here, since
-it compares two paths over one checkpoint.
+4 bits with one scale per 128 weights leaves. That comparison was run by hand
+and is not in the repository.
 
-Three texts are few: this shows that the codes, scales and layout are read
-right, not how good the export is. The same comparison over 48 texts on CUDA is
-a step of the runner's `gguf` suite and has not completed yet: its first run
-stopped before loading a model, because the prompts were longer than the
-corpus allows.
+A3 sets no threshold here, since it compares two paths over one checkpoint. The
+test does fail when the perplexity moves by more than 25 %. That bound judges
+the reading: codes or scales taken from the wrong place are expected to lose
+far more than the export does.

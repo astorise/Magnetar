@@ -16,7 +16,7 @@
 
 use crate::{
     tests_gguf_real_checkpoint_smoke::{
-        cuda_provider, generate_ingested, load_ingested, native_cpu_provider,
+        assert_kept_packed, cuda_provider, generate_ingested, load_ingested, native_cpu_provider,
     },
     tests_kv_precision_quality::{Run, corpus, corpus_prompts, median, parse_cases, run},
     tests_real_checkpoint_smoke::{
@@ -34,7 +34,6 @@ use magnetar_runtime::{
     KvPrecisions, Provider,
     packed_weight::PackedWeightFormat,
     production_model_ingestion::{ProductionIngestionResult, ProductionModelArtifactIngestor},
-    weight_storage::WeightStorageForm,
 };
 use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
@@ -122,26 +121,7 @@ fn generate(label: &str, provider: Arc<dyn Provider>, device_count: usize, devic
         device_count,
         devices,
     );
-    let packed = weights
-        .iter()
-        .filter(|(_, weight)| weight.form == WeightStorageForm::Packed(PackedWeightFormat::Q4_0))
-        .count();
-    let dequantized = weights.dequantized().count();
-    let declined = [
-        "MAGNETAR_CUDA_PACKED_WEIGHTS",
-        "MAGNETAR_CPU_PACKED_WEIGHTS",
-    ]
-    .iter()
-    .any(|variable| std::env::var(variable).as_deref() == Ok("0"));
-    assert_eq!(
-        (packed, dequantized),
-        if declined {
-            (0, PROJECTIONS)
-        } else {
-            (PROJECTIONS, 0)
-        },
-        "projections kept as Q4_0 blocks, and dequantized: {weights}"
-    );
+    assert_kept_packed(&weights, &[(PackedWeightFormat::Q4_0, PROJECTIONS)]);
 }
 
 #[test]
@@ -158,11 +138,12 @@ fn real_public_gptq_checkpoint_quality_on_cuda() {
     }
 }
 
-/// How far the quantized checkpoint may move the perplexity of its reference.
-/// The loss is its publisher's, so this is no quality target: it is twice what
-/// the first texts lose (11.5 %), to catch codes or scales read in the wrong
-/// place.
-const MAX_PERPLEXITY_CHANGE: f64 = 0.25;
+/// How far the perplexity may move from the reference's before the test says
+/// the checkpoint is misread. This judges the reading, not the export: the loss
+/// is its publisher's, and no quality threshold applies to it. It is twice what
+/// the export loses (11.2 % over 48 texts), and codes or scales read in the
+/// wrong place lose far more.
+const MISREAD_PERPLEXITY_CHANGE: f64 = 0.25;
 
 /// The GPTQ checkpoint against the one it was quantized from, on the pinned
 /// corpus (`execute-direct-quantized-weights` 3.2): perplexity and logits over
@@ -259,7 +240,7 @@ fn quality(label: &str, provider: &dyn Fn() -> Arc<dyn Provider>) {
     );
     assert_eq!(logits.invalid, 0, "every logit is finite on both sides");
     assert!(
-        change.abs() <= MAX_PERPLEXITY_CHANGE,
+        change.abs() <= MISREAD_PERPLEXITY_CHANGE,
         "the perplexity moves by {:+.1} %: the checkpoint is not read as it was written",
         change * 100.0
     );
