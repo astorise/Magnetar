@@ -156,8 +156,10 @@ the bits, not V.
 On the CUDA Provider a decode step reads `bf16`, `q8_0`, and `bf16` K beside
 `q8_0` V in place: at 16,384 tokens each takes 8 to 22 % less time a token than
 f32 on these two checkpoints. Any other mix of `f32`, `bf16` and `q8_0` is first
-expanded to f32 at every step: the results are the same, but on Qwen2.5 0.5B a
-step took 19 to 35 % longer than f32's.
+expanded to f32 at every step, and on Qwen2.5 0.5B a step took 19 to 35 % longer
+than f32's (run 51453753006). Expanding changes nothing over the same stored
+values, but the stored values are rounded: `q8_0` K beside f32 V moves that
+checkpoint's perplexity by +1.86 % at 600 tokens.
 
 Nothing here covers another checkpoint: measure it first, with the
 `turboquant-kv-gains.yml` workflow. `tq4`, `tq3`, `q4_0` and `q2_0` have not been
