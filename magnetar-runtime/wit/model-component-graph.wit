@@ -833,13 +833,6 @@ world model-component-graph-producer {
   /// separately declared resources and producing successor state for the
   /// positions the Runtime accepts.
   ///
-  /// Operator nodes and tensor/KV edges SHALL be independent of
-  /// `cached-token-count` (graph identity and begin-graph bounds excepted):
-  /// the Runtime supplies the absolute position at execution and may reuse
-  /// one graph at another count with the same `sequence-length`. On a cache
-  /// miss the Runtime builds an adjacent position and refuses verification
-  /// if those nodes or edges differ, rather than risking silent wrong tokens.
-  ///
   /// Note the parameter order: `cached-token-count` comes first,
   /// `sequence-length` second -- unlike `build-prefill-graph-with-history`,
   /// whose length comes first.
