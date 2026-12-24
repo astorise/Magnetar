@@ -46,6 +46,13 @@ pub const Q3_K_BLOCK_BYTES: u64 = 110;
 /// `block_q4_0`: `2 (d) + 16 (qs) = 18` bytes for 32 values.
 #[doc(hidden)]
 pub const Q4_0_BLOCK_BYTES: u64 = 18;
+/// A `Q4Zp` block ([`crate::packed_weight::PackedWeightFormat::Q4Zp`]):
+/// `2 (d) + 1 (z) + 1 (zero) + 16 (qs) = 20` bytes for 32 values.
+#[doc(hidden)]
+pub const Q4_ZP_BLOCK_BYTES: u64 = 20;
+/// The largest zero point a `Q4Zp` block may hold: a zero point is one of the
+/// sixteen codes.
+pub const Q4_ZP_MAX_ZERO_POINT: u8 = 15;
 
 /// `block_iq4_nl`: `2 (d) + 16 (qs) = 18` bytes for 32 values.
 #[doc(hidden)]
@@ -308,6 +315,48 @@ pub fn dequantize_q4_0(raw: &[u8]) -> Vec<f32> {
         nibble_values(d, &block[2..18], &Q4_0_VALUES, &mut out);
     }
     out
+}
+
+/// Dequantizes `Q4Zp` blocks (`raw.len()` a multiple of 20 bytes): value `j`
+/// is `d * (q - z)`, `q` in the nibble where `Q4_0` keeps it.
+#[doc(hidden)]
+pub fn dequantize_q4_zp(raw: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(raw.len() / Q4_ZP_BLOCK_BYTES as usize * 32);
+    for block in raw.as_chunks::<{ Q4_ZP_BLOCK_BYTES as usize }>().0 {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        nibble_values(d, &block[4..20], &q4_zp_values(block[2]), &mut out);
+    }
+    out
+}
+
+/// The values the codes of a `Q4Zp` block of zero point `zero` stand for,
+/// `q - zero`: its [`Q4_0_VALUES`].
+pub const fn q4_zp_values(zero: u8) -> [i8; 16] {
+    let mut table = [0_i8; 16];
+    let mut code = 0;
+    while code < 16 {
+        table[code] = (code as i8).wrapping_sub(zero as i8);
+        code += 1;
+    }
+    table
+}
+
+/// Refuses `Q4Zp` blocks when one has a zero point above
+/// [`Q4_ZP_MAX_ZERO_POINT`] or a reserved byte that is not zero:
+/// [`dequantize_q4_zp`] reads any block as if it were valid.
+#[doc(hidden)]
+pub fn check_q4_zp_blocks(raw: &[u8]) -> Result<(), String> {
+    let blocks = raw.as_chunks::<{ Q4_ZP_BLOCK_BYTES as usize }>().0;
+    match blocks
+        .iter()
+        .position(|block| block[2] > Q4_ZP_MAX_ZERO_POINT || block[3] != 0)
+    {
+        Some(block) => Err(format!(
+            "block {block} of a q4_zp weight holds a zero point above {Q4_ZP_MAX_ZERO_POINT} \
+             or a non-zero reserved byte"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// One 32-value `IQ4_NL`-encoded run: `qs[j]`'s low nibble is value `j`,

@@ -382,36 +382,67 @@ test does fail when the perplexity moves by more than 25 %. That bound judges
 the reading: codes or scales taken from the wrong place are expected to lose
 far more than the export does.
 
-## Evidence: AWQ, dequantized on request
+## Evidence: AWQ as `Q4Zp` blocks
 
-Qwen2.5-0.5B-Instruct-AWQ, as its publisher released it. No packed format holds
-a zero point for each group, so the Hugging Face loader writes its projections
-as `f32`. Since 3.3 such a load is refused unless the caller asks for it
-(`ProductionLoadOptions::allow_dequantized_weights`). Same method as the GPTQ
-comparison above, but **run by hand, not by the runner**:
-`real_public_awq_checkpoint_quality_on_native_cpu` with
-`MAGNETAR_QWEN_GPTQ_QUALITY_CASES=600x3`, that is 3 texts of 600 tokens, 128
-scored after each, on the optimized CPU Provider with 4 threads of a shared
-development machine:
+Qwen2.5-0.5B-Instruct-AWQ, as its publisher released it. The Hugging Face
+loader rewrites its 168 projections as `Q4Zp` blocks: 32 codes behind the scale
+and the zero point of their group, 5 bits a value, with the same values. One RTX
+3060, 64 tokens, second request, run 51649177413, job 159650575336, on commit
+`e02cd3ea` of astorise/Magnetar#557:
 
-| | Unquantized | AWQ, dequantized on request |
+| Weights | Forms | Load | TTFT | TPOT |
+|---|---|---|---|---|
+| packed, int8 activations (default) | 168 packed `Q4Zp` 213.3 MiB, 123 full precision 1038.9 MiB | 7.0 s | 5.8 ms | 3.28 ms |
+| packed, `f32` activations | the same | 7.0 s | 50.4 ms | 45.70 ms |
+| dequantized | 168 dequantized 1365.0 MiB, 123 full precision 1038.9 MiB | 8.7 s | 11.4 ms | 6.21 ms |
+| packed, optimized CPU Provider, 3 threads | as packed | 7.3 s | 66.0 ms | 33.10 ms |
+
+- With `f32` activations, the packed and the dequantized weights give the same
+  64 tokens. That is the conformance check, not a mode to run: `Q4Zp` has no
+  captured `f32` Kernel, so the step runs node by node.
+- With int8 activations the text leaves the other two at the 4th token. The CPU,
+  which rounds its activations too, follows CUDA up to the 59th. All four answer
+  "Paris".
+
+**Against the unquantized checkpoint.** 48 texts of the pinned corpus, 512
+tokens each, 128 tokens scored after each, same job:
+
+| | Unquantized | AWQ, packed |
 |---|---|---|
-| Load | 7.5 s | 5.1 s |
-| Weights | 2403.9 MiB | 1365.0 MiB dequantized, 1038.9 MiB full precision |
-| Perplexity over 384 tokens | 9.223 | 10.903 (+18.2 %) |
-| Median TTFT | 3481 ms | 4079 ms |
-| TPOT | 39.08 ms | 52.08 ms |
+| Weights | 2403.9 MiB | 1252.2 MiB |
+| Perplexity over 6,144 tokens | 8.310 | 9.545 (+14.9 %) |
+| Median TTFT | 54.0 ms | 193.3 ms |
+| TPOT | 4.48 ms | 3.54 ms |
+| Mean, largest logit difference | | 0.693, 17.38 |
+| Same most likely token | | 5,125 of 6,144 |
 
-- The fallback saves no memory: 2403.9 MiB either way, where the codes of the
-  1365.0 MiB take an eighth of it. Asking for it has to be a decision, not a
-  surprise.
-- The times are not to be compared. Both sides multiply `f32` matrices of the
-  same shapes, so nothing in the weights explains 33 % on TPOT; the two ran one
-  after the other on a machine doing other work.
-- The logits differ by 0.72 on average and 17.6 at most, the most likely token
-  is the same at 323 of 384 positions, and no text keeps the same 128 greedy
-  tokens.
-- The loss is the export's: a separate decoder (NumPy, from the AWQ layout
-  alone) gives the loader's bytes for all 168 projections. After removing the
-  scale AWQ moves between layers, their error against the original weights has a
-  median of 0.120 and a maximum of 0.211.
+- No text keeps the 128 greedy tokens of the unquantized model.
+- A token takes 21 % less time than unquantized. The first token takes over
+  three times as long, for GPTQ's reason: a prompt of more than 64 rows
+  dequantizes the weights it multiplies.
+- The GPTQ export of the same model loses 11.2 % on the same texts.
+- A3 sets no threshold here, as for GPTQ: the test fails above 25 %, which judges
+  the reading and not the export.
+
+**The loss is the export's, not the blocks'.** This part was run by hand, on the
+optimized CPU Provider with 4 threads of a shared machine: 3 texts of 600
+tokens, 128 scored after each. The last column is the same comparison before
+`Q4Zp`, when the loader could only dequantize AWQ.
+
+| | Unquantized | AWQ, packed | AWQ, dequantized on request |
+|---|---|---|---|
+| Perplexity over 384 tokens | 9.223 | 10.919 (+18.4 %) | 10.903 (+18.2 %) |
+| Same most likely token | | 320 of 384 | 323 of 384 |
+
+- 384 tokens are few. They compare two readings of one export, and are no
+  measurement of it.
+- A separate decoder (NumPy, from the AWQ layout alone) gives the values the
+  loader used to stage for all 168 projections. After removing the scale AWQ
+  moves between layers, their error against the original weights has a median of
+  0.120 and a maximum of 0.211.
+
+**After that run** the branch took a check of the loader that changes no value:
+an AWQ bundle that declares another packing than `gemm`, or another width than
+4 bits, is refused by name. AutoAWQ's `gemv` layout stores a projection the
+other way round, and the tensors of a square one have as many elements in both,
+so the shapes alone let it through.

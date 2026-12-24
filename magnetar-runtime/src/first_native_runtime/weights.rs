@@ -601,6 +601,7 @@ impl WeightMaterializationTransaction {
                         | ModelDType::Bf16
                         | ModelDType::Q8
                         | ModelDType::Q4
+                        | ModelDType::Q4Zp
                         | ModelDType::Q2K
                         | ModelDType::Q3K
                         | ModelDType::Iq4Nl

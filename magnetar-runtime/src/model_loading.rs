@@ -1091,6 +1091,7 @@ fn expected_storage_bytes(
         ModelDType::F16 | ModelDType::Bf16 => element_count.checked_mul(2).ok_or_else(overflow),
         ModelDType::Q8 => block_based(Q8_0_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, "Q8_0"),
         ModelDType::Q4 => block_based(Q8_0_BLOCK_ELEMENTS, Q4_0_BLOCK_BYTES, "Q4_0"),
+        ModelDType::Q4Zp => block_based(Q8_0_BLOCK_ELEMENTS, Q4_ZP_BLOCK_BYTES, "Q4_ZP"),
         ModelDType::Q4K => block_based(QK_BLOCK_ELEMENTS, Q4_K_BLOCK_BYTES, "Q4_K"),
         ModelDType::Q5K => block_based(QK_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES, "Q5_K"),
         ModelDType::Q6K => block_based(QK_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES, "Q6_K"),
@@ -1110,7 +1111,7 @@ fn expected_storage_bytes(
             Some(ModelLoadingPhase::MaterializeWeights),
             format!(
                 "tensor '{}' declares unsupported storage dtype {other:?} (only F32, F16, BF16, \
-                 Q8_0, Q2_0, the k-quants and the IQ1, IQ2, IQ3 and IQ4 i-quants are supported)",
+                 Q8_0, Q4_0, Q4_ZP, Q2_0, the k-quants and the IQ1, IQ2, IQ3 and IQ4 i-quants are supported)",
                 tensor.name
             ),
         )),
@@ -1285,6 +1286,16 @@ pub fn tensor_from_raw_bytes(
             .collect(),
         ModelDType::Q8 => dequantize_q8_0(raw),
         ModelDType::Q4 => dequantize_q4_0(raw),
+        ModelDType::Q4Zp => {
+            check_q4_zp_blocks(raw).map_err(|error| {
+                ModelLoadingError::new(
+                    ModelLoadingErrorCode::MaterializationFailed,
+                    Some(ModelLoadingPhase::MaterializeWeights),
+                    format!("tensor '{}': {error}", tensor.name),
+                )
+            })?;
+            dequantize_q4_zp(raw)
+        }
         ModelDType::Q4K => dequantize_q4_k(raw),
         ModelDType::Q5K => dequantize_q5_k(raw),
         ModelDType::Q6K => dequantize_q6_k(raw),
@@ -1436,6 +1447,7 @@ pub(crate) fn block_format(dtype: ModelDType) -> Option<crate::packed_weight::Pa
     Some(match dtype {
         ModelDType::Q8 => PackedWeightFormat::Q8_0,
         ModelDType::Q4 => PackedWeightFormat::Q4_0,
+        ModelDType::Q4Zp => PackedWeightFormat::Q4Zp,
         ModelDType::Q4K => PackedWeightFormat::Q4K,
         ModelDType::Q5K => PackedWeightFormat::Q5K,
         ModelDType::Q6K => PackedWeightFormat::Q6K,

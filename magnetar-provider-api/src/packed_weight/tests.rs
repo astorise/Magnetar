@@ -96,3 +96,57 @@ fn dequantizes_q4_k_and_applies_the_transposed_storage() {
     }
     assert!(PackedWeight::new(PackedWeightFormat::Q4K, 1, 128, true, vec![0; 72]).is_err());
 }
+
+/// One `Q4Zp` block: scale `d` (as f16 bits), its zero point, and the code of value `j`.
+fn q4_zp_block(d_bits: u16, zero: u8, code: impl Fn(usize) -> u8) -> Vec<u8> {
+    let mut block = d_bits.to_le_bytes().to_vec();
+    block.extend([zero, 0]);
+    block.extend((0..16).map(|j| code(j) | code(j + 16) << 4));
+    block
+}
+
+/// Each block's values are its own scale times its codes less its own zero point: the two ends of
+/// the range a zero point may take, in one row, and the transposed storage a projection has.
+#[test]
+fn dequantizes_q4_zp_with_the_zero_point_of_each_block() {
+    let code = |j: usize| (j * 7 % 16) as u8;
+    let mut bytes = q4_zp_block(0x3800, 0, code);
+    bytes.extend(q4_zp_block(0x4000, 15, code));
+    let packed = PackedWeight::new(PackedWeightFormat::Q4Zp, 1, 64, true, bytes).unwrap();
+    assert_eq!(packed.logical_shape(), [64, 1]);
+    let values = packed.dequantize().data;
+    for j in 0..32 {
+        let q = f32::from(code(j));
+        assert_eq!(values[j], 0.5 * q, "value {j}");
+        assert_eq!(values[j + 32], 2.0 * (q - 15.0), "value {}", j + 32);
+    }
+}
+
+/// With a zero point of 8 a block holds what the `Q4_0` block of the same scale and codes does.
+#[test]
+fn a_q4_zp_block_of_zero_point_8_is_a_q4_0_block() {
+    let block = q4_zp_block(0xb1c3, 8, |j| (j * 5 % 16) as u8);
+    let q4_0 = [&block[..2], &block[4..]].concat();
+    assert_eq!(
+        crate::quantization::dequantize_q4_zp(&block),
+        crate::quantization::dequantize_q4_0(&q4_0)
+    );
+}
+
+/// A Kernel subtracts the zero point in eight bits: one it could not is refused with the block that
+/// holds it, as is a reserved byte some other layout would have written.
+#[test]
+fn refuses_a_q4_zp_block_with_a_zero_point_out_of_range() {
+    let good = q4_zp_block(0x3800, 15, |_| 3);
+    let new = |second: Vec<u8>| {
+        let bytes = [good.clone(), second].concat();
+        PackedWeight::new(PackedWeightFormat::Q4Zp, 2, 32, false, bytes)
+    };
+    assert!(new(good.clone()).is_ok());
+    let mut reserved = good.clone();
+    reserved[3] = 1;
+    for bad in [q4_zp_block(0x3800, 16, |_| 3), reserved] {
+        let error = new(bad).expect_err("a block no Kernel reads");
+        assert!(error.contains("block 1 of a q4_zp weight"), "{error}");
+    }
+}

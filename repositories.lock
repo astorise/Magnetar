@@ -20,11 +20,11 @@ components/olmo https://github.com/astorise/Magnetar-component-OLMo 99efb2878bff
 components/qwen https://github.com/astorise/Magnetar-component-Qwen 1e6a9b1621321b4188cc41347b5d3d2999dabef1
 components/smollm https://github.com/astorise/Magnetar-component-SmolLM b5c3744e870359cfe74a97cdd39fbbb0a857596a
 formats/gguf https://github.com/astorise/Magnetar-format-GGUF 3fce4b23bd400e484321967b6e29d74c264c140b
-formats/safetensors https://github.com/astorise/Magnetar-format-safetensors 21db47772f66f8d18d3c70eb285dfc865f4c874d
+formats/safetensors https://github.com/astorise/Magnetar-format-safetensors 593321f951a785c6b89447427648d163ea4a3174
 loaders/gguf https://github.com/astorise/Magnetar-loader-GGUF 7009a5f0290505ce97a27962d2d5b37cbd3325cc
-loaders/huggingface https://github.com/astorise/Magnetar-loader-HuggingFace d3b0f4f15417f540635a59341ffcda56c4a3b62d
-providers/cpu https://github.com/astorise/Magnetar-provider-CPU 4d82d0e678246c6c0da61491756f889da392e12d
-providers/cuda https://github.com/astorise/Magnetar-provider-CUDA 1f73338dbc67862b1acb646477fc63b7a3fb6724
+loaders/huggingface https://github.com/astorise/Magnetar-loader-HuggingFace 61348f1be03ad728ecdc10277c9075d0a1a6ea64
+providers/cpu https://github.com/astorise/Magnetar-provider-CPU e45dea38d3fef30fa33f6d1870069b29428c9e7d
+providers/cuda https://github.com/astorise/Magnetar-provider-CUDA 43596f16ae95711cba548e71b2c379141a9a8a85
 providers/metal https://github.com/astorise/Magnetar-provider-Metal 7a4d85e2168010124d802929ed2714f87ab472dc
 providers/openvino https://github.com/astorise/Magnetar-provider-OpenVINO 08077b3aa31dc75863e2c4959e09a5bab34bf538
 providers/qnn https://github.com/astorise/Magnetar-provider-qnn b7875d4c1b1ce605492b5ff85aea74f39501f9a4

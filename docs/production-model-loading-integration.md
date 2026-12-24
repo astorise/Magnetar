@@ -258,14 +258,16 @@ An embedder crate depends on:
 
 ## Quantized checkpoints no packed format holds
 
-A loader that can only serve a quantized weight as `f32` values (AWQ, BitsAndBytes 4-bit,
-GPTQ with zero points of its own) says so in the tensor's metadata, and the load is refused
+A loader that can only serve a quantized weight as `f32` values (BitsAndBytes 4-bit, and
+GPTQ or AWQ whose groups are not whole blocks of 32 inputs, or are scattered by
+`desc_act`) says so in the tensor's metadata, and the load is refused
 with a `quantization-unsupported` error that names the quantization and the memory the
 values would take. To load such a checkpoint anyway, set
 `ProductionLoadOptions::allow_dequantized_weights` and use
 `ProductionLoadedModel::load_with_options` (or `LoadedInferenceComponent::load_with_options`).
-`ProductionLoadedModel::weight_storage` then reports these weights apart. Symmetric GPTQ
-projections stay packed, as `Q4_0` blocks, and need no option.
+`ProductionLoadedModel::weight_storage` then reports these weights apart. The other 4-bit
+GPTQ and AWQ projections stay packed and need no option: as `Q4_0` blocks when every zero
+point is 8 (symmetric GPTQ), else as `Q4Zp` blocks, which hold a zero point each.
 
 The other entry points (`run_production_qwen_generation*`, `ProductionLoadedEncoder::load`,
 `load_production_model_instance*`) take no such option: they refuse these checkpoints.

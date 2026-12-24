@@ -1097,6 +1097,95 @@ jobs:
           dir="$RUNNER_TEMP/qualification-reports/qwen2.5-0.5b-gptq-int4"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_gptq_checkpoint_quality_on_native_cpu -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/quality-cpu-native.log"
           grep -h 'GPTQ quality' "$dir/quality-cpu-native.log"
+      - name: Download the pinned real Qwen2.5-0.5B-Instruct AWQ checkpoint
+        # 731 MB of Safetensors (Apache-2.0), each file pinned by its sha256.
+        if: ${{ !cancelled() && env.SUITE_GGUF == 'true' }}
+        env:
+          REVISION: db09cd27ead7fee40cdee309693cf83601b9c899
+        shell: bash
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/qwen2.5-0.5b-instruct-awq-$REVISION"
+          mkdir -p "$dir"
+          for file in config.json generation_config.json tokenizer.json tokenizer_config.json model.safetensors; do
+            curl -fsSL "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-AWQ/resolve/$REVISION/$file" -o "$dir/$file"
+          done
+          (cd "$dir" && sha256sum --check --strict) <<'SUMS'
+          bd20ae34a91eb38230b870d39f56677d1cda1e8b6688ad627e6efb6ca9f44090  config.json
+          091fc0fd8cf33ecb3ded1399ffe17cca80fefdb167ac4c241c1ca42c6bc116e5  generation_config.json
+          c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539  tokenizer.json
+          5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583  tokenizer_config.json
+          c50d807b7bed7ff314308972e0f4bcf4e5a70bc60ad88fc7df53940831ed0c1b  model.safetensors
+          SUMS
+          echo "MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Qwen2.5-0.5B-Instruct AWQ on CUDA with packed weights
+        # execute-direct-quantized-weights B04: each AWQ group has a zero
+        # point, which the loader writes in its Q4Zp blocks; the test fails
+        # unless all 168 projections stay packed. It must answer "Paris", and
+        # give the same tokens from the blocks (f32 activations) as from the
+        # values dequantized at load.
+        if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR != '' }}
+        timeout-minutes: 20
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+        shell: bash
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/qualification-reports/qwen2.5-0.5b-awq"
+          mkdir -p "$dir"
+          run() {
+            cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_awq_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/$1.log"
+          }
+          run packed
+          MAGNETAR_CUDA_INT8_ACTIVATIONS=0 run f32-activations
+          MAGNETAR_CUDA_PACKED_WEIGHTS=0 run dequantized
+          grep -h 'TPOT\|weights: \|generated text' "$dir/packed.log" "$dir/f32-activations.log" "$dir/dequantized.log" || true
+          grep -Eq 'generated text " ?Paris' "$dir/packed.log" || {
+            echo "::error::AWQ (Qwen2.5-0.5B): the greedy continuation of 'The capital of France is' does not start with 'Paris'"
+            exit 1
+          }
+          packed="$(grep -m1 'generated token ids' "$dir/f32-activations.log")"
+          dequantized="$(grep -m1 'generated token ids' "$dir/dequantized.log")"
+          if [ "$packed" != "$dequantized" ]; then
+            echo "::error::AWQ (Qwen2.5-0.5B): tokens differ between packed (f32 activations) and dequantized weights"
+            diff <(echo "$packed" | tr ',' '\n') <(echo "$dequantized" | tr ',' '\n') | head -20 || true
+            exit 1
+          fi
+      - name: Qwen2.5-0.5B-Instruct AWQ against its unquantized reference on CUDA
+        # execute-direct-quantized-weights 3.2, as for the GPTQ checkpoint: the
+        # reference is the one that step downloaded.
+        if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR != '' && env.MAGNETAR_QWEN_GPTQ_REFERENCE_DIR != '' }}
+        timeout-minutes: 20
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/qualification-reports/qwen2.5-0.5b-awq"
+          mkdir -p "$dir"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_awq_checkpoint_quality_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/quality-packed.log"
+          grep -h 'AWQ quality' "$dir/quality-packed.log"
+      - name: Qwen2.5-0.5B-Instruct AWQ on the optimized CPU Provider
+        # Must answer "Paris"; token ids that differ from the CUDA run are a
+        # warning.
+        if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR != '' }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/qualification-reports/qwen2.5-0.5b-awq"
+          mkdir -p "$dir"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_awq_checkpoint_generates_on_native_cpu -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/cpu-native.log"
+          grep -h 'TPOT\|weights: ' "$dir/cpu-native.log" || true
+          grep -Eq 'generated text " ?Paris' "$dir/cpu-native.log" || {
+            echo "::error::AWQ (Qwen2.5-0.5B) on the optimized CPU Provider: the continuation does not start with 'Paris'"
+            exit 1
+          }
+          cuda="$(grep -m1 'generated token ids' "$dir/packed.log" | sed 's/^.*generated token ids//' || true)"
+          cpu="$(grep -m1 'generated token ids' "$dir/cpu-native.log" | sed 's/^.*generated token ids//')"
+          if [ "$cuda" != "$cpu" ]; then
+            echo "::warning::AWQ (Qwen2.5-0.5B): token ids differ between the optimized CPU Provider and CUDA"
+          fi
       - name: Download the pinned real Mistral-7B-Instruct-v0.3 Q8_0 GGUF checkpoint
         if: ${{ !cancelled() && (env.SUITE_GGUF == 'true' || env.SUITE_MULTI_GPU == 'true') }}
         # 7.7 GB (Apache-2.0), pinned by its sha256, which the test verifies:

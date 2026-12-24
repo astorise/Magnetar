@@ -89,12 +89,19 @@ pub enum PackedWeightFormat {
     /// an `f16` `d`, then 16 bytes of 2-bit codes; `value = d * (code - 1)`
     /// (`crate::quantization::dequantize_q2_0`).
     Q2_0,
+    /// 32 values per block, 20 bytes -- an `f16` `d`, a zero point `z` in a
+    /// byte, a byte of zero, then 16 bytes of 4-bit codes laid out like
+    /// `Q4_0`'s; `value = d * (q - z)`
+    /// ([`crate::quantization::dequantize_q4_zp`]). Not a GGUF format: it is
+    /// what an AWQ or an asymmetric GPTQ group holds, whose zero point is its
+    /// own, repeated for each block of 32 of its values.
+    Q4Zp,
 }
 
 impl PackedWeightFormat {
     pub const fn block_elements(self) -> u64 {
         match self {
-            Self::Q8_0 | Self::Q4_0 | Self::Iq4Nl => 32,
+            Self::Q8_0 | Self::Q4_0 | Self::Iq4Nl | Self::Q4Zp => 32,
             Self::Q2_0 => 64,
             Self::Q2K
             | Self::Q3K
@@ -127,6 +134,7 @@ impl PackedWeightFormat {
             Self::Iq3Xxs => 98,
             Self::Iq3S => 110,
             Self::Iq1M => 56,
+            Self::Q4Zp => 20,
         }
     }
 
@@ -148,6 +156,7 @@ impl PackedWeightFormat {
             Self::Iq3S => "iq3_s",
             Self::Iq1M => "iq1_m",
             Self::Q2_0 => "q2_0",
+            Self::Q4Zp => "q4_zp",
         }
     }
 }
@@ -164,7 +173,9 @@ pub struct PackedWeight {
 
 impl PackedWeight {
     /// Validates that `bytes` holds exactly `stored_rows` rows of
-    /// `stored_cols` values in `format`, each row a whole number of blocks.
+    /// `stored_cols` values in `format`, each row a whole number of blocks,
+    /// and that a `Q4Zp` block holds a zero point Kernels can subtract in
+    /// eight bits.
     pub fn new(
         format: PackedWeightFormat,
         stored_rows: u64,
@@ -192,6 +203,9 @@ impl PackedWeight {
                 format.as_str(),
                 bytes.len()
             ));
+        }
+        if format == PackedWeightFormat::Q4Zp {
+            crate::quantization::check_q4_zp_blocks(&bytes)?;
         }
         Ok(Self {
             format,
@@ -253,6 +267,7 @@ impl PackedWeight {
             PackedWeightFormat::Iq3S => crate::quantization::dequantize_iq3_s(&self.bytes),
             PackedWeightFormat::Iq1M => crate::quantization::dequantize_iq1_m(&self.bytes),
             PackedWeightFormat::Q2_0 => crate::quantization::dequantize_q2_0(&self.bytes),
+            PackedWeightFormat::Q4Zp => crate::quantization::dequantize_q4_zp(&self.bytes),
             PackedWeightFormat::Q8_0 => self
                 .bytes
                 .as_chunks::<34>()

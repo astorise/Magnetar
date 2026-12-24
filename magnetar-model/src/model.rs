@@ -385,6 +385,10 @@ pub enum ModelDType {
     /// GGUF `block_q4_0`: 32 values in 18 bytes (an `f16` scale and 4-bit
     /// quants, each value `d * (q - 8)`).
     Q4,
+    /// 32 values in 20 bytes (an `f16` scale, a zero point and 4-bit quants,
+    /// each value `d * (q - z)`): what a loader rewrites an AWQ or an
+    /// asymmetric GPTQ projection as. No artifact stores it.
+    Q4Zp,
     Q8,
 }
 
@@ -420,6 +424,7 @@ impl ModelDType {
             "q5_k" | "q5k" => Some(Self::Q5K),
             "q6_k" | "q6k" => Some(Self::Q6K),
             "q4" | "q4_0" => Some(Self::Q4),
+            "q4_zp" | "q4zp" => Some(Self::Q4Zp),
             "q8" | "q8_0" => Some(Self::Q8),
             _ => None,
         }
@@ -470,7 +475,7 @@ impl ModelDType {
                 id: String::new(),
                 size_bytes: 1,
             },
-            Self::Q4 | Self::Q8 => DTypeDescriptor::ProviderSpecific {
+            Self::Q4 | Self::Q4Zp | Self::Q8 => DTypeDescriptor::ProviderSpecific {
                 id: String::new(),
                 size_bytes: 1,
             },
