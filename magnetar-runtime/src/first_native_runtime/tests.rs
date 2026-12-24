@@ -8025,3 +8025,67 @@ fn declared_tuning_values_are_resolved_at_load_and_a_refused_one_stops_it() {
     .unwrap_err();
     assert!(error.to_string().contains("no execution API"), "{error}");
 }
+
+/// Every committed `*.component.wasm` fixture that has a sibling
+/// `<name>.component.wasm.magnetar-component.yaml` sidecar must declare, in
+/// `artifact.digest.value`, the `sha256:<hex>` of its exact bytes. This does
+/// not depend on the 1.20 or 1.21 load tests, which only notice a mismatch
+/// when they happen to load a given fixture.
+#[test]
+fn committed_component_fixture_sidecar_digests_match_their_wasm_bytes() {
+    #[derive(serde::Deserialize)]
+    struct Sidecar {
+        artifact: SidecarArtifact,
+    }
+    #[derive(serde::Deserialize)]
+    struct SidecarArtifact {
+        digest: SidecarDigest,
+    }
+    #[derive(serde::Deserialize)]
+    struct SidecarDigest {
+        value: String,
+    }
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/components");
+    let mut wasm_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", dir.display()))
+        .map(|entry| entry.expect("fixture directory entry is readable").path())
+        .collect();
+    wasm_paths.sort();
+
+    let mut checked = Vec::new();
+    for wasm_path in wasm_paths {
+        let Some(name) = wasm_path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".component.wasm") {
+            continue;
+        }
+        let sidecar_path = dir.join(format!("{name}.magnetar-component.yaml"));
+        if !sidecar_path.is_file() {
+            continue;
+        }
+        let wasm = std::fs::read(&wasm_path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", wasm_path.display()));
+        let sidecar_text = std::fs::read_to_string(&sidecar_path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", sidecar_path.display()));
+        let sidecar: Sidecar = serde_norway::from_str(&sidecar_text)
+            .unwrap_or_else(|error| panic!("cannot parse {}: {error}", sidecar_path.display()));
+        let expected = magnetar_engine::ComponentDigest::sha256(&wasm).value;
+        assert_eq!(
+            sidecar.artifact.digest.value,
+            expected,
+            "sidecar {} declares a digest that does not match the bytes of {}",
+            sidecar_path.display(),
+            wasm_path.display()
+        );
+        checked.push(name.to_owned());
+    }
+
+    assert!(
+        checked.len() >= 10,
+        "expected at least 10 fixtures with a digest sidecar under {}, found {}: {checked:?}",
+        dir.display(),
+        checked.len()
+    );
+}
