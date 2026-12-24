@@ -282,3 +282,78 @@ shared memory per block. The i-quant conformance test passes on the GPU.
 All five answer "Paris". The 2- and 3-bit i-quants decode no faster
 than `Q4_K_M` (17.5 ms): their Kernels are bound by grid lookups and sign
 handling, not bytes; their value is fitting larger models.
+
+## Evidence: real Q5_K_M, and the recorded forms (run 51583923653, commit `8ae6286c`)
+
+One RTX 3060; the CPU rows are the optimized CPU Provider with 3 threads on
+the same node. 64 greedy tokens after "The capital of France is", second
+request of the process. "Forms" is what the load recorded for each weight
+(task 2.3).
+
+| Checkpoint | Provider | Forms | Load | TTFT | TPOT |
+|---|---|---|---|---|---|
+| Qwen2.5 1.5B `Q5_K_M` | CUDA | 169 packed `Q5_K` 882.1 MiB, 29 packed `Q6_K` 337.6 MiB, 141 full precision 0.6 MiB | 7.3 s | 20.6 ms | 15.63 ms |
+| Qwen2.5 1.5B `Q5_K_M` | CPU | the same | 7.3 s | 244.8 ms | 93.39 ms |
+| Qwen2.5 0.5B `Q8_0` | CUDA | 170 packed `Q8_0` 638.5 MiB, 121 full precision 0.3 MiB | 4.6 s | 4.6 ms | 2.99 ms |
+| Qwen2.5 0.5B `Q8_0`, `MAGNETAR_CUDA_PACKED_WEIGHTS=0` | CUDA | 170 dequantized from `Q8_0` 2403.6 MiB, 121 full precision 0.3 MiB | 8.8 s | 12.3 ms | 6.93 ms |
+| Qwen2.5 0.5B `Q8_0` | CPU | as packed on CUDA | 4.3 s | 70.5 ms | 33.41 ms |
+
+No quantized matrix was dequantized unless it was asked for. The `Q5_K_M`
+answers "Paris" and gives the same 64 tokens on both Providers.
+
+The `Q5_K_M` decode step is slower on CUDA than it should be: 15.63 ms for a
+1.3 GB file, where the 4.4 GB `Q4_K_M` of Mistral 7B takes 16.77 ms in the
+same run. Its step was not captured. The gated product had one Kernel for two
+matrices of one format among some formats only; `Q5_K`, `Q6_K` and mixed
+pairs took two products and a combination, whose outputs are allocated, which
+a captured step forbids. The whole step then runs node by node. The cause is
+in the CUDA Provider and does not change a result; its fix is measured apart.
+
+## Evidence: GPTQ-Int4 as `Q4_0` blocks
+
+Qwen2.5-0.5B-Instruct-GPTQ-Int4, as its publisher released it. The Hugging
+Face loader rewrites its 168 symmetric projections as `Q4_0` blocks with the
+same values. One RTX 3060, 64 tokens, second request, run 51583923653:
+
+| Weights | Forms | Load | TTFT | TPOT |
+|---|---|---|---|---|
+| packed, int8 activations (default) | 168 packed `Q4_0` 192.0 MiB, 123 full precision 1038.9 MiB | 5.1 s | 5.7 ms | 3.23 ms |
+| packed, `f32` activations | the same | 5.3 s | 50.6 ms | 45.40 ms |
+| dequantized | 168 dequantized 1365.0 MiB, 123 full precision 1038.9 MiB | 6.7 s | 11.5 ms | 6.16 ms |
+| packed, optimized CPU Provider, 3 threads | as packed | 5.6 s | 65.4 ms | 30.10 ms |
+
+- With `f32` activations, the packed and the dequantized weights give the same
+  64 tokens, and so does the CPU. That is the conformance check. It is not a
+  mode to run: `Q4_0` has no captured `f32` Kernel, so the step runs node by
+  node.
+- With int8 activations on CUDA the text leaves the other three at the 43rd
+  token. All four answer "Paris".
+- The full precision part is the embedding and the output head, which this
+  export does not quantize.
+
+**Against the unquantized checkpoint.** The first 3 texts of the pinned
+corpus, 600 tokens each, 128 tokens scored after each; optimized CPU Provider,
+4 threads, on a shared development machine whose load moves the times:
+
+| | Unquantized | GPTQ, packed |
+|---|---|---|
+| Weights | 2403.9 MiB | 1230.9 MiB |
+| Perplexity over 384 tokens | 9.223 | 10.286 (+11.5 %) |
+| Median TTFT | 4572 ms | 4144 ms |
+| TPOT | 48.01 ms | 56.20 ms |
+
+The logits differ by 0.69 on average and 11.05 at most, the most likely token
+is the same at 312 of 384 positions, and no text keeps the same 128 greedy
+tokens.
+
+The loss is the export's, not the reading's. A separate decoder (NumPy, from
+the GPTQ layout alone) compared all 168 projections with the original weights:
+the relative error has a median of 0.150 and a maximum of 0.243, which is what
+4 bits with one scale per 128 weights leaves. A3 sets no threshold here, since
+it compares two paths over one checkpoint.
+
+Three texts are few: this shows that the codes, scales and layout are read
+right, not how good the export is. The same comparison over 48 texts on CUDA is
+a step of the runner's `gguf` suite and has not completed yet: its first run
+stopped before loading a model, because the prompts were longer than the
+corpus allows.
