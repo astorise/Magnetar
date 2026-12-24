@@ -454,7 +454,8 @@ impl ProductionLoadedModel {
             max_state_bytes: destination.max_state_bytes,
         };
         // Admission publishes the envelope to the caller's store only when every
-        // check has passed. Binding below can still fail; then it is released.
+        // check has passed. Binding below can still fail; then the session is
+        // released unbound, which also returns its single-use envelope unspent.
         store.import_with_recurrent(
             session.session.clone(),
             bytes,
@@ -466,7 +467,7 @@ impl ProductionLoadedModel {
         // was prepared for: `prepare_history_decode_step` refuses a state whose
         // Provider differs from the plan's.
         let Some(binding) = session.plans.decode.scope.provider.clone() else {
-            store.release(&session.session);
+            store.release_unbound(&session.session);
             return Err(InferenceStateError::Binding { field: "provider" });
         };
         match self.bind_restored_cache(
@@ -484,7 +485,7 @@ impl ProductionLoadedModel {
                 Ok(())
             }
             Err(error) => {
-                store.release(&session.session);
+                store.release_unbound(&session.session);
                 Err(error)
             }
         }

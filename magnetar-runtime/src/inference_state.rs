@@ -1448,6 +1448,24 @@ impl InferenceStateStore {
         }
     }
 
+    /// Releases a session that `import_with_recurrent` published in the same
+    /// call and that was then refused before it was bound. Its single-use
+    /// envelope is taken back out of the replay ledger, so the same bytes can
+    /// be restored later. Use [`InferenceStateStore::release`] once a restore
+    /// has completed: that keeps the envelope spent.
+    pub fn release_unbound(&mut self, session: &InferenceSessionId) -> bool {
+        match self.sessions.remove(session) {
+            Some(envelope) => {
+                self.reserved_bytes -= envelope.payload_bytes();
+                if envelope.authorization.single_use {
+                    self.consumed.remove(&envelope.authorization.envelope_id);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn reserved_bytes(&self) -> u64 {
         self.reserved_bytes
     }

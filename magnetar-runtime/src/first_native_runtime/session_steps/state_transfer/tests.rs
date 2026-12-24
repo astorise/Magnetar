@@ -6,6 +6,7 @@ use super::super::*;
 use super::*;
 use crate::GenerationParameters;
 use crate::inference_state::{STATE_ENVELOPE_MAGIC, decode_envelope, token_identity_digest};
+use crate::memory::{MemoryManager, MemoryManagerConfig};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -1098,4 +1099,137 @@ fn a_hybrid_snapshot_is_not_restored_at_another_position() {
             field: "committed_tokens",
         },
     );
+}
+
+/// Restores `bytes` at the session's destination, as a step-path restore does.
+fn restore_once(
+    model: &mut ProductionLoadedModel,
+    store: &mut InferenceStateStore,
+    bytes: &[u8],
+    prefix: &[TokenId],
+) -> Result<(FirstNativeStepSession, SamplingRngState), InferenceStateError> {
+    model.step_import_state(
+        store,
+        bytes,
+        &limits(),
+        &destination(),
+        PromptInput::PlainText(PROMPT.into()),
+        16,
+        prefix,
+    )
+}
+
+/// Exports a single-use snapshot of a session at three committed tokens.
+fn single_use_export(
+    model: &mut ProductionLoadedModel,
+    envelope_id: &str,
+) -> (Vec<u8>, Vec<TokenId>) {
+    let mut source = begin(model, 16);
+    let prefix = committed_greedy_prefix(model, &mut source, 3);
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    let bytes = model
+        .step_export_state(
+            &source,
+            &rng,
+            single_use_authorization(envelope_id),
+            &limits(),
+        )
+        .expect("export");
+    (bytes, prefix)
+}
+
+#[test]
+fn a_bind_refusal_on_the_step_path_leaves_a_single_use_envelope_unspent() {
+    let mut model = loaded_model();
+    let (bytes, prefix) = single_use_export(&mut model, "bind-refusal");
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    // Admission needs no Runtime memory, so it passes; binding allocates the
+    // restored K and V stores, which a one-byte Runtime budget refuses.
+    let roomy = std::mem::replace(
+        model.runtime.memory_mut(),
+        MemoryManager::new(MemoryManagerConfig {
+            max_runtime_bytes: Some(1),
+            ..MemoryManagerConfig::default()
+        }),
+    );
+    let refused = restore_once(&mut model, &mut store, &bytes, &prefix);
+    let _tight = std::mem::replace(model.runtime.memory_mut(), roomy);
+    assert!(
+        matches!(
+            refused.err(),
+            Some(InferenceStateError::QuotaExceeded { .. } | InferenceStateError::Binding { .. })
+        ),
+        "the bind must refuse after admission"
+    );
+    assert_eq!(store.reserved_bytes(), 0);
+    assert_eq!(store.consumed_envelope_count(), 0);
+    // The same envelope restores once the bind has room again.
+    assert!(
+        restore_once(&mut model, &mut store, &bytes, &prefix).is_ok(),
+        "a single-use envelope refused at bind time is still unspent"
+    );
+}
+
+#[test]
+fn a_refused_bind_releases_the_stores_it_already_admitted() {
+    let mut model = loaded_model();
+    let mut source = begin(&mut model, 16);
+    let prefix = committed_greedy_prefix(&mut model, &mut source, 3);
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    let bytes = model
+        .step_export_state(&source, &rng, authorization("partial-bind"), &limits())
+        .expect("export");
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    // A probe restore in the roomy budget tells the size of one K/V store: the
+    // first KvCache allocation a bind makes is layer 0's K store.
+    let before = model
+        .runtime
+        .memory()
+        .allocations()
+        .map(|allocation| allocation.id)
+        .max();
+    let (probe, _) = restore_once(&mut model, &mut store, &bytes, &prefix).expect("probe");
+    let store_bytes = model
+        .runtime
+        .memory()
+        .allocations()
+        .filter(|allocation| before.is_none_or(|last| allocation.id > last))
+        .find(|allocation| allocation.request.class == MemoryAllocationClass::KvCache)
+        .expect("the probe bind admitted a K/V store")
+        .request
+        .size_bytes;
+    assert!(store.release(probe.session_id()));
+    // A budget of exactly one store admits layer 0's K store and refuses its V
+    // store: the bind then discards the K store it already admitted.
+    let roomy = std::mem::replace(
+        model.runtime.memory_mut(),
+        MemoryManager::new(MemoryManagerConfig {
+            max_runtime_bytes: Some(store_bytes),
+            ..MemoryManagerConfig::default()
+        }),
+    );
+    let refused = restore_once(&mut model, &mut store, &bytes, &prefix);
+    let tight = std::mem::replace(model.runtime.memory_mut(), roomy);
+    assert!(matches!(
+        refused.err(),
+        Some(InferenceStateError::QuotaExceeded { field: "memory" })
+    ));
+    let live = tight
+        .allocations()
+        .filter(|allocation| tight.is_live_allocation(allocation.id))
+        .count();
+    assert_eq!(live, 0, "the refused bind leaves no K/V store allocated");
+}
+
+#[test]
+fn a_completed_single_use_restore_stays_spent_after_its_session_is_released() {
+    let mut model = loaded_model();
+    let (bytes, prefix) = single_use_export(&mut model, "spent");
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let (restored, _) = restore_once(&mut model, &mut store, &bytes, &prefix).expect("restore");
+    assert!(store.release(restored.session_id()));
+    assert!(matches!(
+        restore_once(&mut model, &mut store, &bytes, &prefix).err(),
+        Some(InferenceStateError::Replayed)
+    ));
 }
