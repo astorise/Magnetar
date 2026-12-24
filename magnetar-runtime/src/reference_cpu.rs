@@ -2370,7 +2370,7 @@ impl ReferenceCpuExecutor {
     /// exact (`keep-turboquant-kv-head-exact`).
     ///
     /// A store in any precision but `f32` is persisted as its compact codec
-    /// bytes ([`CompactStore`]) -- the real allocation the Provider's
+    /// bytes (`CompactStore`) -- the real allocation the Provider's
     /// `kv_store_stored_bytes` report counts exactly -- with no f32 mirror. An
     /// f32 store is a plain zeroed `HostTensor`.
     pub fn write_zeroed_kv_store_with_exact_head(
