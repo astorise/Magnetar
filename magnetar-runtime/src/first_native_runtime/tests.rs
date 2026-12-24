@@ -28,6 +28,7 @@ pub(super) const FIRST_NATIVE_SOURCE: &str = concat!(
 use crate::planning::*;
 
 use crate::{CapabilityVersion, Device};
+use magnetar_provider_api::provider_api::{SamplingCandidateRequest, SamplingCandidates};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -6867,6 +6868,8 @@ pub(super) struct ReplayingExecutor {
     /// Selects greedy tokens "on the Device" (`select_greedy_column`).
     pub(super) select_greedy: AtomicBool,
     pub(super) greedy_selections: AtomicU64,
+    /// Selects sampling candidates too (`select_sampling_candidates`).
+    pub(super) candidate_selections: AtomicU64,
     /// Zeroes KV stores "on the Device" (`write_zeroed_tensor`).
     pub(super) zero_on_provider: AtomicBool,
     pub(super) zeroed_tensors: AtomicU64,
@@ -6914,6 +6917,7 @@ impl ReplayingExecutor {
             capture_attempts: AtomicU64::new(0),
             select_greedy: AtomicBool::new(false),
             greedy_selections: AtomicU64::new(0),
+            candidate_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
             zeroed_tensors: AtomicU64::new(0),
             divergent_kv_stored_bytes_report: AtomicBool::new(false),
@@ -7321,6 +7325,44 @@ impl ProviderExecutionApi for ReplayingExecutor {
         }
         self.greedy_selections.fetch_add(1, Ordering::SeqCst);
         best.map(|(_, column)| column)
+    }
+    /// The candidates over the stored logits row, as a Device Provider would
+    /// select them.
+    fn select_sampling_candidates(
+        &self,
+        logits: &TensorResourceId,
+        row: u64,
+        request: &SamplingCandidateRequest,
+    ) -> Option<SamplingCandidates> {
+        if !self.select_greedy.load(Ordering::SeqCst) {
+            return None;
+        }
+        let tensor = self.inner.read_tensor(logits)?;
+        let columns = *tensor.shape.last()? as usize;
+        let scores = &tensor.data[row as usize * columns..(row as usize + 1) * columns];
+        let eligible: Vec<(u32, f32)> = scores
+            .iter()
+            .enumerate()
+            .filter(|(column, score)| {
+                let column = *column as u64;
+                score.is_finite() && !request.excluded.iter().any(|range| range.contains(&column))
+            })
+            .map(|(column, score)| (column as u32, *score))
+            .collect();
+        let maximum = eligible
+            .iter()
+            .filter(|(column, _)| !request.always.contains(column))
+            .map(|(_, score)| *score)
+            .reduce(f32::max)?;
+        let cut = maximum - request.margin;
+        self.candidate_selections.fetch_add(1, Ordering::SeqCst);
+        Some(SamplingCandidates {
+            cut,
+            scores: eligible
+                .into_iter()
+                .filter(|(column, score)| request.always.contains(column) || *score >= cut)
+                .collect(),
+        })
     }
 }
 

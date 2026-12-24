@@ -22,8 +22,8 @@ impl E2eRuntimeModelExecutionEngine {
         bucketed: bool,
         node_events: &mut Vec<PerNodeCausalEvent>,
         kv_stores: Option<KvStoreSpec>,
-        greedy: Option<&DeviceGreedyPlan>,
-    ) -> Result<(FirstNativeGraphExecutionOutput, Option<u64>), InferenceApiError> {
+        selecting: Option<&DeviceSelectionPlan<'_>>,
+    ) -> Result<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>), InferenceApiError> {
         let prompt_tokens = request.input_token_ids.len() as u64;
         let sampled_row = prompt_tokens.saturating_sub(1);
         // Right padding: the bucket's last rows repeat the last prompt
@@ -64,7 +64,7 @@ impl E2eRuntimeModelExecutionEngine {
                     vec![ids_tensor.clone(), row_tensor.clone()],
                     graph_length - prompt_tokens,
                     false,
-                    greedy,
+                    selecting,
                 )? {
                     self.step_replay.touch_prefill_namespace(graph_length);
                     return Ok(output);

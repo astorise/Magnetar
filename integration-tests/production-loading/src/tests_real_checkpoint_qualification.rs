@@ -1094,6 +1094,160 @@ fn real_checkpoint_decode_cost_profile() {
     }
 }
 
+/// `keep-sampling-on-device`: the same seeded requests with the sampling
+/// candidates selected on the Device and with every logits row downloaded, on
+/// one loaded instance, alternating. The tokens must be the same; the time
+/// per token and the host phases tell what the Device selection saves. The
+/// table is appended to `MAGNETAR_QUALIFICATION_SUMMARY_PATH`.
+#[test]
+#[ignore = "downloads/holds a ~1GB real checkpoint; manual/nightly qualification profile only"]
+fn real_checkpoint_device_sampling_comparison() {
+    let providers = selected_real_providers();
+    let tokens = env_usize("MAGNETAR_QUALIFICATION_MAX_NEW_TOKENS", 128);
+    let measured_runs = env_usize("MAGNETAR_QUALIFICATION_MEASURED_RUNS", 5);
+    let real = load_real_checkpoint(tokens);
+    let sampled = |temperature, top_p, top_k, repetition_penalty| GenerationParameters {
+        greedy: false,
+        sampling_enabled: true,
+        temperature,
+        top_p: Some(top_p),
+        top_k,
+        repetition_penalty,
+        seed: Some(7),
+        ..GenerationParameters::greedy()
+    };
+    let profiles = [
+        ("greedy", GenerationParameters::greedy()),
+        (
+            "greedy, repetition 1.1",
+            GenerationParameters {
+                repetition_penalty: Some(1.1),
+                ..GenerationParameters::greedy()
+            },
+        ),
+        // The checkpoint's own generation defaults.
+        (
+            "temperature 0.7, top-p 0.8, top-k 20, repetition 1.1",
+            sampled(0.7, 0.8, Some(20), Some(1.1)),
+        ),
+        (
+            "temperature 0.7, top-p 0.95",
+            sampled(0.7, 0.95, None, None),
+        ),
+        (
+            "temperature 1.0, top-p 0.95",
+            sampled(1.0, 0.95, None, None),
+        ),
+    ];
+    let median = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    for (device, provider) in providers {
+        let fixture = production_model_fixture(
+            real.ingested.manifest.clone(),
+            real.tokenizer_metadata.clone(),
+            Arc::clone(&real.tokenizer),
+        )
+        .unwrap();
+        let mut model = ProductionLoadedModel::load_with_component(
+            fixture,
+            real.ingested.payload_source.as_ref(),
+            real.trust_store.clone(),
+            provider,
+            Some(real.component.clone()),
+        )
+        .expect("the real checkpoint loads");
+        let mut summary = format!(
+            "### Sampling on the Device against the host: {device}\n\n\
+             {tokens} new tokens, median of {measured_runs} alternating runs; host phases in ms \
+             per decode step.\n\n\
+             | Request | TPOT host (ms) | TPOT Device (ms) | Sampling host | Sampling Device | \
+             Logits copy host | Logits copy Device |\n|---|---|---|---|---|---|---|\n",
+        );
+        for (label, parameters) in &profiles {
+            let mut run = |on_device: bool| {
+                model.set_device_selection(on_device);
+                model.enable_phase_attribution();
+                let mut recorder = TraceRecorder::start();
+                let outcome = model
+                    .generate_streaming(
+                        ProductionGenerationRequest {
+                            prompt: PromptInput::PlainText(REAL_PROMPT.into()),
+                            parameters: parameters.clone(),
+                            stop_conditions: StopConditions::default(),
+                            max_new_tokens: Some(tokens),
+                            max_generation_millis: None,
+                        },
+                        None,
+                        &mut |event| {
+                            if let GenerationStreamEvent::Token { .. } = event {
+                                recorder.token();
+                            }
+                            ControlFlow::Continue(())
+                        },
+                    )
+                    .expect("the request generates");
+                let output = &outcome.result.output;
+                let metrics = recorder.finish(output.usage.prompt_tokens).metrics();
+                let phases = phase_rows(&model.take_phase_attribution(), StepKind::Decode);
+                let phase_ms = |name: &str| {
+                    phases
+                        .iter()
+                        .filter(|row| row["phase"] == name)
+                        .filter_map(|row| row["ms_per_step"].as_f64())
+                        .sum::<f64>()
+                };
+                (
+                    output.generated_token_ids.clone(),
+                    metrics
+                        .time_per_output_token_ms
+                        .expect("several tokens are generated"),
+                    phase_ms("sampling"),
+                    phase_ms("logits_extract"),
+                )
+            };
+            let (expected, ..) = run(false);
+            run(true);
+            let mut measured = [Vec::new(), Vec::new()];
+            for index in 0..2 * measured_runs {
+                // host, Device, Device, host, ...
+                let on_device = matches!(index % 4, 1 | 2);
+                let (ids, tpot, sampling, copy) = run(on_device);
+                assert_eq!(
+                    ids, expected,
+                    "{label}: the Device selection changed the tokens"
+                );
+                measured[usize::from(on_device)].push((tpot, sampling, copy));
+            }
+            let of = |side: usize, pick: fn(&(f64, f64, f64)) -> f64| {
+                median(measured[side].iter().map(pick).collect())
+            };
+            let line = format!(
+                "| {label} ({} tokens) | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} |\n",
+                expected.len(),
+                of(0, |run| run.0),
+                of(1, |run| run.0),
+                of(0, |run| run.1),
+                of(1, |run| run.1),
+                of(0, |run| run.2),
+                of(1, |run| run.2),
+            );
+            eprint!("[{device}] {line}");
+            summary.push_str(&line);
+        }
+        model.unload().expect("the real checkpoint unloads");
+        if let Some(path) = std::env::var_os("MAGNETAR_QUALIFICATION_SUMMARY_PATH") {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut file, format!("{summary}\n").as_bytes()).unwrap();
+        }
+    }
+}
+
 /// Mean host time per step of `kind` for every phase, largest first, with
 /// the step time no phase covers as a final `unattributed` row.
 fn phase_rows(report: &PhaseAttributionReport, kind: StepKind) -> Vec<serde_json::Value> {
