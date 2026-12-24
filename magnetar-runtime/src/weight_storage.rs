@@ -66,10 +66,6 @@ impl WeightStorageReport {
         self.weights.clear();
     }
 
-    pub fn get(&self, name: &str) -> Option<WeightStorage> {
-        self.weights.get(name).copied()
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = (&str, WeightStorage)> {
         self.weights
             .iter()

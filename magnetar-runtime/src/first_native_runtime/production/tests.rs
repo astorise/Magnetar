@@ -200,6 +200,61 @@ fn load_wide_head_model() -> ProductionLoadedModel {
     .expect("the model loads")
 }
 
+/// A loaded model says how each of its weights is stored: the one Q8_0 matrix
+/// of this artifact, which the Reference CPU declines, as dequantized, and
+/// every other weight at full precision.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_loaded_model_says_how_each_weight_is_stored() {
+    use crate::packed_weight::PackedWeightFormat;
+    use crate::weight_storage::{DequantizedReason, WeightStorage, WeightStorageForm};
+
+    let (mut fixture, mut payload_source) = production_shaped_fixture(wide_head_fixture_config());
+    let matrix = fixture
+        .manifest
+        .tensors
+        .iter_mut()
+        .find(|tensor| tensor.name.contains("up_proj") && tensor.shape == [64, 64])
+        .expect("a 64 by 64 projection");
+    let quantized = matrix.name.clone();
+    // 128 blocks: a scale of 1.0, then 32 codes.
+    let blocks = [&[0x00, 0x3C][..], &[3; 32]].concat().repeat(128);
+    matrix.storage_dtype = ModelDType::Q8;
+    matrix.size_bytes = Some(blocks.len() as u64);
+    payload_source
+        .bytes_by_name
+        .insert(quantized.clone(), blocks);
+    let expected: BTreeMap<_, _> = fixture
+        .manifest
+        .tensors
+        .iter()
+        .map(|tensor| {
+            let form = if tensor.name == quantized {
+                WeightStorageForm::Dequantized {
+                    from: PackedWeightFormat::Q8_0,
+                    reason: DequantizedReason::DeclinedByProvider,
+                }
+            } else {
+                WeightStorageForm::FullPrecision
+            };
+            let bytes = 4 * tensor.shape.iter().product::<u64>();
+            (tensor.name.as_str(), WeightStorage { form, bytes })
+        })
+        .collect();
+
+    let model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads");
+    let report = model.weight_storage().expect("the instance is loaded");
+    assert_eq!(report.iter().collect::<BTreeMap<_, _>>(), expected);
+    let dequantized: Vec<_> = report.dequantized().map(|(name, _)| name).collect();
+    assert_eq!(dequantized, [quantized.as_str()]);
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 fn generate_three_greedy_tokens(
     model: &mut ProductionLoadedModel,
