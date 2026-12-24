@@ -350,6 +350,17 @@ converts them. AWQ, and GPTQ with zero points of its own, have since got a packe
 (`Q4Zp`) and load without the option; only their projections whose groups are not whole
 blocks of 32 inputs still need it.
 
+**I7 B10 exception for drawn steps.** The scenario of `keep-sampling-on-device` keeps its
+exception "except for a step its candidates do not settle". Reason: a candidate set cannot
+always settle a drawn step (the nucleus is not closed, or fewer than `k` columns are above
+the cut), and reading the row then is what keeps the result bit-identical to the whole-row
+sampler. Measured share: about 3 to 15 % of the steps of the three drawn requests in run
+51589936510 (one RTX 3060, Qwen2.5-0.5B-Instruct in `f32`). Greedy requests read no row in
+decode. Fallback: the whole row, bit-identical. Not covered: quality against the reference
+profile for drawn steps, which is not tested; task 2.2 stays unticked until a test of it runs
+on the head, or until this decision is ratified as putting drawn steps out of scope of B10.
+Taken by the tech lead under the owner's delegation, 2026-12-24.
+
 ## What this unblocks
 
 - Ready to implement in this repository: B1/B2 qualification harness, H1, the Track A

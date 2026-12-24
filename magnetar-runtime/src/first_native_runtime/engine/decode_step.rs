@@ -189,7 +189,7 @@ impl E2eRuntimeModelExecutionEngine {
         request: &GenerationRequest,
         generated_tokens: &[TokenId],
         execution_plan: Option<&mut PreparedExecutionPlan>,
-        greedy: Option<&crate::SamplingRequest>,
+        selecting: Option<&crate::SamplingRequest>,
     ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
         let kv_clock = runtime.phase_ledger().clock();
         self.validate_kv_request_owner(request)?;
@@ -240,7 +240,7 @@ impl E2eRuntimeModelExecutionEngine {
             request,
             generated_tokens,
             execution_plan,
-            greedy,
+            selecting,
             kv_state,
         );
         if result.is_err() {

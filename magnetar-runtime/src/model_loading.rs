@@ -1424,10 +1424,10 @@ fn dequantized_weights_refusal(manifest: &ModelManifest) -> Option<String> {
     }
     let example = example?;
     Some(format!(
-        "{count} weights, such as '{example}', are in a {} layout the Runtime has no packed format \
-         for, and would take {:.1} MiB as f32: set \
-         ProductionLoadOptions::allow_dequantized_weights to load them so",
-        formats.into_iter().collect::<Vec<_>>().join(" and "),
+        "{count} weights, such as '{example}', cannot be kept in their quantized form ({}): their \
+         loader dequantized them, to {:.1} MiB of f32 values. To load these values, set \
+         ProductionLoadOptions::allow_dequantized_weights",
+        formats.into_iter().collect::<Vec<_>>().join(", "),
         bytes as f64 / f64::from(1 << 20)
     ))
 }

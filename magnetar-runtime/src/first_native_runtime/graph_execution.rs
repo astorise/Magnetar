@@ -3176,13 +3176,6 @@ pub(super) fn execute_first_native_graph_nodes(
     Ok((dispatch_result, materialized_bindings, updated_layer_kv))
 }
 
-/// Replays a request's captured decode step at `absolute_position`
-/// (`capture-and-replay-cuda-graphs`). `None` when the capture can no longer
-/// be replayed: the step must run per node.
-/// A plain greedy step's Device selection: the excluded logits columns and
-/// the temperature (`sampling::device_greedy_plan`).
-pub(super) type DeviceGreedyPlan = (Vec<std::ops::Range<u64>>, f32);
-
 /// Reports why a decode step was not captured or not replayed, when
 /// `MAGNETAR_STEP_CAPTURE_TRACE=1`: either silently falls back to running
 /// the step per node, so a Provider's capture support is otherwise only
@@ -3193,20 +3186,22 @@ pub(super) fn trace_step_capture(what: &str, reason: impl std::fmt::Display) {
     }
 }
 
-/// Replays a recorded decode step. With `greedy`, the Provider selects the
-/// step's token on the Device when it can: the output then holds no logits
-/// and the selected column comes back instead.
+/// Replays a request's captured decode step at `absolute_position`
+/// (`capture-and-replay-cuda-graphs`). `None` when the capture can no longer
+/// be replayed: the step must run per node. With `selecting`, the Provider
+/// selects the step's token, or its candidates, on the Device when it can: the
+/// output then holds no logits and the selection comes back instead.
 pub(super) fn replay_decode_step(
     runtime: &mut Runtime,
     recorded: &RecordedDecodeStep,
     inputs: Vec<HostTensor>,
     absolute_position: u64,
-    greedy: Option<&DeviceGreedyPlan>,
-) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<u64>)>, InferenceApiError> {
+    selecting: Option<&DeviceSelectionPlan<'_>>,
+) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>)>, InferenceApiError> {
     let Some(offset) = absolute_position.checked_sub(recorded.position) else {
         return Ok(None);
     };
-    replay_recorded_step(runtime, recorded, inputs, offset, true, greedy)
+    replay_recorded_step(runtime, recorded, inputs, offset, true, selecting)
 }
 
 /// Replays a recorded step with `offset`: a decode step's position
@@ -3218,8 +3213,8 @@ pub(super) fn replay_recorded_step(
     inputs: Vec<HostTensor>,
     offset: u64,
     advance_kv_rows: bool,
-    greedy: Option<&DeviceGreedyPlan>,
-) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<u64>)>, InferenceApiError> {
+    selecting: Option<&DeviceSelectionPlan<'_>>,
+) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>)>, InferenceApiError> {
     let mut layer_kv = recorded.layer_kv.clone();
     for layer in layer_kv.values_mut().filter(|_| advance_kv_rows) {
         let Some(rows) = layer.rows.and_then(|rows| rows.checked_add(offset)) else {
@@ -3246,9 +3241,7 @@ pub(super) fn replay_recorded_step(
     let last_row = logits_shape
         .first()
         .map_or(0, |rows| rows.saturating_sub(1));
-    let selected = greedy.and_then(|(excluded, temperature)| {
-        executor.select_greedy_column(logits_resource, last_row, excluded, *temperature)
-    });
+    let selected = selecting.and_then(|plan| plan.select(&*executor, logits_resource, last_row));
     let bindings = match selected {
         Some(_) => BTreeMap::new(),
         None => materialize_first_native_graph_bindings(

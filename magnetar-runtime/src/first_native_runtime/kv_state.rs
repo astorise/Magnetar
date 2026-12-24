@@ -417,8 +417,8 @@ impl E2eRuntimeModelExecutionEngine {
         decode_index: usize,
         node_events: &mut Vec<PerNodeCausalEvent>,
         kv_stores: Option<KvStoreSpec>,
-        greedy: Option<&DeviceGreedyPlan>,
-    ) -> Result<(FirstNativeGraphExecutionOutput, Option<u64>), InferenceApiError> {
+        selecting: Option<&DeviceSelectionPlan<'_>>,
+    ) -> Result<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>), InferenceApiError> {
         let ids_tensor =
             HostTensor::new([1], vec![token as f32]).map_err(runtime_generation_failed)?;
         let key = Self::kv_state_key(request);
@@ -450,7 +450,7 @@ impl E2eRuntimeModelExecutionEngine {
                 absolute_position,
                 node_events,
                 kv_stores,
-                greedy,
+                selecting,
                 pooled,
             )? {
                 return Ok(output);
@@ -463,7 +463,7 @@ impl E2eRuntimeModelExecutionEngine {
                     &recorded,
                     vec![ids_tensor.clone()],
                     absolute_position,
-                    greedy,
+                    selecting,
                 )? {
                     return Ok(output);
                 }
@@ -512,7 +512,7 @@ impl E2eRuntimeModelExecutionEngine {
                 absolute_position,
                 node_events,
                 kv_stores,
-                greedy,
+                selecting,
             );
         }
         execute_first_native_graph_namespaced(
@@ -555,9 +555,10 @@ impl E2eRuntimeModelExecutionEngine {
         absolute_position: u64,
         node_events: &mut Vec<PerNodeCausalEvent>,
         kv_stores: Option<KvStoreSpec>,
-        greedy: Option<&DeviceGreedyPlan>,
+        selecting: Option<&DeviceSelectionPlan<'_>>,
         key: PooledDecodeKey,
-    ) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<u64>)>, InferenceApiError> {
+    ) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>)>, InferenceApiError>
+    {
         let namespace = pooled_decode_namespace(key.1, &key.0);
         let capture = match self.step_replay.pooled_decode_stage(&key) {
             RecordingStage::Declined => return Ok(None),
@@ -567,7 +568,7 @@ impl E2eRuntimeModelExecutionEngine {
                     &recorded.0,
                     vec![ids_tensor.clone()],
                     absolute_position,
-                    greedy,
+                    selecting,
                 )? {
                     return Ok(Some(output));
                 }

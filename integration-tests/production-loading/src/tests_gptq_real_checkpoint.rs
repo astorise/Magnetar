@@ -19,7 +19,7 @@
 
 use crate::{
     tests_gguf_real_checkpoint_smoke::{
-        cuda_provider, generate_ingested, load_ingested, native_cpu_provider,
+        assert_kept_packed, cuda_provider, generate_ingested, load_ingested, native_cpu_provider,
     },
     tests_kv_precision_quality::{Run, corpus, corpus_prompts, median, parse_cases, run},
     tests_real_checkpoint_smoke::{
@@ -37,7 +37,7 @@ use magnetar_runtime::{
     KvPrecisions, Provider,
     packed_weight::PackedWeightFormat,
     production_model_ingestion::{ProductionIngestionResult, ProductionModelArtifactIngestor},
-    weight_storage::{WeightStorageForm, WeightStorageReport},
+    weight_storage::WeightStorageReport,
 };
 use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
@@ -166,33 +166,11 @@ const UNQUANTIZED: Checkpoint = Checkpoint {
 };
 
 impl Checkpoint {
-    /// Every projection must be kept as the checkpoint's blocks, or, with the
-    /// Provider's packed weights turned off, be recorded as dequantized from
-    /// them.
+    /// Every projection must be kept as the checkpoint's blocks.
     fn assert_projections_packed(&self, weights: &WeightStorageReport) {
-        let Some(blocks) = self.blocks else {
-            return;
-        };
-        let packed = weights
-            .iter()
-            .filter(|(_, weight)| weight.form == WeightStorageForm::Packed(blocks))
-            .count();
-        let declined = [
-            "MAGNETAR_CUDA_PACKED_WEIGHTS",
-            "MAGNETAR_CPU_PACKED_WEIGHTS",
-        ]
-        .iter()
-        .any(|variable| std::env::var(variable).as_deref() == Ok("0"));
-        assert_eq!(
-            (packed, weights.dequantized().count()),
-            if declined {
-                (0, PROJECTIONS)
-            } else {
-                (PROJECTIONS, 0)
-            },
-            "projections kept as {} blocks, and dequantized: {weights}",
-            blocks.as_str()
-        );
+        if let Some(blocks) = self.blocks {
+            assert_kept_packed(weights, &[(blocks, PROJECTIONS)]);
+        }
     }
 }
 
@@ -249,11 +227,12 @@ fn real_public_awq_checkpoint_quality_on_cuda() {
     }
 }
 
-/// How far the quantized checkpoint may move the perplexity of its reference.
-/// The loss is its publisher's, so this is no quality target: it is twice what
-/// the first texts lose (11.5 %), to catch codes or scales read in the wrong
-/// place.
-const MAX_PERPLEXITY_CHANGE: f64 = 0.25;
+/// How far the perplexity may move from the reference's before the test says
+/// the checkpoint is misread. This judges the reading, not the export: the loss
+/// is its publisher's, and no quality threshold applies to it. It is twice what
+/// the export loses (11.2 % over 48 texts), and codes or scales read in the
+/// wrong place lose far more.
+const MISREAD_PERPLEXITY_CHANGE: f64 = 0.25;
 
 /// The quantized checkpoint against the one it was quantized from, on the pinned
 /// corpus (`execute-direct-quantized-weights` 3.2): perplexity and logits over
@@ -350,7 +329,7 @@ fn quality(
     );
     assert_eq!(logits.invalid, 0, "every logit is finite on both sides");
     assert!(
-        change.abs() <= MAX_PERPLEXITY_CHANGE,
+        change.abs() <= MISREAD_PERPLEXITY_CHANGE,
         "the perplexity moves by {:+.1} %: the checkpoint is not read as it was written",
         change * 100.0
     );

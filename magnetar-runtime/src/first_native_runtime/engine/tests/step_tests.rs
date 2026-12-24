@@ -399,6 +399,41 @@ fn provider_zeroed_kv_stores_match_host_written_zeros() {
 /// the selected token is the one host sampling picks from those logits.
 #[test]
 fn replayed_greedy_steps_select_their_token_on_the_provider() {
+    let executor = replayed_steps_select_on_the_provider(GenerationParameters::greedy());
+    assert!(executor.greedy_selections.load(Ordering::SeqCst) > 0);
+    assert_eq!(executor.candidate_selections.load(Ordering::SeqCst), 0);
+}
+
+/// The same for steps that draw their token, or that penalize the history:
+/// the Provider returns candidates, and the host finishes the step on them
+/// with the result, and the random stream, the whole row gives.
+#[test]
+fn replayed_drawn_steps_select_their_candidates_on_the_provider() {
+    let drawn = GenerationParameters {
+        greedy: false,
+        sampling_enabled: true,
+        temperature: 0.8,
+        top_p: Some(0.9),
+        repetition_penalty: Some(1.1),
+        seed: Some(11),
+        ..GenerationParameters::greedy()
+    };
+    let penalized = GenerationParameters {
+        repetition_penalty: Some(1.3),
+        ..GenerationParameters::greedy()
+    };
+    for parameters in [drawn, penalized] {
+        let executor = replayed_steps_select_on_the_provider(parameters);
+        assert_eq!(executor.greedy_selections.load(Ordering::SeqCst), 0);
+        assert!(executor.candidate_selections.load(Ordering::SeqCst) > 0);
+    }
+}
+
+/// Checks each step a Provider selects on against host sampling of the same
+/// logits; every replayed step must be one.
+fn replayed_steps_select_on_the_provider(
+    parameters: GenerationParameters,
+) -> Arc<ReplayingExecutor> {
     let decode_steps = 6;
     // The logits each step produces, with host selection.
     let (logits, _, _) = run_replaying_decode(true, true, decode_steps, |_, _| {});
@@ -427,7 +462,7 @@ fn replayed_greedy_steps_select_their_token_on_the_provider() {
             generation_tokenizer_reference(&fixture),
             tokenized,
             decode_steps + 1,
-            GenerationParameters::greedy(),
+            parameters,
             StopConditions::default(),
             StreamingMode::Disabled,
         ),
@@ -451,7 +486,7 @@ fn replayed_greedy_steps_select_their_token_on_the_provider() {
     let mut generated = vec![1];
     let mut selected_steps = 0;
     for (index, step_logits) in logits.iter().enumerate().skip(1) {
-        let greedy = crate::generation::sampling_request_for(
+        let sampling = crate::generation::sampling_request_for(
             &request,
             &generated,
             Vec::new(),
@@ -460,8 +495,8 @@ fn replayed_greedy_steps_select_their_token_on_the_provider() {
         )
         .unwrap();
         assert!(
-            crate::sampling::device_greedy_plan(&greedy, step_logits.len()).is_some(),
-            "a greedy request without logits is a Device selection candidate"
+            crate::sampling::device_selection_plan(&sampling, step_logits.len()).is_some(),
+            "the request is a Device selection candidate"
         );
         let step = engine
             .execute_generation_step_selecting(
@@ -469,7 +504,7 @@ fn replayed_greedy_steps_select_their_token_on_the_provider() {
                 &request,
                 &generated,
                 Some(&mut plans.decode),
-                &greedy,
+                &sampling,
             )
             .unwrap();
         // What host sampling picks from this step's logits.
@@ -480,20 +515,15 @@ fn replayed_greedy_steps_select_their_token_on_the_provider() {
         let (host, _) =
             decode_step_from_sampling(&request, &generated, host_logits, SamplingPolicy::default())
                 .unwrap();
-        match step.device_greedy_column {
-            Some(column) => {
+        match &step.device_selection {
+            Some(selection) => {
                 selected_steps += 1;
                 assert!(step.logits.is_empty(), "step {index}");
-                let (device, _) = crate::generation::decode_step_from_device_greedy(
-                    &request, &generated, &greedy, column,
+                let (device, _) = crate::generation::decode_step_from_device_selection(
+                    &request, &generated, &sampling, selection,
                 )
                 .unwrap();
-                assert_eq!(
-                    device.selected_token_id, host.selected_token_id,
-                    "step {index}"
-                );
-                assert_eq!(device.token_rank, host.token_rank, "step {index}");
-                assert_eq!(device.finish_hint, host.finish_hint, "step {index}");
+                assert_eq!(device, host, "step {index}");
             }
             None => assert_eq!(step.logits.len(), step_logits.len(), "step {index}"),
         }
@@ -506,10 +536,10 @@ fn replayed_greedy_steps_select_their_token_on_the_provider() {
     // Only replayed steps (after the capture at the second decode step)
     // select on the Provider.
     assert_eq!(selected_steps, decode_steps - 2);
-    assert_eq!(
-        executor.greedy_selections.load(Ordering::SeqCst),
-        selected_steps as u64
-    );
+    let asked = executor.greedy_selections.load(Ordering::SeqCst)
+        + executor.candidate_selections.load(Ordering::SeqCst);
+    assert_eq!(asked, selected_steps as u64);
+    executor
 }
 
 #[test]
