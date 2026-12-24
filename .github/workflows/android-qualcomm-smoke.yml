@@ -63,14 +63,21 @@ jobs:
           fi
           echo "providers/qnn SHA: $(git -C providers/qnn rev-parse HEAD)"
 
+      - name: Look for rustup
+        id: rustup
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if PATH="$HOME/.cargo/bin:$PATH" command -v rustup; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install rustup
+        if: steps.rustup.outputs.found != 'true'
+        run: tools/install-rustup.sh
+
       - name: Install pinned Rust toolchain and Android target
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup show
           rustup target add "$TARGET"
 
