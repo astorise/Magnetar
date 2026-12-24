@@ -493,28 +493,18 @@ fn generate_gguf_with(
     );
 }
 
-/// Loads `ingested` on `provider`, generates from `prompt`, and reports the
-/// load since `load_started`, the speed, the forms of the weights and the
-/// tokens. Returns those forms.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_ingested(
-    label: &str,
-    prompt: &str,
-    mut ingested: ProductionIngestionResult,
+/// Loads an ingested checkpoint on `provider`, with its architecture's own
+/// Component, to generate `max_tokens` tokens at most.
+pub(crate) fn load_ingested(
+    ingested: &mut ProductionIngestionResult,
     tokenizer: Arc<dyn Tokenizer + Send + Sync>,
-    load_started: Instant,
     provider: Arc<dyn magnetar_runtime::Provider>,
-    device_count: usize,
-    devices: &str,
-) -> WeightStorageReport {
-    use magnetar_runtime::{
-        GenerationParameters, GenerationStreamEvent, ProductionGenerationRequest,
-        ProductionLoadedModel, PromptInput, StopConditions,
-    };
-    use std::ops::ControlFlow;
+    max_tokens: u32,
+) -> magnetar_runtime::ProductionLoadedModel {
+    use magnetar_runtime::ProductionLoadedModel;
 
     ingested.manifest.generation = Some(magnetar_runtime::model::ModelGenerationDefaults {
-        max_tokens: Some(64),
+        max_tokens: Some(max_tokens),
         ..Default::default()
     });
     let tokenizer_metadata = tokenizer.metadata().clone();
@@ -530,14 +520,37 @@ pub(crate) fn generate_ingested(
     )
     .expect("production fixture builds from the real ingested quantized checkpoint");
 
-    let mut model = ProductionLoadedModel::load_with_component(
+    ProductionLoadedModel::load_with_component(
         fixture,
         ingested.payload_source.as_ref(),
         trust_store,
         provider,
         Some(component),
     )
-    .expect("the real quantized checkpoint loads");
+    .expect("the real checkpoint loads")
+}
+
+/// Loads `ingested` on `provider`, generates from `prompt`, and reports the
+/// load since `load_started`, the speed, the forms of the weights and the
+/// tokens. Returns those forms.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_ingested(
+    label: &str,
+    prompt: &str,
+    mut ingested: ProductionIngestionResult,
+    tokenizer: Arc<dyn Tokenizer + Send + Sync>,
+    load_started: Instant,
+    provider: Arc<dyn magnetar_runtime::Provider>,
+    device_count: usize,
+    devices: &str,
+) -> WeightStorageReport {
+    use magnetar_runtime::{
+        GenerationParameters, GenerationStreamEvent, ProductionGenerationRequest, PromptInput,
+        StopConditions,
+    };
+    use std::ops::ControlFlow;
+
+    let mut model = load_ingested(&mut ingested, tokenizer, provider, 64);
     let tensor_parallel = model.tensor_parallel();
     if std::env::var("MAGNETAR_MULTI_GPU").as_deref() == Ok("tensor") && device_count > 1 {
         assert!(
