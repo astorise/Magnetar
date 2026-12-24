@@ -314,7 +314,8 @@ astorise/Magnetar-provider-CUDA#117 gives those products a buffer that a
 captured step may use. With it, at commit `794ed40`, the same checkpoint and
 prompt take 6.87 ms a token and 14.3 ms to the first one, and the 63 decode
 steps are replayed (run 51598350707, branch `claude/measure-gated-capture`,
-commit `0b530cfa`). This change does not pin that commit yet.
+commit `0b530cfa`). Its merge is in the pinned Provider since
+astorise/Magnetar#553.
 
 ## Evidence: GPTQ-Int4 as `Q4_0` blocks
 
@@ -337,20 +338,21 @@ same values. One RTX 3060, 64 tokens, second request, run 51583923653:
   token. All four answer "Paris".
 - The full precision part is the embedding and the output head, which this
   export does not quantize.
+- Run 51624954203 (below) repeats the four rows within 2 % on TPOT, and the
+  equal tokens.
 
 **Against the unquantized checkpoint.** 48 texts of the pinned corpus, 512
-tokens each, 128 tokens scored after each; one RTX 3060, run 51598350707, job
-159480632411, on commit `0b530cfa` of the measurement branch
-`claude/measure-gated-capture`. Its tests, loader and Runtime are this
-change's; it also pins the CUDA Provider at `794ed40`, whose fix does not touch
-`Q4_0`.
+tokens each, 128 tokens scored after each; one RTX 3060, run 51624954203, job
+159569845480, on commit `10e63092` of astorise/Magnetar#544. What that branch
+took from `main` afterwards is the pin of the CUDA Provider
+(astorise/Magnetar#553) and text.
 
 | | Unquantized | GPTQ, packed | GPTQ, dequantized |
 |---|---|---|---|
 | Weights | 2403.9 MiB | 1230.9 MiB | 2403.9 MiB |
 | Perplexity over 6,144 tokens | 8.310 | 9.242 (+11.2 %) | 9.237 (+11.2 %) |
-| Median TTFT | 53.9 ms | 192.3 ms | 244.8 ms |
-| TPOT | 4.48 ms | 3.47 ms | 6.46 ms |
+| Median TTFT | 54.1 ms | 192.8 ms | 244.6 ms |
+| TPOT | 4.48 ms | 3.47 ms | 6.47 ms |
 | Mean, largest logit difference | | 0.675, 11.09 | 0.673, 11.15 |
 | Same most likely token | | 5,258 of 6,144 | 5,262 of 6,144 |
 
@@ -360,6 +362,14 @@ change's; it also pins the CUDA Provider at `794ed40`, whose fix does not touch
 - Packed, a token takes 23 % less time than unquantized and 46 % less than
   dequantized. The first token takes over three times the unquantized time: a
   prompt of more than 64 rows dequantizes the weights it multiplies.
+- An earlier run on another branch (51598350707) gives the same perplexities,
+  logit differences and counts.
+
+The same job compares them on the optimized CPU Provider, 3 threads, over 4 of
+these texts. The perplexity goes from 10.451 to 11.768 (+12.6 %), the most
+likely token is the same at 433 of 512 positions, and a token takes 33.22 ms
+instead of 44.31 ms. Four texts show that the CPU reads the blocks as CUDA does;
+they are too few to measure the export.
 
 The loss is the export's, not the reading's. A separate decoder (NumPy, from
 the GPTQ layout alone) compared all 168 projections with the original weights:
