@@ -1,0 +1,37 @@
+{
+  "schema": "magnetar:expert-prompts@2",
+  "checkpoint": {
+    "component_digest": "astorise/Magnetar-component-Qwen@1e6a9b1621321b4188cc41347b5d3d2999dabef1",
+    "model_revision": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF IQ2_XS",
+    "layers": 48,
+    "experts_per_layer": 512
+  },
+  "template": "",
+  "questions": [
+    {
+      "id": "capital-france",
+      "text": "The capital of France is",
+      "length_tokens": 5
+    },
+    {
+      "id": "harbour-compiler-venus",
+      "text": "The harbour town sits where a cold river meets the sea, and its fishing boats leave before dawn. A compiler turns text into a tree, the tree into a simpler tree, and that tree into instructions. In the eighteenth century, astronomers timed the transit of Venus from stations around the world. ",
+      "length_tokens": 60
+    },
+    {
+      "id": "proof-orchestra-glaciers",
+      "text": "A good proof says why a statement is true, not only that every case has been checked. The orchestra tuned to a single note from the oboe while the audience settled into silence. Glaciers move slowly, carving valleys that look, from above, like long scars across the rock. ",
+      "length_tokens": 60
+    },
+    {
+      "id": "market-enzymes-notebook",
+      "text": "The market opens at six, when the first trucks arrive with crates of apples and cabbages. Enzymes lower the energy a reaction needs, which is why a warm cell can do what a furnace does. She kept a notebook of every bird she saw, with the date, the weather and the sound it made. ",
+      "length_tokens": 66
+    }
+  ],
+  "representativeness": {
+    "distribution": "The recorded prompt population of the qwen4exp CUDA harness's Strata-protocol measurements on Qwen3.8-Flash-Next IQ2_XS (48 layers x 512 experts): the harness's raw plain-text prompts, its cold/warm-pass completion prompt and its protocol short questions built from its twelve fixed sentences. Declared representative of exactly this harness prompt family on this checkpoint, and of nothing else.",
+    "basis": "All four question texts are the verbatim outputs of the harness's own prompt constructors (integration-tests/production-loading/src/tests_qwen4exp_real_export.rs prompt_shifted/prompt_of at run commits be86ec90 and b9835cba; the twelve sentences are identical at origin/main). Every length_tokens was recomputed with two independent implementations of the checkpoint's own GGUF tokenizer (vocabulary and merges read from the IQ2_XS shard: a from-scratch BPE, and the reference tokenizers crate configured as Magnetar-loader-GGUF d5666400 configures it), and both reproduce the run reports' own 'tokens in' counts exactly (60, 60, 66). The traces read are run 48495499785's expert-trace.txt (SHA-256 219835271055b094e1cdc30b2f452d0f2270c3f090fc34eeec245c375a50259f, the trace pinned in this change's design) and run 48512819431's expert-trace.txt (SHA-256 bef1092e595072544baa3d317b8d47dd4c68fb4bff8b05c7ffe0d7a56d04e171, the three-question trace whose 1,541,223 lookups support-qwen38-flash-next's design records); together they asked exactly these four distinct questions, against the one previously recorded trace's two.",
+    "limitations": "Four questions from one harness on one checkpoint, asked in two runs; no held-out measurement exists (task 4.1 open) and no generalization is claimed - serve-expert-popularity-from-components measured that even two questions cover each other poorly in both directions. Not declared representative of user traffic, of other prompt families, or of other checkpoints. The cold/warm-pass prompt's length is declared as 5 tokens, the count both tokenizer implementations give for its verbatim text; support-qwen38-flash-next's prose calls that prompt '6-token', a discrepancy left unresolved and recorded here rather than silently resolved. The model revision and the Component pin could not be verified against the runs' own downloads (this change's design records the same limit) and are identified from repositories.lock at origin/main and the HF repository identity. template is empty because the harness passes raw plain text (PromptInput::PlainText), no chat template. The 4,032-token long prompt of run 48512819431's long3 trace is deliberately not declared: its verbatim text would scale the display-only source string by tens of KB, and the Component export bounds are an open task 3.1/3.3 decision."
+  }
+}

@@ -424,7 +424,7 @@ class ManifestValidationTest(BuilderCase):
             builder.load_manifest(path)
 
     def test_unknown_schema_is_refused(self):
-        self.assert_refused(manifest_doc(schema="magnetar:expert-prompts@2"))
+        self.assert_refused(manifest_doc(schema="magnetar:expert-prompts@3"))
 
     def test_unknown_fields_are_refused(self):
         doc = manifest_doc()
@@ -468,6 +468,102 @@ class ManifestValidationTest(BuilderCase):
         loaded, _ = builder.load_manifest(path)
         self.assertEqual(loaded["template"], "")
         self.assertEqual(loaded["questions"][0]["length_tokens"], 0)
+
+
+class RepresentativenessDeclarationTest(BuilderCase):
+    """Task 2.1 (design D2): schema magnetar:expert-prompts@2 adds the optional
+    `representativeness` declaration — the target distribution, its basis and
+    its limitations — carried verbatim into the sidecar and the display-only
+    `source` string. @1 keeps loading unchanged and refuses the field."""
+
+    def manifest_v2(self, representativeness=None, **overrides):
+        doc = manifest_doc(schema="magnetar:expert-prompts@2")
+        if representativeness is not None:
+            doc["representativeness"] = representativeness
+        doc.update(overrides)
+        return doc
+
+    DECLARATION = {
+        "distribution": "the recorded qwen4exp harness prompt family on this checkpoint",
+        "basis": "every question text is the verbatim output of the harness's prompt constructors",
+        "limitations": "four questions, one checkpoint, no held-out measurement (task 4.1 open)",
+    }
+
+    def test_v2_with_a_declaration_is_accepted_and_carried_into_the_sidecar_and_source(self):
+        doc = self.manifest_v2(representativeness=dict(self.DECLARATION))
+        trace = self.trace(TRACE_A)
+        _, provenance, _, side = self.build([trace], weight="1", doc=doc)
+        # the sidecar carries the declaration verbatim, inside the manifest identity
+        self.assertEqual(provenance["manifest"]["representativeness"], self.DECLARATION)
+        self.assertEqual(provenance["manifest"]["schema"], "magnetar:expert-prompts@2")
+        # the display-only source string carries it in the canonical manifest JSON
+        canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False)
+        self.assertIn(canonical, provenance["source"])
+        self.assertIn('"distribution":"the recorded qwen4exp harness prompt family on this checkpoint"',
+                      provenance["source"])
+        self.assertIn("display-only", provenance["source"])
+        # deterministic serialization of the sidecar is preserved
+        raw = read_bytes(side)
+        self.assertEqual(raw, (json.dumps(provenance, sort_keys=True, indent=2) + "\n").encode())
+
+    def test_v2_without_a_declaration_is_accepted(self):
+        # the declaration is optional: a manifest may declare no representativeness
+        doc = self.manifest_v2()
+        path = self.manifest(doc)
+        loaded, _ = builder.load_manifest(path)
+        self.assertNotIn("representativeness", loaded)
+
+    def test_v1_keeps_loading_unchanged(self):
+        path = self.manifest(manifest_doc())
+        loaded, _ = builder.load_manifest(path)
+        self.assertEqual(loaded["schema"], "magnetar:expert-prompts@1")
+
+    def test_v1_refuses_the_representativeness_field(self):
+        doc = manifest_doc()
+        doc["representativeness"] = dict(self.DECLARATION)
+        path = self.manifest(doc)
+        with self.assertRaises(builder.BuildError) as raised:
+            builder.load_manifest(path)
+        self.assertIn("unknown field", str(raised.exception))
+        self.assertIn("representativeness", str(raised.exception))
+
+    def test_malformed_declarations_are_refused(self):
+        for mutate in (
+            lambda d: d["representativeness"].update(extra="x"),
+            lambda d: d["representativeness"].pop("basis"),
+            lambda d: d["representativeness"].update(distribution=""),
+            lambda d: d["representativeness"].update(limitations=5),
+            lambda d: d["representativeness"].update(basis=True),
+            lambda d: d.update(representativeness="none"),
+        ):
+            doc = self.manifest_v2(representativeness=dict(self.DECLARATION))
+            mutate(doc)
+            path = self.manifest(doc)
+            with self.assertRaises(builder.BuildError, msg=str(mutate)):
+                builder.load_manifest(path)
+
+    def test_the_declaration_does_not_change_the_ranking(self):
+        # the declaration is display-only provenance: the same questions and
+        # trace give byte-identical STRP bytes with and without it
+        trace = self.trace(TRACE_A)
+        plain, _, _, _ = self.build([trace], weight="1", doc=manifest_doc(),
+                                    output="plain.strp")
+        declared, _, _, _ = self.build(
+            [trace], weight="1",
+            doc=self.manifest_v2(representativeness=dict(self.DECLARATION)),
+            output="declared.strp")
+        self.assertEqual(plain, declared)
+
+    def test_two_builds_of_a_declared_manifest_are_byte_identical(self):
+        doc = self.manifest_v2(representativeness=dict(self.DECLARATION))
+        trace = self.trace(TRACE_A)
+        first, prov1, _, _ = self.build([trace], weight="1", doc=doc, output="a.strp")
+        second, prov2, _, _ = self.build([trace], weight="1", doc=doc, output="b.strp")
+        self.assertEqual(first, second)
+        self.assertEqual(prov1["manifest"], prov2["manifest"])
+        self.assertEqual(prov1["source"].split(", traces sha256")[0],
+                         prov2["source"].split(", traces sha256")[0])
 
 
 class FilesystemAliasTest(BuilderCase):
