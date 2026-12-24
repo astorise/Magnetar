@@ -21,6 +21,10 @@ What the change qualifies, by owner decision I8 ([`docs/owner-decisions.md`](../
 
 Tensor Core matmuls read `bf16` weights. An F16 weight takes the CUDA-core Kernels: the matrices it was added for are an embedding table and an output head, and a prefill computes the head for its last row only.
 
+F16 storage is in the Providers' pull requests astorise/Magnetar-provider-CUDA#128 and astorise/Magnetar-provider-CPU#55, not pinned here yet. Until then an F16 matrix that is not also exactly bfloat16 stays `f32`.
+
+`ProductionLoadedModel::held_weights` gives, for each weight, the bytes the Memory Manager accounts beside those the Provider says it holds at the moment of the call (`ProviderExecutionApi::stored_weight_bytes`). A weight expanded for good after some tokens shows there, which is how task 2.2 is to be checked. A Provider that does not implement the query is reported as silent, not as holding nothing.
+
 ### Initial profile: lossless bfloat16 weight storage (task 1.1)
 
 The first increment keeps every activation, intermediate, KV row and accumulation in f32, and changes only how weights are stored.
