@@ -922,16 +922,26 @@ pub(crate) fn streaming_materialization_fixture_for(
     ModelManifest,
     Arc<ReferenceCpuExecutor>,
 ) {
+    let provider = ReferenceCpuProvider::new();
+    let executor = provider.executor();
+    let (runtime, instance) = instance_to_materialize_on(&manifest, Arc::new(provider));
+    (runtime, instance, manifest, executor)
+}
+
+/// An instance of `manifest` with no weight yet, on a Runtime whose only
+/// Provider is `provider`.
+pub(crate) fn instance_to_materialize_on(
+    manifest: &ModelManifest,
+    provider: Arc<dyn Provider>,
+) -> (Runtime, ModelInstanceId) {
     let mut coordinator = ModelLoadingCoordinator::new();
     coordinator.register_architecture(ModelArchitectureImplementation {
         architecture: manifest.architecture.clone(),
         kind: ModelArchitectureImplementationKind::TestFixture,
         required_capabilities: Vec::new(),
     });
-    let provider = ReferenceCpuProvider::new();
-    let executor = provider.executor();
     let mut runtime = Runtime::builder()
-        .register_provider(std::sync::Arc::new(provider))
+        .register_provider(provider)
         .trust_store(ModelTrustStore::default().trust_digest(manifest.id.digest.value.clone()))
         .build()
         .unwrap();
@@ -940,7 +950,7 @@ pub(crate) fn streaming_materialization_fixture_for(
         &mut coordinator,
         &mut runtime,
         ModelLoadingApiRequest::new(core),
-        &manifest,
+        manifest,
     )
     .unwrap();
     let instance = runtime
@@ -954,7 +964,7 @@ pub(crate) fn streaming_materialization_fixture_for(
             ResourceAffinity::new(FallbackClass::Transparent),
         )
         .unwrap();
-    (runtime, instance, manifest, executor)
+    (runtime, instance)
 }
 
 pub(crate) fn streaming_fixture_payload_bytes() -> BTreeMap<String, Vec<u8>> {
@@ -977,11 +987,24 @@ pub(crate) fn streaming_fixture_payload_bytes() -> BTreeMap<String, Vec<u8>> {
 /// A [`RecordingPayloadSource`] that can also map tensors, from the same
 /// bytes: `mapped` names the tensors it maps (others return `Ok(None)`), and
 /// `mapped_calls` records each mapping request.
-struct MappingPayloadSource {
+pub(crate) struct MappingPayloadSource {
     inner: RecordingPayloadSource,
     mapped: std::collections::BTreeSet<String>,
     mapped_calls: std::sync::Mutex<Vec<String>>,
     fail_mapping: bool,
+}
+
+/// A source of `payloads` that maps the tensors in `mapped`.
+pub(crate) fn memory_mapping_source(
+    payloads: BTreeMap<String, Vec<u8>>,
+    mapped: &[&str],
+) -> MappingPayloadSource {
+    MappingPayloadSource {
+        inner: RecordingPayloadSource::new(payloads),
+        mapped: mapped.iter().map(|name| name.to_string()).collect(),
+        mapped_calls: std::sync::Mutex::new(Vec::new()),
+        fail_mapping: false,
+    }
 }
 
 #[derive(Debug)]

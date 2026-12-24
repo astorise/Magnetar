@@ -609,6 +609,9 @@ fn generate_gguf_with(
             }
         );
     }
+    if let Some(weights) = model.weight_storage() {
+        eprintln!("[{label}] {weights}");
+    }
     eprintln!("[{label}] generated token ids {tokens:?}");
     eprintln!("[{label}] generated text {:?}", outcome.text);
     model.unload().expect("the real checkpoint unloads");

@@ -12,6 +12,8 @@ Deliver the explicitly enumerated B03, B04 outcomes through Formats and loaders;
 
 Preserve validated packed bytes and quantization metadata from GGUF/GPTQ/AWQ ingestion through preparation. Qualify Q8_0 before Q4_K/Q5_K, then GPTQ/AWQ; model calibration identity and packing variants explicitly. Distinguish direct kernels from any opted-in dequantizing fallback.
 
+A Provider may decline a packed weight, and the load then stages its `f32` values: a working model, four to eighteen times larger in memory than its artifact for those weights. The load therefore records the form of each weight (`magnetar-runtime/src/weight_storage.rs`), with the reason when it is not the artifact's: declined by the Provider, or not offered because its rows are not whole blocks or it is no matrix. The record belongs to the Model Instance and goes with its weights when it unloads. It names what is stored, not which Kernel reads it: that stays the Provider's evidence.
+
 ### Identity, eligibility and recovery
 
 Inputs retain validated artifact/model/Component identities, dtype/layout, phase, shape and version provenance where relevant. Runtime checks trust, ResourceAffinity, capability support and MemoryManager admission before policy ranks candidates. Plans and state reference immutable generations and opaque leases. Cancellation stops future submissions; in-flight work retains its leases until completion. On Device loss or incompatible state, invalidate affected work and replan or fail explicitly; never silently rebind resources or restore an untrusted generation.
