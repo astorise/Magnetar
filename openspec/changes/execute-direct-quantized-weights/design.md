@@ -326,7 +326,7 @@ same values. One RTX 3060, 64 tokens, second request, run 51583923653:
   64 tokens, and so does the CPU. That is the conformance check. It is not a
   mode to run: `Q4_0` has no captured `f32` Kernel, so the step runs node by
   node.
-- With int8 activations on CUDA the text leaves the other three at the 43rd
+- With int8 activations on CUDA the text leaves the other three at the 42nd
   token. All four answer "Paris".
 - The full precision part is the embedding and the output head, which this
   export does not quantize.
