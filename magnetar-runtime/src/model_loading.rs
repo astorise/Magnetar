@@ -1265,6 +1265,17 @@ pub fn tensor_from_raw_bytes(
             )
         })?;
     }
+    // A quantized block whose scale is NaN or infinite would dequantize to
+    // NaN or infinite values silently: refused as `PackedWeight::new` refuses it.
+    if let Some(format) = block_format(tensor.storage_dtype) {
+        crate::packed_weight::check_finite_scales(format, raw).map_err(|error| {
+            ModelLoadingError::new(
+                ModelLoadingErrorCode::MaterializationFailed,
+                Some(ModelLoadingPhase::MaterializeWeights),
+                format!("tensor '{}': {error}", tensor.name),
+            )
+        })?;
+    }
     let data: Vec<f32> = match tensor.storage_dtype {
         ModelDType::F32 => raw
             .as_chunks::<4>()
