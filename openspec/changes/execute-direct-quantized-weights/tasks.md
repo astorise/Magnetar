@@ -6,7 +6,7 @@
 
 ## 2. B03 Direct GGUF quantized execution
 
-- [x] 2.1 Implement B03: Providers SHALL compute directly from validated Q8_0 and then Q4_K/Q5_K packed weights, preserving block scales, zero conventions and layouts without mandatory whole-model F32 dequantization.
+- [ ] 2.1 Implement B03: Providers SHALL compute directly from validated Q8_0 and then Q4_K/Q5_K packed weights, preserving block scales, zero conventions and layouts without mandatory whole-model F32 dequantization. Not proven yet: #501 records which form each weight is stored in and that a Q8_0 weight is packed, but no real Q5_K checkpoint has run, and nothing shows a real model avoiding whole-model F32 dequantization. Done when a real Q5_K run shows no declined weight in the record.
   - The pinned CUDA and CPU Providers multiply from the blocks of Q8_0, Q4_K, Q5_K and Q6_K. Each format is held to the Reference CPU over the dequantized values: `q5k_packed_matmul_matches_reference_cpu` and its siblings on CUDA, `packed_matmuls_match_the_reference_cpu` on the CPU. Q8_0, Q4_K and Q6_K also ran on real checkpoints (`design.md`, "Evidence"); no real Q5_K checkpoint has run.
 - [x] 2.2 (Q8_0, Q4_K, Q5_K and Q6_K on CUDA and the optimized CPU Provider) Add the positive conformance case: when a real checkpoint in a supported quantized profile generates multiple tokens, verify kernel and residency evidence proves packed-weight computation and quality passes.
 - [x] 2.3 Add the failure/isolation case: when a block is truncated or quantization metadata is incompatible, verify ingestion or preparation rejects it before dispatch and does not silently relabel dequantized execution as direct.
