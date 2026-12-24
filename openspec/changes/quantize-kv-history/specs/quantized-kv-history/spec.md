@@ -39,7 +39,7 @@ The Memory Manager SHALL admit each KV store at the size the Provider reports fo
 
 ### Requirement: Quantized KV write and read
 
-A Provider advertising a KV precision SHALL quantize rows on `kv-write` (32-value blocks within a row with one scale, round to nearest even; `bf16` round to nearest even) at the write offset, including within a captured step without allocating, and SHALL dequantize stored values in every advertised attention variant before softmax and accumulation in f32. Its attention output SHALL equal the Reference CPU's attention over the dequantized history within summation-order tolerance.
+A Provider advertising a KV precision SHALL quantize rows on `kv-write` (32-value blocks within a row with one scale, codes rounded half away from zero; `bf16` round to nearest even) at the write offset, including within a captured step without allocating, and SHALL dequantize stored values in every advertised attention variant before softmax and accumulation in f32. Its attention output SHALL equal the Reference CPU's attention over the dequantized history within summation-order tolerance.
 
 #### Scenario: Kernel conformance
 
