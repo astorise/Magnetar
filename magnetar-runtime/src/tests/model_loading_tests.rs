@@ -284,6 +284,11 @@ fn stream_materialization_dequantizes_a_declined_packed_weight_into_its_declared
         assert_eq!(stored.data[k * 2 + 1], 2.0 * (100.0 - k as f32));
     }
     assert_eq!(active_allocation_bytes(&runtime), 64 * 4);
+    let report = runtime.model_instance(&instance).unwrap().weight_storage();
+    assert_eq!(
+        report.to_string(),
+        "1 weights: 1 dequantized from q8_0 (declined by the Provider) 0.0 MiB"
+    );
 }
 
 /// A transposed-storage layout on anything but a matrix, or an unknown
