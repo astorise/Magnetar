@@ -6,7 +6,9 @@
 //! scores bit for bit, including inputs with exact ties.
 
 use super::*;
-use crate::sampling::{SamplingError, SamplingRequest, SamplingRequestId, select_next_token};
+use crate::sampling::{
+    SamplingError, SamplingFinishHint, SamplingRequest, SamplingRequestId, select_next_token,
+};
 use crate::{
     ModelDigest, TokenIdRange, TokenizerArtifactId, TokenizerFamily, TokenizerId,
     TokenizerMetadata, TokenizerRevision,
@@ -491,16 +493,32 @@ fn device_matches_reference_token_by_token_over_a_seeded_generation() {
 /// Task 2.2 positive conformance case (`keep-sampling-on-device`), on the
 /// change's declared profile (`initial-reference-cpu`: Reference CPU, F32
 /// logits, single simulated Device): a seeded multi-step generation whose
-/// every step is drawn by the Device plan. At each step the token decision,
-/// the draw quality and the transfer trace must satisfy the reference
-/// profile: the Device plan agrees with the Reference plan and with the
-/// production sampler bit for bit -- token, stop kind, threaded RNG state,
-/// processed scores and the selected token's probability -- and the step
-/// transfers the token record only, never the full logits row. Token identity
-/// alone would not prove quality: two samplers can pick the same token from
-/// different distributions, so the probabilities are compared too.
+/// every step is drawn by the Device plan. At each step the token decision
+/// and the draw quality must satisfy the reference profile: the Device plan
+/// agrees with the Reference plan and with the production sampler bit for
+/// bit -- token, stop kind, threaded RNG state, processed scores and the
+/// selected token's probability. Token identity alone would not prove
+/// quality: two samplers can pick the same token from different
+/// distributions, so the probabilities are compared too, and each
+/// probability compared here is the one the implementation's own selection
+/// code computed (`StepDecision::selected_probability_bits`, produced by
+/// `device_select`'s draw), not a test-side re-computation. The stop kind is
+/// compared against production's `finish_hint`, and the loop breaks on a
+/// stop decision exactly like the real generation loop terminates, so no
+/// post-termination step is checked.
+///
+/// The task's trace clause -- traces show no full-logit host round trip in
+/// decode -- is deliberately NOT asserted here: the host-side
+/// [`SamplingStep`] already carries the full logits row and the simulated
+/// Device consumes it wholesale (measured: every `device_scores` call reads
+/// all row values), so this profile cannot measure a host round trip (issue
+/// #577). Task 2.2 stays unticked on that clause.
 #[test]
-fn seeded_device_generation_satisfies_the_reference_profile_in_decisions_quality_and_transfers() {
+fn seeded_device_generation_satisfies_the_reference_profile_in_decisions_and_quality() {
+    /// Seeds of the stochastic runs.
+    const SEEDS: [u64; 3] = [7, 42, 0xdead_beef];
+    /// Maximum steps per run; the loop breaks earlier on a stop decision.
+    const MAX_STEPS: u64 = 48;
     let stop = SamplingStopMetadata {
         eos_token_ids: vec![0],
         stop_token_ids: vec![5],
@@ -528,28 +546,10 @@ fn seeded_device_generation_satisfies_the_reference_profile_in_decisions_quality
             ..parameters()
         },
     ];
-    /// The probability `scores` give `token_id`, computed exactly as the
-    /// planner's draw computes it: the production `softmax` over the finite
-    /// scores, in vocabulary order.
-    fn probability_of(scores: &[f32], token_id: TokenId) -> f32 {
-        let candidates: Vec<Candidate> = scores
-            .iter()
-            .enumerate()
-            .map(|(index, &score)| Candidate {
-                token_id: index as TokenId,
-                score,
-                eligible: score.is_finite(),
-            })
-            .collect();
-        let eligible: Vec<&Candidate> = candidates.iter().filter(|c| c.eligible).collect();
-        softmax(&eligible)
-            .into_iter()
-            .find(|candidate| candidate.token_id == token_id)
-            .expect("the selected token is eligible")
-            .probability
-    }
+    let mut steps_run = 0_u64;
+    let mut stops = 0_u64;
     for parameters in &profiles {
-        for seed in [7_u64, 42, 0xdead_beef] {
+        for seed in SEEDS {
             let mut request = opted_in(
                 SamplingPlanRequest::from_generation_parameters(parameters.clone(), seed)
                     .expect("canonical request"),
@@ -565,7 +565,7 @@ fn seeded_device_generation_satisfies_the_reference_profile_in_decisions_quality
             let mut production_state: Option<SamplingRngState> = None;
             let mut reference_state: Option<SamplingRngState> = None;
             let mut device_state: Option<SamplingRngState> = None;
-            for step_index in 0..48_u64 {
+            for step_index in 0..MAX_STEPS {
                 let logits = logits_for(seed, step_index, VOCAB);
                 let mut production_request = SamplingRequest::host_scores(
                     SamplingRequestId::new(format!("conformance-{seed}-{step_index}"))
@@ -615,11 +615,24 @@ fn seeded_device_generation_satisfies_the_reference_profile_in_decisions_quality
                     device_report.decision.updated_rng_state.is_some(),
                     "every step of this generation must be a drawn step: {where_}"
                 );
+                // Stop-kind parity with production: the planner's stop kind
+                // must be exactly what production's finish hint reports.
+                let expected_hint = match device_report.decision.stop {
+                    None => None,
+                    Some(StopKind::EndOfSequence) => Some(SamplingFinishHint::EosCandidate),
+                    Some(StopKind::StopToken) => Some(SamplingFinishHint::StopTokenCandidate),
+                };
+                assert_eq!(
+                    production.finish_hint, expected_hint,
+                    "stop kind diverged from production's finish hint: {where_}"
+                );
 
                 // Quality: the Device kernels reproduce the Reference
                 // distribution bit for bit at this step of the generation,
                 // history included, so the draw is made from the same
-                // probabilities, not merely the same token.
+                // probabilities, not merely the same token. The probability
+                // compared here is the one each implementation's own
+                // selection code computed.
                 let device_processed =
                     device_scores(&device_plan.chain, &device_probe).expect("device scores");
                 let reference_processed = reference_scores(&reference_plan.chain, &reference_probe)
@@ -629,15 +642,19 @@ fn seeded_device_generation_satisfies_the_reference_profile_in_decisions_quality
                     bits(&reference_processed),
                     "processed scores diverged: {where_}"
                 );
-                let token_id = device_report.decision.token_id;
-                let device_probability = probability_of(&device_processed, token_id);
+                let device_probability = device_report
+                    .decision
+                    .selected_probability_bits
+                    .expect("a drawn step reports its draw probability");
                 assert_eq!(
-                    device_probability.to_bits(),
-                    probability_of(&reference_processed, token_id).to_bits(),
+                    device_probability,
+                    reference_decision
+                        .selected_probability_bits
+                        .expect("a drawn step reports its draw probability"),
                     "draw probability diverged between Device and Reference: {where_}"
                 );
                 assert_eq!(
-                    device_probability.to_bits(),
+                    device_probability,
                     production
                         .token_probability
                         .expect("probability metadata allowed")
@@ -645,20 +662,33 @@ fn seeded_device_generation_satisfies_the_reference_profile_in_decisions_quality
                     "draw probability diverged from production: {where_}"
                 );
 
-                // Trace: no full-logit host round trip in decode, drawn steps
-                // included -- the packed token record is the only transfer.
-                assert_eq!(
-                    device_report.values_transferred, 1,
-                    "decode must transfer the token record only, not {VOCAB} logits: {where_}"
-                );
-
                 production_state = production.updated_rng_state;
                 reference_state = reference_decision.updated_rng_state;
                 device_state = device_report.decision.updated_rng_state;
-                history.push(token_id);
+                history.push(device_report.decision.token_id);
+                steps_run += 1;
+                // The real generation loop terminates on a stop decision;
+                // this loop breaks the same way, so no post-termination step
+                // is checked.
+                if device_report.decision.stop.is_some() {
+                    stops += 1;
+                    break;
+                }
             }
         }
     }
+    // The loop breaks on a stop decision like the real generation loop, so
+    // fewer steps run than the unbroken maximum and no post-termination
+    // step is checked; the stop path itself is exercised at least once.
+    let unbroken_maximum = profiles.len() as u64 * SEEDS.len() as u64 * MAX_STEPS;
+    assert!(
+        stops > 0,
+        "the seeded runs must exercise the stop path at least once"
+    );
+    assert!(
+        steps_run < unbroken_maximum,
+        "the loop must break on stop decisions, not check post-termination steps"
+    );
 }
 
 #[test]
