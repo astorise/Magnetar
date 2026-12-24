@@ -97,4 +97,3 @@ This profile SHALL remain proposed, contract-only or experimental until all cove
 
 - **WHEN** a proposed faster path violates trust, affinity, memory admission or Component authority
 - **THEN** it is rejected before dispatch regardless of measured speed
-
