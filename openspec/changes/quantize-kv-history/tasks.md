@@ -28,7 +28,7 @@
 
 ## 5. Documentation
 
-- [ ] 5.1 Document the precisions, controls, memory formulas, measured quality per model and the default.
+- [x] 5.1 Document the precisions, controls, memory formulas, measured quality per model and the default: "Stored Precision" in [`docs/kv-cache.md`](../../../docs/kv-cache.md). A new campaign updates its quality table.
 - [x] 5.2 Point `quantize-and-tier-kv-storage` D08 at this change.
 
 Evidence for 1.1, 1.3 and 1.4 (recorded 2026-12-23, astorise/Magnetar#503 point 8). Each behaviour below was broken in turn; the test named fails when it is.
