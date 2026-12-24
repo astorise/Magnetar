@@ -74,6 +74,15 @@ pub struct FirstNativeLayerKvState {
     pub(in crate::first_native_runtime) history_position: Option<u64>,
 }
 
+impl FirstNativeLayerKvState {
+    /// Valid leading rows in this layer's in-place store, or `None` for
+    /// copy-based history. Read-only so external qualification callers can
+    /// prove which path ran without gaining mutation access to KV state.
+    pub fn rows(&self) -> Option<u64> {
+        self.rows
+    }
+}
+
 /// The cache scope of Model Instance `instance` in `runtime`. An instance that
 /// is not serving yields the empty scope, which fails the fingerprint closed.
 /// With warmup tracking on, the scope is its serving identity, which carries

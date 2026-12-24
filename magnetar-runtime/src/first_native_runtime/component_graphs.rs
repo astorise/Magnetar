@@ -18,6 +18,8 @@ pub(super) struct QwenRealComponentRuntime {
     pub(super) capability: Arc<GraphBuilderCapability>,
     pub(super) model_config_capability: Arc<ModelConfigCapability>,
     pub(super) definition: ComponentDefinitionId,
+    /// Found in the prepared executable contract, not inferred from imports.
+    pub(super) extend_graph_export: bool,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -59,7 +61,8 @@ pub(super) fn qwen_real_component_runtime()
     // `build-extend-graph` export: the checked-in Component is built against
     // 1.21.0, so it imports `graph-builder`, `model-config` and
     // `expert-popularity` at that version. The Runtime authorizes those
-    // imports but does not consume `build-extend-graph` yet.
+    // imports and detects `build-extend-graph` in the prepared executable
+    // contract before enabling speculative verification.
     for version in ["1.14.0", "1.20.0", "1.21.0"] {
         manager.provide_capability(
             WitInterface::new("magnetar:model-component-graph/graph-builder", version),
@@ -81,6 +84,8 @@ pub(super) fn qwen_real_component_runtime()
         .map_err(|error| E2eConformanceError::ModelComponentFailed {
             reason: error.to_string(),
         })?;
+    let extend_graph_export =
+        prepared_component_exports_root_function(&manager, definition, "build-extend-graph")?;
     // `OnceLock::set` losing a race is not an error here: the losing
     // thread's freshly-built `manager`/`capability` are simply dropped,
     // and every caller (winner and losers alike) reads back through
@@ -90,6 +95,7 @@ pub(super) fn qwen_real_component_runtime()
         capability,
         model_config_capability,
         definition,
+        extend_graph_export,
     });
     Ok(RUNTIME.get().expect("just set or set by a racing caller"))
 }
@@ -187,6 +193,9 @@ pub(super) struct RegisteredComponentRuntime {
     pub(super) capability: Arc<GraphBuilderCapability>,
     pub(super) model_config_capability: Arc<ModelConfigCapability>,
     pub(super) definition: ComponentDefinitionId,
+    /// Whether the prepared executable contract exports the root function
+    /// `build-extend-graph`; import versions and manifest exports are not used.
+    pub(super) extend_graph_export: bool,
     /// Captured from the manifest whose imports were validated against the
     /// prepared artifact, not from a later registration of the same bytes.
     pub(super) history_prefill_contract: bool,
@@ -244,6 +253,33 @@ fn version_is_at_least(version: &str, minimum: [u64; 3]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether an executable contract exports `operation` as a root function.
+/// Root exports have no interface version; an interface with the same name or
+/// a manifest/import declaration is not evidence that the function exists.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn contract_exports_root_function(contract: &ComponentContract, operation: &str) -> bool {
+    contract.exports.iter().any(|export| {
+        export.interface.name == operation
+            && export.interface.version.is_empty()
+            && export.shape == ComponentInterfaceShape::Function
+    })
+}
+
+/// Reads the contract the Engine inspected while preparing the Component.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn prepared_component_exports_root_function(
+    manager: &ComponentManager,
+    definition: ComponentDefinitionId,
+    operation: &str,
+) -> Result<bool, E2eConformanceError> {
+    let contract = manager.prepared_contract(definition).ok_or_else(|| {
+        E2eConformanceError::ModelComponentFailed {
+            reason: format!("prepared Component {definition:?} has no executable contract"),
+        }
+    })?;
+    Ok(contract_exports_root_function(contract, operation))
 }
 
 /// Registers an arbitrary Component artifact for generic first-native graph
@@ -363,9 +399,8 @@ pub fn register_inference_component_artifact(
     // `1.20.0` adds the optional `expert-priors` export and the types-only
     // `expert-popularity` interface it returns.
     // `1.21.0` (`verify-speculative-and-mtp-generation`) adds the optional
-    // `build-extend-graph` world export; the Runtime authorizes the version
-    // so a `1.21.0`-compiled Component links, but does not consume that
-    // export yet.
+    // `build-extend-graph` world export. The Runtime authorizes the version
+    // and detects that root export in the prepared executable contract.
     for version in [
         "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.11.0",
         "1.12.0", "1.13.0", "1.14.0", "1.15.0", "1.16.0", "1.17.0", "1.18.0", "1.19.0", "1.20.0",
@@ -404,6 +439,8 @@ pub fn register_inference_component_artifact(
             reason: error.to_string(),
         }
     })?;
+    let extend_graph_export =
+        prepared_component_exports_root_function(&manager, definition, "build-extend-graph")?;
     let history_prefill_contract = ["graph-builder", "model-config"].iter().all(|interface| {
         let name = format!("magnetar:model-component-graph/{interface}");
         manifest
@@ -425,6 +462,7 @@ pub fn register_inference_component_artifact(
             capability,
             model_config_capability,
             definition,
+            extend_graph_export,
             history_prefill_contract,
             expert_priors_contract,
             expert_priors_invocations: std::sync::atomic::AtomicU64::new(0),
@@ -460,6 +498,22 @@ pub fn registered_component_targets_history_prefill_contract(
     digest: &ComponentDigest,
 ) -> Result<bool, E2eConformanceError> {
     Ok(named_component_runtime(digest)?.history_prefill_contract)
+}
+
+/// Whether the registered Component's prepared executable contract exports
+/// `build-extend-graph`. This is an export-presence check only; invoking the
+/// export and executing its graph remain separate, fail-closed steps.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn registered_component_exports_extend_graph(
+    digest: &ComponentDigest,
+) -> Result<bool, E2eConformanceError> {
+    Ok(named_component_runtime(digest)?.extend_graph_export)
+}
+
+/// The same executable-export check for the digest-locked Qwen singleton.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn qwen_real_component_exports_extend_graph() -> Result<bool, E2eConformanceError> {
+    Ok(qwen_real_component_runtime()?.extend_graph_export)
 }
 
 /// [`build_first_native_graphs_from_real_qwen_component`]'s generic
@@ -744,6 +798,254 @@ pub fn build_first_native_history_prefill_graph_from_named_component(
     runtime.model_config_capability.clear_config(&key);
     let _ = manager.destroy_instance(instance);
     result
+}
+
+/// Inputs for building one multi-token decode graph at a committed boundary.
+/// Weight shapes must come from the caller's validated graph-facing tensor
+/// inventory. This builds and validates a graph only; it binds no session
+/// state and commits no KV rows.
+#[derive(Clone, Debug)]
+pub struct FirstNativeExtendGraphRequest<'a> {
+    pub architecture: &'a ModelArchitectureConfig,
+    pub weight_shapes: &'a BTreeMap<String, Vec<u64>>,
+    pub identity: &'a ModelComponentIdentity,
+    pub cached_token_count: u64,
+    pub sequence_length: u64,
+    /// Validated context limit of the active Model Instance.
+    pub max_positions: u64,
+}
+
+/// Builds a `build-extend-graph(cached, length)` graph from a trusted,
+/// registered Component. An absent export, a trap or a malformed graph is an
+/// error, never a silent downgrade to another graph recipe.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn build_first_native_extend_graph_from_named_component(
+    digest: &ComponentDigest,
+    request: &FirstNativeExtendGraphRequest<'_>,
+) -> Result<ExecutionGraph, E2eConformanceError> {
+    let runtime = named_component_runtime(digest)?;
+    build_first_native_extend_graph_with_runtime(
+        &runtime.manager,
+        &runtime.capability,
+        &runtime.model_config_capability,
+        runtime.definition,
+        request.architecture,
+        request.weight_shapes.clone(),
+        request.identity,
+        request.cached_token_count,
+        request.sequence_length,
+        request.max_positions,
+    )
+}
+
+/// Builds a multi-row extend graph from the same digest-locked real Qwen
+/// Component as [`build_first_native_graphs_from_real_qwen_component`].
+/// External Provider-qualification crates use this to execute the Component's
+/// own graph against populated KV history; no Rust-synthesized graph recipe is
+/// substituted.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn build_first_native_extend_graph_from_real_qwen_component(
+    fixture: &E2eFixture,
+    cached_token_count: u64,
+    sequence_length: u64,
+) -> Result<ExecutionGraph, E2eConformanceError> {
+    build_first_native_extend_graph_for_config(
+        &fixture.config,
+        &fixture.identity,
+        cached_token_count,
+        sequence_length,
+    )
+}
+
+/// [`build_first_native_extend_graph_from_named_component`] for the
+/// digest-locked Qwen singleton, using the same inferred weight inventory as
+/// its ordinary prefill/decode graph path.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn build_first_native_extend_graph_for_config(
+    config: &FirstNativeModelConfig,
+    identity: &ModelComponentIdentity,
+    cached_token_count: u64,
+    sequence_length: u64,
+) -> Result<ExecutionGraph, E2eConformanceError> {
+    let runtime = qwen_real_component_runtime()?;
+    let architecture = architecture_config_from_first_native_model_config(config);
+    build_first_native_extend_graph_with_runtime(
+        &runtime.manager,
+        &runtime.capability,
+        &runtime.model_config_capability,
+        runtime.definition,
+        &architecture,
+        weight_shapes_for_architecture_config(&architecture),
+        identity,
+        cached_token_count,
+        sequence_length,
+        config.architecture.context_length,
+    )
+}
+
+/// Shared implementation for the generic registry and the Qwen singleton.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[allow(clippy::too_many_arguments)]
+fn build_first_native_extend_graph_with_runtime(
+    manager: &Mutex<ComponentManager>,
+    capability: &GraphBuilderCapability,
+    model_config_capability: &ModelConfigCapability,
+    definition: ComponentDefinitionId,
+    config: &ModelArchitectureConfig,
+    weight_shapes: BTreeMap<String, Vec<u64>>,
+    identity: &ModelComponentIdentity,
+    cached_token_count: u64,
+    sequence_length: u64,
+    max_positions: u64,
+) -> Result<ExecutionGraph, E2eConformanceError> {
+    let invalid = |reason: &str| E2eConformanceError::ModelComponentFailed {
+        reason: reason.into(),
+    };
+    config
+        .validate()
+        .map_err(|error| E2eConformanceError::ModelComponentFailed {
+            reason: format!("invalid model architecture configuration: {error}"),
+        })?;
+    let end_position = cached_token_count
+        .checked_add(sequence_length)
+        .filter(|_| sequence_length > 0)
+        .ok_or_else(|| invalid("extend length is zero or its position overflows"))?;
+    if max_positions == 0
+        || end_position > max_positions
+        || config
+            .decoder_extensions
+            .geodesic_hybrid
+            .as_ref()
+            .is_some_and(|hybrid| end_position > hybrid.max_positions)
+    {
+        return Err(invalid("extend graph exceeds the model's position limit"));
+    }
+    let cached_argument = i64::try_from(cached_token_count)
+        .map_err(|_| invalid("extend position exceeds the Component argument limit"))?;
+    let length_argument = i64::try_from(sequence_length)
+        .map_err(|_| invalid("extend length exceeds the Component argument limit"))?;
+
+    let mut manager = manager.lock().unwrap();
+    let instance = manager
+        .instantiate_prepared_component(definition)
+        .map_err(|error| invalid(&error.to_string()))?;
+    let Some(engine_key) = manager.engine_instance_key(instance).map(str::to_string) else {
+        let _ = manager.destroy_instance(instance);
+        return Err(invalid("component instance has no engine key"));
+    };
+    let result = (|| {
+        model_config_capability.bind_config(&engine_key, config.clone());
+        let kv_namespace = first_native_component_kv_namespace(identity);
+        let compatibility_key = first_native_component_compatibility_key(identity, &kv_namespace);
+        capability.prepare_session(
+            &engine_key,
+            SessionContext {
+                component_id: identity.id.as_str().to_string(),
+                compatibility_key,
+                kv_namespace,
+                weight_shapes,
+                output_edge_name: "logits".into(),
+            },
+        );
+        capability.set_node_attribute_defaults(
+            &engine_key,
+            checkpoint_node_attributes(&config.decoder_extensions),
+        );
+        if !capability.expect_graph_bounds(
+            &engine_key,
+            ExecutionGraphPhase::Decode,
+            sequence_length,
+            cached_token_count,
+        ) {
+            return Err(invalid("could not bind the requested extend-graph bounds"));
+        }
+        let operation = "build-extend-graph";
+        let invocation = manager
+            .invoke(
+                ComponentInvocation::new(
+                    instance,
+                    WitInterface::new(
+                        "magnetar:model-component-graph/model-component-graph-producer",
+                        "1.0.0",
+                    ),
+                    operation,
+                )
+                .with_arguments(vec![
+                    ComponentValue::S64(cached_argument),
+                    ComponentValue::S64(length_argument),
+                ]),
+            )
+            .map_err(|error| invalid(&error.to_string()))?;
+        let handle = expect_single_string_invocation_result(&invocation, operation)?;
+        let graph = capability
+            .take_graph(&engine_key, &handle)
+            .ok_or_else(|| invalid("extend-graph handle did not resolve to a finished graph"))?;
+        require_declared_features_read(model_config_capability, &engine_key, operation)?;
+        validate_first_scope_graph(&graph).map_err(|error| invalid(&error.to_string()))?;
+        graph
+            .validate(&initial_operator_catalog())
+            .map_err(|error| invalid(&error.to_string()))?;
+        validate_rope_frequency_scaling(&graph, config)
+            .map_err(|error| invalid(&error.to_string()))?;
+        validate_extend_graph_boundary(&graph, config, cached_token_count, sequence_length)?;
+        Ok(graph)
+    })();
+    capability.clear_session(&engine_key);
+    model_config_capability.clear_config(&engine_key);
+    let _ = manager.destroy_instance(instance);
+    result
+}
+
+/// Validates the executable boundary the verify path relies on. Causal
+/// multi-row attention itself is proved by execution against target-only
+/// decoding; metadata alone cannot establish that semantics.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn validate_extend_graph_boundary(
+    graph: &ExecutionGraph,
+    config: &ModelArchitectureConfig,
+    cached_token_count: u64,
+    sequence_length: u64,
+) -> Result<(), E2eConformanceError> {
+    let invalid = |reason: &str| E2eConformanceError::ModelComponentFailed {
+        reason: format!("invalid extend graph at cached position {cached_token_count}: {reason}"),
+    };
+    if graph.phase != ExecutionGraphPhase::Decode {
+        return Err(invalid("wrong graph phase"));
+    }
+    if super::kv_history_inputs::has_history_inputs(graph) {
+        return Err(invalid(
+            "copy-based history inputs are not an in-place extend",
+        ));
+    }
+    if graph
+        .edges
+        .get(&TensorEdgeId::new("input.token_ids"))
+        .is_none_or(|edge| edge.descriptor.shape.dimensions != [sequence_length])
+        || graph
+            .edges
+            .get(&TensorEdgeId::new("logits"))
+            .is_none_or(|edge| {
+                edge.descriptor.shape.dimensions != [sequence_length, config.vocab_size]
+            })
+    {
+        return Err(invalid("incompatible token or logits boundary shape"));
+    }
+    let mut append_edges = 0usize;
+    for edge in graph.edges.values() {
+        let Some(kv) = &edge.kv_cache else {
+            continue;
+        };
+        if kv.behavior == GraphKvCacheBehavior::Append {
+            append_edges += 1;
+            if edge.descriptor.shape.dimensions.first() != Some(&sequence_length) {
+                return Err(invalid("a KV append does not produce exactly the new rows"));
+            }
+        }
+    }
+    if append_edges == 0 {
+        return Err(invalid("no in-place KV append"));
+    }
+    Ok(())
 }
 
 /// Inputs needed to request a single-sequence encoder graph from a registered

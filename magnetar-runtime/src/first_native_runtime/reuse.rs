@@ -28,7 +28,10 @@ use crate::speculative_generation::{
     DraftSourceKind, NgramDraftSource, SPECULATION_DISABLE_ENV, SpeculationError,
     SpeculationSettings, SpeculationStats, SpeculativeSession, VerifyTarget,
 };
-use crate::{AdapterSetId, FinishReason, PrefixCacheFingerprint};
+use crate::{
+    AdapterSetId, FinishReason, GenerationDiagnostic, GenerationDiagnosticKind,
+    PrefixCacheFingerprint,
+};
 use std::ops::ControlFlow;
 
 #[cfg(test)]
@@ -132,6 +135,9 @@ pub(super) struct StepGeneration {
     pub(super) tokens: Vec<TokenId>,
     pub(super) finish_reason: FinishReason,
     pub(super) speculation: Option<SpeculationStats>,
+    /// Why requested speculation ran target-only, when the instance cannot
+    /// support it. Ordinary generation and its tokens are unaffected.
+    pub(super) speculation_unsupported: Option<GenerationDiagnostic>,
 }
 
 /// Proposes up to `k` draft tokens that may continue `history`.
@@ -560,6 +566,7 @@ impl ProductionLoadedModel {
                 tokens: Vec::new(),
                 finish_reason: FinishReason::Cancelled,
                 speculation: None,
+                speculation_unsupported: None,
             });
         }
         let key = sharing.map(|sharing| sharing_key(sharing.scope, sharing.adapter_set));
@@ -618,6 +625,15 @@ impl ProductionLoadedModel {
         self.step_commit(session, first)?;
 
         let speculate = speculation.enabled;
+        if speculate && !self.graph_cache.supports_extend_graph() {
+            let mut generation =
+                self.run_plain(session, max_new_tokens, eos, first, should_cancel, on_token)?;
+            generation.speculation_unsupported = Some(GenerationDiagnostic {
+                kind: GenerationDiagnosticKind::SpeculationUnsupported,
+                message: "the Model Instance's Component lacks build-extend-graph; generation continued target-only".into(),
+            });
+            return Ok(generation);
+        }
         if speculate && self.prompt_graphs_recurrent(prompt.len()) {
             return Err(InferenceApiError::Unsupported {
                 reason: "speculative decoding is not supported on recurrent models".into(),
@@ -625,8 +641,18 @@ impl ProductionLoadedModel {
         }
         // Verification writes drafted rows in place, which only f32 stores
         // support. A quantized model keeps the target-only path: same tokens,
-        // no drafts.
-        if speculate && !self.kv_stores_quantized() {
+        // no drafts, and an explicit diagnostic rather than silently ignoring
+        // the request's speculation opt-in.
+        if speculate && self.kv_stores_quantized() {
+            let mut generation =
+                self.run_plain(session, max_new_tokens, eos, first, should_cancel, on_token)?;
+            generation.speculation_unsupported = Some(GenerationDiagnostic {
+                kind: GenerationDiagnosticKind::SpeculationUnsupported,
+                message: "speculative verification requires f32 KV stores; generation continued target-only".into(),
+            });
+            return Ok(generation);
+        }
+        if speculate {
             return self.run_speculative(
                 session,
                 prompt,
@@ -671,6 +697,7 @@ impl ProductionLoadedModel {
             tokens: generated,
             finish_reason,
             speculation: None,
+            speculation_unsupported: None,
         })
     }
 
@@ -754,6 +781,7 @@ impl ProductionLoadedModel {
             tokens: delivered,
             finish_reason,
             speculation: Some(stats),
+            speculation_unsupported: None,
         })
     }
 
@@ -844,6 +872,9 @@ impl ProductionLoadedModel {
             generation.finish_reason,
         );
         output.usage.speculation = generation.speculation;
+        output
+            .diagnostics
+            .extend(generation.speculation_unsupported);
         let result = GenerationResult {
             output,
             decoded_text: None,
