@@ -9,20 +9,20 @@
 
 ## 2. CUDA Provider: bf16
 
-- [x] 2.1 `bf16` stores: `kv-write` rounding, capture-safe at the advancing offset; download/expand to f32 (astorise/Magnetar-provider-CUDA#102, merged): `kv_write_bf16_kernel` and `kv_expand_bf16_kernel`, tested by `a_bf16_kv_store_rounds_like_the_shared_codec` and, on the Runtime's path, `a_bf16_kv_store_is_written_in_place_and_read_anew_on_real_hardware`.
+- [x] 2.1 `bf16` stores: `kv-write` rounding, capture-safe at the advancing offset; download/expand to f32 (astorise/Magnetar-provider-CUDA#102, merged): `kv_write_bf16_kernel` and `kv_expand_bf16_kernel`, tested by `a_bf16_kv_store_rounds_like_the_shared_codec` and, on the Runtime's path, `a_compact_kv_store_is_written_in_place_and_read_anew_on_real_hardware`.
 - [x] 2.2 Attention variants (split-KV decode, grouped-query 64/128, block, tiled, Tensor Core prefill) reading `bf16` K and V into their shared tiles: fifteen Kernels, listed in the Provider's `bf16_attention_kernel` (`attention_tcp_bf16_kernel` and `attention_tcp128_bf16_kernel` for Tensor Core prefills).
-- [x] 2.3 Conformance against the Reference CPU on the dequantized history, 1-4,096 keys, causal and windowed, decode and prefill, captured and uncaptured: `attention_over_bf16_kv_stores_equals_f32_attention_and_matches_the_cpu` (25 shapes, past 4,096 keys, also equal bit for bit to the f32 Kernels over the same values) and `captured_decode_steps_append_to_bf16_stores` (501 replays of a captured step; only decode steps are captured). They need a GPU, and return at once without one: 252 passed on the pinned commit, run 51413804944 of astorise/Magnetar-provider-CUDA.
+- [x] 2.3 Conformance against the Reference CPU on the dequantized history, 1-4,096 keys, causal and windowed, decode and prefill, captured and uncaptured: `attention_over_compact_kv_stores_equals_f32_attention_and_matches_the_cpu` (29 shapes, past 4,096 keys, also equal bit for bit to the f32 Kernels over the same values) and `captured_decode_steps_append_to_compact_stores` (501 replays of a captured step; only decode steps are captured). They need a GPU, and return at once without one: 255 passed on the pinned code, run 51445591486 of astorise/Magnetar-provider-CUDA.
 
 ## 3. CUDA Provider: q8_0 (then q4_0)
 
-- [ ] 3.1 `q8_0` stores (payload and aligned scale arrays), quantizing `kv-write`.
-- [ ] 3.2 Dequantizing attention variants; measure an int8 `q . k` (`__dp4a`) decode variant and keep it only if faster within thresholds.
-- [ ] 3.3 Conformance as in 2.3; K and V precisions independent.
-- [ ] 3.4 `q4_0` V (and optionally K) after the `q8_0` campaign.
+- [x] 3.1 `q8_0` stores (payload and aligned scale arrays), quantizing `kv-write` (astorise/Magnetar-provider-CUDA#105, merged): `a_q8_0_kv_store_holds_the_shared_codecs_blocks` compares every code and scale with the shared codec, and the 34 bytes a block with the size the Provider reports; on the Runtime's path, `a_compact_kv_store_is_written_in_place_and_read_anew_on_real_hardware`.
+- [ ] 3.2 Dequantizing attention variants; measure an int8 `q . k` (`__dp4a`) decode variant and keep it only if faster within thresholds. The dequantizing decode Kernels are done (`design.md`, "Evidence: q8_0 on the CUDA Provider"); a prefill expands the layer's history to f32 first. The `__dp4a` variant has not been measured.
+- [x] 3.3 Conformance as in 2.3; K and V precisions independent. The two tests of 2.3 also run in `q8_0` (22 shapes: those whose heads are whole blocks). `q8_stores_read_with_heads_that_are_not_whole_blocks_give_their_f32_values` covers the other widths, and `other_reads_of_compact_kv_stores_equal_their_f32_values` the six pairs of two precisions, equal bit for bit to f32 over the same values. A pair works but is slow: it has no Kernel of its own (3.4, `design.md`). Same run as 2.3.
+- [ ] 3.4 `q4_0` V (and optionally K) after the `q8_0` campaign. That campaign says to start with Kernels for `bf16` K beside a compact V: on Qwen2.5 0.5B it is K that needs the bits.
 
 ## 4. Qualification
 
-- [ ] 4.1 Campaigns at 512/4,096/16,384 tokens for Qwen2.5-0.5B/1.5B, Llama 3.2 1B, Mistral 7B: logit error, greedy agreement over 128 tokens, perplexity proxy, VRAM per token, longest admitted context on 12 GB, TPOT, TTFT, per precision against `f32`. Done for `bf16` on Qwen2.5-0.5B and Mistral 7B (run 51401401563, `design.md`); Qwen2.5-1.5B, Llama 3.2 1B and the other precisions remain.
+- [ ] 4.1 Campaigns at 512/4,096/16,384 tokens for Qwen2.5-0.5B/1.5B, Llama 3.2 1B, Mistral 7B: logit error, greedy agreement over 128 tokens, perplexity proxy, VRAM per token, longest admitted context on 12 GB, TPOT, TTFT, per precision against `f32`. Done for `bf16` and `q8_0` on Qwen2.5-0.5B and Mistral 7B (runs 51401401563 and 51425932391), and for K and V apart on Qwen2.5-0.5B with the pinned corpus (run 51453753006), all in `design.md`; Qwen2.5-1.5B, Llama 3.2 1B, `q4_0` and the longest admitted context remain.
 - [ ] 4.2 Declare thresholds; promote a default per Provider only when every profile passes; record evidence in this design. The quality test gates only the precisions a run declares a default (`MAGNETAR_KV_QUALITY_DEFAULTS`), by A3; A4's logit limits are not applied until they are derived again from the campaigns (`design.md`). Stays unticked: no profile has passed.
 - [ ] 4.3 Tensor-parallel and layer-segment runs with quantized KV (Mistral 7B on two GPUs).
 

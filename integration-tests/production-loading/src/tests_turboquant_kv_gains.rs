@@ -73,26 +73,51 @@ pub(crate) fn env_or(name: &str, default: &str) -> String {
 
 /// A precision of `MAGNETAR_KV_GAINS_PRECISIONS`: `f32`, `bf16`, `q8_0`,
 /// `tq4` or `tq3` with the Runtime's default exact head, or `tq4@ROWS` /
-/// `tq3@ROWS` with an exact head of `ROWS` rows (`@0` for none).
+/// `tq3@ROWS` with an exact head of `ROWS` rows (`@0` for none). `K/V` gives
+/// the two roles their own: `q8_0/bf16` stores K in `q8_0` and V in `bf16`.
 pub(crate) fn parse_precisions(value: &str) -> KvPrecisions {
     let (precision, exact_rows) = match value.trim().split_once('@') {
         Some((precision, rows)) => (precision, Some(rows.parse().expect("a row count"))),
         None => (value.trim(), None),
     };
-    let precisions =
-        KvPrecisions::uniform(KvStorePrecision::parse(precision).expect("a KV precision"));
-    match exact_rows {
-        Some(rows) => precisions.with_exact_rows(rows),
-        None => precisions,
-    }
+    let (k, v) = precision.split_once('/').unwrap_or((precision, precision));
+    let parse = |role| KvStorePrecision::parse(role).expect("a KV precision");
+    let mut precisions = KvPrecisions::uniform(parse(k));
+    precisions.v = parse(v);
+    let exact_rows = exact_rows.unwrap_or(KvPrecisions::uniform(KvStorePrecision::Tq4).exact_rows);
+    precisions.with_exact_rows(exact_rows)
 }
 
 /// How the report names `precisions`.
 pub(crate) fn precision_label(precisions: &KvPrecisions) -> String {
-    match (precisions.k, precisions.exact_rows) {
-        (precision, _) if !precisions.turboquant() => precision.as_str().into(),
-        (precision, 0) => format!("{}, no exact head", precision.as_str()),
-        (precision, rows) => format!("{}, exact head {rows}", precision.as_str()),
+    let (k, v) = (precisions.k.as_str(), precisions.v.as_str());
+    let name = if k == v {
+        k.to_owned()
+    } else {
+        format!("{k} K, {v} V")
+    };
+    match precisions.exact_rows {
+        _ if !precisions.turboquant() => name,
+        0 => format!("{name}, no exact head"),
+        rows => format!("{name}, exact head {rows}"),
+    }
+}
+
+#[test]
+fn precisions_are_read_for_both_roles_or_each() {
+    use KvStorePrecision::{Bf16, F32, Q8_0, Tq4};
+    for (value, k, v, exact_rows, label) in [
+        ("f32", F32, F32, 0, "f32"),
+        (" q8_0", Q8_0, Q8_0, 0, "q8_0"),
+        ("q8_0/bf16", Q8_0, Bf16, 0, "q8_0 K, bf16 V"),
+        ("f32/q8_0", F32, Q8_0, 0, "f32 K, q8_0 V"),
+        ("tq4", Tq4, Tq4, 1_024, "tq4, exact head 1024"),
+        ("tq4@0", Tq4, Tq4, 0, "tq4, no exact head"),
+        ("f32/tq4", F32, Tq4, 1_024, "f32 K, tq4 V, exact head 1024"),
+    ] {
+        let read = parse_precisions(value);
+        assert_eq!((read.k, read.v, read.exact_rows), (k, v, exact_rows));
+        assert_eq!(precision_label(&read), label);
     }
 }
 
