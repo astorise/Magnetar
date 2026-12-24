@@ -84,7 +84,7 @@ Decode programs SHALL be selectable per Model Instance, through `ProductionLoade
 
 ### Requirement: compiled-decode-programs promotion gate
 
-This profile SHALL remain proposed, contract-only or experimental until all covered action gates pass on an appropriate real checkpoint and real target hardware. Runtime SHALL preserve trust, authoritative ResourceAffinity and MemoryManager admission before optimization ranking. Components SHALL NOT select native implementations or receive native handles. New paths SHALL have a disable control and a qualified fallback or explicit Unsupported outcome, and SHALL NOT grant ambient external authority.
+This profile SHALL remain proposed, contract-only or experimental until all covered action gates pass on an appropriate real checkpoint and real target hardware. Runtime SHALL preserve trust, authoritative ResourceAffinity and MemoryManager admission before optimization ranking. Components SHALL NOT select native implementations or receive native handles. *Test status:* partly tested. `the_component_graph_interface_exposes_no_decode_program_handle` (`decode_program/tests.rs`) checks that the Component graph WIT names no program; the wider "receive native handles" clause is **not tested**. New paths SHALL have a disable control and a qualified fallback or explicit Unsupported outcome, and SHALL NOT grant ambient external authority.
 
 #### Scenario: Evidence is incomplete
 

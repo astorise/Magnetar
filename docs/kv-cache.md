@@ -68,6 +68,96 @@ and contiguous, paged, block-based, or provider-opaque layout shape.
 Runtime releases associated Memory Manager allocations when KV cache resources
 are evicted, released, or cleaned up through session close or expiry.
 
+## Stored Precision
+
+A model's K and V histories are stored as `f32` unless another precision is
+asked for. The graph does not change: `kv-write` still takes f32 rows, and
+`attention` gives what it would give on f32 rows equal to the stored values.
+**`f32` is the default on every Provider.** Every other precision is an option
+that costs quality; which one is acceptable depends on the checkpoint.
+
+| Precision | Bytes a head's row of `d` values | Head widths | Under f32, `d` = 128 |
+|---|---|---|---|
+| `f32` | `4 d` | any | 1x |
+| `bf16` | `2 d` | any | 2.0x |
+| `q8_0` | `34 d / 32` | multiples of 32 | 3.8x |
+| `q4_0` | `18 d / 32` | multiples of 32 | 7.1x |
+| `q2_0` | `10 d / 32` | multiples of 32 | 12.8x |
+| `tq4` | `d / 2 + 4` | powers of two from 8 | 7.5x |
+| `tq3` | `3 d / 8 + 4` | powers of two from 8 | 9.8x |
+
+The CUDA Provider and the Reference CPU store `bf16`, `q8_0`, `tq4` and `tq3`;
+only the Reference CPU stores `q4_0` and `q2_0`. The CPU Provider stores `tq4`
+and `tq3`.
+
+### Asking for a precision
+
+- **For the process:** `MAGNETAR_KV_PRECISION` names K and V;
+  `MAGNETAR_KV_PRECISION_K` and `MAGNETAR_KV_PRECISION_V` go before it for their
+  own role. A name that is not in the table stops the model's load.
+- **For a loaded model:** `ProductionLoadedModel::request_kv_precisions`, before
+  its first prefill.
+- **For one request:** `GenerationParameters::with_kv_precisions`. Requests that
+  reuse a prefix or speculate refuse it.
+
+A precision the Provider does not advertise, or that a layer's head width does
+not allow, falls back to `f32` for that role. The reason is printed on standard
+error (`[kv precision] ...`); for a precision asked for the process or the model,
+`ProductionLoadedModel::kv_precision_resolution` also returns it.
+
+A `tq4` or `tq3` store keeps its first 1,024 rows in f32 as well;
+`MAGNETAR_KV_EXACT_ROWS` changes that number, and 0 keeps none.
+
+A history is only continued in the precision it was written in: the precision is
+part of its layout metadata and of its compatibility key.
+
+### Memory
+
+A token takes, over the layers that keep a history of their own:
+
+```text
+sum over layers of  K heads x bytes(K precision, K head width)
+                  + V heads x bytes(V precision, V head width)
+```
+
+| Bytes a token, K and V alike | `f32` | `bf16` | `q8_0` | `tq4` | `tq3` |
+|---|---|---|---|---|---|
+| Qwen2.5 0.5B (24 layers x 2 heads x 64) | 24,576 | 12,288 | 6,528 | 3,456 | 2,688 |
+| Llama 3.2 1B (16 x 8 x 64) | 65,536 | 32,768 | 17,408 | 9,216 | 7,168 |
+| Mistral 7B (32 x 8 x 128) | 262,144 | 131,072 | 69,632 | 34,816 | 26,624 |
+
+A store holds its whole capacity from the start, not only the tokens written so
+far. The f32 head of a TurboQuant store comes on top: `min(rows, capacity)` times
+the f32 bytes a token. `ProductionLoadedModel::kv_bytes_per_token` and
+`kv_context_tokens_within` give these figures for a loaded model, without that
+head. Stores that outlive their request stay in a pool of at most
+`MAGNETAR_KV_POOL_BYTES` bytes, 1 GiB by default.
+
+### Measured quality
+
+On the CUDA Provider, against f32, over the 128 tokens that follow each text. An
+option may change the perplexity by 2 % at most. A default may change it by 0.5 %
+at most and must also keep f32's greedy tokens on every text, which none of these
+does ([`owner-decisions.md`](owner-decisions.md), A3).
+
+| Checkpoint | K / V | Perplexity change at 600 / 4,096 / 16,384 tokens | An option? |
+|---|---|---|---|
+| Mistral 7B `Q4_K_M` | `bf16` / `bf16` | -0.04 / +0.15 / -0.01 % | yes |
+| | `q8_0` / `q8_0` | -0.01 / -0.04 % / not measured | yes, up to 4,096 tokens |
+| Qwen2.5 0.5B `Q8_0` | `bf16` / `bf16` | +0.18 / +0.13 / -0.55 % | yes |
+| | `bf16` / `q8_0` | +0.09 / -0.30 / -0.71 % | yes |
+| | `q8_0` / `q8_0` | +2.03 / +1.36 / +0.62 % | no |
+
+The two checkpoints were measured on different texts, so their rows do not
+compare with each other. On an earlier set of texts `q8_0` moved Qwen2.5 0.5B by
+2.8 % at 4,096 tokens, also past the limit. On that checkpoint it is K that needs
+the bits, not V.
+
+Nothing here covers another checkpoint: measure it first, with the
+`turboquant-kv-gains.yml` workflow. `tq4`, `tq3`, `q4_0` and `q2_0` have not been
+measured against these limits. The campaigns, with speeds, are in the design of
+[`quantize-kv-history`](../openspec/changes/quantize-kv-history/design.md).
+
 ## Resource Affinity
 
 KV cache residency implies Resource Affinity. Provider-owned or Device-bound
