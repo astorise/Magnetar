@@ -33,7 +33,7 @@ Greedy acceptance compares token ids. Stochastic acceptance uses the standard re
 
 ### 2. Graph contract: `build-extend-graph`
 
-`model-component-graph@1.6.0` adds:
+`model-component-graph@1.21.0` adds:
 
 ```wit
 /// A graph for `sequence-length` new tokens appended to
