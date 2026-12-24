@@ -8,7 +8,7 @@ Provider-assisted sampling SHALL keep supported logits processing and token sele
 
 - **GIVEN** an explicitly selected profile with its required dependencies and authorized resources
 - **WHEN** a seeded multi-step generation uses device sampling
-- **THEN** token decisions and quality satisfy the reference profile and traces show no full-logit host round trip in decode
+- **THEN** token decisions and quality satisfy the reference profile and traces show no full-logit host round trip in decode, except for a step its candidates do not settle
 
 #### Scenario: B10 Ineligible or failed execution
 

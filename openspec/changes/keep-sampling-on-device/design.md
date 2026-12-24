@@ -84,6 +84,21 @@ It is on by default, since it changes no result. `MAGNETAR_DEVICE_SELECTION=0`, 
 
 24,000 random requests compare it with the sampler over the whole row: 3,377 drawn, 229 greedy and 3,101 penalized results settled from candidates, none different. A replayed decode does the same on the Qwen fixture.
 
+Measured on one RTX 3060 with the real Qwen2.5-0.5B-Instruct in `f32`, run 51589936510: 256 new tokens, one prompt, seed 7, one loaded instance, median of 5 runs a side, alternating host and Device. Times are in ms per decode step. "Host" is `set_device_selection(false)`.
+
+| Request | TPOT host | TPOT Device | Change | Sampling host | Sampling Device | Row copy host | Row copy Device |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| greedy | 4.527 | 4.185 | -7.6 % | 0.218 | 0.002 | 0.038 | 0.000 |
+| greedy, repetition 1.1 | 4.794 | 4.232 | -11.7 % | 0.473 | 0.003 | 0.039 | 0.000 |
+| temperature 0.7, top-p 0.8, top-k 20, repetition 1.1 (the checkpoint's defaults) | 6.712 | 4.450 | -33.7 % | 2.310 | 0.125 | 0.045 | 0.003 |
+| temperature 0.7, top-p 0.95 | 5.443 | 4.412 | -18.9 % | 1.129 | 0.068 | 0.040 | 0.001 |
+| temperature 1.0, top-p 0.95 | 5.700 | 4.778 | -16.2 % | 1.391 | 0.424 | 0.040 | 0.006 |
+
+- The ten measured runs of a request gave the 256 token ids of a first run that read every row. The path changes no token, so it has no quality of its own to qualify.
+- The plain greedy row was already selected on the Device before this change. The other four are what the candidates bring.
+- The greedy requests read no row in decode. A drawn step whose candidates do not settle it still does: the copy time puts them at about 7 %, 3 % and 15 % of the steps of the three drawn requests. Their nucleus is not closed, or fewer than `k` columns are above the cut. These steps make most of the sampling time left in the Device column.
+- A larger model gains the same milliseconds on a longer step. No other checkpoint, Device or batch size is measured.
+
 ## Risks / Trade-offs
 
 - A faster sampler cannot reorder penalties or claim deterministic equality across profiles that only promise distributional equivalence.
