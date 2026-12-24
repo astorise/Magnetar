@@ -2,7 +2,7 @@
 
 ### Requirement: KV storage precision selection
 
-The Runtime SHALL select a KV storage precision for K and for V per Model Instance from the instance setting, the request override and the environment control, restricted to precisions the selected Provider advertises for `kv-write` and for every attention variant in the plan, falling back toward `f32` and recording the reason when a requested precision is not advertised. `f32` SHALL remain the default until qualification promotes another.
+The Runtime SHALL select a KV storage precision for K and for V per Model Instance from the instance setting, the request override and the environment control, restricted to precisions the selected Provider advertises for `kv-write` and for every attention variant in the plan, falling back toward `f32` and recording the reason when a requested precision is not advertised. An environment control whose value names no precision SHALL stop the model's load with an error naming it. `f32` SHALL remain the default until qualification promotes another.
 
 #### Scenario: Requested precision advertised
 
@@ -13,6 +13,11 @@ The Runtime SHALL select a KV storage precision for K and for V per Model Instan
 
 - **WHEN** a request asks for `q8_0` KV on a Provider that only advertises `f32`
 - **THEN** the stores use `f32` and the outcome reports the fallback
+
+#### Scenario: Unknown precision named
+
+- **WHEN** a model is loaded with `MAGNETAR_KV_PRECISION=q9_0`
+- **THEN** the load fails and the error names the variable and its value
 
 ### Requirement: Logical f32 contract
 
