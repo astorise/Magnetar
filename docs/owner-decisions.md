@@ -337,6 +337,17 @@ replay or the Provider's launches that the Device does not hide. New fusion pass
 marked as descoped, and so does task 1.8 of `support-qwen38-flash-next` (paired state
 buffers), which nothing delivers.
 
+**I6 Weights a loader dequantized are refused by default (2026-12-24).** Taken by the
+engineering assistant under the same delegation; reversible like the others. A checkpoint
+whose loader could only serve `f32` values of its quantized weights (AWQ, BitsAndBytes, GPTQ
+with zero points of its own) no longer loads unless the caller sets
+`ProductionLoadOptions::allow_dequantized_weights`. Reason: principle 1 (these weights take
+about eight times the memory of their 4-bit codes, which a constrained machine finds out by
+running out of it) and principle 4 (fail closed). It breaks callers that load such a
+checkpoint today: the error names the option. The other way, a warning, was rejected: nothing
+reads it. FP8 checkpoints are not covered, because their loader does not declare that it
+converts them.
+
 ## What this unblocks
 
 - Ready to implement in this repository: B1/B2 qualification harness, H1, the Track A

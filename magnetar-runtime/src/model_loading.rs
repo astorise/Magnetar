@@ -749,6 +749,19 @@ impl ModelLoadingCoordinator {
                 }
             }
         };
+        // A loader that dequantized a weight leaves only its tensor's metadata
+        // to say so.
+        if !matches!(
+            request.quantization_policy,
+            ModelQuantizationPolicy::DequantizeAtLoad | ModelQuantizationPolicy::LazyDequantization
+        ) && let Some(reason) = dequantized_weights_refusal(manifest)
+        {
+            return Err(ModelLoadingError::new(
+                ModelLoadingErrorCode::QuantizationUnsupported,
+                Some(ModelLoadingPhase::PlanMemory),
+                reason,
+            ));
+        }
         let quantization_handling =
             match (manifest.quantization.as_ref(), request.quantization_policy) {
                 (None, _) => ModelQuantizationHandling::None,
@@ -1383,6 +1396,38 @@ fn dequantized_at_ingestion(tensor: &ModelTensorMetadata) -> Option<ModelQuantiz
     );
     let quantization = tensor.quantization.as_ref()?;
     full_precision.then_some(quantization.format)
+}
+
+/// Why a load that does not allow dequantized weights refuses `manifest`:
+/// `None` when no loader dequantized any of its tensors from a scheme the
+/// Runtime has no packed format for. What a loader slices out of a GGUF block
+/// tensor is not refused: the rest of that file stays packed.
+fn dequantized_weights_refusal(manifest: &ModelManifest) -> Option<String> {
+    let mut formats = std::collections::BTreeSet::new();
+    let (mut count, mut bytes, mut example) = (0_u64, 0_u64, None);
+    for tensor in &manifest.tensors {
+        let Some(
+            from @ (ModelQuantizationFormat::Gptq
+            | ModelQuantizationFormat::Awq
+            | ModelQuantizationFormat::BitsAndBytes),
+        ) = dequantized_at_ingestion(tensor)
+        else {
+            continue;
+        };
+        formats.insert(from.as_str());
+        count += 1;
+        let values = tensor.shape.iter().fold(1_u64, |a, b| a.saturating_mul(*b));
+        bytes = bytes.saturating_add(values.saturating_mul(std::mem::size_of::<f32>() as u64));
+        example.get_or_insert(&tensor.name);
+    }
+    let example = example?;
+    Some(format!(
+        "{count} weights, such as '{example}', are in a {} layout the Runtime has no packed format \
+         for, and would take {:.1} MiB as f32: set \
+         ProductionLoadOptions::allow_dequantized_weights to load them so",
+        formats.into_iter().collect::<Vec<_>>().join(" and "),
+        bytes as f64 / f64::from(1 << 20)
+    ))
 }
 
 /// The block format of a quantized storage dtype, `None` for the others.

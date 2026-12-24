@@ -1070,7 +1070,7 @@ jobs:
           }
           run quality-packed
           MAGNETAR_CUDA_PACKED_WEIGHTS=0 run quality-dequantized
-          grep -h 'gptq quality' "$dir/quality-packed.log" "$dir/quality-dequantized.log"
+          grep -h 'GPTQ quality' "$dir/quality-packed.log" "$dir/quality-dequantized.log"
       - name: Qwen2.5-0.5B-Instruct GPTQ-Int4 on the optimized CPU Provider
         # Must answer "Paris"; token ids that differ from the CUDA run are a
         # warning.

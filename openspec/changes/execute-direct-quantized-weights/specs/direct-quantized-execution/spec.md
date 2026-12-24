@@ -35,6 +35,26 @@ The Runtime SHALL record, for every weight of a Model Instance, whether the Prov
 - **WHEN** a weight's bytes are cut inside a block, or hold fewer or more blocks than its shape needs
 - **THEN** the load fails before the weight is stored, whether or not the Provider takes packed weights
 
+### Requirement: Weights a loader dequantized are loaded only on request
+
+Model Loading SHALL refuse, with `quantization-unsupported`, a Model Artifact some of whose tensors declare that their loader dequantized them from GPTQ, AWQ or BitsAndBytes, which the Runtime has no packed format for, unless the request's quantization policy allows dequantization. The refusal SHALL come before any payload is read, and name the quantizations, one of the tensors and the memory these weights would take as `f32`. The production load SHALL refuse them by default, and take an option that allows them.
+
+#### Scenario: The caller did not allow it
+
+- **WHEN** a checkpoint with AWQ projections, or GPTQ projections no packed format holds, is loaded with the default options
+- **THEN** the load fails with the quantization it cannot keep packed, and no weight is read
+
+#### Scenario: The caller allowed it
+
+- **WHEN** the same checkpoint is loaded with dequantized weights allowed
+- **THEN** it computes the logits that its dequantized values give stored as `F32`
+- **AND** each of these weights is recorded as dequantized by its loader
+
+#### Scenario: A loader cut the weight out of a GGUF block tensor
+
+- **WHEN** a GGUF loader serves as `f32` the part of a block-quantized tensor that a graph reads as a weight of its own
+- **THEN** the file loads without the option, and that weight is recorded as dequantized by its loader
+
 ### Requirement: B04 Direct GPTQ and AWQ matrix execution
 
 Qualified GPTQ/AWQ profiles SHALL validate packing, group sizes, scales, zeros and calibration provenance and execute direct matrix kernels on real checkpoints.
