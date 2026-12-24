@@ -341,13 +341,22 @@ pub const fn q4_zp_values(zero: u8) -> [i8; 16] {
     table
 }
 
-/// The first `Q4Zp` block whose zero point is above [`Q4_ZP_MAX_ZERO_POINT`]
-/// or whose reserved byte is not zero.
-pub(crate) fn invalid_q4_zp_block(raw: &[u8]) -> Option<usize> {
+/// Refuses `Q4Zp` blocks when one has a zero point above
+/// [`Q4_ZP_MAX_ZERO_POINT`] or a reserved byte that is not zero:
+/// [`dequantize_q4_zp`] reads any block as if it were valid.
+#[doc(hidden)]
+pub fn check_q4_zp_blocks(raw: &[u8]) -> Result<(), String> {
     let blocks = raw.as_chunks::<{ Q4_ZP_BLOCK_BYTES as usize }>().0;
-    blocks
+    match blocks
         .iter()
         .position(|block| block[2] > Q4_ZP_MAX_ZERO_POINT || block[3] != 0)
+    {
+        Some(block) => Err(format!(
+            "block {block} of a q4_zp weight holds a zero point above {Q4_ZP_MAX_ZERO_POINT} \
+             or a non-zero reserved byte"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// One 32-value `IQ4_NL`-encoded run: `qs[j]`'s low nibble is value `j`,

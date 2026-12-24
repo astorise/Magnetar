@@ -530,8 +530,20 @@ fn blocks_with_their_own_zero_point_stay_packed() {
 
     let projection = metadata([32, 2], Some(TRANSPOSED_STORAGE_LAYOUT));
     assert!(packed_weight_from_raw_bytes(&projection, &bytes[..39]).is_err());
-    bytes[2] = 16;
-    assert!(packed_weight_from_raw_bytes(&projection, &bytes).is_err());
+    // The second block, by its zero point and then by its reserved byte, whether
+    // the weight is packed or dequantized on the host.
+    for (byte, valid, invalid) in [(22, 15, 16), (23, 0, 1)] {
+        bytes[byte] = invalid;
+        for error in [
+            packed_weight_from_raw_bytes(&projection, &bytes).unwrap_err(),
+            tensor_from_raw_bytes(&projection, &bytes).unwrap_err(),
+        ] {
+            assert_eq!(error.code, ModelLoadingErrorCode::MaterializationFailed);
+            assert!(error.message.contains("block 1 of"), "{}", error.message);
+        }
+        bytes[byte] = valid;
+    }
+    assert!(tensor_from_raw_bytes(&projection, &bytes).is_ok());
 }
 
 /// Truncated storage bytes are rejected at the loader, before dispatch

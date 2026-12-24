@@ -204,14 +204,8 @@ impl PackedWeight {
                 bytes.len()
             ));
         }
-        if format == PackedWeightFormat::Q4Zp
-            && let Some(block) = crate::quantization::invalid_q4_zp_block(&bytes)
-        {
-            return Err(format!(
-                "block {block} of a q4_zp weight holds a zero point above {} or a non-zero \
-                 reserved byte",
-                crate::quantization::Q4_ZP_MAX_ZERO_POINT
-            ));
+        if format == PackedWeightFormat::Q4Zp {
+            crate::quantization::check_q4_zp_blocks(&bytes)?;
         }
         Ok(Self {
             format,

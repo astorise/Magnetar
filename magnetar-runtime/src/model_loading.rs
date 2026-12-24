@@ -1286,7 +1286,16 @@ pub fn tensor_from_raw_bytes(
             .collect(),
         ModelDType::Q8 => dequantize_q8_0(raw),
         ModelDType::Q4 => dequantize_q4_0(raw),
-        ModelDType::Q4Zp => dequantize_q4_zp(raw),
+        ModelDType::Q4Zp => {
+            check_q4_zp_blocks(raw).map_err(|error| {
+                ModelLoadingError::new(
+                    ModelLoadingErrorCode::MaterializationFailed,
+                    Some(ModelLoadingPhase::MaterializeWeights),
+                    format!("tensor '{}': {error}", tensor.name),
+                )
+            })?;
+            dequantize_q4_zp(raw)
+        }
         ModelDType::Q4K => dequantize_q4_k(raw),
         ModelDType::Q5K => dequantize_q5_k(raw),
         ModelDType::Q6K => dequantize_q6_k(raw),
