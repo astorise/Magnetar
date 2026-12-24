@@ -671,7 +671,15 @@ impl WeightMaterializationTransaction {
                     DequantizedReason::NotOffered
                 },
             },
-            None => WeightStorageForm::FullPrecision,
+            None => runtime
+                .model_instance(instance)
+                .map_err(InferenceApiError::from)?
+                .definition()
+                .ingested_dequantized
+                .get(name)
+                .map_or(WeightStorageForm::FullPrecision, |from| {
+                    WeightStorageForm::DequantizedAtIngestion(*from)
+                }),
         };
         let storage = WeightStorage {
             form,

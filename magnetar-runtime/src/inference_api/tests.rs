@@ -933,6 +933,7 @@ fn model_instance_definition() -> ModelInstanceDefinition {
         required_weight_names: BTreeSet::new(),
         required_weight_digests: BTreeMap::new(),
         required_weight_shapes: BTreeMap::new(),
+        ingested_dequantized: BTreeMap::new(),
     }
 }
 

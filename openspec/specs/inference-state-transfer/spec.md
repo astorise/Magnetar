@@ -22,6 +22,8 @@ The supported profile is the Reference CPU Provider, one Device, and dense in-pl
 
 On the supported profile, a snapshot of a model that keeps recurrent state SHALL carry every recurrent slot its decode graph declares, each with its layer, slot name, dtype, shape and content digest, at the committed position of its K/V, and SHALL declare the layers that keep no K/V. A step session destination SHALL derive the slots and those layers from its own graph and configuration, a Runtime import SHALL take them from its caller, and both SHALL refuse a snapshot that differs. A state with a pending step SHALL NOT be captured, and a step session SHALL NOT restore a snapshot at another position than its own.
 
+The built scope is the Reference CPU Provider, one Device, and in-place unquantized Float32 K/V. Within it, continuation is verified for greedy steps on the hybrid model; seeded sampling is verified only on a model without recurrent state. A model with recurrent state whose K/V is copied or quantized, or whose plans span several Devices, SHALL be refused on export and on restore.
+
 #### Scenario: A hybrid session is restored
 
 - **WHEN** a step session of a hybrid model is exported at a committed token boundary and restored on a compatible destination on the Reference CPU
@@ -49,7 +51,7 @@ On the supported profile, a snapshot of a model that keeps recurrent state SHALL
 
 ### Requirement: G07 Authorized portable state export import
 
-State export and import SHALL use a versioned bounded envelope with model digests, dtype/layout, positions, component/adapter/tokenizer and state identities, integrity and explicit source/destination authorization; native handles SHALL NOT cross nodes. Source and destination are identifiers in the envelope: carrying it between nodes is not part of this specification. The Runtime export and import entry points SHALL be refused until they are enabled.
+State export and import SHALL use a versioned bounded envelope with model digests, dtype/layout, positions, component/adapter/tokenizer and state identities, integrity and explicit source/destination authorization; native handles SHALL NOT cross nodes. Source and destination are identifiers in the envelope: carrying it between nodes is not part of this specification. The Runtime export and import entry points SHALL be refused until they are enabled. An envelope that allows a single restore SHALL be spent only by an import that exposes its session.
 
 #### Scenario: G07 Qualified execution
 
@@ -61,3 +63,8 @@ State export and import SHALL use a versioned bounded envelope with model digest
 
 - **WHEN** the envelope is replayed outside its authorization, corrupted or incompatible
 - **THEN** import rejects it without state publication and reports a redacted compatibility reason
+
+#### Scenario: A single-use envelope is refused while its state is bound
+
+- **WHEN** the memory quota refuses a K/V store or a recurrent slot after the envelope was admitted
+- **THEN** every allocation made so far is released, and the same envelope restores once the destination has room
