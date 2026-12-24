@@ -5951,6 +5951,58 @@ pub(super) fn check_kv_provider_failure_stores_no_pending_state(
     Ok(())
 }
 
+/// A bucketed f32 prefill whose binding names an unregistered Provider
+/// fails at the Provider resolution, the same error the dispatch would
+/// raise, and before any pooled KV set is acquired: the pool holds nothing
+/// afterwards. Pins that the resolution moved ahead of the pool accounting
+/// (`quantize-kv-history` 1.6) without making a request fail earlier with a
+/// different error.
+pub(super) fn check_bucketed_f32_prefill_resolves_provider_before_pooling(
+    fixture: &E2eFixture,
+) -> Result<(), E2eConformanceError> {
+    let mut runtime = build_runtime_with_model_execution_engine(fixture);
+    let (instance, _memory) = load_fixture_instance(fixture, &mut runtime)?;
+    let engine = new_kv_lifecycle_engine(fixture);
+    let request = kv_lifecycle_test_request(
+        fixture,
+        &runtime,
+        &instance,
+        "bucketed-f32-provider-failure",
+        None,
+        &[1, 2],
+    )?;
+    let mut plans = first_native_plans_for_prompt(
+        &runtime,
+        fixture,
+        &instance,
+        request.input_token_ids.len() as u64,
+    )?;
+    for binding in &mut plans.prefill.node_bindings {
+        binding.provider = ProviderBinding::new("unregistered-provider");
+    }
+    let rows_needed = request.input_token_ids.len() as u64;
+    match engine.prefill_kv_stores(&mut runtime, &request, true, rows_needed, &plans.prefill) {
+        Err(InferenceApiError::ProviderUnavailable { .. }) => {}
+        Err(error) => {
+            return Err(E2eConformanceError::GenerationFailed {
+                reason: format!("unexpected error for an unregistered provider: {error}"),
+            });
+        }
+        Ok(_) => {
+            return Err(E2eConformanceError::GenerationFailed {
+                reason: "a bucketed f32 prefill was admitted despite an unregistered provider"
+                    .into(),
+            });
+        }
+    }
+    if engine.kv_pool.held_bytes() != 0 {
+        return Err(E2eConformanceError::GenerationFailed {
+            reason: "a failed bucketed prefill left a pooled KV set behind".into(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 /// Proves a decode step's pending KV write never reaches the cache's
 /// committed `layer_resources` when the request is cancelled before
