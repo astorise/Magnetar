@@ -30,7 +30,7 @@ Measured by hand with `prefix_lookup_timing_scan_against_trie`, which is not run
 
 The three runs differ by up to 1.6 times on a row.
 
-Decision: the linear scan stays, although the trie is faster for nested prefixes. With unrelated prefixes it is faster than the trie at up to 8 entries, because it compares slices where the trie follows one node per token. Nested prefixes are its worst case: at the cap of 8, 4,096 tokens took 139 to 178 microseconds against 42 to 48 for the trie. That is under 0.2 ms once per request, for a prefill of thousands of tokens avoided. If it ever matters, testing the longest candidate first gives the same answer with one fingerprint and no index. A larger cap would need this measured again. A path-compressed radix tree was not built.
+The table comes from hand runs of the ignored test, not from a check: no test asserts these times, and no test pins the choice below. A slower scan would not be caught. Decision (a judgement on those figures): the linear scan stays, although the trie is faster for nested prefixes. With unrelated prefixes it is faster than the trie at up to 8 entries, because it compares slices where the trie follows one node per token. Nested prefixes are its worst case: at the cap of 8, 4,096 tokens took 139 to 178 microseconds against 42 to 48 for the trie. That is under 0.2 ms once per request, for a prefill of thousands of tokens avoided. If it ever matters, testing the longest candidate first gives the same answer with one fingerprint and no index. A larger cap would need this measured again. A path-compressed radix tree was not built.
 
 ### Identity, eligibility and recovery
 

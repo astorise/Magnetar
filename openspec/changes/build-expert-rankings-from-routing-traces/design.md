@@ -35,7 +35,7 @@ The builder first wrote the STRP, then the sidecar: a failure in between left an
 3. If the second rename fails, the previous sidecar is put back, or the new one removed. If even that fails, the error names the file that keeps the previous one.
 4. The temporary files are removed.
 
-When a step fails, the files that were there before are restored. This is failure-atomic for errors the process can handle, not for a crash. Two cases remain, which the digest shows and another build repairs: a process killed between the two renames, which leaves the new sidecar with the previous STRP or with none, and two builds of the same output at once. A killed build can also leave its temporary files (`.<output>.<hex>.tmp`).
+When a step fails, the files that were there before are restored. This is failure-atomic for errors the process can handle (an I/O error or an interruption), not for a crash, and no two-file state is guaranteed under a kill. Tests inject failures when each temporary file is created, written and flushed, and at each rename; a failed chmod and a failed removal of a temporary file are not injected. Two cases remain, which the digest shows and another build repairs: a process killed between the two renames, which leaves the new sidecar with the previous STRP or with none, and two builds of the same output at once. A killed build can also leave its temporary files (`.<output>.<hex>.tmp`).
 
 An output that exists and is not a regular file is refused, since a rename would replace it. A symbolic link is followed. Nothing reads the digest yet: bundling (task 3.1) must check it before it takes a pair.
 
