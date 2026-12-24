@@ -536,6 +536,17 @@ pub fn dequantize_iq3_s(raw: &[u8]) -> Vec<f32> {
     out
 }
 
+/// The `f16` bits of the super-block scale `d` of one `block_iq1_m` block
+/// (56 bytes): the top nibble of each of its four `u16` scale words, word
+/// `k` holding bits `4k..4k+4` of `d`. The dequantizer and the packed
+/// weight's finiteness check both read `d` through this function.
+#[doc(hidden)]
+pub fn iq1_m_scale_bits(block: &[u8]) -> u16 {
+    let scales = &block[48..56];
+    let word = |i: usize| u16::from_le_bytes([scales[2 * i], scales[2 * i + 1]]);
+    (word(0) >> 12) | ((word(1) >> 8) & 0x00f0) | ((word(2) >> 4) & 0x0f00) | (word(3) & 0xf000)
+}
+
 /// Dequantizes `block_iq1_m` super-blocks (`raw.len()` a multiple of 56
 /// bytes), porting `ggml-quants.c`'s `dequantize_row_iq1_m`. The `f16`
 /// scale is split over the four top nibbles of the block's `u16` scale
@@ -551,11 +562,7 @@ pub fn dequantize_iq1_m(raw: &[u8]) -> Vec<f32> {
         let (qs, rest) = block.split_at(32);
         let (qh, scales) = rest.split_at(16);
         let word = |i: usize| u16::from_le_bytes([scales[2 * i], scales[2 * i + 1]]);
-        let d_bits = (word(0) >> 12)
-            | ((word(1) >> 8) & 0x00f0)
-            | ((word(2) >> 4) & 0x0f00)
-            | (word(3) & 0xf000);
-        let d = f16_to_f32(d_bits);
+        let d = f16_to_f32(iq1_m_scale_bits(block));
         for ib in 0..8 {
             let scale_word = word(ib / 2) >> (6 * (ib % 2));
             let dl = [
