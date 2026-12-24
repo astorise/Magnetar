@@ -162,6 +162,10 @@ than f32's (run 51453753006). Expanding changes nothing over the same stored
 values, but the stored values are rounded: `q8_0` K beside f32 V moves that
 checkpoint's perplexity by +1.86 % at 600 tokens.
 
+The Qwen2.5 texts were cut with GPT-2's pattern instead of the checkpoint's own,
+a loader defect fixed since. Each row compares two precisions over the same
+tokens, but its limits have to be measured again on well-formed text.
+
 Nothing here covers another checkpoint: measure it first, with the
 `turboquant-kv-gains.yml` workflow. `tq4`, `tq3`, `q4_0` and `q2_0` have not been
 measured against these limits. The campaigns, with speeds, are in the design of
