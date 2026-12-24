@@ -112,6 +112,8 @@ jobs:
         run: tools/install-rustup.sh
       - name: Install pinned Rust toolchain
         run: rustup show
+      - name: The Provider's KV conformance tests
+        run: cargo test --locked --release --manifest-path providers/cuda/Cargo.toml --lib compact -- --include-ignored --nocapture --test-threads=1
       - name: Build the gains test
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml --no-run
       - name: Measure TurboQuant KV gains
