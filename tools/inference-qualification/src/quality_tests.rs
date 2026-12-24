@@ -207,3 +207,35 @@ fn a_fixture_or_an_unverified_checkpoint_never_qualifies_production() {
         assert!(!comparison.qualifies_production());
     }
 }
+
+#[test]
+fn an_opt_in_pass_on_a_real_checkpoint_is_not_production_evidence() {
+    let good = measurement("kv bf16", &[1, 2, 3], 0.0);
+    let opt_in = judge(&good, 0.0, &opt_in_path());
+    assert!(opt_in.passed());
+    assert!(!opt_in.qualifies_production());
+    let default = judge(&good, 0.0, &default_path());
+    assert!(default.passed());
+    assert!(default.qualifies_production());
+}
+
+/// The A3 paragraph of the owner decisions, the source of the thresholds.
+fn a3_decision() -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/owner-decisions.md");
+    let text = std::fs::read_to_string(path).expect("owner decisions readable");
+    let start = text.find("**A3 ").expect("A3 decision present");
+    let end = text[start..].find("**A4 ").expect("A4 follows A3") + start;
+    text[start..end].to_string()
+}
+
+#[test]
+fn the_thresholds_are_the_ones_the_a3_decision_words() {
+    let decision = a3_decision();
+    assert!(decision.contains("Greedy tokens identical"));
+    assert!(decision.contains(&format!("{} new tokens", COMPARED_NEW_TOKENS)));
+    assert_eq!(COMPARED_NEW_TOKENS, 128);
+    assert!(decision.contains("0.5 % relative"));
+    assert_eq!(DEFAULT_PERPLEXITY_CHANGE, 0.005);
+    assert!(decision.contains("Perplexity delta at most 2 % relative"));
+    assert_eq!(OPT_IN_PERPLEXITY_CHANGE, 0.02);
+}

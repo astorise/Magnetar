@@ -574,7 +574,9 @@ fn the_cases_and_the_corpus_are_read_as_declared() {
 
 /// The fast lane, on the tiny synthetic bundle and the Reference CPU: `bf16`
 /// histories are held to A3 against f32's, and a threshold tighter than their
-/// rounding leaves f32 selected although every token is the same.
+/// rounding leaves f32 selected although every token is the same. Its
+/// dataset's sha256 is computed from the prompts this code builds, a self-derived
+/// pin that holds for this fixture only.
 #[test]
 fn fixture_kv_quality_is_held_to_its_profile() {
     register_real_qwen_component();
