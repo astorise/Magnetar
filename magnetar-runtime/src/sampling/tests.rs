@@ -1223,7 +1223,10 @@ fn a_rule_over_the_whole_row_is_not_offered_to_the_device() {
 
 /// A Provider whose only working method answers `select_sampling_candidates`
 /// with a fixed answer.
-struct FixedCandidates(Option<SamplingCandidates>);
+struct FixedCandidates {
+    candidates: Option<SamplingCandidates>,
+    greedy: Option<u64>,
+}
 
 impl magnetar_provider_api::ProviderExecutionApi for FixedCandidates {
     fn submit(
@@ -1274,7 +1277,16 @@ impl magnetar_provider_api::ProviderExecutionApi for FixedCandidates {
         _row: u64,
         _request: &SamplingCandidateRequest,
     ) -> Option<SamplingCandidates> {
-        self.0.clone()
+        self.candidates.clone()
+    }
+    fn select_greedy_column(
+        &self,
+        _logits: &TensorResourceId,
+        _row: u64,
+        _excluded: &[std::ops::Range<u64>],
+        _temperature: f32,
+    ) -> Option<u64> {
+        self.greedy
     }
 }
 
@@ -1310,7 +1322,10 @@ fn selection_with(
 ) -> Option<DeviceSelection> {
     let plan = device_selection_plan(request, 16).expect("a candidate plan");
     plan.select(
-        &FixedCandidates(answer),
+        &FixedCandidates {
+            candidates: answer,
+            greedy: None,
+        },
         &TensorResourceId::new("guarded-logits"),
         0,
     )
@@ -1368,4 +1383,58 @@ fn a_candidate_answer_with_a_nan_score_falls_back() {
     let (_, score) = answer.scores.last_mut().expect("a returned column");
     *score = f32::NAN;
     assert_eq!(selection_with(Some(answer), &request), None);
+}
+
+// ---------------------------------------------------------------------------
+// A greedy Provider's column is checked like a candidates answer: an excluded
+// column or one past the row decides nothing, and the host downloads the row.
+// ---------------------------------------------------------------------------
+
+/// A plain greedy request over 16 columns whose column 5 is banned.
+fn guarded_greedy_request() -> SamplingRequest {
+    let mut request = SamplingRequest::host_scores(
+        SamplingRequestId::new("guarded-greedy").unwrap(),
+        Vec::new(),
+        fast_path_tokenizer(16),
+    );
+    request.parameters.greedy = true;
+    request.parameters.sampling_enabled = false;
+    request.banned_token_ids = vec![5];
+    request
+}
+
+/// The greedy column `column` of a Provider over the guarded greedy request.
+fn greedy_selection_with(column: Option<u64>) -> Option<DeviceSelection> {
+    let request = guarded_greedy_request();
+    let plan = device_selection_plan(&request, 16).expect("a greedy plan");
+    assert!(matches!(plan, DeviceSelectionPlan::Greedy { .. }));
+    plan.select(
+        &FixedCandidates {
+            candidates: None,
+            greedy: column,
+        },
+        &TensorResourceId::new("greedy-logits"),
+        0,
+    )
+}
+
+#[test]
+fn a_conforming_greedy_column_is_accepted() {
+    // Column 3 is the <pad> token and 14, 15 the <extra> and <eos> tokens.
+    assert_eq!(
+        greedy_selection_with(Some(7)),
+        Some(DeviceSelection::Column(7))
+    );
+}
+
+#[test]
+fn a_greedy_column_excluded_from_the_row_falls_back() {
+    // Column 5 is banned, so the Provider must not return it.
+    assert_eq!(greedy_selection_with(Some(5)), None);
+}
+
+#[test]
+fn a_greedy_column_past_the_row_falls_back() {
+    // Column 16 is the first one past the 16 columns of the row.
+    assert_eq!(greedy_selection_with(Some(16)), None);
 }
