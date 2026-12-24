@@ -1034,6 +1034,43 @@ jobs:
             diff <(echo "$packed" | tr ',' '\n') <(echo "$dequantized" | tr ',' '\n') | head -20 || true
             exit 1
           fi
+      - name: Qwen2.5-0.5B-Instruct GPTQ-Int4 against its unquantized reference on CUDA
+        # execute-direct-quantized-weights 3.2: perplexity, logits, greedy
+        # tokens and weight bytes on the pinned corpus, with the weights
+        # packed, then dequantized at load. The 1 GB reference is the
+        # checkpoint the dense suite downloads; the test verifies the digest of
+        # its weights, this step the other files'.
+        if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_QWEN_GPTQ_REAL_CHECKPOINT_DIR != '' }}
+        timeout-minutes: 40
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          REVISION: 7ae557604adf67be50417f59c2c2f167def9a775
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference="${MAGNETAR_QWEN_REAL_CHECKPOINT_DIR:-}"
+          if [ -z "$reference" ]; then
+            reference="$RUNNER_TEMP/qwen2.5-0.5b-instruct-$REVISION"
+            mkdir -p "$reference"
+            for file in config.json generation_config.json tokenizer.json tokenizer_config.json model.safetensors; do
+              curl -fsSL "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/$REVISION/$file" -o "$reference/$file"
+            done
+            (cd "$reference" && sha256sum --check --strict) <<'SUMS'
+          18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45  config.json
+          e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6  generation_config.json
+          c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539  tokenizer.json
+          5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583  tokenizer_config.json
+          SUMS
+          fi
+          export MAGNETAR_QWEN_GPTQ_REFERENCE_DIR="$reference"
+          dir="$RUNNER_TEMP/qualification-reports/qwen2.5-0.5b-gptq-int4"
+          mkdir -p "$dir"
+          run() {
+            cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_gptq_checkpoint_quality_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/$1.log"
+          }
+          run quality-packed
+          MAGNETAR_CUDA_PACKED_WEIGHTS=0 run quality-dequantized
+          grep -h 'gptq quality' "$dir/quality-packed.log" "$dir/quality-dequantized.log"
       - name: Qwen2.5-0.5B-Instruct GPTQ-Int4 on the optimized CPU Provider
         # Must answer "Paris"; token ids that differ from the CUDA run are a
         # warning.

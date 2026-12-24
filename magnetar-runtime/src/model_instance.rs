@@ -26,9 +26,10 @@ use crate::{
     AdapterSetId, CorrelationId, DeviceBinding, GenerationModelReference, InferenceSessionId,
     KernelAutotuningPolicy, KernelPerformanceFeedbackMode, KvCacheId, LoadedModelContext,
     MemoryAllocationId, MemoryPressureLevel, ModelArchitectureImplementation, ModelArtifactId,
-    ModelDType, ModelDigest, ModelResidencyId, PrefixCacheEntryId, ProviderAdmissionDecision,
-    ProviderBinding, ProviderHealthState, ProviderPressureLevel, ProviderReadinessState,
-    ResourceAffinity, TensorResourceId, TokenizerId, reproducible_mode_blocks_adaptation,
+    ModelDType, ModelDigest, ModelQuantizationFormat, ModelResidencyId, PrefixCacheEntryId,
+    ProviderAdmissionDecision, ProviderBinding, ProviderHealthState, ProviderPressureLevel,
+    ProviderReadinessState, ResourceAffinity, TensorResourceId, TokenizerId,
+    reproducible_mode_blocks_adaptation,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -509,6 +510,10 @@ pub struct ModelInstanceDefinition {
     /// materialize as its declared shape and dtype
     /// (`seal-runtime-model-trust-and-provenance-authority`).
     pub(crate) required_weight_shapes: BTreeMap<String, (Vec<u64>, ModelDType)>,
+    /// The quantization each tensor's loader undid, carried from
+    /// `LoadedModelContext::ingested_dequantized` to the record of the
+    /// weights' forms (`crate::weight_storage`).
+    pub(crate) ingested_dequantized: BTreeMap<String, ModelQuantizationFormat>,
 }
 
 impl ModelInstanceDefinition {
@@ -548,6 +553,7 @@ impl ModelInstanceDefinition {
             required_weight_names: context.required_weight_names.clone(),
             required_weight_digests: context.required_weight_digests.clone(),
             required_weight_shapes: context.required_weight_shapes.clone(),
+            ingested_dequantized: context.ingested_dequantized.clone(),
         }
     }
 }

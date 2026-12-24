@@ -110,7 +110,7 @@ What this says:
 - **`q8_0` is an option for Mistral 7B and not for Qwen2.5 0.5B.** On the first it moves the perplexity by no more than 0.04 %. On the second it moves it by 2.8 and 2.3 % at 4,096 and 16,384 tokens, past the 2 % of an option. The change is a lower perplexity, but A3 bounds the distance to f32, not its sign, and no text of those lengths keeps f32's greedy tokens. The option holds per checkpoint, never for the precision alone.
 - **It holds 3.8 times f32's history**: 68 KiB a token instead of 256 KiB for Mistral 7B.
 - **It buys little speed over `bf16`**: a time per token 5 to 7 % lower on Mistral 7B from 16,384 tokens on, and within 2 % on Qwen2.5 0.5B. Its prefills take as long as f32's, up to 21 % longer than bf16's, because they expand the layer's history to f32 first.
-- **Fewer bytes now make a decode step faster.** With the staged Kernels bf16 decodes 1.22 times as fast as f32 at 16,384 tokens on Mistral 7B and 1.09 times on Qwen2.5 0.5B. The earlier 0.97 to 1.01 was the old Kernel's limit, not the format's.
+- **Fewer bytes now make a decode step faster.** With the staged Kernels bf16 decodes 1.22 times as fast as f32 at 16,384 tokens on Mistral 7B and 1.09 times on Qwen2.5 0.5B. The earlier 0.97 to 1.01 was the old Kernel's limit, not the format's. (The runs of the next sections time these Kernels again, beside `bf16` K with `q8_0` V.)
 
 ## Evidence: K and V in their own precision
 
