@@ -57,7 +57,7 @@ Model Loading SHALL refuse, with `quantization-unsupported`, a Model Artifact so
 
 ### Requirement: B04 Direct GPTQ and AWQ matrix execution
 
-Qualified GPTQ/AWQ profiles SHALL validate packing, group sizes, scales, zeros and calibration provenance and execute direct matrix kernels on real checkpoints.
+Qualified GPTQ/AWQ profiles SHALL validate the packing, the bit width, the group sizes, the scales, the zero points and the convention they are stored in, and execute direct matrix kernels on real checkpoints. A qualification SHALL name the export it ran on by its revision and the digests of its files. The data an export was calibrated on is out of scope: the export does not declare it.
 
 #### Scenario: B04 Qualified execution
 
@@ -78,7 +78,7 @@ Qualified GPTQ/AWQ profiles SHALL validate packing, group sizes, scales, zeros a
 
 #### Scenario: B04 Ineligible or failed execution
 
-- **WHEN** a group layout or calibration profile is unsupported
+- **WHEN** a packing, a bit width, a group layout or a zero-point convention is unsupported
 - **THEN** the loader or planner returns an explicit incompatibility and any dequantized fallback is opt-in and separately measured
 
 ### Requirement: direct-quantized-execution promotion gate
