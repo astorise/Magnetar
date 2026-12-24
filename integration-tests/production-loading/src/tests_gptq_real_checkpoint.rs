@@ -218,9 +218,11 @@ fn quality(
     provider: &dyn Fn() -> Arc<dyn Provider>,
 ) {
     let label = &format!("{provider_label} {}", quantized_profile.name);
-    let cases = parse_cases(&env_or("MAGNETAR_QWEN_GPTQ_QUALITY_CASES", "600x48"));
+    // 48 shares of the corpus: the shortest holds 721 tokens, prompt and
+    // scored tokens together.
+    let cases = parse_cases(&env_or("MAGNETAR_QWEN_GPTQ_QUALITY_CASES", "512x48"));
     let [case] = cases[..] else {
-        panic!("one case, as in 600x48: {cases:?}");
+        panic!("one case, as in 512x48: {cases:?}");
     };
     let mut prompts = Vec::new();
     let mut sides = Vec::new();
