@@ -32,7 +32,7 @@ Existing contracts to reuse:
 ## Dependencies
 
 - `A03`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
-- `B03`: [`execute-direct-quantized-weights`](../execute-direct-quantized-weights/proposal.md).
+- `B03`: [`execute-direct-quantized-weights`](../archive/2026-12-24-execute-direct-quantized-weights/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
