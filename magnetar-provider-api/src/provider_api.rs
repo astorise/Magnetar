@@ -894,6 +894,11 @@ pub trait ProviderExecutionApi: Send + Sync {
     /// the lowest column -- exactly the Runtime's host greedy selection.
     /// Only the chosen column crosses back to the host.
     ///
+    /// An answer outside that contract, a column that is in `excluded` or
+    /// not below the row's column count, is ignored: the caller downloads
+    /// the row and selects on the host, as it does for the candidates hook
+    /// ([`ProviderExecutionApi::select_sampling_candidates`]).
+    ///
     /// `None` when this Provider does not select on the Device, or no
     /// column is eligible: the caller then downloads the logits and selects
     /// on the host, which also reports why nothing was eligible.

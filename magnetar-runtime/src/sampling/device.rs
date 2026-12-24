@@ -26,10 +26,12 @@ const STOCHASTIC_MARGIN: f32 = 18.0;
 
 /// What to ask a Provider for a step, in place of its logits.
 pub(crate) enum DeviceSelectionPlan<'a> {
-    /// The one column of a plain greedy request.
+    /// The one column of a plain greedy request, over a row of `columns`
+    /// values.
     Greedy {
         excluded: Vec<std::ops::Range<u64>>,
         temperature: f32,
+        columns: u64,
     },
     /// The candidates of `sampling`, over a row of `columns` values.
     Candidates {
@@ -53,9 +55,14 @@ impl DeviceSelectionPlan<'_> {
             Self::Greedy {
                 excluded,
                 temperature,
-            } => executor
-                .select_greedy_column(logits, row, excluded, *temperature)
-                .map(DeviceSelection::Column),
+                columns,
+            } => {
+                let column = executor.select_greedy_column(logits, row, excluded, *temperature)?;
+                // As for candidates, an answer that breaks the contract
+                // decides nothing: the host downloads the row instead.
+                column_conforms(column, excluded, *columns)
+                    .then_some(DeviceSelection::Column(column))
+            }
             Self::Candidates {
                 sampling,
                 request,
@@ -94,6 +101,7 @@ pub(crate) fn device_selection_plan(
         return Some(DeviceSelectionPlan::Greedy {
             excluded,
             temperature,
+            columns: columns as u64,
         });
     }
     let parameters = &request.parameters;
@@ -149,6 +157,12 @@ pub(crate) fn device_selection_plan(
         },
         columns: columns as u64,
     })
+}
+
+/// Whether `column` is a column of a row of `columns` values that `excluded`
+/// does not rule out.
+fn column_conforms(column: u64, excluded: &[std::ops::Range<u64>], columns: u64) -> bool {
+    column < columns && !excluded.iter().any(|range| range.contains(&column))
 }
 
 /// Whether a Provider's `returned` answer is well formed for a row of
