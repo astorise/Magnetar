@@ -114,16 +114,15 @@ What this says:
 
 ## Note: how the Qwen2.5 texts were cut (2026-12-24)
 
-Every Qwen2.5 campaign in this document ran before the GGUF loader read
+Every Qwen2.5 campaign up to run 51541869853 ran before the GGUF loader read
 `tokenizer.ggml.pre` (astorise/Magnetar-loader-GGUF#40). Its text was split by
 GPT-2's pattern: 18 % more tokens on the quality corpus than Qwen's own rule
 gives, and none of the 48 texts encoded as the checkpoint expects. Mistral 7B's
 tokenizer was not affected.
 
 The comparisons stand as comparisons: both precisions read the same ids. What
-they say of Qwen2.5 on well-formed text is not established, and a campaign that
-declares a default or an option for it has to run again. The byte and speed
-figures do not depend on the ids. The 48 texts are 512 tokens long from here on:
+they say of Qwen2.5 on well-formed text was not established by those runs; the
+last section's run does it. The byte and speed figures do not depend on the ids. The 48 texts are 512 tokens long from here on:
 the shortest share of the corpus now holds 721, for the prompt and the 128
 tokens that follow it.
 
@@ -161,6 +160,40 @@ Run 51541869853, green, one RTX 3060, the CUDA Provider of astorise/Magnetar-pro
 - **Its quality is the one measured above**: these Kernels give, bit for bit, what the f32 ones give on the same stored values. On Mistral 7B the pair's quality has not been measured.
 - **Its prefill still goes through f32** (`attention_valued` expands the history of the layer it computes) and takes as long as f32's: 6.62 s against 5.86 s for `bf16` at 16,384 tokens on Qwen2.5 0.5B, 101.6 against 95.3 s on Mistral 7B.
 
+## Evidence: bf16 K beside q4_0 V, and Qwen2.5 on its own tokens
+
+Two runs on one RTX 3060, with a CUDA Provider that reads a `q4_0` V in place beside a `bf16` K (`013e4d27`; its KV Kernels compile to the same code as those of `6e06446`, the head of its branch):
+
+- Run 51600952404, green, Qwen2.5 0.5B `Q8_0`. The loader of that run splits text as the checkpoint asks (astorise/Magnetar-loader-GGUF#40). These numbers replace the earlier ones of this checkpoint, whose texts were cut wrong.
+- Run 51656629202, Mistral 7B `Q4_K_M`. It ended in error on its last case, the second text of 16,384 tokens: no Device memory was left at layer 31. The first text had passed, but its results are written with the second's. Everything below was measured before that.
+
+Both use `magnetar-quality-corpus` v1, and score the 128 tokens that follow each text.
+
+| Checkpoint | K / V | Bytes a token | Perplexity change, 48 texts of 512 tokens | 8 of 4,096 | 2 of 16,384 | Texts of 512 tokens with f32's 128 greedy tokens | Mean abs logit error, 512 tokens |
+|---|---|---|---|---|---|---|---|
+| Qwen2.5 0.5B | bf16 / bf16 | 12,288 | -0.02 % | -0.16 % | +0.55 % | 28 | 0.061 |
+| | q8_0 / q8_0 | 6,528 | +1.76 % | +2.10 % | +1.86 % | 9 | 0.192 |
+| | bf16 / q8_0 | 9,408 | -0.04 % | +0.03 % | -0.43 % | 31 | 0.063 |
+| | bf16 / q4_0 | 7,872 | +0.59 % | +1.14 % | +0.44 % | 8 | 0.164 |
+| Mistral 7B | bf16 / q8_0 | 100,352 | +0.01 % | -0.02 % | not measured | 33 | 0.025 |
+| | bf16 / q4_0 | 83,968 | -0.07 % | -0.10 % | not measured | 15 | 0.073 |
+
+Milliseconds per token, 64 tokens after one prompt a length:
+
+| Checkpoint | Prompt | f32 | bf16 | q8_0 | bf16 / q8_0 | bf16 / q4_0 |
+|---|---|---|---|---|---|---|
+| Qwen2.5 0.5B `Q8_0` | 4,096 tokens | 4.88 | 4.64 | 4.58 | 4.61 | 4.64 |
+| | 16,384 | 8.54 | 7.65 | 7.61 | 7.89 | 7.70 |
+| Mistral 7B `Q4_K_M` | 4,096 | 22.63 | not run | not run | 20.25 | 20.49 |
+| | 16,384 | 37.45 | not run | not run | 29.51 | 29.10 |
+
+- **`bf16` K with `q4_0` V is an option on both checkpoints**, within A3's 2 % at every length measured, for 3.12 times fewer bytes than f32. No precision is a default: each changes the greedy tokens of some texts.
+- **It is no faster than `bf16` K with `q8_0` V**, within 3 % either way. What it buys is memory: 1.2 times fewer bytes.
+- **On Qwen2.5 0.5B the bits still matter more in K than in V.** `bf16` K with a 4-bit V costs less perplexity than `q8_0` in both, which exceeds the 2 % at 4,096 tokens and stays no option.
+- **On its own tokens, Qwen2.5 0.5B gives the same verdicts as before**: `bf16`, and `bf16` K with `q8_0` V, are options; `q8_0` in both is not.
+- **Its prefill goes through f32**, like `q8_0`'s, and takes as long as f32's: 6.6 s at 16,384 tokens on Qwen2.5 0.5B, 101.6 s on Mistral 7B.
+- **The memory error is the one of run 51425932391**: the same case, in a run of three precisions too. With f32 and `bf16` alone it had passed. The log does not name the precision that failed. The Device's allocation pool then had 10.5 GiB in use, where the weights and the largest history, f32's, take about 8.1. What holds the rest is not established.
+
 ## Migration Plan
 
 `f32` stays the default. `bf16` and `q8_0` land behind the control, are qualified, then a default may be promoted per Provider. Rollback is the control set to `f32`; persisted KV snapshots (D09) carry their precision and are re-prefilled when incompatible.
@@ -179,5 +212,5 @@ These are reconstruction errors on synthetic data, not model quality. Even so, `
 ## Open Questions
 
 - Default after qualification: `bf16` (near-lossless) or `q8_0` (3.8x).
-- Whether K and V defaults differ. On Qwen2.5 0.5B it is K that needs the bits, so `bf16` K with `q8_0` V rather than `q8_0` K with `q4_0` V.
+- Whether K and V defaults differ. On Qwen2.5 0.5B it is K that needs the bits, so `bf16` K with `q8_0` or `q4_0` V rather than `q8_0` K with `q4_0` V.
 - `q4_0` scheme: symmetric blocks or asymmetric per-channel for K.
