@@ -1,6 +1,6 @@
 ## Context
 
-[`prefill-packed-weights-on-tensor-cores`](../archive/2026-11-24-prefill-packed-weights-on-tensor-cores/design.md) measured two terms first (3.05 times the f32 path at 4,096 tokens) and replaced them by three: two exceed the f32 tolerance on a gated matmul whose products cancel. Integer products were a non-goal.
+[`prefill-packed-weights-on-tensor-cores`](../2026-11-24-prefill-packed-weights-on-tensor-cores/design.md) measured two terms first (3.05 times the f32 path at 4,096 tokens) and replaced them by three: two exceed the f32 tolerance on a gated matmul whose products cancel. Integer products were a non-goal.
 
 astorise/Magnetar-provider-CUDA#98 brought two terms back as the default, on two prompts and 64 tokens. That was not enough evidence for a default, and more prompts showed why; astorise/Magnetar-provider-CUDA#99 made them an option before any Magnetar pin took them.
 
