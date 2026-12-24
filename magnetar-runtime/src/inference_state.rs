@@ -1448,6 +1448,20 @@ impl InferenceStateStore {
         }
     }
 
+    /// Undoes an import whose restored session never reached the caller:
+    /// releases the state like [`InferenceStateStore::release`], and makes a
+    /// single-use envelope usable again. An import refuses an envelope already
+    /// consumed, so the ledger entry removed here is the one that import made.
+    pub(crate) fn withdraw(&mut self, session: &InferenceSessionId) {
+        let Some(envelope) = self.sessions.get(session) else {
+            return;
+        };
+        if envelope.authorization.single_use {
+            self.consumed.remove(&envelope.authorization.envelope_id);
+        }
+        self.release(session);
+    }
+
     pub fn reserved_bytes(&self) -> u64 {
         self.reserved_bytes
     }
