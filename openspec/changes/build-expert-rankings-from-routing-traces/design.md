@@ -26,9 +26,18 @@ Note (2026-12-22, PR #455 review issuecomment-7963821492): the `source` string f
 
 Two arms, mirroring task 4.2 of `serve-expert-popularity-from-components`: (1) replay plain LRU against LRU seeded with the built ranking (`lru-profile`) on prompts held out from the builder's manifest, at the recorded arena size and larger; (2) one GPU run comparing the first appearance of each question with and without the seeding at the same capacity. A built ranking replaces nothing until both arms measure at least as well as the Strata ranking they would sit beside.
 
-## Publication atomicity (open, task 1.4)
+## Publication atomicity (task 1.4)
 
-Recorded 2026-12-22 (PR #455 review issuecomment-7963821492): the builder currently writes the STRP first and the sidecar second, so a sidecar write failure can leave an STRP without its provenance sidecar. Publication is NOT claimed failure-atomic, and no rushed two-file rename protocol is implemented in the task-1.1 slice. Task 1.4 (open, unticked) requires, before Component bundling (task 3.1): temporary files for both outputs, a documented rename/cleanup protocol that preserves any pre-existing outputs, and fault-injection tests for the failure of each write and each rename.
+The builder first wrote the STRP, then the sidecar: a failure in between left an STRP without its provenance. No file system renames two files at once, so the pair needs a mark of its own: the sidecar carries the STRP's digest (`strp_sha256`), and **a pair is published when the STRP's bytes have that digest**.
+
+1. Both outputs are written and flushed to temporary files beside their targets, and a sidecar already there is copied to a third.
+2. The sidecar is renamed into place, then the STRP. In this order an STRP never appears without a sidecar beside it.
+3. If the second rename fails, the previous sidecar is put back, or the new one removed. If even that fails, the error names the file that keeps the previous one.
+4. The temporary files are removed.
+
+When a step fails, the files that were there before are restored. This is failure-atomic for errors the process can handle, not for a crash. Two cases remain, which the digest shows and another build repairs: a process killed between the two renames, which leaves the new sidecar with the previous STRP or with none, and two builds of the same output at once. A killed build can also leave its temporary files (`.<output>.<hex>.tmp`).
+
+An output that exists and is not a regular file is refused, since a rename would replace it. A symbolic link is followed. Nothing reads the digest yet: bundling (task 3.1) must check it before it takes a pair.
 
 ## Corrections (2026-12-22, PR #455 review)
 
