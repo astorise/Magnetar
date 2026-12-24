@@ -12,7 +12,9 @@
 //! real_public_gptq_checkpoint -- --include-ignored --nocapture`.
 //!
 //! The quality tests also take [`QWEN2_5_0_5B_INSTRUCT`], the checkpoint that
-//! one was quantized from, in `MAGNETAR_QWEN_GPTQ_REFERENCE_DIR`.
+//! one was quantized from, in `MAGNETAR_QWEN_GPTQ_REFERENCE_DIR`. The AWQ one
+//! takes [`QWEN_AWQ`] in `MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR`: no packed
+//! format holds its zero points, so it measures the dequantized fallback.
 
 use crate::{
     tests_gguf_real_checkpoint_smoke::{
@@ -31,7 +33,7 @@ use magnetar_loader_huggingface::{
     HuggingFaceIngestor, HuggingFaceTokenizer, parse_tokenizer_config,
 };
 use magnetar_runtime::{
-    KvPrecisions, Provider,
+    KvPrecisions, ProductionLoadOptions, Provider,
     packed_weight::PackedWeightFormat,
     production_model_ingestion::{ProductionIngestionResult, ProductionModelArtifactIngestor},
 };
@@ -47,8 +49,18 @@ const QWEN_GPTQ: RealCheckpointProfile = RealCheckpointProfile {
     vocab_size: 151_936,
 };
 
-/// Its 24 layers each quantize four attention and three feed-forward
-/// projections.
+/// <https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-AWQ/commit/db09cd27ead7fee40cdee309693cf83601b9c899>
+/// (Apache-2.0): 4 bits, `group_size: 128`, `zero_point: true`.
+const QWEN_AWQ: RealCheckpointProfile = RealCheckpointProfile {
+    id: "qwen2.5-0.5b-instruct-awq",
+    repo: "Qwen/Qwen2.5-0.5B-Instruct-AWQ",
+    revision: "db09cd27ead7fee40cdee309693cf83601b9c899",
+    weights_sha256: "sha256:c50d807b7bed7ff314308972e0f4bcf4e5a70bc60ad88fc7df53940831ed0c1b",
+    vocab_size: 151_936,
+};
+
+/// The 24 layers of either checkpoint each quantize four attention and three
+/// feed-forward projections.
 const PROJECTIONS: usize = 24 * 7;
 
 #[test]
@@ -127,14 +139,22 @@ fn generate(label: &str, provider: Arc<dyn Provider>, device_count: usize, devic
 #[test]
 #[ignore = "downloads/holds a real quantized checkpoint and its ~1GB reference"]
 fn real_public_gptq_checkpoint_quality_on_native_cpu() {
-    quality("cpu-native", &|| native_cpu_provider().0);
+    quality("cpu-native", &GPTQ_QUALITY, &|| native_cpu_provider().0);
+}
+
+#[test]
+#[ignore = "downloads/holds a real quantized checkpoint and its ~1GB reference"]
+fn real_public_awq_checkpoint_quality_on_native_cpu() {
+    quality("cpu-native", &AWQ_QUALITY, &|| native_cpu_provider().0);
 }
 
 #[test]
 #[ignore = "downloads/holds a real quantized checkpoint and its ~1GB reference, and needs a CUDA Device"]
 fn real_public_gptq_checkpoint_quality_on_cuda() {
     if cuda_provider().is_some() {
-        quality("cuda", &|| cuda_provider().expect("it was available").0);
+        quality("cuda", &GPTQ_QUALITY, &|| {
+            cuda_provider().expect("it was available").0
+        });
     }
 }
 
@@ -145,12 +165,40 @@ fn real_public_gptq_checkpoint_quality_on_cuda() {
 /// wrong place lose far more.
 const MISREAD_PERPLEXITY_CHANGE: f64 = 0.25;
 
-/// The GPTQ checkpoint against the one it was quantized from, on the pinned
+/// A quantized checkpoint whose quality is compared with its reference's.
+struct QualityProfile {
+    name: &'static str,
+    dir_env: &'static str,
+    checkpoint: &'static RealCheckpointProfile,
+    /// Its loader dequantizes the projections, which the load must allow.
+    dequantized: bool,
+}
+
+const GPTQ_QUALITY: QualityProfile = QualityProfile {
+    name: "GPTQ",
+    dir_env: "MAGNETAR_QWEN_GPTQ_REAL_CHECKPOINT_DIR",
+    checkpoint: &QWEN_GPTQ,
+    dequantized: false,
+};
+
+const AWQ_QUALITY: QualityProfile = QualityProfile {
+    name: "AWQ",
+    dir_env: "MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR",
+    checkpoint: &QWEN_AWQ,
+    dequantized: true,
+};
+
+/// The quantized checkpoint against the one it was quantized from, on the pinned
 /// corpus (`execute-direct-quantized-weights` 3.2): perplexity and logits over
 /// the tokens that follow each text, greedy tokens, weight bytes and times.
 /// Both run the same token ids. A3 has nothing to say here: it judges two paths
 /// of one checkpoint, and these are two checkpoints.
-fn quality(label: &str, provider: &dyn Fn() -> Arc<dyn Provider>) {
+fn quality(
+    provider_label: &str,
+    quantized_profile: &QualityProfile,
+    provider: &dyn Fn() -> Arc<dyn Provider>,
+) {
+    let label = &format!("{provider_label} {}", quantized_profile.name);
     // 48 shares of the corpus: the shortest holds 721 tokens, prompt and
     // scored tokens together.
     let cases = parse_cases(&env_or("MAGNETAR_QWEN_GPTQ_QUALITY_CASES", "512x48"));
@@ -159,30 +207,41 @@ fn quality(label: &str, provider: &dyn Fn() -> Arc<dyn Provider>) {
     };
     let mut prompts = Vec::new();
     let mut sides = Vec::new();
-    for (name, dir_env, profile) in [
-        (
-            "unquantized",
-            "MAGNETAR_QWEN_GPTQ_REFERENCE_DIR",
-            &QWEN2_5_0_5B_INSTRUCT,
-        ),
-        ("GPTQ", "MAGNETAR_QWEN_GPTQ_REAL_CHECKPOINT_DIR", &QWEN_GPTQ),
-    ] {
-        let (mut ingested, tokenizer, _) = ingest(dir_env, profile);
+    let unquantized = QualityProfile {
+        name: "unquantized",
+        dir_env: "MAGNETAR_QWEN_GPTQ_REFERENCE_DIR",
+        checkpoint: &QWEN2_5_0_5B_INSTRUCT,
+        dequantized: false,
+    };
+    for profile in [&unquantized, quantized_profile] {
+        let name = profile.name;
+        let (mut ingested, tokenizer, load_started) = ingest(profile.dir_env, profile.checkpoint);
         let texts = corpus_prompts(tokenizer.as_ref(), case);
         if prompts.is_empty() {
             prompts = texts;
         } else {
             assert_eq!(texts, prompts, "the two tokenizers encode the corpus alike");
         }
-        let mut model = load_ingested(&mut ingested, tokenizer, provider(), NEW_TOKENS as u32);
+        let mut options = ProductionLoadOptions::default();
+        options.allow_dequantized_weights = profile.dequantized;
+        let mut model = load_ingested(
+            &mut ingested,
+            tokenizer,
+            provider(),
+            NEW_TOKENS as u32,
+            options,
+        );
+        let load_ms = load_started.elapsed().as_secs_f64() * 1_000.0;
+        let weights = model.weight_storage().cloned().unwrap_or_default();
+        eprintln!("[{label} quality] {name}: load {load_ms:.0} ms, {weights}");
+        if profile.dequantized {
+            let dequantized = weights.dequantized().count();
+            assert_eq!(dequantized, PROJECTIONS, "{weights}");
+        }
         let runs: Vec<Run> = prompts
             .iter()
             .map(|(prompt, following)| run(&mut model, KvPrecisions::default(), prompt, following))
             .collect();
-        eprintln!(
-            "[{label} gptq quality] {name}: {}",
-            model.weight_storage().cloned().unwrap_or_default()
-        );
         model.unload().expect("the checkpoint unloads");
         sides.push((name, runs));
     }
@@ -215,13 +274,13 @@ fn quality(label: &str, provider: &dyn Fn() -> Arc<dyn Provider>) {
     }
     let dataset = corpus();
     eprintln!(
-        "[{label} gptq quality] {} {}, {} texts of {} tokens, {NEW_TOKENS} scored after each",
+        "[{label} quality] {} {}, {} texts of {} tokens, {NEW_TOKENS} scored after each",
         dataset.name, dataset.revision, case.texts, case.prompt_tokens
     );
     for (name, runs) in &sides {
         let of = |time: fn(&Run) -> f64| median(&runs.iter().map(time).collect::<Vec<_>>());
         eprintln!(
-            "[{label} gptq quality] {name}: perplexity {:.5}, median TTFT {:.1} ms, TPOT {:.2} ms",
+            "[{label} quality] {name}: perplexity {:.5}, median TTFT {:.1} ms, TPOT {:.2} ms",
             perplexity(runs),
             of(|run| run.ttft_ms),
             of(|run| run.tpot_ms),
@@ -229,9 +288,10 @@ fn quality(label: &str, provider: &dyn Fn() -> Arc<dyn Provider>) {
     }
     let change = perplexity(quantized) / perplexity(reference) - 1.0;
     eprintln!(
-        "[{label} gptq quality] GPTQ against unquantized: perplexity {:+.3} %, logits differ by \
+        "[{label} quality] {} against unquantized: perplexity {:+.3} %, logits differ by \
          {:.3} on average and {:.2} at most, same most likely token at {same_top} of {} positions, \
          same {NEW_TOKENS} greedy tokens on {same_tokens} of {} texts",
+        quantized_profile.name,
         change * 100.0,
         logits.mean_abs(),
         logits.max_abs,

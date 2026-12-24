@@ -15,8 +15,8 @@ use magnetar_runtime::production_model_ingestion::{
 use magnetar_runtime::tokenizer::Tokenizer;
 use magnetar_runtime::{
     ChatMessage, ComponentTrustStore, GenerationParameters, GenerationStreamEvent, GenerationUsage,
-    ModelArtifactSource, ProductionGenerationRequest, PromptInput, Provider, StopConditions,
-    register_inference_component_artifact,
+    ModelArtifactSource, ProductionGenerationRequest, ProductionLoadOptions, PromptInput, Provider,
+    StopConditions, register_inference_component_artifact,
 };
 use serde_json::Value;
 use std::{
@@ -385,12 +385,31 @@ impl fmt::Debug for LoadedInferenceComponent {
 }
 
 impl LoadedInferenceComponent {
+    /// [`Self::load_with_options`] with the default options.
     pub fn load(
         name: &str,
         artifact: InferenceComponentArtifact,
         source: InferenceComponentSource,
         trust_policy: ArtifactTrustPolicy,
         placement: InferenceComponentPlacement,
+    ) -> Result<Self> {
+        Self::load_with_options(
+            name,
+            artifact,
+            source,
+            trust_policy,
+            placement,
+            ProductionLoadOptions::default(),
+        )
+    }
+
+    pub fn load_with_options(
+        name: &str,
+        artifact: InferenceComponentArtifact,
+        source: InferenceComponentSource,
+        trust_policy: ArtifactTrustPolicy,
+        placement: InferenceComponentPlacement,
+        options: ProductionLoadOptions,
     ) -> Result<Self> {
         // The Component's own real digest (computed from its actual bytes,
         // never a claim) evaluated against this policy's `component_trust_
@@ -527,7 +546,7 @@ impl LoadedInferenceComponent {
         let provider = capability_advertisement(placement)?;
         let provider_for_generation = provider_for_placement(placement, name)?;
         // Threads the caller-registered Component's own digest through to
-        // generation: `load_with_component` makes this specific Component
+        // generation: `load_with_options` makes this specific Component
         // (not the CLI's hardcoded `"qwen-test"` singleton) the real graph-
         // production authority for both plan preparation and dispatch-time
         // execution (Tachyon integration audit MAG-02) -- verified to
@@ -535,12 +554,13 @@ impl LoadedInferenceComponent {
         // Component bytes
         // (`production_loaded_model_load_with_component_matches_the_
         // singleton_path`).
-        let loaded_model = magnetar_runtime::ProductionLoadedModel::load_with_component(
+        let loaded_model = magnetar_runtime::ProductionLoadedModel::load_with_options(
             fixture,
             ingested.payload_source.as_ref(),
             trust_policy.into_model_trust_store(),
             provider_for_generation,
             Some(component_digest),
+            options,
         )
         .with_context(|| {
             format!("Magnetar failed to materialize resident inference Component `{name}`")

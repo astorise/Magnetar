@@ -381,3 +381,37 @@ A3 sets no threshold here, since it compares two paths over one checkpoint. The
 test does fail when the perplexity moves by more than 25 %. That bound judges
 the reading: codes or scales taken from the wrong place are expected to lose
 far more than the export does.
+
+## Evidence: AWQ, dequantized on request
+
+Qwen2.5-0.5B-Instruct-AWQ, as its publisher released it. No packed format holds
+a zero point for each group, so the Hugging Face loader writes its projections
+as `f32`. Since 3.3 such a load is refused unless the caller asks for it
+(`ProductionLoadOptions::allow_dequantized_weights`). Same method as the GPTQ
+comparison above, but **run by hand, not by the runner**:
+`real_public_awq_checkpoint_quality_on_native_cpu` with
+`MAGNETAR_QWEN_GPTQ_QUALITY_CASES=600x3`, that is 3 texts of 600 tokens, 128
+scored after each, on the optimized CPU Provider with 4 threads of a shared
+development machine:
+
+| | Unquantized | AWQ, dequantized on request |
+|---|---|---|
+| Load | 7.5 s | 5.1 s |
+| Weights | 2403.9 MiB | 1365.0 MiB dequantized, 1038.9 MiB full precision |
+| Perplexity over 384 tokens | 9.223 | 10.903 (+18.2 %) |
+| Median TTFT | 3481 ms | 4079 ms |
+| TPOT | 39.08 ms | 52.08 ms |
+
+- The fallback saves no memory: 2403.9 MiB either way, where the codes of the
+  1365.0 MiB take an eighth of it. Asking for it has to be a decision, not a
+  surprise.
+- The times are not to be compared. Both sides multiply `f32` matrices of the
+  same shapes, so nothing in the weights explains 33 % on TPOT; the two ran one
+  after the other on a machine doing other work.
+- The logits differ by 0.72 on average and 17.6 at most, the most likely token
+  is the same at 323 of 384 positions, and no text keeps the same 128 greedy
+  tokens.
+- The loss is the export's: a separate decoder (NumPy, from the AWQ layout
+  alone) gives the loader's bytes for all 168 projections. After removing the
+  scale AWQ moves between layers, their error against the original weights has a
+  median of 0.120 and a maximum of 0.211.

@@ -534,6 +534,7 @@ pub(crate) fn load_ingested(
     tokenizer: Arc<dyn Tokenizer + Send + Sync>,
     provider: Arc<dyn magnetar_runtime::Provider>,
     max_tokens: u32,
+    options: magnetar_runtime::ProductionLoadOptions,
 ) -> magnetar_runtime::ProductionLoadedModel {
     use magnetar_runtime::ProductionLoadedModel;
 
@@ -554,12 +555,13 @@ pub(crate) fn load_ingested(
     )
     .expect("production fixture builds from the real ingested quantized checkpoint");
 
-    ProductionLoadedModel::load_with_component(
+    ProductionLoadedModel::load_with_options(
         fixture,
         ingested.payload_source.as_ref(),
         trust_store,
         provider,
         Some(component),
+        options,
     )
     .expect("the real checkpoint loads")
 }
@@ -584,7 +586,7 @@ pub(crate) fn generate_ingested(
     };
     use std::ops::ControlFlow;
 
-    let mut model = load_ingested(&mut ingested, tokenizer, provider, 64);
+    let mut model = load_ingested(&mut ingested, tokenizer, provider, 64, Default::default());
     let tensor_parallel = model.tensor_parallel();
     if std::env::var("MAGNETAR_MULTI_GPU").as_deref() == Ok("tensor") && device_count > 1 {
         assert!(

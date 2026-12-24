@@ -255,6 +255,138 @@ fn a_loaded_model_says_how_each_weight_is_stored() {
     assert_eq!(dequantized, [quantized.as_str()]);
 }
 
+/// A model some of whose weights its loader dequantized loads only when the
+/// caller allows it (`execute-direct-quantized-weights` 3.3): the refusal
+/// names the quantization and the memory, comes before any payload is read,
+/// and the option keeps these weights apart in the record. What a loader cut
+/// out of a GGUF block tensor is recorded too, but not counted in the refusal.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn weights_a_loader_dequantized_load_only_when_allowed() {
+    use crate::model::{ModelQuantization, ModelQuantizationFormat};
+    use crate::weight_storage::WeightStorageForm;
+
+    struct NeverRead;
+    impl crate::ProductionArtifactPayloadSource for NeverRead {
+        fn read_payload(
+            &self,
+            range: &crate::ProductionPayloadRange,
+        ) -> Result<Vec<u8>, crate::ProductionIngestionError> {
+            panic!("a refused load read '{}'", range.identity)
+        }
+    }
+
+    let (mut fixture, payload_source) = production_shaped_canonical_fixture();
+    let mut dequantized = Vec::new();
+    for (tensor, format) in fixture
+        .manifest
+        .tensors
+        .iter_mut()
+        .filter(|tensor| tensor.name.contains("_proj"))
+        .zip([
+            ModelQuantizationFormat::Gptq,
+            ModelQuantizationFormat::Awq,
+            ModelQuantizationFormat::GgufQ8,
+        ])
+    {
+        tensor.quantization = Some(ModelQuantization {
+            format,
+            group_size: None,
+            block_size: None,
+            scale_dtype: None,
+            zero_point_dtype: None,
+            per_channel: false,
+            workspace_bytes: None,
+            required_capabilities: Vec::new(),
+        });
+        let bytes = 4 * tensor.shape.iter().product::<u64>();
+        dequantized.push((tensor.name.clone(), format, bytes));
+    }
+    assert_eq!(dequantized.len(), 3);
+    let load_fixture =
+        |fixture: &E2eFixture, source: &dyn crate::ProductionArtifactPayloadSource, options| {
+            ProductionLoadedModel::load_with_options(
+                fixture.clone(),
+                source,
+                ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+                Arc::new(ReferenceCpuProvider::new()),
+                None,
+                options,
+            )
+        };
+    let load = |source: &dyn crate::ProductionArtifactPayloadSource, options| {
+        load_fixture(&fixture, source, options)
+    };
+
+    let Err(InferenceApiError::ModelLoadingFailed { reason }) =
+        load(&NeverRead, ProductionLoadOptions::default())
+    else {
+        panic!("the default options refuse dequantized weights");
+    };
+    let bytes: u64 = dequantized[..2].iter().map(|(_, _, bytes)| bytes).sum();
+    let mebibytes = format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20));
+    for expected in [
+        "2 weights",
+        dequantized[0].0.as_str(),
+        "(awq, gptq)",
+        mebibytes.as_str(),
+        "allow_dequantized_weights",
+    ] {
+        assert!(reason.contains(expected), "no '{expected}' in: {reason}");
+    }
+    assert!(!reason.contains("q8_0"), "{reason}");
+
+    // A weight a loader cut out of a GGUF block tensor needs no option.
+    let mut gguf_only = fixture.clone();
+    for tensor in &mut gguf_only.manifest.tensors {
+        let format = tensor.quantization.as_ref().map(|q| q.format);
+        if format != Some(ModelQuantizationFormat::GgufQ8) {
+            tensor.quantization = None;
+        }
+    }
+    let model = load_fixture(
+        &gguf_only,
+        &payload_source,
+        ProductionLoadOptions::default(),
+    )
+    .expect("a GGUF file's cut weight is not refused");
+    let forms: Vec<_> = model
+        .weight_storage()
+        .expect("the instance is loaded")
+        .dequantized()
+        .map(|(name, storage)| (name.to_string(), storage.form))
+        .collect();
+    let (name, format, _) = dequantized[2].clone();
+    assert_eq!(
+        forms,
+        [(name, WeightStorageForm::DequantizedAtIngestion(format))]
+    );
+
+    let model = load(
+        &payload_source,
+        ProductionLoadOptions {
+            allow_dequantized_weights: true,
+            ..Default::default()
+        },
+    )
+    .expect("the caller allows them");
+    let report = model.weight_storage().expect("the instance is loaded");
+    let recorded: BTreeMap<_, _> = report
+        .dequantized()
+        .map(|(name, storage)| (name.to_string(), (storage.form, storage.bytes)))
+        .collect();
+    let expected: BTreeMap<_, _> = dequantized
+        .into_iter()
+        .map(|(name, format, bytes)| {
+            (
+                name,
+                (WeightStorageForm::DequantizedAtIngestion(format), bytes),
+            )
+        })
+        .collect();
+    assert_eq!(recorded, expected);
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 fn generate_three_greedy_tokens(
     model: &mut ProductionLoadedModel,

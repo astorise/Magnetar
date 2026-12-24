@@ -342,6 +342,7 @@ fn load_leaves_warmup_tracking_off_unless_the_option_is_set() {
 fn the_warmup_tracking_load_option_enables_tracking_and_the_loaded_instance_is_served() {
     let mut model = loaded_model_with(ProductionLoadOptions {
         warmup_tracking: true,
+        ..Default::default()
     });
     assert!(
         model.runtime.model_instances().warmup_tracker().is_some(),
@@ -426,6 +427,7 @@ fn a_non_serving_instance_scope_fails_kv_reuse_closed() {
 fn an_adapter_activation_that_advances_the_serving_generation_refuses_prior_kv() {
     let mut model = loaded_model_with(ProductionLoadOptions {
         warmup_tracking: true,
+        ..Default::default()
     });
     let serving = model.model_instance_id().clone();
     model.set_model_bound_prefix_cache(Some(serving.clone()));
@@ -543,6 +545,7 @@ fn opt_in_off_step_path_matches_the_generation_loop_and_stays_unscoped() {
 fn engine_kv_is_scoped_by_the_opted_in_instance_on_the_step_path() {
     let mut model = loaded_model_with(ProductionLoadOptions {
         warmup_tracking: true,
+        ..Default::default()
     });
     let instance = model.model_instance_id().clone();
     model.set_model_bound_prefix_cache(Some(instance));
@@ -628,6 +631,7 @@ fn kv_from_two_model_scopes_is_never_decoded_under_the_other_scope() {
 fn adapter_activation_on_the_tracked_instance_refuses_kv_computed_before_it() {
     let mut model = loaded_model_with(ProductionLoadOptions {
         warmup_tracking: true,
+        ..Default::default()
     });
     let instance = model.model_instance_id().clone();
     model.set_model_bound_prefix_cache(Some(instance.clone()));
@@ -736,6 +740,7 @@ fn span_prefill_continuation_refuses_a_pending_kv_from_another_model_scope() {
 fn adapter_activation_between_prefill_spans_refuses_the_pending_kv() {
     let mut model = loaded_model_with(ProductionLoadOptions {
         warmup_tracking: true,
+        ..Default::default()
     });
     let instance = model.model_instance_id().clone();
     model.set_model_bound_prefix_cache(Some(instance.clone()));

@@ -56,6 +56,190 @@ fn ingested_window_is_rejected_by_an_old_component_that_cannot_read_it() {
     assert!(error.to_string().contains("layer-layout"), "{error}");
 }
 
+/// An AWQ checkpoint, whose per-group zero points no packed format holds, is
+/// refused by default with the loader's own declaration of what it undid. With
+/// dequantized weights allowed it loads, reports them so, and computes the
+/// logits the same values give stored as `F32`.
+#[test]
+fn an_awq_checkpoint_loads_only_when_dequantized_weights_are_allowed() {
+    use magnetar_runtime::model::ModelQuantizationFormat;
+    use magnetar_runtime::{
+        GenerationParameters, InferenceApiError, ProductionGenerationRequest,
+        ProductionLoadOptions, ProductionLoadedModel, PromptInput, ReferenceCpuProvider,
+        StopConditions, weight_storage::WeightStorageForm,
+    };
+
+    const PROJECTION: &str = "model.layers.0.self_attn.q_proj";
+    const SIZE: usize = 8;
+    const ZERO: i32 = 3;
+    // Input channel, then output feature.
+    let code = |input: usize, output: usize| ((input * 5 + output * 3) % 16) as i32;
+    let scale = |output: usize| [0.125_f32, 0.25][output % 2];
+
+    register_real_qwen_component();
+    let write = |replacements: Vec<(String, &str, [usize; 2], Vec<u8>)>| {
+        let dir = tempfile::tempdir().unwrap();
+        write_tiny_production_bundle(dir.path());
+        let path = dir.path().join("model.safetensors");
+        let stored = fs::read(&path).unwrap();
+        let (length, rest) = stored.split_at(8);
+        let length = u64::from_le_bytes(length.try_into().unwrap()) as usize;
+        let kept: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&rest[..length]).unwrap();
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        let mut push = |name: String, dtype, shape, bytes: &[u8]| {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            let end = data.len();
+            header.insert(
+                name,
+                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
+            );
+        };
+        for (name, tensor) in kept {
+            if name != format!("{PROJECTION}.weight") {
+                let [start, end] =
+                    [0, 1].map(|at| tensor["data_offsets"][at].as_u64().unwrap() as usize);
+                let bytes = &rest[length..][start..end];
+                push(
+                    name,
+                    tensor["dtype"].clone(),
+                    tensor["shape"].clone(),
+                    bytes,
+                );
+            }
+        }
+        for (name, dtype, shape, bytes) in replacements {
+            push(name, dtype.into(), serde_json::json!(shape), &bytes);
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.extend(data);
+        fs::write(path, file).unwrap();
+        dir
+    };
+    // Eight 4-bit codes in AWQ's interleaved order.
+    let pack = |codes: [i32; SIZE]| {
+        let order = [0, 4, 1, 5, 2, 6, 3, 7];
+        let packed = codes
+            .iter()
+            .zip(order)
+            .fold(0_i32, |packed, (code, position)| {
+                packed | (code << (4 * position))
+            });
+        packed.to_le_bytes()
+    };
+    let awq = write(vec![
+        (
+            format!("{PROJECTION}.qweight"),
+            "I32",
+            [SIZE, 1],
+            (0..SIZE)
+                .flat_map(|input| pack(std::array::from_fn(|output| code(input, output))))
+                .collect(),
+        ),
+        (
+            format!("{PROJECTION}.qzeros"),
+            "I32",
+            [1, 1],
+            pack([ZERO; SIZE]).to_vec(),
+        ),
+        (
+            format!("{PROJECTION}.scales"),
+            "F16",
+            [1, SIZE],
+            (0..SIZE)
+                .flat_map(|output| [0x3000_u16, 0x3400][output % 2].to_le_bytes())
+                .collect(),
+        ),
+    ]);
+    let full_precision = write(vec![(
+        format!("{PROJECTION}.weight"),
+        "F32",
+        [SIZE, SIZE],
+        (0..SIZE * SIZE)
+            .flat_map(|index| {
+                let (output, input) = (index / SIZE, index % SIZE);
+                ((code(input, output) - ZERO) as f32 * scale(output)).to_le_bytes()
+            })
+            .collect(),
+    )]);
+
+    let load = |dir: &tempfile::TempDir, options| {
+        let source = ProductionModelSource::authorized_local_bundle(
+            ModelArtifactSource::LocalPath(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+        );
+        let ingested = HuggingFaceIngestor::new().ingest(&source).unwrap();
+        let tokenizer = magnetar_loader_huggingface::HuggingFaceTokenizer::from_bytes(
+            &fs::read(dir.path().join("tokenizer.json")).unwrap(),
+            None,
+            "awq-fixture",
+            Some(VOCAB_SIZE),
+        )
+        .unwrap();
+        let metadata = tokenizer.metadata().clone();
+        let trust =
+            ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone());
+        ProductionLoadedModel::load_with_options(
+            production_model_fixture(ingested.manifest, metadata, Arc::new(tokenizer)).unwrap(),
+            ingested.payload_source.as_ref(),
+            trust,
+            Arc::new(ReferenceCpuProvider::new()),
+            None,
+            options,
+        )
+    };
+    let generate = |model: &mut ProductionLoadedModel| {
+        let request = ProductionGenerationRequest {
+            prompt: PromptInput::TokenIds(vec![2, 9, 4, 7]),
+            parameters: GenerationParameters::greedy(),
+            stop_conditions: StopConditions::default(),
+            max_new_tokens: Some(6),
+            max_generation_millis: None,
+        };
+        let mut logits = Vec::new();
+        let generated = model
+            .generate_streaming_with_logits(
+                request,
+                None,
+                &mut |_| std::ops::ControlFlow::Continue(()),
+                &mut |step| logits.push(step.to_vec()),
+            )
+            .expect("generation succeeds");
+        (generated.result.output.generated_token_ids, logits)
+    };
+
+    let Err(InferenceApiError::ModelLoadingFailed { reason }) =
+        load(&awq, ProductionLoadOptions::default())
+    else {
+        panic!("the default options refuse an AWQ checkpoint");
+    };
+    assert!(
+        reason.contains("'layers.0.self_attn.q_proj'") && reason.contains("awq"),
+        "{reason}"
+    );
+
+    let mut allowed = ProductionLoadOptions::default();
+    allowed.allow_dequantized_weights = true;
+    let mut quantized = load(&awq, allowed).expect("the caller allows dequantized weights");
+    let forms: Vec<_> = quantized
+        .weight_storage()
+        .unwrap()
+        .dequantized()
+        .map(|(name, storage)| (name.to_string(), storage.form))
+        .collect();
+    let expected = WeightStorageForm::DequantizedAtIngestion(ModelQuantizationFormat::Awq);
+    assert_eq!(forms, [("layers.0.self_attn.q_proj".to_string(), expected)]);
+    let mut reference =
+        load(&full_precision, ProductionLoadOptions::default()).expect("no weight is quantized");
+    let (tokens, logits) = generate(&mut quantized);
+    assert_eq!((tokens.len(), logits.len()), (6, 6));
+    assert_eq!((tokens, logits), generate(&mut reference));
+}
+
 #[test]
 fn tachyon_shaped_real_production_ingestion_loads_through_the_real_qwen_component() {
     register_real_qwen_component();
