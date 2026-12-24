@@ -138,6 +138,31 @@ impl PackedWeightFormat {
         }
     }
 
+    /// Byte offsets, within a block, of the `f16` scales its values are
+    /// multiplied by: the block's `d`, and a super-block's `dmin` where the
+    /// format has one. Empty for `Iq1M`, whose scale is spread over its
+    /// scale words rather than stored as a plain `f16`.
+    pub const fn f16_scale_offsets(self) -> &'static [usize] {
+        match self {
+            Self::Q8_0
+            | Self::Q4_0
+            | Self::Iq4Nl
+            | Self::Q2_0
+            | Self::Q4Zp
+            | Self::Iq4Xs
+            | Self::Iq2Xxs
+            | Self::Iq2Xs
+            | Self::Iq2S
+            | Self::Iq3Xxs
+            | Self::Iq3S => &[0],
+            Self::Q4K | Self::Q5K => &[0, 2],
+            Self::Q2K => &[80, 82],
+            Self::Q3K => &[108],
+            Self::Q6K => &[208],
+            Self::Iq1M => &[],
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Q8_0 => "q8_0",
@@ -173,9 +198,12 @@ pub struct PackedWeight {
 
 impl PackedWeight {
     /// Validates that `bytes` holds exactly `stored_rows` rows of
-    /// `stored_cols` values in `format`, each row a whole number of blocks,
-    /// and that a `Q4Zp` block holds a zero point Kernels can subtract in
-    /// eight bits.
+    /// `stored_cols` values in `format`, each row a whole number of blocks;
+    /// that every `f16` scale of every block (see
+    /// [`PackedWeightFormat::f16_scale_offsets`]) is finite, so a NaN or
+    /// infinite scale is refused with the index of its block; and that a
+    /// `Q4Zp` block holds a zero point Kernels can subtract in eight bits.
+    /// A negative finite scale is valid.
     pub fn new(
         format: PackedWeightFormat,
         stored_rows: u64,
@@ -204,6 +232,7 @@ impl PackedWeight {
                 bytes.len()
             ));
         }
+        check_finite_scales(format, &bytes)?;
         if format == PackedWeightFormat::Q4Zp {
             crate::quantization::check_q4_zp_blocks(&bytes)?;
         }
@@ -298,6 +327,32 @@ impl PackedWeight {
         HostTensor::new(shape.to_vec(), data)
             .expect("a validated packed weight dequantizes to its own element count")
     }
+}
+
+/// Refuses `bytes` when a block of `format` holds an `f16` scale that is NaN
+/// or infinite: every value of such a block would be NaN or infinite, and a
+/// Provider would return that silently. `bytes` is a whole number of blocks
+/// (checked by the caller).
+fn check_finite_scales(format: PackedWeightFormat, bytes: &[u8]) -> Result<(), String> {
+    let offsets = format.f16_scale_offsets();
+    if offsets.is_empty() {
+        return Ok(());
+    }
+    for (block, bytes) in bytes
+        .chunks_exact(format.block_bytes() as usize)
+        .enumerate()
+    {
+        for &offset in offsets {
+            let scale = f16_to_f32(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]));
+            if !scale.is_finite() {
+                return Err(format!(
+                    "block {block} of a {} weight holds a NaN or infinite scale",
+                    format.as_str()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The row-major transpose of a `rows x cols` matrix.
