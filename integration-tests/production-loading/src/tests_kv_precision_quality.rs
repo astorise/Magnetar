@@ -13,13 +13,31 @@
 //!
 //! The report says what A3 of `docs/owner-decisions.md` would allow each
 //! precision: a default needs f32's tokens on every prompt and a perplexity
-//! within 0.5 %, an option a perplexity within 2 %. A4's limits on the logits
-//! are not applied: those derived so far do not hold on real checkpoints.
+//! within 0.5 %, an option a perplexity within 2 %.
 //!
-//! It is a measurement, and holds nothing to those rules: the test asserts
-//! only that every run generates in the precision asked for. f32 is the
-//! reference and is compared with nothing; list it twice (`f32,f32,bf16`) to
-//! see what a second run repeats. The texts change with this repository, so
+//! The run MEASURES every precision and GATES only the precisions it declares
+//! a default (`MAGNETAR_KV_QUALITY_DEFAULTS`, the workflow's `quality_defaults`
+//! input). A declared default fails the test unless A3 allows it as a default;
+//! every other precision is measured and printed, never gated. Every run also
+//! asserts that it generates in the precision asked for. No threshold is
+//! changed here.
+//!
+//! A4's logit limits are not applied. A4 sets maximum and mean logit limits
+//! per format, but the ones derived from the synthetic fixture (0.18 and 0.02
+//! for bf16) do not hold on real checkpoints: the largest error is 3 to 33
+//! times its limit (`openspec/changes/quantize-kv-history/design.md`). Gating
+//! on them would gate on numbers known to be wrong, so the maximum and mean
+//! logit differences are printed as measurements only, until they are derived
+//! again from these campaigns.
+//!
+//! f32 is the reference, not a result: its row says so, it is compared with
+//! nothing, and it is left out of the verdict count. List it twice
+//! (`f32,f32,bf16`) to see what a second run repeats.
+//!
+//! Without CUDA the test prints a line starting `SKIPPED` and passes: nothing
+//! was measured. With `MAGNETAR_REQUIRE_CUDA=1`, which the workflow sets, a
+//! missing Device fails the test. Each report records the repository commit
+//! (`GITHUB_SHA`, or `unknown`). The texts change with this repository, so
 //! perplexities compare within one run only.
 
 use crate::tests_turboquant_kv_gains::{env_or, parse_precisions, precision_label};
@@ -42,6 +60,9 @@ const NEW_TOKENS: usize = 128;
 /// The largest perplexity change of a default and of an option, in percent.
 const DEFAULT_PERCENT: f64 = 0.5;
 const OPTION_PERCENT: f64 = 2.0;
+/// The line of a run without a CUDA Device: nothing was measured, so it is
+/// not a pass.
+const SKIPPED: &str = "SKIPPED kv_precision_quality_on_cuda: no CUDA-capable Device, nothing was measured (MAGNETAR_REQUIRE_CUDA=1 fails instead)";
 
 /// The prompts of one length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,6 +171,86 @@ fn median(values: &[f64]) -> f64 {
     let mut values = values.to_vec();
     values.sort_by(f64::total_cmp);
     values[values.len() / 2]
+}
+
+/// The repository commit a report is stamped with: `GITHUB_SHA` when set.
+fn commit_label(github_sha: Option<&str>) -> String {
+    github_sha
+        .filter(|sha| !sha.is_empty())
+        .unwrap_or("unknown")
+        .into()
+}
+
+/// The precisions of `MAGNETAR_KV_QUALITY_DEFAULTS`, `f32,bf16` style; empty
+/// declares none.
+fn parse_declared(value: &str) -> Vec<KvPrecisions> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|precision| !precision.is_empty())
+        .map(parse_precisions)
+        .collect()
+}
+
+fn change_percent(row: &Quality, reference: &Quality) -> f64 {
+    (row.perplexity() / reference.perplexity() - 1.0) * 100.0
+}
+
+/// The A3 verdict of every row but the first. The reference is not a result,
+/// so it has none.
+fn verdicts(texts: usize, rows: &[(KvPrecisions, Quality)]) -> Vec<(KvPrecisions, &'static str)> {
+    let reference = &rows[0].1;
+    rows.iter()
+        .skip(1)
+        .map(|(precision, row)| {
+            (
+                *precision,
+                row.verdict(texts, change_percent(row, reference)),
+            )
+        })
+        .collect()
+}
+
+/// `1 default, 0 option, 0 neither` over verdicts (the reference is not one).
+fn verdict_summary(verdicts: &[(KvPrecisions, &'static str)]) -> String {
+    let count = |name: &str| {
+        verdicts
+            .iter()
+            .filter(|(_, verdict)| *verdict == name)
+            .count()
+    };
+    format!(
+        "{} default, {} option, {} neither",
+        count("default"),
+        count("option"),
+        count("neither")
+    )
+}
+
+/// What fails the run for its declared defaults: a declared precision that was
+/// not measured, or whose A3 verdict is not `default`. The first row is the
+/// reference, compared with nothing, so a declared f32 passes. An undeclared
+/// precision is never a failure.
+fn declared_default_failures(
+    measured: &[KvPrecisions],
+    verdicts: &[(KvPrecisions, &'static str)],
+    declared: &[KvPrecisions],
+) -> Vec<String> {
+    declared
+        .iter()
+        .filter_map(|precision| {
+            let label = precision_label(precision);
+            if !measured.contains(precision) {
+                return Some(format!("{label} is declared a default but not measured"));
+            }
+            match verdicts.iter().find(|(judged, _)| judged == precision) {
+                None | Some((_, "default")) => None,
+                Some((_, verdict)) => Some(format!(
+                    "{label} is declared a default, but A3 allows it as {verdict}"
+                )),
+            }
+        })
+        .collect()
 }
 
 /// `case`'s prompts, each a piece of a different file of this repository's
@@ -273,13 +374,20 @@ fn run(
     }
 }
 
-/// `case`'s table, f32 first.
-fn quality_report(label: &str, case: Case, rows: &[(KvPrecisions, Quality)]) -> String {
+/// `case`'s table, f32 first, measured at `commit`.
+fn quality_report(
+    label: &str,
+    commit: &str,
+    case: Case,
+    rows: &[(KvPrecisions, Quality)],
+) -> String {
     let reference = rows[0].1.perplexity();
     let mut report = format!(
-        "### KV precision quality: {label}, {} texts of {} tokens\n\n\
+        "### KV precision quality: {label}, {} texts of {} tokens, at commit `{commit}`\n\n\
          Greedy tokens and logits against f32's; the logits and the perplexity over the \
-         {NEW_TOKENS} tokens that follow each text. Medians for TTFT and TPOT.\n\n\
+         {NEW_TOKENS} tokens that follow each text. Medians for TTFT and TPOT. The first row \
+         is the reference (f32 itself): the comparison, not a result, and not in the verdict \
+         count.\n\n\
          | KV precision | Same {NEW_TOKENS} greedy tokens | Same first token | Perplexity | \
          Change | Max \\|Δ logit\\| | Mean \\|Δ logit\\| | TTFT (ms) | TPOT (ms) | \
          A3 would allow |\n|---|---|---|---|---|---|---|---|---|---|\n",
@@ -313,6 +421,11 @@ fn quality_report(label: &str, case: Case, rows: &[(KvPrecisions, Quality)]) -> 
             row.verdict(case.texts, change)
         );
     }
+    let _ = writeln!(
+        report,
+        "\nVerdicts, reference excluded: {}.",
+        verdict_summary(&verdicts(case.texts, rows))
+    );
     report.push('\n');
     for (precision, row) in rows {
         if !row.differing.is_empty() {
@@ -342,7 +455,7 @@ fn kv_precision_quality_on_cuda() {
             std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1"),
             "MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available"
         );
-        eprintln!("skipped: no CUDA-capable Device");
+        eprintln!("{SKIPPED}");
         return;
     }
     let dir = PathBuf::from(
@@ -360,6 +473,9 @@ fn kv_precision_quality_on_cuda() {
         Some(&KvPrecisions::default()),
         "f32 runs first: every other precision is compared with it"
     );
+    let declared = parse_declared(&env_or("MAGNETAR_KV_QUALITY_DEFAULTS", ""));
+    let commit = commit_label(std::env::var("GITHUB_SHA").ok().as_deref());
+    let mut failures = Vec::new();
 
     let source = ProductionModelSource::authorized_local_bundle(
         ModelArtifactSource::LocalPath(dir.clone()),
@@ -428,7 +544,13 @@ fn kv_precision_quality_on_cuda() {
                 started.elapsed().as_secs_f64()
             );
         }
-        report.push_str(&quality_report(&label, case, &rows));
+        let judged = verdicts(case.texts, &rows);
+        failures.extend(
+            declared_default_failures(&precisions, &judged, &declared)
+                .into_iter()
+                .map(|failure| format!("{} tokens: {failure}", case.prompt_tokens)),
+        );
+        report.push_str(&quality_report(&label, &commit, case, &rows));
         // The cases so far: a run stopped by its time limit keeps them.
         if let Some(path) = std::env::var_os("MAGNETAR_KV_GAINS_REPORT") {
             std::fs::write(path, &report).expect("the report is writable");
@@ -436,6 +558,11 @@ fn kv_precision_quality_on_cuda() {
     }
     let _ = model.unload();
     eprintln!("{report}");
+    assert!(
+        failures.is_empty(),
+        "{label}: the declared defaults fail A3: {}",
+        failures.join("; ")
+    );
 }
 
 #[test]
@@ -469,7 +596,7 @@ fn a_precision_is_judged_from_its_runs() {
             prompt_tokens: 2,
             texts: 1,
         };
-        let report = quality_report("model", case, &rows);
+        let report = quality_report("model", "abc", case, &rows);
         let lines: Vec<&str> = report
             .lines()
             .filter(|line| line.starts_with("| f32"))
@@ -491,4 +618,90 @@ fn a_precision_is_judged_from_its_runs() {
     assert_eq!(verdict, "neither");
     assert_eq!((row.max_difference, row.difference_sum), (1.0, 2.0));
     assert_eq!(row.compared, 4);
+}
+
+/// Rows judged against the first, each from one text of `[1, 1]` next tokens:
+/// `(precision, tokens, logit)`, the logit of the second step's token.
+fn judged_rows(runs: &[(KvPrecisions, &[u32], f32)]) -> Vec<(KvPrecisions, Quality)> {
+    let run = |tokens: &[u32], logit: f32| Run {
+        ttft_ms: 1.0,
+        tpot_ms: 1.0,
+        tokens: tokens.to_vec(),
+        forced: vec![vec![0.0, logit]; 2],
+    };
+    let reference = run(runs[0].1, runs[0].2);
+    runs.iter()
+        .map(|(precision, tokens, logit)| {
+            let mut row = Quality::default();
+            row.add(0, &[1, 1], &reference, &run(tokens, *logit));
+            (*precision, row)
+        })
+        .collect()
+}
+
+#[test]
+fn the_reference_row_is_not_in_the_verdict_count() {
+    let f32 = KvPrecisions::default();
+    let rows = judged_rows(&[
+        (f32, &[1, 2, 3], 0.0),
+        (parse_precisions("bf16"), &[1, 2, 3], 0.0),
+        (parse_precisions("tq4"), &[1, 9, 3], 0.0),
+    ]);
+    let judged = verdicts(1, &rows);
+    // Two rows are judged: the reference is not one of them.
+    assert_eq!(judged.len(), 2);
+    assert_eq!(verdict_summary(&judged), "1 default, 1 option, 0 neither");
+    let report = quality_report(
+        "model",
+        "abc",
+        Case {
+            prompt_tokens: 2,
+            texts: 1,
+        },
+        &rows,
+    );
+    assert!(report.contains("Verdicts, reference excluded: 1 default, 1 option, 0 neither."));
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("| f32") && line.ends_with("| reference |"))
+    );
+}
+
+#[test]
+fn a_declared_default_must_be_allowed_by_a3() {
+    let f32 = KvPrecisions::default();
+    let (bf16, tq4) = (parse_precisions("bf16"), parse_precisions("tq4"));
+    let rows = judged_rows(&[
+        (f32, &[1, 2, 3], 0.0),
+        (bf16, &[1, 2, 3], 0.0),
+        (tq4, &[1, 9, 3], 0.0),
+    ]);
+    let measured = [f32, bf16, tq4];
+    let judged = verdicts(1, &rows);
+    // Undeclared, nothing fails: tq4 is an option and is only measured.
+    assert!(declared_default_failures(&measured, &judged, &[]).is_empty());
+    // bf16 is allowed as a default; the reference is compared with nothing.
+    assert!(declared_default_failures(&measured, &judged, &[bf16, f32]).is_empty());
+    // tq4 is declared a default but A3 allows it only as an option.
+    let failures = declared_default_failures(&measured, &judged, &[tq4]);
+    assert_eq!(failures.len(), 1);
+    assert!(
+        failures[0].contains("A3 allows it as option"),
+        "{failures:?}"
+    );
+    // A declared precision the run did not measure is a failure too.
+    let failures = declared_default_failures(&measured, &judged, &[parse_precisions("tq3")]);
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].contains("not measured"), "{failures:?}");
+    assert_eq!(parse_declared(""), []);
+    assert_eq!(parse_declared("f32, bf16"), [f32, bf16]);
+}
+
+#[test]
+fn a_report_records_its_commit_and_a_skip_is_loud() {
+    assert_eq!(commit_label(Some("0123abc")), "0123abc");
+    assert_eq!(commit_label(Some("")), "unknown");
+    assert_eq!(commit_label(None), "unknown");
+    assert!(SKIPPED.starts_with("SKIPPED "), "{SKIPPED}");
 }

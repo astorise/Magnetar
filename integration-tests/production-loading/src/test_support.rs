@@ -52,11 +52,67 @@ fn component_manifest_path(artifact_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Returns the manifest for the bytes under test. A fresh Component can carry
-/// its own sidecar when its contract differs from the checked-in fixture; the
-/// qualification script renders that sidecar with the fresh digest. Without a
-/// sidecar, the historical behavior replaces the fixture digest and therefore
-/// still requires the fresh executable to have the fixture's WIT contract.
+/// Whether `manifest_text` declares `digest` in its `artifact.digest.value`
+/// field. Matches the field itself, not the digest appearing anywhere in the
+/// text: a comment that mentions the digest does not pin the Component.
+/// A trailing comment after `digest:` or after the value, and single or
+/// double quotes around the value, are accepted, as YAML does. Registration reads the same field (`ComponentManifest::from_yaml_bytes`
+/// then compares `digest`); this reads it line by line because this helper
+/// takes minimal sidecars that registration's full schema would reject.
+/// `line` without a trailing YAML comment (a `#` at the start or after a
+/// space), trimmed. The digest value has no `#`, so no quoting is considered.
+fn without_comment(line: &str) -> &str {
+    let mut end = line.len();
+    for (index, _) in line.match_indices('#') {
+        if index == 0 || line.as_bytes()[index - 1] == b' ' {
+            end = index;
+            break;
+        }
+    }
+    line[..end].trim()
+}
+
+fn manifest_declares_digest(manifest_text: &str, digest: &str) -> bool {
+    let mut lines = manifest_text.lines();
+    while let Some(line) = lines.next() {
+        if without_comment(line) != "digest:" {
+            continue;
+        }
+        let key_indent = line.len() - line.trim_start().len();
+        for inner in lines.by_ref() {
+            let trimmed = inner.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if inner.len() - trimmed.len() <= key_indent {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("value:") {
+                let value = without_comment(rest).trim_matches(['"', '\'']);
+                if value == digest {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns the manifest for the bytes under test.
+///
+/// A fresh Component can carry its own sidecar (`<artifact>.magnetar-component.yaml`)
+/// when its contract differs from the checked-in fixture; the qualification
+/// script renders that sidecar with the fresh digest. Whenever that sidecar
+/// exists it wins, and it must declare the digest of `bytes` in its
+/// `artifact.digest.value` field, otherwise this panics: a stale sidecar left
+/// beside a reused path is refused, not used. Registration then still rejects
+/// a wrong digest on its own (`register_inference_component_artifact` compares
+/// the manifest's digest with the bytes it receives), so this check is a
+/// second line, not the only one.
+///
+/// Without a sidecar, the historical behavior replaces the fixture digest in
+/// the fixture manifest and therefore still requires the fresh executable to
+/// have the fixture's WIT contract.
 fn component_manifest_bytes(
     fixture_path: &Path,
     original: &[u8],
@@ -71,7 +127,7 @@ fn component_manifest_bytes(
             let manifest_text =
                 std::str::from_utf8(&manifest).expect("fresh Component manifest is UTF-8");
             assert!(
-                manifest_text.contains(&digest.value),
+                manifest_declares_digest(manifest_text, &digest.value),
                 "the fresh Component manifest pins its Component"
             );
             return manifest;

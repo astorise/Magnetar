@@ -15,6 +15,21 @@ Providers SHALL compute directly from validated Q8_0 and then Q4_K/Q5_K packed w
 - **WHEN** a block is truncated or quantization metadata is incompatible
 - **THEN** ingestion or preparation rejects it before dispatch and does not silently relabel dequantized execution as direct
 
+### Requirement: The form of each weight is recorded
+
+The Runtime SHALL record, for every weight of a Model Instance, whether the Provider keeps the artifact's blocks or its dequantized `f32` values, and in the second case whether the Provider declined the packed weight or was not offered it. The record SHALL be readable from the instance and from the loaded model.
+
+#### Scenario: A Provider declines a packed weight
+
+- **WHEN** the Provider declines a block-quantized weight and Model Loading stages its `f32` values
+- **THEN** the weight is recorded as dequantized from its format, declined by the Provider, with the bytes its `f32` values take
+- **AND** it is not counted among the packed weights
+
+#### Scenario: Blocks do not fit the declared shape
+
+- **WHEN** a weight's bytes are cut inside a block, or hold fewer or more blocks than its shape needs
+- **THEN** the load fails before the weight is stored, whether or not the Provider takes packed weights
+
 ### Requirement: B04 Direct GPTQ and AWQ matrix execution
 
 Qualified GPTQ/AWQ profiles SHALL validate packing, group sizes, scales, zeros and calibration provenance and execute direct matrix kernels on real checkpoints.

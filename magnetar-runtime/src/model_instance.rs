@@ -364,6 +364,8 @@ pub struct ModelInstanceResourceBindings {
     /// allocation and have no Provider copy; the first-native executor reads
     /// the rows a step names from them.
     pub(crate) row_tables: BTreeMap<String, crate::RowTableHandle>,
+    /// The form each of the two above was stored in.
+    pub(crate) weight_storage: crate::weight_storage::WeightStorageReport,
     pub(crate) memory_allocations: BTreeSet<MemoryAllocationId>,
     pub(crate) released_memory_allocations: BTreeSet<MemoryAllocationId>,
     pub(crate) released_provider_resources: BTreeSet<ProviderBinding>,
@@ -697,6 +699,12 @@ impl ModelInstance {
             .row_tables
             .get(name)
             .map(|handle| &handle.0)
+    }
+
+    /// The form every weight was stored in: kept packed, or dequantized to
+    /// `f32` and why (`execute-direct-quantized-weights`). Empty once unloaded.
+    pub const fn weight_storage(&self) -> &crate::weight_storage::WeightStorageReport {
+        &self.definition.resource_bindings.weight_storage
     }
 
     /// Current readiness state. Read-only: see the struct-level doc comment
@@ -1997,6 +2005,7 @@ impl ModelInstanceManager {
             .cloned()
             .collect();
         instance.definition.resource_bindings.weights.clear();
+        instance.definition.resource_bindings.weight_storage.clear();
         let released_provider_resources = instance
             .definition
             .placement
