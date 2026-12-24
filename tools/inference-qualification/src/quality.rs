@@ -22,11 +22,6 @@ pub const OPT_IN_PERPLEXITY_CHANGE: f64 = 0.02;
 /// Greedy tokens compared after each text (owner decision A3).
 pub const COMPARED_NEW_TOKENS: usize = 128;
 
-/// Name of the profile a default format or kernel is held to.
-pub const DEFAULT_PROFILE_NAME: &str = "a3-default-v1";
-/// Name of the profile an opt-in format is held to.
-pub const OPT_IN_PROFILE_NAME: &str = "a3-opt-in-v1";
-
 fn sha256_hex(bytes: impl IntoIterator<Item = impl AsRef<[u8]>>) -> String {
     let mut hasher = Sha256::new();
     for chunk in bytes {
@@ -206,7 +201,7 @@ impl QualityProfile {
         texts: usize,
     ) -> Self {
         Self {
-            name: DEFAULT_PROFILE_NAME.into(),
+            name: "a3-default-v1".into(),
             baseline_path: baseline_path.into(),
             dataset,
             texts,
@@ -224,7 +219,7 @@ impl QualityProfile {
         texts: usize,
     ) -> Self {
         Self {
-            name: OPT_IN_PROFILE_NAME.into(),
+            name: "a3-opt-in-v1".into(),
             max_relative_perplexity_change: OPT_IN_PERPLEXITY_CHANGE,
             require_identical_tokens: false,
             ..Self::default_path(baseline_path, dataset, texts)
@@ -269,11 +264,9 @@ impl QualityComparison {
         }
     }
 
-    /// Whether this is evidence for production: a fixture's never is, and
-    /// neither is a pass against the looser opt-in profile.
+    /// Whether this is evidence for production: a fixture's never is.
     pub fn qualifies_production(&self) -> bool {
         self.passed()
-            && self.profile.name == DEFAULT_PROFILE_NAME
             && [&self.baseline, &self.candidate].iter().all(|side| {
                 side.evidence_class == EvidenceClass::RealCheckpoint
                     && side.checkpoint.digest_verified

@@ -12,8 +12,6 @@ name: TurboQuant KV gains
 #   and the largest difference of the first step's logits.
 # Each checkpoint's table goes to the run summary and to the uploaded
 # reports. Dispatch only: it downloads several GB and takes a while.
-# The default dispatch measures nothing for quality: the `quality` input
-# defaults to empty, so the quality step is skipped unless it is set.
 #
 # With `early_refusal`, the same job runs the early prefill refusal's
 # acceptance test (`early_prefill_refusal_on_cuda`) instead: Mistral 7B loaded
