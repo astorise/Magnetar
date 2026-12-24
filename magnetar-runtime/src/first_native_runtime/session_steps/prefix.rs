@@ -364,15 +364,18 @@ impl ProductionLoadedModel {
     /// takes its history as graph inputs, keep it by copy instead.
     ///
     /// The layout is read when the key is built, and the Component's way is
-    /// known only once a graph has been built and cached: the first prefill,
-    /// prefix bind or state export builds the graphs. Opening a session does
-    /// not (`begin_step_session` prepares plans only). So before that first
-    /// build the key carries `None`, even for a Component that takes its
-    /// history as graph inputs. Such a key matches no prefix registered with
-    /// the layout, which is a safe miss; `bind_shared_prefix` checks the stores
-    /// themselves in any case. Once built, the answer is kept (the flag is
-    /// never cleared), so the key does not depend on which graphs are still
-    /// cached. The key carries no tenant field; that is left open.
+    /// known only once a graph has been built and cached (the flag is set when
+    /// a graph is inserted and never cleared, so the key does not depend on
+    /// which graphs are still cached). `register_prefix` opens its session
+    /// before it takes the fingerprint, and opening it prepares the graphs
+    /// (`prepare_generation`), so a registration carries the layout from the
+    /// first one (read from the code and observed on a fresh model with the
+    /// history-inputs probe Component, astorise/Magnetar#541). A lookup that
+    /// is built before any graph exists would carry `None` and miss, which is
+    /// a safe miss: `bind_shared_prefix` checks the stores themselves. A
+    /// prefix whose history is bound as graph inputs never binds in any case:
+    /// `bind_shared_prefix` refuses it ("this history is not in place"). The
+    /// key carries no tenant field; that is left open.
     fn prefix_kv_layout(&self) -> Option<String> {
         if self.execution_engine.copy_based_kv {
             return Some("copied".into());

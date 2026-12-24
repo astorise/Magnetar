@@ -2211,6 +2211,15 @@ impl CompactStore {
 /// Reference CPU's execution boundary. Holds Provider-owned, opaque tensor
 /// storage keyed by [`TensorResourceId`]; the Runtime only ever references
 /// resources by identity.
+///
+/// Invariant: an id is in `compact_stores` or in `storage`, never both. It
+/// holds for sequential use. The mutating methods that move an id between
+/// the two maps ([`Self::write_tensor`], [`Self::write_zeroed_kv_store`] and
+/// its exact-head variant, and [`Self::copy_tensor_admitted`]) each take
+/// the two `Mutex` locks in separate statements, not under one lock, so
+/// concurrent writes of the SAME id from several threads are NOT a
+/// supported use: they can interleave and leave an id in both maps. This
+/// executor is the conformance and test executor.
 pub struct ReferenceCpuExecutor {
     storage: Mutex<BTreeMap<TensorResourceId, HostTensor>>,
     observations: Mutex<Vec<KernelObservation>>,
