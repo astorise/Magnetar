@@ -87,8 +87,9 @@ that costs quality; which one is acceptable depends on the checkpoint.
 | `tq3` | `3 d / 8 + 4` | powers of two from 8 | 9.8x |
 
 The CUDA Provider and the Reference CPU store `bf16`, `q8_0`, `tq4` and `tq3`;
-only the Reference CPU stores `q4_0` and `q2_0`. The CPU Provider stores `tq4`
-and `tq3`.
+only the Reference CPU stores `q4_0` and `q2_0`. The CPU Provider accepts `tq4`
+and `tq3` but keeps the rounded values in `f32`: it shows their effect on a
+model's output and saves no memory.
 
 ### Asking for a precision
 
