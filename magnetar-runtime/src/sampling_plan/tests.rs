@@ -488,6 +488,179 @@ fn device_matches_reference_token_by_token_over_a_seeded_generation() {
     }
 }
 
+/// Task 2.2 positive conformance case (`keep-sampling-on-device`), on the
+/// change's declared profile (`initial-reference-cpu`: Reference CPU, F32
+/// logits, single simulated Device): a seeded multi-step generation whose
+/// every step is drawn by the Device plan. At each step the token decision,
+/// the draw quality and the transfer trace must satisfy the reference
+/// profile: the Device plan agrees with the Reference plan and with the
+/// production sampler bit for bit -- token, stop kind, threaded RNG state,
+/// processed scores and the selected token's probability -- and the step
+/// transfers the token record only, never the full logits row. Token identity
+/// alone would not prove quality: two samplers can pick the same token from
+/// different distributions, so the probabilities are compared too.
+#[test]
+fn seeded_device_generation_satisfies_the_reference_profile_in_decisions_quality_and_transfers() {
+    let stop = SamplingStopMetadata {
+        eos_token_ids: vec![0],
+        stop_token_ids: vec![5],
+        minimum_generated_tokens: Some(4),
+        mask_stop_tokens_before_minimum: true,
+    };
+    // Drawn requests: the design's measured checkpoint-defaults shape, and a
+    // penalized variant with banned tokens.
+    let profiles = [
+        GenerationParameters {
+            temperature: 0.7,
+            top_k: Some(20),
+            top_p: Some(0.8),
+            repetition_penalty: Some(1.1),
+            ..parameters()
+        },
+        GenerationParameters {
+            temperature: 0.9,
+            top_k: Some(12),
+            top_p: Some(0.95),
+            repetition_penalty: Some(1.2),
+            frequency_penalty: Some(0.1),
+            presence_penalty: Some(0.2),
+            banned_token_ids: vec![3, 7],
+            ..parameters()
+        },
+    ];
+    /// The probability `scores` give `token_id`, computed exactly as the
+    /// planner's draw computes it: the production `softmax` over the finite
+    /// scores, in vocabulary order.
+    fn probability_of(scores: &[f32], token_id: TokenId) -> f32 {
+        let candidates: Vec<Candidate> = scores
+            .iter()
+            .enumerate()
+            .map(|(index, &score)| Candidate {
+                token_id: index as TokenId,
+                score,
+                eligible: score.is_finite(),
+            })
+            .collect();
+        let eligible: Vec<&Candidate> = candidates.iter().filter(|c| c.eligible).collect();
+        softmax(&eligible)
+            .into_iter()
+            .find(|candidate| candidate.token_id == token_id)
+            .expect("the selected token is eligible")
+            .probability
+    }
+    for parameters in &profiles {
+        for seed in [7_u64, 42, 0xdead_beef] {
+            let mut request = opted_in(
+                SamplingPlanRequest::from_generation_parameters(parameters.clone(), seed)
+                    .expect("canonical request"),
+            );
+            request.chain.stop = stop.clone();
+            let SamplingPlan::Device(device_plan) =
+                plan_sampling(&request, &all_processors()).expect("device plan")
+            else {
+                panic!("supported canonical request must plan on Device");
+            };
+            let reference_plan = reference(request.chain.clone());
+            let mut history = Vec::new();
+            let mut production_state: Option<SamplingRngState> = None;
+            let mut reference_state: Option<SamplingRngState> = None;
+            let mut device_state: Option<SamplingRngState> = None;
+            for step_index in 0..48_u64 {
+                let logits = logits_for(seed, step_index, VOCAB);
+                let mut production_request = SamplingRequest::host_scores(
+                    SamplingRequestId::new(format!("conformance-{seed}-{step_index}"))
+                        .expect("request id"),
+                    logits.clone(),
+                    parity_tokenizer(),
+                );
+                production_request.parameters = parameters.clone();
+                production_request.stop = stop.clone();
+                production_request.rng_seed = Some(seed);
+                production_request.rng_state = production_state.clone();
+                production_request.step_index = step_index as usize;
+                production_request.token_history = history.clone();
+                production_request.policy.allow_probability_metadata = true;
+                let production =
+                    select_next_token(&production_request).expect("production decision");
+
+                let reference_probe = SamplingStep {
+                    rng_state: reference_state.as_ref(),
+                    ..step(&logits, step_index, &history)
+                };
+                let reference_decision = reference_plan
+                    .decide(&reference_probe)
+                    .expect("reference decision");
+                let device_probe = SamplingStep {
+                    rng_state: device_state.as_ref(),
+                    ..step(&logits, step_index, &history)
+                };
+                let device_report = device_plan.decide(&device_probe).expect("device decision");
+                let where_ = format!("seed {seed}, step {step_index}");
+
+                // Token decisions satisfy the reference profile, with the RNG
+                // state threaded the way the generation loop threads it.
+                assert_eq!(
+                    device_report.decision, reference_decision,
+                    "device diverged from the Reference plan: {where_}"
+                );
+                assert_eq!(
+                    device_report.decision.token_id, production.selected_token_id,
+                    "device diverged from production: {where_}"
+                );
+                assert_eq!(
+                    device_report.decision.updated_rng_state, production.updated_rng_state,
+                    "device RNG state diverged from production: {where_}"
+                );
+                assert!(
+                    device_report.decision.updated_rng_state.is_some(),
+                    "every step of this generation must be a drawn step: {where_}"
+                );
+
+                // Quality: the Device kernels reproduce the Reference
+                // distribution bit for bit at this step of the generation,
+                // history included, so the draw is made from the same
+                // probabilities, not merely the same token.
+                let device_processed =
+                    device_scores(&device_plan.chain, &device_probe).expect("device scores");
+                let reference_processed = reference_scores(&reference_plan.chain, &reference_probe)
+                    .expect("reference scores");
+                assert_eq!(
+                    bits(&device_processed),
+                    bits(&reference_processed),
+                    "processed scores diverged: {where_}"
+                );
+                let token_id = device_report.decision.token_id;
+                let device_probability = probability_of(&device_processed, token_id);
+                assert_eq!(
+                    device_probability.to_bits(),
+                    probability_of(&reference_processed, token_id).to_bits(),
+                    "draw probability diverged between Device and Reference: {where_}"
+                );
+                assert_eq!(
+                    device_probability.to_bits(),
+                    production
+                        .token_probability
+                        .expect("probability metadata allowed")
+                        .to_bits(),
+                    "draw probability diverged from production: {where_}"
+                );
+
+                // Trace: no full-logit host round trip in decode, drawn steps
+                // included -- the packed token record is the only transfer.
+                assert_eq!(
+                    device_report.values_transferred, 1,
+                    "decode must transfer the token record only, not {VOCAB} logits: {where_}"
+                );
+
+                production_state = production.updated_rng_state;
+                reference_state = reference_decision.updated_rng_state;
+                device_state = device_report.decision.updated_rng_state;
+                history.push(token_id);
+            }
+        }
+    }
+}
+
 #[test]
 fn every_processor_matches_reference_bit_for_bit_including_ties() {
     // Repeated values make ties at every cut, the case where an
