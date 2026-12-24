@@ -62,7 +62,7 @@ Campaigns at 512, 4,096 and 16,384 tokens (where they fit) for Qwen2.5-0.5B, Qwe
 
 ## Evidence: bf16 on the CUDA Provider
 
-Run 51401401563, one RTX 3060, the CUDA Provider of astorise/Magnetar-provider-CUDA#102, K and V in the same precision. Texts are pieces of this repository's prose and code; the logits and the perplexity are over the 128 tokens that follow each text, fed one at a time. f32 is the reference and ran once a text, so nothing here shows what a second f32 run repeats; on 144 other texts of 600 tokens it gave the same tokens and the same perplexity (run 51367029693, "three terms, again"). The texts change with this repository: perplexities compare within one run only.
+Run 51401401563, one RTX 3060, the CUDA Provider of astorise/Magnetar-provider-CUDA#102, K and V in the same precision. Texts are pieces of this repository's prose and code; the logits and the perplexity are over the 128 tokens that follow each text, fed one at a time. f32 is the reference and ran once a text, so nothing here shows what a second f32 run repeats; on 144 other texts of 600 tokens it gave the same tokens and the same perplexity. No green run records this: the run once cited for it, 51367029693, concluded failure. The texts change with this repository: perplexities compare within one run only.
 
 | Checkpoint | Texts | Texts with f32's 128 greedy tokens | Perplexity change | Max abs logit error | Mean abs logit error |
 |---|---|---|---|---|---|
