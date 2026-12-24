@@ -29,7 +29,7 @@ One RTX 3060, chunked prefills of at most 2,048 rows, medians of 3 (run 51358293
 | Qwen2.5 0.5B `Q8_0`, 4,096 tokens | 1,305 ms | 788 ms | 328 ms |
 | Gemma 4 E2B `Q4_0`, 4,096 tokens | 16,098 ms | 13,415 ms | 11,237 ms |
 
-48 texts of 600 tokens from this repository's files, 128 greedy tokens each, against three terms, and the perplexity of the 128 tokens that follow each text, fed one at a time (run 51367029693). **That run is red**: the test passed on each of the three checkpoints and gave the numbers below; a fourth execution, a control with the decode steps' activations in f32, then stopped before it loaded the model, on a tokenizer identifier the test had built wrong. No number below comes from it.
+48 texts of 600 tokens from this repository's files, 128 greedy tokens each, against three terms, and the perplexity of the 128 tokens that follow each text, fed one at a time (run 51367029693). **That run is red**: the test passed on each of the three checkpoints and gave the numbers below; a fourth execution, a control with the decode steps' activations in f32, then stopped before it loaded the model, on a tokenizer identifier the test had built wrong. No number below comes from it. Run 51449843435, green, measured Qwen again: every number of its row is the same. Mistral's and Gemma's rows come from the red run alone.
 
 | | Two terms: texts with every token the same | Perplexity | Int8: texts with every token the same | Perplexity |
 |---|---|---|---|---|
@@ -39,7 +39,8 @@ One RTX 3060, chunked prefills of at most 2,048 rows, medians of 3 (run 51358293
 
 - Three terms run a second time give the same tokens on all 144 texts, with no divergence at the first step and no change of perplexity: what differs is the setting's doing.
 - The first token is the same on all 48 texts with two terms, and on 48, 45 and 46 with int8.
-- Two terms change the first step's logits by a KL divergence of 1.1e-5 at most, and still end on another token where three terms preferred theirs by up to 0.2. A small difference in the prompt's history grows over the steps. The decode steps' own rounding of the activations to int8 may be what makes it grow; the control above would show it, and has not run. It would explain the differences; it is no part of A3's rule.
+- Two terms change the first step's logits by a KL divergence of 1.1e-5 at most, and still end on another token where three terms preferred theirs by up to 0.2. A small difference in the prompt's history grows over the steps. Rounding activations to int8, which decode steps do by default, is what makes it grow, on Qwen at least: with the activations in f32 (`MAGNETAR_CUDA_INT8_ACTIVATIONS=0`, run 51449843435), two terms give the three-term tokens on all 48 texts, the perplexity changes by -0.0002 %, and the first step's divergence is at most 5.6e-9. This explains the differences; it is no part of A3's rule, which judges the settings a user gets.
+- That control says nothing of int8 prefills. They need the int8 activations, so without them the row the report calls `int8` ran two terms, and shows the same numbers.
 - Both options are within the 2 % that A3 allows an option. The texts are this repository's, not the pinned slice of A5, which does not exist yet: the numbers must be taken again on it when it does.
 
 ## Risks

@@ -1928,6 +1928,11 @@ impl ProductionLoadedModel {
         step_replay
             .set_prefill_enabled(std::env::var("MAGNETAR_PREFILL_REPLAY").as_deref() != Ok("0"));
         let kv_pool = KvStorePool::default();
+        // A precision no store has stops the load, as a bad tuning value does.
+        // One the Provider does not advertise falls back to f32 instead.
+        if let Some(reason) = kv_pool.unreadable_precisions() {
+            return Err(InferenceApiError::ModelLoadingFailed { reason });
+        }
         let execution_engine = E2eRuntimeModelExecutionEngine {
             fixture: fixture.clone(),
             kv_states: Arc::new(Mutex::new(BTreeMap::new())),
