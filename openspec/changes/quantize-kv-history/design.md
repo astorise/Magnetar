@@ -162,7 +162,7 @@ Run 51541869853, green, one RTX 3060, the CUDA Provider of astorise/Magnetar-pro
 
 ## Evidence: bf16 K beside q4_0 V, and Qwen2.5 on its own tokens
 
-Two runs on one RTX 3060, with a CUDA Provider that reads a `q4_0` V in place beside a `bf16` K (`013e4d27`; its KV Kernels compile to the same code as those of `6e06446`, the head of its branch):
+Two runs on one RTX 3060, with a CUDA Provider that reads a `q4_0` V in place beside a `bf16` K (`013e4d27`; its KV Kernels compile to the same code as those of `19ecf2cd`, the merge of astorise/Magnetar-provider-CUDA#124):
 
 - Run 51600952404, green, Qwen2.5 0.5B `Q8_0`. The loader of that run splits text as the checkpoint asks (astorise/Magnetar-loader-GGUF#40). These numbers replace the earlier ones of this checkpoint, whose texts were cut wrong.
 - Run 51656629202, Mistral 7B `Q4_K_M`. It ended in error on its last case, the second text of 16,384 tokens: no Device memory was left at layer 31. The first text had passed, but its results are written with the second's. Everything below was measured before that.
