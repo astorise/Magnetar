@@ -141,7 +141,7 @@ pub(crate) struct Case {
     pub(crate) texts: usize,
 }
 
-/// `600x48,4096x8`: 48 prompts of 600 tokens, then 8 of 4,096.
+/// `512x48,4096x8`: 48 prompts of 512 tokens, then 8 of 4,096.
 pub(crate) fn parse_cases(value: &str) -> Vec<Case> {
     value
         .split(',')
@@ -453,7 +453,9 @@ fn kv_precision_quality_on_cuda() {
             .expect("MAGNETAR_KV_GAINS_CHECKPOINT_DIR names the directory holding model.gguf"),
     );
     let label = env_or("MAGNETAR_KV_GAINS_LABEL", "checkpoint");
-    let cases = parse_cases(&env_or("MAGNETAR_KV_QUALITY_CASES", "600x48"));
+    // The shortest of 48 shares holds 721 Qwen2.5 tokens, which the prompt
+    // and the tokens after it have to fit in.
+    let cases = parse_cases(&env_or("MAGNETAR_KV_QUALITY_CASES", "512x48"));
     let precisions: Vec<KvPrecisions> = env_or("MAGNETAR_KV_GAINS_PRECISIONS", "f32,bf16")
         .split(',')
         .map(parse_precisions)
@@ -563,8 +565,8 @@ fn kv_precision_quality_on_cuda() {
 #[test]
 fn the_cases_and_the_corpus_are_read_as_declared() {
     assert_eq!(
-        parse_cases("600x48, 4096x8"),
-        [(600, 48), (4096, 8)].map(|(prompt_tokens, texts)| Case {
+        parse_cases("512x48, 4096x8"),
+        [(512, 48), (4096, 8)].map(|(prompt_tokens, texts)| Case {
             prompt_tokens,
             texts
         })

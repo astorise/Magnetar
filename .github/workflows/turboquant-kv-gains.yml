@@ -63,9 +63,9 @@ on:
       quality:
         description: >-
           Also measure the precisions' quality on the pinned quality corpus:
-          comma-separated TOKENSxTEXTS, such as 600x48,4096x8. Empty for the
+          comma-separated TOKENSxTEXTS, such as 512x48,4096x8. Empty for the
           gains alone; not read with early_refusal. Mistral 7B takes 25 minutes
-          a precision for 600x48,4096x8,16384x2, of the quality step's 180.
+          a precision for 512x48,4096x8,16384x2, of the quality step's 180.
         required: false
         default: ""
       quality_defaults:
