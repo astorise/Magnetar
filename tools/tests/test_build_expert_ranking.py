@@ -19,6 +19,7 @@ from fractions import Fraction
 from unittest import mock
 
 TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(TOOLS_DIR)
 sys.path.insert(0, TOOLS_DIR)
 
 import build_expert_ranking as builder  # noqa: E402
@@ -564,6 +565,56 @@ class RepresentativenessDeclarationTest(BuilderCase):
         self.assertEqual(prov1["manifest"], prov2["manifest"])
         self.assertEqual(prov1["source"].split(", traces sha256")[0],
                          prov2["source"].split(", traces sha256")[0])
+
+
+class FirstPromptsManifestTest(unittest.TestCase):
+    """Issue #578 (follow-up to PR #576), task 1: the committed first prompts
+    manifest is pinned so that editing it fails a test — its canonical
+    (LF-normalized) SHA-256, which is the committed git blob's digest, its four
+    question ids with their lengths, and its loadability through the builder's
+    own strict validation."""
+
+    MANIFEST_REL = os.path.join("openspec", "changes",
+                                "build-expert-rankings-from-routing-traces",
+                                "first-prompts-manifest.json")
+    # SHA-256 of the canonical LF bytes (the committed blob); a CRLF checkout
+    # normalizes to the same bytes before hashing
+    MANIFEST_SHA256 = "bfa1fec82c1bd81b8c70486006ea60e72824de0291a6b3c5bbecfd57306db1da"
+    QUESTIONS = [("capital-france", 5), ("harbour-compiler-venus", 60),
+                 ("proof-orchestra-glaciers", 60), ("market-enzymes-notebook", 66)]
+
+    def test_the_committed_first_manifest_is_pinned_and_loads(self):
+        path = os.path.join(REPO_ROOT, self.MANIFEST_REL)
+        with open(path, "rb") as f:
+            raw = f.read()
+        canonical = raw.replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(canonical).hexdigest(), self.MANIFEST_SHA256)
+        doc = json.loads(canonical)
+        self.assertEqual(doc["schema"], "magnetar:expert-prompts@2")
+        self.assertEqual([(q["id"], q["length_tokens"]) for q in doc["questions"]],
+                         self.QUESTIONS)
+        self.assertEqual((doc["checkpoint"]["layers"],
+                          doc["checkpoint"]["experts_per_layer"]), (48, 512))
+        self.assertEqual(sorted(doc["representativeness"]),
+                         ["basis", "distribution", "limitations"])
+        # each trace hash is recorded together with its run and commit (issue #578 task 3)
+        basis = doc["representativeness"]["basis"]
+        for run, commit, digest in (
+            ("48495499785", "be86ec90122afa7d9e1687b583839b5eb20a5131",
+             "219835271055b094e1cdc30b2f452d0f2270c3f090fc34eeec245c375a50259f"),
+            ("48512819431", "b9835cbae88d81b1342059bd78c5af959d02b93d",
+             "bef1092e595072544baa3d317b8d47dd4c68fb4bff8b05c7ffe0d7a56d04e171"),
+        ):
+            self.assertIn(run, basis)
+            self.assertIn(commit, basis)
+            self.assertIn(digest, basis)
+        # the tokenizer identity is recorded as metadata digests, not a fabricated revision
+        self.assertIn("5ee0f927bcaa4b9fe85c244776ae9487468e427f83e053fc81f2a186f14936a3", basis)
+        self.assertIn("7e299304d9ad9dc312acdbcb1f6ccf0dce1256bf1aa986d651f13814dfd27e7b", basis)
+        # and the manifest loads through the builder's own strict validation
+        loaded, _ = builder.load_manifest(path)
+        self.assertEqual([q["id"] for q in loaded["questions"]],
+                         [qid for qid, _ in self.QUESTIONS])
 
 
 class FilesystemAliasTest(BuilderCase):
