@@ -87,8 +87,9 @@ that costs quality; which one is acceptable depends on the checkpoint.
 | `tq3` | `3 d / 8 + 4` | powers of two from 8 | 9.8x |
 
 The CUDA Provider and the Reference CPU store `bf16`, `q8_0`, `tq4` and `tq3`;
-only the Reference CPU stores `q4_0` and `q2_0`. The CPU Provider stores `tq4`
-and `tq3`.
+only the Reference CPU stores `q4_0` and `q2_0`. The CPU Provider accepts `tq4`
+and `tq3` but keeps the rounded values in `f32`: it shows their effect on a
+model's output and saves no memory.
 
 ### Asking for a precision
 
@@ -152,6 +153,14 @@ The two checkpoints were measured on different texts, so their rows do not
 compare with each other. On an earlier set of texts `q8_0` moved Qwen2.5 0.5B by
 2.8 % at 4,096 tokens, also past the limit. On that checkpoint it is K that needs
 the bits, not V.
+
+On the CUDA Provider a decode step reads three choices in place: `bf16` for both
+K and V, `q8_0` for both, and `bf16` K with `q8_0` V. At 16,384 tokens each takes
+8 to 22 % less time a token than f32 on these two checkpoints. Any other mix of `f32`, `bf16` and `q8_0` is first
+expanded to f32 at every step, and on Qwen2.5 0.5B a step took 19 to 35 % longer
+than f32's (run 51453753006). Expanding changes nothing over the same stored
+values, but the stored values are rounded: `q8_0` K beside f32 V moves that
+checkpoint's perplexity by +1.86 % at 600 tokens.
 
 Nothing here covers another checkpoint: measure it first, with the
 `turboquant-kv-gains.yml` workflow. `tq4`, `tq3`, `q4_0` and `q2_0` have not been

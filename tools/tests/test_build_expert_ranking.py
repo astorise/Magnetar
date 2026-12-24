@@ -3,11 +3,13 @@
 Run from the repository root:
     PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tools/tests -p "test_*.py" -v
 """
+import collections
 import contextlib
 import hashlib
 import io
 import json
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -523,8 +525,11 @@ class FilesystemAliasTest(BuilderCase):
 class PublicationTest(BuilderCase):
     """Task 1.4: a build that fails leaves the files that were there before.
 
-    A killed process undoes nothing: between the two renames it leaves a pair
-    that the sidecar's digest gives away.
+    Failures are injected at these calls only: creating, writing and flushing
+    each temporary file, and the two renames. Not injected: chmod (copymode),
+    removing a temporary file during cleanup, and any call outside publish().
+    A process killed between the renames is not undone: it leaves a pair that
+    the sidecar's digest gives away (see the killed-process test).
     """
 
     def setUp(self):
@@ -542,37 +547,82 @@ class PublicationTest(BuilderCase):
         digest = json.loads(read_bytes(self.side))["strp_sha256"]
         self.assertEqual(digest, hashlib.sha256(read_bytes(self.out)).hexdigest())
 
-    def failing(self, function, call, error=OSError("injected")):
-        """Makes the call number `call` (from 1) of `function` fail; counts the calls."""
-        module, name = function
-        real, calls = getattr(module, name, open), []
+    @contextlib.contextmanager
+    def injected(self, step, call, error=OSError("injected")):
+        """Makes call number `call` (from 1) of `step` raise `error`.
 
-        def fake(*args, **kwargs):
-            if name == "open" and args[1] != "xb":
-                return real(*args, **kwargs)
-            calls.append(args)
-            if len(calls) == call:
+        Steps: "open" (creating a temporary file), "write" (writing its bytes;
+        half of them reach the file before the error), "fsync" (flushing it)
+        and "replace" (a rename). Yields a Counter of how often each step ran.
+        """
+        counts = collections.Counter()
+
+        def hit(name):
+            counts[name] += 1
+            if name == step and counts[name] == call:
                 raise error
-            return real(*args, **kwargs)
 
-        return mock.patch.object(module, name, fake, create=name == "open"), calls
+        class Temporary:
+            def __init__(self, f):
+                self.f = f
 
-    # Every step that can fail: creating and flushing each of the three
-    # temporary files (the third copies a sidecar already there; a failed flush
-    # stands for a failed write, which leaves the same file behind), then the
-    # two renames.
-    STEPS = [((builder, "open"), 1), ((builder, "open"), 2), ((builder, "open"), 3),
-             ((os, "fsync"), 1), ((os, "fsync"), 2), ((os, "fsync"), 3),
-             ((os, "replace"), 1), ((os, "replace"), 2)]
+            def __enter__(self):
+                self.f.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self.f.__exit__(*exc)
+
+            def write(self, data):
+                try:
+                    hit("write")
+                except BaseException:
+                    self.f.write(data[: len(data) // 2])
+                    raise
+                return self.f.write(data)
+
+            def flush(self):
+                return self.f.flush()
+
+            def fileno(self):
+                return self.f.fileno()
+
+        real_open, real_fsync, real_replace = open, os.fsync, os.replace
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            if mode != "xb":
+                return real_open(path, mode, *args, **kwargs)
+            hit("open")
+            return Temporary(real_open(path, mode, *args, **kwargs))
+
+        def fake_fsync(fd):
+            hit("fsync")
+            return real_fsync(fd)
+
+        def fake_replace(source, target):
+            hit("replace")
+            return real_replace(source, target)
+
+        with mock.patch.object(builder, "open", fake_open, create=True), \
+                mock.patch.object(os, "fsync", fake_fsync), \
+                mock.patch.object(os, "replace", fake_replace):
+            yield counts
+
+    # Every step that can fail, in the order the publication runs them: the
+    # three temporary files are created, written and flushed (the third copies
+    # a sidecar already there), then the two renames.
+    STEPS = [("open", 1), ("open", 2), ("open", 3),
+             ("write", 1), ("write", 2), ("write", 3),
+             ("fsync", 1), ("fsync", 2), ("fsync", 3),
+             ("replace", 1), ("replace", 2)]
 
     def test_a_failed_step_leaves_the_previous_pair(self):
         self.assertEqual(self.run_builder(self.argv + ["1"])[0], 0)
         before = self.files()
         for error in (OSError("injected"), KeyboardInterrupt()):
-            for function, call in self.STEPS:
-                with self.subTest(step=(function[1], call), error=type(error).__name__):
-                    patch, calls = self.failing(function, call, error)
-                    with patch:
+            for step, call in self.STEPS:
+                with self.subTest(step=(step, call), error=type(error).__name__):
+                    with self.injected(step, call, error) as counts:
                         if isinstance(error, OSError):
                             code, err = self.run_builder(self.argv + ["0"])
                             self.assertEqual(code, 1)
@@ -580,7 +630,7 @@ class PublicationTest(BuilderCase):
                         else:
                             with self.assertRaises(KeyboardInterrupt):
                                 self.run_builder(self.argv + ["0"])
-                    self.assertGreaterEqual(len(calls), call)
+                    self.assertGreaterEqual(counts[step], call)
                     self.assertEqual(self.files(), before)
         self.assertEqual(self.run_builder(self.argv + ["0"])[0], 0)
         self.assertEqual(set(self.files()), set(before), "no temporary file is left")
@@ -589,14 +639,13 @@ class PublicationTest(BuilderCase):
 
     def test_a_failed_step_of_a_first_build_leaves_no_output(self):
         before = self.files()
-        for function, call in self.STEPS:
+        for step, call in self.STEPS:
             if call == 3:
                 continue  # No sidecar to copy.
-            with self.subTest(step=(function[1], call)):
-                patch, calls = self.failing(function, call)
-                with patch:
+            with self.subTest(step=(step, call)):
+                with self.injected(step, call) as counts:
                     self.assertEqual(self.run_builder(self.argv + ["1"])[0], 1)
-                self.assertGreaterEqual(len(calls), call)
+                self.assertGreaterEqual(counts[step], call)
                 self.assertEqual(self.files(), before)
 
     def test_an_interruption_after_the_last_rename_keeps_the_new_pair(self):
@@ -617,32 +666,38 @@ class PublicationTest(BuilderCase):
         self.assertNotEqual(read_bytes(self.out), before["rank.strp"])
         self.assert_published_pair()
 
-    # Runs the builder and ends the process, without any cleanup, right after
-    # its first rename.
+    # Runs the builder in a child process that sends itself SIGKILL right after
+    # its first rename: no handler and no cleanup runs, as after an OOM kill or
+    # a power cut. Sending the signal from the child at that point is
+    # deterministic, unlike a parent that kills it at a random moment.
     KILLED = """
-import os, sys
+import os, signal, sys
 sys.path.insert(0, sys.argv[1])
 import build_expert_ranking as builder
 real = os.replace
 def replace(source, target):
     real(source, target)
-    os._exit(9)
+    os.kill(os.getpid(), signal.SIGKILL)
 os.replace = replace
 builder.main(sys.argv[2:])
 """
 
+    @unittest.skipIf(os.name == "nt", "SIGKILL is POSIX-only")
     def test_a_process_killed_between_the_renames_leaves_a_pair_the_digest_gives_away(self):
         def kill(weight):
             killed = subprocess.run(
                 [sys.executable, "-B", "-c", self.KILLED, TOOLS_DIR, *self.argv, weight])
-            self.assertEqual(killed.returncode, 9)
+            self.assertEqual(killed.returncode, -signal.SIGKILL)
 
+        # A first build: the sidecar is in place, the STRP is not.
         kill("1")
-        self.assertFalse(os.path.exists(self.out), "a first build: a sidecar, no STRP")
+        self.assertFalse(os.path.exists(self.out))
         self.assertTrue(os.path.exists(self.side))
         self.assertEqual(self.run_builder(self.argv + ["1"])[0], 0)
         self.assert_published_pair()
 
+        # A rebuild: the new sidecar is in place with the previous STRP. The
+        # digest does not match that STRP, and another build repairs the pair.
         previous = read_bytes(self.out)
         kill("0")
         self.assertEqual(read_bytes(self.out), previous)

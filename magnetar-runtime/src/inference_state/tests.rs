@@ -580,6 +580,36 @@ fn release_returns_bytes_to_the_budget() {
 }
 
 #[test]
+fn a_withdrawn_import_gives_back_its_bytes_and_its_single_use_envelope_only() {
+    let mut other = envelope();
+    other.authorization.envelope_id = "another-export".into();
+    let other = encode_envelope(&other, &limits()).unwrap();
+    let mut store = InferenceStateStore::new(1 << 20);
+    for (name, bytes) in [("s-1", &encoded()), ("s-2", &other)] {
+        store
+            .import(session(name), bytes, &limits(), &expectation(1000))
+            .unwrap();
+    }
+    let both = store.reserved_bytes();
+
+    store.withdraw(&session("s-1"));
+    assert_eq!(store.reserved_bytes(), both / 2);
+    assert_eq!(store.consumed_envelope_count(), 1);
+    store
+        .import(session("s-3"), &encoded(), &limits(), &expectation(1000))
+        .expect("the withdrawn envelope is usable again");
+    assert_eq!(
+        store.import(session("s-4"), &other, &limits(), &expectation(1000)),
+        Err(InferenceStateError::Replayed)
+    );
+
+    // A session the store does not hold gives nothing back.
+    store.withdraw(&session("s-1"));
+    assert_eq!(store.reserved_bytes(), both);
+    assert_eq!(store.consumed_envelope_count(), 2);
+}
+
+#[test]
 fn local_snapshot_may_be_restored_more_than_once() {
     let mut local = envelope();
     local.authorization.single_use = false;
