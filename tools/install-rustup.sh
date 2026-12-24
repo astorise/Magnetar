@@ -16,7 +16,7 @@ case "$(uname -m)" in
   x86_64) sha256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 ;;
   aarch64) sha256=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125 ;;
   *)
-    echo "no pinned rustup for $(uname -m)" >&2
+    echo "no rustup is pinned for $(uname -sm): install it on the runner, or add its SHA-256 here" >&2
     exit 1
     ;;
 esac

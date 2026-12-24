@@ -23,7 +23,7 @@
 ## 4. Qualification
 
 - [ ] 4.1 Campaigns at 512/4,096/16,384 tokens for Qwen2.5-0.5B/1.5B, Llama 3.2 1B, Mistral 7B: logit error, greedy agreement over 128 tokens, perplexity proxy, VRAM per token, longest admitted context on 12 GB, TPOT, TTFT, per precision against `f32`. Done for `bf16` on Qwen2.5-0.5B and Mistral 7B (run 51401401563, `design.md`); Qwen2.5-1.5B, Llama 3.2 1B and the other precisions remain.
-- [ ] 4.2 Declare thresholds; promote a default per Provider only when every profile passes; record evidence in this design.
+- [ ] 4.2 Declare thresholds; promote a default per Provider only when every profile passes; record evidence in this design. The quality test gates only the precisions a run declares a default (`MAGNETAR_KV_QUALITY_DEFAULTS`), by A3; A4's logit limits are not applied until they are derived again from the campaigns (`design.md`). Stays unticked: no profile has passed.
 - [ ] 4.3 Tensor-parallel and layer-segment runs with quantized KV (Mistral 7B on two GPUs).
 
 ## 5. Documentation
