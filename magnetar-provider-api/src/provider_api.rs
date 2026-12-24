@@ -929,14 +929,18 @@ pub trait ProviderExecutionApi: Send + Sync {
 }
 
 /// Which columns [`ProviderExecutionApi::select_sampling_candidates`]
-/// returns: those of finite score, outside `excluded`, that are in `always`
-/// or whose score is at least `maximum - margin`, `maximum` being the highest
-/// finite score outside `excluded` and `always`.
+/// returns: every column of `always` that is outside `excluded` and has a
+/// finite score, whatever that score is, and every other column outside
+/// `excluded` and of finite score whose score is at least
+/// `maximum - margin`. `maximum` is the highest finite score outside
+/// `excluded` and `always`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SamplingCandidateRequest {
     pub excluded: Vec<std::ops::Range<u64>>,
-    /// Distinct columns in ascending order, returned whatever their score:
-    /// those the host will change (a penalty) before it ranks them.
+    /// Distinct columns in ascending order. Each is returned whatever its
+    /// score, unless it is in `excluded` or its score is not finite (those
+    /// are ineligible on the host too). These are the columns the host will
+    /// change (a penalty) before it ranks them.
     pub always: Vec<u32>,
     pub margin: f32,
     /// The most columns to return besides `always`.
@@ -949,7 +953,10 @@ pub struct SamplingCandidates {
     /// `maximum - margin`, as the Provider computed it: every eligible column
     /// that is not returned scores less.
     pub cut: f32,
-    /// Each column with its score, in ascending column order.
+    /// Each returned column with its score, in ascending column order. The
+    /// columns follow [`SamplingCandidateRequest`]: none is outside
+    /// `excluded` or has a non-finite score, and every `always` column that
+    /// passes that is here.
     pub scores: Vec<(u32, f32)>,
 }
 

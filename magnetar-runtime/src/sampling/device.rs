@@ -31,10 +31,11 @@ pub(crate) enum DeviceSelectionPlan<'a> {
         excluded: Vec<std::ops::Range<u64>>,
         temperature: f32,
     },
-    /// The candidates of `sampling`.
+    /// The candidates of `sampling`, over a row of `columns` values.
     Candidates {
         sampling: &'a SamplingRequest,
         request: SamplingCandidateRequest,
+        columns: u64,
     },
 }
 
@@ -55,8 +56,17 @@ impl DeviceSelectionPlan<'_> {
             } => executor
                 .select_greedy_column(logits, row, excluded, *temperature)
                 .map(DeviceSelection::Column),
-            Self::Candidates { sampling, request } => {
+            Self::Candidates {
+                sampling,
+                request,
+                columns,
+            } => {
                 let returned = executor.select_sampling_candidates(logits, row, request)?;
+                // A Provider's answer that breaks the contract decides nothing:
+                // the host downloads the row instead.
+                if !answer_conforms(&returned, &request.excluded, *columns) {
+                    return None;
+                }
                 candidates_after_cuts(sampling, &returned).map(DeviceSelection::Candidates)
             }
         }
@@ -137,6 +147,28 @@ pub(crate) fn device_selection_plan(
             margin,
             limit: CANDIDATE_LIMIT,
         },
+        columns: columns as u64,
+    })
+}
+
+/// Whether a Provider's `returned` answer is well formed for a row of
+/// `columns` values with the `excluded` columns ruled out: columns strictly
+/// ascending (so distinct), each below `columns`, none excluded, and each
+/// score finite. Anything else is declined, as every other unusable answer.
+fn answer_conforms(
+    returned: &SamplingCandidates,
+    excluded: &[std::ops::Range<u64>],
+    columns: u64,
+) -> bool {
+    let mut previous: Option<u64> = None;
+    returned.scores.iter().all(|&(column, score)| {
+        let column = u64::from(column);
+        let ascending = previous.is_none_or(|before| column > before);
+        previous = Some(column);
+        ascending
+            && column < columns
+            && score.is_finite()
+            && !excluded.iter().any(|range| range.contains(&column))
     })
 }
 

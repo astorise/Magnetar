@@ -1021,6 +1021,7 @@ fn penalties_apply_in_the_order_repetition_frequency_presence() {
 // ---------------------------------------------------------------------------
 
 use super::device::candidates_after_cuts;
+use crate::TensorResourceId;
 use magnetar_provider_api::provider_api::{SamplingCandidateRequest, SamplingCandidates};
 
 /// What `ProviderExecutionApi::select_sampling_candidates` specifies, over
@@ -1066,6 +1067,7 @@ fn device_outcome(request: &SamplingRequest) -> Option<Result<SamplingResult, Sa
     let DeviceSelectionPlan::Candidates {
         sampling,
         request: asked,
+        ..
     } = plan
     else {
         return None;
@@ -1212,4 +1214,158 @@ fn a_rule_over_the_whole_row_is_not_offered_to_the_device() {
             "change {index}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// A Provider's answer that breaks the candidate contract decides nothing: the
+// step falls back to the host (`answer_conforms`, the first use of the answer).
+// ---------------------------------------------------------------------------
+
+/// A Provider whose only working method answers `select_sampling_candidates`
+/// with a fixed answer.
+struct FixedCandidates(Option<SamplingCandidates>);
+
+impl magnetar_provider_api::ProviderExecutionApi for FixedCandidates {
+    fn submit(
+        &self,
+        _request: magnetar_provider_api::ProviderExecutionRequest,
+    ) -> Result<
+        magnetar_provider_api::ProviderExecutionHandle,
+        magnetar_core::provider_status::ProviderExecutionError,
+    > {
+        unreachable!("the sampler submits nothing")
+    }
+    fn status(
+        &self,
+        _handle: &magnetar_provider_api::ProviderExecutionHandle,
+    ) -> Result<
+        magnetar_provider_api::ProviderExecutionStatus,
+        magnetar_core::provider_status::ProviderExecutionError,
+    > {
+        unreachable!("the sampler submits nothing")
+    }
+    fn cancel(
+        &self,
+        _handle: &magnetar_provider_api::ProviderExecutionHandle,
+    ) -> Result<
+        magnetar_provider_api::ProviderCancellationOutcome,
+        magnetar_core::provider_status::ProviderExecutionError,
+    > {
+        unreachable!("the sampler submits nothing")
+    }
+    fn complete(
+        &self,
+        _handle: &magnetar_provider_api::ProviderExecutionHandle,
+    ) -> Result<
+        magnetar_provider_api::ProviderExecutionResult,
+        magnetar_core::provider_status::ProviderExecutionError,
+    > {
+        unreachable!("the sampler submits nothing")
+    }
+    fn release(
+        &self,
+        _handle: magnetar_provider_api::ProviderExecutionHandle,
+    ) -> Result<(), magnetar_core::provider_status::ProviderExecutionError> {
+        unreachable!("the sampler submits nothing")
+    }
+    fn select_sampling_candidates(
+        &self,
+        _logits: &TensorResourceId,
+        _row: u64,
+        _request: &SamplingCandidateRequest,
+    ) -> Option<SamplingCandidates> {
+        self.0.clone()
+    }
+}
+
+/// A drawn step over 16 columns whose best column, 5, is banned.
+fn guarded_request() -> (SamplingRequest, Vec<f32>) {
+    let mut request = SamplingRequest::host_scores(
+        SamplingRequestId::new("guarded").unwrap(),
+        Vec::new(),
+        fast_path_tokenizer(16),
+    );
+    request.parameters.temperature = 0.8;
+    request.parameters.top_p = Some(0.9);
+    request.banned_token_ids = vec![5];
+    let mut scores: Vec<f32> = (0..16).map(|column| column as f32 * 3.0).collect();
+    scores[5] = 100.0;
+    request.logits = Some(LogitsReference::HostScores(scores.clone()));
+    (request, scores)
+}
+
+/// The answer the Provider gives for `request`, as the contract specifies it.
+fn honest_answer(request: &SamplingRequest, scores: &[f32]) -> SamplingCandidates {
+    let plan = device_selection_plan(request, scores.len()).expect("a candidate plan");
+    let DeviceSelectionPlan::Candidates { request: asked, .. } = plan else {
+        panic!("a drawn step with top-p is offered candidates");
+    };
+    provider_candidates(scores, &asked).expect("an honest answer")
+}
+
+/// Runs the plan of `request` against a Provider that answers `answer`.
+fn selection_with(
+    answer: Option<SamplingCandidates>,
+    request: &SamplingRequest,
+) -> Option<DeviceSelection> {
+    let plan = device_selection_plan(request, 16).expect("a candidate plan");
+    plan.select(
+        &FixedCandidates(answer),
+        &TensorResourceId::new("guarded-logits"),
+        0,
+    )
+}
+
+#[test]
+fn an_honest_candidate_answer_is_accepted() {
+    let (request, scores) = guarded_request();
+    let answer = honest_answer(&request, &scores);
+    assert!(
+        selection_with(Some(answer), &request).is_some(),
+        "a conforming answer settles the step"
+    );
+}
+
+#[test]
+fn a_candidate_answer_naming_an_excluded_column_falls_back() {
+    let (request, scores) = guarded_request();
+    let mut answer = honest_answer(&request, &scores);
+    // Column 5 is banned, so the Provider must not return it.
+    answer.scores.push((5, 100.0));
+    answer.scores.sort_by_key(|&(column, _)| column);
+    assert_eq!(selection_with(Some(answer), &request), None);
+}
+
+#[test]
+fn a_candidate_answer_out_of_ascending_order_falls_back() {
+    let (request, scores) = guarded_request();
+    let mut answer = honest_answer(&request, &scores);
+    answer.scores.reverse();
+    assert_eq!(selection_with(Some(answer), &request), None);
+}
+
+#[test]
+fn a_candidate_answer_repeating_a_column_falls_back() {
+    let (request, scores) = guarded_request();
+    let mut answer = honest_answer(&request, &scores);
+    let last = *answer.scores.last().expect("a returned column");
+    answer.scores.push(last);
+    assert_eq!(selection_with(Some(answer), &request), None);
+}
+
+#[test]
+fn a_candidate_answer_past_the_row_falls_back() {
+    let (request, scores) = guarded_request();
+    let mut answer = honest_answer(&request, &scores);
+    answer.scores.push((16, 100.0));
+    assert_eq!(selection_with(Some(answer), &request), None);
+}
+
+#[test]
+fn a_candidate_answer_with_a_nan_score_falls_back() {
+    let (request, scores) = guarded_request();
+    let mut answer = honest_answer(&request, &scores);
+    let (_, score) = answer.scores.last_mut().expect("a returned column");
+    *score = f32::NAN;
+    assert_eq!(selection_with(Some(answer), &request), None);
 }

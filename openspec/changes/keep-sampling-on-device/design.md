@@ -80,6 +80,8 @@ So the token, its rank, its probability and the random state are the same bits e
 
 This needs no WIT change. The hook joins `magnetar-provider-api`, whose default answers `None`: an older Provider keeps the path it had. No Component sees it. It differs from the wiring item that foresaw a call returning the token and its stop kind. Keeping the draw on the host leaves one implementation of the random stream, for a transfer of about 4 KB (more when over 512 candidates are close) in place of 8 bytes.
 
+Worst case: `always` is not bounded by `CANDIDATE_LIMIT` (16,384). The limit counts only the columns returned besides `always`, so a long penalized history can make the answer approach the full row: each column costs 8 bytes downloaded (a column and its score) against 4 bytes for the row, so the download can reach about twice the row's size. No code change: the bound is stated here, and the path is still correct, only slower.
+
 It is on by default, since it changes no result. `MAGNETAR_DEVICE_SELECTION=0`, or `ProductionLoadedModel::set_device_selection(false)`, downloads every row again, greedy steps included.
 
 24,000 random requests compare it with the sampler over the whole row: 3,377 drawn, 229 greedy and 3,101 penalized results settled from candidates, none different. A replayed decode does the same on the Qwen fixture.
