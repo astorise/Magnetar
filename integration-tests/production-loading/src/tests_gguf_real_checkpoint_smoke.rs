@@ -752,6 +752,45 @@ fn real_public_mistral_7b_q3_k_m_gguf_checkpoint_generates_on_native_cpu() {
     });
 }
 
+/// `Qwen/Qwen2.5-1.5B-Instruct-GGUF`'s pinned revision.
+const QWEN_1_5B_REVISION: &str = "91cad51170dc346986eccefdc2dd33a9da36ead9";
+/// `qwen2.5-1.5b-instruct-q5_k_m.gguf`'s sha256 (1,285,494,304 bytes) at that
+/// revision, as Hugging Face declares it: mostly `Q5_K` matrices, some `Q6_K`.
+/// The 0.5B export would not do: its rows are not whole `Q5_K` blocks.
+const QWEN_1_5B_Q5_K_M_SHA256: &str =
+    "sha256:b46661073c18e5b56a41fa320975f866a00def1ff08feef4718e013258896f8c";
+
+/// The real `Qwen2.5-1.5B-Instruct` `Q5_K_M` export on CUDA.
+#[test]
+#[ignore = "downloads/holds a 1.3GB real quantized checkpoint and needs a CUDA Device"]
+fn real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_cuda() {
+    generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
+        label: "cuda qwen2.5-1.5b q5_k_m gguf",
+        dir_env: "MAGNETAR_QWEN_1_5B_GGUF_Q5_K_M_REAL_CHECKPOINT_DIR",
+        repository: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        revision: QWEN_1_5B_REVISION,
+        file: "qwen2.5-1.5b-instruct-q5_k_m.gguf",
+        sha256: QWEN_1_5B_Q5_K_M_SHA256,
+        prompt: DEFAULT_PROMPT,
+    });
+}
+
+/// The real `Qwen2.5-1.5B-Instruct` `Q5_K_M` export on the optimized CPU
+/// Provider.
+#[test]
+#[ignore = "downloads/holds a 1.3GB real quantized checkpoint"]
+fn real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_native_cpu() {
+    generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
+        label: "cpu-native qwen2.5-1.5b q5_k_m gguf",
+        dir_env: "MAGNETAR_QWEN_1_5B_GGUF_Q5_K_M_REAL_CHECKPOINT_DIR",
+        repository: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        revision: QWEN_1_5B_REVISION,
+        file: "qwen2.5-1.5b-instruct-q5_k_m.gguf",
+        sha256: QWEN_1_5B_Q5_K_M_SHA256,
+        prompt: DEFAULT_PROMPT,
+    });
+}
+
 /// `Mistral-7B-Instruct-v0.3-Q2_K.gguf`'s sha256 (2,722,877,664 bytes) at
 /// [`MISTRAL_7B_Q8_0_REVISION`], as Hugging Face declares it: mostly `Q2_K`
 /// matrices, with `Q3_K`, `Q4_K` and `Q6_K` for some (llama.cpp's `Q2_K`

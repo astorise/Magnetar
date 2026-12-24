@@ -688,6 +688,13 @@ jobs:
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/qualification-reports/q8_0-gguf"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_q8_0_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/qualification-reports/q8_0-gguf/packed.log"
+          # execute-direct-quantized-weights 2.1: the record of each weight's
+          # form names no matrix staged as f32.
+          grep -h 'weights: ' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/packed.log"
+          if grep -q 'dequantized from' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/packed.log"; then
+            echo "::error::Q8_0 GGUF (Qwen2.5-0.5B): a quantized matrix was dequantized at load"
+            exit 1
+          fi
       - name: Q8_0 GGUF on CUDA with packed weights declined (disable control)
         # MAGNETAR_CUDA_PACKED_WEIGHTS=0: Model Loading dequantizes the same
         # weights to f32 at load, as before direct quantized execution. Runs
@@ -904,6 +911,64 @@ jobs:
           uncaptured="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/two-gpus-tensor-uncaptured.log")"
           grep -h 'GPU(s)' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/two-gpus-tensor-uncaptured.log" || true
           test "$single" = "$uncaptured"
+      - name: Download the pinned real Qwen2.5-1.5B-Instruct Q5_K_M GGUF checkpoint
+        # 1.3 GB, pinned by its sha256, which the test verifies: mostly Q5_K
+        # matrices, some Q6_K.
+        if: ${{ !cancelled() && env.SUITE_GGUF == 'true' }}
+        env:
+          REVISION: 91cad51170dc346986eccefdc2dd33a9da36ead9
+        shell: bash
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/qwen2.5-1.5b-instruct-q5_k_m-gguf-$REVISION"
+          mkdir -p "$dir"
+          curl -fsSL "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/$REVISION/qwen2.5-1.5b-instruct-q5_k_m.gguf" -o "$dir/model.gguf"
+          echo "MAGNETAR_QWEN_1_5B_GGUF_Q5_K_M_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Qwen2.5-1.5B-Instruct Q5_K_M GGUF on CUDA with packed weights
+        # Every k-quant matrix read packed; it must still answer "Paris".
+        if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_QWEN_1_5B_GGUF_Q5_K_M_REAL_CHECKPOINT_DIR != '' }}
+        timeout-minutes: 20
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+        shell: bash
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/qualification-reports/qwen2.5-1.5b-q5_k_m-gguf"
+          mkdir -p "$dir"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/packed.log"
+          grep -h 'GPU(s)\|generated text' "$dir/packed.log" || true
+          # execute-direct-quantized-weights 2.1: the record of each weight's
+          # form names no matrix staged as f32.
+          grep -h 'weights: ' "$dir/packed.log"
+          if grep -q 'dequantized from' "$dir/packed.log"; then
+            echo "::error::Q5_K_M GGUF (Qwen2.5-1.5B): a quantized matrix was dequantized at load"
+            exit 1
+          fi
+          grep -Eq 'generated text " ?Paris' "$dir/packed.log" || {
+            echo "::error::Q5_K_M GGUF (Qwen2.5-1.5B): the greedy continuation of 'The capital of France is' does not start with 'Paris'"
+            exit 1
+          }
+      - name: Qwen2.5-1.5B-Instruct Q5_K_M GGUF on the optimized CPU Provider
+        # Must answer "Paris"; token ids that differ from the CUDA run are a
+        # warning.
+        if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_QWEN_1_5B_GGUF_Q5_K_M_REAL_CHECKPOINT_DIR != '' }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/qualification-reports/qwen2.5-1.5b-q5_k_m-gguf"
+          mkdir -p "$dir"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_native_cpu -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/cpu-native.log"
+          grep -h 'TPOT\|weights: ' "$dir/cpu-native.log" || true
+          grep -Eq 'generated text " ?Paris' "$dir/cpu-native.log" || {
+            echo "::error::Q5_K_M GGUF (Qwen2.5-1.5B) on the optimized CPU Provider: the continuation does not start with 'Paris'"
+            exit 1
+          }
+          cuda="$(grep -m1 'generated token ids' "$dir/packed.log" | sed 's/^.*generated token ids//' || true)"
+          cpu="$(grep -m1 'generated token ids' "$dir/cpu-native.log" | sed 's/^.*generated token ids//')"
+          if [ "$cuda" != "$cpu" ]; then
+            echo "::warning::Q5_K_M GGUF (Qwen2.5-1.5B): token ids differ between the optimized CPU Provider and CUDA"
+          fi
       - name: Download the pinned real Mistral-7B-Instruct-v0.3 Q8_0 GGUF checkpoint
         if: ${{ !cancelled() && (env.SUITE_GGUF == 'true' || env.SUITE_MULTI_GPU == 'true') }}
         # 7.7 GB (Apache-2.0), pinned by its sha256, which the test verifies:
