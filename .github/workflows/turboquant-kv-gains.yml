@@ -20,14 +20,15 @@ name: TurboQuant KV gains
 # mistral-7b-q4_k_m; contexts and precisions are not read.
 #
 # With `quality`, `kv_precision_quality_on_cuda` runs in its own step after
-# the gains, on the same checkpoints: the precisions on different texts of this
-# repository - f32's 128 greedy tokens, the perplexity's change, the logits'
-# differences, and what A3 of docs/owner-decisions.md would allow each
-# precision (`quantize-kv-history`, task 4.1). It MEASURES every precision and
-# GATES only the precisions listed in `quality_defaults`: each must be A3's
-# default, or the step fails. The others are printed, not gated. A4's logit
-# limits are not applied (see the test's module doc). Each report records the
-# commit it was measured at.
+# the gains, on the same checkpoints: the precisions on the pinned quality
+# corpus - f32's 128 greedy tokens, the perplexity's change, the logits'
+# differences, and what A3 of docs/owner-decisions.md allows each precision
+# (`quantize-kv-history`, task 4.1; `qualify-real-checkpoint-performance`,
+# A08), with the comparisons as JSON. It MEASURES every precision and GATES
+# only the precisions listed in `quality_defaults`: each must be A3's default,
+# or the step fails. The others are printed, not gated. A4's logit limits are
+# not applied (see the test's module doc). Each report records the commit it
+# was measured at.
 on:
   workflow_dispatch:
     inputs:
@@ -60,7 +61,7 @@ on:
         default: false
       quality:
         description: >-
-          Also measure the precisions' quality on texts of this repository:
+          Also measure the precisions' quality on the pinned quality corpus:
           comma-separated TOKENSxTEXTS, such as 600x48,4096x8. Empty for the
           gains alone; not read with early_refusal. Mistral 7B takes 25 minutes
           a precision for 600x48,4096x8,16384x2, of the quality step's 180.
@@ -230,6 +231,7 @@ jobs:
             fi
             MAGNETAR_KV_GAINS_CHECKPOINT_DIR="$dir" \
             MAGNETAR_KV_GAINS_LABEL="$label" \
+            MAGNETAR_KV_GAINS_REVISION="$repository@$revision" \
             MAGNETAR_KV_GAINS_REPORT="$reports/$label-quality.md" \
               cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml kv_precision_quality_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-quality.log" || { echo "::error::$label: the quality test failed"; status=1; }
             rm -rf "$dir"

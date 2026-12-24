@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Real-checkpoint inference performance qualification tooling for openspec/changes/qualify-real-checkpoint-performance (A01/A03/A04): run manifests, raw samples, campaign statistics and hardware capability evidence."
+description = "Real-checkpoint inference performance qualification tooling for openspec/changes/qualify-real-checkpoint-performance (A01-A04/A08): run manifests, raw samples, campaign statistics, hardware capability evidence, logit references and downstream quality."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
