@@ -2208,11 +2208,55 @@ impl CompactStore {
     }
 }
 
+/// What the Reference CPU holds under one resource id.
+#[derive(Clone, Debug)]
+enum StoredTensor {
+    Host(HostTensor),
+    /// A KV store created in a precision other than `f32`, kept as its codec
+    /// bytes: the Provider's real allocation, which its
+    /// `kv_store_stored_bytes` report counts exactly.
+    Compact(CompactStore),
+}
+
+impl StoredTensor {
+    fn compact(&self) -> Option<&CompactStore> {
+        match self {
+            Self::Host(_) => None,
+            Self::Compact(store) => Some(store),
+        }
+    }
+
+    /// The bytes of the buffers held.
+    fn byte_len(&self) -> u64 {
+        match self {
+            Self::Host(tensor) => tensor.data.len() as u64 * std::mem::size_of::<f32>() as u64,
+            Self::Compact(store) => store.byte_len(),
+        }
+    }
+
+    fn shape(&self) -> Vec<u64> {
+        match self {
+            Self::Host(tensor) => tensor.shape.clone(),
+            Self::Compact(store) => store.shape().to_vec(),
+        }
+    }
+
+    /// The f32 values: a compact store goes through its codecs.
+    fn read_back(&self) -> Option<HostTensor> {
+        match self {
+            Self::Host(tensor) => Some(tensor.clone()),
+            Self::Compact(store) => store.read_back(),
+        }
+    }
+}
+
 /// Reference CPU's execution boundary. Holds Provider-owned, opaque tensor
 /// storage keyed by [`TensorResourceId`]; the Runtime only ever references
 /// resources by identity.
 pub struct ReferenceCpuExecutor {
-    storage: Mutex<BTreeMap<TensorResourceId, HostTensor>>,
+    /// One map for f32 tensors and compact KV stores, so that a write of one
+    /// kind replaces the other in a single step.
+    storage: Mutex<BTreeMap<TensorResourceId, StoredTensor>>,
     observations: Mutex<Vec<KernelObservation>>,
     submitted: Mutex<BTreeMap<ProviderExecutionId, ProviderExecutionRequest>>,
     /// Results of Kernel invocations submitted through
@@ -2228,14 +2272,6 @@ pub struct ReferenceCpuExecutor {
     /// plain [`Self::write_tensor`] are never tracked here -- that path
     /// remains genuinely unadmitted, unchanged.
     resource_allocations: Mutex<BTreeMap<TensorResourceId, MemoryAllocationId>>,
-    /// The KV stores created in a precision other than `f32`, persisted as
-    /// their codec bytes ([`CompactStore`]) -- the Provider's real allocation,
-    /// which its `kv_store_stored_bytes` report counts exactly
-    /// (`quantize-kv-history` task 1.5). An id is either here or in
-    /// `storage`, never both: a whole-tensor write replaces a compact store
-    /// with an f32 tensor, and `write_zeroed_kv_store_with_exact_head`
-    /// replaces an f32 tensor with a compact store.
-    compact_stores: Mutex<BTreeMap<TensorResourceId, CompactStore>>,
     next_execution_ordinal: AtomicU64,
 }
 
@@ -2247,7 +2283,6 @@ impl Default for ReferenceCpuExecutor {
             submitted: Mutex::new(BTreeMap::new()),
             kernel_executions: Mutex::new(BTreeMap::new()),
             resource_allocations: Mutex::new(BTreeMap::new()),
-            compact_stores: Mutex::new(BTreeMap::new()),
             next_execution_ordinal: AtomicU64::new(0),
         }
     }
@@ -2259,24 +2294,15 @@ impl ReferenceCpuExecutor {
     }
 
     pub fn write_tensor(&self, id: TensorResourceId, tensor: HostTensor) {
-        // A tensor written whole is f32, whatever the id held before: it
-        // replaces a compact store, keeping the invariant that an id is in
-        // `compact_stores` or `storage`, never both (review F4: leaving the
-        // compact entry would hide this write from `read_tensor`).
-        self.compact_stores.lock().unwrap().remove(&id);
-        self.storage.lock().unwrap().insert(id, tensor);
+        // A tensor written whole is f32, whatever the id held before.
+        self.storage
+            .lock()
+            .unwrap()
+            .insert(id, StoredTensor::Host(tensor));
     }
 
     pub fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
-        // A compact store reads back through its codecs: the dequantized
-        // values, bit-identical to the f32 mirror it replaces.
-        {
-            let stores = self.compact_stores.lock().unwrap();
-            if let Some(store) = stores.get(id) {
-                return store.read_back();
-            }
-        }
-        self.storage.lock().unwrap().get(id).cloned()
+        self.storage.lock().unwrap().get(id)?.read_back()
     }
 
     #[cfg(test)]
@@ -2291,30 +2317,14 @@ impl ReferenceCpuExecutor {
     /// How many tensors this executor's opaque storage currently holds,
     /// compact KV stores included (review F9: they are held resources too).
     pub(crate) fn stored_tensor_count(&self) -> usize {
-        self.storage.lock().unwrap().len() + self.compact_stores.lock().unwrap().len()
+        self.storage.lock().unwrap().len()
     }
 
     #[cfg(test)]
-    /// Test-only: holds `tensor` as the f32 mirror of `id` WITHOUT removing a
-    /// compact store under the same id, so a test can build the duplicate
-    /// ownership that `actual_allocation_bytes` must sum. No production path
-    /// does this: the invariant is "an id is in `compact_stores` or
-    /// `storage`, never both".
-    pub(crate) fn persist_mirror_beside_compact_for_test(
-        &self,
-        id: TensorResourceId,
-        tensor: HostTensor,
-    ) {
-        self.storage.lock().unwrap().insert(id, tensor);
-    }
-
-    #[cfg(test)]
-    /// The bytes this executor actually persists for `id`, summed over both
-    /// maps that can hold it -- a compact store's buffers and an f32 tensor's
-    /// data -- measured from the real persisted buffers, never from the
-    /// layout formula. Both are summed rather than early-returning on a
-    /// compact hit, so duplicate ownership of one id cannot be hidden by the
-    /// measurement; `None` only when neither holds `id`.
+    /// The bytes this executor actually persists for `id` -- a compact store's
+    /// buffers or an f32 tensor's data -- measured from the real persisted
+    /// buffers, never from the layout formula. `None` when it does not hold
+    /// `id`.
     ///
     /// Honest scope of this measurement (`quantize-kv-history` task 1.5): it
     /// detects f32-mirror or residue divergence from the Provider's report,
@@ -2324,30 +2334,15 @@ impl ReferenceCpuExecutor {
     /// provider-api tests `stored_bytes_are_the_bytes_the_codec_writes` and
     /// `stored_sizes_are_the_bytes_the_codec_packs` do.
     pub(crate) fn actual_allocation_bytes(&self, id: &TensorResourceId) -> Option<u64> {
-        let compact = self
-            .compact_stores
+        self.storage
             .lock()
             .unwrap()
             .get(id)
-            .map(CompactStore::byte_len);
-        let mirror = self
-            .storage
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|tensor| tensor.data.len() as u64 * std::mem::size_of::<f32>() as u64);
-        if compact.is_none() && mirror.is_none() {
-            return None;
-        }
-        Some(compact.unwrap_or(0) + mirror.unwrap_or(0))
+            .map(StoredTensor::byte_len)
     }
 
     pub fn release_tensor(&self, id: &TensorResourceId) -> bool {
-        // Review F1: a removed compact store counts as "actually present and
-        // removed", not only an f32 tensor.
-        let compact = self.compact_stores.lock().unwrap().remove(id).is_some();
-        let mirror = self.storage.lock().unwrap().remove(id).is_some();
-        compact || mirror
+        self.storage.lock().unwrap().remove(id).is_some()
     }
 
     /// See [`ProviderExecutionApi::write_zeroed_kv_store`]: a store of zeros
@@ -2404,25 +2399,19 @@ impl ReferenceCpuExecutor {
         else {
             return false;
         };
-        // The compact store replaces whatever the id held: no f32 mirror is
-        // kept beside it (that mirror was the unreported allocation task 1.5
-        // removes).
-        self.storage.lock().unwrap().remove(id);
-        self.compact_stores
+        self.storage
             .lock()
             .unwrap()
-            .insert(id.clone(), store);
+            .insert(id.clone(), StoredTensor::Compact(store));
         true
     }
 
     /// The precision a KV store was created in, with its head width, when
     /// it is not f32.
     pub fn kv_store_precision(&self, id: &TensorResourceId) -> Option<(KvStorePrecision, u64)> {
-        self.compact_stores
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|store| (store.precision(), store.head_dimension()))
+        let storage = self.storage.lock().unwrap();
+        let store = storage.get(id)?.compact()?;
+        Some((store.precision(), store.head_dimension()))
     }
 
     /// See [`ProviderExecutionApi::release_admitted_tensor`]: releases the
@@ -2437,11 +2426,7 @@ impl ReferenceCpuExecutor {
         if let Some(allocation) = self.resource_allocations.lock().unwrap().remove(id) {
             let _ = memory.release(allocation);
         }
-        // Review F1: a removed compact store counts as "actually present and
-        // removed", not only an f32 tensor.
-        let compact = self.compact_stores.lock().unwrap().remove(id).is_some();
-        let mirror = self.storage.lock().unwrap().remove(id).is_some();
-        compact || mirror
+        self.release_tensor(id)
     }
 
     /// See [`ProviderExecutionApi::write_tensor_admitted`]: admits `tensor`
@@ -2483,17 +2468,11 @@ impl ReferenceCpuExecutor {
 
     /// See [`ProviderExecutionApi::resident_shape`].
     pub fn resident_shape(&self, id: &TensorResourceId) -> Option<Vec<u64>> {
-        {
-            let stores = self.compact_stores.lock().unwrap();
-            if let Some(store) = stores.get(id) {
-                return Some(store.shape().to_vec());
-            }
-        }
         self.storage
             .lock()
             .unwrap()
             .get(id)
-            .map(|tensor| tensor.shape.clone())
+            .map(StoredTensor::shape)
     }
 
     /// See [`ProviderExecutionApi::copy_tensor_admitted`]: a copy under the
@@ -2512,27 +2491,21 @@ impl ReferenceCpuExecutor {
         class: MemoryAllocationClass,
         owner: MemoryAllocationOwner,
     ) -> Result<MemoryAllocationId, TensorValueAdmissionError> {
-        // Read the source once (review F9): a compact store's bytes, or the
-        // f32 tensor every other resource holds.
-        let compact = self.compact_stores.lock().unwrap().get(from).cloned();
-        let mirror = if compact.is_none() {
-            Some(self.read_tensor(from).ok_or_else(|| {
+        let copy = self
+            .storage
+            .lock()
+            .unwrap()
+            .get(from)
+            .cloned()
+            .ok_or_else(|| {
                 TensorValueAdmissionError::Memory(MemoryError::AllocationDenied {
                     reason: format!("copy_tensor_admitted: source resource '{from}' not found"),
                 })
-            })?)
-        } else {
-            None
-        };
-        let byte_size = match (&compact, &mirror) {
-            (Some(store), None) => store.byte_len(),
-            (None, Some(tensor)) => tensor.data.len() as u64 * std::mem::size_of::<f32>() as u64,
-            _ => unreachable!("exactly one of compact and mirror is Some"),
-        };
+            })?;
         let allocation = memory
             .allocate(MemoryAllocationRequest::new(
                 class,
-                byte_size,
+                copy.byte_len(),
                 MemoryPlacement::ProviderOwnedOpaque(ProviderBinding::new(
                     REFERENCE_CPU_PROVIDER_NAME,
                 )),
@@ -2547,17 +2520,7 @@ impl ReferenceCpuExecutor {
         if let Some(previous) = previous {
             let _ = memory.release(previous);
         }
-        match (compact, mirror) {
-            (Some(store), None) => {
-                self.storage.lock().unwrap().remove(&to);
-                self.compact_stores.lock().unwrap().insert(to, store);
-            }
-            (None, Some(tensor)) => {
-                self.compact_stores.lock().unwrap().remove(&to);
-                self.storage.lock().unwrap().insert(to, tensor);
-            }
-            _ => unreachable!("exactly one of compact and mirror is Some"),
-        }
+        self.storage.lock().unwrap().insert(to, copy);
         Ok(allocation.id)
     }
 
@@ -4232,7 +4195,7 @@ impl ReferenceCpuExecutor {
                         .outputs
                         .first()
                         .is_some_and(|output| output.resource.id == *id)
-                        && self.compact_stores.lock().unwrap().contains_key(id)
+                        && self.kv_store_precision(id).is_some()
                 });
                 if let Some(store_id) = compact {
                     let rows = self.input_tensor(invocation, 1)?;
@@ -4240,10 +4203,10 @@ impl ReferenceCpuExecutor {
                         .ok_or_else(|| KernelError::KernelAttributeUnsupported {
                             attribute: "row_offset".into(),
                         })?;
-                    let mut stores = self.compact_stores.lock().unwrap();
-                    if let Some(store) = stores.get_mut(&store_id) {
+                    let mut storage = self.storage.lock().unwrap();
+                    if let Some(StoredTensor::Compact(store)) = storage.get_mut(&store_id) {
                         store.write_rows(&rows, row_offset)?;
-                        drop(stores);
+                        drop(storage);
                         let output = invocation.outputs.first().ok_or_else(|| {
                             KernelError::KernelExecutionFailed {
                                 reason: "missing output at index 0".into(),
@@ -4269,8 +4232,8 @@ impl ReferenceCpuExecutor {
                 // so they take the values an in-place write would store, and
                 // the input keeps its own.
                 let compact = invocation.inputs.first().and_then(|input| {
-                    let stores = self.compact_stores.lock().unwrap();
-                    stores.get(&input.resource.id).cloned()
+                    let storage = self.storage.lock().unwrap();
+                    storage.get(&input.resource.id)?.compact().cloned()
                 });
                 match compact {
                     Some(mut copy) => {
