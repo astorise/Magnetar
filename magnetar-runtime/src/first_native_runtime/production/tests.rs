@@ -303,15 +303,19 @@ fn weights_a_loader_dequantized_load_only_when_allowed() {
         dequantized.push((tensor.name.clone(), format, bytes));
     }
     assert_eq!(dequantized.len(), 3);
+    let load_fixture =
+        |fixture: &E2eFixture, source: &dyn crate::ProductionArtifactPayloadSource, options| {
+            ProductionLoadedModel::load_with_options(
+                fixture.clone(),
+                source,
+                ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+                Arc::new(ReferenceCpuProvider::new()),
+                None,
+                options,
+            )
+        };
     let load = |source: &dyn crate::ProductionArtifactPayloadSource, options| {
-        ProductionLoadedModel::load_with_options(
-            fixture.clone(),
-            source,
-            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
-            Arc::new(ReferenceCpuProvider::new()),
-            None,
-            options,
-        )
+        load_fixture(&fixture, source, options)
     };
 
     let Err(InferenceApiError::ModelLoadingFailed { reason }) =
@@ -324,13 +328,39 @@ fn weights_a_loader_dequantized_load_only_when_allowed() {
     for expected in [
         "2 weights",
         dequantized[0].0.as_str(),
-        "awq and gptq",
+        "(awq, gptq)",
         mebibytes.as_str(),
         "allow_dequantized_weights",
     ] {
         assert!(reason.contains(expected), "no '{expected}' in: {reason}");
     }
     assert!(!reason.contains("q8_0"), "{reason}");
+
+    // A weight a loader cut out of a GGUF block tensor needs no option.
+    let mut gguf_only = fixture.clone();
+    for tensor in &mut gguf_only.manifest.tensors {
+        let format = tensor.quantization.as_ref().map(|q| q.format);
+        if format != Some(ModelQuantizationFormat::GgufQ8) {
+            tensor.quantization = None;
+        }
+    }
+    let model = load_fixture(
+        &gguf_only,
+        &payload_source,
+        ProductionLoadOptions::default(),
+    )
+    .expect("a GGUF file's cut weight is not refused");
+    let forms: Vec<_> = model
+        .weight_storage()
+        .expect("the instance is loaded")
+        .dequantized()
+        .map(|(name, storage)| (name.to_string(), storage.form))
+        .collect();
+    let (name, format, _) = dequantized[2].clone();
+    assert_eq!(
+        forms,
+        [(name, WeightStorageForm::DequantizedAtIngestion(format))]
+    );
 
     let model = load(
         &payload_source,

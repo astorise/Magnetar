@@ -222,10 +222,8 @@ fn an_awq_checkpoint_loads_only_when_dequantized_weights_are_allowed() {
         "{reason}"
     );
 
-    let allowed = ProductionLoadOptions {
-        allow_dequantized_weights: true,
-        ..Default::default()
-    };
+    let mut allowed = ProductionLoadOptions::default();
+    allowed.allow_dequantized_weights = true;
     let mut quantized = load(&awq, allowed).expect("the caller allows dequantized weights");
     let forms: Vec<_> = quantized
         .weight_storage()

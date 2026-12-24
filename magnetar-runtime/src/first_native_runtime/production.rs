@@ -1478,7 +1478,9 @@ pub(super) fn finish_production_generation(
 
 /// Opt-in settings for [`ProductionLoadedModel::load_with_options`]. The
 /// default is the behaviour of [`ProductionLoadedModel::load_with_component`].
+/// More settings may be added: start from the default and set the fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub struct ProductionLoadOptions {
     /// Enables warmup tracking before the instance is created

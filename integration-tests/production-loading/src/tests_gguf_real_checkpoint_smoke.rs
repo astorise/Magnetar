@@ -34,8 +34,11 @@ use magnetar_runtime::production_model_ingestion::{
     ProductionIngestionResult, ProductionModelArtifactIngestor, ProductionModelSource,
 };
 use magnetar_runtime::tokenizer::Tokenizer;
-use magnetar_runtime::weight_storage::WeightStorageReport;
 use magnetar_runtime::{ModelArtifactSource, production_model_fixture};
+use magnetar_runtime::{
+    packed_weight::PackedWeightFormat,
+    weight_storage::{WeightStorageForm, WeightStorageReport},
+};
 use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
 /// `Qwen/Qwen2.5-0.5B-Instruct-GGUF`'s exact pinned commit on Hugging
@@ -360,15 +363,46 @@ const GEMMA4_12B_PROMPT: &str = "<|turn>user\nWhat is the capital of France?<tur
 /// runs. Skips without a CUDA Device unless `MAGNETAR_REQUIRE_CUDA=1`. The
 /// file is never read whole: ingestion streams its digest, checked against
 /// the pinned one before anything is trusted.
-fn generate_q8_0_gguf_on_cuda(checkpoint: &CudaQ8Checkpoint) {
-    if let Some((cuda, device_count)) = cuda_provider() {
-        generate_gguf_with(
-            checkpoint,
-            cuda,
-            device_count,
-            &format!("{device_count} GPU(s)"),
+fn generate_q8_0_gguf_on_cuda(checkpoint: &CudaQ8Checkpoint) -> Option<WeightStorageReport> {
+    let (cuda, device_count) = cuda_provider()?;
+    let devices = format!("{device_count} GPU(s)");
+    Some(generate_gguf_with(checkpoint, cuda, device_count, &devices))
+}
+
+/// Fails unless the quantized matrices of a checkpoint, so many in each of
+/// `formats`, were all kept packed -- or, with the Provider's packed weights
+/// turned off, all dequantized.
+pub(crate) fn assert_kept_packed(
+    weights: &WeightStorageReport,
+    formats: &[(PackedWeightFormat, usize)],
+) {
+    let declined = [
+        "MAGNETAR_CUDA_PACKED_WEIGHTS",
+        "MAGNETAR_CPU_PACKED_WEIGHTS",
+    ]
+    .iter()
+    .any(|variable| std::env::var(variable).as_deref() == Ok("0"));
+    let mut all = 0;
+    for (format, expected) in formats {
+        let packed = weights
+            .iter()
+            .filter(|(_, weight)| weight.form == WeightStorageForm::Packed(*format))
+            .count();
+        let kept = if declined { 0 } else { *expected };
+        assert_eq!(
+            packed,
+            kept,
+            "kept packed as {}: {weights}",
+            format.as_str()
         );
+        all += expected;
     }
+    let dequantized = if declined { all } else { 0 };
+    assert_eq!(
+        weights.dequantized().count(),
+        dequantized,
+        "dequantized: {weights}"
+    );
 }
 
 /// The CUDA Provider and how many GPUs it spans, or `None`, said once, when
@@ -418,9 +452,9 @@ pub(crate) fn cuda_provider() -> Option<(Arc<dyn magnetar_runtime::Provider>, us
 /// The real GGUF checkpoint on the optimized CPU Provider
 /// (`execute-quantized-weights-on-cpu`): packed weights stay in host memory
 /// in their checkpoint encoding.
-fn generate_gguf_on_native_cpu(checkpoint: &CudaQ8Checkpoint) {
+fn generate_gguf_on_native_cpu(checkpoint: &CudaQ8Checkpoint) -> WeightStorageReport {
     let (provider, devices) = native_cpu_provider();
-    generate_gguf_with(checkpoint, provider, 1, &devices);
+    generate_gguf_with(checkpoint, provider, 1, &devices)
 }
 
 /// The optimized CPU Provider and what it runs on.
@@ -442,7 +476,7 @@ fn generate_gguf_with(
     cuda: Arc<dyn magnetar_runtime::Provider>,
     device_count: usize,
     devices: &str,
-) {
+) -> WeightStorageReport {
     let dir = std::env::var_os(checkpoint.dir_env)
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -490,7 +524,7 @@ fn generate_gguf_with(
         cuda,
         device_count,
         devices,
-    );
+    )
 }
 
 /// Loads an ingested checkpoint on `provider`, with its architecture's own
@@ -669,12 +703,16 @@ pub(crate) fn generate_ingested(
     weights
 }
 
+/// The quantized matrices of the 0.5B `Q8_0` export: seven a layer, the
+/// embedding and the output head.
+const QWEN_0_5B_Q8_0_MATRICES: &[(PackedWeightFormat, usize)] = &[(PackedWeightFormat::Q8_0, 170)];
+
 /// The real `Qwen2.5-0.5B-Instruct` `Q8_0` export on the optimized CPU
 /// Provider.
 #[test]
 #[ignore = "downloads/holds a ~650MB real quantized checkpoint"]
 fn real_public_q8_0_gguf_checkpoint_generates_on_native_cpu() {
-    generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
+    let weights = generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
         label: "cpu-native q8_0 gguf",
         dir_env: "MAGNETAR_QWEN_GGUF_Q8_0_REAL_CHECKPOINT_DIR",
         repository: "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
@@ -683,6 +721,7 @@ fn real_public_q8_0_gguf_checkpoint_generates_on_native_cpu() {
         sha256: Q8_0_CHECKPOINT_SHA256,
         prompt: DEFAULT_PROMPT,
     });
+    assert_kept_packed(&weights, QWEN_0_5B_Q8_0_MATRICES);
 }
 
 /// The real `Mistral-7B-Instruct-v0.3` `Q4_K_M` export on the optimized
@@ -705,7 +744,7 @@ fn real_public_mistral_7b_q4_k_m_gguf_checkpoint_generates_on_native_cpu() {
 #[test]
 #[ignore = "downloads/holds a ~650MB real quantized checkpoint and needs a CUDA Device"]
 fn real_public_q8_0_gguf_checkpoint_generates_on_cuda() {
-    generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
+    let weights = generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
         label: "cuda q8_0 gguf",
         dir_env: "MAGNETAR_QWEN_GGUF_Q8_0_REAL_CHECKPOINT_DIR",
         repository: "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
@@ -714,6 +753,9 @@ fn real_public_q8_0_gguf_checkpoint_generates_on_cuda() {
         sha256: Q8_0_CHECKPOINT_SHA256,
         prompt: DEFAULT_PROMPT,
     });
+    if let Some(weights) = weights {
+        assert_kept_packed(&weights, QWEN_0_5B_Q8_0_MATRICES);
+    }
 }
 
 /// `bartowski/Mistral-7B-Instruct-v0.3-GGUF`'s exact pinned commit:
@@ -812,11 +854,17 @@ const QWEN_1_5B_REVISION: &str = "91cad51170dc346986eccefdc2dd33a9da36ead9";
 const QWEN_1_5B_Q5_K_M_SHA256: &str =
     "sha256:b46661073c18e5b56a41fa320975f866a00def1ff08feef4718e013258896f8c";
 
+/// Its quantized matrices, by format.
+const QWEN_1_5B_Q5_K_M_MATRICES: &[(PackedWeightFormat, usize)] = &[
+    (PackedWeightFormat::Q5K, 169),
+    (PackedWeightFormat::Q6K, 29),
+];
+
 /// The real `Qwen2.5-1.5B-Instruct` `Q5_K_M` export on CUDA.
 #[test]
 #[ignore = "downloads/holds a 1.3GB real quantized checkpoint and needs a CUDA Device"]
 fn real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_cuda() {
-    generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
+    let weights = generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
         label: "cuda qwen2.5-1.5b q5_k_m gguf",
         dir_env: "MAGNETAR_QWEN_1_5B_GGUF_Q5_K_M_REAL_CHECKPOINT_DIR",
         repository: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
@@ -825,6 +873,9 @@ fn real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_cuda() {
         sha256: QWEN_1_5B_Q5_K_M_SHA256,
         prompt: DEFAULT_PROMPT,
     });
+    if let Some(weights) = weights {
+        assert_kept_packed(&weights, QWEN_1_5B_Q5_K_M_MATRICES);
+    }
 }
 
 /// The real `Qwen2.5-1.5B-Instruct` `Q5_K_M` export on the optimized CPU
@@ -832,7 +883,7 @@ fn real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_cuda() {
 #[test]
 #[ignore = "downloads/holds a 1.3GB real quantized checkpoint"]
 fn real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_native_cpu() {
-    generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
+    let weights = generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
         label: "cpu-native qwen2.5-1.5b q5_k_m gguf",
         dir_env: "MAGNETAR_QWEN_1_5B_GGUF_Q5_K_M_REAL_CHECKPOINT_DIR",
         repository: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
@@ -841,6 +892,7 @@ fn real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_native_cpu() {
         sha256: QWEN_1_5B_Q5_K_M_SHA256,
         prompt: DEFAULT_PROMPT,
     });
+    assert_kept_packed(&weights, QWEN_1_5B_Q5_K_M_MATRICES);
 }
 
 /// `Mistral-7B-Instruct-v0.3-Q2_K.gguf`'s sha256 (2,722,877,664 bytes) at
