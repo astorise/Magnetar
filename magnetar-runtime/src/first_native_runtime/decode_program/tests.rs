@@ -392,3 +392,17 @@ fn a_replayed_step_that_is_discarded_can_be_run_again() {
     assert_eq!(counts(&lifecycle), (1, 5, 0, 0));
     assert_eq!(request.steps, per_node(6));
 }
+
+/// Review finding #481.6: a Component receives no handle to a decode program.
+/// The Component's graph interface (`model-component-graph.wit`) names no
+/// program, so no decode program can cross into a Component through it. A
+/// static guard on the interface text: a `program` identifier added to the
+/// WIT fails this test.
+#[test]
+fn the_component_graph_interface_exposes_no_decode_program_handle() {
+    let wit = include_str!("../../../wit/model-component-graph.wit");
+    assert!(
+        !wit.to_ascii_lowercase().contains("program"),
+        "the Component's graph interface must not name a decode program"
+    );
+}
