@@ -100,9 +100,6 @@ pub struct FirstNativeStepSession {
     pending: Option<RuntimeModelExecutionStep>,
     /// The verification pass that ran and awaits its commit.
     verify: Option<VerifyPass>,
-    /// Prepared prefill plans of the verification passes, by pass length:
-    /// a plan is only ever run at the length it was prepared for.
-    verify_plans: BTreeMap<u64, PreparedExecutionPlan>,
     /// The caller's sharing scope. Only sessions begun under the same scope
     /// key may reuse each other's prefix rows; `None` never shares.
     scope: Option<String>,

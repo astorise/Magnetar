@@ -47,7 +47,6 @@ impl ProductionLoadedModel {
             span_length: None,
             pending: None,
             verify: None,
-            verify_plans: BTreeMap::new(),
             scope: scope.map(str::to_owned),
             selection,
         })
