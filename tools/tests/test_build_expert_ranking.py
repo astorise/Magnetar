@@ -568,17 +568,20 @@ class RepresentativenessDeclarationTest(BuilderCase):
 
 
 class FirstPromptsManifestTest(unittest.TestCase):
-    """Issue #578 (follow-up to PR #576), task 1: the committed first prompts
-    manifest is pinned so that editing it fails a test — its canonical
-    (LF-normalized) SHA-256, which is the committed git blob's digest, its four
+    """Issue #578 (follow-up to PR #576), task 1, and the PR #576 review
+    follow-up on line endings: the committed first prompts manifest is pinned
+    so that editing it fails a test — its SHA-256 over the RAW working-tree
+    bytes, exactly what the builder hashes for `manifest_sha256`, its four
     question ids with their lengths, and its loadability through the builder's
-    own strict validation."""
+    own strict validation. The path-specific `.gitattributes` `eol=lf` rule
+    (asserted below) keeps those raw bytes LF on every checkout, so the pinned
+    digest is the committed blob's digest on any platform and a CRLF working
+    copy fails here instead of silently recording a different sidecar digest."""
 
     MANIFEST_REL = os.path.join("openspec", "changes",
                                 "build-expert-rankings-from-routing-traces",
                                 "first-prompts-manifest.json")
-    # SHA-256 of the canonical LF bytes (the committed blob); a CRLF checkout
-    # normalizes to the same bytes before hashing
+    # SHA-256 of the raw file bytes (LF), i.e. the committed git blob
     MANIFEST_SHA256 = "bfa1fec82c1bd81b8c70486006ea60e72824de0291a6b3c5bbecfd57306db1da"
     QUESTIONS = [("capital-france", 5), ("harbour-compiler-venus", 60),
                  ("proof-orchestra-glaciers", 60), ("market-enzymes-notebook", 66)]
@@ -587,9 +590,15 @@ class FirstPromptsManifestTest(unittest.TestCase):
         path = os.path.join(REPO_ROOT, self.MANIFEST_REL)
         with open(path, "rb") as f:
             raw = f.read()
-        canonical = raw.replace(b"\r\n", b"\n")
-        self.assertEqual(hashlib.sha256(canonical).hexdigest(), self.MANIFEST_SHA256)
-        doc = json.loads(canonical)
+        # the raw bytes, exactly what builder.load_manifest hashes — no
+        # normalization: a CRLF working copy must fail here, not silently
+        # record a different sidecar manifest_sha256
+        self.assertNotIn(b"\r\n", raw,
+                         "the manifest must be LF in the working tree (the "
+                         ".gitattributes eol=lf rule guarantees it on fresh "
+                         "checkouts); re-checkout the file if your copy is CRLF")
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), self.MANIFEST_SHA256)
+        doc = json.loads(raw)
         self.assertEqual(doc["schema"], "magnetar:expert-prompts@2")
         self.assertEqual([(q["id"], q["length_tokens"]) for q in doc["questions"]],
                          self.QUESTIONS)
@@ -615,6 +624,15 @@ class FirstPromptsManifestTest(unittest.TestCase):
         loaded, _ = builder.load_manifest(path)
         self.assertEqual([q["id"] for q in loaded["questions"]],
                          [qid for qid, _ in self.QUESTIONS])
+
+    def test_the_gitattributes_eol_rule_keeps_the_manifest_lf_on_every_checkout(self):
+        # the builder hashes raw manifest bytes, so the file must be LF in
+        # every working tree; the path-specific rule is what guarantees it
+        # regardless of core.autocrlf
+        with open(os.path.join(REPO_ROOT, ".gitattributes"), encoding="utf-8") as f:
+            rules = f.read()
+        manifest_rule = self.MANIFEST_REL.replace(os.sep, "/") + " text eol=lf"
+        self.assertIn(manifest_rule, rules)
 
 
 class FilesystemAliasTest(BuilderCase):
