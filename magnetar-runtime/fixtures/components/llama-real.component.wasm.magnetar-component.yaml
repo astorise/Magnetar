@@ -4,7 +4,7 @@ artifact:
   kind: component
   digest:
     algorithm: sha256
-    value: "sha256:35736011737453f2324a72abfbbb0089af588f91c8e60f4147bf30bd044f43de"
+    value: "sha256:d16215aa0ab97bc570d93605af50686965ae8be43a12fbe9c6240d58557c2c25"
 component:
   name: "magnetar.llama.real"
   version: "0.1.2"
@@ -23,10 +23,13 @@ wit:
   imports:
     - package: "magnetar:model-component-graph"
       interface: "graph-builder"
-      version: "1.8.0"
+      version: "1.21.0"
     - package: "magnetar:model-component-graph"
       interface: "model-config"
-      version: "1.8.0"
+      version: "1.21.0"
+    - package: "magnetar:model-component-graph"
+      interface: "expert-popularity"
+      version: "1.21.0"
   exports: []
 capabilities:
   requires: []

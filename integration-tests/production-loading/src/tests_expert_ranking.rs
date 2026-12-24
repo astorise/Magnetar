@@ -321,13 +321,22 @@ fn a_provider_that_panics_on_the_ranking_does_not_stop_the_load() {
 /// Task 3.2: a Component compiled against a contract without `expert-priors` is
 /// not asked for one, at load or later. An outcome of `NotServed` alone would not
 /// say so, a Component that has the export and returns none ends the same way;
-/// the count does.
+/// the count does. This uses the retained real Llama 1.8.0 binary explicitly:
+/// the current `llama-real` fixture is 1.21.0 and does export `expert-priors`.
 #[test]
 fn a_component_of_an_earlier_contract_is_never_asked() {
     let model = tiny_model("llama", 1, None);
-    let component = crate::test_support::real_component_for_architecture_family(
-        &model.ingested.manifest.architecture.family,
+    let path = format!(
+        "{}/../../magnetar-runtime/fixtures/components/llama-1.8.0.component.wasm",
+        env!("CARGO_MANIFEST_DIR")
     );
+    let bytes = fs::read(&path).expect("the retained Llama 1.8.0 Component is readable");
+    let manifest = fs::read(format!("{path}.magnetar-component.yaml"))
+        .expect("the retained Llama 1.8.0 manifest is readable");
+    let component = ComponentDigest::sha256(&bytes);
+    let trust = magnetar_runtime::ComponentTrustStore::default().trust_digest(&component.value);
+    magnetar_runtime::register_inference_component_artifact(bytes, manifest, &trust)
+        .expect("the retained Llama 1.8.0 Component registers");
     let (provider, offers) = PopularityProvider::new(false);
     let mut loaded = load(&model, &component, provider);
     serve(&mut loaded);
