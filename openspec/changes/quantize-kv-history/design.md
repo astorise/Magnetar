@@ -192,7 +192,7 @@ Milliseconds per token, 64 tokens after one prompt a length:
 - **On Qwen2.5 0.5B the bits still matter more in K than in V.** `bf16` K with a 4-bit V costs less perplexity than `q8_0` in both, which exceeds the 2 % at 4,096 tokens and stays no option.
 - **On its own tokens, Qwen2.5 0.5B gives the same verdicts as before**: `bf16`, and `bf16` K with `q8_0` V, are options; `q8_0` in both is not.
 - **Its prefill goes through f32**, like `q8_0`'s, and takes as long as f32's: 6.6 s at 16,384 tokens on Qwen2.5 0.5B, 101.6 s on Mistral 7B.
-- **The memory error is the one of run 51425932391**: the same case, in a run of three precisions too. With f32 and `bf16` alone it had passed. The log does not name the precision that failed. The Device's allocation pool then had 10.5 GiB in use, where the weights and the largest history, f32's, take about 8.1. What holds the rest is not established.
+- **The memory error is the one of run 51425932391**: the same case, in a run of three precisions too. With f32 and `bf16` alone it had passed. The log does not name the precision that failed. The Device's allocation pool then had 10.5 GiB in use, where the weights and the largest history, f32's, take about 8.1, and no KV store was kept between runs (`MAGNETAR_KV_POOL_BYTES=0`). What holds the rest is not established.
 
 ## Migration Plan
 
