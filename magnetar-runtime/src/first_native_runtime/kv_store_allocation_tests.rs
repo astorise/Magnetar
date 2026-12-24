@@ -891,7 +891,8 @@ fn a_write_at_row_0_leaves_nothing_of_the_previous_history() {
 
 /// The runtime-level chain, through `graph_execution`'s own admission: a
 /// bucketed prefill admits every pooled store at the Provider's report, and
-/// the measured actual allocation equals both, for `f32` and `bf16`. The
+/// the measured actual allocation equals both, for `f32` and `bf16`; the bytes
+/// the pool counts against its budget are the sum of them. The
 /// canonical fixture's heads are 2 wide, so `bf16` (any width) is the compact
 /// precision it supports; the block and TurboQuant precisions are covered at
 /// the executor level above (and the block codecs also by the wasmtime-gated
@@ -925,6 +926,7 @@ fn a_prefill_admits_each_store_at_its_report_and_measured_actual() {
     let value_widths = model_config.kv_value_row_widths();
     let head_dimensions = model_config.kv_head_dimensions();
 
+    let mut pooled_bytes = 0;
     for (request_id, precisions) in [
         ("alloc-f32", None),
         (
@@ -1033,8 +1035,14 @@ fn a_prefill_admits_each_store_at_its_report_and_measured_actual() {
                     "{request_id} layer {layer} {role}: the measured actual allocation == the Provider report (task 1.5)"
                 );
                 checked_stores += 1;
+                pooled_bytes += admitted;
             }
         }
+        assert_eq!(
+            engine.kv_pool.held_bytes(),
+            pooled_bytes,
+            "{request_id}: the pool counts the bytes its stores are admitted at"
+        );
         assert!(
             checked_stores > 0,
             "{request_id}: the prefill checked at least one pooled store (a fixture with no usable width/head must not pass vacuously)"
