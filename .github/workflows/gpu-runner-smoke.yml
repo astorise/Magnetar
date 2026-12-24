@@ -1096,7 +1096,7 @@ jobs:
           set -o pipefail
           dir="$RUNNER_TEMP/qualification-reports/qwen2.5-0.5b-gptq-int4"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_gptq_checkpoint_quality_on_native_cpu -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/quality-cpu-native.log"
-          grep -h 'gptq quality' "$dir/quality-cpu-native.log"
+          grep -h 'GPTQ quality' "$dir/quality-cpu-native.log"
       - name: Download the pinned real Mistral-7B-Instruct-v0.3 Q8_0 GGUF checkpoint
         if: ${{ !cancelled() && (env.SUITE_GGUF == 'true' || env.SUITE_MULTI_GPU == 'true') }}
         # 7.7 GB (Apache-2.0), pinned by its sha256, which the test verifies:
