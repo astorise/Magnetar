@@ -614,6 +614,8 @@ fn fixture_kv_quality_is_held_to_its_profile() {
     let dataset = QualityDataset {
         name: "synthetic-token-ids".into(),
         revision: "v1".into(),
+        // Computed from the prompts above, so it pins nothing: only the corpus's
+        // digest is declared apart from its text.
         sha256: ModelDigest::sha256(format!("{prompts:?}").as_bytes()).value,
     };
     let checkpoint = CheckpointIdentity {

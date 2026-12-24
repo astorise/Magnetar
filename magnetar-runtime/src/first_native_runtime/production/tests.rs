@@ -200,6 +200,61 @@ fn load_wide_head_model() -> ProductionLoadedModel {
     .expect("the model loads")
 }
 
+/// A loaded model says how each of its weights is stored: the one Q8_0 matrix
+/// of this artifact, which the Reference CPU declines, as dequantized, and
+/// every other weight at full precision.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_loaded_model_says_how_each_weight_is_stored() {
+    use crate::packed_weight::PackedWeightFormat;
+    use crate::weight_storage::{DequantizedReason, WeightStorage, WeightStorageForm};
+
+    let (mut fixture, mut payload_source) = production_shaped_fixture(wide_head_fixture_config());
+    let matrix = fixture
+        .manifest
+        .tensors
+        .iter_mut()
+        .find(|tensor| tensor.name.contains("up_proj") && tensor.shape == [64, 64])
+        .expect("a 64 by 64 projection");
+    let quantized = matrix.name.clone();
+    // 128 blocks: a scale of 1.0, then 32 codes.
+    let blocks = [&[0x00, 0x3C][..], &[3; 32]].concat().repeat(128);
+    matrix.storage_dtype = ModelDType::Q8;
+    matrix.size_bytes = Some(blocks.len() as u64);
+    payload_source
+        .bytes_by_name
+        .insert(quantized.clone(), blocks);
+    let expected: BTreeMap<_, _> = fixture
+        .manifest
+        .tensors
+        .iter()
+        .map(|tensor| {
+            let form = if tensor.name == quantized {
+                WeightStorageForm::Dequantized {
+                    from: PackedWeightFormat::Q8_0,
+                    reason: DequantizedReason::DeclinedByProvider,
+                }
+            } else {
+                WeightStorageForm::FullPrecision
+            };
+            let bytes = 4 * tensor.shape.iter().product::<u64>();
+            (tensor.name.as_str(), WeightStorage { form, bytes })
+        })
+        .collect();
+
+    let model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads");
+    let report = model.weight_storage().expect("the instance is loaded");
+    assert_eq!(report.iter().collect::<BTreeMap<_, _>>(), expected);
+    let dequantized: Vec<_> = report.dequantized().map(|(name, _)| name).collect();
+    assert_eq!(dequantized, [quantized.as_str()]);
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 fn generate_three_greedy_tokens(
     model: &mut ProductionLoadedModel,
@@ -294,6 +349,115 @@ fn block_kv_precisions_fall_back_to_f32_for_narrow_heads() {
         resolution.fallbacks
     );
     assert_eq!(model.kv_pool_bytes(), 256 * model.kv_bytes_per_token());
+}
+
+/// A precision no store has, named by the environment, stops the load and is
+/// named in the error (`quantize-kv-history` 1.1). Run again in processes of
+/// their own, whose variables no other test sees.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_misspelt_kv_precision_stops_the_load() {
+    const CHILD: &str = "MAGNETAR_TEST_MISSPELT_KV_PRECISION";
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let load = || {
+        ProductionLoadedModel::load(
+            fixture.clone(),
+            &payload_source,
+            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+            Arc::new(ReferenceCpuProvider::new()),
+        )
+    };
+    if let Some(named) = std::env::var_os(CHILD) {
+        let named = named.into_string().expect("a variable and its value");
+        match load() {
+            Err(InferenceApiError::ModelLoadingFailed { reason }) => {
+                assert!(reason.contains(&named), "{reason}");
+            }
+            Err(error) => panic!("another error: {error}"),
+            Ok(_) => panic!("the model loads with {named}"),
+        }
+        return;
+    }
+    let path = concat!(module_path!(), "::a_misspelt_kv_precision_stops_the_load");
+    let name = path.split_once("::").expect("the crate's name first").1;
+    for (variable, value) in [
+        ("MAGNETAR_KV_PRECISION", "q9_0"),
+        ("MAGNETAR_KV_PRECISION_K", "f16"),
+        ("MAGNETAR_KV_PRECISION_V", ""),
+        ("MAGNETAR_KV_EXACT_ROWS", "many"),
+    ] {
+        let child = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args([name, "--exact"])
+            .env(CHILD, format!("{variable}='{value}'"))
+            .env(variable, value)
+            .output()
+            .expect("the test runs again");
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{output}");
+        assert!(output.contains("1 passed"), "it ran nothing: {output}");
+    }
+}
+
+/// K and V are resolved apart (`quantize-kv-history` 1.1): each keeps the
+/// precision asked for it, or falls back alone, and a token's bytes are those
+/// of what was resolved, not of what was asked.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn k_and_v_are_resolved_apart_and_counted_as_resolved() {
+    use KvStorePrecision::{Bf16, F32, Q8_0};
+    let pair = |k, v| KvPrecisions {
+        k,
+        v,
+        exact_rows: 0,
+    };
+    // Two layers of 64 values for K and 64 for V: a role takes 512 bytes in
+    // f32, 256 in bf16, and 136 in q8_0, 34 for each block of 32.
+    for ((k, v), bytes_per_token) in [
+        ((Q8_0, Bf16), 392),
+        ((Bf16, Q8_0), 392),
+        ((Q8_0, F32), 648),
+        ((F32, Q8_0), 648),
+    ] {
+        let mut model = load_wide_head_model();
+        model.request_kv_precisions(pair(k, v));
+        generate_three_greedy_tokens(&mut model, GenerationParameters::greedy());
+        let resolution = model.kv_precision_resolution().expect("resolved");
+        assert_eq!(resolution.resolved, pair(k, v));
+        assert!(resolution.fallbacks.is_empty(), "{resolution:?}");
+        assert_eq!(
+            model.kv_bytes_per_token(),
+            bytes_per_token,
+            "K {k:?}, V {v:?}"
+        );
+    }
+
+    // Two-wide heads store bf16 but no block: K alone falls back.
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let mut model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("the model loads");
+    let f32_bytes = model.kv_bytes_per_token();
+    model.request_kv_precisions(pair(Q8_0, Bf16));
+    generate_three_greedy_tokens(&mut model, GenerationParameters::greedy());
+    let resolution = model.kv_precision_resolution().expect("resolved");
+    assert_eq!(resolution.requested, pair(Q8_0, Bf16));
+    assert_eq!(resolution.resolved, pair(F32, Bf16));
+    assert_eq!(resolution.fallbacks.len(), 1, "{resolution:?}");
+    assert!(resolution.fallbacks[0].starts_with("K:"), "{resolution:?}");
+    // K and V rows are as wide: V's half of the bytes is halved.
+    assert_eq!(model.kv_bytes_per_token(), f32_bytes / 4 * 3);
+
+    // Heads that could store what a Provider declined: still f32 bytes.
+    let mut model = load_wide_head_model();
+    let f32_bytes = model.kv_bytes_per_token();
+    model.request_kv_precisions(pair(Q8_0, Bf16));
+    let declined = |_| (KvPrecisions::default(), vec!["declined".into()]);
+    model.kv_pool.resolve_precisions(declined);
+    assert_eq!(model.kv_bytes_per_token(), f32_bytes);
 }
 
 /// A KV budget admits the context its model's stored bytes per token allow
