@@ -537,6 +537,31 @@ impl ModelQuantizationFormat {
             _ => None,
         }
     }
+
+    /// Its short name, which [`Self::parse`] reads back.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GgufQ2K => "q2_k",
+            Self::GgufQ3K => "q3_k",
+            Self::GgufIq4Nl => "iq4_nl",
+            Self::GgufIq4Xs => "iq4_xs",
+            Self::GgufIq2Xxs => "iq2_xxs",
+            Self::GgufIq2Xs => "iq2_xs",
+            Self::GgufIq2S => "iq2_s",
+            Self::GgufIq3Xxs => "iq3_xxs",
+            Self::GgufIq3S => "iq3_s",
+            Self::GgufIq1M => "iq1_m",
+            Self::GgufQ2 => "q2_0",
+            Self::GgufQ4K => "q4_k",
+            Self::GgufQ5K => "q5_k",
+            Self::GgufQ6K => "q6_k",
+            Self::GgufQ4 => "q4_0",
+            Self::GgufQ8 => "q8_0",
+            Self::Gptq => "gptq",
+            Self::Awq => "awq",
+            Self::BitsAndBytes => "bitsandbytes",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

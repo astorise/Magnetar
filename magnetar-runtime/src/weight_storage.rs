@@ -5,8 +5,10 @@
 //! Model Loading offers a block-quantized matrix packed to the Provider and
 //! stages its `f32` values, four to eighteen times larger, when the Provider
 //! declines it. The weight-materialization transaction records which of the
-//! two happened, weight by weight, as it stages them.
+//! two happened, weight by weight, as it stages them. A loader that serves a
+//! quantized tensor's dequantized values declares it, and that is recorded too.
 
+use crate::model::ModelQuantizationFormat;
 use crate::packed_weight::PackedWeightFormat;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,7 +29,10 @@ pub enum WeightStorageForm {
         from: PackedWeightFormat,
         reason: DequantizedReason,
     },
-    /// The artifact holds no blocks; the values were staged as `f32`.
+    /// The loader dequantized the artifact's values, in a quantization the
+    /// Runtime has no packed format for: not direct quantized execution.
+    DequantizedAtIngestion(ModelQuantizationFormat),
+    /// The artifact holds the values unquantized; they were staged as `f32`.
     FullPrecision,
 }
 
@@ -72,10 +77,15 @@ impl WeightStorageReport {
             .map(|(name, storage)| (name.as_str(), *storage))
     }
 
-    /// The block-quantized weights whose `f32` values were staged.
+    /// The quantized weights whose `f32` values were staged.
     pub fn dequantized(&self) -> impl Iterator<Item = (&str, WeightStorage)> {
-        self.iter()
-            .filter(|(_, storage)| matches!(storage.form, WeightStorageForm::Dequantized { .. }))
+        self.iter().filter(|(_, storage)| {
+            matches!(
+                storage.form,
+                WeightStorageForm::Dequantized { .. }
+                    | WeightStorageForm::DequantizedAtIngestion(_)
+            )
+        })
     }
 }
 
@@ -94,6 +104,9 @@ impl fmt::Display for WeightStorageForm {
                     DequantizedReason::NotOffered => "not offered packed",
                 }
             ),
+            Self::DequantizedAtIngestion(from) => {
+                write!(f, "dequantized from {} (by its loader)", from.as_str())
+            }
             Self::FullPrecision => f.write_str("full precision"),
         }
     }
