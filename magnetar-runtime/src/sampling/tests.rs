@@ -1438,3 +1438,54 @@ fn a_greedy_column_past_the_row_falls_back() {
     // Column 16 is the first one past the 16 columns of the row.
     assert_eq!(greedy_selection_with(Some(16)), None);
 }
+
+/// The token a step emits for a plain greedy request whose Provider answered
+/// `column`: the Device selection when the plan keeps one, otherwise the host
+/// path over the row. Mirrors the branch in `inference_api`, where a `None`
+/// selection leaves the row to be downloaded and sampled on the host.
+fn greedy_step_token(column: Option<u64>) -> TokenId {
+    let mut request = guarded_greedy_request();
+    let scores: Vec<f32> = (0..16).map(|column| column as f32 * 3.0).collect();
+    request.vocabulary_size = 16;
+    request.logits = Some(LogitsReference::HostScores(
+        scores
+            .iter()
+            .enumerate()
+            .map(|(index, &score)| if index == 5 { 100.0 } else { score })
+            .collect(),
+    ));
+    let plan = device_selection_plan(&request, 16).expect("a greedy plan");
+    let selection = plan.select(
+        &FixedCandidates {
+            candidates: None,
+            greedy: column,
+        },
+        &TensorResourceId::new("greedy-logits"),
+        0,
+    );
+    match selection {
+        Some(selection) => {
+            device_selection_result(&request, &selection)
+                .expect("a Device selection")
+                .selected_token_id
+        }
+        None => {
+            crate::select_next_token(&request)
+                .expect("the host path over the row")
+                .selected_token_id
+        }
+    }
+}
+
+#[test]
+fn a_greedy_step_answered_with_an_excluded_column_emits_the_host_argmax() {
+    // Column 5 is banned and holds 100.0 in the row, so the host argmax is the
+    // largest remaining score: column 15 (45.0), not the Provider's column 5.
+    assert_eq!(greedy_step_token(Some(5)), 15);
+}
+
+#[test]
+fn a_greedy_step_answered_past_the_row_emits_the_host_argmax() {
+    // Column 16 is past the 16 columns; the host argmax is still column 15.
+    assert_eq!(greedy_step_token(Some(16)), 15);
+}
