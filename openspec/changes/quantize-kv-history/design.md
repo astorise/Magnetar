@@ -112,6 +112,21 @@ What this says:
 - **It buys little speed over `bf16`**: a time per token 5 to 7 % lower on Mistral 7B from 16,384 tokens on, and within 2 % on Qwen2.5 0.5B. Its prefills take as long as f32's, up to 21 % longer than bf16's, because they expand the layer's history to f32 first.
 - **Fewer bytes now make a decode step faster.** With the staged Kernels bf16 decodes 1.22 times as fast as f32 at 16,384 tokens on Mistral 7B and 1.09 times on Qwen2.5 0.5B. The earlier 0.97 to 1.01 was the old Kernel's limit, not the format's. (The runs of the next sections time these Kernels again, beside `bf16` K with `q8_0` V.)
 
+## Note: how the Qwen2.5 texts were cut (2026-12-24)
+
+Every Qwen2.5 campaign in this document ran before the GGUF loader read
+`tokenizer.ggml.pre` (astorise/Magnetar-loader-GGUF#40). Its text was split by
+GPT-2's pattern: 18 % more tokens on the quality corpus than Qwen's own rule
+gives, and none of the 48 texts encoded as the checkpoint expects. Mistral 7B's
+tokenizer was not affected.
+
+The comparisons stand as comparisons: both precisions read the same ids. What
+they say of Qwen2.5 on well-formed text is not established, and a campaign that
+declares a default or an option for it has to run again. The byte and speed
+figures do not depend on the ids. The 48 texts are 512 tokens long from here on:
+the shortest share of the corpus now holds 721, for the prompt and the 128
+tokens that follow it.
+
 ## Evidence: K and V in their own precision
 
 Run 51453753006, green, one RTX 3060, Qwen2.5 0.5B `Q8_0`, the CUDA Provider of astorise/Magnetar-provider-CUDA#108 (`1735189c`). These are the first numbers on the pinned corpus (`magnetar-quality-corpus` v1): its texts are not those of the two campaigns above, so neither are the values. The run declared no precision a default. `qualifies_production()` checks A3's own values for a default since astorise/Magnetar#517, merged after the run: it was not applied to these numbers, and no row would pass it, as each one changes the greedy tokens of some texts.
