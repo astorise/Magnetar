@@ -20,8 +20,8 @@
     - Checkpoint authorization (A2): Qwen component, dense and Qwen1.5-MoE checkpoints whose licence allows publishing derived measurements. No other checkpoint is authorized.
     - Thresholds and budgets (A3 to A6): default rule is identical greedy tokens over 128 new tokens and at most 0.5 % pinned-perplexity delta; opt-in at most 2 %; promotion blocked above 5 % TPOT or TTFT regression at p50 and p95 and needs a 10 % gain; model plus KV plus workspace at most 90 % of free device memory; 5 hot runs; 1, 4, 16 and 32 sessions.
     - Not a result: these are limits to qualify against. The qualification gates (real-checkpoint campaigns) are carried by `astorise/Magnetar-server`, change `qualify-magnetar-runtime-through-service`, section 5.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
-  - Open. No WIT change was made: the planner is a Runtime-internal Rust API. `docs/owner-decisions.md` C1 governs the Provider execution hook when it is designed: reuse the current WIT first, and anything new is an additive, versioned extension with negotiation, an `Unsupported` path and a migration test, written before implementation. This task closes when that hook is designed or shown to need no WIT change.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+  - No WIT change: the planner is a Runtime-internal Rust API, and the Provider hook is a method of `ProviderExecutionApi` with a default (design, Device candidates for drawn and penalized steps). `docs/owner-decisions.md` C1 asks to reuse the current WIT first: no Component takes part in the selection.
 
 ## 2. B10 Device resident logits and sampling
 
@@ -39,7 +39,7 @@
 
 1. Done. The plan is built once per request, before prefill (`sampling_plan_for_request`). A `Reject` error fails the request before it starts. Requests the planner cannot reproduce exactly are refused before start: a non-zero token id range start, an external-authority processor, and stochastic selection without an explicit seed.
 2. Done. The Reference plan records its `ReferenceReason` in the `SamplingPlanDecided` observation. With the option off, the loop takes the existing path (the greedy Device selection and `select_next_token` are unchanged).
-3. Open. A real Provider execution call (an extension of `ProviderExecutionApi`, in the style of `select_greedy_column`, returning the token and stop kind only) is not added. The `Device` plan runs the simulated executor on host logits. The trait change belongs to `magnetar-provider-api`, and any WIT change is task 1.3.
+3. Done differently. `ProviderExecutionApi::select_sampling_candidates` returns the columns a step can still choose, not the token: the host decides and draws from them (design, Device candidates for drawn and penalized steps). It serves the production path, whether or not a request opts in to the planner. The planner's `Device` plan still runs the simulated executor on host logits.
 4. Done. The request is built with `SamplingPlanRequest::from_generation_parameters` (production processor order). The min-p and stop-mask gaps are resolved (see 1.1).
 
 ## 3. Qualification, rollout and documentation

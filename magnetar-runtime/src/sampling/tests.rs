@@ -1107,7 +1107,7 @@ fn device_candidates_give_the_whole_rows_result_bit_for_bit() {
 /// usual request is settled by a few candidates.
 #[test]
 fn a_peaked_row_is_settled_by_few_device_candidates() {
-    let mut rng = Rng(0x9ea4_ed);
+    let mut rng = Rng(0x9e_a4ed);
     let columns = 20_000;
     let mut settled = 0;
     for round in 0..200 {

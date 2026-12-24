@@ -66,6 +66,24 @@ The CUDA Provider maps each eligible column to a 64-bit key: the score's bits in
 
 RTX 3060, Qwen2.5-0.5B, GPU CI run 41806201426: campaign TPOT median 4.7 -> 4.4 ms (213.4 -> 229.6 tok/s). Host sampling (0.22 ms per token) is gone from the decode step. CUDA tokens still match Reference CPU's, and CUDA logits stay within 1.3e-5 of the independent corpus.
 
+### Device candidates for drawn and penalized steps
+
+A step that draws, or that applies penalties, still reads few columns: those its rules can choose. `ProviderExecutionApi::select_sampling_candidates` (`None` by default) takes the logits resource and row, the excluded columns, the columns to return whatever their score (the history's, when there are penalties), a margin and a limit. It returns every eligible column that scores at least the highest one minus the margin, with its score, and that cut. A replayed decode step asks for them instead of downloading its row, as it does for a greedy column.
+
+The Provider decides nothing. The host applies the penalties, the temperature and the cuts to the candidates with the code it applies to a whole row, then draws from the same random stream. It keeps the result only when the columns left out cannot have changed it, and downloads the row otherwise:
+
+- At least one candidate must stay above the cut after the penalties and the temperature. The maximum is then among them.
+- With top-k, at least `k` candidates must stay above the cut. They hold the `k` best, and top-p reads nothing else.
+- With top-p alone, the cut must be at least 17 below the scaled maximum, past which a term no longer changes the softmax's denominator (Host stochastic sampling), and the nucleus must close before the cut. The margin asked for is 18 times the temperature; a penalty that lowers the maximum uses the slack.
+
+So the token, its rank, its probability and the random state are the same bits either way. The Provider is not asked when a rule needs the whole row: a draw with neither top-k nor top-p, an allowed-token list or mask, an external processor, or probability metadata over every candidate.
+
+This needs no WIT change. The hook joins `magnetar-provider-api`, whose default answers `None`: an older Provider keeps the path it had. No Component sees it. It differs from the wiring item that foresaw a call returning the token and its stop kind. Keeping the draw on the host leaves one implementation of the random stream, for a transfer of about 4 KB (more when over 512 candidates are close) in place of 8 bytes.
+
+It is on by default, since it changes no result. `MAGNETAR_DEVICE_SELECTION=0`, or `ProductionLoadedModel::set_device_selection(false)`, downloads every row again, greedy steps included.
+
+24,000 random requests compare it with the sampler over the whole row: 3,377 drawn, 229 greedy and 3,101 penalized results settled from candidates, none different. A replayed decode does the same on the Qwen fixture.
+
 ## Risks / Trade-offs
 
 - A faster sampler cannot reorder penalties or claim deterministic equality across profiles that only promise distributional equivalence.
