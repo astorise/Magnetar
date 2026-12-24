@@ -71,16 +71,16 @@ impl E2eRuntimeModelExecutionEngine {
         request: &GenerationRequest,
         generated_tokens: &[TokenId],
         execution_plan: Option<&mut PreparedExecutionPlan>,
-        greedy: Option<&crate::SamplingRequest>,
+        selecting: Option<&crate::SamplingRequest>,
         mut kv_state: FirstNativeExecutionKvState,
     ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
         let forced_token = self.forced_token;
 
         let vocab = self.fixture.config.architecture.vocabulary_size as usize;
-        let greedy_plan = greedy
+        let selection_plan = selecting
             .filter(|_| forced_token.is_none())
-            .and_then(|greedy| crate::sampling::device_greedy_plan(greedy, vocab));
-        let mut device_greedy_column = None;
+            .and_then(|sampling| crate::sampling::device_selection_plan(sampling, vocab));
+        let mut device_selection = None;
         let model_input_token_count = if generated_tokens.is_empty() {
             request.input_token_ids.len()
         } else {
@@ -420,9 +420,9 @@ impl E2eRuntimeModelExecutionEngine {
                     bucketed,
                     &mut node_events,
                     kv_stores,
-                    greedy_plan.as_ref(),
+                    selection_plan.as_ref(),
                 )?;
-                device_greedy_column = selected;
+                device_selection = selected;
                 if bucketed {
                     // The padding rows lie beyond the committed length:
                     // the first decode step writes row `n` over them.
@@ -451,9 +451,9 @@ impl E2eRuntimeModelExecutionEngine {
                     generated_tokens.len(),
                     &mut node_events,
                     kv_stores,
-                    greedy_plan.as_ref(),
+                    selection_plan.as_ref(),
                 )?;
-                device_greedy_column = selected;
+                device_selection = selected;
                 output
             };
             // `execute_first_native_graph` topologically validates the graph (via
@@ -472,7 +472,7 @@ impl E2eRuntimeModelExecutionEngine {
             kv_state.provider = Some(resolved_provider);
             let logits_clock = runtime.phase_ledger().clock();
             // A token selected on the Device leaves its logits there.
-            let logits = if device_greedy_column.is_some() {
+            let logits = if device_selection.is_some() {
                 Vec::new()
             } else {
                 let logits_tensor =
@@ -529,7 +529,7 @@ impl E2eRuntimeModelExecutionEngine {
         let mut step = RuntimeModelExecutionStep::new(logits, evidence)
             .with_kv_commit(kv_commit)
             .with_node_events(node_events);
-        step.device_greedy_column = device_greedy_column;
+        step.device_selection = device_selection;
         Ok(step)
     }
 }
@@ -561,14 +561,14 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
         request: &GenerationRequest,
         generated_tokens: &[TokenId],
         execution_plan: Option<&mut PreparedExecutionPlan>,
-        greedy: &crate::SamplingRequest,
+        sampling: &crate::SamplingRequest,
     ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
         self.execute_step_reclaiming(
             runtime,
             request,
             generated_tokens,
             execution_plan,
-            Some(greedy),
+            Some(sampling),
         )
     }
 

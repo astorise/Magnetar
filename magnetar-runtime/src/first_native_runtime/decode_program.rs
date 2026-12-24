@@ -612,7 +612,7 @@ pub(super) struct ReplayStep<'a> {
     pub(super) kv_history: &'a LayerKvMap,
     pub(super) position: u64,
     pub(super) ids: HostTensor,
-    pub(super) greedy: Option<&'a DeviceGreedyPlan>,
+    pub(super) selecting: Option<&'a DeviceSelectionPlan<'a>>,
 }
 
 /// Replays `program` at `step.position`. `Ok(None)` when it cannot be
@@ -621,7 +621,7 @@ pub(super) fn replay(
     runtime: &mut Runtime,
     program: &mut DecodeProgram,
     step: ReplayStep<'_>,
-) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<u64>)>, InferenceApiError> {
+) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>)>, InferenceApiError> {
     let Some(offset) = step.position.checked_sub(program.position) else {
         return Ok(None);
     };
@@ -912,9 +912,9 @@ pub(super) fn replay(
     let last_row = logits_shape
         .first()
         .map_or(0, |rows| rows.saturating_sub(1));
-    let selected = step.greedy.and_then(|(excluded, temperature)| {
-        executor.select_greedy_column(logits_resource, last_row, excluded, *temperature)
-    });
+    let selected = step
+        .selecting
+        .and_then(|plan| plan.select(&*executor, logits_resource, last_row));
     let bindings = match selected {
         Some(_) => BTreeMap::new(),
         None => materialize_first_native_graph_bindings(
@@ -978,8 +978,8 @@ impl E2eRuntimeModelExecutionEngine {
         absolute_position: u64,
         node_events: &mut Vec<PerNodeCausalEvent>,
         kv_stores: Option<KvStoreSpec>,
-        greedy: Option<&DeviceGreedyPlan>,
-    ) -> Result<(FirstNativeGraphExecutionOutput, Option<u64>), InferenceApiError> {
+        selecting: Option<&DeviceSelectionPlan<'_>>,
+    ) -> Result<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>), InferenceApiError> {
         let key = Self::kv_state_key(request);
         let basis = ProgramBasis::of(runtime, model_instance)?;
         let mut observed = match self.step_replay.take_program(&key) {
@@ -1004,7 +1004,7 @@ impl E2eRuntimeModelExecutionEngine {
                         kv_history: &kv_state.layer_kv,
                         position: absolute_position,
                         ids: ids_tensor.clone(),
-                        greedy,
+                        selecting,
                     },
                 );
                 match replayed {
@@ -1128,7 +1128,7 @@ impl E2eRuntimeModelExecutionEngine {
         absolute_position: u64,
         node_events: &mut Vec<PerNodeCausalEvent>,
         kv_stores: Option<KvStoreSpec>,
-    ) -> Result<(FirstNativeGraphExecutionOutput, Option<u64>), InferenceApiError> {
+    ) -> Result<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>), InferenceApiError> {
         execute_first_native_graph_namespaced(
             runtime,
             &self.fixture,

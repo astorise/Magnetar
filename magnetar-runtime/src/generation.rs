@@ -762,17 +762,21 @@ pub fn decode_step_from_sampling_with_rng(
     Ok((sampling_result, step))
 }
 
-/// The decode step whose plain greedy token a Provider selected on the
-/// Device as `column` (`keep-sampling-on-device`): exactly what
+/// The decode step whose token, or candidates, a Provider selected on the
+/// Device (`keep-sampling-on-device`): exactly what
 /// [`decode_step_from_sampling_with_rng`] returns for the same logits.
-/// `sampling_request` is the one [`sampling_request_for`] built for it.
-pub(crate) fn decode_step_from_device_greedy(
+/// `sampling_request` is the one [`sampling_request_for`] built for it, with
+/// the random stream's state.
+pub(crate) fn decode_step_from_device_selection(
     request: &GenerationRequest,
     generated_so_far: &[TokenId],
     sampling_request: &SamplingRequest,
-    column: u64,
+    selection: &crate::sampling::DeviceSelection,
 ) -> Result<(SamplingResult, DecodeStepOutput), GenerationError> {
-    let sampling_result = crate::sampling::device_greedy_result(sampling_request, column);
+    let sampling_result = crate::sampling::device_selection_result(sampling_request, selection)
+        .map_err(|error| GenerationError::SamplingModeUnsupported {
+            message: error.to_string(),
+        })?;
     let step = decode_step(request, generated_so_far, sampling_result.selected_token_id)?;
     Ok((sampling_result, step))
 }

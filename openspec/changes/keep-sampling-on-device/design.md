@@ -66,6 +66,41 @@ The CUDA Provider maps each eligible column to a 64-bit key: the score's bits in
 
 RTX 3060, Qwen2.5-0.5B, GPU CI run 41806201426: campaign TPOT median 4.7 -> 4.4 ms (213.4 -> 229.6 tok/s). Host sampling (0.22 ms per token) is gone from the decode step. CUDA tokens still match Reference CPU's, and CUDA logits stay within 1.3e-5 of the independent corpus.
 
+### Device candidates for drawn and penalized steps
+
+A step that draws, or that applies penalties, still reads few columns: those its rules can choose. `ProviderExecutionApi::select_sampling_candidates` (`None` by default) takes the logits resource and row, the excluded columns, the columns to return whatever their score (the history's, when there are penalties), a margin and a limit. It returns every eligible column that scores at least the highest one minus the margin, with its score, and that cut. A replayed decode step asks for them instead of downloading its row, as it does for a greedy column.
+
+The Provider decides nothing. The host applies the penalties, the temperature and the cuts to the candidates with the code it applies to a whole row, then draws from the same random stream. It keeps the result only when the columns left out cannot have changed it, and downloads the row otherwise:
+
+- At least one candidate must stay above the cut after the penalties and the temperature. The maximum is then among them.
+- With top-k, at least `k` candidates must stay above the cut. They hold the `k` best, and top-p reads nothing else.
+- With top-p alone, the cut must be at least 17 below the scaled maximum, past which a term no longer changes the softmax's denominator (Host stochastic sampling), and the nucleus must close before the cut. The margin asked for is 18 times the temperature; a penalty that lowers the maximum uses the slack.
+
+So the token, its rank, its probability and the random state are the same bits either way. The Provider is not asked when a rule needs the whole row: a draw with neither top-k nor top-p, an allowed-token list or mask, an external processor, or probability metadata over every candidate.
+
+This needs no WIT change. The hook joins `magnetar-provider-api`, whose default answers `None`: an older Provider keeps the path it had. No Component sees it. It differs from the wiring item that foresaw a call returning the token and its stop kind. Keeping the draw on the host leaves one implementation of the random stream, for a transfer of about 4 KB (more when over 512 candidates are close) in place of 8 bytes.
+
+Worst case: `always` is not bounded by `CANDIDATE_LIMIT` (16,384). The limit counts only the columns returned besides `always`, so a long penalized history can make the answer approach the full row: each column costs 8 bytes downloaded (a column and its score) against 4 bytes for the row, so the download can reach about twice the row's size. No code change: the bound is stated here, and the path is still correct, only slower.
+
+It is on by default, since it changes no result. `MAGNETAR_DEVICE_SELECTION=0`, or `ProductionLoadedModel::set_device_selection(false)`, downloads every row again, greedy steps included.
+
+24,000 random requests compare it with the sampler over the whole row: 3,377 drawn, 229 greedy and 3,101 penalized results settled from candidates, none different. A replayed decode does the same on the Qwen fixture.
+
+Measured on one RTX 3060 with the real Qwen2.5-0.5B-Instruct in `f32`, run 51589936510: 256 new tokens, one prompt, seed 7, one loaded instance, median of 5 runs a side, alternating host and Device. Times are in ms per decode step. "Host" is `set_device_selection(false)`.
+
+| Request | TPOT host | TPOT Device | Change | Sampling host | Sampling Device | Row copy host | Row copy Device |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| greedy | 4.527 | 4.185 | -7.6 % | 0.218 | 0.002 | 0.038 | 0.000 |
+| greedy, repetition 1.1 | 4.794 | 4.232 | -11.7 % | 0.473 | 0.003 | 0.039 | 0.000 |
+| temperature 0.7, top-p 0.8, top-k 20, repetition 1.1 (the checkpoint's defaults) | 6.712 | 4.450 | -33.7 % | 2.310 | 0.125 | 0.045 | 0.003 |
+| temperature 0.7, top-p 0.95 | 5.443 | 4.412 | -18.9 % | 1.129 | 0.068 | 0.040 | 0.001 |
+| temperature 1.0, top-p 0.95 | 5.700 | 4.778 | -16.2 % | 1.391 | 0.424 | 0.040 | 0.006 |
+
+- The ten measured runs of a request gave the 256 token ids of a first run that read every row. The path changes no token, so it has no quality of its own to qualify.
+- The plain greedy row was already selected on the Device before this change. The other four are what the candidates bring.
+- The greedy requests read no row in decode. A drawn step whose candidates do not settle it still does: the copy time puts them at about 7 %, 3 % and 15 % of the steps of the three drawn requests. Their nucleus is not closed, or fewer than `k` columns are above the cut. These steps make most of the sampling time left in the Device column.
+- A larger model gains the same milliseconds on a longer step. No other checkpoint, Device or batch size is measured.
+
 ## Risks / Trade-offs
 
 - A faster sampler cannot reorder penalties or claim deterministic equality across profiles that only promise distributional equivalence.
