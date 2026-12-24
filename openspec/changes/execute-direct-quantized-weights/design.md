@@ -344,8 +344,8 @@ same values. One RTX 3060, 64 tokens, second request, run 51583923653:
 **Against the unquantized checkpoint.** 48 texts of the pinned corpus, 512
 tokens each, 128 tokens scored after each; one RTX 3060, run 51624954203, job
 159569845480, on commit `10e63092` of astorise/Magnetar#544. What that branch
-took from `main` afterwards is the pin of the CUDA Provider
-(astorise/Magnetar#553) and text.
+took from `main` afterwards is the pins of the CUDA and CPU Providers
+(astorise/Magnetar#553 and #555) and text.
 
 | | Unquantized | GPTQ, packed | GPTQ, dequantized |
 |---|---|---|---|
