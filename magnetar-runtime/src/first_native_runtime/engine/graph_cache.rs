@@ -5,13 +5,14 @@ use super::*;
 /// How many prompt lengths' graphs one loaded model keeps.
 pub(crate) const COMPONENT_GRAPH_CACHE_CAPACITY: usize = 8;
 
-/// The execution graphs one loaded model's Component built, by prompt
-/// length. A loaded model's Component, architecture and identity never
-/// change, so the prompt length is the only input left that the graphs
-/// depend on. Plans are prepared against these exact graphs and every step
-/// dispatches them, so a step can never execute a graph other than the one
-/// its plan was fingerprinted against. Bounded, least recently used first
-/// out.
+/// The execution graphs one loaded model's Component built. Ordinary graphs
+/// are keyed by prompt length and extend graphs by row count. As for ordinary
+/// in-place decode, the absolute position is an execution input: RoPE and
+/// position-range receive the Runtime's advancing override, and causal
+/// attention derives query alignment from the KV and query shapes. Plans are
+/// prepared against these exact graphs and every step dispatches them, so a
+/// step can never execute a graph other than the one its plan was
+/// fingerprinted against. Bounded, least recently used first out.
 #[derive(Clone, Default)]
 pub(crate) struct ComponentGraphCache {
     pub(in crate::first_native_runtime) entries: Arc<Mutex<VecDeque<CachedComponentGraphs>>>,
@@ -35,6 +36,10 @@ pub(crate) struct ComponentGraphCache {
     /// A validated 1.19 Component on the qualified Reference CPU path.
     pub(in crate::first_native_runtime) history_prefill_contract:
         Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the prepared executable Component contract exports
+    /// `build-extend-graph`. Export presence does not bypass invocation or
+    /// execution validation.
+    pub(in crate::first_native_runtime) extend_graph_export: Arc<std::sync::atomic::AtomicBool>,
     /// Whether a graph the Component built took its history as inputs. It
     /// holds for the Component, whatever the length, so it outlives the entry
     /// that showed it.
@@ -73,16 +78,24 @@ pub(crate) fn publish_or_keep(
     }
 }
 
-/// One graph length's graphs.
-pub(in crate::first_native_runtime) type CachedComponentGraphs = (u64, Arc<CachedGraphs>);
-
-/// The cache key of an all-rows graph of `length` rows: the top bit set, so
-/// it never equals a prompt length.
-pub(super) const ALL_ROWS_KEY_BIT: u64 = 1 << 63;
-
-pub(super) fn all_rows_cache_key(length: u64) -> u64 {
-    length | ALL_ROWS_KEY_BIT
+/// A graph-cache key. Extend lengths are a separate key family rather than
+/// being packed into the prompt length, so a verify graph is never mistaken
+/// for a prefill/decode pair of the same length.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::first_native_runtime) enum ComponentGraphCacheKey {
+    Prompt(u64),
+    Extend(u64),
 }
+
+/// The graph family stored under one key.
+#[derive(Clone)]
+pub(in crate::first_native_runtime) enum CachedComponentGraph {
+    Pair(Arc<CachedGraphs>),
+    Extend(Arc<CachedExtendGraph>),
+}
+
+pub(in crate::first_native_runtime) type CachedComponentGraphs =
+    (ComponentGraphCacheKey, CachedComponentGraph);
 
 /// What every step derives from a graph alone: its plan fingerprint and
 /// its execution order. A cached graph never changes, so each is computed
@@ -169,6 +182,22 @@ pub(crate) struct CachedGraphs {
     pub(in crate::first_native_runtime) invalidations: std::sync::atomic::AtomicU64,
 }
 
+/// One `build-extend-graph` row count and its single Decode plan. This is
+/// deliberately not a `CachedGraphs` pair: an extend graph is not a prefill,
+/// and its plan must be prepared for `sequence_length` rows, not for the
+/// ordinary decode plan's hard-coded one row. The graph built on a cache miss
+/// uses that pass's position; later positions execute the same in-place graph
+/// with their own absolute-position override, exactly like ordinary decode.
+pub(crate) struct CachedExtendGraph {
+    pub(in crate::first_native_runtime) graph: ExecutionGraph,
+    pub(in crate::first_native_runtime) memo: GraphExecutionMemo,
+    pub(in crate::first_native_runtime) recurrent: bool,
+    pub(in crate::first_native_runtime) fingerprint: u64,
+    plans: std::sync::Mutex<Option<(FirstNativePlanCacheKey, PreparedExecutionPlan)>>,
+    preparations: std::sync::atomic::AtomicU64,
+    invalidations: std::sync::atomic::AtomicU64,
+}
+
 /// A stable digest of a graph's content: operators, attributes, edges with
 /// their descriptors and cache metadata. Two graphs with the same digest
 /// are prepared identically. Computed once per graph build, not per request.
@@ -190,6 +219,14 @@ pub(crate) fn graph_content_fingerprint(graphs: &FirstNativeComponentGraphs) -> 
     digest.0.finish()
 }
 
+/// The single-graph counterpart of [`graph_content_fingerprint`].
+fn extend_graph_content_fingerprint(graph: &ExecutionGraph) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut digest = std::collections::hash_map::DefaultHasher::new();
+    format!("{graph:?}").hash(&mut digest);
+    digest.finish()
+}
+
 /// Whether every node binding of `plans` still names the Prepared Kernel
 /// the registry has active for it, at the same generation and Device, and
 /// whose Kernel is not revoked (trust). A binding without a Prepared Kernel
@@ -198,30 +235,38 @@ pub(crate) fn plan_bindings_current(
     registry: &KernelRegistry,
     plans: &FirstNativePreparedPlans,
 ) -> bool {
-    [&plans.prefill, &plans.decode].into_iter().all(|plan| {
-        plan.node_bindings.iter().all(|binding| {
-            if registry.is_kernel_revoked(&binding.kernel) {
-                return false;
-            }
-            match (
-                &binding.prepared_kernel,
-                &binding.prepared_kernel_generation,
-            ) {
-                (None, None) => true,
-                (Some(id), Some(generation)) => registry
-                    .active_prepared_kernel(&binding.kernel)
-                    .is_some_and(|active| {
-                        &active.id == id
-                            && &active.generation == generation
-                            && active.provider == binding.provider
-                            && binding
-                                .device
-                                .as_ref()
-                                .is_none_or(|device| *device == active.device)
-                    }),
-                _ => false,
-            }
-        })
+    [&plans.prefill, &plans.decode]
+        .into_iter()
+        .all(|plan| prepared_plan_bindings_current(registry, plan))
+}
+
+/// The single-plan form used by both ordinary pairs and extend graphs.
+pub(crate) fn prepared_plan_bindings_current(
+    registry: &KernelRegistry,
+    plan: &PreparedExecutionPlan,
+) -> bool {
+    plan.node_bindings.iter().all(|binding| {
+        if registry.is_kernel_revoked(&binding.kernel) {
+            return false;
+        }
+        match (
+            &binding.prepared_kernel,
+            &binding.prepared_kernel_generation,
+        ) {
+            (None, None) => true,
+            (Some(id), Some(generation)) => registry
+                .active_prepared_kernel(&binding.kernel)
+                .is_some_and(|active| {
+                    &active.id == id
+                        && &active.generation == generation
+                        && active.provider == binding.provider
+                        && binding
+                            .device
+                            .as_ref()
+                            .is_none_or(|device| *device == active.device)
+                }),
+            _ => false,
+        }
     })
 }
 
@@ -301,30 +346,42 @@ fn plans_pass_live_guards(
     plans: &FirstNativePreparedPlans,
     prompt_token_count: u64,
 ) -> bool {
-    let mut prefill = plans.prefill.clone();
-    let mut decode = plans.decode.clone();
-    let prefill_devices = plan_device_ids(&plans.prefill);
-    let decode_devices = plan_device_ids(&plans.decode);
-    prefill
+    prepared_plan_passes_live_guards(
+        runtime,
+        provider,
+        &plans.prefill,
+        PreparedExecutionPhase::Prefill,
+        prompt_token_count,
+    ) && prepared_plan_passes_live_guards(
+        runtime,
+        provider,
+        &plans.decode,
+        PreparedExecutionPhase::Decode,
+        1,
+    )
+}
+
+/// Live guard check for one plan, on a copy so the cached plan records
+/// nothing. Extend graphs use their real multi-row Decode length here.
+fn prepared_plan_passes_live_guards(
+    runtime: &Runtime,
+    provider: &ProviderBinding,
+    plan: &PreparedExecutionPlan,
+    phase: PreparedExecutionPhase,
+    token_count: u64,
+) -> bool {
+    let devices = plan_device_ids(plan);
+    let mut candidate = plan.clone();
+    candidate
         .execute_ready_path(&live_first_native_plan_context(
             runtime,
             provider,
-            &prefill_devices,
-            PreparedExecutionPhase::Prefill,
-            prompt_token_count,
+            &devices,
+            phase,
+            token_count,
         ))
         .is_ok()
-        && decode
-            .execute_ready_path(&live_first_native_plan_context(
-                runtime,
-                provider,
-                &decode_devices,
-                PreparedExecutionPhase::Decode,
-                1,
-            ))
-            .is_ok()
-        && plan_workspace_admitted(runtime, provider, &plans.prefill)
-        && plan_workspace_admitted(runtime, provider, &plans.decode)
+        && plan_workspace_admitted(runtime, provider, plan)
 }
 
 impl CachedGraphs {
@@ -451,6 +508,94 @@ impl CachedGraphs {
     }
 }
 
+impl CachedExtendGraph {
+    pub(crate) fn new(graph: ExecutionGraph) -> Self {
+        let recurrent = super::super::recurrent_state::has_recurrent_state(&graph);
+        let fingerprint = extend_graph_content_fingerprint(&graph);
+        Self {
+            graph,
+            memo: GraphExecutionMemo::default(),
+            recurrent,
+            fingerprint,
+            plans: std::sync::Mutex::new(None),
+            preparations: std::sync::atomic::AtomicU64::new(0),
+            invalidations: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// A copy of the cached multi-row Decode plan when every live binding
+    /// and guard still matches; otherwise a freshly prepared plan. Every call
+    /// revalidates the binding and live guards; callers need no unbounded
+    /// per-position plan map of their own.
+    pub(crate) fn prepared_plan(
+        &self,
+        runtime: &Runtime,
+        instance: &ModelInstanceId,
+        sequence_length: u64,
+        provider: &ProviderBinding,
+    ) -> Result<PreparedExecutionPlan, E2eConformanceError> {
+        let status = require_ready_first_native_instance(runtime, instance)?;
+        let mutation_version = status.status().mutation_version;
+        let key = FirstNativePlanCacheKey {
+            instance: instance.clone(),
+            mutation_version,
+            provider: provider.clone(),
+            devices: provider_device_states(runtime, provider),
+            registry_revision: runtime.kernel_registry().revision(),
+            graph_fingerprint: self.fingerprint,
+            prompt_token_count: sequence_length,
+        };
+        {
+            let mut slot = self.plans.lock().unwrap();
+            match slot.as_ref() {
+                Some((cached_key, plan))
+                    if *cached_key == key
+                        && prepared_plan_bindings_current(runtime.kernel_registry(), plan)
+                        && prepared_plan_passes_live_guards(
+                            runtime,
+                            provider,
+                            plan,
+                            PreparedExecutionPhase::Decode,
+                            sequence_length,
+                        ) =>
+                {
+                    return Ok(plan.clone());
+                }
+                Some(_) => {
+                    *slot = None;
+                    self.invalidations
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                None => {}
+            }
+        }
+        let plan = prepare_first_native_plan_for_graph(
+            runtime,
+            &self.graph,
+            instance,
+            mutation_version,
+            sequence_length,
+            PreparedExecutionPlanGeneration::new(1),
+            provider,
+        )?;
+        self.preparations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self.plans.lock().unwrap() = Some((key, plan.clone()));
+        Ok(plan)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preparations(&self) -> u64 {
+        self.preparations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidations(&self) -> u64 {
+        self.invalidations
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 impl std::ops::Deref for CachedGraphs {
     type Target = FirstNativeComponentGraphs;
 
@@ -477,25 +622,37 @@ pub(in crate::first_native_runtime) fn provider_advertises_operator(
 }
 
 impl ComponentGraphCache {
-    pub(crate) fn get(&self, prompt_token_count: u64) -> Option<Arc<CachedGraphs>> {
+    fn get_entry(&self, key: &ComponentGraphCacheKey) -> Option<CachedComponentGraph> {
         let mut entries = self.entries.lock().unwrap();
-        let index = entries
-            .iter()
-            .position(|(count, _)| *count == prompt_token_count)?;
+        let index = entries.iter().position(|(candidate, _)| candidate == key)?;
         let entry = entries.remove(index)?;
-        let graphs = Arc::clone(&entry.1);
+        let graphs = entry.1.clone();
         entries.push_back(entry);
         Some(graphs)
     }
 
-    /// The all-rows verification graphs of `length` rows, cached beside the
-    /// prompt graphs under a key no prompt length can take.
-    pub(crate) fn get_all_rows(&self, length: u64) -> Option<Arc<CachedGraphs>> {
-        self.get(all_rows_cache_key(length))
+    fn insert_entry(&self, key: ComponentGraphCacheKey, graphs: CachedComponentGraph) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|(candidate, _)| *candidate != key);
+        if entries.len() == COMPONENT_GRAPH_CACHE_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back((key, graphs));
     }
 
-    pub(crate) fn insert_all_rows(&self, length: u64, graphs: Arc<CachedGraphs>) {
-        self.insert(all_rows_cache_key(length), graphs);
+    pub(crate) fn get(&self, prompt_token_count: u64) -> Option<Arc<CachedGraphs>> {
+        match self.get_entry(&ComponentGraphCacheKey::Prompt(prompt_token_count))? {
+            CachedComponentGraph::Pair(graphs) => Some(graphs),
+            CachedComponentGraph::Extend(_) => None,
+        }
+    }
+
+    /// The extend graph for this row count, reused at every absolute position.
+    pub(crate) fn get_extend(&self, sequence_length: u64) -> Option<Arc<CachedExtendGraph>> {
+        match self.get_entry(&ComponentGraphCacheKey::Extend(sequence_length))? {
+            CachedComponentGraph::Extend(graphs) => Some(graphs),
+            CachedComponentGraph::Pair(_) => None,
+        }
     }
 
     /// Whether the Component takes its KV history as graph inputs, known from
@@ -510,12 +667,17 @@ impl ComponentGraphCache {
             self.history_inputs
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let mut entries = self.entries.lock().unwrap();
-        entries.retain(|(count, _)| *count != prompt_token_count);
-        if entries.len() == COMPONENT_GRAPH_CACHE_CAPACITY {
-            entries.pop_front();
-        }
-        entries.push_back((prompt_token_count, graphs));
+        self.insert_entry(
+            ComponentGraphCacheKey::Prompt(prompt_token_count),
+            CachedComponentGraph::Pair(graphs),
+        );
+    }
+
+    pub(crate) fn insert_extend(&self, sequence_length: u64, graphs: Arc<CachedExtendGraph>) {
+        self.insert_entry(
+            ComponentGraphCacheKey::Extend(sequence_length),
+            CachedComponentGraph::Extend(graphs),
+        );
     }
 
     /// Fuses graphs for `provider` from now on, or stops fusing with
@@ -582,6 +744,17 @@ impl ComponentGraphCache {
         self.history_prefill_contract
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
         self.entries.lock().unwrap().clear();
+    }
+
+    pub(crate) fn set_extend_graph_export(&self, present: bool) {
+        self.extend_graph_export
+            .store(present, std::sync::atomic::Ordering::Relaxed);
+        self.entries.lock().unwrap().clear();
+    }
+
+    pub(crate) fn supports_extend_graph(&self) -> bool {
+        self.extend_graph_export
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn supports_history_prefill(&self) -> bool {
@@ -673,16 +846,15 @@ impl ComponentGraphCache {
         self.prepare_with_gather(runtime, graphs, graph_length, true)
     }
 
-    /// As [`Self::prepare`], but the prefill keeps every row's logits: a
-    /// verification pass selects a choice per drafted row, so no row is
-    /// left to the logits gather.
-    pub(crate) fn prepare_all_rows(
+    /// Optimizes one extend graph without adding a prefill logits gather.
+    /// Every logits row is needed to accept or reject its corresponding draft.
+    pub(crate) fn prepare_extend(
         &self,
         runtime: &Runtime,
-        graphs: FirstNativeComponentGraphs,
-        graph_length: u64,
-    ) -> CachedGraphs {
-        self.prepare_with_gather(runtime, graphs, graph_length, false)
+        graph: ExecutionGraph,
+    ) -> CachedExtendGraph {
+        let graph = self.optimize_extend(runtime, graph);
+        CachedExtendGraph::new(graph)
     }
 
     pub(super) fn prepare_with_gather(
@@ -732,6 +904,18 @@ impl ComponentGraphCache {
             graphs.decode_node_count -= removed;
         }
         graphs
+    }
+
+    /// Single-graph counterpart of [`Self::optimize`], with the same fusion
+    /// gate and validated graph passes.
+    fn optimize_extend(&self, runtime: &Runtime, mut graph: ExecutionGraph) -> ExecutionGraph {
+        if let Some(provider) = self.fusion.lock().unwrap().clone() {
+            graph = self.fuse_graph(runtime, &provider, graph).0;
+        }
+        if self.graph_passes_enabled() {
+            graph = self.run_graph_passes(&graph).0;
+        }
+        graph
     }
 
     /// Whether the validated graph passes run on built graphs.
@@ -805,8 +989,25 @@ impl ComponentGraphCache {
         &self,
         runtime: &Runtime,
         provider: &ProviderBinding,
-        mut graphs: FirstNativeComponentGraphs,
+        graphs: FirstNativeComponentGraphs,
     ) -> FirstNativeComponentGraphs {
+        let (prefill, prefill_fused) = self.fuse_graph(runtime, provider, graphs.prefill);
+        let (decode, decode_fused) = self.fuse_graph(runtime, provider, graphs.decode);
+        FirstNativeComponentGraphs {
+            prefill,
+            prefill_node_count: graphs.prefill_node_count - prefill_fused,
+            decode,
+            decode_node_count: graphs.decode_node_count - decode_fused,
+        }
+    }
+
+    /// Applies the same ordered, gated fusions to one graph.
+    fn fuse_graph(
+        &self,
+        runtime: &Runtime,
+        provider: &ProviderBinding,
+        mut graph: ExecutionGraph,
+    ) -> (ExecutionGraph, usize) {
         let is_weight = |edge: &TensorEdgeId| weight_tensor_name_from_edge(edge.as_str()).is_some();
         let tensor_parallel = self
             .tensor_parallel
@@ -852,18 +1053,16 @@ impl ComponentGraphCache {
             let (candidate, fused) = pass(graph);
             publish_or_keep(graph, candidate, fused, catalog, &self.rejected_rewrites)
         };
+        let mut total_fused = 0usize;
         for (operator, pass) in passes {
             if !provider_advertises_operator(runtime, provider, operator) {
                 continue;
             }
-            let (prefill, prefill_fused) = gated(&graphs.prefill, &pass);
-            let (decode, decode_fused) = gated(&graphs.decode, &pass);
-            graphs.prefill = prefill;
-            graphs.prefill_node_count -= prefill_fused;
-            graphs.decode = decode;
-            graphs.decode_node_count -= decode_fused;
+            let (next, fused) = gated(&graph, &pass);
+            graph = next;
+            total_fused += fused;
         }
-        graphs
+        (graph, total_fused)
     }
 
     #[cfg(test)]
@@ -872,7 +1071,10 @@ impl ComponentGraphCache {
             .lock()
             .unwrap()
             .iter()
-            .map(|(count, _)| *count)
+            .filter_map(|(key, _)| match key {
+                ComponentGraphCacheKey::Prompt(count) => Some(*count),
+                ComponentGraphCacheKey::Extend(_) => None,
+            })
             .collect()
     }
 }
