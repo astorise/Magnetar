@@ -2,7 +2,7 @@
 # Components (Nemotron, Olala, Laya, ModernBERT, the history probes) derive
 # their manifest from this one: they replace its digest and the contract
 # version of its imports. It keeps the 1.14.0 imports the Qwen manifest had
-# before the checked-in Qwen Component moved to the 1.20.0 contract.
+# before the checked-in Qwen Component moved past 1.14.0 (currently 1.21.0).
 schema: magnetar-component-artifact
 schema_version: 1
 artifact:
