@@ -406,9 +406,8 @@ impl Runtime {
     /// envelope unconsumed. An envelope without a token identity is refused
     /// unless `destination.accept_unidentified_state` is set.
     ///
-    /// A refusal after admission, such as a model quota that does not fit the
-    /// restored pages, has already consumed a single-use envelope, so it must
-    /// be exported again.
+    /// A single-use envelope is consumed only when the restored session is
+    /// returned: every refusal leaves it usable.
     #[allow(clippy::too_many_arguments)]
     pub fn import_session_state(
         &mut self,
@@ -495,7 +494,7 @@ impl Runtime {
             let _ = self.release_kv_cache(&cache);
             let _ = self.kv_caches.forget_released(&cache);
             if let Some(store) = self.inference_states.as_mut() {
-                store.release(&session);
+                store.withdraw(&session);
             }
             self.sessions.remove(&session);
             return Err(error);

@@ -49,7 +49,7 @@ On the supported profile, a snapshot of a model that keeps recurrent state SHALL
 
 ### Requirement: G07 Authorized portable state export import
 
-State export and import SHALL use a versioned bounded envelope with model digests, dtype/layout, positions, component/adapter/tokenizer and state identities, integrity and explicit source/destination authorization; native handles SHALL NOT cross nodes. Source and destination are identifiers in the envelope: carrying it between nodes is not part of this specification. The Runtime export and import entry points SHALL be refused until they are enabled.
+State export and import SHALL use a versioned bounded envelope with model digests, dtype/layout, positions, component/adapter/tokenizer and state identities, integrity and explicit source/destination authorization; native handles SHALL NOT cross nodes. Source and destination are identifiers in the envelope: carrying it between nodes is not part of this specification. The Runtime export and import entry points SHALL be refused until they are enabled. An envelope that allows a single restore SHALL be spent only by an import that exposes its session.
 
 #### Scenario: G07 Qualified execution
 
@@ -61,3 +61,8 @@ State export and import SHALL use a versioned bounded envelope with model digest
 
 - **WHEN** the envelope is replayed outside its authorization, corrupted or incompatible
 - **THEN** import rejects it without state publication and reports a redacted compatibility reason
+
+#### Scenario: A single-use envelope is refused while its state is bound
+
+- **WHEN** the memory quota refuses a K/V store or a recurrent slot after the envelope was admitted
+- **THEN** every allocation made so far is released, and the same envelope restores once the destination has room

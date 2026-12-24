@@ -553,6 +553,85 @@ fn a_quota_refusal_leaves_a_single_use_envelope_unspent() {
     );
 }
 
+/// Raises the memory limit from zero until `bytes` restores into `model`. Every
+/// limit below refuses the restore at another point, and each refusal must
+/// release what was admitted before it and leave the single-use envelope
+/// usable, which the restore that fits then proves. Returns the most
+/// allocations one refused restore had made.
+fn raise_the_limit_until_it_restores(
+    mut model: ProductionLoadedModel,
+    tokens: &[TokenId],
+    bytes: &[u8],
+) -> usize {
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    let restore = |model: &mut ProductionLoadedModel, store: &mut InferenceStateStore| {
+        model.step_import_state(
+            store,
+            bytes,
+            &limits(),
+            &destination(),
+            PromptInput::PlainText(PROMPT.into()),
+            8,
+            tokens,
+        )
+    };
+    let mut made = 0;
+    let mut limit = 0;
+    let restored = loop {
+        *model.runtime.memory_mut() =
+            crate::memory::MemoryManager::new(crate::memory::MemoryManagerConfig {
+                max_runtime_bytes: Some(limit),
+                ..crate::memory::MemoryManagerConfig::default()
+            });
+        let caches = model.runtime.kv_caches().caches().count();
+        match restore(&mut model, &mut store) {
+            Ok((session, _)) => break session,
+            Err(InferenceStateError::QuotaExceeded { field: "memory" }) => {}
+            Err(other) => panic!("a limit of {limit} bytes gave {other}"),
+        }
+        let memory = model.runtime.memory();
+        let live = memory
+            .allocations()
+            .filter(|allocation| memory.is_live_allocation(allocation.id))
+            .count();
+        assert_eq!(live, 0, "a limit of {limit} bytes");
+        assert_eq!(model.runtime.kv_caches().caches().count(), caches);
+        assert_eq!(store.reserved_bytes(), 0);
+        assert_eq!(store.consumed_envelope_count(), 0);
+        made = made.max(memory.allocations().count());
+        limit += 32;
+        assert!(limit < 1 << 16, "the restore never fits");
+    };
+    assert_eq!(restored.committed_tokens(), tokens);
+    assert_eq!(store.consumed_envelope_count(), 1);
+    // Without a limit, so that only the ledger can refuse the second restore.
+    *model.runtime.memory_mut() =
+        crate::memory::MemoryManager::new(crate::memory::MemoryManagerConfig::default());
+    assert_eq!(
+        restore(&mut model, &mut store).err(),
+        Some(InferenceStateError::Replayed)
+    );
+    made
+}
+
+#[test]
+fn a_restore_refused_while_binding_releases_everything_and_leaves_the_envelope_unspent() {
+    let mut model = loaded_model();
+    let mut source = begin(&mut model, 8);
+    let tokens = commit_greedy(&mut model, &mut source, 3);
+    let bytes = export_hybrid(&mut model, &source).expect("a session exports");
+    model.step_cancel(&mut source).expect("the source ends");
+    let made = raise_the_limit_until_it_restores(model, &tokens, &bytes);
+    assert_eq!(made, 1, "the K store is admitted, then the V store refused");
+
+    // The hybrid fixture's one layer keeps two recurrent slots and no K/V.
+    let mut model = hybrid_model();
+    let (mut source, tokens, bytes) = hybrid_export(&mut model);
+    model.step_cancel(&mut source).expect("the source ends");
+    let made = raise_the_limit_until_it_restores(model, &tokens, &bytes);
+    assert_eq!(made, 1, "one slot is admitted, then the other refused");
+}
+
 #[test]
 fn a_restored_snapshot_is_released_from_the_caller_store_by_the_session_id() {
     let mut model = loaded_model();
