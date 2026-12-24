@@ -24,6 +24,11 @@ fn the_report_counts_each_form_apart() {
             8 << 20,
         ),
         ("d", WeightStorageForm::FullPrecision, 1 << 19),
+        (
+            "h",
+            WeightStorageForm::DequantizedAtIngestion(ModelQuantizationFormat::Awq),
+            2 << 20,
+        ),
         ("e", WeightStorageForm::RowTable, 0),
         (
             "f",
@@ -43,13 +48,14 @@ fn the_report_counts_each_form_apart() {
     }
     assert_eq!(
         report.to_string(),
-        "7 weights: 1 dequantized from q4_k (declined by the Provider) 8.0 MiB, \
+        "8 weights: 1 dequantized from awq (by its loader) 2.0 MiB, \
+         1 dequantized from q4_k (declined by the Provider) 8.0 MiB, \
          1 dequantized from q8_0 (not offered packed) 4.0 MiB, \
          1 expert tables q2_0 0.0 MiB, 1 full precision 0.5 MiB, \
          2 packed q4_k 2.0 MiB, 1 read by row 0.0 MiB"
     );
     let dequantized: Vec<_> = report.dequantized().map(|(name, _)| name).collect();
-    assert_eq!(dequantized, ["c", "g"]);
+    assert_eq!(dequantized, ["c", "g", "h"]);
     report.clear();
     assert_eq!(report.iter().count(), 0);
 }
