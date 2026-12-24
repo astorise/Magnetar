@@ -506,6 +506,54 @@ fn restore_is_refused_when_the_snapshot_would_overflow_the_session_capacity() {
 }
 
 #[test]
+fn a_quota_refusal_leaves_a_single_use_envelope_unspent() {
+    let mut model = loaded_model();
+    let mut source = begin(&mut model, 16);
+    let prefix = committed_greedy_prefix(&mut model, &mut source, 3);
+    let rng = inspectable_rng(&SamplingRngState::inspectable(vec![0; 8]));
+    let bytes = model
+        .step_export_state(
+            &source,
+            &rng,
+            single_use_authorization("quota-refusal"),
+            &limits(),
+        )
+        .expect("export");
+    let mut store = InferenceStateStore::new(RESTORE_BUDGET);
+    // The refused restore must not spend the envelope: the same bytes restore
+    // afterwards at a destination that fits, instead of `Replayed`.
+    let mut tight = destination();
+    tight.max_committed_tokens = 1;
+    assert!(matches!(
+        model
+            .step_import_state(
+                &mut store,
+                &bytes,
+                &limits(),
+                &tight,
+                PromptInput::PlainText(PROMPT.into()),
+                16,
+                &prefix,
+            )
+            .err(),
+        Some(InferenceStateError::QuotaExceeded { .. })
+    ));
+    let restored = model.step_import_state(
+        &mut store,
+        &bytes,
+        &limits(),
+        &destination(),
+        PromptInput::PlainText(PROMPT.into()),
+        16,
+        &prefix,
+    );
+    assert!(
+        restored.is_ok(),
+        "a single-use envelope refused for quota is still unspent"
+    );
+}
+
+#[test]
 fn a_restored_snapshot_is_released_from_the_caller_store_by_the_session_id() {
     let mut model = loaded_model();
     let mut source = begin(&mut model, 8);

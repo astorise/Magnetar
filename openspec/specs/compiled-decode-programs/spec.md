@@ -39,6 +39,7 @@ A replayed step SHALL submit the same Kernels as the per-node step, in the same 
 
 - **WHEN** a replayed step reads a row table
 - **THEN** it reads the rows of its own tokens, not those of the steps the program was built from
+- **Test status:** not tested. No test in `magnetar-runtime/src/first_native_runtime/decode_program/tests.rs` replays a row table; this scenario is claimed, not checked.
 
 ### Requirement: A program does not outlive what it was built against
 
