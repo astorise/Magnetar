@@ -1134,6 +1134,135 @@ fn pool_set_bytes_match_the_formula_on_every_geometry_with_the_default_report() 
     );
 }
 
+/// The precisions `variables` name.
+fn precisions_named(variables: &[(&str, &str)]) -> Result<KvPrecisions, String> {
+    KvPrecisions::from_lookup(|name| {
+        let found = variables.iter().find(|(variable, _)| *variable == name);
+        found.map(|(_, value)| (*value).to_owned())
+    })
+}
+
+/// `MAGNETAR_KV_PRECISION` names both roles, and the variable of a role goes
+/// before it (`quantize-kv-history` 1.1). Nothing set is f32.
+#[test]
+fn the_environment_names_the_precision_of_both_roles_or_of_each() {
+    let pair = |k, v| {
+        Ok(KvPrecisions {
+            k,
+            v,
+            exact_rows: 0,
+        })
+    };
+    use KvStorePrecision::{Bf16, F32, Q8_0, Tq4};
+    assert_eq!(precisions_named(&[]), pair(F32, F32));
+    let both = ("MAGNETAR_KV_PRECISION", "q8_0");
+    let (k, v) = (
+        ("MAGNETAR_KV_PRECISION_K", "bf16"),
+        ("MAGNETAR_KV_PRECISION_V", "bf16"),
+    );
+    assert_eq!(precisions_named(&[both]), pair(Q8_0, Q8_0));
+    assert_eq!(precisions_named(&[both, k]), pair(Bf16, Q8_0));
+    assert_eq!(precisions_named(&[both, v]), pair(Q8_0, Bf16));
+    assert_eq!(precisions_named(&[k]), pair(Bf16, F32));
+    assert_eq!(precisions_named(&[v]), pair(F32, Bf16));
+    // The exact head is TurboQuant's alone, 1,024 rows unless it is named.
+    let rows = ("MAGNETAR_KV_EXACT_ROWS", "64");
+    assert_eq!(precisions_named(&[both, rows]), pair(Q8_0, Q8_0));
+    let turboquant = ("MAGNETAR_KV_PRECISION", "tq4");
+    for (variables, exact_rows) in [(vec![turboquant], 1024), (vec![turboquant, rows], 64)] {
+        assert_eq!(
+            precisions_named(&variables),
+            Ok(KvPrecisions {
+                k: Tq4,
+                v: Tq4,
+                exact_rows,
+            })
+        );
+    }
+}
+
+/// A value no precision has is refused by the variable's name, and the
+/// model's stores are then f32 with that reason recorded.
+#[test]
+fn a_misspelt_kv_precision_is_refused_and_recorded() {
+    for name in [
+        "MAGNETAR_KV_PRECISION",
+        "MAGNETAR_KV_PRECISION_K",
+        "MAGNETAR_KV_PRECISION_V",
+        "MAGNETAR_KV_EXACT_ROWS",
+    ] {
+        let reason = precisions_named(&[(name, "q9_0")]).expect_err(name);
+        assert!(reason.contains(&format!("{name}='q9_0'")), "{reason}");
+
+        let pool = KvStorePool::with_max_bytes(1 << 20);
+        pool.0.lock().unwrap().requested_precisions = Err(reason.clone());
+        let resolved = pool.resolve_precisions(|_| panic!("nothing was requested"));
+        assert_eq!(resolved, KvPrecisions::default());
+        let resolution = pool.precision_resolution().expect("it is recorded");
+        assert_eq!(resolution.fallbacks, [reason]);
+    }
+}
+
+/// A loaded model's pool asks for what the process's environment names. Run
+/// again in a process of its own, whose variables no other test sees.
+#[test]
+fn a_models_pool_reads_the_environment() {
+    const CHILD: &str = "MAGNETAR_TEST_KV_POOL_ENVIRONMENT";
+    if std::env::var_os(CHILD).is_some() {
+        let pool = KvStorePool::default();
+        let requested = pool.0.lock().unwrap().requested_precisions.clone();
+        let named = KvPrecisions {
+            k: KvStorePrecision::Q8_0,
+            v: KvStorePrecision::Bf16,
+            exact_rows: 0,
+        };
+        assert_eq!(requested, Ok(named));
+        return;
+    }
+    let path = concat!(module_path!(), "::a_models_pool_reads_the_environment");
+    let name = path.split_once("::").expect("the crate's name first").1;
+    let child = std::process::Command::new(std::env::current_exe().expect("this test's binary"))
+        .args([name, "--exact"])
+        .env(CHILD, "1")
+        .env(KV_PRECISION_ENV, "q8_0")
+        .env(KV_PRECISION_V_ENV, "bf16")
+        .env_remove(KV_PRECISION_K_ENV)
+        .output()
+        .expect("the test runs again");
+    let output = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{output}");
+    assert!(output.contains("1 passed"), "it ran nothing: {output}");
+}
+
+/// K and V stores are each created in the precision asked for their role
+/// (`quantize-kv-history` 1.1).
+#[test]
+fn each_roles_stores_are_created_in_its_own_precision() {
+    use KvStorePrecision::{Bf16, F32};
+    for (key, (k, v)) in [("k", (Bf16, F32)), ("v", (F32, Bf16))] {
+        let mut harness = Harness::new(None).unwrap();
+        let precisions = KvPrecisions {
+            k,
+            v,
+            exact_rows: 0,
+        };
+        let request = harness.request_in_precisions(key, &[3, 9, 4], 3, Some(precisions));
+        harness.prefill(&request, true).expect("the prefill runs");
+        let spec = harness.engine.kv_pool.current(key).expect("a set");
+        assert_eq!(spec.precisions, precisions);
+        let set = spec.pool_set.expect("a bucketed prefill pools its stores");
+        for (role, precision) in [("k", k), ("v", v)] {
+            let store = pooled_kv_store_id(set, 0, role);
+            let stored = harness.provider.executor().kv_store_precision(&store);
+            assert_eq!(
+                stored.map_or(F32, |(precision, _)| precision),
+                precision,
+                "{role} stores when {key} is bf16"
+            );
+        }
+    }
+}
+
 /// A set serves only requests whose stores use the precisions it was
 /// created in (`turboquant-kv-history`), and reports them.
 #[test]

@@ -488,6 +488,23 @@ fn prefix_reuse_under_bf16_kv_is_a_safe_miss() {
     );
 }
 
+/// The key a prefix is registered and looked up under names the precision of
+/// the session's stores (`quantize-kv-history` 1.3); f32 is not named.
+#[test]
+fn a_prefix_key_names_the_precision_of_the_sessions_stores() {
+    for (precision, mode) in [
+        (KvStorePrecision::F32, None),
+        (KvStorePrecision::Bf16, Some("kv-precision:k=bf16,v=bf16")),
+    ] {
+        let mut model = kv_precision_model(precision, false);
+        let session = model
+            .begin_step_session(PromptInput::PlainText("abcd".into()), 1)
+            .expect("session begins");
+        let key = model.prefix_compatibility(&session, None);
+        assert_eq!(key.quantization_mode.as_deref(), mode);
+    }
+}
+
 /// Prefix rows are shared only between sessions begun under the same scope
 /// key: a different key, or no key on either side, is a safe miss, and the
 /// refused session still prefills the whole prompt.

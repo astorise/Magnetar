@@ -153,6 +153,24 @@ fn a_kv_history_is_only_continued_in_its_recorded_precisions() {
     assert_eq!(recorded.compatibility.quantization_mode, None);
     assert_eq!(recorded.layout.quantization, None);
 
+    // A history in another precision names it in both.
+    let engine_bf16 = new_kv_lifecycle_engine(&fixture);
+    engine_bf16
+        .kv_pool
+        .resolve_precisions_to(KvPrecisions::uniform(KvStorePrecision::Bf16));
+    let request_bf16 =
+        kv_lifecycle_test_request(&fixture, &runtime, &instance, "kv-bf16", None, &[1, 2])
+            .expect("request");
+    let prefill_bf16 = engine_bf16
+        .execute_generation_step(&mut runtime, &request_bf16, &[], Some(&mut plans.prefill))
+        .expect("bf16 prefill");
+    let cache = prefill_cache_id_from_step(&prefill_bf16).expect("cache");
+    let recorded = runtime.kv_cache(&cache).expect("the history's cache");
+    let mode = Some("kv-precision:k=bf16,v=bf16");
+    assert_eq!(recorded.compatibility.quantization_mode.as_deref(), mode);
+    let layout = recorded.layout.quantization.as_ref();
+    assert_eq!(layout.map(|layout| layout.mode.as_str()), mode);
+
     engine
         .kv_pool
         .resolve_precisions_to(KvPrecisions::uniform(KvStorePrecision::Tq4));

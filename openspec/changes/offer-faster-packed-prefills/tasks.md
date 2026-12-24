@@ -9,4 +9,4 @@ Tests 1.1 and 1.2 name need a GPU: without one they return at once and report su
 ## 2. Qualification
 
 - [x] 2.1 Time to first token on three checkpoints (run 51358293966, `design.md`).
-- [x] 2.2 The numbers of A3 for each option over 48 texts and three checkpoints: 128 greedy tokens, and the perplexity of the 128 tokens that follow, whose change must be at most 2 %. The largest is +0.45 % (run 51367029693: the three measurements passed, the job is red for a control that ran after them, `design.md`).
+- [x] 2.2 The numbers of A3 for each option over 48 texts and three checkpoints: 128 greedy tokens, and the perplexity of the 128 tokens that follow, whose change must be at most 2 %. The largest is +0.45 %, Qwen2.5 0.5B with int8, measured twice with the same result: run 51449843435 is green. Mistral 7B and Gemma 4 E2B were measured in run 51367029693, whose three measurements passed and whose job is red for a control that ran after them (`design.md`).
