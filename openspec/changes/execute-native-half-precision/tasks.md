@@ -1,7 +1,7 @@
 ## 1. Scope and compatibility
 
 - [x] 1.1 Reconcile B01, B02 with the existing contracts linked in proposal.md and record the exact initial supported profile. Recorded in design.md: lossless bfloat16 weight storage.
-- [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
+- [x] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets. Confirmed 2026-12-24 from [`docs/owner-decisions.md`](../../../docs/owner-decisions.md): hardware is the `arc-gpu-magnetar` runner alone and checkpoints are those whose licence allows publishing measurements (A2); thresholds, runs and the 90 % memory ceiling are A3's; the profile is the second one of A1, narrowed by I8. Of the upstream gates in `qualify-real-checkpoint-performance`, A02 is met (3.1 to 3.3) and A03 is not (4.1 and 4.2 are open: no matrix separates discovery, compute and production support per Device yet). That does not block the tasks below; it keeps this profile from being labelled production-validated.
 - [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation. No WIT change: `ProviderExecutionApi::write_weight_tensor` only.
 
 ## 2. B01 End to end native half precision
