@@ -138,6 +138,131 @@ pub fn run_first_native_graph_with_provider(
     )
 }
 
+/// Runs a real Component prefill and multi-row extend over the same populated
+/// in-place KV stores on one loaded Model Instance. This is the public
+/// Provider-qualification counterpart of production `run_verify_pass`:
+/// `KvStoreSpec` and the layer-state internals stay private, while callers
+/// supply the Component's own graphs and receive the extend logits and updated
+/// opaque layer state. Every returned layer must report exactly
+/// `prompt + extension` rows; a copy-based history cannot satisfy that check.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub fn run_first_native_extend_graph_with_provider(
+    provider: Arc<dyn Provider>,
+    fixture: &E2eFixture,
+    prefill_graph: &ExecutionGraph,
+    extend_graph: &ExecutionGraph,
+    kv_cache_id: &KvCacheId,
+    prompt_token_ids: &[u32],
+    extend_token_ids: &[u32],
+) -> Result<FirstNativeProviderRunOutcome, E2eConformanceError> {
+    if prompt_token_ids.is_empty() || extend_token_ids.is_empty() {
+        return Err(E2eConformanceError::GenerationFailed {
+            reason: "an in-place extend qualification needs nonempty prompt and extension inputs"
+                .into(),
+        });
+    }
+    let prompt_rows = prompt_token_ids.len() as u64;
+    let extend_rows = extend_token_ids.len() as u64;
+    let capacity = prompt_rows.checked_add(extend_rows).ok_or_else(|| {
+        E2eConformanceError::GenerationFailed {
+            reason: "the extend qualification's KV capacity overflows".into(),
+        }
+    })?;
+    let provider_binding = ProviderBinding::new(provider.metadata().name.clone());
+    let mut runtime = build_runtime_with_model_execution_engine_and_provider(fixture, provider)?;
+    let (instance, _) =
+        load_fixture_instance_for_provider(fixture, &mut runtime, &provider_binding)?;
+    let mutation_version = require_ready_first_native_instance(&runtime, &instance)?
+        .status()
+        .mutation_version;
+    let mut prefill_plan = prepare_first_native_plan_for_graph(
+        &runtime,
+        prefill_graph,
+        &instance,
+        mutation_version,
+        prompt_rows,
+        PreparedExecutionPlanGeneration::new(1),
+        &provider_binding,
+    )?;
+    let mut extend_plan = prepare_first_native_plan_for_graph(
+        &runtime,
+        extend_graph,
+        &instance,
+        mutation_version,
+        extend_rows,
+        PreparedExecutionPlanGeneration::new(1),
+        &provider_binding,
+    )?;
+    let ids = |token_ids: &[u32]| {
+        HostTensor::new(
+            [token_ids.len() as u64],
+            token_ids.iter().map(|id| *id as f32).collect::<Vec<_>>(),
+        )
+        .map_err(|error| E2eConformanceError::GenerationFailed {
+            reason: error.to_string(),
+        })
+    };
+    let stores = KvStoreSpec::owned(capacity);
+    let (_, _, prefill_layer_kv, _) = execute_first_native_graph_namespaced(
+        &mut runtime,
+        fixture,
+        &instance,
+        kv_cache_id,
+        prefill_graph,
+        &mut prefill_plan,
+        BTreeMap::from([(TensorEdgeId::new("input.token_ids"), ids(prompt_token_ids)?)]),
+        None,
+        Some(0),
+        &mut Vec::new(),
+        MaterializedEdges::Only(&["logits"]),
+        None,
+        Some(stores),
+        None,
+        true,
+    )
+    .map_err(E2eConformanceError::from)?;
+    if prefill_layer_kv.is_empty()
+        || prefill_layer_kv
+            .values()
+            .any(|layer| layer.rows != Some(prompt_rows))
+    {
+        return Err(E2eConformanceError::GenerationFailed {
+            reason: "the qualification prefill did not produce in-place prompt rows".into(),
+        });
+    }
+    let (dispatch, bindings, layer_kv, resolved_provider) = execute_first_native_graph_namespaced(
+        &mut runtime,
+        fixture,
+        &instance,
+        kv_cache_id,
+        extend_graph,
+        &mut extend_plan,
+        BTreeMap::from([(TensorEdgeId::new("input.token_ids"), ids(extend_token_ids)?)]),
+        Some(&prefill_layer_kv),
+        Some(prompt_rows),
+        &mut Vec::new(),
+        MaterializedEdges::Only(&["logits"]),
+        None,
+        Some(stores),
+        None,
+        true,
+    )
+    .map_err(E2eConformanceError::from)?;
+    if layer_kv.is_empty() || layer_kv.values().any(|layer| layer.rows != Some(capacity)) {
+        return Err(E2eConformanceError::GenerationFailed {
+            reason: "the extend graph did not continue the in-place KV stores".into(),
+        });
+    }
+    Ok(FirstNativeProviderRunOutcome {
+        runtime,
+        instance,
+        dispatch,
+        bindings,
+        resolved_provider,
+        layer_kv,
+    })
+}
+
 /// Run a graph against the conformance fixture with explicitly supplied input
 /// edge values, including any test weights, and return selected output edges.
 ///

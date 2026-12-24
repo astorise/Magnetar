@@ -1,16 +1,14 @@
 //! `audit-complet-cuda-hot-path-2026-09-08` P1-1: the real first-native
-//! CUDA end-to-end proof the audit asked for, distinct from
-//! `magnetar-provider-cuda`'s own `tests_hardware_hot_path.rs` (which
-//! deliberately reimplements the generic Kernel dispatch contract because
-//! it cannot reach `magnetar-runtime`'s private Qwen-specific dispatch
-//! functions). Both tests here drive
-//! `magnetar_runtime::run_first_native_graph_with_provider[_and_weights]`
-//! -- real Model Loading, real weight materialization, a real Prepared
-//! Execution Plan bound to CUDA, and the actual `execute_first_native_graph`
-//! dispatch entrypoint every production first-native call goes through --
-//! against a real, registered `CudaProvider`.
+//! External-Provider end-to-end proofs, distinct from each Provider's own
+//! hardware tests (which cannot reach `magnetar-runtime`'s private
+//! Qwen-specific dispatch functions). These tests drive real Model Loading,
+//! weight materialization, Prepared Execution Plans and the actual
+//! `execute_first_native_graph` entrypoint through the public Runtime helpers,
+//! against the external `providers/cpu` and `providers/cuda` crates. The
+//! extend-graph tests also prove the in-place KV path against a full-sequence
+//! Reference CPU oracle.
 //!
-//! Graph provenance differs deliberately between the two tests:
+//! Graph provenance differs deliberately between the original two tests:
 //!
 //! - `real_qwen_model_instance_...` uses
 //!   `build_first_native_graphs_from_real_qwen_component`, invoking the
@@ -39,9 +37,11 @@
 //!   without touching the Component-vs-Rust-graph production boundary at
 //!   all.
 //!
-//! Skips cleanly (returns without assertions) when no compatible CUDA
-//! driver/device is present, matching every other hardware-gated test in
-//! `magnetar-provider-cuda`.
+//! CUDA-only tests skip cleanly when no compatible driver/device is present,
+//! matching every other hardware-gated test in `magnetar-provider-cuda`.
+//! With `MAGNETAR_REQUIRE_CUDA=1` they fail instead, so the GPU workflow
+//! cannot pass without running the hardware path. The Reference CPU and
+//! external `providers/cpu` qualification always runs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -52,18 +52,21 @@ use magnetar_runtime::qwen_model_component::{
     qwen_architecture_implementation, validate_first_native_model_artifact,
 };
 use magnetar_runtime::{
-    ComputeDType, DTypeDescriptor, E2eFixture, ExecutionGraph, ExecutionGraphPhase,
-    ExecutionGraphProducer, ExecutionNode, ExecutionNodeId, FirstNativeModelConfig,
-    FirstNativeRopeConfig, HostTensor, KernelResultStatus, KvCacheId, LayoutDescriptor,
-    MemoryAllocationState, MemoryPlacement, ModelArchitectureImplementationKind, ModelComponentId,
-    ModelComponentImplementationKind, ModelComponentVersion, OperatorAttributeValue,
-    OperatorFamily, OperatorId, Runtime, ShapeDescriptor, TensorDescriptor, TensorEdge,
-    TensorEdgeId, TensorResourceId, build_first_native_graphs_from_real_qwen_component,
-    e2e_fixture, e2e_fixture_manifest_from_weights, e2e_fixture_tokenizer, e2e_fixture_weights,
-    register_qwen_component_artifact, run_first_native_graph_with_provider,
-    run_first_native_graph_with_provider_and_weights,
+    ComputeDType, DTypeDescriptor, E2eConformanceError, E2eFixture, ExecutionGraph,
+    ExecutionGraphPhase, ExecutionGraphProducer, ExecutionNode, ExecutionNodeId,
+    FirstNativeModelConfig, FirstNativeProviderRunOutcome, FirstNativeRopeConfig, HostTensor,
+    KernelResultStatus, KvCacheId, LayoutDescriptor, MemoryAllocationState, MemoryPlacement,
+    ModelArchitectureImplementationKind, ModelComponentId, ModelComponentImplementationKind,
+    ModelComponentVersion, OperatorAttributeValue, OperatorFamily, OperatorId, Provider, Runtime,
+    ShapeDescriptor, TensorDescriptor, TensorEdge, TensorEdgeId, TensorResourceId,
+    build_first_native_extend_graph_from_real_qwen_component,
+    build_first_native_graphs_from_real_qwen_component, e2e_fixture,
+    e2e_fixture_manifest_from_weights, e2e_fixture_tokenizer, e2e_fixture_weights,
+    register_qwen_component_artifact, run_first_native_extend_graph_with_provider,
+    run_first_native_graph_with_provider, run_first_native_graph_with_provider_and_weights,
 };
 
+use magnetar_provider_cpu::ReferenceCpuProvider as ExternalCpuProvider;
 use magnetar_provider_cuda::CudaProvider;
 use magnetar_provider_cuda::provider::CUDA_PROVIDER_NAME;
 
@@ -87,6 +90,19 @@ fn register_real_qwen_component() {
     ))
     .expect("checked-in real Qwen Component manifest is readable");
     register_qwen_component_artifact(component_bytes, manifest_bytes);
+}
+
+/// Returns true only for an optional CUDA test that may skip. A required GPU
+/// run fails here instead of reporting a vacuous pass.
+fn cuda_device_unavailable(provider: &CudaProvider) -> bool {
+    if provider.is_available() {
+        return false;
+    }
+    assert!(
+        std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1"),
+        "MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available"
+    );
+    true
 }
 
 /// Asserts every edge in `bindings` that has a recorded residency is
@@ -146,10 +162,37 @@ fn assert_bindings_match_within_tolerance(
     }
 }
 
+/// Runs a real Component prefill followed by its real multi-row extend graph
+/// over the populated in-place KV history, all on one loaded Model Instance.
+fn run_real_qwen_extend_over_history(
+    provider: Arc<dyn Provider>,
+    fixture: &E2eFixture,
+    cache_id: &KvCacheId,
+    prompt: &[u32],
+    extension: &[u32],
+) -> Result<FirstNativeProviderRunOutcome, E2eConformanceError> {
+    let (graphs, _, _) =
+        build_first_native_graphs_from_real_qwen_component(fixture, prompt.len() as u64)?;
+    let extend = build_first_native_extend_graph_from_real_qwen_component(
+        fixture,
+        prompt.len() as u64,
+        extension.len() as u64,
+    )?;
+    run_first_native_extend_graph_with_provider(
+        provider,
+        fixture,
+        &graphs.prefill,
+        &extend,
+        cache_id,
+        prompt,
+        extension,
+    )
+}
+
 #[test]
 fn real_qwen_model_instance_dispatches_on_cuda_device_resident_and_matches_reference_cpu() {
     let provider = CudaProvider::new();
-    if !provider.is_available() {
+    if cuda_device_unavailable(&provider) {
         return;
     }
 
@@ -221,6 +264,161 @@ fn real_qwen_model_instance_dispatches_on_cuda_device_resident_and_matches_refer
     assert!(
         active_allocations > 0,
         "expected at least the staged weights to remain Active after a successful dispatch"
+    );
+}
+
+/// Full-sequence Reference CPU logits for the extension rows. Extend row i
+/// must equal full row prompt.len()+i, proving causal last-key alignment and
+/// absolute RoPE positions rather than merely equal shapes.
+fn full_sequence_reference_rows(
+    fixture: &E2eFixture,
+    prompt: &[u32],
+    extension: &[u32],
+    cache_id: &KvCacheId,
+) -> Vec<f32> {
+    let all_tokens = prompt
+        .iter()
+        .chain(extension.iter())
+        .copied()
+        .collect::<Vec<_>>();
+    let vocab = fixture.config.architecture.vocabulary_size as usize;
+    let (full_graphs, _, _) =
+        build_first_native_graphs_from_real_qwen_component(fixture, all_tokens.len() as u64)
+            .expect("the full-sequence Component graph builds");
+    let full = run_first_native_graph_with_provider(
+        Arc::new(magnetar_runtime::ReferenceCpuProvider::new()),
+        fixture,
+        &full_graphs.prefill,
+        cache_id,
+        &all_tokens,
+    )
+    .expect("the full-sequence Reference CPU oracle runs");
+    let logits = full
+        .bindings
+        .get(&TensorEdgeId::new("logits"))
+        .expect("the full-sequence oracle produced logits");
+    assert_eq!(logits.shape, vec![all_tokens.len() as u64, vocab as u64]);
+    logits.data[prompt.len() * vocab..].to_vec()
+}
+
+fn assert_extend_matches_full_sequence(
+    provider_name: &str,
+    outcome: &FirstNativeProviderRunOutcome,
+    prompt_rows: u64,
+    extension_rows: u64,
+    vocab: usize,
+    expected: &[f32],
+) {
+    assert_eq!(outcome.dispatch.status, KernelResultStatus::Succeeded);
+    assert!(
+        !outcome.layer_kv.is_empty()
+            && outcome
+                .layer_kv
+                .values()
+                .all(|layer| { layer.rows() == Some(prompt_rows + extension_rows) }),
+        "{provider_name}: every layer must continue the in-place KV stores"
+    );
+    let logits = outcome
+        .bindings
+        .get(&TensorEdgeId::new("logits"))
+        .expect("the extend graph produced logits");
+    assert_eq!(
+        logits.shape,
+        vec![extension_rows, vocab as u64],
+        "{provider_name}: one logits row per extension token"
+    );
+    assert_eq!(logits.data.len(), expected.len());
+    for (index, (actual, expected)) in logits.data.iter().zip(expected).enumerate() {
+        assert!(
+            (actual - expected).abs() <= TOLERANCE,
+            "{provider_name}: extend logit {index} differs from the full-sequence \
+             Reference CPU row: actual={actual} expected={expected} tolerance={TOLERANCE}"
+        );
+    }
+}
+
+#[test]
+fn real_qwen_extend_over_history_matches_the_full_sequence_reference_on_cpu_providers() {
+    register_real_qwen_component();
+    let fixture = e2e_fixture().expect("canonical E2E fixture builds");
+    let prompt = [1_u32, 2, 3];
+    let extension = [4_u32, 5, 6];
+    let vocab = fixture.config.architecture.vocabulary_size as usize;
+    let reference = run_real_qwen_extend_over_history(
+        Arc::new(magnetar_runtime::ReferenceCpuProvider::new()),
+        &fixture,
+        &KvCacheId::new("reference-cpu-extend-history-cache").expect("cache id is valid"),
+        &prompt,
+        &extension,
+    )
+    .expect("Runtime Reference CPU prefill and in-place extend succeed");
+    let external = run_real_qwen_extend_over_history(
+        Arc::new(ExternalCpuProvider::new()),
+        &fixture,
+        &KvCacheId::new("external-cpu-extend-history-cache").expect("cache id is valid"),
+        &prompt,
+        &extension,
+    )
+    .expect("external providers/cpu prefill and in-place extend succeed");
+    let expected = full_sequence_reference_rows(
+        &fixture,
+        &prompt,
+        &extension,
+        &KvCacheId::new("cpu-full-sequence-oracle-cache").expect("cache id is valid"),
+    );
+    for (provider_name, outcome) in [
+        ("Runtime Reference CPU", &reference),
+        ("providers/cpu", &external),
+    ] {
+        assert_extend_matches_full_sequence(
+            provider_name,
+            outcome,
+            prompt.len() as u64,
+            extension.len() as u64,
+            vocab,
+            &expected,
+        );
+    }
+}
+
+#[test]
+fn real_qwen_extend_over_history_matches_the_full_sequence_reference_on_cuda() {
+    let provider = CudaProvider::new();
+    if cuda_device_unavailable(&provider) {
+        return;
+    }
+
+    register_real_qwen_component();
+    let fixture = e2e_fixture().expect("canonical E2E fixture builds");
+    let prompt = [1_u32, 2, 3];
+    let extension = [4_u32, 5, 6];
+    let vocab = fixture.config.architecture.vocabulary_size as usize;
+    let cuda = run_real_qwen_extend_over_history(
+        Arc::new(provider),
+        &fixture,
+        &KvCacheId::new("cuda-extend-history-cache").expect("cache id is valid"),
+        &prompt,
+        &extension,
+    )
+    .expect("real CUDA prefill and multi-row in-place extend succeed");
+    assert_eq!(cuda.resolved_provider.as_str(), CUDA_PROVIDER_NAME);
+    assert!(
+        assert_no_edge_falls_back_to_reference_cpu(&cuda.runtime, &cuda.bindings) > 0,
+        "the extend dispatch must leave Device-resident edges on CUDA"
+    );
+    let expected = full_sequence_reference_rows(
+        &fixture,
+        &prompt,
+        &extension,
+        &KvCacheId::new("cuda-full-sequence-oracle-cache").expect("cache id is valid"),
+    );
+    assert_extend_matches_full_sequence(
+        "CUDA",
+        &cuda,
+        prompt.len() as u64,
+        extension.len() as u64,
+        vocab,
+        &expected,
     );
 }
 
@@ -359,7 +557,7 @@ fn build_minimal_gqa_rope_graph(config: &FirstNativeModelConfig) -> ExecutionGra
 #[test]
 fn genuinely_gqa_shaped_rope_dispatches_on_cuda_device_resident_with_distinct_head_counts() {
     let provider = CudaProvider::new();
-    if !provider.is_available() {
+    if cuda_device_unavailable(&provider) {
         return;
     }
 

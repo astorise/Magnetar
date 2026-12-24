@@ -657,6 +657,10 @@ pub struct GenerationDiagnostic {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum GenerationDiagnosticKind {
     DeterminismUnsupported,
+    /// Speculation was requested but this Model Instance cannot verify drafts
+    /// (for example, its Component lacks the extend-graph export or its KV
+    /// stores are not f32); generation continued target-only.
+    SpeculationUnsupported,
     UnsupportedOnBrowser,
     MemoryAdmission,
     ProviderExecution,

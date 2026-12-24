@@ -42,6 +42,26 @@ fn loaded_model_over(
     .expect("production loading succeeds")
 }
 
+fn loaded_legacy_model() -> ProductionLoadedModel {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let digest = register_inference_component_artifact(
+        QWEN_1_20_COMPONENT_BYTES.to_vec(),
+        QWEN_1_20_COMPONENT_MANIFEST_BYTES.to_vec(),
+        &ComponentTrustStore::default()
+            .trust_digest(&ComponentDigest::sha256(QWEN_1_20_COMPONENT_BYTES).value),
+    )
+    .expect("the retained 1.20 component registers")
+    .digest;
+    ProductionLoadedModel::load_with_component(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+        Some(digest),
+    )
+    .expect("the old Component still loads for ordinary generation")
+}
+
 fn wide_head_config() -> FirstNativeModelConfig {
     let architecture = first_native_architecture_metadata(64, 2, 2, 2, 32, 64, 258, 32);
     let mut config = FirstNativeModelConfig::new(architecture, FirstNativeRopeConfig::standard(32));
@@ -334,6 +354,18 @@ fn greedy_tokens_are_identical_under_bf16_and_q8_0_kv() {
             .speculation
             .map_or(0, |stats| stats.drafted_tokens);
         assert_eq!(drafted, 0, "{precision:?}: quantized stores must not draft");
+        assert!(
+            speculated
+                .result
+                .output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic.kind == GenerationDiagnosticKind::SpeculationUnsupported
+                        && diagnostic.message.contains("f32 KV stores")
+                }),
+            "{precision:?}: the target-only fallback is reported"
+        );
         // A registered prefix under a quantized store is a safe miss: the copy
         // covers f32 rows only, so the whole prompt prefills, to the same tokens.
         model
@@ -772,6 +804,21 @@ fn speculation_accepts_correct_drafts_and_rejects_wrong_ones() {
     let stats = accepted.speculation.expect("stats");
     assert!(stats.drafted_tokens > 0, "{stats:?}");
     assert_eq!(stats.accepted_tokens, stats.drafted_tokens, "{stats:?}");
+    assert!(
+        model
+            .graph_cache
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| {
+                matches!(
+                    key,
+                    ComponentGraphCacheKey::Extend(sequence_length) if *sequence_length > 1
+                )
+            }),
+        "the production verify pass really built and cached a multi-row extend graph"
+    );
 
     // Wrong drafts: one above the loop's next token, so every draft is rejected
     // and the target's own correction is emitted instead.
@@ -792,6 +839,76 @@ fn speculation_accepts_correct_drafts_and_rejects_wrong_ones() {
     let stats = rejected.speculation.expect("stats");
     assert!(stats.drafted_tokens > 0, "{stats:?}");
     assert_eq!(stats.accepted_tokens, 0, "{stats:?}");
+}
+
+#[test]
+fn a_component_without_extend_graph_reports_unsupported_and_generates_target_only() {
+    let mut model = loaded_legacy_model();
+    assert!(!model.graph_cache.supports_extend_graph());
+    let tokens = prompt_tokens(&mut model, "abcdefgh");
+    let expected = baseline(&mut model, &tokens, 6);
+    let mut proposals = 0usize;
+    let mut propose = |_: &[TokenId], _: usize| {
+        proposals += 1;
+        vec![0]
+    };
+    let run = model
+        .generate_tokens_by_steps(
+            &tokens,
+            &GenerationParameters::greedy(),
+            6,
+            None,
+            &speculative(4),
+            EosStop {
+                ids: &[],
+                output: EosOutputPolicy::Exclude,
+            },
+            &mut propose,
+            &mut |_| false,
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .expect("ordinary generation continues without the export");
+    assert_eq!(run.tokens, expected);
+    assert!(run.speculation.is_none());
+    assert_eq!(
+        proposals, 0,
+        "no draft source is invoked on the old Component"
+    );
+    assert_eq!(
+        run.speculation_unsupported
+            .expect("Unsupported is reported")
+            .kind,
+        GenerationDiagnosticKind::SpeculationUnsupported
+    );
+
+    let public = generate_with(
+        &mut model,
+        &tokens,
+        GenerationParameters::greedy().with_speculation(speculative(4)),
+        6,
+    );
+    assert_eq!(public.result.output.generated_token_ids, expected);
+    assert!(public.result.output.usage.speculation.is_none());
+    assert!(
+        public.result.output.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == GenerationDiagnosticKind::SpeculationUnsupported
+        })
+    );
+
+    let mut session = model
+        .begin_step_session(PromptInput::TokenIds(tokens), 2)
+        .expect("session begins");
+    let logits = model.step_prefill(&mut session).expect("prefill");
+    let first = session.select_token(logits).expect("select");
+    model.step_commit(&mut session, first).expect("commit");
+    assert!(
+        matches!(
+            model.step_verify(&mut session, &[first]),
+            Err(InferenceApiError::Unsupported { .. })
+        ),
+        "direct verification refuses the old Component explicitly"
+    );
+    model.step_cancel(&mut session).expect("cancel");
 }
 
 #[test]
