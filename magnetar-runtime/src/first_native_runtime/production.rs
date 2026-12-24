@@ -2233,6 +2233,19 @@ impl ProductionLoadedModel {
         Some(instance.weight_storage())
     }
 
+    /// What the Provider holds of every weight now, beside the bytes accounted
+    /// for it. Asked at each call: the form can change after the load.
+    pub fn held_weights(&self) -> Option<crate::weight_storage::HeldWeightReport> {
+        let instance = self.runtime.model_instance(&self.instance).ok()?;
+        let execution =
+            resolve_kernel_execution_provider(&self.runtime, &self.provider_binding).ok()?;
+        let resources = &instance.definition.resource_bindings.weights;
+        Some(crate::weight_storage::HeldWeightReport::new(
+            instance.weight_storage(),
+            |name| execution.stored_weight_bytes(resources.get(name)?),
+        ))
+    }
+
     /// What the decode programs did since this model was loaded.
     pub fn decode_program_stats(&self) -> super::engine::DecodeProgramStats {
         self.step_replay.program_stats()

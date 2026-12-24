@@ -253,6 +253,87 @@ fn a_loaded_model_says_how_each_weight_is_stored() {
     assert_eq!(report.iter().collect::<BTreeMap<_, _>>(), expected);
     let dequantized: Vec<_> = report.dequantized().map(|(name, _)| name).collect();
     assert_eq!(dequantized, [quantized.as_str()]);
+
+    // The Reference CPU holds four bytes a value, which is what is accounted.
+    let held = model.held_weights().expect("the instance is loaded");
+    assert_eq!(held.not_reported(), 0);
+    assert_eq!(held.iter().count(), expected.len());
+    for (name, weight) in held.iter() {
+        assert_eq!(weight.held, Some(expected[name].bytes), "{name}");
+        assert_eq!(weight.accounted, expected[name].bytes, "{name}");
+    }
+}
+
+/// What the Provider holds is asked at each call: a weight it keeps in half
+/// the accounted bytes shows so, and shows its full size once expanded.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn held_weights_follow_what_the_provider_holds_now() {
+    let (fixture, payload_source) = production_shaped_fixture(wide_head_fixture_config());
+    let executor = Arc::new(ReplayingExecutor::new());
+    let model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReplayingProvider {
+            inner: ReferenceCpuProvider::new(),
+            executor: executor.clone(),
+        }),
+    )
+    .expect("the model loads");
+    let count = fixture.manifest.tensors.len();
+
+    let silent = model.held_weights().expect("the instance is loaded");
+    assert_eq!(silent.not_reported(), count);
+    assert_eq!(silent.held_bytes(), None);
+    assert!(silent.iter().all(|(_, weight)| weight.held.is_none()));
+
+    let matrices: BTreeSet<_> = fixture
+        .manifest
+        .tensors
+        .iter()
+        .filter(|tensor| tensor.shape.len() == 2)
+        .map(|tensor| tensor.name.as_str())
+        .collect();
+    assert!(!matrices.is_empty() && matrices.len() < count);
+    let instance = model
+        .runtime
+        .model_instance(&model.instance)
+        .expect("the instance is loaded");
+    let resources = instance.definition.resource_bindings.weights.clone();
+    *executor.compact_weights.lock().unwrap() = Some(
+        matrices
+            .iter()
+            .map(|name| resources[*name].clone())
+            .collect(),
+    );
+    let compact = model.held_weights().expect("the instance is loaded");
+    for (name, weight) in compact.iter() {
+        let divisor = if matrices.contains(name) { 2 } else { 1 };
+        assert_eq!(weight.held, Some(weight.accounted / divisor), "{name}");
+    }
+
+    let expanded = *matrices.first().expect("a matrix");
+    executor
+        .compact_weights
+        .lock()
+        .unwrap()
+        .as_mut()
+        .expect("listed above")
+        .remove(&resources[expanded]);
+    let after = model.held_weights().expect("the instance is loaded");
+    let weight = |report: &crate::weight_storage::HeldWeightReport| {
+        report
+            .iter()
+            .find(|(name, _)| *name == expanded)
+            .expect("reported")
+            .1
+    };
+    assert_eq!(weight(&after).held, Some(weight(&after).accounted));
+    assert_eq!(
+        after.held_bytes().expect("reported") - compact.held_bytes().expect("reported"),
+        weight(&after).accounted / 2
+    );
 }
 
 /// A model some of whose weights its loader dequantized loads only when the
@@ -2622,4 +2703,18 @@ fn qwen_fixture_ebnf_constraint_with_no_valid_token_fails_with_a_structured_erro
         matches!(&error, InferenceApiError::GenerationFailed { reason } if reason.contains("no valid token")),
         "{error:?}"
     );
+}
+
+#[test]
+fn a_provider_answers_only_for_a_weight_it_holds_and_can_measure() {
+    use crate::{KvStorePrecision, ProviderExecutionApi, ReferenceCpuExecutor, TensorResourceId};
+
+    let id = TensorResourceId::new("weight");
+    assert_eq!(MockKernelExecutor::new().stored_weight_bytes(&id), None);
+    let cpu = ReferenceCpuExecutor::new();
+    let answer = || ProviderExecutionApi::stored_weight_bytes(&cpu, &id);
+    assert_eq!(answer(), None);
+    // A compact KV store is not a weight.
+    assert!(cpu.write_zeroed_kv_store(&id, &[4, 32], KvStorePrecision::Tq4, 32));
+    assert_eq!(answer(), None);
 }
