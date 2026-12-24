@@ -493,11 +493,19 @@ impl Runtime {
         if let Err(error) = self.attach_restored_cache(&session, &cache) {
             let _ = self.release_kv_cache(&cache);
             let _ = self.kv_caches.forget_released(&cache);
-            // Unreachable today: `identity_from_cache` refuses every template
-            // that does not name a Model Artifact, and only a cache that names
-            // a Model Instance is charged to a quota (`sync_kv_quota` returns
-            // early for any other owner). So `attach_restored_cache` cannot
-            // fail, and this withdraw has no input to run on.
+            // Unreachable today: `attach_restored_cache` cannot fail, so this
+            // withdraw has no input to run on. Its three failure points:
+            // - `cache_mut(cache)`: `cache` was issued by `kv.create` in
+            //   `bind_restored_cache` and returned as Ok; nothing between there
+            //   and here removes it from the K/V caches.
+            // - `sync_kv_quota`: it refuses only a cache whose owner is a Model
+            //   Instance and is registered. `identity_from_cache` refuses every
+            //   import template that does not name a Model Artifact, and
+            //   `kv.create` does not change the model, so the restored cache has
+            //   no quota owner and `sync_kv_quota` returns Ok.
+            // - `inference_session_mut(session)`: `session` was inserted by
+            //   `create_inference_session` just above, and the restore path
+            //   does not remove it from `self.sessions`.
             if let Some(store) = self.inference_states.as_mut() {
                 store.withdraw(&session);
             }
