@@ -209,11 +209,13 @@ fn e2e_weight_materialization_failure_never_reaches_ready() {
 /// weight computed from `f32` values never passes for one kept packed.
 #[test]
 fn the_form_of_each_weight_is_recorded() {
+    use crate::model::{ModelQuantization, ModelQuantizationFormat};
     use crate::packed_weight::{PackedWeightFormat, TRANSPOSED_STORAGE_LAYOUT};
     use crate::tests::{instance_to_materialize_on, manifest_with_tensors, memory_mapping_source};
 
     let mut manifest = manifest_with_tensors(vec![
         ("experts", vec![32, 4]),
+        ("ingested", vec![2, 2]),
         ("matrix", vec![2, 32]),
         ("norm", vec![4]),
         ("rows", vec![2, 4]),
@@ -235,6 +237,18 @@ fn the_form_of_each_weight_is_recorded() {
         payloads.insert(tensor.name.clone(), bytes);
     }
     manifest.tensors[0].layout = Some(TRANSPOSED_STORAGE_LAYOUT.into());
+    // Its loader serves the values of an AWQ matrix.
+    let awq = ModelQuantizationFormat::Awq;
+    manifest.tensors[1].quantization = Some(ModelQuantization {
+        format: awq,
+        group_size: Some(128),
+        block_size: None,
+        scale_dtype: None,
+        zero_point_dtype: None,
+        per_channel: false,
+        workspace_bytes: None,
+        required_capabilities: Vec::new(),
+    });
     let source = memory_mapping_source(payloads, &["experts", "rows"]);
 
     let q8 = PackedWeightFormat::Q8_0;
@@ -277,6 +291,10 @@ fn the_form_of_each_weight_is_recorded() {
             forms,
             [
                 ("experts", experts),
+                (
+                    "ingested",
+                    (WeightStorageForm::DequantizedAtIngestion(awq), 16)
+                ),
                 ("matrix", matrix),
                 ("norm", (WeightStorageForm::FullPrecision, 16)),
                 ("rows", (WeightStorageForm::RowTable, 0)),
@@ -286,7 +304,7 @@ fn the_form_of_each_weight_is_recorded() {
         );
         assert_eq!(
             report.dequantized().count(),
-            if stores_packed { 1 } else { 3 }
+            if stores_packed { 2 } else { 4 }
         );
 
         runtime

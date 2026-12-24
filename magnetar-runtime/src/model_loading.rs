@@ -551,6 +551,10 @@ pub struct LoadedModelContext {
     /// independent guards, not substitutes for each other
     /// (`seal-runtime-model-trust-and-provenance-authority`).
     pub(crate) required_weight_shapes: std::collections::BTreeMap<String, (Vec<u64>, ModelDType)>,
+    /// The quantization of each tensor whose loader serves its dequantized
+    /// values ([`dequantized_at_ingestion`]). Carried through to
+    /// `ModelInstanceDefinition::ingested_dequantized`.
+    pub(crate) ingested_dequantized: std::collections::BTreeMap<String, ModelQuantizationFormat>,
 }
 
 impl LoadedModelContext {
@@ -913,6 +917,13 @@ impl ModelLoadingCoordinator {
                 request.residency_policy,
                 ModelLoadingResidencyPolicy::PartialAllowed
             ),
+            ingested_dequantized: manifest
+                .tensors
+                .iter()
+                .filter_map(|tensor| {
+                    dequantized_at_ingestion(tensor).map(|from| (tensor.name.clone(), from))
+                })
+                .collect(),
             required_weight_names: manifest
                 .tensors
                 .iter()
@@ -1361,6 +1372,17 @@ pub fn read_tensor_payload(
             format!("tensor '{}' payload read failed: {error}", tensor.name),
         )
     })
+}
+
+/// The quantization a tensor's loader undid: the tensor declares one, and
+/// full-precision storage.
+fn dequantized_at_ingestion(tensor: &ModelTensorMetadata) -> Option<ModelQuantizationFormat> {
+    let full_precision = matches!(
+        tensor.storage_dtype,
+        ModelDType::F32 | ModelDType::F16 | ModelDType::Bf16
+    );
+    let quantization = tensor.quantization.as_ref()?;
+    full_precision.then_some(quantization.format)
 }
 
 /// The block format of a quantized storage dtype, `None` for the others.
