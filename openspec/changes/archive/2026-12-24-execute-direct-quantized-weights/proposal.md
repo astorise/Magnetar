@@ -9,7 +9,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Preserve validated packed bytes and quantization metadata from GGUF/GPTQ/AWQ ingestion through preparation. Qualify Q8_0 before Q4_K/Q5_K, then GPTQ/AWQ; model calibration identity and packing variants explicitly. Distinguish direct kernels from any opted-in dequantizing fallback.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Implemented and archived on 2026-12-24; not qualified for production.** The qualification gates (tasks 4.1 to 4.7) moved to astorise/Magnetar-server and were not verified here. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
