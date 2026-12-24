@@ -869,6 +869,24 @@ pub fn load_production_model_instance_for_provider_with_row_tables(
     provider_binding: &ProviderBinding,
     additional_row_tables: &std::collections::BTreeSet<String>,
 ) -> Result<ModelInstanceId, InferenceApiError> {
+    load_production_model_instance_with_policy(
+        runtime,
+        manifest,
+        payload_source,
+        provider_binding,
+        additional_row_tables,
+        ModelQuantizationPolicy::RejectUnsupported,
+    )
+}
+
+fn load_production_model_instance_with_policy(
+    runtime: &mut Runtime,
+    manifest: &ModelManifest,
+    payload_source: &dyn crate::production_model_ingestion::ProductionArtifactPayloadSource,
+    provider_binding: &ProviderBinding,
+    additional_row_tables: &std::collections::BTreeSet<String>,
+    quantization_policy: ModelQuantizationPolicy,
+) -> Result<ModelInstanceId, InferenceApiError> {
     let expert_tables = expert_tables(manifest.architecture_config.as_ref());
     for name in additional_row_tables {
         let Some(tensor) = manifest.tensors.iter().find(|tensor| &tensor.name == name) else {
@@ -902,7 +920,7 @@ pub fn load_production_model_instance_for_provider_with_row_tables(
         ModelLoadingRequestId::new(format!("production-{}", manifest.id.name.as_str())),
         manifest.id.clone(),
     );
-    request.quantization_policy = ModelQuantizationPolicy::RejectUnsupported;
+    request.quantization_policy = quantization_policy;
     let loaded = load_model(
         &mut coordinator,
         runtime,
@@ -1460,7 +1478,9 @@ pub(super) fn finish_production_generation(
 
 /// Opt-in settings for [`ProductionLoadedModel::load_with_options`]. The
 /// default is the behaviour of [`ProductionLoadedModel::load_with_component`].
+/// More settings may be added: start from the default and set the fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub struct ProductionLoadOptions {
     /// Enables warmup tracking before the instance is created
@@ -1472,6 +1492,14 @@ pub struct ProductionLoadOptions {
     /// fixed [`crate::ManualWarmupClock`] at zero, not a wall clock, so the
     /// recorded warmup latency is always zero.
     pub warmup_tracking: bool,
+    /// Loads a model whose loader dequantized some of its weights, in a
+    /// quantization or a group layout the Runtime has no packed format for
+    /// (AWQ, BitsAndBytes, asymmetric GPTQ). Off by default: the load is
+    /// refused, since these weights take several times their artifact's memory
+    /// and are not computed from their quantized form
+    /// (`execute-direct-quantized-weights` 3.3). With it on,
+    /// [`ProductionLoadedModel::weight_storage`] reports them apart.
+    pub allow_dequantized_weights: bool,
 }
 
 /// Production model state loaded once into a Magnetar [`Runtime`].
@@ -1514,6 +1542,8 @@ pub struct ProductionLoadedModel {
     pub(super) graph_cache: ComponentGraphCache,
     /// Shared with this instance's execution engine.
     pub(super) step_replay: StepReplay,
+    /// The policy of every step this instance samples.
+    pub(super) sampling_policy: SamplingPolicy,
     /// Pooled in-place KV stores of bucketed prefills, shared with the
     /// engine (`replay-bucketed-prefill`).
     pub(super) kv_pool: KvStorePool,
@@ -1987,11 +2017,17 @@ impl ProductionLoadedModel {
                     reason: error.to_string(),
                 })?;
         }
-        let instance = load_production_model_instance_for_provider(
+        let instance = load_production_model_instance_with_policy(
             &mut runtime,
             &fixture.manifest,
             payload_source,
             &provider_binding,
+            &std::collections::BTreeSet::new(),
+            if options.allow_dequantized_weights {
+                ModelQuantizationPolicy::DequantizeAtLoad
+            } else {
+                ModelQuantizationPolicy::RejectUnsupported
+            },
         )?;
         require_ready_first_native_instance(&runtime, &instance)?;
         // Asked once, now that the instance is ready. A ranking that cannot
@@ -2047,6 +2083,11 @@ impl ProductionLoadedModel {
             component_digest,
             graph_cache,
             step_replay,
+            sampling_policy: SamplingPolicy {
+                allow_provider_assisted: std::env::var("MAGNETAR_DEVICE_SELECTION").as_deref()
+                    != Ok("0"),
+                ..SamplingPolicy::default()
+            },
             kv_pool,
             expert_ranking,
             expert_ranking_handoff,
@@ -2169,6 +2210,14 @@ impl ProductionLoadedModel {
         self.step_replay.set_enabled(enabled);
     }
 
+    /// Whether the Provider may select a step's token, or the candidates it
+    /// is drawn from, where the logits are (`keep-sampling-on-device`), for
+    /// later requests. On by default, off with `MAGNETAR_DEVICE_SELECTION=0`;
+    /// the tokens are the same either way.
+    pub fn set_device_selection(&mut self, enabled: bool) {
+        self.sampling_policy.allow_provider_assisted = enabled;
+    }
+
     /// Turns decode programs (`compile-decode-programs-at-load`) on or off
     /// for later steps. On by default unless `MAGNETAR_DECODE_PROGRAM=0`; a
     /// request whose steps cannot be a program's runs every step per node.
@@ -2267,7 +2316,7 @@ impl ProductionLoadedModel {
         let generation_result = run_generation_loop_with_execution_plans(
             &mut self.runtime,
             &prepared.generation_request,
-            SamplingPolicy::default(),
+            self.sampling_policy.clone(),
             CacheUsageSummary::default(),
             |_generated_so_far| {
                 max_generation_duration
@@ -2383,7 +2432,7 @@ impl ProductionLoadedModel {
                 crate::inference_api::run_generation_loop_with_execution_plans_streaming_and_logits(
                     &mut self.runtime,
                     &prepared.generation_request,
-                    SamplingPolicy::default(),
+                    self.sampling_policy.clone(),
                     CacheUsageSummary::default(),
                     should_cancel,
                     &mut prepared.observer,
@@ -2395,7 +2444,7 @@ impl ProductionLoadedModel {
             None => run_generation_loop_with_execution_plans_streaming(
                 &mut self.runtime,
                 &prepared.generation_request,
-                SamplingPolicy::default(),
+                self.sampling_policy.clone(),
                 CacheUsageSummary::default(),
                 should_cancel,
                 &mut prepared.observer,

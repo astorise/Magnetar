@@ -1171,9 +1171,9 @@ pub(crate) struct RuntimeModelExecutionStep {
     /// `InferenceApiObservation`s by the generation loop that calls
     /// `execute_generation_step`.
     pub(crate) node_events: Vec<crate::first_native_runtime::PerNodeCausalEvent>,
-    /// The logits column a Provider selected on the Device for a plain
-    /// greedy step (`keep-sampling-on-device`); `logits` is then empty.
-    pub(crate) device_greedy_column: Option<u64>,
+    /// The token, or the candidates, a Provider selected on the Device
+    /// (`keep-sampling-on-device`); `logits` is then empty.
+    pub(crate) device_selection: Option<crate::sampling::DeviceSelection>,
 }
 
 impl RuntimeModelExecutionStep {
@@ -1183,7 +1183,7 @@ impl RuntimeModelExecutionStep {
             evidence,
             kv_commit: None,
             node_events: Vec::new(),
-            device_greedy_column: None,
+            device_selection: None,
         }
     }
 
@@ -1293,9 +1293,9 @@ pub(crate) trait RuntimeModelExecutionEngine: Send + Sync {
     ) -> Result<RuntimeModelExecutionStep, InferenceApiError>;
 
     /// [`Self::execute_generation_step`] for a step whose token
-    /// `greedy` (a plain greedy sampling request, without logits) selects:
-    /// an engine may have the Provider select it on the Device and return
-    /// [`RuntimeModelExecutionStep::device_greedy_column`] instead of the
+    /// `sampling` (a sampling request without logits) selects: an engine may
+    /// have the Provider select it, or its candidates, on the Device and
+    /// return [`RuntimeModelExecutionStep::device_selection`] instead of the
     /// logits. The default returns the logits.
     fn execute_generation_step_selecting(
         &self,
@@ -1303,9 +1303,9 @@ pub(crate) trait RuntimeModelExecutionEngine: Send + Sync {
         request: &GenerationRequest,
         generated_tokens: &[TokenId],
         execution_plan: Option<&mut PreparedExecutionPlan>,
-        greedy: &crate::SamplingRequest,
+        sampling: &crate::SamplingRequest,
     ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
-        let _ = greedy;
+        let _ = sampling;
         self.execute_generation_step(runtime, request, generated_tokens, execution_plan)
     }
 
@@ -1370,14 +1370,14 @@ impl SharedRuntimeModelExecutionEngine {
         request: &GenerationRequest,
         generated_tokens: &[TokenId],
         execution_plan: Option<&mut PreparedExecutionPlan>,
-        greedy: &crate::SamplingRequest,
+        sampling: &crate::SamplingRequest,
     ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
         self.0.execute_generation_step_selecting(
             runtime,
             request,
             generated_tokens,
             execution_plan,
-            greedy,
+            sampling,
         )
     }
 
@@ -1866,11 +1866,11 @@ fn run_generation_loop_inner(
             StepKind::Decode
         });
         let step_started_at = std::time::Instant::now();
-        // A plain greedy step may have its token selected on the Device,
-        // unless its logits are observed.
+        // A step may have its token, or its candidates, selected on the
+        // Device, unless its logits are observed.
         // A constrained step selects on the host from masked logits, so the
-        // Device-side greedy selection is not used for it.
-        let greedy =
+        // Device-side selection is not used for it.
+        let selecting =
             (on_logits.is_none() && output_constraint.is_none() && sampling_plan.is_none())
                 .then(|| {
                     crate::generation::sampling_request_for(
@@ -1883,13 +1883,13 @@ fn run_generation_loop_inner(
                     .ok()
                 })
                 .flatten();
-        let executed = match &greedy {
-            Some(greedy) => executor.execute_generation_step_selecting(
+        let executed = match &selecting {
+            Some(sampling) => executor.execute_generation_step_selecting(
                 runtime,
                 request,
                 &generated,
                 execution_plan,
-                greedy,
+                sampling,
             ),
             None => executor.execute_generation_step(runtime, request, &generated, execution_plan),
         };
@@ -2037,7 +2037,7 @@ fn run_generation_loop_inner(
         }
         let sampling_clock = runtime.phase_ledger().clock();
         let mut planned_by: Option<String> = None;
-        let selected = match (&sampling_plan, runtime_step.device_greedy_column, &greedy) {
+        let selected = match (&sampling_plan, &runtime_step.device_selection, selecting) {
             (Some(plan), _, _) => crate::generation::decode_step_from_plan(
                 request,
                 plan,
@@ -2052,9 +2052,10 @@ fn run_generation_loop_inner(
                 planned_by = Some(planned.plan);
                 (planned.updated_rng_state, planned.step)
             }),
-            (None, Some(column), Some(greedy)) => {
-                crate::generation::decode_step_from_device_greedy(
-                    request, &generated, greedy, column,
+            (None, Some(selection), Some(mut sampling)) => {
+                sampling.rng_state = rng_state.take();
+                crate::generation::decode_step_from_device_selection(
+                    request, &generated, &sampling, selection,
                 )
                 .map(|(sampling, step)| (sampling.updated_rng_state, step))
             }

@@ -1101,50 +1101,45 @@ fn the_pool_budget_of_a_set_is_what_its_stores_allocate() {
     }
 }
 
-/// Review finding #479.1: an id held in BOTH `compact_stores` and `storage`
-/// is measured as the SUM of its compact codec bytes and its f32 mirror,
-/// never as the compact entry alone. No production path builds that state
-/// (the invariant is documented on `compact_stores`), so the test builds it
-/// through the `#[cfg(test)]` accessor `persist_mirror_beside_compact_for_test`.
-/// Reverting `actual_allocation_bytes` to an early return on a compact hit
-/// makes the final assertion fail, because the measurement then drops the
-/// mirror's bytes.
+/// Two threads that write one id, one a whole tensor and the other a compact
+/// store, leave it holding one of the two (astorise/Magnetar#534).
 #[test]
-fn actual_allocation_bytes_sums_a_compact_store_and_a_mirror_under_one_id() {
+fn concurrent_writes_of_one_id_leave_one_store_under_it() {
+    const ROUNDS: usize = 20_000;
     let executor = ReferenceCpuExecutor::new();
-    let id = TensorResourceId::new("duplicate-owner");
-    let created = executor.write_zeroed_kv_store_with_exact_head(
-        &id,
-        &[CAPACITY, WIDTH],
-        KvStorePrecision::Q8_0,
-        HEAD,
-        0,
-    );
-    assert!(created, "the compact store is created");
-    let compact_bytes = executor
-        .actual_allocation_bytes(&id)
-        .expect("the compact store is measured");
-    assert!(compact_bytes > 0, "the compact store persists codec bytes");
-    let mirror = HostTensor::new(
-        [CAPACITY, WIDTH],
-        pseudo_random_values((CAPACITY * WIDTH) as usize, 401),
-    )
-    .unwrap();
-    let mirror_bytes = mirror.data.len() as u64 * std::mem::size_of::<f32>() as u64;
-    executor.persist_mirror_beside_compact_for_test(id.clone(), mirror);
-    assert_eq!(
-        executor.actual_allocation_bytes(&id),
-        Some(compact_bytes + mirror_bytes),
-        "an id owned by both maps is measured as the sum of both, not the compact entry alone"
-    );
+    let id = TensorResourceId::new("raced");
+    let tensor = HostTensor::new([1, HEAD], vec![1.0; HEAD as usize]).unwrap();
+    let create = || executor.write_zeroed_kv_store(&id, &[1, HEAD], KvStorePrecision::Q8_0, HEAD);
+    executor.write_tensor(id.clone(), tensor.clone());
+    let f32_bytes = executor.actual_allocation_bytes(&id);
+    assert!(create());
+    let compact_bytes = executor.actual_allocation_bytes(&id);
+
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..ROUNDS {
+                barrier.wait();
+                assert!(create());
+                barrier.wait();
+            }
+        });
+        let mut both = 0;
+        for _ in 0..ROUNDS {
+            barrier.wait();
+            executor.write_tensor(id.clone(), tensor.clone());
+            barrier.wait();
+            let held = executor.actual_allocation_bytes(&id);
+            both += usize::from(held != f32_bytes && held != compact_bytes);
+        }
+        assert_eq!(both, 0, "of {ROUNDS} rounds, the id held both stores");
+    });
 }
 
 /// Review finding #479.2: a plain whole-tensor `write_tensor` on a compact id
 /// replaces the compact store with an f32 mirror. Afterwards no compact entry
 /// remains, only the mirror's bytes are measured, and the id reads back the
-/// written f32 values exactly rather than their codec round trip. Reverting
-/// the compact removal in `write_tensor` makes this fail: the read then goes
-/// through the compact codec and the measurement includes its bytes.
+/// written f32 values exactly rather than their codec round trip.
 #[test]
 fn a_plain_write_tensor_on_a_compact_id_leaves_no_compact_entry_and_reads_back_the_mirror() {
     let (executor, _api, id, _memory) =
@@ -1182,14 +1177,10 @@ fn a_plain_write_tensor_on_a_compact_id_leaves_no_compact_entry_and_reads_back_t
     );
 }
 
-/// Review finding #479.6: `copy_tensor_admitted` keeps the invariant that an
-/// id is in `compact_stores` or `storage`, never both, when the destination
-/// already holds the other kind of entry. A compact source copied onto a
-/// mirror destination drops the mirror (the measured bytes are the codec
-/// bytes alone); a mirror source copied onto a compact destination drops the
-/// compact store (the copy reads back as the mirror, with no precision
-/// metadata). Removing either `remove` in `copy_tensor_admitted` makes the
-/// measured bytes or the precision check fail.
+/// Review finding #479.6: a copy replaces what the destination held, also when
+/// that is of the other kind. A compact source copied onto an f32 tensor
+/// leaves the codec bytes alone; an f32 source copied onto a compact store
+/// reads back as that tensor, with no precision metadata.
 #[test]
 fn a_copy_onto_an_id_holding_the_other_kind_replaces_it() {
     let executor = ReferenceCpuExecutor::new();

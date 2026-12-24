@@ -64,7 +64,7 @@ const CORPUS_SHA256: &str = "d39d35235dcb8941548316bc6ddee07f2228857ead156762bb6
 
 /// The dataset's identity, its bytes checked. Another text is another
 /// revision: perplexities compare within one revision only.
-fn corpus() -> QualityDataset {
+pub(crate) fn corpus() -> QualityDataset {
     QualityDataset::verified(
         "magnetar-quality-corpus",
         "v1",
@@ -136,13 +136,13 @@ fn verdicts(precisions: &[KvPrecisions], rows: &[Quality]) -> Vec<(KvPrecisions,
 
 /// The prompts of one length.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Case {
-    prompt_tokens: usize,
-    texts: usize,
+pub(crate) struct Case {
+    pub(crate) prompt_tokens: usize,
+    pub(crate) texts: usize,
 }
 
 /// `512x48,4096x8`: 48 prompts of 512 tokens, then 8 of 4,096.
-fn parse_cases(value: &str) -> Vec<Case> {
+pub(crate) fn parse_cases(value: &str) -> Vec<Case> {
     value
         .split(',')
         .map(|case| {
@@ -156,12 +156,12 @@ fn parse_cases(value: &str) -> Vec<Case> {
 }
 
 /// One precision on one text.
-struct Run {
-    ttft_ms: f64,
-    tpot_ms: f64,
-    tokens: Vec<u32>,
+pub(crate) struct Run {
+    pub(crate) ttft_ms: f64,
+    pub(crate) tpot_ms: f64,
+    pub(crate) tokens: Vec<u32>,
     /// The logits of each forced step.
-    forced: Vec<Vec<f32>>,
+    pub(crate) forced: Vec<Vec<f32>>,
 }
 
 /// One precision over the texts of a case, against f32.
@@ -236,7 +236,7 @@ impl Quality {
     }
 }
 
-fn median(values: &[f64]) -> f64 {
+pub(crate) fn median(values: &[f64]) -> f64 {
     let mut values = values.to_vec();
     values.sort_by(f64::total_cmp);
     values[values.len() / 2]
@@ -244,7 +244,7 @@ fn median(values: &[f64]) -> f64 {
 
 /// `case`'s prompts, each the start of an equal share of the corpus, with the
 /// [`NEW_TOKENS`] tokens that follow it there.
-fn corpus_prompts(tokenizer: &dyn Tokenizer, case: Case) -> Vec<(Vec<u32>, Vec<u32>)> {
+pub(crate) fn corpus_prompts(tokenizer: &dyn Tokenizer, case: Case) -> Vec<(Vec<u32>, Vec<u32>)> {
     let characters: Vec<char> = CORPUS.chars().collect();
     let end = case.prompt_tokens + NEW_TOKENS;
     characters
@@ -267,7 +267,7 @@ fn corpus_prompts(tokenizer: &dyn Tokenizer, case: Case) -> Vec<(Vec<u32>, Vec<u
 }
 
 /// `prompt` run in `precision`, greedily then forced through `following`.
-fn run(
+pub(crate) fn run(
     model: &mut ProductionLoadedModel,
     precision: KvPrecisions,
     prompt: &[u32],

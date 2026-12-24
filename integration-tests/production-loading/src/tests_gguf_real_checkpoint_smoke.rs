@@ -31,11 +31,15 @@ use crate::test_support::register_real_qwen_component;
 use magnetar_loader_gguf::{GgufIngestor, GgufTokenizer};
 use magnetar_runtime::model::{ModelDigest, ModelTrustStore};
 use magnetar_runtime::production_model_ingestion::{
-    ProductionModelArtifactIngestor, ProductionModelSource,
+    ProductionIngestionResult, ProductionModelArtifactIngestor, ProductionModelSource,
 };
 use magnetar_runtime::tokenizer::Tokenizer;
 use magnetar_runtime::{ModelArtifactSource, production_model_fixture};
-use std::{fs, path::PathBuf, sync::Arc};
+use magnetar_runtime::{
+    packed_weight::PackedWeightFormat,
+    weight_storage::{WeightStorageForm, WeightStorageReport},
+};
+use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
 /// `Qwen/Qwen2.5-0.5B-Instruct-GGUF`'s exact pinned commit on Hugging
 /// Face: <https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/commit/9217f5db79a29953eb74d5343926648285ec7e67>.
@@ -359,7 +363,51 @@ const GEMMA4_12B_PROMPT: &str = "<|turn>user\nWhat is the capital of France?<tur
 /// runs. Skips without a CUDA Device unless `MAGNETAR_REQUIRE_CUDA=1`. The
 /// file is never read whole: ingestion streams its digest, checked against
 /// the pinned one before anything is trusted.
-fn generate_q8_0_gguf_on_cuda(checkpoint: &CudaQ8Checkpoint) {
+fn generate_q8_0_gguf_on_cuda(checkpoint: &CudaQ8Checkpoint) -> Option<WeightStorageReport> {
+    let (cuda, device_count) = cuda_provider()?;
+    let devices = format!("{device_count} GPU(s)");
+    Some(generate_gguf_with(checkpoint, cuda, device_count, &devices))
+}
+
+/// Fails unless the quantized matrices of a checkpoint, so many in each of
+/// `formats`, were all kept packed -- or, with the Provider's packed weights
+/// turned off, all dequantized.
+pub(crate) fn assert_kept_packed(
+    weights: &WeightStorageReport,
+    formats: &[(PackedWeightFormat, usize)],
+) {
+    let declined = [
+        "MAGNETAR_CUDA_PACKED_WEIGHTS",
+        "MAGNETAR_CPU_PACKED_WEIGHTS",
+    ]
+    .iter()
+    .any(|variable| std::env::var(variable).as_deref() == Ok("0"));
+    let mut all = 0;
+    for (format, expected) in formats {
+        let packed = weights
+            .iter()
+            .filter(|(_, weight)| weight.form == WeightStorageForm::Packed(*format))
+            .count();
+        let kept = if declined { 0 } else { *expected };
+        assert_eq!(
+            packed,
+            kept,
+            "kept packed as {}: {weights}",
+            format.as_str()
+        );
+        all += expected;
+    }
+    let dequantized = if declined { all } else { 0 };
+    assert_eq!(
+        weights.dequantized().count(),
+        dequantized,
+        "dequantized: {weights}"
+    );
+}
+
+/// The CUDA Provider and how many GPUs it spans, or `None`, said once, when
+/// there is none and `MAGNETAR_REQUIRE_CUDA` does not ask for one.
+pub(crate) fn cuda_provider() -> Option<(Arc<dyn magnetar_runtime::Provider>, usize)> {
     use magnetar_runtime::Provider;
 
     // `MAGNETAR_CUDA_DEVICES=0,1`: one Provider spanning those GPUs, the
@@ -396,32 +444,31 @@ fn generate_q8_0_gguf_on_cuda(checkpoint: &CudaQ8Checkpoint) {
             "MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available"
         );
         eprintln!("skipped: no CUDA-capable Device");
-        return;
+        return None;
     }
-    generate_gguf_with(
-        checkpoint,
-        cuda,
-        device_count,
-        &format!("{device_count} GPU(s)"),
-    );
+    Some((cuda, device_count))
 }
 
 /// The real GGUF checkpoint on the optimized CPU Provider
 /// (`execute-quantized-weights-on-cpu`): packed weights stay in host memory
 /// in their checkpoint encoding.
-fn generate_gguf_on_native_cpu(checkpoint: &CudaQ8Checkpoint) {
+fn generate_gguf_on_native_cpu(checkpoint: &CudaQ8Checkpoint) -> WeightStorageReport {
+    let (provider, devices) = native_cpu_provider();
+    generate_gguf_with(checkpoint, provider, 1, &devices)
+}
+
+/// The optimized CPU Provider and what it runs on.
+pub(crate) fn native_cpu_provider() -> (Arc<dyn magnetar_runtime::Provider>, String) {
     let executor = magnetar_provider_cpu::native::NativeCpuExecutor::new();
-    let threads = executor.threads();
-    let provider = magnetar_provider_cpu::native::NativeCpuProvider::with_executor(executor);
-    generate_gguf_with(
-        checkpoint,
-        Arc::new(provider),
-        1,
-        &format!(
-            "cpu-native {threads} thread(s) {:?}",
-            magnetar_provider_cpu::native::simd_level()
-        ),
+    let devices = format!(
+        "cpu-native {} thread(s) {:?}",
+        executor.threads(),
+        magnetar_provider_cpu::native::simd_level()
     );
+    (
+        Arc::new(magnetar_provider_cpu::native::NativeCpuProvider::with_executor(executor)),
+        devices,
+    )
 }
 
 fn generate_gguf_with(
@@ -429,14 +476,7 @@ fn generate_gguf_with(
     cuda: Arc<dyn magnetar_runtime::Provider>,
     device_count: usize,
     devices: &str,
-) {
-    use magnetar_runtime::{
-        GenerationParameters, GenerationStreamEvent, ProductionGenerationRequest,
-        ProductionLoadedModel, PromptInput, StopConditions,
-    };
-    use std::{ops::ControlFlow, time::Instant};
-
-    let label = checkpoint.label;
+) -> WeightStorageReport {
     let dir = std::env::var_os(checkpoint.dir_env)
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -454,7 +494,7 @@ fn generate_gguf_with(
         dir.clone(),
     );
     let load_started = Instant::now();
-    let mut ingested = GgufIngestor::new()
+    let ingested = GgufIngestor::new()
         .ingest(&source)
         .expect("the real quantized GGUF file ingests");
     assert_eq!(
@@ -469,18 +509,40 @@ fn generate_gguf_with(
         .as_ref()
         .expect("architecture config was normalized")
         .vocab_size;
-    ingested.manifest.generation = Some(magnetar_runtime::model::ModelGenerationDefaults {
-        max_tokens: Some(64),
-        ..Default::default()
-    });
     let tokenizer = magnetar_loader_gguf::load_gguf_tokenizer(
         &source,
         format!("{}-tokenizer", ingested.manifest.id.name.as_str()),
         Some(vocab_size),
     )
     .expect("real tokenizer builds from the checkpoint's own embedded vocabulary");
+    generate_ingested(
+        checkpoint.label,
+        checkpoint.prompt,
+        ingested,
+        Arc::new(tokenizer),
+        load_started,
+        cuda,
+        device_count,
+        devices,
+    )
+}
+
+/// Loads an ingested checkpoint on `provider`, with its architecture's own
+/// Component, to generate `max_tokens` tokens at most.
+pub(crate) fn load_ingested(
+    ingested: &mut ProductionIngestionResult,
+    tokenizer: Arc<dyn Tokenizer + Send + Sync>,
+    provider: Arc<dyn magnetar_runtime::Provider>,
+    max_tokens: u32,
+    options: magnetar_runtime::ProductionLoadOptions,
+) -> magnetar_runtime::ProductionLoadedModel {
+    use magnetar_runtime::ProductionLoadedModel;
+
+    ingested.manifest.generation = Some(magnetar_runtime::model::ModelGenerationDefaults {
+        max_tokens: Some(max_tokens),
+        ..Default::default()
+    });
     let tokenizer_metadata = tokenizer.metadata().clone();
-    let tokenizer: Arc<dyn Tokenizer + Send + Sync> = Arc::new(tokenizer);
     let trust_store =
         ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone());
     let component = crate::test_support::real_component_for_architecture_family(
@@ -491,16 +553,40 @@ fn generate_gguf_with(
         tokenizer_metadata,
         Arc::clone(&tokenizer),
     )
-    .expect("production fixture builds from the real ingested quantized GGUF checkpoint");
+    .expect("production fixture builds from the real ingested quantized checkpoint");
 
-    let mut model = ProductionLoadedModel::load_with_component(
+    ProductionLoadedModel::load_with_options(
         fixture,
         ingested.payload_source.as_ref(),
         trust_store,
-        cuda,
+        provider,
         Some(component),
+        options,
     )
-    .expect("the real quantized checkpoint loads");
+    .expect("the real checkpoint loads")
+}
+
+/// Loads `ingested` on `provider`, generates from `prompt`, and reports the
+/// load since `load_started`, the speed, the forms of the weights and the
+/// tokens. Returns those forms.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_ingested(
+    label: &str,
+    prompt: &str,
+    mut ingested: ProductionIngestionResult,
+    tokenizer: Arc<dyn Tokenizer + Send + Sync>,
+    load_started: Instant,
+    provider: Arc<dyn magnetar_runtime::Provider>,
+    device_count: usize,
+    devices: &str,
+) -> WeightStorageReport {
+    use magnetar_runtime::{
+        GenerationParameters, GenerationStreamEvent, ProductionGenerationRequest, PromptInput,
+        StopConditions,
+    };
+    use std::ops::ControlFlow;
+
+    let mut model = load_ingested(&mut ingested, tokenizer, provider, 64, Default::default());
     let tensor_parallel = model.tensor_parallel();
     if std::env::var("MAGNETAR_MULTI_GPU").as_deref() == Ok("tensor") && device_count > 1 {
         assert!(
@@ -510,7 +596,7 @@ fn generate_gguf_with(
     }
     let load_ms = load_started.elapsed().as_secs_f64() * 1_000.0;
     let request = |max_new_tokens| ProductionGenerationRequest {
-        prompt: PromptInput::PlainText(checkpoint.prompt.into()),
+        prompt: PromptInput::PlainText(prompt.into()),
         parameters: GenerationParameters::greedy(),
         stop_conditions: StopConditions::default(),
         max_new_tokens: Some(max_new_tokens),
@@ -609,20 +695,24 @@ fn generate_gguf_with(
             }
         );
     }
-    if let Some(weights) = model.weight_storage() {
-        eprintln!("[{label}] {weights}");
-    }
+    let weights = model.weight_storage().cloned().unwrap_or_default();
+    eprintln!("[{label}] {weights}");
     eprintln!("[{label}] generated token ids {tokens:?}");
     eprintln!("[{label}] generated text {:?}", outcome.text);
     model.unload().expect("the real checkpoint unloads");
+    weights
 }
+
+/// The quantized matrices of the 0.5B `Q8_0` export: seven a layer, the
+/// embedding and the output head.
+const QWEN_0_5B_Q8_0_MATRICES: &[(PackedWeightFormat, usize)] = &[(PackedWeightFormat::Q8_0, 170)];
 
 /// The real `Qwen2.5-0.5B-Instruct` `Q8_0` export on the optimized CPU
 /// Provider.
 #[test]
 #[ignore = "downloads/holds a ~650MB real quantized checkpoint"]
 fn real_public_q8_0_gguf_checkpoint_generates_on_native_cpu() {
-    generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
+    let weights = generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
         label: "cpu-native q8_0 gguf",
         dir_env: "MAGNETAR_QWEN_GGUF_Q8_0_REAL_CHECKPOINT_DIR",
         repository: "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
@@ -631,6 +721,7 @@ fn real_public_q8_0_gguf_checkpoint_generates_on_native_cpu() {
         sha256: Q8_0_CHECKPOINT_SHA256,
         prompt: DEFAULT_PROMPT,
     });
+    assert_kept_packed(&weights, QWEN_0_5B_Q8_0_MATRICES);
 }
 
 /// The real `Mistral-7B-Instruct-v0.3` `Q4_K_M` export on the optimized
@@ -653,7 +744,7 @@ fn real_public_mistral_7b_q4_k_m_gguf_checkpoint_generates_on_native_cpu() {
 #[test]
 #[ignore = "downloads/holds a ~650MB real quantized checkpoint and needs a CUDA Device"]
 fn real_public_q8_0_gguf_checkpoint_generates_on_cuda() {
-    generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
+    let weights = generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
         label: "cuda q8_0 gguf",
         dir_env: "MAGNETAR_QWEN_GGUF_Q8_0_REAL_CHECKPOINT_DIR",
         repository: "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
@@ -662,6 +753,9 @@ fn real_public_q8_0_gguf_checkpoint_generates_on_cuda() {
         sha256: Q8_0_CHECKPOINT_SHA256,
         prompt: DEFAULT_PROMPT,
     });
+    if let Some(weights) = weights {
+        assert_kept_packed(&weights, QWEN_0_5B_Q8_0_MATRICES);
+    }
 }
 
 /// `bartowski/Mistral-7B-Instruct-v0.3-GGUF`'s exact pinned commit:
@@ -750,6 +844,55 @@ fn real_public_mistral_7b_q3_k_m_gguf_checkpoint_generates_on_native_cpu() {
         sha256: MISTRAL_7B_Q3_K_M_SHA256,
         prompt: DEFAULT_PROMPT,
     });
+}
+
+/// `Qwen/Qwen2.5-1.5B-Instruct-GGUF`'s pinned revision.
+const QWEN_1_5B_REVISION: &str = "91cad51170dc346986eccefdc2dd33a9da36ead9";
+/// `qwen2.5-1.5b-instruct-q5_k_m.gguf`'s sha256 (1,285,494,304 bytes) at that
+/// revision, as Hugging Face declares it: mostly `Q5_K` matrices, some `Q6_K`.
+/// The 0.5B export would not do: its rows are not whole `Q5_K` blocks.
+const QWEN_1_5B_Q5_K_M_SHA256: &str =
+    "sha256:b46661073c18e5b56a41fa320975f866a00def1ff08feef4718e013258896f8c";
+
+/// Its quantized matrices, by format.
+const QWEN_1_5B_Q5_K_M_MATRICES: &[(PackedWeightFormat, usize)] = &[
+    (PackedWeightFormat::Q5K, 169),
+    (PackedWeightFormat::Q6K, 29),
+];
+
+/// The real `Qwen2.5-1.5B-Instruct` `Q5_K_M` export on CUDA.
+#[test]
+#[ignore = "downloads/holds a 1.3GB real quantized checkpoint and needs a CUDA Device"]
+fn real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_cuda() {
+    let weights = generate_q8_0_gguf_on_cuda(&CudaQ8Checkpoint {
+        label: "cuda qwen2.5-1.5b q5_k_m gguf",
+        dir_env: "MAGNETAR_QWEN_1_5B_GGUF_Q5_K_M_REAL_CHECKPOINT_DIR",
+        repository: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        revision: QWEN_1_5B_REVISION,
+        file: "qwen2.5-1.5b-instruct-q5_k_m.gguf",
+        sha256: QWEN_1_5B_Q5_K_M_SHA256,
+        prompt: DEFAULT_PROMPT,
+    });
+    if let Some(weights) = weights {
+        assert_kept_packed(&weights, QWEN_1_5B_Q5_K_M_MATRICES);
+    }
+}
+
+/// The real `Qwen2.5-1.5B-Instruct` `Q5_K_M` export on the optimized CPU
+/// Provider.
+#[test]
+#[ignore = "downloads/holds a 1.3GB real quantized checkpoint"]
+fn real_public_qwen_1_5b_q5_k_m_gguf_checkpoint_generates_on_native_cpu() {
+    let weights = generate_gguf_on_native_cpu(&CudaQ8Checkpoint {
+        label: "cpu-native qwen2.5-1.5b q5_k_m gguf",
+        dir_env: "MAGNETAR_QWEN_1_5B_GGUF_Q5_K_M_REAL_CHECKPOINT_DIR",
+        repository: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        revision: QWEN_1_5B_REVISION,
+        file: "qwen2.5-1.5b-instruct-q5_k_m.gguf",
+        sha256: QWEN_1_5B_Q5_K_M_SHA256,
+        prompt: DEFAULT_PROMPT,
+    });
+    assert_kept_packed(&weights, QWEN_1_5B_Q5_K_M_MATRICES);
 }
 
 /// `Mistral-7B-Instruct-v0.3-Q2_K.gguf`'s sha256 (2,722,877,664 bytes) at

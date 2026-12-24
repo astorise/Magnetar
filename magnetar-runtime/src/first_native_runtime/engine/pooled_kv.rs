@@ -58,14 +58,14 @@ impl E2eRuntimeModelExecutionEngine {
         request: &GenerationRequest,
         generated_tokens: &[TokenId],
         mut execution_plan: Option<&mut PreparedExecutionPlan>,
-        greedy: Option<&crate::SamplingRequest>,
+        selecting: Option<&crate::SamplingRequest>,
     ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
         match self.execute_step(
             runtime,
             request,
             generated_tokens,
             execution_plan.as_deref_mut(),
-            greedy,
+            selecting,
         ) {
             Err(InferenceApiError::MemoryAdmissionFailed { reason }) => {
                 let freed = self.kv_pool.drain_free();
@@ -73,7 +73,13 @@ impl E2eRuntimeModelExecutionEngine {
                     return Err(InferenceApiError::MemoryAdmissionFailed { reason });
                 }
                 self.release_pooled_kv_sets(runtime, &freed);
-                self.execute_step(runtime, request, generated_tokens, execution_plan, greedy)
+                self.execute_step(
+                    runtime,
+                    request,
+                    generated_tokens,
+                    execution_plan,
+                    selecting,
+                )
             }
             result => result,
         }

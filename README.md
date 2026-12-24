@@ -417,7 +417,10 @@ hardware:
   compared element-by-element against the same weight's own unquantized
   counterpart -- not a full downloaded-checkpoint generation proof for
   any of the three, only dequantization correctness and ingestion-layer
-  wiring. The original charter's quantization item is now closed in full
+  wiring. Symmetric GPTQ projections have since been kept packed, and the
+  others load only with `ProductionLoadOptions::allow_dequantized_weights`
+  (`execute-direct-quantized-weights`). The original charter's
+  quantization item is now closed in full
 - Real native `F16`/`bfloat16` compute on `providers/cuda`, for elementwise
   `add`/`mul`: genuine 2-byte device-resident half-precision buffers, not
   `f32` promoted and labeled, computed via a real on-device kernel and

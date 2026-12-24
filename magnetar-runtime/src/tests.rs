@@ -930,7 +930,7 @@ pub(crate) fn streaming_materialization_fixture_for(
 }
 
 /// An instance of `manifest` with no weight yet, on a Runtime whose only
-/// Provider is `provider`.
+/// Provider is `provider`, loaded with dequantized weights allowed.
 pub(crate) fn instance_to_materialize_on(
     manifest: &ModelManifest,
     provider: Arc<dyn Provider>,
@@ -946,7 +946,10 @@ pub(crate) fn instance_to_materialize_on(
         .trust_store(ModelTrustStore::default().trust_digest(manifest.id.digest.value.clone()))
         .build()
         .unwrap();
-    let core = ModelLoadingRequest::new(ModelLoadingRequestId::new("load-1"), manifest.id.clone());
+    let mut core =
+        ModelLoadingRequest::new(ModelLoadingRequestId::new("load-1"), manifest.id.clone());
+    // Its manifests may hold weights a loader dequantized.
+    core.quantization_policy = ModelQuantizationPolicy::DequantizeAtLoad;
     let loaded = load_model(
         &mut coordinator,
         &mut runtime,

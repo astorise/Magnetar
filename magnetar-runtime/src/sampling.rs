@@ -18,6 +18,11 @@ use std::{
     fmt,
 };
 
+mod device;
+pub(crate) use device::{
+    DeviceSelection, DeviceSelectionPlan, device_selection_plan, device_selection_result,
+};
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SamplingRequestId(String);
 
@@ -540,11 +545,20 @@ pub fn select_next_token(request: &SamplingRequest) -> Result<SamplingResult, Sa
         candidates.retain(|candidate| candidate.eligible);
     }
     apply_top_p(request.parameters.top_p, &mut candidates)?;
+    select_among(request, &candidates)
+}
 
-    let selection_mode = if request.parameters.greedy
-        || !request.parameters.sampling_enabled
-        || request.parameters.temperature == 0.0
-    {
+fn is_greedy(parameters: &GenerationParameters) -> bool {
+    parameters.greedy || !parameters.sampling_enabled || parameters.temperature == 0.0
+}
+
+/// Selects among the eligible `candidates`, in vocabulary order, once the
+/// penalties, the temperature and the cuts are applied.
+fn select_among(
+    request: &SamplingRequest,
+    candidates: &[Candidate],
+) -> Result<SamplingResult, SamplingError> {
+    let selection_mode = if is_greedy(&request.parameters) {
         SamplingSelectionMode::Greedy
     } else {
         SamplingSelectionMode::Stochastic
@@ -559,7 +573,7 @@ pub fn select_next_token(request: &SamplingRequest) -> Result<SamplingResult, Sa
         // [`rank_at`], so the result is bit-identical without building two
         // vocabulary-sized vectors and taking every `exp` twice.
         SamplingSelectionMode::Greedy | SamplingSelectionMode::ProviderAssisted => {
-            greedy_selection(&candidates, probability_allowed)?
+            greedy_selection(candidates, probability_allowed)?
         }
         SamplingSelectionMode::Stochastic => {
             let probabilities =
@@ -676,7 +690,7 @@ pub fn sampling_workspace_requests(
     Ok(requests)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Candidate {
     pub(crate) token_id: TokenId,
     pub(crate) score: f32,
@@ -890,8 +904,7 @@ pub(crate) fn excluded_candidate_positions(
 /// request takes the one-pass host path or a Device selection.
 fn is_plain_greedy(request: &SamplingRequest) -> bool {
     let parameters = &request.parameters;
-    let greedy = parameters.greedy || !parameters.sampling_enabled || parameters.temperature == 0.0;
-    greedy
+    is_greedy(parameters)
         && !request.policy.allow_probability_metadata
         && request.allowed_token_mask.is_none()
         && parameters.allowed_token_ids.is_none()
@@ -906,7 +919,7 @@ fn is_plain_greedy(request: &SamplingRequest) -> bool {
 /// `columns` values: the excluded columns and the temperature. `None` when
 /// the request is not plain greedy or is invalid; the host path then runs
 /// and reports why.
-pub(crate) fn device_greedy_plan(
+fn device_greedy_plan(
     request: &SamplingRequest,
     columns: usize,
 ) -> Option<(Vec<std::ops::Range<u64>>, f32)> {
@@ -917,15 +930,7 @@ pub(crate) fn device_greedy_plan(
     {
         return None;
     }
-    // Validated as the request carrying `columns` logits would be.
-    let mut sized = request.clone();
-    sized.vocabulary_size = u32::try_from(columns).ok()?;
-    sized.logits = Some(LogitsReference::RuntimeTensor {
-        id: "device-logits".into(),
-    });
-    if sized.validate().is_err() {
-        return None;
-    }
+    device::validate_as_sized(request, columns).ok()?;
     let excluded = excluded_candidate_positions(request, columns).ok()?;
     Some((
         excluded
@@ -938,7 +943,7 @@ pub(crate) fn device_greedy_plan(
 
 /// The result of a plain greedy request whose token a Provider selected:
 /// what [`select_next_token`]'s one-pass host path returns for `column`.
-pub(crate) fn device_greedy_result(request: &SamplingRequest, column: u64) -> SamplingResult {
+fn device_greedy_result(request: &SamplingRequest, column: u64) -> SamplingResult {
     let start = request
         .tokenizer
         .as_ref()
@@ -1021,13 +1026,7 @@ fn apply_penalties(
     if !penalties_enabled(&request.parameters) {
         return Ok(());
     }
-    let counts = request.token_history.iter().fold(
-        BTreeMap::<TokenId, u32>::new(),
-        |mut counts, token_id| {
-            *counts.entry(*token_id).or_default() += 1;
-            counts
-        },
-    );
+    let counts = history_counts(request);
     // Only the candidates of tokens in the history change, each on its own,
     // so the history's distinct tokens are visited rather than every
     // candidate of the vocabulary looking itself up in `counts`. A history
@@ -1038,38 +1037,57 @@ fn apply_penalties(
         .map_or(0, |tokenizer| tokenizer.token_id_range.start);
     let len = candidates.len();
     for (token_id, count) in counts {
-        let count = count as f32;
         for candidate in &mut candidates[candidate_positions_of(start, token_id, len)] {
-            if let Some(penalty) = request.parameters.repetition_penalty {
-                if penalty <= 0.0 || !penalty.is_finite() {
-                    return Err(SamplingError::RepetitionPenaltyInvalid);
-                }
-                // Multiplicative, matching Hugging Face's
-                // `RepetitionPenaltyLogitsProcessor`: `1.0` is the no-op
-                // value, a value above `1.0` discourages the token, and a
-                // value below `1.0` encourages it. A positive score is
-                // divided down toward zero (never sign-flipped by the
-                // penalty); a non-positive score is multiplied, which
-                // pushes it further negative.
-                candidate.score = if candidate.score > 0.0 {
-                    candidate.score / penalty
-                } else {
-                    candidate.score * penalty
-                };
-            }
-            if let Some(penalty) = request.parameters.frequency_penalty {
-                if penalty < 0.0 || !penalty.is_finite() {
-                    return Err(SamplingError::FrequencyPenaltyInvalid);
-                }
-                candidate.score -= penalty * count;
-            }
-            if let Some(penalty) = request.parameters.presence_penalty {
-                if penalty < 0.0 || !penalty.is_finite() {
-                    return Err(SamplingError::PresencePenaltyInvalid);
-                }
-                candidate.score -= penalty;
-            }
+            penalize(&request.parameters, count, candidate)?;
         }
+    }
+    Ok(())
+}
+
+/// How many times the history holds each of its tokens.
+fn history_counts(request: &SamplingRequest) -> BTreeMap<TokenId, u32> {
+    let mut counts = BTreeMap::new();
+    for token_id in &request.token_history {
+        *counts.entry(*token_id).or_default() += 1;
+    }
+    counts
+}
+
+/// Applies the penalties to the candidate of a token the history holds
+/// `count` times.
+fn penalize(
+    parameters: &GenerationParameters,
+    count: u32,
+    candidate: &mut Candidate,
+) -> Result<(), SamplingError> {
+    if let Some(penalty) = parameters.repetition_penalty {
+        if penalty <= 0.0 || !penalty.is_finite() {
+            return Err(SamplingError::RepetitionPenaltyInvalid);
+        }
+        // Multiplicative, matching Hugging Face's
+        // `RepetitionPenaltyLogitsProcessor`: `1.0` is the no-op
+        // value, a value above `1.0` discourages the token, and a
+        // value below `1.0` encourages it. A positive score is
+        // divided down toward zero (never sign-flipped by the
+        // penalty); a non-positive score is multiplied, which
+        // pushes it further negative.
+        candidate.score = if candidate.score > 0.0 {
+            candidate.score / penalty
+        } else {
+            candidate.score * penalty
+        };
+    }
+    if let Some(penalty) = parameters.frequency_penalty {
+        if penalty < 0.0 || !penalty.is_finite() {
+            return Err(SamplingError::FrequencyPenaltyInvalid);
+        }
+        candidate.score -= penalty * count as f32;
+    }
+    if let Some(penalty) = parameters.presence_penalty {
+        if penalty < 0.0 || !penalty.is_finite() {
+            return Err(SamplingError::PresencePenaltyInvalid);
+        }
+        candidate.score -= penalty;
     }
     Ok(())
 }
@@ -1174,9 +1192,6 @@ fn apply_top_p(top_p: Option<f32>, candidates: &mut [Candidate]) -> Result<(), S
             message: "top-p must be within (0, 1]".into(),
         });
     }
-    let order = |left: &Candidate, right: &Candidate| {
-        candidate_order((left.score, left.token_id), (right.score, right.token_id))
-    };
     let eligible = || candidates.iter().filter(|candidate| candidate.eligible);
     let max = eligible()
         .map(|candidate| candidate.score)
@@ -1184,32 +1199,18 @@ fn apply_top_p(top_p: Option<f32>, candidates: &mut [Candidate]) -> Result<(), S
     // A maximum that is not finite (a tiny temperature can overflow a finite
     // score) or a NaN score leaves no bound to cut at: rank everything.
     let cutoff = if max.is_finite() && !eligible().any(|candidate| candidate.score.is_nan()) {
-        let mut head = eligible()
-            .filter(|candidate| candidate.score - max >= TOP_P_HEAD_BOUND)
-            .copied()
-            .collect::<Vec<_>>();
-        head.sort_unstable_by(order);
-        let denom = head
-            .iter()
-            .map(|candidate| (candidate.score - max).exp())
-            .sum::<f32>();
-        let mut cumulative = 0.0;
-        let mut cutoff = None;
-        let mut reached = false;
-        for candidate in &head {
-            cumulative += (candidate.score - max).exp() / denom;
-            cutoff = Some((candidate.score, candidate.token_id));
-            if cumulative >= top_p {
-                reached = true;
-                break;
-            }
-        }
+        let HeadCut {
+            mut cutoff,
+            reached,
+            denom,
+            mut cumulative,
+        } = head_top_p_cut(top_p, candidates, max);
         if !reached {
             let mut tail = eligible()
                 .filter(|candidate| candidate.score - max < TOP_P_HEAD_BOUND)
                 .copied()
                 .collect::<Vec<_>>();
-            tail.sort_unstable_by(order);
+            tail.sort_unstable_by(ranking);
             for candidate in &tail {
                 cumulative += (candidate.score - max).exp() / denom;
                 cutoff = Some((candidate.score, candidate.token_id));
@@ -1222,17 +1223,64 @@ fn apply_top_p(top_p: Option<f32>, candidates: &mut [Candidate]) -> Result<(), S
     } else {
         full_top_p_cutoff(top_p, candidates)
     };
-    // The kept set is a prefix of the ranking, so everything worse than the
-    // last kept candidate is dropped -- no per-candidate set lookup needed.
+    drop_after(cutoff, candidates);
+    Ok(())
+}
+
+fn ranking(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+    candidate_order((left.score, left.token_id), (right.score, right.token_id))
+}
+
+/// The nucleus scan over the candidates within [`TOP_P_HEAD_BOUND`] of the
+/// maximum.
+struct HeadCut {
+    /// The last candidate scanned.
+    cutoff: Option<(f32, TokenId)>,
+    /// Whether the scan reached top-p: `cutoff` is then the cut.
+    reached: bool,
+    denom: f32,
+    cumulative: f32,
+}
+
+/// `max` is the highest eligible score, finite; no score is NaN.
+fn head_top_p_cut(top_p: f32, candidates: &[Candidate], max: f32) -> HeadCut {
+    let mut head = candidates
+        .iter()
+        .filter(|candidate| candidate.eligible && candidate.score - max >= TOP_P_HEAD_BOUND)
+        .copied()
+        .collect::<Vec<_>>();
+    head.sort_unstable_by(ranking);
+    let mut cut = HeadCut {
+        cutoff: None,
+        reached: false,
+        denom: head
+            .iter()
+            .map(|candidate| (candidate.score - max).exp())
+            .sum::<f32>(),
+        cumulative: 0.0,
+    };
+    for candidate in &head {
+        cut.cumulative += (candidate.score - max).exp() / cut.denom;
+        cut.cutoff = Some((candidate.score, candidate.token_id));
+        if cut.cumulative >= top_p {
+            cut.reached = true;
+            break;
+        }
+    }
+    cut
+}
+
+/// The kept set is a prefix of the ranking, so everything worse than the last
+/// kept candidate is dropped -- no per-candidate set lookup needed.
+fn drop_after(cutoff: Option<(f32, TokenId)>, candidates: &mut [Candidate]) {
     let Some(cutoff) = cutoff else {
-        return Ok(());
+        return;
     };
     for candidate in candidates.iter_mut().filter(|candidate| candidate.eligible) {
         if candidate_order((candidate.score, candidate.token_id), cutoff).is_gt() {
             candidate.eligible = false;
         }
     }
-    Ok(())
 }
 
 /// The last kept candidate of the nucleus over the whole ranking, sorted in

@@ -282,3 +282,136 @@ shared memory per block. The i-quant conformance test passes on the GPU.
 All five answer "Paris". The 2- and 3-bit i-quants decode no faster
 than `Q4_K_M` (17.5 ms): their Kernels are bound by grid lookups and sign
 handling, not bytes; their value is fitting larger models.
+
+## Evidence: real Q5_K_M, and the recorded forms (run 51583923653, commit `8ae6286c`)
+
+One RTX 3060; the CPU rows are the optimized CPU Provider with 3 threads on
+the same node. 64 greedy tokens after "The capital of France is", second
+request of the process. "Forms" is what the load recorded for each weight
+(task 2.3). The steps cited here passed; the run is marked failed because of
+its GPTQ quality step, which was repeated since (below).
+
+| Checkpoint | Provider | Forms | Load | TTFT | TPOT |
+|---|---|---|---|---|---|
+| Qwen2.5 1.5B `Q5_K_M` | CUDA | 169 packed `Q5_K` 882.1 MiB, 29 packed `Q6_K` 337.6 MiB, 141 full precision 0.6 MiB | 7.3 s | 20.6 ms | 15.63 ms |
+| Qwen2.5 1.5B `Q5_K_M` | CPU | the same | 7.3 s | 244.8 ms | 93.39 ms |
+| Qwen2.5 0.5B `Q8_0` | CUDA | 170 packed `Q8_0` 638.5 MiB, 121 full precision 0.3 MiB | 4.6 s | 4.6 ms | 2.99 ms |
+| Qwen2.5 0.5B `Q8_0`, `MAGNETAR_CUDA_PACKED_WEIGHTS=0` | CUDA | 170 dequantized from `Q8_0` 2403.6 MiB, 121 full precision 0.3 MiB | 8.8 s | 12.3 ms | 6.93 ms |
+| Qwen2.5 0.5B `Q8_0` | CPU | as packed on CUDA | 4.3 s | 70.5 ms | 33.41 ms |
+
+No quantized matrix was dequantized unless it was asked for. The `Q5_K_M`
+answers "Paris" and gives the same 64 tokens on both Providers.
+
+The `Q5_K_M` decode step is slower on CUDA than it should be: 15.63 ms for a
+1.3 GB file, where the 4.4 GB `Q4_K_M` of Mistral 7B takes 16.77 ms in the
+same run. Its step was not captured. The gated product had one Kernel for two
+matrices of one format among some formats only; `Q5_K`, `Q6_K` and mixed
+pairs took two products and a combination, whose outputs are allocated, which
+a captured step forbids. The whole step then runs node by node. The cause is
+in the CUDA Provider and does not change a result.
+
+astorise/Magnetar-provider-CUDA#117 gives those products a buffer that a
+captured step may use. With it, at commit `794ed40`, the same checkpoint and
+prompt take 6.87 ms a token and 14.3 ms to the first one, and the 63 decode
+steps are replayed (run 51598350707, branch `claude/measure-gated-capture`,
+commit `0b530cfa`). Its merge is in the pinned Provider since
+astorise/Magnetar#553.
+
+## Evidence: GPTQ-Int4 as `Q4_0` blocks
+
+Qwen2.5-0.5B-Instruct-GPTQ-Int4, as its publisher released it. The Hugging
+Face loader rewrites its 168 symmetric projections as `Q4_0` blocks with the
+same values. One RTX 3060, 64 tokens, second request, run 51583923653:
+
+| Weights | Forms | Load | TTFT | TPOT |
+|---|---|---|---|---|
+| packed, int8 activations (default) | 168 packed `Q4_0` 192.0 MiB, 123 full precision 1038.9 MiB | 5.1 s | 5.7 ms | 3.23 ms |
+| packed, `f32` activations | the same | 5.3 s | 50.6 ms | 45.40 ms |
+| dequantized | 168 dequantized 1365.0 MiB, 123 full precision 1038.9 MiB | 6.7 s | 11.5 ms | 6.16 ms |
+| packed, optimized CPU Provider, 3 threads | as packed | 5.6 s | 65.4 ms | 30.10 ms |
+
+- With `f32` activations, the packed and the dequantized weights give the same
+  64 tokens, and so does the CPU. That is the conformance check. It is not a
+  mode to run: `Q4_0` has no captured `f32` Kernel, so the step runs node by
+  node.
+- With int8 activations on CUDA the text leaves the other three at the 42nd
+  token. All four answer "Paris".
+- The full precision part is the embedding and the output head, which this
+  export does not quantize.
+- Run 51624954203 (below) repeats the four rows within 2 % on TPOT, and the
+  equal tokens.
+
+**Against the unquantized checkpoint.** 48 texts of the pinned corpus, 512
+tokens each, 128 tokens scored after each; one RTX 3060, run 51624954203, job
+159569845480, on commit `10e63092` of astorise/Magnetar#544. What that branch
+took from `main` afterwards is the pins of the CUDA and CPU Providers
+(astorise/Magnetar#553 and #555) and text.
+
+| | Unquantized | GPTQ, packed | GPTQ, dequantized |
+|---|---|---|---|
+| Weights | 2403.9 MiB | 1230.9 MiB | 2403.9 MiB |
+| Perplexity over 6,144 tokens | 8.310 | 9.242 (+11.2 %) | 9.237 (+11.2 %) |
+| Median TTFT | 54.1 ms | 192.8 ms | 244.6 ms |
+| TPOT | 4.48 ms | 3.47 ms | 6.47 ms |
+| Mean, largest logit difference | | 0.675, 11.09 | 0.673, 11.15 |
+| Same most likely token | | 5,258 of 6,144 | 5,262 of 6,144 |
+
+- No text keeps the 128 greedy tokens of the unquantized model.
+- Packed and dequantized differ by 0.06 % in perplexity, the rounding of the
+  activations to int8.
+- Packed, a token takes 23 % less time than unquantized and 46 % less than
+  dequantized. The first token takes over three times the unquantized time: a
+  prompt of more than 64 rows dequantizes the weights it multiplies.
+- An earlier run on another branch (51598350707) gives the same perplexities,
+  logit differences and counts.
+
+The same job compares them on the optimized CPU Provider, 3 threads, over 4 of
+these texts. The perplexity goes from 10.451 to 11.768 (+12.6 %), the most
+likely token is the same at 433 of 512 positions, and a token takes 33.22 ms
+instead of 44.31 ms. Four texts show that the CPU reads the blocks as CUDA does;
+they are too few to measure the export.
+
+The loss is the export's, not the reading's. A separate decoder (NumPy, from
+the GPTQ layout alone) compared all 168 projections with the original weights:
+the relative error has a median of 0.150 and a maximum of 0.243, which is what
+4 bits with one scale per 128 weights leaves. That comparison was run by hand
+and is not in the repository.
+
+A3 sets no threshold here, since it compares two paths over one checkpoint. The
+test does fail when the perplexity moves by more than 25 %. That bound judges
+the reading: codes or scales taken from the wrong place are expected to lose
+far more than the export does.
+
+## Evidence: AWQ, dequantized on request
+
+Qwen2.5-0.5B-Instruct-AWQ, as its publisher released it. No packed format holds
+a zero point for each group, so the Hugging Face loader writes its projections
+as `f32`. Since 3.3 such a load is refused unless the caller asks for it
+(`ProductionLoadOptions::allow_dequantized_weights`). Same method as the GPTQ
+comparison above, but **run by hand, not by the runner**:
+`real_public_awq_checkpoint_quality_on_native_cpu` with
+`MAGNETAR_QWEN_GPTQ_QUALITY_CASES=600x3`, that is 3 texts of 600 tokens, 128
+scored after each, on the optimized CPU Provider with 4 threads of a shared
+development machine:
+
+| | Unquantized | AWQ, dequantized on request |
+|---|---|---|
+| Load | 7.5 s | 5.1 s |
+| Weights | 2403.9 MiB | 1365.0 MiB dequantized, 1038.9 MiB full precision |
+| Perplexity over 384 tokens | 9.223 | 10.903 (+18.2 %) |
+| Median TTFT | 3481 ms | 4079 ms |
+| TPOT | 39.08 ms | 52.08 ms |
+
+- The fallback saves no memory: 2403.9 MiB either way, where the codes of the
+  1365.0 MiB take an eighth of it. Asking for it has to be a decision, not a
+  surprise.
+- The times are not to be compared. Both sides multiply `f32` matrices of the
+  same shapes, so nothing in the weights explains 33 % on TPOT; the two ran one
+  after the other on a machine doing other work.
+- The logits differ by 0.72 on average and 17.6 at most, the most likely token
+  is the same at 323 of 384 positions, and no text keeps the same 128 greedy
+  tokens.
+- The loss is the export's: a separate decoder (NumPy, from the AWQ layout
+  alone) gives the loader's bytes for all 168 projections. After removing the
+  scale AWQ moves between layers, their error against the original weights has a
+  median of 0.120 and a maximum of 0.211.
