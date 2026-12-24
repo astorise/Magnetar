@@ -1,20 +1,21 @@
-//! A real, public GPTQ checkpoint, pinned by exact revision and content
-//! digest (`execute-direct-quantized-weights`, B04): its symmetric
-//! projections stay packed, as `Q4_0` blocks, from the file to the
-//! Provider's Kernels.
+//! Real, public GPTQ and AWQ checkpoints, pinned by exact revision and content
+//! digest (`execute-direct-quantized-weights`, B04): their projections stay
+//! packed from the file to the Provider's Kernels, the symmetric GPTQ ones as
+//! `Q4_0` blocks and the AWQ ones, each group with a zero point, as `Q4Zp`
+//! blocks.
 //!
 //! `#[ignore]`d by default, for a manual or scheduled run. To run it,
 //! download `config.json`, `generation_config.json`, `tokenizer.json`,
-//! `tokenizer_config.json` and `model.safetensors` of [`QWEN_GPTQ`]'s
-//! revision into one directory, name it in
-//! `MAGNETAR_QWEN_GPTQ_REAL_CHECKPOINT_DIR`, and run
+//! `tokenizer_config.json` and `model.safetensors` of [`QWEN_GPTQ`]'s and
+//! [`QWEN_AWQ`]'s revisions into one directory each, name these in
+//! `MAGNETAR_QWEN_GPTQ_REAL_CHECKPOINT_DIR` and
+//! `MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR`, and run
 //! `cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml
-//! real_public_gptq_checkpoint -- --include-ignored --nocapture`.
+//! real_public_gptq_checkpoint -- --include-ignored --nocapture`, or
+//! `real_public_awq_checkpoint`.
 //!
-//! The quality tests also take [`QWEN2_5_0_5B_INSTRUCT`], the checkpoint that
-//! one was quantized from, in `MAGNETAR_QWEN_GPTQ_REFERENCE_DIR`. The AWQ one
-//! takes [`QWEN_AWQ`] in `MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR`: no packed
-//! format holds its zero points, so it measures the dequantized fallback.
+//! The quality tests also take [`QWEN2_5_0_5B_INSTRUCT`], the checkpoint both
+//! were quantized from, in `MAGNETAR_QWEN_GPTQ_REFERENCE_DIR`.
 
 use crate::{
     tests_gguf_real_checkpoint_smoke::{
@@ -33,10 +34,10 @@ use magnetar_loader_huggingface::{
     HuggingFaceIngestor, HuggingFaceTokenizer, parse_tokenizer_config,
 };
 use magnetar_runtime::{
-    KvPrecisions, ProductionLoadOptions, Provider,
+    KvPrecisions, Provider,
     packed_weight::PackedWeightFormat,
     production_model_ingestion::{ProductionIngestionResult, ProductionModelArtifactIngestor},
-    weight_storage::WeightStorageForm,
+    weight_storage::{WeightStorageForm, WeightStorageReport},
 };
 use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
@@ -68,7 +69,14 @@ const PROJECTIONS: usize = 24 * 7;
 #[ignore = "downloads/holds a ~460MB real quantized checkpoint"]
 fn real_public_gptq_checkpoint_generates_on_native_cpu() {
     let (provider, devices) = native_cpu_provider();
-    generate("cpu-native gptq", provider, 1, &devices);
+    generate("cpu-native", &GPTQ, provider, 1, &devices);
+}
+
+#[test]
+#[ignore = "downloads/holds a ~700MB real quantized checkpoint"]
+fn real_public_awq_checkpoint_generates_on_native_cpu() {
+    let (provider, devices) = native_cpu_provider();
+    generate("cpu-native", &AWQ, provider, 1, &devices);
 }
 
 #[test]
@@ -76,7 +84,16 @@ fn real_public_gptq_checkpoint_generates_on_native_cpu() {
 fn real_public_gptq_checkpoint_generates_on_cuda() {
     if let Some((cuda, device_count)) = cuda_provider() {
         let devices = format!("{device_count} GPU(s)");
-        generate("cuda gptq", cuda, device_count, &devices);
+        generate("cuda", &GPTQ, cuda, device_count, &devices);
+    }
+}
+
+#[test]
+#[ignore = "downloads/holds a ~700MB real quantized checkpoint and needs a CUDA Device"]
+fn real_public_awq_checkpoint_generates_on_cuda() {
+    if let Some((cuda, device_count)) = cuda_provider() {
+        let devices = format!("{device_count} GPU(s)");
+        generate("cuda", &AWQ, cuda, device_count, &devices);
     }
 }
 
@@ -118,14 +135,77 @@ fn ingest(
     (ingested, Arc::new(tokenizer), load_started)
 }
 
-/// Generates from the checkpoint. Every projection must be kept as `Q4_0`
-/// blocks, or, with the Provider's packed weights turned off, be recorded as
-/// dequantized from them.
-fn generate(label: &str, provider: Arc<dyn Provider>, device_count: usize, devices: &str) {
-    let (ingested, tokenizer, load_started) =
-        ingest("MAGNETAR_QWEN_GPTQ_REAL_CHECKPOINT_DIR", &QWEN_GPTQ);
+/// A checkpoint, and the blocks its projections are kept as.
+struct Checkpoint {
+    name: &'static str,
+    dir_env: &'static str,
+    profile: &'static RealCheckpointProfile,
+    /// `None` for a full-precision one.
+    blocks: Option<PackedWeightFormat>,
+}
+
+const GPTQ: Checkpoint = Checkpoint {
+    name: "GPTQ",
+    dir_env: "MAGNETAR_QWEN_GPTQ_REAL_CHECKPOINT_DIR",
+    profile: &QWEN_GPTQ,
+    blocks: Some(PackedWeightFormat::Q4_0),
+};
+
+const AWQ: Checkpoint = Checkpoint {
+    name: "AWQ",
+    dir_env: "MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR",
+    profile: &QWEN_AWQ,
+    blocks: Some(PackedWeightFormat::Q4Zp),
+};
+
+const UNQUANTIZED: Checkpoint = Checkpoint {
+    name: "unquantized",
+    dir_env: "MAGNETAR_QWEN_GPTQ_REFERENCE_DIR",
+    profile: &QWEN2_5_0_5B_INSTRUCT,
+    blocks: None,
+};
+
+impl Checkpoint {
+    /// Every projection must be kept as the checkpoint's blocks, or, with the
+    /// Provider's packed weights turned off, be recorded as dequantized from
+    /// them.
+    fn assert_projections_packed(&self, weights: &WeightStorageReport) {
+        let Some(blocks) = self.blocks else {
+            return;
+        };
+        let packed = weights
+            .iter()
+            .filter(|(_, weight)| weight.form == WeightStorageForm::Packed(blocks))
+            .count();
+        let declined = [
+            "MAGNETAR_CUDA_PACKED_WEIGHTS",
+            "MAGNETAR_CPU_PACKED_WEIGHTS",
+        ]
+        .iter()
+        .any(|variable| std::env::var(variable).as_deref() == Ok("0"));
+        assert_eq!(
+            (packed, weights.dequantized().count()),
+            if declined {
+                (0, PROJECTIONS)
+            } else {
+                (PROJECTIONS, 0)
+            },
+            "projections kept as {} blocks, and dequantized: {weights}",
+            blocks.as_str()
+        );
+    }
+}
+
+fn generate(
+    provider_label: &str,
+    checkpoint: &Checkpoint,
+    provider: Arc<dyn Provider>,
+    device_count: usize,
+    devices: &str,
+) {
+    let (ingested, tokenizer, load_started) = ingest(checkpoint.dir_env, checkpoint.profile);
     let weights = generate_ingested(
-        label,
+        &format!("{provider_label} {}", checkpoint.name.to_lowercase()),
         "The capital of France is",
         ingested,
         tokenizer,
@@ -134,45 +214,36 @@ fn generate(label: &str, provider: Arc<dyn Provider>, device_count: usize, devic
         device_count,
         devices,
     );
-    let packed = weights
-        .iter()
-        .filter(|(_, weight)| weight.form == WeightStorageForm::Packed(PackedWeightFormat::Q4_0))
-        .count();
-    let dequantized = weights.dequantized().count();
-    let declined = [
-        "MAGNETAR_CUDA_PACKED_WEIGHTS",
-        "MAGNETAR_CPU_PACKED_WEIGHTS",
-    ]
-    .iter()
-    .any(|variable| std::env::var(variable).as_deref() == Ok("0"));
-    assert_eq!(
-        (packed, dequantized),
-        if declined {
-            (0, PROJECTIONS)
-        } else {
-            (PROJECTIONS, 0)
-        },
-        "projections kept as Q4_0 blocks, and dequantized: {weights}"
-    );
+    checkpoint.assert_projections_packed(&weights);
 }
 
 #[test]
 #[ignore = "downloads/holds a real quantized checkpoint and its ~1GB reference"]
 fn real_public_gptq_checkpoint_quality_on_native_cpu() {
-    quality("cpu-native", &GPTQ_QUALITY, &|| native_cpu_provider().0);
+    quality("cpu-native", &GPTQ, &|| native_cpu_provider().0);
 }
 
 #[test]
 #[ignore = "downloads/holds a real quantized checkpoint and its ~1GB reference"]
 fn real_public_awq_checkpoint_quality_on_native_cpu() {
-    quality("cpu-native", &AWQ_QUALITY, &|| native_cpu_provider().0);
+    quality("cpu-native", &AWQ, &|| native_cpu_provider().0);
 }
 
 #[test]
 #[ignore = "downloads/holds a real quantized checkpoint and its ~1GB reference, and needs a CUDA Device"]
 fn real_public_gptq_checkpoint_quality_on_cuda() {
     if cuda_provider().is_some() {
-        quality("cuda", &GPTQ_QUALITY, &|| {
+        quality("cuda", &GPTQ, &|| {
+            cuda_provider().expect("it was available").0
+        });
+    }
+}
+
+#[test]
+#[ignore = "downloads/holds a real quantized checkpoint and its ~1GB reference, and needs a CUDA Device"]
+fn real_public_awq_checkpoint_quality_on_cuda() {
+    if cuda_provider().is_some() {
+        quality("cuda", &AWQ, &|| {
             cuda_provider().expect("it was available").0
         });
     }
@@ -184,29 +255,6 @@ fn real_public_gptq_checkpoint_quality_on_cuda() {
 /// place.
 const MAX_PERPLEXITY_CHANGE: f64 = 0.25;
 
-/// A quantized checkpoint whose quality is compared with its reference's.
-struct QualityProfile {
-    name: &'static str,
-    dir_env: &'static str,
-    checkpoint: &'static RealCheckpointProfile,
-    /// Its loader dequantizes the projections, which the load must allow.
-    dequantized: bool,
-}
-
-const GPTQ_QUALITY: QualityProfile = QualityProfile {
-    name: "GPTQ",
-    dir_env: "MAGNETAR_QWEN_GPTQ_REAL_CHECKPOINT_DIR",
-    checkpoint: &QWEN_GPTQ,
-    dequantized: false,
-};
-
-const AWQ_QUALITY: QualityProfile = QualityProfile {
-    name: "AWQ",
-    dir_env: "MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR",
-    checkpoint: &QWEN_AWQ,
-    dequantized: true,
-};
-
 /// The quantized checkpoint against the one it was quantized from, on the pinned
 /// corpus (`execute-direct-quantized-weights` 3.2): perplexity and logits over
 /// the tokens that follow each text, greedy tokens, weight bytes and times.
@@ -214,10 +262,10 @@ const AWQ_QUALITY: QualityProfile = QualityProfile {
 /// of one checkpoint, and these are two checkpoints.
 fn quality(
     provider_label: &str,
-    quantized_profile: &QualityProfile,
+    checkpoint: &Checkpoint,
     provider: &dyn Fn() -> Arc<dyn Provider>,
 ) {
-    let label = &format!("{provider_label} {}", quantized_profile.name);
+    let label = &format!("{provider_label} {}", checkpoint.name);
     // 48 shares of the corpus: the shortest holds 721 tokens, prompt and
     // scored tokens together.
     let cases = parse_cases(&env_or("MAGNETAR_QWEN_GPTQ_QUALITY_CASES", "512x48"));
@@ -226,38 +274,20 @@ fn quality(
     };
     let mut prompts = Vec::new();
     let mut sides = Vec::new();
-    let unquantized = QualityProfile {
-        name: "unquantized",
-        dir_env: "MAGNETAR_QWEN_GPTQ_REFERENCE_DIR",
-        checkpoint: &QWEN2_5_0_5B_INSTRUCT,
-        dequantized: false,
-    };
-    for profile in [&unquantized, quantized_profile] {
-        let name = profile.name;
-        let (mut ingested, tokenizer, load_started) = ingest(profile.dir_env, profile.checkpoint);
+    for side in [&UNQUANTIZED, checkpoint] {
+        let name = side.name;
+        let (mut ingested, tokenizer, load_started) = ingest(side.dir_env, side.profile);
         let texts = corpus_prompts(tokenizer.as_ref(), case);
         if prompts.is_empty() {
             prompts = texts;
         } else {
             assert_eq!(texts, prompts, "the two tokenizers encode the corpus alike");
         }
-        let mut model = load_ingested(
-            &mut ingested,
-            tokenizer,
-            provider(),
-            NEW_TOKENS as u32,
-            ProductionLoadOptions {
-                allow_dequantized_weights: profile.dequantized,
-                ..Default::default()
-            },
-        );
+        let mut model = load_ingested(&mut ingested, tokenizer, provider(), NEW_TOKENS as u32);
         let load_ms = load_started.elapsed().as_secs_f64() * 1_000.0;
         let weights = model.weight_storage().cloned().unwrap_or_default();
         eprintln!("[{label} quality] {name}: load {load_ms:.0} ms, {weights}");
-        if profile.dequantized {
-            let dequantized = weights.dequantized().count();
-            assert_eq!(dequantized, PROJECTIONS, "{weights}");
-        }
+        side.assert_projections_packed(&weights);
         let runs: Vec<Run> = prompts
             .iter()
             .map(|(prompt, following)| run(&mut model, KvPrecisions::default(), prompt, following))
@@ -311,7 +341,7 @@ fn quality(
         "[{label} quality] {} against unquantized: perplexity {:+.3} %, logits differ by \
          {:.3} on average and {:.2} at most, same most likely token at {same_top} of {} positions, \
          same {NEW_TOKENS} greedy tokens on {same_tokens} of {} texts",
-        quantized_profile.name,
+        checkpoint.name,
         change * 100.0,
         logits.mean_abs(),
         logits.max_abs,

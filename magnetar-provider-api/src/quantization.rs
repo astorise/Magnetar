@@ -50,9 +50,9 @@ pub const Q4_0_BLOCK_BYTES: u64 = 18;
 /// `2 (d) + 1 (z) + 1 (zero) + 16 (qs) = 20` bytes for 32 values.
 #[doc(hidden)]
 pub const Q4_ZP_BLOCK_BYTES: u64 = 20;
-/// The largest zero point a `Q4Zp` block may hold. GPTQ stores one less than
-/// the zero point in four bits, so 16 exists.
-pub const Q4_ZP_MAX_ZERO_POINT: u8 = 16;
+/// The largest zero point a `Q4Zp` block may hold: a zero point is one of the
+/// sixteen codes.
+pub const Q4_ZP_MAX_ZERO_POINT: u8 = 15;
 
 /// `block_iq4_nl`: `2 (d) + 16 (qs) = 18` bytes for 32 values.
 #[doc(hidden)]

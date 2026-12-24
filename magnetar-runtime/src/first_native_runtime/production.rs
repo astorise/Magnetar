@@ -1492,9 +1492,10 @@ pub struct ProductionLoadOptions {
     pub warmup_tracking: bool,
     /// Loads a model whose loader dequantized some of its weights, in a
     /// quantization or a group layout the Runtime has no packed format for
-    /// (AWQ, BitsAndBytes, asymmetric GPTQ). Off by default: the load is
-    /// refused, since these weights take several times their artifact's memory
-    /// and are not computed from their quantized form
+    /// (BitsAndBytes, and GPTQ or AWQ whose groups are scattered or are not
+    /// whole blocks of 32 inputs). Off by default: the load is refused, since
+    /// these weights take several times their artifact's memory and are not
+    /// computed from their quantized form
     /// (`execute-direct-quantized-weights` 3.3). With it on,
     /// [`ProductionLoadedModel::weight_storage`] reports them apart.
     pub allow_dequantized_weights: bool,

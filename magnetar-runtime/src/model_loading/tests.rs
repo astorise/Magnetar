@@ -482,6 +482,58 @@ fn transposed_q6_k_projections_stay_packed() {
     );
 }
 
+/// `Q4Zp` blocks, what a loader rewrites an AWQ or an asymmetric GPTQ matrix as,
+/// stay packed and give the values load-time dequantization gives; a zero point
+/// that is no 4-bit code, and a block cut short, are refused.
+#[test]
+fn blocks_with_their_own_zero_point_stay_packed() {
+    use crate::packed_weight::{PackedWeightFormat, TRANSPOSED_STORAGE_LAYOUT};
+    let metadata = |shape: [u64; 2], layout: Option<&str>| ModelTensorMetadata {
+        name: "w".to_string(),
+        shape: shape.to_vec(),
+        storage_dtype: ModelDType::Q4Zp,
+        layout: layout.map(str::to_string),
+        shard: None,
+        offset_bytes: Some(0),
+        size_bytes: Some(40),
+        quantization: None,
+        expected_compute_dtype: None,
+        digest: None,
+    };
+    // Two blocks: scales 0.5 and 0.25, zero points 3 and 15, and the codes
+    // 0..16 in the low halves, 15..0 in the high ones.
+    let mut bytes = Vec::new();
+    for (scale, zero) in [(0x3800_u16, 3_u8), (0x3400, 15)] {
+        bytes.extend(scale.to_le_bytes());
+        bytes.extend([zero, 0]);
+        bytes.extend((0..16_u8).map(|code| code | ((15 - code) << 4)));
+    }
+    let expected: Vec<f32> = [(0.5_f32, 3_i32), (0.25, 15)]
+        .into_iter()
+        .flat_map(|(scale, zero)| {
+            (0..16)
+                .chain((0..16).rev())
+                .map(move |code| scale * (code - zero) as f32)
+        })
+        .collect();
+
+    for (shape, layout) in [([32, 2], Some(TRANSPOSED_STORAGE_LAYOUT)), ([2, 32], None)] {
+        let packed = packed_weight_from_raw_bytes(&metadata(shape, layout), &bytes)
+            .expect("valid blocks")
+            .expect("the matrix is packed");
+        assert_eq!(packed.format(), PackedWeightFormat::Q4Zp);
+        assert_eq!(packed.logical_shape(), shape);
+        assert_eq!(packed.dequantize_stored(), expected);
+    }
+    let dequantized = tensor_from_raw_bytes(&metadata([2, 32], None), &bytes).unwrap();
+    assert_eq!(dequantized.data, expected);
+
+    let projection = metadata([32, 2], Some(TRANSPOSED_STORAGE_LAYOUT));
+    assert!(packed_weight_from_raw_bytes(&projection, &bytes[..39]).is_err());
+    bytes[2] = 16;
+    assert!(packed_weight_from_raw_bytes(&projection, &bytes).is_err());
+}
+
 /// Truncated storage bytes are rejected at the loader, before dispatch
 /// (`execute-direct-quantized-weights` task 2.3): a packed weight needs
 /// exactly its shape's block bytes, so a block cut short fails

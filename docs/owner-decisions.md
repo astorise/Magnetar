@@ -346,7 +346,9 @@ about eight times the memory of their 4-bit codes, which a constrained machine f
 running out of it) and principle 4 (fail closed). It breaks callers that load such a
 checkpoint today: the error names the option. The other way, a warning, was rejected: nothing
 reads it. FP8 checkpoints are not covered, because their loader does not declare that it
-converts them.
+converts them. AWQ, and GPTQ with zero points of its own, have since got a packed format
+(`Q4Zp`) and load without the option; only their projections whose groups are not whole
+blocks of 32 inputs still need it.
 
 ## What this unblocks
 

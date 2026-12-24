@@ -41,7 +41,7 @@ Model Loading SHALL refuse, with `quantization-unsupported`, a Model Artifact so
 
 #### Scenario: The caller did not allow it
 
-- **WHEN** a checkpoint with AWQ projections, or GPTQ projections no packed format holds, is loaded with the default options
+- **WHEN** a checkpoint with BitsAndBytes weights, or with GPTQ or AWQ projections no packed format holds, is loaded with the default options
 - **THEN** the load fails with the quantization it cannot keep packed, and no weight is read
 
 #### Scenario: The caller allowed it
@@ -64,6 +64,17 @@ Qualified GPTQ/AWQ profiles SHALL validate packing, group sizes, scales, zeros a
 - **GIVEN** an explicitly selected profile with its required dependencies and authorized resources
 - **WHEN** a declared GPTQ or AWQ checkpoint completes generation
 - **THEN** logits, downstream quality and memory are compared against its calibrated reference
+
+#### Scenario: A group has its own zero point
+
+- **WHEN** a 4-bit AWQ or GPTQ projection whose groups are whole blocks of 32 inputs has zero points of its own
+- **THEN** it is kept in 5 bits a value, as blocks that hold a scale and a zero point each, with the very values its loader would dequantize it to
+- **AND** the CUDA and CPU Providers multiply from these blocks, and match the Reference CPU over the dequantized values
+
+#### Scenario: A zero point that is no 4-bit code
+
+- **WHEN** a block holds a zero point above 15, or a non-zero padding byte
+- **THEN** the load fails before the weight reaches a Provider
 
 #### Scenario: B04 Ineligible or failed execution
 

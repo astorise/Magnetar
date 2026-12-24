@@ -56,12 +56,13 @@ fn ingested_window_is_rejected_by_an_old_component_that_cannot_read_it() {
     assert!(error.to_string().contains("layer-layout"), "{error}");
 }
 
-/// An AWQ checkpoint, whose per-group zero points no packed format holds, is
-/// refused by default with the loader's own declaration of what it undid. With
+/// An AWQ checkpoint whose groups are not whole blocks of 32 inputs (this one
+/// has 8), so that no packed format holds its projection, is refused by default
+/// with the loader's own declaration of what it undid. With
 /// dequantized weights allowed it loads, reports them so, and computes the
 /// logits the same values give stored as `F32`.
 #[test]
-fn an_awq_checkpoint_loads_only_when_dequantized_weights_are_allowed() {
+fn an_unpackable_awq_checkpoint_loads_only_when_dequantized_weights_are_allowed() {
     use magnetar_runtime::model::ModelQuantizationFormat;
     use magnetar_runtime::{
         GenerationParameters, InferenceApiError, ProductionGenerationRequest,
@@ -215,7 +216,7 @@ fn an_awq_checkpoint_loads_only_when_dequantized_weights_are_allowed() {
     let Err(InferenceApiError::ModelLoadingFailed { reason }) =
         load(&awq, ProductionLoadOptions::default())
     else {
-        panic!("the default options refuse an AWQ checkpoint");
+        panic!("the default options refuse dequantized weights");
     };
     assert!(
         reason.contains("'layers.0.self_attn.q_proj'") && reason.contains("awq"),
