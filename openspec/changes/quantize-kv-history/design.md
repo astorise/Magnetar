@@ -114,7 +114,7 @@ What this says:
 
 ## Evidence: K and V in their own precision
 
-Run 51453753006, green, one RTX 3060, Qwen2.5 0.5B `Q8_0`, the CUDA Provider of astorise/Magnetar-provider-CUDA#108 (`1735189c`). These are the first numbers on the pinned corpus (`magnetar-quality-corpus` v1): its texts are not those of the two campaigns above, so neither are the values.
+Run 51453753006, green, one RTX 3060, Qwen2.5 0.5B `Q8_0`, the CUDA Provider of astorise/Magnetar-provider-CUDA#108 (`1735189c`). These are the first numbers on the pinned corpus (`magnetar-quality-corpus` v1): its texts are not those of the two campaigns above, so neither are the values. The run declared no precision a default. `qualifies_production()` checks A3's own values for a default since astorise/Magnetar#517, merged after the run: it was not applied to these numbers, and no row would pass it, as each one changes the greedy tokens of some texts.
 
 | K / V | Bytes a token | Perplexity change, 48 texts of 600 tokens | 8 of 4,096 | 2 of 16,384 | Texts of 600 tokens with f32's 128 greedy tokens | Largest logit error, 600 tokens | Time per token at 16,384 |
 |---|---|---|---|---|---|---|---|
@@ -128,8 +128,23 @@ Run 51453753006, green, one RTX 3060, Qwen2.5 0.5B `Q8_0`, the CUDA Provider of 
 
 - **K carries the loss.** The three rows whose K is `q8_0` have a largest logit error above 16 and one or two texts with f32's tokens. The three others stay near 1, with 15 to 19 texts. `q8_0` in V alone costs no more than `bf16` in both. Why K suffers is not established; values far above the rest of their block of 32, which set its scale, would do it.
 - **`bf16` K with `q8_0` V is the smallest pair that is an option at the three lengths**, 2.6 times under f32. `q8_0` in both, and `q8_0` K with `bf16` V, exceed the 2 % at 600 tokens.
-- **A mixed pair is slow today**, by 45 % against `bf16` in both at 16,384 tokens. The Provider's staged Kernels read K and V in one precision; for any other pair it first expands the compact stores to f32 at every step. A pair worth offering needs its own Kernels.
+- **A mixed pair was slow in that run**, by 45 % against `bf16` in both at 16,384 tokens. The Provider's staged Kernels read K and V in one precision; for any other pair it first expanded the compact stores to f32 at every step. A pair worth offering needs its own Kernels, which `bf16` K with `q8_0` V now has (below). The five others are still expanded.
 - One small checkpoint: nothing here says that another one's K suffers as much. Mistral 7B's does not (above).
+
+## Evidence: Kernels for bf16 K beside q8_0 V
+
+Run 51541869853, green, one RTX 3060, the CUDA Provider of astorise/Magnetar-provider-CUDA#111 (`49323f84`), 64 tokens after one prompt a length. The pin is that change's merge, `331a122e`: since the measured commit its `kernels.cu` has not changed, and `decode_attention_kernel` picks the same Kernel for each of the pairs measured. Milliseconds per token:
+
+| Checkpoint | Prompt | f32 | bf16 | q8_0 | bf16 / q8_0 |
+|---|---|---|---|---|---|
+| Qwen2.5 0.5B `Q8_0` | 4,096 tokens | 4.82 | 4.57 | 4.58 | 4.60 |
+| | 16,384 | 8.35 | 7.65 | 7.59 | 7.67 |
+| Mistral 7B `Q4_K_M` | 4,096 | 22.58 | 20.78 | 20.41 | 20.27 |
+| | 16,384 | 37.49 | 30.78 | 29.17 | 29.40 |
+
+- **The pair no longer costs speed.** At 16,384 tokens it decodes within 1 % of `bf16` in both on Qwen2.5 0.5B, where it took 45 % longer, and in 4.5 % less time on Mistral 7B, for 1.3 times fewer bytes.
+- **Its quality is the one measured above**: these Kernels give, bit for bit, what the f32 ones give on the same stored values. On Mistral 7B the pair's quality has not been measured.
+- **Its prefill still goes through f32** (`attention_valued` expands the history of the layer it computes) and takes as long as f32's: 6.62 s against 5.86 s for `bf16` at 16,384 tokens on Qwen2.5 0.5B, 101.6 against 95.3 s on Mistral 7B.
 
 ## Migration Plan
 
