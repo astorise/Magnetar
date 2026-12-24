@@ -150,3 +150,72 @@ fn refuses_a_q4_zp_block_with_a_zero_point_out_of_range() {
         assert!(error.contains("block 1 of a q4_zp weight"), "{error}");
     }
 }
+
+/// One `Q4_0` block: scale `d` (as f16 bits), then 16 bytes of codes.
+fn q4_0_block(d_bits: u16) -> Vec<u8> {
+    let mut block = d_bits.to_le_bytes().to_vec();
+    block.extend([0x88_u8; 16]);
+    block
+}
+
+/// f16 bit patterns of a quiet NaN, of +infinity and of -infinity.
+const NAN_F16: u16 = 0x7e00;
+const INFINITY_F16: u16 = 0x7c00;
+const NEG_INFINITY_F16: u16 = 0xfc00;
+
+/// A block whose scale is NaN or infinite is refused with the index of that block, in `Q4Zp`,
+/// `Q4_0` and `Q8_0`, and in a K-quant super-block's `dmin` and in `Q6K`'s `d`, which sit at other
+/// offsets.
+#[test]
+fn refuses_a_non_finite_scale_naming_its_block() {
+    for bad in [NAN_F16, INFINITY_F16, NEG_INFINITY_F16] {
+        let q4_zp = [q4_zp_block(0x3800, 15, |_| 3), q4_zp_block(bad, 15, |_| 3)].concat();
+        let error = PackedWeight::new(PackedWeightFormat::Q4Zp, 2, 32, false, q4_zp)
+            .expect_err("a Q4Zp block with a non-finite scale");
+        assert!(error.contains("block 1 of a q4_zp weight"), "{error}");
+
+        let q4_0 = [q4_0_block(0x3c00), q4_0_block(bad)].concat();
+        let error = PackedWeight::new(PackedWeightFormat::Q4_0, 2, 32, false, q4_0)
+            .expect_err("a Q4_0 block with a non-finite scale");
+        assert!(error.contains("block 1 of a q4_0 weight"), "{error}");
+
+        let q8_0 = [q8_0_block(bad, [0; 32]), q8_0_block(0x3c00, [0; 32])].concat();
+        let error = PackedWeight::new(PackedWeightFormat::Q8_0, 2, 32, false, q8_0)
+            .expect_err("a Q8_0 block with a non-finite scale");
+        assert!(error.contains("block 0 of a q8_0 weight"), "{error}");
+
+        // Two Q4_K super-blocks of 144 bytes: d at bytes 0..2, dmin at 2..4. The first one
+        // holds the bad dmin, its d = 1.0.
+        let mut first_q4_k = [0x3c_u8, 0].to_vec();
+        first_q4_k.extend(bad.to_le_bytes());
+        first_q4_k.resize(144, 0);
+        let mut second_q4_k = [0x3c_u8, 0, 0, 0].to_vec();
+        second_q4_k.resize(144, 0);
+        let bytes = [first_q4_k, second_q4_k].concat();
+        let error = PackedWeight::new(PackedWeightFormat::Q4K, 1, 512, false, bytes)
+            .expect_err("a Q4_K super-block with a non-finite dmin");
+        assert!(error.contains("block 0 of a q4_k weight"), "{error}");
+
+        // A Q6_K super-block: d at bytes 208..210.
+        let mut q6_k = vec![0_u8; 210];
+        q6_k[208..210].copy_from_slice(&bad.to_le_bytes());
+        let error = PackedWeight::new(PackedWeightFormat::Q6K, 1, 256, false, q6_k)
+            .expect_err("a Q6_K super-block with a non-finite d");
+        assert!(error.contains("block 0 of a q6_k weight"), "{error}");
+    }
+}
+
+/// A negative finite scale is valid: it multiplies its block's values as it is.
+#[test]
+fn accepts_a_negative_finite_scale() {
+    let code = |j: usize| (j * 7 % 16) as u8;
+    let mut bytes = q4_zp_block(0xb800, 0, code); // -0.5
+    bytes.extend(q4_zp_block(0x3800, 0, code)); // 0.5
+    let packed = PackedWeight::new(PackedWeightFormat::Q4Zp, 1, 64, false, bytes)
+        .expect("a negative finite scale is valid");
+    let values = packed.dequantize_stored();
+    for j in 0..32 {
+        assert_eq!(values[j], -0.5 * f32::from(code(j)), "value {j}");
+        assert_eq!(values[j + 32], 0.5 * f32::from(code(j)), "value {}", j + 32);
+    }
+}
