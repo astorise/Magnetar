@@ -19,11 +19,16 @@ name: TurboQuant KV gains
 # and TTFT and TPOT of one that fits. The default checkpoints then narrow to
 # mistral-7b-q4_k_m; contexts and precisions are not read.
 #
-# With `quality`, `kv_precision_quality_on_cuda` runs after the gains on the
-# same checkpoint: the precisions on different texts of this repository -
-# f32's 128 greedy tokens, the perplexity's change, the logits' differences,
-# and what A3 of docs/owner-decisions.md would allow each precision
-# (`quantize-kv-history`, task 4.1). It measures, and gates nothing.
+# With `quality`, `kv_precision_quality_on_cuda` runs in its own step after
+# the gains, on the same checkpoints: the precisions on the pinned quality
+# corpus - f32's 128 greedy tokens, the perplexity's change, the logits'
+# differences, and what A3 of docs/owner-decisions.md allows each precision
+# (`quantize-kv-history`, task 4.1; `qualify-real-checkpoint-performance`,
+# A08), with the comparisons as JSON. It MEASURES every precision and GATES
+# only the precisions listed in `quality_defaults`: each must be A3's default,
+# or the step fails. The others are printed, not gated. A4's logit limits are
+# not applied (see the test's module doc). Each report records the commit it
+# was measured at.
 on:
   workflow_dispatch:
     inputs:
@@ -56,10 +61,18 @@ on:
         default: false
       quality:
         description: >-
-          Also measure the precisions' quality on texts of this repository:
+          Also measure the precisions' quality on the pinned quality corpus:
           comma-separated TOKENSxTEXTS, such as 600x48,4096x8. Empty for the
           gains alone; not read with early_refusal. Mistral 7B takes 25 minutes
-          a precision for 600x48,4096x8,16384x2, of the job's 180.
+          a precision for 600x48,4096x8,16384x2, of the quality step's 180.
+        required: false
+        default: ""
+      quality_defaults:
+        description: >-
+          Precisions declared a default, comma-separated, each a subset of
+          precisions: the quality step fails unless A3 allows each as a default
+          (identical greedy tokens on every text, perplexity within 0.5 %).
+          Empty gates nothing.
         required: false
         default: ""
 
@@ -76,7 +89,7 @@ jobs:
     name: gpu / turboquant kv gains
     runs-on: arc-gpu-magnetar
     container:
-      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04
+      image: nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04@sha256:4911635169eb95f61de7336c29d8cef4990505b423491c45c0a6c3518d8c37ef
       options: --gpus all
     env:
       CARGO_TERM_COLOR: always
@@ -95,9 +108,7 @@ jobs:
           nvidia-smi
           df -h "$RUNNER_TEMP"
       - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        run: tools/install-rustup.sh
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Build the gains test
@@ -110,7 +121,6 @@ jobs:
           MAGNETAR_KV_GAINS_PRECISIONS: ${{ inputs.precisions }}
           MAGNETAR_KV_GAINS_NEW_TOKENS: ${{ inputs.new_tokens }}
           EARLY_REFUSAL: ${{ inputs.early_refusal }}
-          MAGNETAR_KV_QUALITY_CASES: ${{ inputs.quality }}
           MAGNETAR_REQUIRE_CUDA: "1"
           # No pooled KV sets: each context's stores are freed after it, so
           # one context's stores never count against the next.
@@ -166,12 +176,64 @@ jobs:
             MAGNETAR_KV_GAINS_LABEL="$label" \
             MAGNETAR_KV_GAINS_REPORT="$reports/$label.md" \
               cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label.log" || { echo "::error::$label: the $what test failed"; status=1; }
-            if [ -n "$MAGNETAR_KV_QUALITY_CASES" ] && [ "$EARLY_REFUSAL" != "true" ]; then
-              MAGNETAR_KV_GAINS_CHECKPOINT_DIR="$dir" \
-              MAGNETAR_KV_GAINS_LABEL="$label" \
-              MAGNETAR_KV_GAINS_REPORT="$reports/$label-quality.md" \
-                cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml kv_precision_quality_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-quality.log" || { echo "::error::$label: the quality test failed"; status=1; }
+            rm -rf "$dir"
+          done
+          exit "$status"
+      - name: Measure TurboQuant KV quality
+        # Its own 180 minutes, apart from the gains. It downloads and checks
+        # each checkpoint again, because the gains step frees it; a few GB a
+        # checkpoint. Runs after the gains step even when that one failed.
+        if: ${{ !cancelled() && inputs.quality != '' && !inputs.early_refusal }}
+        timeout-minutes: 180
+        env:
+          CHECKPOINTS: ${{ inputs.checkpoints }}
+          MAGNETAR_KV_GAINS_PRECISIONS: ${{ inputs.precisions }}
+          MAGNETAR_KV_QUALITY_CASES: ${{ inputs.quality }}
+          MAGNETAR_KV_QUALITY_DEFAULTS: ${{ inputs.quality_defaults }}
+          MAGNETAR_REQUIRE_CUDA: "1"
+          MAGNETAR_KV_POOL_BYTES: "0"
+        shell: bash
+        run: |
+          set -uo pipefail
+          reports="$RUNNER_TEMP/qualification-reports/turboquant-kv-gains"
+          mkdir -p "$reports"
+          status=0
+          # label -> repository revision file sha256: the same pins as the
+          # gains step (see there).
+          pinned() {
+            case "$1" in
+              qwen2.5-0.5b-q8_0) echo "Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 qwen2.5-0.5b-instruct-q8_0.gguf ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e" ;;
+              gemma-4-e2b-qat-q4_0) echo "google/gemma-4-E2B-it-qat-q4_0-gguf 675cff42a74c774d6cb76f76d8eacb49b48c9b93 gemma-4-E2B_q4_0-it.gguf fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634" ;;
+              mistral-7b-q4_k_m) echo "bartowski/Mistral-7B-Instruct-v0.3-GGUF 61fd4167fff3ab01ee1cfe0da183fa27a944db48 Mistral-7B-Instruct-v0.3-Q4_K_M.gguf 1270d22c0fbb3d092fb725d4d96c457b7b687a5f5a715abe1e818da303e562b6" ;;
+              *) return 1 ;;
+            esac
+          }
+          for label in $(echo "$CHECKPOINTS" | tr ',' ' '); do
+            if ! spec=$(pinned "$label"); then
+              echo "::error::unknown checkpoint $label"
+              status=1
+              continue
             fi
+            read -r repository revision file sha256 <<< "$spec"
+            dir="$RUNNER_TEMP/kv-quality-$label"
+            mkdir -p "$dir"
+            if ! curl -fsSL "https://huggingface.co/$repository/resolve/$revision/$file" -o "$dir/model.gguf"; then
+              echo "::error::$label: download failed"
+              status=1
+              continue
+            fi
+            actual=$(sha256sum "$dir/model.gguf" | cut -d' ' -f1)
+            if [ "$actual" != "$sha256" ]; then
+              echo "::error::$label: sha256 $actual, expected $sha256"
+              status=1
+              rm -rf "$dir"
+              continue
+            fi
+            MAGNETAR_KV_GAINS_CHECKPOINT_DIR="$dir" \
+            MAGNETAR_KV_GAINS_LABEL="$label" \
+            MAGNETAR_KV_GAINS_REVISION="$repository@$revision" \
+            MAGNETAR_KV_GAINS_REPORT="$reports/$label-quality.md" \
+              cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml kv_precision_quality_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-quality.log" || { echo "::error::$label: the quality test failed"; status=1; }
             rm -rf "$dir"
           done
           exit "$status"
