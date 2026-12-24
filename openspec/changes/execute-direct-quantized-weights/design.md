@@ -372,36 +372,49 @@ test does fail when the perplexity moves by more than 25 %. That bound judges
 the reading: codes or scales taken from the wrong place are expected to lose
 far more than the export does.
 
-## Evidence: AWQ, dequantized on request
+## Evidence: AWQ as `Q4Zp` blocks
 
-Qwen2.5-0.5B-Instruct-AWQ, as its publisher released it. No packed format holds
-a zero point for each group, so the Hugging Face loader writes its projections
-as `f32`. Since 3.3 such a load is refused unless the caller asks for it
-(`ProductionLoadOptions::allow_dequantized_weights`). Same method as the GPTQ
-comparison above, but **run by hand, not by the runner**:
+Qwen2.5-0.5B-Instruct-AWQ, as its publisher released it. The Hugging Face
+loader rewrites its 168 projections as `Q4Zp` blocks: 32 codes behind the scale
+and the zero point of their group, 5 bits a value, with the same values.
+Everything in this section was **run by hand, not by the runner**, on the
+optimized CPU Provider with 4 threads of a shared development machine. The CUDA
+Kernels have not run on a real AWQ checkpoint yet.
+
+`real_public_awq_checkpoint_generates_on_native_cpu`, 64 tokens, second request:
+
+| Weights | Forms | TTFT | TPOT |
+|---|---|---|---|
+| packed, int8 activations (default) | 168 packed `Q4Zp` 213.3 MiB, 123 full precision 1038.9 MiB | 130.9 ms | 57.58 ms |
+| packed, `f32` activations | the same | 445.5 ms | 291.70 ms |
+| dequantized (`MAGNETAR_CPU_PACKED_WEIGHTS=0`) | 168 dequantized 1365.0 MiB, 123 full precision 1038.9 MiB | 102.1 ms | 68.69 ms |
+
+- With `f32` activations, the packed and the dequantized weights give the same
+  64 tokens. That is the conformance check, not a mode to run.
+- With int8 activations the text leaves the other two at the 4th token. All
+  three answer "Paris".
+
+**Against the unquantized checkpoint.**
 `real_public_awq_checkpoint_quality_on_native_cpu` with
 `MAGNETAR_QWEN_GPTQ_QUALITY_CASES=600x3`, that is 3 texts of 600 tokens, 128
-scored after each, on the optimized CPU Provider with 4 threads of a shared
-development machine:
+scored after each. The last column is the same comparison before `Q4Zp`, when
+the loader could only dequantize AWQ and the caller had to ask for it
+(`ProductionLoadOptions::allow_dequantized_weights`):
 
-| | Unquantized | AWQ, dequantized on request |
-|---|---|---|
-| Load | 7.5 s | 5.1 s |
-| Weights | 2403.9 MiB | 1365.0 MiB dequantized, 1038.9 MiB full precision |
-| Perplexity over 384 tokens | 9.223 | 10.903 (+18.2 %) |
-| Median TTFT | 3481 ms | 4079 ms |
-| TPOT | 39.08 ms | 52.08 ms |
+| | Unquantized | AWQ, packed | AWQ, dequantized on request |
+|---|---|---|---|
+| Weights | 2403.9 MiB | 1252.2 MiB | 2403.9 MiB |
+| Perplexity over 384 tokens | 9.223 | 10.919 (+18.4 %) | 10.903 (+18.2 %) |
+| Same most likely token | | 320 of 384 | 323 of 384 |
+| Same 128 greedy tokens | | 0 of 3 texts | 0 of 3 texts |
 
-- The fallback saves no memory: 2403.9 MiB either way, where the codes of the
-  1365.0 MiB take an eighth of it. Asking for it has to be a decision, not a
-  surprise.
-- The times are not to be compared. Both sides multiply `f32` matrices of the
-  same shapes, so nothing in the weights explains 33 % on TPOT; the two ran one
-  after the other on a machine doing other work.
-- The logits differ by 0.72 on average and 17.6 at most, the most likely token
-  is the same at 323 of 384 positions, and no text keeps the same 128 greedy
-  tokens.
-- The loss is the export's: a separate decoder (NumPy, from the AWQ layout
-  alone) gives the loader's bytes for all 168 projections. After removing the
+- The loss is the export's, not the blocks': dequantized, the same checkpoint
+  loses as much. A separate decoder (NumPy, from the AWQ layout alone) gives the
+  values the loader used to stage for all 168 projections. After removing the
   scale AWQ moves between layers, their error against the original weights has a
   median of 0.120 and a maximum of 0.211.
+- 384 tokens are few. They tell a wrong reading from a right one, and are no
+  measurement of the export's quality.
+- The times of the two runs are not to be compared: the unquantized model took
+  39.08 ms a token in the first and 53.40 ms in the second, on a machine doing
+  other work.
