@@ -481,9 +481,12 @@ fn device_matches_reference_token_by_token_over_a_seeded_generation() {
                 "token diverged at step {step_index} for {:?}",
                 chain.processors
             );
+            // `values_transferred` is the simulated Device's declared
+            // contract constant, not a measurement (issue #577): this
+            // checks the declaration only, not a host round trip.
             assert_eq!(
                 observed.values_transferred, 1,
-                "decode must transfer the token record only, not {VOCAB} logits"
+                "the simulated Device declares the token record as its only output"
             );
             history.push(expected.token_id);
         }
@@ -677,16 +680,17 @@ fn seeded_device_generation_satisfies_the_reference_profile_in_decisions_and_qua
             }
         }
     }
-    // The loop breaks on a stop decision like the real generation loop, so
-    // fewer steps run than the unbroken maximum and no post-termination
-    // step is checked; the stop path itself is exercised at least once.
-    let unbroken_maximum = profiles.len() as u64 * SEEDS.len() as u64 * MAX_STEPS;
-    assert!(
-        stops > 0,
-        "the seeded runs must exercise the stop path at least once"
+    // Exact counts, so the evidence documented in tasks.md cannot go stale
+    // silently: the loop breaks on stop decisions like the real generation
+    // loop (fewer steps than the unbroken maximum, no post-termination step
+    // checked) and the stop path is exercised.
+    assert_eq!(
+        steps_run, 160,
+        "documented evidence: 160 steps run over the 6 seeded runs"
     );
+    assert_eq!(stops, 6, "documented evidence: 6 stop decisions exercised");
     assert!(
-        steps_run < unbroken_maximum,
+        steps_run < profiles.len() as u64 * SEEDS.len() as u64 * MAX_STEPS,
         "the loop must break on stop decisions, not check post-termination steps"
     );
 }
