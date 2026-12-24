@@ -346,9 +346,9 @@ impl ProductionLoadedModel {
     /// position zero, a token identity mismatch or absence, an empty or
     /// mismatched committed history, a copy-based engine, a store too small for
     /// the snapshot, and any admission refusal (identity, tenant, source,
-    /// destination, expiry, replay, quota, corruption). The token identity is
-    /// checked before admission, so that refusal leaves a single-use envelope
-    /// unconsumed. A refusal after admission consumes a single-use envelope.
+    /// destination, expiry, replay, quota, corruption). A single-use envelope is
+    /// consumed only when the restored session is returned: every refusal,
+    /// one while binding included, leaves it usable.
     #[allow(clippy::too_many_arguments)]
     pub fn step_import_state(
         &mut self,
@@ -454,7 +454,8 @@ impl ProductionLoadedModel {
             max_state_bytes: destination.max_state_bytes,
         };
         // Admission publishes the envelope to the caller's store only when every
-        // check has passed. Binding below can still fail; then it is released.
+        // check has passed. Binding below can still fail; then it is withdrawn,
+        // and a single-use envelope stays usable.
         store.import_with_recurrent(
             session.session.clone(),
             bytes,
@@ -466,7 +467,7 @@ impl ProductionLoadedModel {
         // was prepared for: `prepare_history_decode_step` refuses a state whose
         // Provider differs from the plan's.
         let Some(binding) = session.plans.decode.scope.provider.clone() else {
-            store.release(&session.session);
+            store.withdraw(&session.session);
             return Err(InferenceStateError::Binding { field: "provider" });
         };
         match self.bind_restored_cache(
@@ -484,7 +485,7 @@ impl ProductionLoadedModel {
                 Ok(())
             }
             Err(error) => {
-                store.release(&session.session);
+                store.withdraw(&session.session);
                 Err(error)
             }
         }
