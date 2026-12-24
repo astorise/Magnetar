@@ -497,6 +497,13 @@ fn e2e_kv_provider_failure_stores_no_pending_state() {
 }
 
 #[test]
+fn e2e_bucketed_f32_prefill_resolves_provider_before_pooling() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    check_bucketed_f32_prefill_resolves_provider_before_pooling(&fixture)
+        .expect("a bucketed f32 prefill with an unresolved Provider fails before pooling");
+}
+
+#[test]
 fn e2e_generation_observations_never_carry_raw_prompt_or_handles() {
     let fixture = e2e_fixture().expect("fixture builds");
     check_generation_observations_never_carry_raw_prompt_or_handles(&fixture)

@@ -50,9 +50,17 @@
 
 use super::tests::*;
 use super::*;
+use crate::memory::{
+    MemoryAllocationClass, MemoryAllocationId, MemoryAllocationOwner, MemoryManager,
+};
+use crate::provider::{TensorValue, TensorValueAdmissionError};
 use crate::reference_cpu::{
     REFERENCE_CPU_PROVIDER_NAME, ReferenceCpuExecutor, ReferenceCpuProvider,
     reference_cpu_kernel_advertisements,
+};
+use crate::scheduler::{
+    ProviderCancellationOutcome, ProviderExecutionError, ProviderExecutionHandle,
+    ProviderExecutionRequest, ProviderExecutionResult, ProviderExecutionStatus,
 };
 use crate::tests::reference_cpu_resource;
 use magnetar_provider_api::TurboQuantStoreState;
@@ -1117,6 +1125,223 @@ fn a_plain_write_tensor_on_a_compact_id_leaves_no_compact_entry_and_reads_back_t
         bits(&read.data),
         bits(&tensor.data),
         "the id reads back the written f32 mirror, not the codec round trip"
+    );
+}
+
+/// Review finding #479.6: `copy_tensor_admitted` keeps the invariant that an
+/// id is in `compact_stores` or `storage`, never both, when the destination
+/// already holds the other kind of entry. A compact source copied onto a
+/// mirror destination drops the mirror (the measured bytes are the codec
+/// bytes alone); a mirror source copied onto a compact destination drops the
+/// compact store (the copy reads back as the mirror, with no precision
+/// metadata). Removing either `remove` in `copy_tensor_admitted` makes the
+/// measured bytes or the precision check fail.
+#[test]
+fn a_copy_onto_an_id_holding_the_other_kind_replaces_it() {
+    let executor = ReferenceCpuExecutor::new();
+    let mut memory = MemoryManager::new(MemoryManagerConfig::default());
+    let owner = || MemoryAllocationOwner::Session("kv-store-allocation-tests".into());
+
+    // Compact source onto a destination holding an f32 mirror.
+    let compact_src = TensorResourceId::new("copy-compact-src");
+    assert!(executor.write_zeroed_kv_store_with_exact_head(
+        &compact_src,
+        &[CAPACITY, WIDTH],
+        KvStorePrecision::Q8_0,
+        HEAD,
+        0,
+    ));
+    let compact_bytes = executor
+        .actual_allocation_bytes(&compact_src)
+        .expect("the compact source is measured");
+    let mirror_dst = TensorResourceId::new("copy-mirror-dst");
+    executor.write_tensor(
+        mirror_dst.clone(),
+        HostTensor::new(
+            [CAPACITY, WIDTH],
+            pseudo_random_values((CAPACITY * WIDTH) as usize, 503),
+        )
+        .unwrap(),
+    );
+    executor
+        .copy_tensor_admitted(
+            &mut memory,
+            &compact_src,
+            mirror_dst.clone(),
+            MemoryAllocationClass::Tensor,
+            owner(),
+        )
+        .expect("the compact copy is admitted over a mirror");
+    assert_eq!(
+        executor.kv_store_precision(&mirror_dst),
+        Some((KvStorePrecision::Q8_0, HEAD)),
+        "the destination is now the compact store"
+    );
+    assert_eq!(
+        executor.actual_allocation_bytes(&mirror_dst),
+        Some(compact_bytes),
+        "the replaced mirror's bytes are not still held under the id"
+    );
+
+    // Mirror source onto a destination holding a compact store.
+    let mirror_src = TensorResourceId::new("copy-mirror-src");
+    let source = HostTensor::new(
+        [CAPACITY, WIDTH],
+        pseudo_random_values((CAPACITY * WIDTH) as usize, 509),
+    )
+    .unwrap();
+    executor.write_tensor(mirror_src.clone(), source.clone());
+    let compact_dst = TensorResourceId::new("copy-compact-dst");
+    assert!(executor.write_zeroed_kv_store_with_exact_head(
+        &compact_dst,
+        &[CAPACITY, WIDTH],
+        KvStorePrecision::Q8_0,
+        HEAD,
+        0,
+    ));
+    executor
+        .copy_tensor_admitted(
+            &mut memory,
+            &mirror_src,
+            compact_dst.clone(),
+            MemoryAllocationClass::Tensor,
+            owner(),
+        )
+        .expect("the mirror copy is admitted over a compact store");
+    assert_eq!(
+        executor.kv_store_precision(&compact_dst),
+        None,
+        "the replaced compact store leaves no precision metadata behind"
+    );
+    assert_eq!(
+        executor.actual_allocation_bytes(&compact_dst),
+        executor.actual_allocation_bytes(&mirror_src),
+        "the destination holds the mirror alone, not the old codec bytes too"
+    );
+    assert_eq!(
+        bits(
+            &executor
+                .read_tensor(&compact_dst)
+                .expect("copy reads back")
+                .data
+        ),
+        bits(&source.data),
+        "the copy reads back the mirror it copied"
+    );
+}
+
+/// A Provider that answers `resident_shape` for its held stores and whose
+/// `read_tensor_value` must never be consulted for them: it counts every
+/// call and declines to materialize (`None`), which a read-first presence
+/// check would take as "absent". Every other method delegates to the Reference
+/// CPU.
+struct ResidentShapeProvider {
+    inner: ReferenceCpuExecutor,
+    read_calls: std::sync::atomic::AtomicU64,
+}
+
+impl ProviderExecutionApi for ResidentShapeProvider {
+    fn submit(
+        &self,
+        request: ProviderExecutionRequest,
+    ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
+        self.inner.submit(request)
+    }
+    fn status(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<ProviderExecutionStatus, ProviderExecutionError> {
+        self.inner.status(handle)
+    }
+    fn cancel(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<ProviderCancellationOutcome, ProviderExecutionError> {
+        self.inner.cancel(handle)
+    }
+    fn complete(
+        &self,
+        handle: &ProviderExecutionHandle,
+    ) -> Result<ProviderExecutionResult, ProviderExecutionError> {
+        self.inner.complete(handle)
+    }
+    fn release(&self, handle: ProviderExecutionHandle) -> Result<(), ProviderExecutionError> {
+        self.inner.release(handle)
+    }
+    fn read_tensor_value(&self, _id: &TensorResourceId) -> Option<TensorValue> {
+        self.read_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        None
+    }
+    fn resident_shape(&self, id: &TensorResourceId) -> Option<Vec<u64>> {
+        self.inner.resident_shape(id)
+    }
+    fn copy_tensor_admitted(
+        &self,
+        memory: &mut MemoryManager,
+        from: &TensorResourceId,
+        to: TensorResourceId,
+        class: MemoryAllocationClass,
+        owner: MemoryAllocationOwner,
+    ) -> Result<MemoryAllocationId, TensorValueAdmissionError> {
+        self.inner
+            .copy_tensor_admitted(memory, from, to, class, owner)
+    }
+}
+
+/// Review finding #479.4: the KV commit's presence check asks
+/// `resident_shape` first and consults `read_tensor_value` only when it
+/// answers `None`. A Provider whose `resident_shape` answers for a held
+/// pending store, while its `read_tensor_value` declines, must promote the
+/// store with zero read calls. A read-first check (the order the comment
+/// rules out, since a compact read dequantizes the whole store) calls it
+/// once and fails this test.
+#[test]
+fn the_kv_commit_presence_check_answers_from_resident_shape_before_reading() {
+    let shaped = Arc::new(ResidentShapeProvider {
+        inner: ReferenceCpuExecutor::new(),
+        read_calls: std::sync::atomic::AtomicU64::new(0),
+    });
+    let api: Arc<dyn ProviderExecutionApi> = shaped.clone();
+    let mut runtime = Runtime::builder()
+        .config(crate::RuntimeConfig::default())
+        .build()
+        .expect("a bare runtime builds");
+    let cache = crate::kv_cache::KvCacheId::new("resident-shape-first").unwrap();
+    let pending = TensorResourceId::new("resident-shape-pending");
+    let reported = shaped
+        .inner
+        .kv_store_stored_bytes(KvStorePrecision::Q8_0, CAPACITY, WIDTH, HEAD, 0)
+        .expect("q8_0 stores 64-wide heads");
+    admit_store(runtime.memory_mut(), &pending, reported);
+    assert!(
+        shaped.inner.write_zeroed_kv_store_with_exact_head(
+            &pending,
+            &[CAPACITY, WIDTH],
+            KvStorePrecision::Q8_0,
+            HEAD,
+            0,
+        ),
+        "the pending compact store is created"
+    );
+    assert!(
+        api.resident_shape(&pending).is_some(),
+        "the held store answers resident_shape"
+    );
+    let promoted = crate::first_native_runtime::kv_state::promote_pending_kv_layer_role(
+        &mut runtime,
+        &api,
+        &provider(),
+        &cache,
+        0,
+        "k",
+        &pending,
+    );
+    assert!(promoted.is_ok(), "the held store promotes: {promoted:?}");
+    assert_eq!(
+        shaped.read_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the presence check answered from resident_shape without read_tensor_value"
     );
 }
 
