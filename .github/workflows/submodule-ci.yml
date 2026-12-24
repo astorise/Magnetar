@@ -253,4 +253,7 @@ jobs:
         working-directory: Magnetar
         env:
           MODULE_PATH: ${{ inputs.module-path }}
+          # The CUDA Provider's hardware tests return early without a Device; with
+          # this, one of its tests fails instead.
+          MAGNETAR_REQUIRE_CUDA: "1"
         run: cargo test --locked --manifest-path "$MODULE_PATH/Cargo.toml" -- --include-ignored
