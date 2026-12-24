@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use crate::packed_weight::{PackedWeight, PackedWeightFormat};
+use crate::packed_weight::{PackedWeight, PackedWeightFormat, check_finite_scales};
 
 /// The bytes of a table, read at an offset: what a mapping of the artifact's
 /// file gives. Owned by whoever mapped it, so the Provider never holds a
@@ -146,10 +146,14 @@ impl ExpertTable {
         )
     }
 
-    /// Reads expert `expert`'s matrix bytes (the stored blocks, `expert_bytes()`
+    /// Copies expert `expert`'s matrix bytes (the stored blocks, `expert_bytes()`
     /// of them) into `out`, which must be that long: a Provider that stages
-    /// them in memory of its own (page-locked, for a copy to a Device) reads
-    /// straight into it, with no allocation.
+    /// them in memory of its own (page-locked, for a copy to a Device) passes
+    /// that memory here. The bytes are read into a buffer of this table's own
+    /// and their block scales checked (as [`PackedWeight::new`] checks them)
+    /// before any byte is copied: a refused expert leaves `out` untouched, and
+    /// `out` is only ever written, never read back. The buffer is one
+    /// expert's bytes, allocated per call.
     pub fn read_expert_into(&self, expert: u64, out: &mut [u8]) -> Result<(), String> {
         let (offset, length) = self.span(expert)?;
         if out.len() as u64 != length {
@@ -158,7 +162,12 @@ impl ExpertTable {
                 out.len()
             ));
         }
-        self.bytes.read_at(offset, out)
+        let mut source = vec![0u8; length as usize];
+        self.bytes.read_at(offset, &mut source)?;
+        check_finite_scales(self.format, &source)
+            .map_err(|error| format!("expert {expert}: {error}"))?;
+        out.copy_from_slice(&source);
+        Ok(())
     }
 
     /// Expert `expert`'s matrix, read from the table, in the transposed
