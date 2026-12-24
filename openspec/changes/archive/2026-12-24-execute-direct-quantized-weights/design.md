@@ -445,4 +445,5 @@ tokens, 128 scored after each. The last column is the same comparison before
 an AWQ bundle that declares another packing than `gemm`, or another width than
 4 bits, is refused by name. AutoAWQ's `gemv` layout stores a projection the
 other way round, and the tensors of a square one have as many elements in both,
-so the shapes alone let it through.
+so the shapes alone let it through. The host's dequantization also refuses the
+`Q4Zp` blocks `PackedWeight::new` refuses (`9def2209`).
