@@ -1225,6 +1225,7 @@ dependencies = [
 name = "magnetar-integration-cuda-first-native"
 version = "0.1.0"
 dependencies = [
+ "magnetar-provider-cpu",
  "magnetar-provider-cuda",
  "magnetar-runtime",
 ]

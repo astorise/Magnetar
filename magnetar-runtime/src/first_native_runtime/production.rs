@@ -1955,6 +1955,14 @@ impl ProductionLoadedModel {
             false
         };
         graph_cache.set_history_prefill_contract(history_prefill);
+        let extend_graph_export = match &component_digest {
+            Some(digest) => registered_component_exports_extend_graph(digest),
+            None => qwen_real_component_exports_extend_graph(),
+        }
+        .map_err(|error| InferenceApiError::ModelComponentUnavailable {
+            reason: error.to_string(),
+        })?;
+        graph_cache.set_extend_graph_export(extend_graph_export);
         let step_replay = StepReplay::default();
         step_replay
             .set_prefill_enabled(std::env::var("MAGNETAR_PREFILL_REPLAY").as_deref() != Ok("0"));
