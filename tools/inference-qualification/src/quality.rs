@@ -264,9 +264,13 @@ impl QualityComparison {
         }
     }
 
-    /// Whether this is evidence for production: a fixture's never is.
+    /// Whether this is evidence for a production default: a fixture's never is,
+    /// nor is a pass against a profile looser than A3's rule for a default.
     pub fn qualifies_production(&self) -> bool {
         self.passed()
+            && self.profile.require_identical_tokens
+            && self.profile.new_tokens >= COMPARED_NEW_TOKENS
+            && self.profile.max_relative_perplexity_change <= DEFAULT_PERPLEXITY_CHANGE
             && [&self.baseline, &self.candidate].iter().all(|side| {
                 side.evidence_class == EvidenceClass::RealCheckpoint
                     && side.checkpoint.digest_verified
