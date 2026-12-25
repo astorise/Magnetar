@@ -1397,3 +1397,119 @@ fn enabled_selection_on_an_empty_registry_keeps_the_existing_error() {
     let outcome = select_with(&registry, &store, &trust, &measured_options());
     assert_eq!(outcome.err(), existing.err());
 }
+
+/// An external kernel named to sort before the built-in, with the better
+/// fallback rank: the hardest case for "preparing changes nothing".
+fn registry_with_external(rank: u32) -> (KernelRegistry, KernelId) {
+    let mut registry = registry_with(&[("builtin", 5, true)]);
+    let external = registry_kernel("aaa-external");
+    let mut advertisement = KernelAdvertisement::new(external.clone());
+    advertisement
+        .performance_hints
+        .insert("fallback-rank".into(), rank.to_string());
+    advertisement
+        .devices
+        .insert(crate::DeviceBinding::new(crate::DeviceId::new("cpu-0")));
+    registry
+        .register_external_advertisement(advertisement)
+        .expect("external kernel registers");
+    (registry, external)
+}
+
+fn bound_request(provider: &str) -> KernelSelectionRequest {
+    let mut request = registry_request();
+    request.affinity = request
+        .affinity
+        .with_provider(ProviderBinding::new(provider));
+    request
+}
+
+fn served(registry: &KernelRegistry, request: &KernelSelectionRequest) -> String {
+    let selection = registry.select(request).expect("a kernel serves");
+    selection.selected.expect("selected").kernel.name
+}
+
+#[test]
+fn an_external_kernel_is_not_selected_without_a_pin() {
+    let (registry, external) = registry_with_external(0);
+    assert_eq!(served(&registry, &bound_request("cpu")), "builtin");
+    assert!(!registry.is_pinned(&external));
+    assert!(
+        registry
+            .selectable_entries()
+            .all(|entry| entry.advertisement.id != external)
+    );
+}
+
+#[test]
+fn a_pinned_kernel_leads_only_for_its_own_provider_and_device() {
+    let (mut registry, external) = registry_with_external(0);
+    let before = registry.revision();
+    registry.pin_kernel(&external).expect("pins");
+    assert_ne!(registry.revision(), before, "cached plans are redone");
+    assert_eq!(served(&registry, &bound_request("cpu")), "aaa-external");
+    assert_eq!(served(&registry, &registry_request()), "builtin");
+    assert_eq!(served(&registry, &bound_request("other")), "builtin");
+    let mut elsewhere = bound_request("cpu");
+    elsewhere.affinity = elsewhere
+        .affinity
+        .with_device(crate::DeviceBinding::new(crate::DeviceId::new("cpu-1")));
+    assert_eq!(served(&registry, &elsewhere), "builtin");
+}
+
+#[test]
+fn a_pin_outranks_a_better_ranked_built_in() {
+    let (mut registry, external) = registry_with_external(9);
+    registry.pin_kernel(&external).expect("pins");
+    assert_eq!(served(&registry, &bound_request("cpu")), "aaa-external");
+}
+
+#[test]
+fn a_revoked_pin_returns_selection_to_the_built_in() {
+    let (mut registry, external) = registry_with_external(0);
+    registry.pin_kernel(&external).expect("pins");
+    registry.revoke_kernel(&external, "revoked by test");
+    assert_eq!(served(&registry, &bound_request("cpu")), "builtin");
+    assert!(registry.pin_kernel(&external).is_err());
+}
+
+#[test]
+fn only_an_external_kernel_can_be_pinned_or_registered_once() {
+    let (mut registry, external) = registry_with_external(0);
+    assert!(registry.pin_kernel(&registry_kernel("builtin")).is_err());
+    for known in ["builtin", "aaa-external"] {
+        assert!(
+            registry
+                .register_external_advertisement(KernelAdvertisement::new(registry_kernel(known)))
+                .is_err(),
+            "{known}"
+        );
+    }
+    // The refused registration did not hold the built-in back.
+    assert_eq!(served(&registry, &bound_request("cpu")), "builtin");
+    assert!(!registry.is_pinned(&external));
+}
+
+#[test]
+fn measured_selection_keeps_a_pinned_kernel() {
+    let (mut registry, external) = registry_with_external(0);
+    registry.pin_kernel(&external).expect("pins");
+    let key = decode_key();
+    let (store, current) = (MeasurementStore::default(), provenance());
+    let (options, trust) = (measured_options(), trust_all(&["builtin", "aaa-external"]));
+    let evidence = MeasuredRegistryEvidence {
+        store: &store,
+        context: &key,
+        current: &current,
+        options: &options,
+        trust: &trust,
+    };
+    let outcome = registry
+        .select_with_measured_evidence(&bound_request("cpu"), &evidence)
+        .expect("selects");
+    assert!(
+        format!("{:?}", outcome.basis).contains("Pinned"),
+        "{:?}",
+        outcome.basis
+    );
+}

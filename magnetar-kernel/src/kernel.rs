@@ -182,8 +182,30 @@ impl KernelCancellationSupport {
     }
 }
 
+/// The exact shape of each tensor a kernel reads and writes, by position.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KernelOperandShapes {
+    pub inputs: Vec<Vec<u64>>,
+    pub outputs: Vec<Vec<u64>>,
+}
+
+impl KernelOperandShapes {
+    pub fn matches(&self, inputs: &[KernelResource], outputs: &[KernelResource]) -> bool {
+        let same = |expected: &[Vec<u64>], resources: &[KernelResource]| {
+            expected.len() == resources.len()
+                && expected.iter().zip(resources).all(|(shape, resource)| {
+                    *shape == resource.resource.descriptor.shape.dimensions
+                })
+        };
+        same(&self.inputs, inputs) && same(&self.outputs, outputs)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelShapeConstraints {
+    /// The only tensors the kernel takes, when it is built for one set of
+    /// shapes. The other constraints apply to every tensor alike.
+    pub operands: Option<KernelOperandShapes>,
     pub rank: Option<u64>,
     pub static_dimensions: BTreeMap<usize, u64>,
     pub supports_dynamic_dimensions: bool,
@@ -202,6 +224,7 @@ pub struct KernelShapeConstraints {
 impl Default for KernelShapeConstraints {
     fn default() -> Self {
         Self {
+            operands: None,
             rank: None,
             static_dimensions: BTreeMap::new(),
             supports_dynamic_dimensions: true,
@@ -580,6 +603,13 @@ impl KernelAdvertisement {
         {
             return Err(KernelError::KernelDeviceUnsupported {
                 device: device.to_string(),
+            });
+        }
+        if let Some(operands) = &self.shape.operands
+            && !operands.matches(&invocation.inputs, &invocation.outputs)
+        {
+            return Err(KernelError::KernelShapeUnsupported {
+                reason: "the kernel is built for other shapes".into(),
             });
         }
         for input in &invocation.inputs {
