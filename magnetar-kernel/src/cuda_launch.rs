@@ -195,8 +195,23 @@ pub fn parse_cuda_launch_descriptor(
             "dynamic shared memory exceeds device limit",
         ));
     }
+    // An optional input has a pointer only when the specialization binds it.
+    for &input in &specialization.bound_inputs {
+        let optional = (spec.min_inputs as u64..spec.inputs as u64).contains(&input);
+        let passed = parameters
+            .iter()
+            .any(|p| matches!(p, LaunchParameter::Input(i) if *i as u64 == input));
+        if !optional || !passed {
+            return Err(LaunchDescriptorError::SemanticBinding(
+                "a bound input must be an optional input the kernel is passed",
+            ));
+        }
+    }
+    let has_input = |input: usize| {
+        input < spec.min_inputs || specialization.bound_inputs.contains(&(input as u64))
+    };
     let input_bound = |input: usize, axis: Option<usize>| {
-        if input >= spec.min_inputs {
+        if !has_input(input) {
             return Err(LaunchDescriptorError::SemanticBinding(
                 "input is missing or optional",
             ));
@@ -236,7 +251,7 @@ pub fn parse_cuda_launch_descriptor(
     };
     for p in &parameters {
         match p {
-            LaunchParameter::Input(i) if *i >= spec.min_inputs => {
+            LaunchParameter::Input(i) if !has_input(*i) => {
                 return Err(LaunchDescriptorError::SemanticBinding(
                     "input is missing or optional",
                 ));

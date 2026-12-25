@@ -645,6 +645,8 @@ pub struct KernelManifestSpecialization {
     pub quantization_profile: Option<String>,
     pub execution_phase: Option<KernelExecutionPhase>,
     pub device_features: BTreeSet<String>,
+    /// Optional operator inputs, by index, that the kernel reads.
+    pub bound_inputs: BTreeSet<u64>,
 }
 
 impl KernelManifestSpecialization {
@@ -1710,6 +1712,18 @@ fn specialization_to_canonical_value(
             ),
         );
     }
+    if !specialization.bound_inputs.is_empty() {
+        entry.insert(
+            "bound_inputs".into(),
+            serde_json::Value::Array(
+                specialization
+                    .bound_inputs
+                    .iter()
+                    .map(|value| serde_json::Value::Number((*value).into()))
+                    .collect(),
+            ),
+        );
+    }
     serde_json::Value::Object(entry)
 }
 
@@ -2506,6 +2520,24 @@ fn parse_specialization(
             .collect::<Result<BTreeSet<_>, _>>()?,
         None => BTreeSet::new(),
     };
+    let bound_inputs = match object.get("bound_inputs") {
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| KernelManifestError::SpecializationInvalid {
+                reason: "specialization.bound_inputs must be an array".into(),
+            })?
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_u64()
+                    .ok_or_else(|| KernelManifestError::SpecializationInvalid {
+                        reason: "specialization.bound_inputs entries must be non-negative integers"
+                            .into(),
+                    })
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?,
+        None => BTreeSet::new(),
+    };
     let specialization = KernelManifestSpecialization {
         exact_dimensions,
         batch_range: u64_pair("batch_range")?,
@@ -2533,6 +2565,7 @@ fn parse_specialization(
             .map(str::to_string),
         execution_phase,
         device_features,
+        bound_inputs,
     };
     specialization.validate()?;
     Ok(specialization)

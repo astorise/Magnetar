@@ -1936,3 +1936,26 @@ fn a_required_extension_nothing_here_reads_is_still_refused() {
     ]);
     assert!(read(&archive, 1 << 20).is_err());
 }
+
+#[test]
+fn bound_inputs_survive_the_canonical_form() {
+    let mut manifest = KernelManifestV1::new();
+    let mut artifact = KernelManifestArtifact::new(KernelBlobDescriptor::new(
+        KernelBlobRole::new(KernelBlobRole::COMPILED_KERNEL),
+        KernelArtifactFormat::new("nvidia", "cubin"),
+        KernelBlobDigest::of_bytes(b"cubin"),
+        5,
+    ));
+    let without = {
+        let mut manifest = manifest.clone();
+        manifest.artifacts.push(artifact.clone());
+        manifest.canonical_bytes()
+    };
+    artifact.specialization.bound_inputs = [1].into();
+    manifest.artifacts.push(artifact);
+    let bytes = manifest.canonical_bytes();
+    assert_ne!(bytes, without);
+    let text = String::from_utf8(bytes).unwrap();
+    let parsed = parse_manifest_json(&text, &KernelManifestLimits::default()).unwrap();
+    assert_eq!(parsed.artifacts[0].specialization.bound_inputs, [1].into());
+}
