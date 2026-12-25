@@ -1,0 +1,214 @@
+//! What reading a GGUF export packed costs in quality, against the same export
+//! dequantized (`execute-direct-quantized-weights`, B03), run by
+//! `.github/workflows/turboquant-kv-gains.yml` with its `packed_weights` input.
+//!
+//! One checkpoint, loaded three times on one GPU: its weights dequantized to
+//! `f32`, which is the reference; packed, multiplied with `f32` activations;
+//! packed, multiplied with int8 activations. Each path asks for what it
+//! measures, whatever the CUDA Provider does by default, and runs the texts of
+//! the pinned corpus as
+//! [`crate::tests_kv_precision_quality`] does: 128 greedy tokens, then the
+//! logits and the loss over the tokens that follow each text. A3 of
+//! `docs/owner-decisions.md` judges two paths of one checkpoint, so its verdict
+//! is printed for each.
+//!
+//! Measured, not gated: the test fails when a path did not read the weights or
+//! round the activations as it says, never on a verdict. The checkpoint has to
+//! fit the card dequantized.
+
+use crate::tests_gguf_real_checkpoint_smoke::{cuda_provider, load_ingested};
+use crate::tests_kv_precision_quality::{
+    Case, Quality, commit_label, corpus, corpus_prompts, parse_cases, quality_report, run,
+};
+use crate::tests_turboquant_kv_gains::env_or;
+use magnetar_inference_qualification::campaign::{CheckpointIdentity, EvidenceClass};
+use magnetar_inference_qualification::quality::{
+    COMPARED_NEW_TOKENS as NEW_TOKENS, QualityComparison,
+};
+use magnetar_loader_gguf::GgufIngestor;
+use magnetar_provider_cuda::kernels::{INT8_ACTIVATIONS_ENV, PACKED_WEIGHTS_ENV};
+use magnetar_runtime::production_model_ingestion::{
+    ProductionModelArtifactIngestor, ProductionModelSource,
+};
+use magnetar_runtime::weight_storage::WeightStorageForm;
+use magnetar_runtime::{KvPrecisions, ModelArtifactSource};
+use std::{path::PathBuf, sync::Arc};
+
+/// A way of reading the weights, and the variable that asks for it.
+struct Path {
+    name: &'static str,
+    asked: (&'static str, &'static str),
+}
+
+/// The reference first.
+const PATHS: [Path; 3] = [
+    Path {
+        name: "dequantized",
+        asked: (PACKED_WEIGHTS_ENV, "0"),
+    },
+    Path {
+        name: "packed, f32 activations",
+        asked: (INT8_ACTIVATIONS_ENV, "0"),
+    },
+    Path {
+        name: "packed, int8 activations",
+        asked: (INT8_ACTIVATIONS_ENV, "1"),
+    },
+];
+
+impl Path {
+    /// Sets this path's variable alone, for the Provider created next.
+    fn select(&self) {
+        let (asked, value) = self.asked;
+        for variable in [PACKED_WEIGHTS_ENV, INT8_ACTIVATIONS_ENV] {
+            // SAFETY: the test runs alone in its process
+            // (`--test-threads=1`, one test selected) and holds no model or
+            // Provider here, so no thread of ours reads the environment. The
+            // CUDA driver reads its own when it starts, before the second path.
+            unsafe {
+                if variable == asked {
+                    std::env::set_var(variable, value);
+                } else {
+                    std::env::remove_var(variable);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA Device and a real checkpoint (turboquant-kv-gains workflow, packed_weights)"]
+fn packed_weights_quality_on_cuda() {
+    PATHS[0].select();
+    if cuda_provider().is_none() {
+        return;
+    }
+    let dir = PathBuf::from(
+        std::env::var_os("MAGNETAR_KV_GAINS_CHECKPOINT_DIR")
+            .expect("MAGNETAR_KV_GAINS_CHECKPOINT_DIR names the directory holding model.gguf"),
+    );
+    let label = env_or("MAGNETAR_KV_GAINS_LABEL", "checkpoint");
+    let cases = parse_cases(&env_or("MAGNETAR_KV_QUALITY_CASES", "512x48"));
+    let source = ProductionModelSource::authorized_local_bundle(
+        ModelArtifactSource::LocalPath(dir.clone()),
+        dir,
+    );
+    let commit = commit_label(std::env::var("GITHUB_SHA").ok().as_deref());
+    let mut report = String::new();
+    let mut comparisons = Vec::new();
+    for case in cases {
+        let (table, compared) = measure(&source, &label, &commit, case);
+        report.push_str(&table);
+        comparisons.extend(compared);
+        // The cases so far: a run stopped by its time limit keeps them.
+        if let Some(path) = std::env::var_os("MAGNETAR_KV_GAINS_REPORT").map(PathBuf::from) {
+            std::fs::write(&path, &report).expect("the report is writable");
+            let evidence = serde_json::to_vec_pretty(&comparisons).expect("the evidence is JSON");
+            std::fs::write(path.with_extension("json"), evidence).expect("the evidence is written");
+        }
+    }
+}
+
+/// `case`'s table and the comparisons behind it, every path loaded in turn.
+fn measure(
+    source: &ProductionModelSource,
+    label: &str,
+    commit: &str,
+    case: Case,
+) -> (String, Vec<QualityComparison>) {
+    let dataset = corpus();
+    let mut prompts = Vec::new();
+    // The reference's logits stay in memory: 3.7 GB of them for 48 texts and
+    // Qwen2.5's vocabulary. The other paths' are compared text by text.
+    let mut reference = Vec::new();
+    let mut rows: Vec<Quality> = Vec::new();
+    for path in &PATHS {
+        path.select();
+        let (provider, _) = cuda_provider().expect("it was available");
+        let mut ingested = GgufIngestor::new()
+            .ingest(source)
+            .expect("the checkpoint ingests");
+        let vocab_size = ingested
+            .manifest
+            .architecture_config
+            .as_ref()
+            .expect("architecture config was normalized")
+            .vocab_size;
+        let tokenizer = Arc::new(
+            magnetar_loader_gguf::load_gguf_tokenizer(
+                source,
+                format!("{label}-tokenizer"),
+                Some(vocab_size),
+            )
+            .expect("the tokenizer builds"),
+        );
+        if prompts.is_empty() {
+            prompts = corpus_prompts(tokenizer.as_ref(), case);
+        }
+        let checkpoint = CheckpointIdentity {
+            name: label.into(),
+            revision: std::env::var("MAGNETAR_KV_GAINS_REVISION").ok(),
+            weights_digest: Some(ingested.manifest.id.digest.value.clone()),
+            // The ingestion hashed the file it reads.
+            digest_verified: true,
+        };
+        let mut model = load_ingested(&mut ingested, tokenizer, provider, NEW_TOKENS as u32);
+
+        let weights = model.weight_storage().cloned().unwrap_or_default();
+        eprintln!("[packed quality] {label}, {}: {weights}", path.name);
+        let packed = weights
+            .iter()
+            .filter(|(_, weight)| matches!(weight.form, WeightStorageForm::Packed(_)))
+            .count();
+        let dequantized = weights.dequantized().count();
+        let read_as_named = if path.asked.0 == PACKED_WEIGHTS_ENV {
+            packed == 0 && dequantized > 0
+        } else {
+            packed > 0 && dequantized == 0
+        };
+        assert!(
+            read_as_named,
+            "{}: {packed} packed, {dequantized} dequantized",
+            path.name
+        );
+
+        let mut row = Quality::new(
+            path.name.into(),
+            ("cuda", EvidenceClass::RealCheckpoint),
+            &checkpoint,
+            &dataset,
+        );
+        for (index, text) in prompts.iter().enumerate() {
+            let run = run(&mut model, KvPrecisions::default(), &text.0, &text.1);
+            if rows.is_empty() {
+                row.add(text, &run, &run);
+                reference.push(run);
+            } else {
+                row.add(text, &reference[index], &run);
+            }
+        }
+        rows.push(row);
+        model.unload().expect("the checkpoint unloads");
+    }
+
+    let (table, comparisons) = quality_report(
+        &format!("Packed weights quality: {label}"),
+        "Weights",
+        commit,
+        case,
+        &rows,
+    );
+    eprintln!("{table}");
+    // The weights' form says nothing of the activations. Rounding them to int8
+    // moves the logits; in `f32` they stay within float rounding of the
+    // reference (0.05 against 1e-5 on average, run 51680853135). A path that
+    // ignored its variable would give the other one's logits.
+    let [exact, rounded] = [1, 2].map(|path: usize| rows[path].logits.mean_abs());
+    assert!(
+        exact * 10.0 < rounded,
+        "{}: {exact:e} from the reference, {}: {rounded:e}",
+        PATHS[1].name,
+        PATHS[2].name
+    );
+    (table, comparisons)
+}
