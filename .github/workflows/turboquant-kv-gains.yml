@@ -29,13 +29,20 @@ name: TurboQuant KV gains
 # or the step fails. The others are printed, not gated. A4's logit limits are
 # not applied (see the test's module doc). Each report records the commit it
 # was measured at.
+#
+# With `packed_weights` as well, the quality step compares the readings of one
+# checkpoint's weights instead (`packed_weights_quality_on_cuda`,
+# `execute-direct-quantized-weights`): dequantized, packed with f32 activations,
+# and packed with int8 ones. The gains, the precisions and `quality_defaults`
+# are then not read, and nothing is gated. Pick a checkpoint that fits the card
+# dequantized: not mistral-7b-q4_k_m.
 on:
   workflow_dispatch:
     inputs:
       checkpoints:
         description: >-
-          Comma-separated checkpoints: qwen2.5-0.5b-q8_0, gemma-4-e2b-qat-q4_0,
-          mistral-7b-q4_k_m.
+          Comma-separated checkpoints: qwen2.5-0.5b-q8_0, qwen2.5-1.5b-q4_k_m,
+          qwen2.5-1.5b-q5_k_m, gemma-4-e2b-qat-q4_0, mistral-7b-q4_k_m.
         required: false
         default: qwen2.5-0.5b-q8_0,gemma-4-e2b-qat-q4_0,mistral-7b-q4_k_m
       contexts:
@@ -76,6 +83,13 @@ on:
           Empty gates nothing.
         required: false
         default: ""
+      packed_weights:
+        description: >-
+          Compare the weights packed and dequantized, over the texts of
+          quality, instead of KV precisions.
+        type: boolean
+        required: false
+        default: false
 
 # One GPU runner: never alongside the smoke tests.
 concurrency:
@@ -115,6 +129,7 @@ jobs:
       - name: Build the gains test
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml --no-run
       - name: Measure TurboQuant KV gains
+        if: ${{ !inputs.packed_weights }}
         timeout-minutes: 180
         env:
           CHECKPOINTS: ${{ inputs.checkpoints }}
@@ -147,6 +162,8 @@ jobs:
           pinned() {
             case "$1" in
               qwen2.5-0.5b-q8_0) echo "Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 qwen2.5-0.5b-instruct-q8_0.gguf ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e" ;;
+              qwen2.5-1.5b-q4_k_m) echo "Qwen/Qwen2.5-1.5B-Instruct-GGUF 91cad51170dc346986eccefdc2dd33a9da36ead9 qwen2.5-1.5b-instruct-q4_k_m.gguf 6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e" ;;
+              qwen2.5-1.5b-q5_k_m) echo "Qwen/Qwen2.5-1.5B-Instruct-GGUF 91cad51170dc346986eccefdc2dd33a9da36ead9 qwen2.5-1.5b-instruct-q5_k_m.gguf b46661073c18e5b56a41fa320975f866a00def1ff08feef4718e013258896f8c" ;;
               gemma-4-e2b-qat-q4_0) echo "google/gemma-4-E2B-it-qat-q4_0-gguf 675cff42a74c774d6cb76f76d8eacb49b48c9b93 gemma-4-E2B_q4_0-it.gguf fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634" ;;
               mistral-7b-q4_k_m) echo "bartowski/Mistral-7B-Instruct-v0.3-GGUF 61fd4167fff3ab01ee1cfe0da183fa27a944db48 Mistral-7B-Instruct-v0.3-Q4_K_M.gguf 1270d22c0fbb3d092fb725d4d96c457b7b687a5f5a715abe1e818da303e562b6" ;;
               *) return 1 ;;
@@ -180,7 +197,7 @@ jobs:
             rm -rf "$dir"
           done
           exit "$status"
-      - name: Measure TurboQuant KV quality
+      - name: Measure TurboQuant KV quality, or the packed weights'
         # Its own 180 minutes, apart from the gains. It downloads and checks
         # each checkpoint again, because the gains step frees it; a few GB a
         # checkpoint. Runs after the gains step even when that one failed.
@@ -191,6 +208,7 @@ jobs:
           MAGNETAR_KV_GAINS_PRECISIONS: ${{ inputs.precisions }}
           MAGNETAR_KV_QUALITY_CASES: ${{ inputs.quality }}
           MAGNETAR_KV_QUALITY_DEFAULTS: ${{ inputs.quality_defaults }}
+          PACKED_WEIGHTS: ${{ inputs.packed_weights }}
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_KV_POOL_BYTES: "0"
         shell: bash
@@ -199,11 +217,19 @@ jobs:
           reports="$RUNNER_TEMP/qualification-reports/turboquant-kv-gains"
           mkdir -p "$reports"
           status=0
+          test=kv_precision_quality_on_cuda
+          report=quality
+          if [ "$PACKED_WEIGHTS" = "true" ]; then
+            test=packed_weights_quality_on_cuda
+            report=packed-weights-quality
+          fi
           # label -> repository revision file sha256: the same pins as the
           # gains step (see there).
           pinned() {
             case "$1" in
               qwen2.5-0.5b-q8_0) echo "Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 qwen2.5-0.5b-instruct-q8_0.gguf ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e" ;;
+              qwen2.5-1.5b-q4_k_m) echo "Qwen/Qwen2.5-1.5B-Instruct-GGUF 91cad51170dc346986eccefdc2dd33a9da36ead9 qwen2.5-1.5b-instruct-q4_k_m.gguf 6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e" ;;
+              qwen2.5-1.5b-q5_k_m) echo "Qwen/Qwen2.5-1.5B-Instruct-GGUF 91cad51170dc346986eccefdc2dd33a9da36ead9 qwen2.5-1.5b-instruct-q5_k_m.gguf b46661073c18e5b56a41fa320975f866a00def1ff08feef4718e013258896f8c" ;;
               gemma-4-e2b-qat-q4_0) echo "google/gemma-4-E2B-it-qat-q4_0-gguf 675cff42a74c774d6cb76f76d8eacb49b48c9b93 gemma-4-E2B_q4_0-it.gguf fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634" ;;
               mistral-7b-q4_k_m) echo "bartowski/Mistral-7B-Instruct-v0.3-GGUF 61fd4167fff3ab01ee1cfe0da183fa27a944db48 Mistral-7B-Instruct-v0.3-Q4_K_M.gguf 1270d22c0fbb3d092fb725d4d96c457b7b687a5f5a715abe1e818da303e562b6" ;;
               *) return 1 ;;
@@ -233,8 +259,8 @@ jobs:
             MAGNETAR_KV_GAINS_CHECKPOINT_DIR="$dir" \
             MAGNETAR_KV_GAINS_LABEL="$label" \
             MAGNETAR_KV_GAINS_REVISION="$repository@$revision" \
-            MAGNETAR_KV_GAINS_REPORT="$reports/$label-quality.md" \
-              cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml kv_precision_quality_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-quality.log" || { echo "::error::$label: the quality test failed"; status=1; }
+            MAGNETAR_KV_GAINS_REPORT="$reports/$label-$report.md" \
+              cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml "$test" -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$reports/$label-$report.log" || { echo "::error::$label: the quality test failed"; status=1; }
             rm -rf "$dir"
           done
           exit "$status"

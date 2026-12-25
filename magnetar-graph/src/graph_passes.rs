@@ -16,7 +16,10 @@
 //! - every graph output and every caller-named root survives with the same
 //!   descriptor, produced either by a node or as a folded constant;
 //! - every surviving edge keeps its descriptor, and every constant value
-//!   matches the shape of its edge.
+//!   matches the shape of its edge;
+//! - no node's declared output dtype, layout or shape disagrees with its
+//!   inputs ([`check_propagation`]), unless the node computes what the
+//!   original chain computes for that output.
 //!
 //! Only a candidate that passes all of these is returned, so no partial or
 //! unvalidated optimized graph is ever published. A fusion pass that keeps
@@ -26,6 +29,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+
+mod propagation;
+
+use propagation::{Described, computed_outputs};
+
+pub use propagation::{Propagation, check_propagation};
 
 use crate::OperatorCatalog;
 use crate::execution_graph::{
@@ -81,6 +90,8 @@ pub struct OptimizedGraph {
     pub folded_nodes: usize,
     /// Nodes that no root, side effect or live node needed.
     pub removed_nodes: usize,
+    /// Nodes of `graph` whose Operator has no propagation rule.
+    pub unchecked_nodes: usize,
 }
 
 /// Why a candidate graph was not published.
@@ -106,6 +117,11 @@ pub enum GraphPassRejection {
     DescriptorChanged { edge: TensorEdgeId },
     /// A constant is not on a produced-free edge of its declared shape.
     ConstantInvalid { edge: TensorEdgeId },
+    /// A node's declared outputs no longer agree with its inputs.
+    PropagationMismatch {
+        node: ExecutionNodeId,
+        reason: String,
+    },
 }
 
 impl fmt::Display for GraphPassRejection {
@@ -128,6 +144,9 @@ impl fmt::Display for GraphPassRejection {
             }
             Self::ConstantInvalid { edge } => {
                 write!(f, "constant for '{edge}' does not match its edge")
+            }
+            Self::PropagationMismatch { node, reason } => {
+                write!(f, "candidate node '{node}' does not propagate: {reason}")
             }
         }
     }
@@ -428,7 +447,83 @@ pub fn validate_candidate(
             });
         }
     }
+
+    for (node_id, node) in &candidate.nodes {
+        if let Propagation::Disagrees(reason) = check_propagation(candidate, node)
+            && !computes_what_original_does(original, candidate, node)
+        {
+            return Err(GraphPassRejection::PropagationMismatch {
+                node: node_id.clone(),
+                reason,
+            });
+        }
+    }
     Ok(())
+}
+
+/// What the chain of `original` computes for each edge it produces, over the
+/// edges `candidate` keeps: a node reads the declared descriptor of a kept or
+/// unproduced edge, and the computed one of an intermediate that `candidate`
+/// removed. Empty when `original` has no execution order.
+fn computed_in_original(
+    original: &ExecutionGraph,
+    candidate: &ExecutionGraph,
+) -> BTreeMap<TensorEdgeId, Described> {
+    let mut computed: BTreeMap<TensorEdgeId, Described> = BTreeMap::new();
+    let declared = |edge: &TensorEdgeId| {
+        original
+            .edges
+            .get(edge)
+            .map(|edge| Described::from(&edge.descriptor))
+    };
+    // A topological order, so a cycle ends here instead of being followed.
+    for node_id in topological_order(original).unwrap_or_default() {
+        let node = &original.nodes[&node_id];
+        let inputs: Option<Vec<Described>> = node
+            .inputs
+            .iter()
+            .map(|input| match computed.get(input) {
+                Some(value) if !candidate.edges.contains_key(input) => Some(value.clone()),
+                _ => declared(input),
+            })
+            .collect();
+        let outputs: Option<Vec<Described>> = node.outputs.iter().map(declared).collect();
+        let (Some(inputs), Some(outputs)) = (inputs, outputs) else {
+            continue;
+        };
+        let values = computed_outputs(node, &inputs, outputs);
+        computed.extend(node.outputs.iter().cloned().zip(values));
+    }
+    computed
+}
+
+/// Whether `node` of `candidate` computes, for each of its outputs, what
+/// `original` computes there. A disagreement with the declared descriptor is
+/// then the original's own, not one the pass introduced.
+fn computes_what_original_does(
+    original: &ExecutionGraph,
+    candidate: &ExecutionGraph,
+    node: &ExecutionNode,
+) -> bool {
+    let described = |edges: &[TensorEdgeId]| {
+        edges
+            .iter()
+            .map(|edge| {
+                candidate
+                    .edges
+                    .get(edge)
+                    .map(|edge| Described::from(&edge.descriptor))
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(inputs), Some(outputs)) = (described(&node.inputs), described(&node.outputs)) else {
+        return false;
+    };
+    let expected = computed_in_original(original, candidate);
+    node.outputs
+        .iter()
+        .zip(computed_outputs(node, &inputs, outputs))
+        .all(|(edge, value)| expected.get(edge) == Some(&value))
 }
 
 /// The edges no node reads and some node produces: the outputs of a graph.
@@ -459,7 +554,13 @@ pub fn optimize_graph(
     values.retain(|edge, _| pruned.edges.contains_key(edge));
     sync_topology(&mut pruned);
     validate_candidate(graph, &pruned, &values, roots, catalog)?;
+    let unchecked_nodes = pruned
+        .nodes
+        .values()
+        .filter(|node| check_propagation(&pruned, node) == Propagation::Unchecked)
+        .count();
     Ok(OptimizedGraph {
+        unchecked_nodes,
         graph: pruned,
         constants: values,
         folded_nodes,
