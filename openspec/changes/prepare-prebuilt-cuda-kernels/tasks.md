@@ -27,11 +27,11 @@ Runtime activation requires lot 0. No Provider enables external loading.
 
 - [x] 4.1 `tools/kernel-bundle-fixture`: compile checked-in `silu_mul.cu` and `rmsnorm.cu` with NVRTC to an `sm_86` CUBIN; write a Kernel Exchange Bundle with the launch extension; sign the manifest digest with an ephemeral job key.
   Test: `nvrtc_compiles_each_fixture_into_a_bundle`. It skips on a machine without NVRTC.
-- [ ] 4.2 A GPU job (`gpu-runner-smoke.yml`):
+- [x] 4.2 A GPU job (`gpu-runner-smoke.yml`):
   - build the fixtures;
   - configure a test trust store and permission set limited to the job key and `nvidia:cubin` on the CUDA Provider;
   - ingest, qualify, prepare, pin, run.
-  Written, not run: the `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Missing: a GPU run.
+  The `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Run 51735359432 (2026-12-25, one RTX 3060, `sm_86`): passed.
 
 ## 5. Tests and qualification
 
@@ -50,13 +50,26 @@ Runtime activation requires lot 0. No Provider enables external loading.
   - missing symbol, block over the limit, mismatched architecture: `refused_preparations_leave_the_built_in_serving_on_real_hardware` (Device), `driver_refusals_map_to_preparation_errors`;
   - index past the binding: `a_hand_built_descriptor_is_checked_again`;
   - release while captured: `a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware` (Device), `a_referenced_or_unknown_kernel_is_not_released`.
-- [ ] 5.2 Differential qualification on the GPU against the Reference CPU kernel, over the specialization's shapes with tails, before preparation is offered to selection.
-  Written, not run: the bench in `tools/kernel-bundle-fixture/src/bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Its evidence and the Runtime's acceptance of it are tested without a Device. Missing: a GPU run.
+- [x] 5.2 Differential qualification on the GPU against the Reference CPU kernel, over the specialization's shapes with tails, before preparation is offered to selection.
+  The bench in `tools/kernel-bundle-fixture/src/bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Run 51735359432, each kernel over eight shapes from `[1, 1]` to the served one:
+  - `silu-mul`: 4.8e-7 absolute and 1.8e-7 relative at most;
+  - `rmsnorm`: 6.0e-7 absolute and 3.5e-7 relative at most.
 - [ ] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
   - built-in versus pinned external `silu-mul`, then `rmsnorm`, on the same job;
   - identical tokens;
   - TTFT, TPOT, p50/p95, peak device memory, preparation time and the first launch recorded in this file.
-  Written, not run: `external_kernel_serves_a_real_checkpoint` covers `silu-mul`, with the `gated-matmul` fusion off in both arms, capture, release and a revocation mid-generation. Missing: a GPU run and its figures; `rmsnorm`, whose nodes bind a weight that the CUDA Provider refuses (`bound_inputs`, two inputs).
+  `external_kernel_serves_a_real_checkpoint` covers `silu-mul`, with the `gated-matmul` fusion off in both arms so that the operator is dispatched. Run 51735359432, a 5-token prompt, 32 tokens, five requests an arm after warm-up:
+
+  | | built-in | external |
+  |---|---|---|
+  | TTFT p50 / p95 | 11.2 / 11.9 ms | 11.4 / 11.7 ms |
+  | TPOT p50 / p95 | 4.24 / 4.27 ms | 4.27 / 4.32 ms |
+  | between tokens p50 / p95 | 4.22 / 4.42 ms | 4.24 / 4.46 ms |
+  | peak Device memory | 1239.1 MiB | 1239.1 MiB |
+
+  The tokens are the same, in the request revoked mid-generation too. Delivery takes 0.61 ms, preparation included; preparation alone 0.11 ms and the first launch 0.023 ms for `silu-mul` (0.15 and 0.023 ms for `rmsnorm`). The external kernel computes what the built-in one does, so the same speed is the expected result: the run shows that the delivery path costs nothing per token.
+
+  Open: `rmsnorm` on the checkpoint. Its nodes bind a weight that the CUDA Provider refuses (`bound_inputs`, two inputs).
 - [ ] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's.
 
 ## 6. Documentation
