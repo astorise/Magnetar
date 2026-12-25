@@ -567,7 +567,7 @@ impl CachedGraphs {
             .ok_or_else(|| failed("the prepared plan names no Provider".into()))?;
         let plans = self
             .prepared_plans(runtime, instance, prompt_token_count, &provider)
-            .map_err(|error| failed(error.to_string()))?;
+            .map_err(crate::first_native_runtime::prepared_plans::plan_preparation_error)?;
         *plan = if plan.scope.phase == PreparedExecutionPhase::Prefill {
             plans.prefill
         } else {
