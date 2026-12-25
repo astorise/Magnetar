@@ -1308,7 +1308,9 @@ dependencies = [
  "cudarc",
  "ed25519-dalek",
  "magnetar-core",
+ "magnetar-graph",
  "magnetar-kernel",
+ "magnetar-provider-api",
  "serde_json",
  "tar",
 ]

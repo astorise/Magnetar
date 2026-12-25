@@ -21,8 +21,6 @@
 //! of its own.
 
 #[cfg(test)]
-mod kernel_qualification_bench;
-#[cfg(test)]
 mod logit_comparison;
 #[cfg(test)]
 mod mapped_tables;

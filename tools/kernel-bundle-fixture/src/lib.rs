@@ -2,6 +2,8 @@
 //! with NVRTC at run time, written as a Kernel Exchange Bundle and signed with
 //! the caller's key. No binary is checked in.
 
+pub mod bench;
+
 use std::{error::Error, ffi::CString, fmt};
 
 use ed25519_dalek::{Signer, SigningKey};

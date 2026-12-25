@@ -7,12 +7,14 @@ edition = "2024"
 workspace = "../../submodule-workspace"
 license = "MIT"
 publish = false
-description = "Test fixture: compiles checked-in CUDA kernels with NVRTC and signs them as Kernel Exchange Bundles."
+description = "Test fixture: compiles checked-in CUDA kernels with NVRTC, signs them as Kernel Exchange Bundles and qualifies them against a reference Provider."
 
 [dependencies]
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13000"] }
 ed25519-dalek = { version = "3.0.0", features = ["signature"] }
 magnetar-core = { path = "../../magnetar-core" }
+magnetar-graph = { path = "../../magnetar-graph" }
 magnetar-kernel = { path = "../../magnetar-kernel" }
+magnetar-provider-api = { path = "../../magnetar-provider-api" }
 serde_json = "1"
 tar = { version = "0.4", default-features = false }

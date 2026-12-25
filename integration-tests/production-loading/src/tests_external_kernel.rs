@@ -11,12 +11,12 @@
 //! `rmsnorm` runs in the bench only: the model's `rmsnorm` nodes bind a
 //! weight, which the CUDA Provider does not prepare.
 
-use crate::kernel_qualification_bench::{
-    SUITE_VERSION, compare, evidence, launch_once, qualify, shapes, tolerance,
-};
 use crate::tests_real_checkpoint_qualification::{REAL_PROMPT, load_real_checkpoint};
 use ed25519_dalek::SigningKey;
 use magnetar_inference_qualification::statistics::summarize;
+use magnetar_kernel_bundle_fixture::bench::{
+    SUITE_VERSION, compare, evidence, launch_once, qualify, shapes, tolerance,
+};
 use magnetar_kernel_bundle_fixture::{BundleSource, Fixture, KernelBundle, compile_cubin};
 use magnetar_provider_cuda::CudaProvider;
 use magnetar_runtime::OperatorAttributeValue;
@@ -378,7 +378,15 @@ fn external_kernel_serves_a_real_checkpoint() {
     ] {
         let image = compile_cubin(kernel.source(), &target.architecture)
             .unwrap_or_else(|error| panic!("{error}"));
-        let measured = qualify(cuda.as_ref(), kernel, &image, &target, delivered, &key);
+        let measured = qualify(
+            cuda.as_ref(),
+            &ReferenceCpuProvider::new(),
+            kernel,
+            &image,
+            &target,
+            delivered,
+            &key,
+        );
         let bundle = KernelBundle::sign(
             kernel,
             delivered[0],
@@ -393,6 +401,7 @@ fn external_kernel_serves_a_real_checkpoint() {
             &bundle,
             &target.architecture,
             &cuda.metadata().version,
+            &ReferenceCpuProvider::new(),
             &measured.outcome,
         );
         println!(
@@ -521,9 +530,16 @@ fn a_comparison_beyond_tolerance_gives_rejected_evidence() {
     let bundle = KernelBundle::sign(Fixture::SiluMul, 1, 4, "sm_86", b"cubin", &ephemeral_key())
         .expect("bundles");
     let status = |outcome: &DifferentialOutcome| {
-        evidence(Fixture::SiluMul, &bundle, "sm_86", "1", outcome)
-            .record
-            .status()
+        evidence(
+            Fixture::SiluMul,
+            &bundle,
+            "sm_86",
+            "1",
+            &ReferenceCpuProvider::new(),
+            outcome,
+        )
+        .record
+        .status()
     };
     let expected = [1.0, -2.0, 0.0, 8.0];
     assert_eq!(
@@ -658,7 +674,14 @@ fn the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence() {
         };
         // The stand-in is the Reference CPU: evidence must name another oracle.
         let record = |outcome| {
-            let mut evidence = evidence(fixture, &bundle, "sm_86", &version, outcome);
+            let mut evidence = evidence(
+                fixture,
+                &bundle,
+                "sm_86",
+                &version,
+                &ReferenceCpuProvider::new(),
+                outcome,
+            );
             evidence.record.oracle.provider = ProviderBinding::new("stand-in-oracle");
             [evidence]
         };
@@ -697,5 +720,28 @@ fn the_bench_launches_each_operator_on_the_reference_cpu() {
             evaluate_differential(&compare(&output, &[expected; 21]), &tolerance(fixture)).is_ok(),
             "{fixture:?}: {output:?}"
         );
+    }
+}
+
+/// A Provider that prepares and cannot launch: the bench goes through every
+/// shape, releases each kernel and reports the failure as a mismatch.
+#[test]
+fn a_kernel_that_does_not_launch_is_not_qualified() {
+    let provider = PreparesOnly {
+        inner: ReferenceCpuProvider::new(),
+        ids: Mutex::new(PreparedKernelIdAllocator::default()),
+    };
+    let target = reference_target(&provider.inner);
+    for fixture in Fixture::ALL {
+        let measured = qualify(
+            &provider,
+            &ReferenceCpuProvider::new(),
+            fixture,
+            b"cubin",
+            &target,
+            [1, 64],
+            &ephemeral_key(),
+        );
+        assert!(!measured.outcome.error_behavior_match, "{fixture:?}");
     }
 }

@@ -1,26 +1,27 @@
 //! One Kernel launch through a Provider's execution boundary.
 
-use magnetar_runtime::affinity::{FallbackClass, ResourceAffinity};
-use magnetar_runtime::kernel::{
-    KernelAdvertisement, KernelInvocation, KernelInvocationId, KernelResource,
-};
-use magnetar_runtime::memory::{MemoryManager, MemoryManagerConfig};
-use magnetar_runtime::tensor::HostTensor;
-use magnetar_runtime::{
-    ComputeDType, DTypeDescriptor, KernelMemoryClass, LayoutDescriptor, OperatorAttributeValue,
-    Provider, ShapeDescriptor, TensorDescriptor, TensorResourceDescriptor, TensorResourceId,
-    shared_initial_operator_catalog,
-};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
-pub(crate) struct Launched {
-    pub(crate) output: Vec<f32>,
+use magnetar_core::{
+    ComputeDType, DTypeDescriptor, FallbackClass, KernelMemoryClass, LayoutDescriptor,
+    OperatorAttributeValue, ResourceAffinity, ShapeDescriptor, TensorDescriptor,
+    TensorResourceDescriptor, TensorResourceId, shared_initial_operator_catalog,
+};
+use magnetar_graph::memory::{MemoryManager, MemoryManagerConfig};
+use magnetar_kernel::kernel::{
+    KernelAdvertisement, KernelInvocation, KernelInvocationId, KernelResource,
+};
+use magnetar_provider_api::provider_api::Provider;
+use magnetar_provider_api::tensor::HostTensor;
+
+pub struct Launched {
+    pub output: Vec<f32>,
     /// Submission to completion.
-    pub(crate) elapsed: Duration,
+    pub elapsed: Duration,
 }
 
 pub(super) fn epsilon(value: f64) -> BTreeMap<String, OperatorAttributeValue> {
@@ -28,7 +29,7 @@ pub(super) fn epsilon(value: f64) -> BTreeMap<String, OperatorAttributeValue> {
 }
 
 /// Runs `advertisement` over `inputs`, each of `shape`, and reads its output.
-pub(crate) fn launch_once(
+pub fn launch_once(
     provider: &dyn Provider,
     advertisement: &KernelAdvertisement,
     inputs: &[Vec<f32>],

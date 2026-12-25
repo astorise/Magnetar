@@ -51,7 +51,7 @@ Runtime activation requires lot 0. No Provider enables external loading.
   - index past the binding: `a_hand_built_descriptor_is_checked_again`;
   - release while captured: `a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware` (Device), `a_referenced_or_unknown_kernel_is_not_released`.
 - [ ] 5.2 Differential qualification on the GPU against the Reference CPU kernel, over the specialization's shapes with tails, before preparation is offered to selection.
-  Written, not run: the bench in `integration-tests/production-loading/src/kernel_qualification_bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Its evidence and the Runtime's acceptance of it are tested without a Device. Missing: a GPU run.
+  Written, not run: the bench in `tools/kernel-bundle-fixture/src/bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Its evidence and the Runtime's acceptance of it are tested without a Device. Missing: a GPU run.
 - [ ] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
   - built-in versus pinned external `silu-mul`, then `rmsnorm`, on the same job;
   - identical tokens;

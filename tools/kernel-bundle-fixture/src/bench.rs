@@ -3,28 +3,32 @@
 //! is compared with the Reference CPU kernel's, and the evidence says what was
 //! measured.
 
-use magnetar_kernel_bundle_fixture::{Fixture, KernelBundle};
-use magnetar_runtime::kernel_artifact::CompiledKernelArtifactId;
-use magnetar_runtime::kernel_artifact_source::signed_digest_string;
-use magnetar_runtime::kernel_preparation::{
+use std::{collections::BTreeMap, time::Duration, time::Instant};
+
+use ed25519_dalek::SigningKey;
+use magnetar_core::{ComputeDType, TensorLayoutKind, binding::ProviderBinding};
+use magnetar_kernel::kernel_artifact::CompiledKernelArtifactId;
+use magnetar_kernel::kernel_artifact_source::signed_digest_string;
+use magnetar_kernel::kernel_preparation::{
     KernelPreparationRequest, KernelPreparationTarget, artifact_launch_descriptor,
 };
-use magnetar_runtime::kernel_qualification::{
+use magnetar_kernel::kernel_qualification::{
     CorrectnessOracleIdentity, DifferentialOutcome, KernelQualificationEvidence,
     QualificationIdentity, QualificationProfile, QualificationRecord, ToleranceProfile,
     evaluate_differential,
 };
-use magnetar_runtime::{Provider, ReferenceCpuProvider};
-use std::{collections::BTreeMap, time::Duration, time::Instant};
+use magnetar_provider_api::provider_api::Provider;
+
+use crate::{Fixture, KernelBundle};
 
 mod launch;
-pub(crate) use launch::{Launched, launch_once};
+pub use launch::{Launched, launch_once};
 
-pub(crate) const SUITE_VERSION: &str = "kernel-bundle-bench@1";
+pub const SUITE_VERSION: &str = "kernel-bundle-bench@1";
 
 /// The tolerance each fixture is held to. `rmsnorm` sums a whole row, in a
 /// different order from the oracle.
-pub(crate) fn tolerance(fixture: Fixture) -> ToleranceProfile {
+pub fn tolerance(fixture: Fixture) -> ToleranceProfile {
     let bound = match fixture {
         Fixture::SiluMul => 1e-5,
         Fixture::RmsNorm => 1e-4,
@@ -38,7 +42,7 @@ pub(crate) fn tolerance(fixture: Fixture) -> ToleranceProfile {
 
 /// `[rows, width]` shapes: one element, tails below and past a block of 256,
 /// several rows, and the shape the kernel is delivered for.
-pub(crate) fn shapes(delivered: [u64; 2]) -> Vec<[u64; 2]> {
+pub fn shapes(delivered: [u64; 2]) -> Vec<[u64; 2]> {
     let mut shapes = vec![[1, 1], [3, 7], [1, 255], [1, 257], [5, 257], [3, 1000]];
     shapes.push([delivered[0], delivered[1] + 1]);
     shapes.push(delivered);
@@ -47,7 +51,7 @@ pub(crate) fn shapes(delivered: [u64; 2]) -> Vec<[u64; 2]> {
 }
 
 /// How far `actual` is from `expected`.
-pub(crate) fn compare(actual: &[f32], expected: &[f32]) -> DifferentialOutcome {
+pub fn compare(actual: &[f32], expected: &[f32]) -> DifferentialOutcome {
     let mut outcome = DifferentialOutcome::matching();
     outcome.shape_match = actual.len() == expected.len();
     for (&actual, &expected) in actual.iter().zip(expected) {
@@ -67,7 +71,7 @@ pub(crate) fn compare(actual: &[f32], expected: &[f32]) -> DifferentialOutcome {
 }
 
 /// The worst of two measurements.
-pub(crate) fn worst(a: DifferentialOutcome, b: DifferentialOutcome) -> DifferentialOutcome {
+pub fn worst(a: DifferentialOutcome, b: DifferentialOutcome) -> DifferentialOutcome {
     DifferentialOutcome {
         shape_match: a.shape_match && b.shape_match,
         dtype_match: a.dtype_match && b.dtype_match,
@@ -80,13 +84,14 @@ pub(crate) fn worst(a: DifferentialOutcome, b: DifferentialOutcome) -> Different
     }
 }
 
-/// The evidence for `bundle` from what was measured: qualified when the
-/// outcome is within tolerance, rejected otherwise.
-pub(crate) fn evidence(
+/// The evidence for `bundle` from what was measured against `oracle`:
+/// qualified when the outcome is within tolerance, rejected otherwise.
+pub fn evidence(
     fixture: Fixture,
     bundle: &KernelBundle,
     architecture: &str,
     provider_version: &str,
+    oracle: &dyn Provider,
     outcome: &DifferentialOutcome,
 ) -> KernelQualificationEvidence {
     let operator = fixture.operator();
@@ -97,18 +102,14 @@ pub(crate) fn evidence(
         architecture,
         provider_version,
     );
-    identity
-        .dtype
-        .insert(magnetar_runtime::ComputeDType::Float32);
-    identity
-        .layout
-        .insert(magnetar_runtime::TensorLayoutKind::Contiguous);
-    let oracle = ReferenceCpuProvider::new().metadata();
+    identity.dtype.insert(ComputeDType::Float32);
+    identity.layout.insert(TensorLayoutKind::Contiguous);
+    let oracle = oracle.metadata();
     let mut record = QualificationRecord::new(
         identity,
         QualificationProfile::baseline_correctness(),
         CorrectnessOracleIdentity {
-            provider: magnetar_runtime::affinity::ProviderBinding::new(oracle.name),
+            provider: ProviderBinding::new(oracle.name),
             version: oracle.version,
         },
     );
@@ -126,28 +127,28 @@ pub(crate) fn evidence(
 }
 
 /// What the bench measured.
-pub(crate) struct Qualification {
-    pub(crate) outcome: DifferentialOutcome,
+pub struct Qualification {
+    pub outcome: DifferentialOutcome,
     /// The first launch of the kernel of the delivered shape.
-    pub(crate) first_launch: Duration,
+    pub first_launch: Duration,
     /// Preparing that kernel.
-    pub(crate) preparation: Duration,
+    pub preparation: Duration,
 }
 
-/// Prepares `image` once per shape, runs it against the Reference CPU on the
-/// same inputs and releases it. The last shape is the delivered one.
-pub(crate) fn qualify(
+/// Prepares `image` once per shape, runs it against `reference`, the
+/// Reference CPU, on the same inputs and releases it. The last shape is the delivered one.
+pub fn qualify(
     provider: &dyn Provider,
+    reference: &dyn Provider,
     fixture: Fixture,
     image: &[u8],
     target: &KernelPreparationTarget,
     delivered: [u64; 2],
-    key: &ed25519_dalek::SigningKey,
+    key: &SigningKey,
 ) -> Qualification {
     let api = provider
         .kernel_preparation_api()
         .expect("the Provider prepares precompiled kernels");
-    let reference = ReferenceCpuProvider::new();
     let mut result = Qualification {
         outcome: DifferentialOutcome::matching(),
         first_launch: Duration::ZERO,
@@ -194,7 +195,7 @@ pub(crate) fn qualify(
             .find(|advertisement| advertisement.id.operator == fixture.operator())
             .expect("the Reference CPU implements the operator");
         let shape = [rows, width];
-        let expected = launch_once(&reference, &oracle, &inputs, shape, &attributes)
+        let expected = launch_once(reference, &oracle, &inputs, shape, &attributes)
             .expect("the Reference CPU runs");
         let measured =
             match launch_once(provider, &handle.advertisement, &inputs, shape, &attributes) {
