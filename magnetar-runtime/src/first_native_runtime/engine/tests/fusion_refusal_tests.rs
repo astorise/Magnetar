@@ -462,8 +462,11 @@ fn each_untouched_candidate_is_fused_on_the_runtime_path() {
             );
         }
         let stats = harness.cache.rewrite_stats();
-        // No refusal, and at least the one rewrite per graph this test
-        // fuses; a fixture that gains rewrites only raises `checked`.
+        // Every candidate here is legal, so no rewrite is refused: the
+        // refused count is pinned at exactly zero. The one fusion per graph
+        // this test performs raises `checked` to two, and a fixture that
+        // gains accepted rewrites only raises it further, so `checked` keeps
+        // its floor (#596 box 3) while `refused` stays exact.
         assert_eq!(stats.refused, 0, "{case}");
         assert!(stats.checked >= 2, "{case}");
         assert_matches_reference(&mut harness, &original.decode, &fused.decode, &["y"], &case);
@@ -579,11 +582,15 @@ fn a_refused_candidate_is_left_as_it_was_beside_a_legal_one() {
                     assert!(result.prefill == original.prefill, "{case}: prefill");
                     assert!(result.decode == original.decode, "{case}: decode");
                     let stats = harness.cache.rewrite_stats();
-                    // The legal rewrite, once in each graph; every rewrite an
-                    // invalid graph is offered is refused, so a fixture that
-                    // gains rewrites only raises both counts together.
+                    // The legal candidate's rewrite is offered once per graph
+                    // and the gate refuses it, the graph being invalid: exactly
+                    // two refusals, one per graph. The violating candidate never
+                    // reaches the gate (the pass refuses it on its own
+                    // precondition), so it is not counted. A fixture that gains
+                    // accepted rewrites only raises `checked`, which keeps its
+                    // floor; `refused` stays pinned at the derived exact count.
                     assert!(stats.checked >= 2, "{case}");
-                    assert_eq!(stats.refused, stats.checked, "{case}");
+                    assert_eq!(stats.refused, 2, "{case}");
                     continue;
                 }
                 for (graph, before) in [
@@ -612,10 +619,33 @@ fn a_refused_candidate_is_left_as_it_was_beside_a_legal_one() {
                     assert_eq!(fused.len(), 1, "{case}: the legal candidate is fused");
                 }
                 if matches!(violation, Layout) {
-                    // The strided edge admits no contiguous-`f32` Kernel on
-                    // the Reference CPU Provider, so the refused candidate's
-                    // node reading it cannot run. The fused legal candidate
-                    // beside it can, and matches the reference.
+                    // Prove the claim this branch relies on: the strided edge
+                    // admits no contiguous-`f32` Kernel on the Reference CPU
+                    // Provider. Every node that reads or writes it gets no
+                    // Kernel, so the refused candidate cannot run and the kept
+                    // graph admits no plan; the fused legal candidate beside it
+                    // can, and matches the reference.
+                    let strided = format!("{edge}{violating}");
+                    for graph in [&result.prefill, &result.decode] {
+                        let kernels = harness.kernels(graph, &case);
+                        for (node_id, node) in &graph.nodes {
+                            let touched = node
+                                .inputs
+                                .iter()
+                                .chain(&node.outputs)
+                                .any(|id| id.as_str() == strided);
+                            let expected = (!touched).then(|| node.operator.name().to_owned());
+                            assert_eq!(kernels[node_id.as_str()], expected, "{case}: {node_id}");
+                        }
+                        assert!(
+                            matches!(
+                                harness.plan(graph),
+                                Err(E2eConformanceError::KernelCoverageMissing { .. }
+                                    | E2eConformanceError::Unsupported { .. })
+                            ),
+                            "{case}: the kept graph admits no plan"
+                        );
+                    }
                     let fused = result
                         .decode
                         .nodes
@@ -682,6 +712,63 @@ fn a_production_run_reports_a_refused_rewrite() {
     assert!(stats.checked >= 2);
     assert_eq!(stats.refused, stats.checked);
     assert_eq!(harness.cache.rejected_rewrites(), stats.refused);
+}
+
+/// Triggers one graph-gate refusal per graph on the production path
+/// (`ComponentGraphCache::optimize` with fusion on): the legal candidate's
+/// rewrite is refused because the graph is invalid. [`a_refusal_prints_its_trace`]
+/// runs this test as a subprocess to capture the trace the gate prints; run
+/// directly, the trace goes to the test harness's own capture.
+#[test]
+fn refusal_trace_trigger() {
+    let harness = Harness::new();
+    let original = graphs(|phase| {
+        let mut graph = graph(phase, [MatmulBias.parts(".a"), MatmulBias.parts(".b")]);
+        Shape(&[3]).apply(&mut graph, "weight.bias.a");
+        graph
+    });
+    let kept = harness.fuse(&original);
+    assert!(kept.prefill == original.prefill, "prefill rewritten");
+    assert!(kept.decode == original.decode, "decode rewritten");
+    let stats = harness.cache.rewrite_stats();
+    // The legal candidate's rewrite, offered once per graph and refused by
+    // the gate: exactly two refusals, so exactly two traces are printed.
+    assert!(stats.checked >= 2);
+    assert_eq!(stats.refused, 2);
+}
+
+/// The gate prints a trace on every refusal (`count_rewrite`: `[graph gate]
+/// warning: rewrite refused, graph kept: {refusal}`), which the counters alone
+/// do not show. The harness captures a test's own output, so this runs
+/// [`refusal_trace_trigger`] as a subprocess with `--nocapture` and asserts the
+/// trace on its stderr, with no production change and no new dependency.
+#[test]
+fn a_refusal_prints_its_trace() {
+    let exe = std::env::current_exe().expect("the test binary path");
+    let output = std::process::Command::new(exe)
+        .args(["refusal_trace_trigger", "--nocapture", "--test-threads=1"])
+        .output()
+        .expect("the test binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "refusal_trace_trigger failed: {stderr}"
+    );
+    let trace = "[graph gate] warning: rewrite refused, graph kept: ";
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("[graph gate]"))
+        .collect();
+    // One trace per refused rewrite: the legal candidate's, in each graph.
+    assert_eq!(lines.len(), 2, "expected one trace per graph: {stderr}");
+    for line in lines {
+        assert!(line.contains(trace), "unexpected trace line: {line}");
+        // The gate refused the candidate because the graph is invalid.
+        assert!(
+            line.contains("candidate graph is invalid"),
+            "unexpected refusal reason: {line}"
+        );
+    }
 }
 
 /// On the graph a Component builds (`silu` then `mul`), a violation of the
