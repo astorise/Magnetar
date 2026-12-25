@@ -50,7 +50,7 @@ fn next_component_definition_id() -> ComponentDefinitionId {
     )
 }
 
-fn next_component_instance_id() -> ComponentInstanceId {
+pub(crate) fn next_component_instance_id() -> ComponentInstanceId {
     ComponentInstanceId(
         NEXT_COMPONENT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     )
@@ -250,7 +250,7 @@ pub struct ComponentDefinition {
 }
 
 impl ComponentDefinition {
-    fn registered(descriptor: ComponentDescriptor) -> Self {
+    pub(crate) fn registered(descriptor: ComponentDescriptor) -> Self {
         Self {
             id: next_component_definition_id(),
             metadata: descriptor.metadata,
@@ -2863,14 +2863,20 @@ impl Drop for ComponentManager {
     }
 }
 
-struct ComponentArtifactValidationOutcome {
+pub(crate) struct ComponentArtifactValidationOutcome {
     manifest: ComponentManifest,
-    digest: ComponentDigest,
+    pub(crate) digest: ComponentDigest,
+    /// The bytes `digest` was computed over.
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(feature = "wasmtime-component-engine")),
+        allow(dead_code)
+    )]
+    pub(crate) bytes: Vec<u8>,
     trust_decision: ComponentTrustDecision,
     observations: Vec<ComponentObservation>,
 }
 
-fn validate_component_artifact(
+pub(crate) fn validate_component_artifact(
     engine: &mut dyn ComponentEngine,
     definition: &mut ComponentDefinition,
     trust_store: &ComponentTrustStore,
@@ -2963,6 +2969,7 @@ fn validate_component_artifact(
     Ok(ComponentArtifactValidationOutcome {
         manifest,
         digest,
+        bytes,
         trust_decision,
         observations,
     })

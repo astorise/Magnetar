@@ -4,6 +4,7 @@ Run from the repository root:
     PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tools/tests -p "test_*.py" -v
 """
 import contextlib
+import http.client
 import io
 import os
 import sys
@@ -22,17 +23,25 @@ def http_error(code):
     return urllib.error.HTTPError("https://example.invalid", code, "scripted", None, None)
 
 
+class TruncatedBody(io.BytesIO):
+    """A response whose body is cut short while it is read."""
+
+    def read(self, *args):
+        raise http.client.IncompleteRead(b"part")
+
+
 class DownloadTest(unittest.TestCase):
     def run_check(self, responses):
         """The exit code, the output and how many downloads were tried when the
-        server answers with `responses` in turn."""
+        server answers with `responses` in turn. `self.sleeps` is how many
+        pauses were taken."""
         output = io.StringIO()
         here = os.getcwd()
         os.chdir(REPO_ROOT)
         try:
             with (
                 mock.patch.object(sys, "argv", ["check"]),
-                mock.patch("time.sleep"),
+                mock.patch("time.sleep") as sleep,
                 mock.patch("urllib.request.urlopen", side_effect=responses) as urlopen,
                 contextlib.redirect_stdout(output),
                 contextlib.redirect_stderr(output),
@@ -40,6 +49,7 @@ class DownloadTest(unittest.TestCase):
                 code = check.main()
         finally:
             os.chdir(here)
+        self.sleeps = sleep.call_count
         return code, output.getvalue(), urlopen.call_count
 
     def contract(self):
@@ -62,6 +72,33 @@ class DownloadTest(unittest.TestCase):
         code, output, tries = self.run_check([http_error(404)])
         self.assertEqual((code, tries), (1, 1), output)
         self.assertIn("Release the version", output)
+
+    def test_an_unauthorised_or_forbidden_download_fails_at_once(self):
+        for code in (401, 403):
+            with self.subTest(code=code):
+                result, output, tries = self.run_check([http_error(code)])
+                self.assertEqual((result, tries, self.sleeps), (1, 1, 0), output)
+                self.assertIn("Nothing was compared", output)
+
+    def test_a_body_cut_short_is_tried_again(self):
+        code, output, tries = self.run_check([TruncatedBody(b"part"), self.contract()])
+        self.assertEqual((code, tries, self.sleeps), (0, 2, 1), output)
+
+    def test_a_bad_status_line_is_tried_again(self):
+        code, output, tries = self.run_check(
+            [http.client.BadStatusLine("garbage"), self.contract()]
+        )
+        self.assertEqual((code, tries, self.sleeps), (0, 2, 1), output)
+
+    def test_a_body_that_stays_cut_short_fails_after_the_pauses(self):
+        code, output, tries = self.run_check([TruncatedBody(b"part") for _ in range(4)])
+        self.assertEqual((code, tries, self.sleeps), (1, 4, 3), output)
+        self.assertIn("Nothing was compared", output)
+
+    def test_a_bad_status_line_that_stays_fails_after_the_pauses(self):
+        code, output, tries = self.run_check([http.client.BadStatusLine("garbage")] * 4)
+        self.assertEqual((code, tries, self.sleeps), (1, 4, 3), output)
+        self.assertIn("Nothing was compared", output)
 
     def test_another_file_fails(self):
         code, output, tries = self.run_check([io.BytesIO(b"package other;")])

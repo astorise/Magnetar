@@ -1,12 +1,15 @@
-Status: **Proposed (RFC lot 2).** No task is implemented yet. Requires lots 0 and 1.
+Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.3 and 3.3 are done. Requires lots 0 and 1.
 
 ## 1. WIT and host
 
-- [ ] 1.1 `magnetar-runtime/wit/kernel-source.wit` (design D1). WIT validation; old/new linking tests showing every existing Component still links.
-- [ ] 1.2 `magnetar-engine`: instantiate a kernel-package Component with an empty linker, `StoreLimits`, per-call fuel and epoch deadline, after Component trust verification.
-- [ ] 1.3 A `ComponentServedSource` implementing the lot 0 `KernelArtifactSource` over `list-bundles` and `read-chunk`.
+- [x] 1.1 `magnetar-runtime/wit/kernel-source.wit` (design D1). WIT validation; old/new linking tests showing every existing Component still links.
+  - `quality / wit` validates the file and checks that the checked-in fixture conforms to its world, and `magnetar-engine` loads and calls that fixture. No other package changed. The existing tests of `magnetar-engine` and `magnetar-runtime` link and run every other checked-in Component, except `olmo-real.component.wasm`, which `integration-tests/production-loading` runs (`tests_olmo3_logits.rs`).
+- [x] 1.2 `magnetar-engine`: instantiate a kernel-package Component with an empty linker, `StoreLimits`, per-call fuel and epoch deadline, after Component trust verification.
+- [x] 1.3 A `ComponentServedSource` implementing the lot 0 `KernelArtifactSource` over `list-bundles` and `read-chunk`.
 - [ ] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources through `ArtifactSourceAuthority`. With no configured source, no request is made.
+  - Note: a `resolvable` descriptor is listed (`ComponentServedSource::resolvable`) and never read or requested. Missing: there is no OCI or local `KernelArtifactSource`, no lookup by manifest digest, and `kernel_sources` holds locator prefixes only, not a source to query.
 - [ ] 1.5 `components/kernel-package-fixture` (test-only): embeds the lot 1 bundles and lists one resolvable bundle.
+  - Note: `tools/component-fixtures/kernel-package` (built into `magnetar-runtime/fixtures/components/kernel-package.component.wasm`) lists one resolvable bundle but embeds a small signed test bundle, not the lot 1 bundles.
 
 ## 2. Generation leases and swap
 
@@ -40,6 +43,7 @@ Status: **Proposed (RFC lot 2).** No task is implemented yet. Requires lots 0 an
 ## 4. Adversarial and concurrency tests
 
 - [ ] 4.1 Sources: corrupt archive, wrong digest, a size lie, an oversized chunk, a Component that traps, loops or imports; a resolvable bundle without a configured source; the same bundle embedded and from OCI.
+  - Note: all covered for a Component source except the OCI case; one bundle identity is checked between a Component and a local-path source.
 - [ ] 4.2 Trust: a trusted Component serving an unsigned bundle, a revoked key, a wrong architecture (`sm_90` on `sm_86`).
 - [ ] 4.3 Swap, on the GPU runner:
   - prepare N+1 while 4 concurrent requests decode on N;

@@ -1,0 +1,36 @@
+package magnetar:kernel-source@0.1.0;
+
+interface source {
+  enum availability {
+    /// The Component serves the bytes through `read-chunk`.
+    embedded,
+    /// The Runtime may resolve the manifest digest from an operator-authorized source.
+    resolvable,
+  }
+
+  record bundle-descriptor {
+    /// A label for diagnostics; never an identity.
+    label: string,
+    /// "sha256:<hex>" of the canonical kernel.manifest.json.
+    manifest-digest: string,
+    /// Declared size of the bundle archive in bytes: a claim the Runtime bounds.
+    size: u64,
+    availability: availability,
+  }
+
+  variant read-error {
+    unknown-bundle,
+    out-of-range,
+    unavailable(string),
+  }
+
+  list-bundles: func() -> list<bundle-descriptor>;
+
+  /// Returns an empty list at the end of the bundle.
+  read-chunk: func(manifest-digest: string, offset: u64, max-bytes: u32)
+    -> result<list<u8>, read-error>;
+}
+
+world kernel-package {
+  export source;
+}
