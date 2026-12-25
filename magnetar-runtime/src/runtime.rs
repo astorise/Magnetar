@@ -137,7 +137,8 @@ pub struct RuntimeConfig {
     /// prepared. `None` by default: no kernel is qualified.
     pub kernel_qualification: Option<crate::kernel_qualification::KernelQualificationRequirement>,
     /// The external kernel, by bundle identity, that serves an operator where
-    /// it is compatible. A prepared kernel without a pin is never selected.
+    /// it is compatible, until [`crate::Runtime::swap_kernel_pin`] changes it.
+    /// A prepared kernel without a pin is never selected.
     pub kernel_pins: BTreeMap<
         crate::operator::OperatorId,
         magnetar_kernel::kernel_artifact_source::KernelBundleIdentity,
@@ -328,6 +329,12 @@ impl Runtime {
 
     pub fn kernel_registry_mut(&mut self) -> &mut KernelRegistry {
         &mut self.kernel_registry
+    }
+
+    /// For a test of a Runtime that a loader built.
+    #[cfg(test)]
+    pub(crate) fn set_config_for_test(&mut self, config: RuntimeConfig) {
+        self.context.config = config;
     }
 
     /// The configuration this Runtime was built with.

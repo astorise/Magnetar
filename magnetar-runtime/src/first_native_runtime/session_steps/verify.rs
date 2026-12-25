@@ -282,6 +282,7 @@ impl ProductionLoadedModel {
                 &self.instance,
                 length,
                 &self.provider_binding,
+                &session.plans.decode.pin_set,
             )
             .map_err(|error| InferenceApiError::GraphPlanningFailed {
                 reason: error.to_string(),

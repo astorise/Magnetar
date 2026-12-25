@@ -255,6 +255,7 @@ impl E2eRuntimeModelExecutionEngine {
             graphs.prefill_memo.fingerprint(&graphs.prefill).clone(),
             graph_length,
             set,
+            execution_plan.pin_set.id(),
         )))
     }
 

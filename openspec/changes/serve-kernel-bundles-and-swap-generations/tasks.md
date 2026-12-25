@@ -19,6 +19,8 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.3 and 3.3 are done. Requires
 - [ ] 2.4 Promotion publishes a revision without mutating plans. Rollback re-promotes within the window. Revocation follows `RevocationInFlightPolicy`.
 - [ ] 2.5 Observability: lease counts per generation, draining generations, promotions, rollbacks and revocations, with bundle identities and no payload data.
   - Note (2.1 to 2.5 stay unticked): `magnetar-runtime/src/kernel_generation_leases.rs` is a pure model of the leases, drain, capture keys, promotion, rollback, revocation and counters, tested in `magnetar-runtime/src/tests/kernel_generation_leases_tests.rs`. Nothing is wired yet: no Ready Plan, CPU or CUDA step capture or in-flight request takes a lease through it, no Provider releases a module on `GenerationEvent::Destroyed`, and no live request enforces `RevocationInFlightPolicy` at a step boundary.
+  - Note (2026-12-25, 2.3): the Runtime's pooled decode, bucketed prefill and per-request recordings and its decode programs are bound to the plan's pin set, so a step under another pin set records again. This covers external kernels chosen by a pin, not generations of one `KernelId`, and Provider capture keys are unchanged. Not run on CUDA or on the optimized CPU Provider.
+  - Note (2026-12-25, 2.4): `Runtime::swap_kernel_pin` changes a pin without mutating any plan, and swapping back is the rollback. A revocation reaches a running request at its next step. Missing: a rollback window, `RevocationInFlightPolicy`, leases and drain. A kernel unpinned stays prepared.
 
 ## 3. Promotion policy (design D6)
 

@@ -5,7 +5,7 @@
 //! stable logical identifiers and metadata only; Provider-native executable
 //! state remains behind opaque Provider-owned IDs.
 
-use crate::kernel_registry::KernelRegistry;
+use crate::kernel_registry::{KernelPinSet, KernelRegistry};
 use crate::{
     AdapterRevision, DTypeDescriptor, DeviceBinding, ExecutionGraph, ExecutionGraphPhase,
     ExecutionNodeId, KernelExecutionMode, KernelId, ModelInstanceId, PreparedKernelGeneration,
@@ -1477,8 +1477,11 @@ pub struct PreparedExecutionPlan {
     pub kv_requirements: Option<PlanKvCacheRequirements>,
     pub guards: Vec<PlanGuard>,
     pub observations: Vec<PreparedExecutionPlanObservation>,
-    /// The registry's selection epoch the bindings were selected at.
-    pub selection_epoch: u64,
+    /// The pins the bindings were selected under: a later selection for the
+    /// same request is made under them again.
+    pub pin_set: KernelPinSet,
+    /// The registry's revocation epoch the bindings were selected at.
+    pub revocation_epoch: u64,
     active_leases: u64,
     /// Set by [`Self::mark_stale`] to the urgency of the rebuild that made
     /// this plan stale. A [`PlanRebuildUrgency::RequiredBeforeNewWork`] plan
@@ -1572,7 +1575,8 @@ impl PreparedExecutionPlan {
                 id.clone(),
                 generation,
             )],
-            selection_epoch: 0,
+            pin_set: KernelPinSet::default(),
+            revocation_epoch: 0,
             active_leases: 0,
             stale_urgency: None,
             node_index: PlanNodeIndex::default(),

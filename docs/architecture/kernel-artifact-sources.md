@@ -256,10 +256,17 @@ need benchmark evidence, which is lot 2.
 ## Pins
 
 A prepared external kernel changes nothing that runs. It is selected only when
-`kernel_pins` names its operator and bundle identity, and only for a request
-already bound to its Provider and Device. A kernel is built for one set of
-shapes: a decode step and a prompt need one each. The built-in kernel serves
+`kernel_pins` or a swap names its operator and bundle identity, and only for a
+request already bound to its Provider and Device. A kernel is built for one set
+of shapes: a decode step and a prompt need one each. The built-in kernel serves
 every other node.
+
+`Runtime::swap_kernel_pin` changes a pin while the Runtime runs. It pins a
+delivered, unrevoked kernel for the operator, or none with `None`, in one change,
+and returns the bundle that was pinned: swapping back to it is the rollback. A
+refused swap changes nothing. The kernel unpinned stays prepared, with its
+module loaded: there are no leases and no drain yet. `kernel_pins` is only the
+initial choice.
 
 A pin that is not in force is listed by `Runtime::kernel_pin_refusals`: no such
 kernel, a refused delivery, or a revoked kernel. Selection goes on without it.
@@ -275,10 +282,15 @@ revocation does the same for what it revokes. The Runtime does not watch the
 trust store: the deployment must call this when the store changes. A release
 the Provider refuses (`InUse`) is reported, and retried on the next call.
 
-A pin or a revocation also reaches a request that is already running. At its next
-step the request selects its kernels again, and every captured step and decode
-program is dropped, since a replay reads no registry. That gives up what a
-capture held, so the next call can release it.
+A request keeps the pins it started with: its plans record them, and whatever
+prepares a plan for it again selects under them. A pin change reaches only the
+requests that start after it. Recordings are keyed by the pin set, so none is
+replayed for a plan of other pins.
+
+A revocation reaches a running request too. At its next step the request selects
+its kernels again, under the same pins and without the revoked kernel. Every
+captured step and decode program is dropped, since a replay reads no registry.
+That gives up what a capture held, so the next call can release it.
 
 ## Non-goals
 

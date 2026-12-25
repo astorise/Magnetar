@@ -347,18 +347,17 @@ pub(super) fn dispatch_first_native_graph_node(
     // Optional operator forms a Kernel could ignore reach only Providers
     // whose every Kernel for the operator declares them
     // (`dispatch-layered-model-forms`).
-    if let Some(provider) = ctx
-        .prepared_plan
-        .as_ref()
-        .and_then(|plan| plan.node_bindings.first())
-        .map(|binding| binding.provider.clone())
-    {
+    if let Some((provider, pins)) = ctx.prepared_plan.as_ref().and_then(|plan| {
+        let binding = plan.node_bindings.first()?;
+        Some((binding.provider.clone(), plan.pin_set.clone()))
+    }) {
         for feature in crate::operator::required_kernel_features(
             node.operator.name(),
             &node.attributes,
             node.inputs.len(),
         ) {
-            if !provider_kernels_declare(ctx.runtime, &provider, node.operator.name(), feature) {
+            let operator = node.operator.name();
+            if !provider_kernels_declare_under(ctx.runtime, &pins, &provider, operator, feature) {
                 return Err(InferenceApiError::KernelUnavailable {
                     reason: format!(
                         "graph node '{node_id}' needs the '{feature}' form of operator '{}', \
