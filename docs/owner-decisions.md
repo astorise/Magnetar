@@ -408,6 +408,24 @@ or a separate exception to A3 with its reason, before they change.
 28 texts of 48, so it is an option, not the default; the speed it buys is kept for those who
 set it.
 
+**J2 `f32` by default is confirmed, int8 stays an option (2026-12-25).** Taken by the tech lead
+under the owner's delegation: the owner did not ratify J1 and left the decision to the tech lead.
+**Not ratified by the owner as a decision of their own**; it is reversible like the others and stays
+open until they ratify or change it. The rule is A3's: the default gives the same greedy tokens as
+the dequantized weights, and int8 activations are an explicit option.
+- *More checkpoints* (run 51728366714, 64 tokens). The default gives the tokens of the
+  dequantized weights on Qwen2.5-0.5B in `Q8_0`, GPTQ and AWQ. On Mistral-7B the time per token
+  goes from 25.9 to 28.1 ms in `Q8_0`, from 17.2 to 24.3 ms in `Q4_K_M` and from 18.2 to 34.8 ms
+  in `IQ4_XS` (the last int8 figure is from run 51557147530). `Q4_0`, `Q4Zp`, `IQ4_NL` and
+  `IQ4_XS` got their `f32` Kernels after J1, so their cost was not among its figures.
+- *Exception to A3*, taken under the owner's delegation: `Q2_K`, `Q3_K`, IQ2, IQ3 and the expert
+  arena keep int8 activations by default. The Provider has no other Kernel that reads them
+  packed, and dequantizing them takes the memory that principle 1 protects. What int8 costs them
+  in quality is not measured (task 7.5 of `qualify-real-checkpoint-performance`).
+  `MAGNETAR_CUDA_INT8_ACTIVATIONS=0` turns it off for them too.
+- *Not covered:* the optimized CPU Provider, which has its own switch
+  (`MAGNETAR_CPU_INT8_ACTIVATIONS`), still rounds by default and has not been measured against A3.
+
 ## What this unblocks
 
 - Ready to implement in this repository: B1/B2 qualification harness, H1, the Track A
