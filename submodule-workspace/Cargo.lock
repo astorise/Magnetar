@@ -1300,6 +1300,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "magnetar-kernel-bundle-fixture"
+version = "0.1.0"
+dependencies = [
+ "cudarc",
+ "ed25519-dalek",
+ "magnetar-core",
+ "magnetar-kernel",
+ "serde_json",
+ "tar",
+]
+
+[[package]]
 name = "magnetar-loader-gguf"
 version = "1.0.0"
 dependencies = [
