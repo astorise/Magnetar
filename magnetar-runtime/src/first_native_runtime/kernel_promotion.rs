@@ -4,11 +4,14 @@
 use super::*;
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::kernel_artifact_source::KernelBundleIdentity;
+use crate::kernel_execution_trust::KernelTrustStore;
 use crate::tuning_promotion::{
     AbEvidence, GuardObservation, HardwareTarget, ObservationOutcome, ObservationWindows,
     PromotionPolicy, PromotionRecord, RollbackRecord,
 };
-use crate::{KernelPromotionError, KernelPromotionReport, OperatorId};
+use crate::{KernelCampaignRefusal, KernelPromotionError, KernelPromotionReport, OperatorId};
+
+use magnetar_core::artifact_signature::SignatureRecord;
 
 impl ProductionLoadedModel {
     /// [`Runtime::kernel_generation`] on this instance's Runtime.
@@ -42,6 +45,26 @@ impl ProductionLoadedModel {
         let record =
             self.runtime
                 .submit_kernel_evidence(operator, evidence, operator_approves_manual);
+        self.release_unused_kernels();
+        record
+    }
+
+    /// [`Runtime::submit_campaign_result`] on this instance's Runtime.
+    pub fn submit_campaign_result(
+        &mut self,
+        document: &str,
+        signature: Option<&SignatureRecord>,
+        trust: &KernelTrustStore,
+        free_device_memory_bytes: u64,
+        operator_approves_manual: bool,
+    ) -> Result<PromotionRecord, KernelCampaignRefusal> {
+        let record = self.runtime.submit_campaign_result(
+            document,
+            signature,
+            trust,
+            free_device_memory_bytes,
+            operator_approves_manual,
+        );
         self.release_unused_kernels();
         record
     }

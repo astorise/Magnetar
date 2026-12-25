@@ -2060,7 +2060,10 @@ fn parse_value(
     }
 }
 
-pub(crate) fn scan_manifest_structure(
+/// Refuses a duplicate object key, nesting or a string over the limits, and
+/// anything that is not one JSON document. To run before a parser that keeps
+/// the last of two keys.
+pub fn scan_manifest_structure(
     text: &str,
     limits: &KernelManifestLimits,
 ) -> Result<(), KernelManifestError> {
@@ -2133,7 +2136,9 @@ fn operator_family_from_id(id: &str) -> Option<OperatorFamily> {
         .find(|family| family.id() == id)
 }
 
-fn parse_operator(value: &serde_json::Value) -> Result<OperatorId, KernelManifestError> {
+/// The `operator` object of a manifest: `namespace`, `name`, `version` and
+/// `family`.
+pub fn parse_operator(value: &serde_json::Value) -> Result<OperatorId, KernelManifestError> {
     let object = as_object(value, "operator")?;
     let namespace = as_str(
         object

@@ -16,7 +16,7 @@ use crate::tuning_promotion::{
 };
 use crate::{KernelPromotionError, KernelSwapState, OperatorId};
 
-fn target_of(architecture: &str) -> HardwareTarget {
+pub(super) fn target_of(architecture: &str) -> HardwareTarget {
     let device = DeviceTarget::Accelerator {
         architecture: architecture.to_owned(),
     };
@@ -54,18 +54,18 @@ fn latency(us: f64) -> impl Fn(usize, &mut RunSample) {
 }
 
 /// Two delivered kernels, `n` pinned, and promotions started.
-struct Campaign {
-    model: Model,
-    operator: OperatorId,
-    n: DeliveredKernel,
-    next: DeliveredKernel,
+pub(super) struct Campaign {
+    pub(super) model: Model,
+    pub(super) operator: OperatorId,
+    pub(super) n: DeliveredKernel,
+    pub(super) next: DeliveredKernel,
 }
 
-fn windows() -> ObservationWindows {
+pub(super) fn windows() -> ObservationWindows {
     ObservationWindows::new(10, 20).expect("windows")
 }
 
-fn start() -> Campaign {
+pub(super) fn start() -> Campaign {
     let mut model = load();
     let first = model.bundle("n");
     let second = model.bundle("n+1");
@@ -136,7 +136,7 @@ impl Campaign {
     }
 
     /// What the script measures of the promoted kernel against the baseline.
-    fn observe(&mut self, script: impl Fn(usize, &mut RunSample)) -> ObservationOutcome {
+    pub(super) fn observe(&mut self, script: impl Fn(usize, &mut RunSample)) -> ObservationOutcome {
         let n = self.n.clone();
         let next = self.next.clone();
         // Only the guards are read: any two generations name the arms.
@@ -155,7 +155,7 @@ impl Campaign {
             .expect("observed")
     }
 
-    fn report(&mut self) -> crate::KernelPromotionReport {
+    pub(super) fn report(&mut self) -> crate::KernelPromotionReport {
         self.model
             .model
             .kernel_promotion_report(&self.operator)
@@ -170,7 +170,7 @@ impl Campaign {
     }
 
     /// The delivered kernels the next requests launch.
-    fn serving(&mut self) -> BTreeSet<String> {
+    pub(super) fn serving(&mut self) -> BTreeSet<String> {
         let executor = self.model.executor.clone();
         // The first two record, the third replays.
         self.model.generate();
@@ -182,7 +182,7 @@ impl Campaign {
 
     /// Asserts that `kernel` serves, `None` being the built-in kernels, and
     /// that the controller says so.
-    fn assert_serves(&mut self, kernel: Option<&DeliveredKernel>) {
+    pub(super) fn assert_serves(&mut self, kernel: Option<&DeliveredKernel>) {
         let expected: BTreeSet<String> = kernel
             .iter()
             .map(|kernel| kernel.kernel.name.clone())
@@ -206,7 +206,7 @@ fn replayed_kernels(executor: &super::tests::ReplayingExecutor) -> BTreeSet<Stri
         .collect()
 }
 
-const P95_REGRESSION: fn(usize, &mut RunSample) = |_, run| run.p95_latency_us = 1060.0;
+pub(super) const P95_REGRESSION: fn(usize, &mut RunSample) = |_, run| run.p95_latency_us = 1060.0;
 
 #[test]
 fn a_significant_gain_of_eleven_percent_is_promoted_on_the_next_request() {

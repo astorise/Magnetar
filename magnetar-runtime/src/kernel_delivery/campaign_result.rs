@@ -1,0 +1,394 @@
+//! A campaign result made outside the Runtime: a signed document that names a
+//! candidate bundle and what was measured of it. It grants nothing. Its
+//! measurements are decided like the caller's own, by
+//! [`Runtime::submit_kernel_evidence`].
+
+use std::{collections::BTreeSet, error::Error, fmt};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::*;
+use crate::kernel_artifact_manifest::{
+    KernelManifestLimits, parse_operator, scan_manifest_structure,
+};
+use crate::tuning_promotion::{
+    AbEvidence, DeviceTarget, GuardComparison, GuardSet, HardwareTarget, PromotionRecord,
+    TuningPromotionError, is_identifier,
+};
+
+/// The schema of a campaign result. It also tells the document apart from
+/// anything else signed with the same key.
+pub const KERNEL_CAMPAIGN_RESULT_SCHEMA: &str = "magnetar.kernel-campaign-result.v1";
+
+/// A parsed campaign result. Parsing checks its form only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelCampaignResult {
+    /// The evidence id.
+    pub id: String,
+    pub operator: OperatorId,
+    pub target: HardwareTarget,
+    /// The manifest digest of the bundle measured.
+    pub candidate: KernelBlobDigest,
+    /// The manifest digest of the bundle it was measured against; `None` for
+    /// the built-in kernels.
+    pub based_on: Option<KernelBlobDigest>,
+    pub workload: String,
+    pub interleaved: bool,
+    pub candidate_runs: u32,
+    pub incumbent_runs: u32,
+    pub gain_permille: i32,
+    pub gain_lower_bound_permille: i32,
+    pub correctness_passed: bool,
+    pub guards: GuardSet,
+    pub candidate_peak_memory_bytes: u64,
+    pub candidate_p95_latency_us: u64,
+    /// Execution privileges asked for. Any of them refuses the result.
+    pub requested_privileges: Vec<String>,
+}
+
+/// Why a campaign result changes nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KernelCampaignRefusal {
+    /// Over the size or nesting limit, a duplicate key, or not JSON.
+    Document(KernelManifestError),
+    Schema {
+        schema: String,
+    },
+    /// A field is missing, unknown or of the wrong form.
+    Malformed {
+        reason: String,
+    },
+    Target(TuningPromotionError),
+    Unsigned,
+    /// No authorized key signed these bytes, or the key or document is revoked.
+    Untrusted(KernelTrustDecision),
+    Privilege {
+        privilege: String,
+    },
+    /// Measured on another target than the operator's promotions.
+    OtherTarget,
+    /// Measured against another bundle than the one in force.
+    Stale {
+        based_on: Option<KernelBlobDigest>,
+        in_force: Option<KernelBlobDigest>,
+    },
+    /// The candidate was not delivered to this Runtime for the operator.
+    NotDelivered {
+        candidate: KernelBlobDigest,
+    },
+    CandidateRevoked {
+        candidate: KernelBlobDigest,
+    },
+    Promotion(KernelPromotionError),
+}
+
+impl fmt::Display for KernelCampaignRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let named = |bundle: &Option<KernelBlobDigest>| {
+            bundle
+                .as_ref()
+                .map_or_else(|| "the built-in kernels".to_owned(), ToString::to_string)
+        };
+        f.write_str("campaign result refused: ")?;
+        match self {
+            Self::Document(error) => write!(f, "{error}"),
+            Self::Schema { schema } => write!(f, "unsupported schema '{schema}'"),
+            Self::Malformed { reason } => f.write_str(reason),
+            Self::Target(error) => write!(f, "{error}"),
+            Self::Unsigned => f.write_str("it is not signed"),
+            Self::Untrusted(decision) => f.write_str(&decision.reason),
+            Self::Privilege { privilege } => write!(f, "it asks for the privilege '{privilege}'"),
+            Self::OtherTarget => f.write_str("it was measured on another target"),
+            Self::Stale { based_on, in_force } => write!(
+                f,
+                "it was measured against {}, and {} is in force",
+                named(based_on),
+                named(in_force)
+            ),
+            Self::NotDelivered { candidate } => {
+                write!(f, "{candidate} was not delivered for the operator")
+            }
+            Self::CandidateRevoked { candidate } => write!(f, "{candidate} is revoked"),
+            Self::Promotion(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl Error for KernelCampaignRefusal {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    #[serde(rename = "schema")]
+    _schema: String,
+    id: String,
+    operator: Value,
+    target: Target,
+    candidate: String,
+    /// Null is a value here: the field is required.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    based_on: Option<String>,
+    workload: String,
+    interleaved: bool,
+    candidate_runs: u32,
+    incumbent_runs: u32,
+    gain_permille: i32,
+    gain_lower_bound_permille: i32,
+    correctness_passed: bool,
+    guards: Guards,
+    candidate_peak_memory_bytes: u64,
+    candidate_p95_latency_us: u64,
+    requested_privileges: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    provider: String,
+    driver_major: u32,
+    architecture: Option<String>,
+    cpu: Option<Cpu>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cpu {
+    model: String,
+    features: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Guards {
+    ttft: Guard,
+    tpot: Guard,
+    p95_latency: Guard,
+    peak_memory: Guard,
+    error_rate: Guard,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Guard {
+    regression_permille: i32,
+    significant: bool,
+}
+
+impl From<Guard> for GuardComparison {
+    fn from(guard: Guard) -> Self {
+        Self {
+            regression_permille: guard.regression_permille,
+            significant: guard.significant,
+        }
+    }
+}
+
+fn malformed(reason: impl Into<String>) -> KernelCampaignRefusal {
+    KernelCampaignRefusal::Malformed {
+        reason: reason.into(),
+    }
+}
+
+fn identifier(field: &str, value: String) -> Result<String, KernelCampaignRefusal> {
+    if is_identifier(&value) {
+        Ok(value)
+    } else {
+        Err(malformed(format!("{field} is not a valid identifier")))
+    }
+}
+
+fn digest(field: &str, text: &str) -> Result<KernelBlobDigest, KernelCampaignRefusal> {
+    text.strip_prefix("sha256:")
+        .map(|value| KernelBlobDigest {
+            algorithm: "sha256".into(),
+            value: value.into(),
+        })
+        .filter(KernelBlobDigest::is_well_formed)
+        .ok_or_else(|| malformed(format!("{field} is not 'sha256:<64 lowercase hex>'")))
+}
+
+impl KernelCampaignResult {
+    /// Parses an untrusted document, in the order of manifest v1: size limit,
+    /// then the duplicate-key and nesting scan, then the JSON value, then the
+    /// fields.
+    pub fn parse(text: &str) -> Result<Self, KernelCampaignRefusal> {
+        let limits = KernelManifestLimits::default();
+        if text.len() > limits.max_manifest_bytes {
+            return Err(KernelCampaignRefusal::Document(
+                KernelManifestError::TooLarge {
+                    limit: limits.max_manifest_bytes,
+                    actual: text.len(),
+                },
+            ));
+        }
+        scan_manifest_structure(text, &limits).map_err(KernelCampaignRefusal::Document)?;
+        let value: Value = serde_json::from_str(text).map_err(|error| {
+            KernelCampaignRefusal::Document(KernelManifestError::InvalidJson {
+                reason: error.to_string(),
+            })
+        })?;
+        // Before the fields: another schema has other ones.
+        if let Some(schema) = value.get("schema").and_then(Value::as_str)
+            && schema != KERNEL_CAMPAIGN_RESULT_SCHEMA
+        {
+            return Err(KernelCampaignRefusal::Schema {
+                schema: schema.into(),
+            });
+        }
+        let document: Document =
+            serde_json::from_value(value).map_err(|error| malformed(error.to_string()))?;
+
+        let known = ["namespace", "name", "version", "family"];
+        if let Some(field) = document
+            .operator
+            .as_object()
+            .and_then(|object| object.keys().find(|key| !known.contains(&key.as_str())))
+        {
+            return Err(malformed(format!("unknown field `operator.{field}`")));
+        }
+        let operator =
+            parse_operator(&document.operator).map_err(KernelCampaignRefusal::Document)?;
+        let target = document.target;
+        let device = match (target.architecture, target.cpu) {
+            (Some(architecture), None) => DeviceTarget::Accelerator { architecture },
+            (None, Some(cpu)) => DeviceTarget::Cpu {
+                model: cpu.model,
+                features: cpu.features,
+            },
+            _ => return Err(malformed("target names one of `architecture` and `cpu`")),
+        };
+        let target = HardwareTarget::new(&target.provider, device, target.driver_major)
+            .map_err(KernelCampaignRefusal::Target)?;
+        let guards = document.guards;
+        Ok(Self {
+            id: identifier("id", document.id)?,
+            operator,
+            target,
+            candidate: digest("candidate", &document.candidate)?,
+            based_on: document
+                .based_on
+                .map(|text| digest("based_on", &text))
+                .transpose()?,
+            workload: identifier("workload", document.workload)?,
+            interleaved: document.interleaved,
+            candidate_runs: document.candidate_runs,
+            incumbent_runs: document.incumbent_runs,
+            gain_permille: document.gain_permille,
+            gain_lower_bound_permille: document.gain_lower_bound_permille,
+            correctness_passed: document.correctness_passed,
+            guards: GuardSet {
+                ttft: guards.ttft.into(),
+                tpot: guards.tpot.into(),
+                p95_latency: guards.p95_latency.into(),
+                peak_memory: guards.peak_memory.into(),
+                error_rate: guards.error_rate.into(),
+            },
+            candidate_peak_memory_bytes: document.candidate_peak_memory_bytes,
+            candidate_p95_latency_us: document.candidate_p95_latency_us,
+            requested_privileges: document.requested_privileges,
+        })
+    }
+}
+
+impl Runtime {
+    /// Decides a campaign result and, if it promotes, pins its candidate, as
+    /// [`Self::submit_kernel_evidence`] does.
+    ///
+    /// `signature` is over `sha256:<hex>` of the exact bytes of `document`.
+    /// The keys `trust` authorizes are those that may sign campaign results;
+    /// its pinned digests are not read. The candidate must have been delivered
+    /// to this Runtime for the operator and not be revoked. Delivery required
+    /// trust, permission and qualification evidence, so this is the
+    /// qualification check. `free_device_memory_bytes` is the caller's, a fact
+    /// of this machine.
+    ///
+    /// A refusal changes neither the pin nor the promotions.
+    pub fn submit_campaign_result(
+        &mut self,
+        document: &str,
+        signature: Option<&SignatureRecord>,
+        trust: &KernelTrustStore,
+        free_device_memory_bytes: u64,
+        operator_approves_manual: bool,
+    ) -> Result<PromotionRecord, KernelCampaignRefusal> {
+        use KernelCampaignRefusal as Refusal;
+
+        let result = KernelCampaignResult::parse(document)?;
+        let signature = signature.ok_or(Refusal::Unsigned)?;
+        // A pinned digest is for a development bundle: it signs nothing.
+        let signers = KernelTrustStore {
+            pinned_manifest_digests: BTreeSet::new(),
+            ..trust.clone()
+        };
+        let decision = signers.evaluate(
+            &KernelBlobDigest::of_bytes(document.as_bytes()),
+            Some(signature),
+        );
+        if !decision.is_trusted() {
+            return Err(Refusal::Untrusted(decision));
+        }
+        if let Some(privilege) = result.requested_privileges.first() {
+            return Err(Refusal::Privilege {
+                privilege: privilege.clone(),
+            });
+        }
+        let operator = &result.operator;
+        let promotion = self
+            .kernel_delivery
+            .promotions
+            .get(operator)
+            .ok_or(Refusal::Promotion(KernelPromotionError::NotStarted))?;
+        if result.target != *promotion.controller.target() {
+            return Err(Refusal::OtherTarget);
+        }
+        let in_force = self
+            .pinned_bundle(operator)
+            .map(KernelBundleIdentity::manifest_digest);
+        if result.based_on.as_ref() != in_force {
+            return Err(Refusal::Stale {
+                in_force: in_force.cloned(),
+                based_on: result.based_on,
+            });
+        }
+        let of_candidate = || {
+            self.delivered_kernels().filter(|kernel| {
+                kernel.operator == *operator
+                    && kernel.record.identity().manifest_digest() == &result.candidate
+            })
+        };
+        let Some(bundle) = of_candidate()
+            .find(|kernel| !kernel.revoked)
+            .map(|kernel| kernel.record.identity().clone())
+        else {
+            let delivered = of_candidate().next().is_some();
+            let candidate = result.candidate;
+            return Err(if delivered {
+                Refusal::CandidateRevoked { candidate }
+            } else {
+                Refusal::NotDelivered { candidate }
+            });
+        };
+        let evidence = AbEvidence {
+            evidence_id: result.id,
+            target: result.target,
+            workload_id: result.workload,
+            candidate: self
+                .kernel_generation(operator, Some(&bundle))
+                .expect("a delivered bundle has a number"),
+            incumbent: self.generation_in_force(operator),
+            interleaved: result.interleaved,
+            candidate_runs: result.candidate_runs,
+            incumbent_runs: result.incumbent_runs,
+            gain_permille: result.gain_permille,
+            gain_lower_bound_permille: result.gain_lower_bound_permille,
+            quality_canary_passed: result.correctness_passed,
+            guards: result.guards,
+            candidate_peak_memory_bytes: result.candidate_peak_memory_bytes,
+            candidate_p95_latency_us: result.candidate_p95_latency_us,
+            free_device_memory_bytes,
+        };
+        self.submit_kernel_evidence(operator, evidence, operator_approves_manual)
+            .map_err(Refusal::Promotion)
+    }
+}

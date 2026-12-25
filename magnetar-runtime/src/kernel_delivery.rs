@@ -17,9 +17,13 @@
 //! configuration ([`crate::RuntimeConfig::kernel_pins`]) or by
 //! [`Runtime::swap_kernel_pin`].
 
+mod campaign_result;
 mod promotion;
 mod release;
 
+pub use campaign_result::{
+    KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
+};
 pub use promotion::{KernelPromotionError, KernelPromotionReport};
 pub use release::{KernelSwapReport, KernelSwapState, KernelSwapStatus};
 

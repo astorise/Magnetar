@@ -16,10 +16,11 @@
 ## 3. C08 External optimization campaign boundary
 
 - [ ] 3.1 Implement C08: The external Optimization Plane SHALL produce benchmark evidence, signed artifacts and recommendations; Runtime SHALL verify admission and control promotion without granting the plane inference resource or decode-loop compilation authority.
-  - Note: not ticked. `admit_recommendation` in `magnetar-runtime/src/tuning_promotion.rs` is the Runtime half of admission only. No Optimization Plane produces evidence or signed artifacts, the signature check is an injected trait with no real verifier wired, and an accepted recommendation is not connected to a registry promotion.
-- [ ] 3.2 Add the positive conformance case: when a signed campaign result is proposed, verify Runtime verifies provenance, qualification and current compatibility before accepting a new generation.
-- [ ] 3.3 Add the failure/isolation case: when a recommendation is unsigned, stale, revoked or requests execution privileges, verify Runtime rejects it and continues the qualified pinned generation.
-  - Note: `admit_recommendation` returns a named `AdmissionRejection` and the current generation as `continuing`, tested per violation in `magnetar-runtime/src/tests/tuning_promotion_tests.rs`. The continuation is a returned value; no live registry is exercised, so the task stays unticked.
+  - Note (2026-12-25): not ticked. The Runtime half is live: `Runtime::submit_campaign_result` (`magnetar-runtime/src/kernel_delivery/campaign_result.rs`) verifies a signed campaign result and drives the kernel promotion with it. No Optimization Plane exists in this repository, and nothing here produces or signs a result.
+- [x] 3.2 Add the positive conformance case: when a signed campaign result is proposed, verify Runtime verifies provenance, qualification and current compatibility before accepting a new generation.
+  - Note (2026-12-25): proven on the live pin of a production model over the scripted Provider, in `magnetar-runtime/src/first_native_runtime/kernel_campaign_tests.rs` (`a_signed_result_of_eleven_percent_is_promoted_with_what_it_measured`, `a_signed_result_of_seven_percent_waits_for_an_operator`, `a_result_measured_against_the_built_in_kernels_is_promoted_over_them`). Qualification is that the candidate was delivered, which requires its evidence. No real device and no real campaign.
+- [x] 3.3 Add the failure/isolation case: when a recommendation is unsigned, stale, revoked or requests execution privileges, verify Runtime rejects it and continues the qualified pinned generation.
+  - Note (2026-12-25): proven in the same file (`a_refused_result_changes_neither_what_serves_nor_the_report`, `a_result_for_an_operator_without_promotions_is_refused`): each refusal checks the kernels the next requests launch.
 
 ## 4. Qualification, rollout and documentation
 

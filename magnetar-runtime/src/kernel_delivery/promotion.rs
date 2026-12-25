@@ -22,7 +22,7 @@ const BUILT_IN: PreparedKernelGeneration = PreparedKernelGeneration::new(0);
 
 /// The promotion of one operator.
 pub(super) struct OperatorPromotion {
-    controller: TargetPromotionController,
+    pub(super) controller: TargetPromotionController,
     windows: ObservationWindows,
     /// The last tick of the rollback window of the promotion in force, and the
     /// bundle it replaced.
@@ -143,7 +143,10 @@ impl Runtime {
         Some(Some(bundle.clone()))
     }
 
-    fn generation_in_force(&mut self, operator: &OperatorId) -> PreparedKernelGeneration {
+    pub(super) fn generation_in_force(
+        &mut self,
+        operator: &OperatorId,
+    ) -> PreparedKernelGeneration {
         let bundle = self.pinned_bundle(operator).cloned();
         // A pinned bundle was delivered, so it has a number.
         self.kernel_generation(operator, bundle.as_ref())
