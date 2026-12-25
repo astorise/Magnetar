@@ -334,9 +334,10 @@ impl PackedWeight {
 
 /// Refuses `bytes` when a block of `format` holds an `f16` scale that is NaN
 /// or infinite: every value of such a block would be NaN or infinite, and a
-/// Provider would return that silently. `bytes` is a whole number of blocks
-/// (checked by the caller).
-fn check_finite_scales(format: PackedWeightFormat, bytes: &[u8]) -> Result<(), String> {
+/// Provider would return that silently. The error names the first such block.
+/// `bytes` must be a whole number of blocks: a trailing partial block is not
+/// checked, so callers check the length first.
+pub fn check_finite_scales(format: PackedWeightFormat, bytes: &[u8]) -> Result<(), String> {
     let offsets = format.f16_scale_offsets();
     for (block, bytes) in bytes
         .chunks_exact(format.block_bytes() as usize)
