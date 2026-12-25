@@ -1848,6 +1848,33 @@ pub(super) fn apply_production_layer_placement(
     Ok(Some(placement))
 }
 
+/// [`HeldWeightReport`] over the instance's stored weights. A weight with no
+/// resource binding is not loaded, which is an error here, not a silent
+/// "not reported"; a Provider that does not hold a bound weight answers
+/// `None` for it, as before.
+fn held_weight_report(
+    storage: &crate::weight_storage::WeightStorageReport,
+    bindings: &BTreeMap<String, TensorResourceId>,
+    held: impl Fn(&TensorResourceId) -> Option<u64>,
+) -> Result<crate::weight_storage::HeldWeightReport, InferenceApiError> {
+    let mut resources = BTreeMap::new();
+    for (name, _) in storage.iter() {
+        let resource =
+            bindings
+                .get(name)
+                .ok_or_else(|| InferenceApiError::ModelInstanceNotReady {
+                    reason: format!(
+                        "weight '{name}' has no resource binding in the loaded instance"
+                    ),
+                })?;
+        resources.insert(name, resource);
+    }
+    Ok(crate::weight_storage::HeldWeightReport::new(
+        storage,
+        |name| held(resources.get(name)?),
+    ))
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 impl ProductionLoadedModel {
     pub fn load(
@@ -2255,11 +2282,11 @@ impl ProductionLoadedModel {
     ) -> Result<crate::weight_storage::HeldWeightReport, InferenceApiError> {
         let instance = self.runtime.model_instance(&self.instance)?;
         let execution = resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)?;
-        let resources = &instance.definition.resource_bindings.weights;
-        Ok(crate::weight_storage::HeldWeightReport::new(
+        held_weight_report(
             instance.weight_storage(),
-            |name| execution.stored_weight_bytes(resources.get(name)?),
-        ))
+            &instance.definition.resource_bindings.weights,
+            |resource| execution.stored_weight_bytes(resource),
+        )
     }
 
     /// What the decode programs did since this model was loaded.
@@ -2699,9 +2726,7 @@ impl ProductionLoadedModel {
                     graph_length,
                     &self.provider_binding,
                 )
-                .map_err(|error| InferenceApiError::GraphPlanningFailed {
-                    reason: error.to_string(),
-                })?;
+                .map_err(super::prepared_plans::plan_preparation_error)?;
             let generation_request = build_generation_request(
                 GenerationRequestId::new("production-generation")?,
                 Some(session.clone()),

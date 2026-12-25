@@ -567,7 +567,7 @@ impl CachedGraphs {
             .ok_or_else(|| failed("the prepared plan names no Provider".into()))?;
         let plans = self
             .prepared_plans(runtime, instance, prompt_token_count, &provider)
-            .map_err(|error| failed(error.to_string()))?;
+            .map_err(crate::first_native_runtime::prepared_plans::plan_preparation_error)?;
         *plan = if plan.scope.phase == PreparedExecutionPhase::Prefill {
             plans.prefill
         } else {
@@ -1017,8 +1017,12 @@ impl ComponentGraphCache {
         *self.rewrite_stats.lock().unwrap()
     }
 
-    /// How many candidate rewrites the graph gate has rejected.
-    #[cfg(test)]
+    /// How many candidate rewrites the graph gate has rejected. Available in
+    /// production builds, not only in tests: a refused rewrite is otherwise
+    /// only a graph left unoptimized. No production caller reads this
+    /// convenience accessor yet (the production report is `rewrite_stats`,
+    /// exposed publicly as `graph_rewrite_stats`), hence the allow.
+    #[allow(dead_code)]
     pub(crate) fn rejected_rewrites(&self) -> u64 {
         self.rewrite_stats().refused
     }
