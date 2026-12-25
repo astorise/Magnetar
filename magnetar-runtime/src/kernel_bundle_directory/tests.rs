@@ -158,6 +158,21 @@ fn without_a_configured_source_nothing_is_read() {
     assert!(script.requests.lock().unwrap().is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_relative_entry_is_not_a_directory_to_read() {
+    let scratch = Scratch::new("relative");
+    let delivery = delivery("relative");
+    let absolute = scratch.dir("bundles");
+    put(&absolute, &delivery, &delivery);
+    // The same directory, from wherever the tests run.
+    let depth = std::env::current_dir().unwrap().components().count() - 1;
+    let relative = format!("{}{}", "../".repeat(depth), &absolute[1..]);
+    assert_eq!(directory(&relative).descriptors().unwrap().len(), 1);
+    let (runtime, _) = runtime(configured(&delivery, &[&relative]));
+    not_found(&runtime, delivery.identity.manifest_digest());
+}
+
 #[test]
 fn a_file_that_holds_another_bundle_never_reaches_the_provider() {
     let scratch = Scratch::new("renamed");

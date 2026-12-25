@@ -89,9 +89,9 @@ that directory. Other names, subdirectories and symbolic links are ignored. The
 size is that of the file, never the Component's claim. `deliver_kernel` then
 checks the locator and the content as for any source.
 
-Only the operator's configuration names directories. There is no OCI client: an
-OCI registry is not read. An entry that is not an absolute path is opened
-relative to the process's working directory.
+Only the operator's configuration names directories, by absolute paths: any
+other entry is skipped here. There is no OCI client, so an OCI registry is not
+read.
 
 ## Trust versus execution permission
 

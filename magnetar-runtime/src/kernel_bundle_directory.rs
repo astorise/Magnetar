@@ -95,8 +95,8 @@ impl KernelArtifactSource for KernelBundleDirectory {
 }
 
 impl Runtime {
-    /// The first directory of [`crate::RuntimeConfig::kernel_sources`] that
-    /// holds the bundle, and its descriptor, taken from the file. Delivering it
+    /// The first directory of [`crate::RuntimeConfig::kernel_sources`], an
+    /// absolute path, that holds the bundle, and its descriptor, taken from the file. Delivering it
     /// is up to [`Runtime::deliver_kernel`].
     pub fn resolve_kernel_bundle(
         &self,
@@ -106,6 +106,9 @@ impl Runtime {
         self.runtime_config()
             .kernel_sources
             .iter()
+            // A registry prefix, or a path that would depend on where the
+            // process was started, names no directory.
+            .filter(|locator| Path::new(locator).is_absolute())
             .find_map(|locator| {
                 // An entry the delivery would refuse is not opened.
                 authorize_source_locator(KernelArtifactSourceKind::LocalPath, locator, &authority)
