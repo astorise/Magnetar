@@ -4,11 +4,11 @@
 
 [`accelerator-packages-2026-11-23.md`](accelerator-packages-2026-11-23.md) (in French): specialized kernels and accelerator packages, distributed independently of models and Providers, admitted and activated by the Runtime.
 
-Each lot is an OpenSpec change. All are proposed and none is implemented yet.
+Each lot is an OpenSpec change. Lot 0 is done and archived. Lots 1 to 4 are partly implemented, and lot 5 is not started: each change's `tasks.md` says what is done.
 
 | Lot | Change | Scope |
 | --- | --- | --- |
-| 0 | [`define-kernel-artifact-sources`](../../openspec/changes/define-kernel-artifact-sources/proposal.md) | Kernel Artifact Sources with bounded reads, distinct identities, a kernel trust store with Ed25519 signatures, execution permissions separate from trust, the delivery lifecycle |
+| 0 | [`define-kernel-artifact-sources`](../../openspec/changes/archive/2026-12-25-define-kernel-artifact-sources/proposal.md) | Kernel Artifact Sources with bounded reads, distinct identities, a kernel trust store with Ed25519 signatures, execution permissions separate from trust, the delivery lifecycle |
 | 1 | [`prepare-prebuilt-cuda-kernels`](../../openspec/changes/prepare-prebuilt-cuda-kernels/proposal.md) | The Provider preparation capability, the `magnetar:cuda-launch@1` launch descriptor, CUDA preparation of precompiled CUBINs, the first hardware-verified external kernel |
 | 2 | [`serve-kernel-bundles-and-swap-generations`](../../openspec/changes/serve-kernel-bundles-and-swap-generations/proposal.md) | WIT `magnetar:kernel-source@0.1.0` (`kernel-package` world), embedded and OCI-resolved bundles, generation leases, promotion at plan boundaries, drain, rollback, revocation |
 | 3 | [`load-specialized-cpu-kernels`](../../providers/cpu/openspec/changes/load-specialized-cpu-kernels/proposal.md) | The `magnetar:cpu-kernel@1` ABI, ELF checks before loading, feature-matched variants with tested fallback, a measured sandboxed tier |

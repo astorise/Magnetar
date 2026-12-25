@@ -3,6 +3,7 @@
 //! the caller's key. No binary is checked in.
 
 pub mod bench;
+pub mod component;
 
 use std::{error::Error, ffi::CString, fmt};
 
@@ -15,8 +16,7 @@ use magnetar_kernel::kernel_artifact_manifest::{
     KernelManifestArtifact, KernelManifestExtension, KernelManifestV1, KernelSemanticBinding,
 };
 use magnetar_kernel::kernel_artifact_source::{
-    KernelArtifactSource, KernelArtifactSourceKind, KernelBundleIdentity, SourceBundleDescriptor,
-    SourceError, signed_digest_string,
+    KernelBundleIdentity, SourceBundleDescriptor, signed_digest_string,
 };
 
 /// A kernel this fixture can build.
@@ -234,38 +234,6 @@ impl KernelBundle {
             declared_size: self.archive.len() as u64,
             transport_digest: None,
         }
-    }
-}
-
-/// A local source holding one bundle in memory, under `locator`.
-pub struct BundleSource<'a> {
-    pub locator: String,
-    pub bundle: &'a KernelBundle,
-}
-
-impl KernelArtifactSource for BundleSource<'_> {
-    fn kind(&self) -> KernelArtifactSourceKind {
-        KernelArtifactSourceKind::LocalPath
-    }
-
-    fn locator(&self) -> &str {
-        &self.locator
-    }
-
-    fn descriptors(&self) -> Result<Vec<SourceBundleDescriptor>, SourceError> {
-        Ok(vec![self.bundle.descriptor()])
-    }
-
-    fn read_chunk(
-        &self,
-        _manifest_digest: &KernelBlobDigest,
-        offset: u64,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, SourceError> {
-        let bytes = &self.bundle.archive;
-        let start = usize::try_from(offset).map_or(bytes.len(), |o| o.min(bytes.len()));
-        let end = start.saturating_add(max_bytes).min(bytes.len());
-        Ok(bytes[start..end].to_vec())
     }
 }
 

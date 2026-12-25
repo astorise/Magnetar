@@ -623,7 +623,7 @@ impl CachedGraphs {
                 &provider,
                 &plan.pin_set,
             )
-            .map_err(|error| failed(error.to_string()))?;
+            .map_err(crate::first_native_runtime::prepared_plans::plan_preparation_error)?;
         *plan = if plan.scope.phase == PreparedExecutionPhase::Prefill {
             plans.prefill
         } else {

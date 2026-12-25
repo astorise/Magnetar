@@ -2,7 +2,7 @@
 
 Status: lot 0 of the [accelerator packages RFC](../rfcs/accelerator-packages-2026-11-23.md),
 implemented by
-[`define-kernel-artifact-sources`](../../openspec/changes/define-kernel-artifact-sources/proposal.md).
+[`define-kernel-artifact-sources`](../../openspec/changes/archive/2026-12-25-define-kernel-artifact-sources/proposal.md).
 The contracts are in `magnetar-kernel`: `kernel_artifact_source`,
 `kernel_execution_trust` and `kernel_delivery_lifecycle`. The Runtime path that
 delivers a bundle to a Provider is `magnetar-runtime`'s `kernel_delivery`
@@ -74,10 +74,24 @@ bundles, a label over 256 bytes, a manifest digest that is not
 `sha256:<64 lowercase hex>`, or one digest twice. Declared sizes and chunks are
 bounded by the gateway, and the bytes are validated like those of any source.
 
-An `embedded` bundle is read through `read-chunk`. A `resolvable` one is listed
-by `ComponentServedSource::resolvable` and cannot be read: resolution from an
-OCI source is not implemented. No configuration field names a kernel-package
-Component: the embedding deployment loads it.
+An `embedded` bundle is read through `read-chunk`. A `resolvable` one is only
+named (`ComponentServedSource::resolvable`): the Runtime looks its manifest
+digest up in the operator's sources. No configuration field names a
+kernel-package Component: the embedding deployment loads it.
+
+## Bundle directories
+
+`Runtime::resolve_kernel_bundle` takes a manifest digest and returns the first
+entry of `kernel_sources`, in sorted order, that holds the bundle, as a
+`KernelBundleDirectory` (a `LocalPath` source) with a descriptor. The bundle is
+the regular file `<64 lowercase hex of the manifest digest>.tar` directly in
+that directory. Other names, subdirectories and symbolic links are ignored. The
+size is that of the file, never the Component's claim. `deliver_kernel` then
+checks the locator and the content as for any source.
+
+Only the operator's configuration names directories, by absolute paths: any
+other entry is skipped here. There is no OCI client, so an OCI registry is not
+read.
 
 ## Trust versus execution permission
 
@@ -189,10 +203,13 @@ sources with NVRTC and signs them with the caller's key. The Device test
 `external_kernel_serves_a_real_checkpoint` of
 `integration-tests/production-loading` qualifies them against the Reference CPU
 and serves `silu-mul` pinned on Qwen2.5-0.5B (the `external-kernel` group of the
-GPU smoke test). On an RTX 3060 (run 51735359432) both kernels stayed within
-1e-6 of the Reference CPU, and `silu-mul` gave the built-in kernel's tokens at
-the same speed: 4.27 ms a token against 4.24. The other figures are in the
-tasks of `prepare-prebuilt-cuda-kernels`.
+GPU smoke test). The fixture also writes a `kernel-package` Component at run time
+(`component::kernel_package`): the test gets `silu-mul` from one that embeds it,
+and only resolves `rmsnorm`, which the same Component names. On an RTX 3060 (run
+51735359432, CUDA Provider at `6147ba52`) both kernels stayed within 1e-6 of the
+Reference CPU, and `silu-mul` gave the built-in kernel's tokens at the same
+speed: 4.27 ms a token against 4.24. The other figures are in the tasks of
+`prepare-prebuilt-cuda-kernels`.
 `rmsnorm` is not served there: the model binds its weight, and the CUDA
 Provider prepares only the form without one.
 

@@ -523,6 +523,24 @@ jobs:
             echo "::error::integration-tests/production-loading must drive production loading through public APIs only, never Runtime-internal parsing/graph-building/dtype-conversion/resource-id primitives"
             exit 1
           fi
+      # `kernel-artifact-ingestion`, "Delivered Archives Stay In Memory": no
+      # module that delivers a kernel writes a file, and the Runtime never
+      # calls the one function that extracts an archive.
+      - name: Source guard -- a delivered kernel archive is never written to disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          sources=(--include='*.rs' --exclude='*tests.rs' --exclude-dir=tests)
+          writes='fs::(write|create_dir|rename|copy|hard_link|remove)|File::(create|options)|OpenOptions|tempfile::'
+          if grep -rnE "$writes" "${sources[@]}" --exclude=extraction.rs magnetar-kernel/src/ \
+              || grep -rnE "$writes" "${sources[@]}" magnetar-runtime/src/kernel_*; then
+            echo "::error::a kernel delivery module writes a file: delivered archives stay in memory"
+            exit 1
+          fi
+          if grep -rn "extract_kernel_exchange_archive" "${sources[@]}" magnetar-runtime/src/ magnetar-engine/src/; then
+            echo "::error::the Runtime must validate a delivered archive in memory, never extract it"
+            exit 1
+          fi
       # `externalize-runtime-extension-modules`'s "Model Components,
       # Providers, and Formats Are Externalized" requirement: the Core
       # (magnetar-runtime) SHALL have zero compile-time dependency on any
