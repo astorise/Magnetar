@@ -1058,3 +1058,127 @@ fn sealed_loading_memory_manager_rejection_maps_to_loading_error() {
 
     assert_eq!(error.code, ModelLoadingErrorCode::MemoryAllocationFailed);
 }
+
+/// Every quantized storage dtype `tensor_from_raw_bytes` dequantizes.
+const QUANTIZED_DTYPES: [ModelDType; 17] = [
+    ModelDType::Q8,
+    ModelDType::Q4,
+    ModelDType::Q4Zp,
+    ModelDType::Q4K,
+    ModelDType::Q5K,
+    ModelDType::Q6K,
+    ModelDType::Q2K,
+    ModelDType::Q3K,
+    ModelDType::Iq4Nl,
+    ModelDType::Iq4Xs,
+    ModelDType::Iq2Xxs,
+    ModelDType::Iq2Xs,
+    ModelDType::Iq2S,
+    ModelDType::Iq3Xxs,
+    ModelDType::Iq3S,
+    ModelDType::Iq1M,
+    ModelDType::Q2,
+];
+
+/// The places a block of `format` keeps its scale: each `f16` scale offset, or for `Iq1M`, the
+/// start of its four scale words (its assembled scale has no plain offset).
+fn scale_sites(format: crate::packed_weight::PackedWeightFormat) -> Vec<usize> {
+    if format == crate::packed_weight::PackedWeightFormat::Iq1M {
+        vec![48]
+    } else {
+        format.f16_scale_offsets().to_vec()
+    }
+}
+
+/// Writes `bits` as the scale of `block` at `site` (from [`scale_sites`]).
+fn set_scale(
+    format: crate::packed_weight::PackedWeightFormat,
+    block: &mut [u8],
+    site: usize,
+    bits: u16,
+) {
+    if format == crate::packed_weight::PackedWeightFormat::Iq1M {
+        for k in 0..4 {
+            let word = ((bits >> (4 * k)) & 0xf) << 12;
+            block[48 + 2 * k..50 + 2 * k].copy_from_slice(&word.to_le_bytes());
+        }
+    } else {
+        block[site..site + 2].copy_from_slice(&bits.to_le_bytes());
+    }
+}
+
+/// Two blocks of `dtype` with scale 1.0 at every scale site, then each `(block, site, bits)` of
+/// `sites` overwritten with `bits`.
+fn two_blocks(dtype: ModelDType, sites: &[(usize, usize, u16)]) -> Vec<u8> {
+    let format = block_format(dtype).expect("a quantized dtype");
+    let block_bytes = format.block_bytes() as usize;
+    let mut bytes = vec![0_u8; 2 * block_bytes];
+    for block in 0..2 {
+        for site in scale_sites(format) {
+            set_scale(
+                format,
+                &mut bytes[block * block_bytes..(block + 1) * block_bytes],
+                site,
+                0x3c00,
+            );
+        }
+    }
+    for &(block, site, bits) in sites {
+        set_scale(
+            format,
+            &mut bytes[block * block_bytes..(block + 1) * block_bytes],
+            site,
+            bits,
+        );
+    }
+    bytes
+}
+
+fn quantized_tensor(dtype: ModelDType) -> ModelTensorMetadata {
+    let elements = block_format(dtype)
+        .expect("a quantized dtype")
+        .block_elements();
+    ModelTensorMetadata {
+        name: "w".to_string(),
+        shape: vec![2 * elements],
+        storage_dtype: dtype,
+        layout: None,
+        shard: None,
+        offset_bytes: Some(0),
+        size_bytes: None,
+        quantization: None,
+        expected_compute_dtype: None,
+        digest: None,
+    }
+}
+
+/// A quantized tensor whose first or second block holds a NaN or infinite scale at any scale site
+/// of its format (for `Iq1M`, its assembled scale) is refused at materialization, naming that
+/// block; with finite scales it loads, for every quantized dtype.
+#[test]
+fn tensor_from_raw_bytes_refuses_a_non_finite_scale_naming_its_block() {
+    use crate::packed_weight::PackedWeightFormat;
+    for dtype in QUANTIZED_DTYPES {
+        let format: PackedWeightFormat = block_format(dtype).expect("a quantized dtype");
+        let tensor = quantized_tensor(dtype);
+        let finite = two_blocks(dtype, &[]);
+        let loaded = tensor_from_raw_bytes(&tensor, &finite)
+            .unwrap_or_else(|error| panic!("{}: finite scales load: {error}", format.as_str()));
+        assert_eq!(loaded.data.len() as u64, 2 * format.block_elements());
+
+        for block in 0..2 {
+            for site in scale_sites(format) {
+                for bits in [0x7e00_u16, 0x7c00] {
+                    let bytes = two_blocks(dtype, &[(block, site, bits)]);
+                    let error = tensor_from_raw_bytes(&tensor, &bytes).expect_err(&format!(
+                        "{} block {block} site {site} bits {bits:#06x}",
+                        format.as_str()
+                    ));
+                    assert_eq!(error.code, ModelLoadingErrorCode::MaterializationFailed);
+                    let named = format!("block {block} of a {} weight", format.as_str());
+                    assert!(error.message.contains(&named), "{}", error.message);
+                }
+            }
+        }
+    }
+}
