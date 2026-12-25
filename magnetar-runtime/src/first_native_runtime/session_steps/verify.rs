@@ -2,25 +2,145 @@
 
 use super::*;
 
+/// Whether two extend graphs have identical position-independent semantics.
+/// Graph identity deliberately differs: begin-graph records the requested
+/// bounds in it, while execution receives the absolute position separately.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(in crate::first_native_runtime) fn extend_graph_nodes_and_edges_match(
+    graph: &ExecutionGraph,
+    adjacent: &ExecutionGraph,
+) -> bool {
+    graph.nodes == adjacent.nodes && graph.edges == adjacent.edges
+}
+
+/// Execution must return the committed layer set and exactly the rows this
+/// pass appended in every layer. Never overwrite a divergent count or drop a
+/// layer: later attention would otherwise trust a valid prefix the Provider
+/// did not actually write.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(in crate::first_native_runtime) fn validate_extended_kv_rows(
+    committed_layers: &LayerKvMap,
+    layer_kv: &LayerKvMap,
+    start: u64,
+    length: u64,
+) -> Result<(), InferenceApiError> {
+    let expected =
+        start
+            .checked_add(length)
+            .ok_or_else(|| InferenceApiError::GraphPlanningFailed {
+                reason: "the verification KV row count overflows".into(),
+            })?;
+    if layer_kv.is_empty() {
+        return Err(InferenceApiError::GraphPlanningFailed {
+            reason: "verification pass produced no in-place KV rows".into(),
+        });
+    }
+    if layer_kv.len() != committed_layers.len()
+        || layer_kv
+            .keys()
+            .any(|key| !committed_layers.contains_key(key))
+    {
+        return Err(InferenceApiError::GraphPlanningFailed {
+            reason: "verification pass changed the committed set of KV layers".into(),
+        });
+    }
+    if let Some(layer) = layer_kv.values().find(|layer| layer.rows != Some(expected)) {
+        return Err(InferenceApiError::GraphPlanningFailed {
+            reason: format!(
+                "verification pass at row {start} produced {:?} in-place KV rows in a layer, expected {expected}",
+                layer.rows
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 impl ProductionLoadedModel {
-    /// The prefill graphs at `length` with every row's logits, for a
-    /// verification pass; cached apart from the prompt graphs.
+    /// Old Components refuse verification before any KV-state access, so the
+    /// caller receives the capability error rather than an unrelated KV error.
+    fn require_extend_graph_support(&self) -> Result<(), InferenceApiError> {
+        if self.graph_cache.supports_extend_graph() {
+            Ok(())
+        } else {
+            Err(InferenceApiError::Unsupported {
+                reason: "speculation is Unsupported for this Model Instance: its Component lacks build-extend-graph".into(),
+            })
+        }
+    }
+
+    /// The Component's extend graph for `length`, with every row's logits.
+    /// A miss builds at `cached_token_count` and qualifies length-only reuse
+    /// against an adjacent position. Old Components are Unsupported; an
+    /// invocation or validation failure is never a silent fallback.
     pub(super) fn verify_graphs(
         &mut self,
+        cached_token_count: u64,
         length: u64,
-    ) -> Result<Arc<CachedGraphs>, InferenceApiError> {
-        if let Some(graphs) = self.graph_cache.get_all_rows(length) {
+    ) -> Result<Arc<CachedExtendGraph>, InferenceApiError> {
+        self.require_extend_graph_support()?;
+        if let Some(graphs) = self.graph_cache.get_extend(length) {
             return Ok(graphs);
         }
-        let graphs = self.component_prefill_graphs(length)?;
-        let graphs = Arc::new(
-            self.graph_cache
-                .prepare_all_rows(&self.runtime, graphs, length),
-        );
-        self.graph_cache
-            .insert_all_rows(length, Arc::clone(&graphs));
+        let graph = self.component_extend_graph(cached_token_count, length)?;
+        // The cache is shared by every absolute position. Qualify that reuse
+        // once per length and Component: adjacent positions must produce the
+        // same operator nodes and tensor/KV edges (graph identity excepted).
+        // A Component that bakes position into graph semantics fails closed
+        // instead of silently generating wrong tokens at a later start.
+        let adjacent_position = if cached_token_count > 0 {
+            cached_token_count - 1
+        } else {
+            1
+        };
+        let adjacent = self.component_extend_graph(adjacent_position, length)?;
+        if !extend_graph_nodes_and_edges_match(&graph, &adjacent) {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: format!(
+                    "the Component's extend graph changes nodes or edges between cached positions {adjacent_position} and {cached_token_count} at length {length}; length-only reuse is unsafe"
+                ),
+            });
+        }
+        let graphs = Arc::new(self.graph_cache.prepare_extend(&self.runtime, graph));
+        self.graph_cache.insert_extend(length, Arc::clone(&graphs));
         Ok(graphs)
+    }
+
+    /// Builds the extend graph through the same registered Component (or the
+    /// digest-locked singleton) that produced this instance's other graphs.
+    fn component_extend_graph(
+        &mut self,
+        cached_token_count: u64,
+        length: u64,
+    ) -> Result<ExecutionGraph, InferenceApiError> {
+        let result = match &self.component_digest {
+            Some(digest) => {
+                let architecture =
+                    architecture_config_from_first_native_model_config(&self.fixture.config);
+                let weight_shapes =
+                    weight_shapes_for_artifact(&architecture, &self.fixture.manifest.tensors);
+                build_first_native_extend_graph_from_named_component(
+                    digest,
+                    &FirstNativeExtendGraphRequest {
+                        architecture: &architecture,
+                        weight_shapes: &weight_shapes,
+                        identity: &self.fixture.identity,
+                        cached_token_count,
+                        sequence_length: length,
+                        max_positions: self.fixture.config.architecture.context_length,
+                    },
+                )
+            }
+            None => build_first_native_extend_graph_for_config(
+                &self.fixture.config,
+                &self.fixture.identity,
+                cached_token_count,
+                length,
+            ),
+        };
+        result.map_err(|error| InferenceApiError::GraphPlanningFailed {
+            reason: error.to_string(),
+        })
     }
 }
 
@@ -39,6 +159,7 @@ impl ProductionLoadedModel {
         drafts: &[TokenId],
     ) -> Result<Vec<Vec<f32>>, InferenceApiError> {
         require_phase(session, &[FirstNativeStepPhase::Committed], "verify")?;
+        self.require_extend_graph_support()?;
         let pending =
             *session
                 .committed
@@ -76,6 +197,7 @@ impl ProductionLoadedModel {
         committed: FirstNativeExecutionKvState,
         tokens: &[TokenId],
     ) -> Result<(FirstNativeExecutionKvState, Vec<Vec<f32>>, bool), InferenceApiError> {
+        self.require_extend_graph_support()?;
         let length = tokens.len() as u64;
         let start = session.committed_rows();
         if committed.compatibility.quantization_mode.is_some() {
@@ -83,28 +205,37 @@ impl ProductionLoadedModel {
                 reason: "verification over non-f32 KV stores is not implemented".into(),
             });
         }
+        if committed.layer_kv.is_empty()
+            || committed
+                .layer_kv
+                .values()
+                .any(|layer| layer.rows != Some(start))
+        {
+            return Err(InferenceApiError::KvCacheUnavailable {
+                reason: format!(
+                    "verification at row {start} does not match the committed in-place KV rows"
+                ),
+            });
+        }
         // The committed rows bound what the pass may write: admission is
         // checked once for the most it can commit, its drafted rows.
         self.runtime
             .kv_cache_can_append(&committed.cache, length as u32)?;
         let capacity = committed_store_capacity(&self.runtime, &committed)?;
-        let graphs = self.verify_graphs(length)?;
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            session.verify_plans.entry(length)
-        {
-            let plan = graphs
-                .prepared_plans(
-                    &self.runtime,
-                    &self.instance,
-                    length,
-                    &self.provider_binding,
-                )
-                .map_err(|error| InferenceApiError::GraphPlanningFailed {
-                    reason: error.to_string(),
-                })?
-                .prefill;
-            entry.insert(plan);
-        }
+        let graphs = self.verify_graphs(start, length)?;
+        // The model cache revalidates this plan's bindings and live guards on
+        // every pass. The absolute position is supplied at execution below,
+        // so equal-length passes share both graph and prepared plan safely.
+        let mut plan = graphs
+            .prepared_plan(
+                &self.runtime,
+                &self.instance,
+                length,
+                &self.provider_binding,
+            )
+            .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                reason: error.to_string(),
+            })?;
         let inputs = BTreeMap::from([(
             TensorEdgeId::new("input.token_ids"),
             HostTensor::new([length], pad_prompt_ids(tokens, length as usize))
@@ -116,39 +247,25 @@ impl ProductionLoadedModel {
             pool_set: None,
             precisions: KvPrecisions::default(),
         };
-        let plan = session
-            .verify_plans
-            .get_mut(&length)
-            .expect("the plan for this pass length was prepared above");
         let mut events = Vec::new();
-        let (_dispatch, mut bindings, mut layer_kv, provider) =
-            execute_first_native_graph_namespaced(
-                &mut self.runtime,
-                &self.fixture,
-                &self.instance,
-                &committed.cache,
-                &graphs.prefill,
-                plan,
-                inputs,
-                history.as_ref(),
-                Some(start),
-                &mut events,
-                MaterializedEdges::Only(&["logits"]),
-                Some(&graphs.prefill_memo),
-                Some(kv_stores),
-                None,
-                true,
-            )?;
-        for layer in layer_kv.values_mut() {
-            if layer.rows.is_some() {
-                layer.rows = Some(start + length);
-            }
-        }
-        if layer_kv.is_empty() || layer_kv.values().any(|layer| layer.rows.is_none()) {
-            return Err(InferenceApiError::GraphPlanningFailed {
-                reason: "verification pass produced no in-place KV rows".into(),
-            });
-        }
+        let (_dispatch, mut bindings, layer_kv, provider) = execute_first_native_graph_namespaced(
+            &mut self.runtime,
+            &self.fixture,
+            &self.instance,
+            &committed.cache,
+            &graphs.graph,
+            &mut plan,
+            inputs,
+            history.as_ref(),
+            Some(start),
+            &mut events,
+            MaterializedEdges::Only(&["logits"]),
+            Some(&graphs.memo),
+            Some(kv_stores),
+            None,
+            true,
+        )?;
+        validate_extended_kv_rows(&committed.layer_kv, &layer_kv, start, length)?;
         let vocab = self.fixture.config.architecture.vocabulary_size as usize;
         let logits_tensor = bindings
             .remove(&TensorEdgeId::new("logits"))
@@ -183,6 +300,7 @@ impl ProductionLoadedModel {
         session: &mut FirstNativeStepSession,
         tokens: &[TokenId],
     ) -> Result<(), InferenceApiError> {
+        self.require_extend_graph_support()?;
         let committed = self
             .execution_engine
             .decode_kv_state(&mut self.runtime, &session.request)?;

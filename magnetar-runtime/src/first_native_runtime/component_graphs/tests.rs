@@ -999,6 +999,10 @@ fn build_first_native_graphs_from_named_component_serves_a_real_second_architect
     .expect("the real Llama Component must register")
     .digest;
     assert_eq!(registered, llama_digest);
+    assert!(
+        registered_component_exports_extend_graph(&llama_digest).unwrap(),
+        "the prepared real Llama 1.21.0 executable exports build-extend-graph"
+    );
 
     // e2e_fixture()'s own config has `attention_bias: false` (`FirstNativeModelConfig::
     // new`'s default) -- the same value a real, bias-free Llama checkpoint
@@ -1094,6 +1098,44 @@ fn build_first_native_graphs_from_named_component_fails_closed_for_an_unregister
     }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn extend_export_detection_uses_root_executable_exports_not_import_versions() {
+    let mut contract = ComponentContract::default();
+    contract.imports.insert(ComponentImportRequirement::new(
+        WitInterface::new("magnetar:model-component-graph/graph-builder", "1.21.0"),
+        ComponentInterfaceShape::Interface,
+    ));
+    assert!(
+        !contract_exports_root_function(&contract, "build-extend-graph"),
+        "a 1.21 import alone proves nothing about exports"
+    );
+    contract.exports.insert(ComponentExportDescription::new(
+        WitInterface::new("build-extend-graph", "1.21.0"),
+        ComponentInterfaceShape::Function,
+    ));
+    assert!(
+        !contract_exports_root_function(&contract, "build-extend-graph"),
+        "a versioned interface function is not a root world export"
+    );
+    contract.exports.insert(ComponentExportDescription::new(
+        WitInterface::new("build-extend-graph", ""),
+        ComponentInterfaceShape::Interface,
+    ));
+    assert!(
+        !contract_exports_root_function(&contract, "build-extend-graph"),
+        "an interface with the same name is not the required function"
+    );
+    contract.exports.insert(ComponentExportDescription::new(
+        WitInterface::new("build-extend-graph", ""),
+        ComponentInterfaceShape::Function,
+    ));
+    assert!(contract_exports_root_function(
+        &contract,
+        "build-extend-graph"
+    ));
+}
+
 /// Contract 1.20.0/1.21.0 generic-authorization and linking evidence
 /// (`verify-speculative-and-mtp-generation`): the generic registry links both
 /// real Qwen binaries under Wasmtime and builds equivalent prefill/decode
@@ -1107,10 +1149,10 @@ fn build_first_native_graphs_from_named_component_fails_closed_for_an_unregister
 /// equal-length 1.21.0 -> 1.22.0 byte replacement retains a synthetic
 /// unauthorized-version case. Registration validates digest, manifest/
 /// executable contract and trust, but the first instantiate/link must fail
-/// closed for 1.22.0. This proves import authorization and existing graph
-/// behavior ONLY: although the real 1.21.0 binary exports
-/// `build-extend-graph`, the Runtime does not invoke or consume that export
-/// yet, and this test claims no multi-row attention or GPU evidence.
+/// closed for 1.22.0. This proves import authorization, existing graph
+/// behavior, executable-export detection and extend-graph construction. It
+/// claims no multi-row attention execution or GPU evidence; those are covered
+/// separately on the production verify path and the CUDA runner.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[test]
 fn generic_registry_links_real_1_20_and_1_21_components_and_rejects_1_22() {
@@ -1199,6 +1241,15 @@ fn generic_registry_links_real_1_20_and_1_21_components_and_rejects_1_22() {
         registered_component_targets_history_prefill_contract(&legacy_digest).unwrap(),
         "1.20.0 imports satisfy the 1.19.0 history-prefill gate"
     );
+    assert!(
+        registered_component_exports_extend_graph(&digest).unwrap(),
+        "the prepared 1.21.0 executable exports build-extend-graph"
+    );
+    assert!(
+        !registered_component_exports_extend_graph(&legacy_digest).unwrap(),
+        "the prepared 1.20.0 executable has no extend export"
+    );
+    assert!(qwen_real_component_exports_extend_graph().unwrap());
 
     // Real Wasmtime linking for both actual binaries. Node counts alone are
     // insufficient: compare the operator-sequence hashes as well.
@@ -1244,9 +1295,84 @@ fn generic_registry_links_real_1_20_and_1_21_components_and_rejects_1_22() {
         "the additive 1.21.0 contract must preserve the real 1.20.0 graphs"
     );
 
+    // The new export is really invoked with (cached, length), not merely
+    // detected. At length one it is the very same Decode graph as the old
+    // export. Qwen records the requested position in begin-graph's identity
+    // and bounds; its nodes and edges are position-independent because
+    // execution receives the advancing absolute-position override. The
+    // production all-rejected test executes one cached graph at several
+    // positions and checks token identity against target-only generation.
+    let weight_shapes = weight_shapes_for_architecture_config(&config);
+    let extend = |component: &ComponentDigest, cached_token_count, sequence_length| {
+        build_first_native_extend_graph_from_named_component(
+            component,
+            &FirstNativeExtendGraphRequest {
+                architecture: &config,
+                weight_shapes: &weight_shapes,
+                identity: &fixture.identity,
+                cached_token_count,
+                sequence_length,
+                max_positions: fixture.config.architecture.context_length,
+            },
+        )
+    };
+    let (decode_at_two, _, _) =
+        build_first_native_graphs_from_named_component(&digest, &config, &fixture.identity, 2)
+            .unwrap();
+    let extend_at_two = extend(&digest, 2, 1).expect("the real extend export runs");
+    assert_eq!(
+        semantic_graph_fingerprint(&extend_at_two),
+        semantic_graph_fingerprint(&decode_at_two.decode),
+        "build-extend-graph(c, 1) must equal build-decode-graph(c)"
+    );
+    let multi_at_two = extend(&digest, 2, 3).expect("three rows at position two");
+    let multi_at_four = extend(&digest, 4, 3).expect("three rows at position four");
+    assert!(
+        multi_at_two.id.to_string().ends_with("-3-2"),
+        "the graph identity records length 3 at cached position 2"
+    );
+    assert!(
+        multi_at_four.id.to_string().ends_with("-3-4"),
+        "the graph identity records length 3 at cached position 4"
+    );
+    assert!(
+        crate::first_native_runtime::session_steps::extend_graph_nodes_and_edges_match(
+            &multi_at_two,
+            &multi_at_four
+        ),
+        "the requested position changes neither Qwen's nodes nor its tensor/KV edges"
+    );
+    let mut position_baked = multi_at_four.clone();
+    position_baked
+        .nodes
+        .values_mut()
+        .next()
+        .expect("the real graph has nodes")
+        .attributes
+        .insert(
+            "position_offset".into(),
+            OperatorAttributeValue::Integer(99),
+        );
+    assert!(
+        !crate::first_native_runtime::session_steps::extend_graph_nodes_and_edges_match(
+            &multi_at_two,
+            &position_baked
+        ),
+        "a position-baked node fails the length-only reuse qualification"
+    );
+    assert_ne!(
+        multi_at_two.identity_key(),
+        multi_at_four.identity_key(),
+        "begin-graph still validates each requested position on a build"
+    );
+    assert!(
+        extend(&legacy_digest, 2, 3).is_err(),
+        "an old Component fails closed instead of substituting another graph recipe"
+    );
+
     // The fresh digest makes this count independent of every other test. The
     // types-only 1.21.0 interface is authorized and the real export serves a
-    // valid ranking exactly once; this still says nothing about extend-graph.
+    // valid ranking exactly once, independently of the extend-graph checks.
     let outcome =
         request_expert_ranking_from_named_component(&digest, &expert_shaped_config(48, 512))
             .expect("the expert-priors request succeeds for the fresh 1.21.0 Component");
