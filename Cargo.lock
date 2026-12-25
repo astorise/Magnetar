@@ -767,6 +767,7 @@ dependencies = [
 name = "magnetar-runtime"
 version = "1.0.0"
 dependencies = [
+ "ed25519-dalek",
  "magnetar-core",
  "magnetar-engine",
  "magnetar-graph",
@@ -777,6 +778,7 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sha2 0.11.3",
+ "tar",
 ]
 
 [[package]]

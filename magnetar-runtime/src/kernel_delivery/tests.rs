@@ -1,0 +1,819 @@
+//! Delivery tests. The Provider is scripted: it prepares nothing real and
+//! says what each test tells it to, so these tests decide nothing about CUDA.
+
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{Receiver, Sender},
+};
+use std::time::Duration;
+
+use ed25519_dalek::{Signer, SigningKey};
+use magnetar_core::artifact_signature::{PublisherIdentity, SignatureRecord, key_id_for};
+
+use super::*;
+use crate::device::Device;
+use crate::kernel_artifact::KernelArtifactBinding;
+use crate::kernel_artifact_manifest::{
+    KernelArtifactFormat, KernelBlobDescriptor, KernelBlobRole, KernelManifestExtension,
+    KernelManifestV1, KernelSemanticBinding,
+};
+use crate::kernel_execution_trust::KernelExecutionPermission;
+use crate::kernel_preparation::{
+    KernelPreparationCapability, PreparedKernelHandle, ProviderKernelPreparationApi,
+};
+use crate::kernel_qualification::{
+    CorrectnessOracleIdentity, KernelQualificationRequirement, QualificationIdentity,
+    QualificationProfile, QualificationRecord,
+};
+use crate::provider::{ProviderError, ProviderExecutionApi, ProviderMetadata, ProviderRegistry};
+use crate::provider_status::{ProviderHealth, ProviderStatusSnapshot};
+use crate::reference_cpu::{
+    REFERENCE_CPU_DEVICE_ID, REFERENCE_CPU_PROVIDER_NAME, ReferenceCpuProvider,
+    reference_cpu_kernel_advertisements,
+};
+use crate::runtime::RuntimeConfig;
+
+pub(crate) const ARCHITECTURE: &str = "sm_90";
+const PUBLISHER: &str = "kernel-publisher";
+const SUITE: &str = "suite-1";
+
+type Mutation = Box<dyn Fn(&mut KernelAdvertisement) + Send>;
+
+/// What the scripted Provider does, and what it saw.
+#[derive(Default)]
+pub(crate) struct Script {
+    ids: Mutex<PreparedKernelIdAllocator>,
+    mutation: Mutex<Option<Mutation>>,
+    /// Signals that preparation started, then waits to be let through.
+    pub(crate) gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    pub(crate) failure: Mutex<Option<KernelPreparationError>>,
+    pub(crate) handle: Mutex<Option<PreparedKernelId>>,
+    pub(crate) requests: Mutex<Vec<KernelPreparationRequest>>,
+    pub(crate) released: Mutex<Vec<PreparedKernelId>>,
+}
+
+/// Reference CPU that also says it prepares `nvidia:cubin` kernels.
+pub(crate) struct ScriptedProvider {
+    inner: ReferenceCpuProvider,
+    pub(crate) script: Arc<Script>,
+}
+
+impl ScriptedProvider {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: ReferenceCpuProvider::new(),
+            script: Arc::default(),
+        }
+    }
+
+    /// Makes a prepared kernel executable, which only a pin should reach.
+    pub(crate) fn run_prepared_as_matmul(&self) {
+        self.inner
+            .executor()
+            .prepared_as_matmul
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The same Provider again, for a caller that handed this one away.
+    pub(crate) fn sharing(&self) -> Self {
+        Self {
+            inner: ReferenceCpuProvider::new(),
+            script: self.script.clone(),
+        }
+    }
+}
+
+impl Provider for ScriptedProvider {
+    fn metadata(&self) -> ProviderMetadata {
+        self.inner.metadata()
+    }
+    fn register(&self, registry: &mut ProviderRegistry) -> Result<(), ProviderError> {
+        self.inner.register(registry)
+    }
+    fn health(&self) -> ProviderHealth {
+        self.inner.health()
+    }
+    fn status_snapshot(&self) -> ProviderStatusSnapshot {
+        self.inner.status_snapshot()
+    }
+    fn devices(&self) -> Vec<Arc<dyn Device>> {
+        self.inner.devices()
+    }
+    fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
+        self.inner.kernel_advertisements()
+    }
+    fn initialize(&self) -> Result<(), ProviderError> {
+        self.inner.initialize()
+    }
+    fn shutdown(&self) -> Result<(), ProviderError> {
+        self.inner.shutdown()
+    }
+    fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
+        self.inner.execution_api()
+    }
+    fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
+        Some(self)
+    }
+}
+
+pub(crate) fn matmul() -> KernelAdvertisement {
+    reference_cpu_kernel_advertisements()
+        .into_iter()
+        .find(|advertisement| advertisement.id.operator.name() == "matmul")
+        .expect("Reference CPU implements matmul")
+}
+
+pub(crate) fn device() -> DeviceBinding {
+    DeviceBinding::new(crate::device::DeviceId::new(REFERENCE_CPU_DEVICE_ID))
+}
+
+impl ProviderKernelPreparationApi for ScriptedProvider {
+    fn capability(&self) -> KernelPreparationCapability {
+        KernelPreparationCapability {
+            targets: vec![KernelPreparationTarget {
+                device: device(),
+                format: KernelArtifactFormat::new("nvidia", "cubin"),
+                architecture: ARCHITECTURE.to_owned(),
+                limits: CudaLaunchLimits::default(),
+            }],
+        }
+    }
+
+    fn prepare(
+        &self,
+        request: KernelPreparationRequest,
+    ) -> Result<PreparedKernelHandle, KernelPreparationError> {
+        if let Some((started, release)) = self.script.gate.lock().unwrap().take() {
+            started.send(()).expect("the test waits for preparation");
+            release
+                .recv_timeout(Duration::from_secs(120))
+                .expect("the test lets preparation finish");
+        }
+        if let Some(failure) = self.script.failure.lock().unwrap().clone() {
+            return Err(failure);
+        }
+        let blob = signed_digest_string(&request.blob);
+        let mut advertisement = matmul();
+        advertisement.id.name = format!("test.prepared/{blob}");
+        advertisement.id.build_fingerprint = Some(blob.clone());
+        advertisement.id.conformance_profile = None;
+        advertisement.fusion = None;
+        advertisement.devices = BTreeSet::from([request.device.clone()]);
+        advertisement.artifact = Some(KernelArtifactBinding {
+            compiled_artifact: CompiledKernelArtifactId::from_digest(blob),
+            source_artifact: None,
+            build_fingerprint: Some(request.bundle.key()),
+        });
+        if let Some(mutation) = &*self.script.mutation.lock().unwrap() {
+            mutation(&mut advertisement);
+        }
+        self.script.requests.lock().unwrap().push(request);
+        let id = self
+            .script
+            .handle
+            .lock()
+            .unwrap()
+            .unwrap_or_else(|| self.script.ids.lock().unwrap().allocate());
+        Ok(PreparedKernelHandle { id, advertisement })
+    }
+
+    fn release(&self, id: &PreparedKernelId) -> Result<(), KernelPreparationError> {
+        self.script.released.lock().unwrap().push(*id);
+        Ok(())
+    }
+}
+
+struct MemorySource {
+    bytes: Vec<u8>,
+    digest: KernelBlobDigest,
+}
+
+impl KernelArtifactSource for MemorySource {
+    fn kind(&self) -> KernelArtifactSourceKind {
+        KernelArtifactSourceKind::LocalPath
+    }
+    fn locator(&self) -> &str {
+        "/kernels/test.tar"
+    }
+    fn descriptors(&self) -> Result<Vec<SourceBundleDescriptor>, SourceError> {
+        Ok(Vec::new())
+    }
+    fn read_chunk(
+        &self,
+        _manifest_digest: &KernelBlobDigest,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, SourceError> {
+        let start = (offset as usize).min(self.bytes.len());
+        let end = start.saturating_add(max_bytes).min(self.bytes.len());
+        Ok(self.bytes[start..end].to_vec())
+    }
+}
+
+/// One signed, qualified matmul bundle. A test spoils the part it is about.
+pub(crate) struct Delivery {
+    source: MemorySource,
+    descriptor: SourceBundleDescriptor,
+    pub(crate) trust: KernelTrustStore,
+    pub(crate) signature: Option<SignatureRecord>,
+    pub(crate) evidence: Vec<KernelQualificationEvidence>,
+    pub(crate) operator: OperatorId,
+    pub(crate) identity: KernelBundleIdentity,
+    pub(crate) provider: ProviderBinding,
+    pub(crate) device: DeviceBinding,
+}
+
+fn signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[7; 32])
+}
+
+fn archive(manifest: &[u8], blob: &KernelBlobDigest, bytes: &[u8]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let blob_path = format!("blobs/sha256/{}", blob.value);
+    for (path, data) in [("kernel.manifest.json", manifest), (&blob_path, bytes)] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, data)
+            .expect("archive entry");
+    }
+    builder.into_inner().expect("archive")
+}
+
+pub(crate) fn delivery(seed: &str) -> Delivery {
+    delivery_with(seed, |_| {})
+}
+
+pub(crate) fn delivery_with(seed: &str, spoil: impl FnOnce(&mut KernelManifestV1)) -> Delivery {
+    let operator = matmul().id.operator;
+    let bytes = format!("cubin {seed}").into_bytes();
+    let blob = KernelBlobDigest::of_bytes(&bytes);
+    let mut artifact = KernelManifestArtifact::new(KernelBlobDescriptor::new(
+        KernelBlobRole::new(KernelBlobRole::COMPILED_KERNEL),
+        KernelArtifactFormat::new("nvidia", "cubin"),
+        blob.clone(),
+        bytes.len() as u64,
+    ));
+    artifact.semantic_binding = Some(KernelSemanticBinding::single(operator.clone()));
+    artifact.specialization.dtype = Some("f32".into());
+    artifact.specialization.layout = Some("contiguous".into());
+    artifact.specialization.exact_dimensions =
+        ["m", "k", "n"].map(|name| (name.to_owned(), 4)).into();
+    artifact.target.architecture = Some(ARCHITECTURE.into());
+    let mut manifest = KernelManifestV1 {
+        artifacts: vec![artifact],
+        extensions: vec![KernelManifestExtension {
+            namespace: CUDA_LAUNCH_NAMESPACE.into(),
+            required: true,
+            data: serde_json::json!({
+                "entry": "kernel_main",
+                "parameters": [{"input": 0}, {"input": 1}, {"output": 0}],
+                "block": [1, 1, 1],
+                "grid": 1,
+                "dynamic_shared_bytes": 0,
+            }),
+        }],
+        ..KernelManifestV1::new()
+    };
+    spoil(&mut manifest);
+    let digest = manifest.digest();
+    let identity = KernelBundleIdentity::from_manifest(&manifest);
+    let key = signing_key();
+    let signed = signed_digest_string(&digest);
+    let signature = SignatureRecord::new(
+        key_id_for(&key.verifying_key().to_bytes()),
+        key.sign(signed.as_bytes()).to_bytes(),
+        signed,
+    );
+    let source = MemorySource {
+        bytes: archive(&manifest.canonical_bytes(), &blob, &bytes),
+        digest: digest.clone(),
+    };
+    Delivery {
+        descriptor: SourceBundleDescriptor {
+            manifest_digest: source.digest.clone(),
+            declared_size: source.bytes.len() as u64,
+            transport_digest: None,
+        },
+        source,
+        trust: KernelTrustStore::default().trust_publisher_key(
+            key.verifying_key().to_bytes(),
+            PublisherIdentity::new(PUBLISHER),
+        ),
+        signature: Some(signature),
+        evidence: vec![evidence(&identity, &blob, &operator, |_| {})],
+        operator,
+        identity,
+        provider: ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+        device: device(),
+    }
+}
+
+fn evidence(
+    bundle: &KernelBundleIdentity,
+    blob: &KernelBlobDigest,
+    operator: &OperatorId,
+    spoil: impl FnOnce(&mut QualificationIdentity),
+) -> KernelQualificationEvidence {
+    let mut identity = QualificationIdentity::new(
+        CompiledKernelArtifactId::from_digest(signed_digest_string(blob)),
+        operator.version(),
+        SUITE,
+        ARCHITECTURE,
+        ReferenceCpuProvider::new().metadata().version,
+    );
+    identity.dtype.insert(ComputeDType::Float32);
+    identity.layout.insert(TensorLayoutKind::Contiguous);
+    spoil(&mut identity);
+    let mut record = QualificationRecord::new(
+        identity,
+        QualificationProfile::baseline_correctness(),
+        CorrectnessOracleIdentity {
+            provider: ProviderBinding::new("oracle"),
+            version: "1".into(),
+        },
+    );
+    record.start_qualifying().expect("starts");
+    record.mark_qualified(None).expect("qualifies");
+    KernelQualificationEvidence {
+        bundle: bundle.clone(),
+        operator: operator.clone(),
+        record,
+    }
+}
+
+/// A deployment that allows exactly what `delivery` offers.
+pub(crate) fn config() -> RuntimeConfig {
+    let mut config = RuntimeConfig {
+        kernel_sources: BTreeSet::from(["/kernels/".to_owned()]),
+        kernel_qualification: Some(KernelQualificationRequirement {
+            suite_version: SUITE.into(),
+            profile: QualificationProfile::baseline_correctness(),
+        }),
+        ..RuntimeConfig::default()
+    };
+    config
+        .kernel_execution
+        .permissions
+        .insert(KernelExecutionPermission {
+            provider: REFERENCE_CPU_PROVIDER_NAME.into(),
+            artifact_format: "nvidia:cubin".into(),
+            publisher: PUBLISHER.into(),
+        });
+    config
+}
+
+pub(crate) fn pinning(delivery: &Delivery) -> RuntimeConfig {
+    RuntimeConfig {
+        kernel_pins: BTreeMap::from([(delivery.operator.clone(), delivery.identity.clone())]),
+        ..config()
+    }
+}
+
+fn runtime(config: RuntimeConfig) -> (Runtime, Arc<Script>) {
+    let provider = ScriptedProvider::new();
+    let script = provider.script.clone();
+    let runtime = Runtime::builder()
+        .register_provider(Arc::new(provider))
+        .config(config)
+        .build()
+        .expect("runtime builds");
+    (runtime, script)
+}
+
+impl Delivery {
+    pub(crate) fn request(&self) -> KernelDeliveryRequest<'_> {
+        KernelDeliveryRequest {
+            source: &self.source,
+            descriptor: &self.descriptor,
+            limits: SourceReadLimits::default(),
+            trust: &self.trust,
+            signature: self.signature.as_ref(),
+            evidence: &self.evidence,
+            operator: self.operator.clone(),
+            provider: self.provider.clone(),
+            device: self.device.clone(),
+        }
+    }
+
+    fn deliver(&self, runtime: &mut Runtime) -> Result<DeliveredKernel, KernelDeliveryError> {
+        runtime.deliver_kernel(&self.request(), &mut || 0)
+    }
+
+    fn blob(&self) -> KernelBlobDigest {
+        self.identity
+            .blob_digests()
+            .next()
+            .expect("one blob")
+            .clone()
+    }
+}
+
+fn registered(runtime: &Runtime) -> usize {
+    runtime.kernel_registry().entries().count()
+}
+
+/// The delivery is refused at `step`, and nothing was prepared or registered.
+fn refused_before_the_provider(
+    config: RuntimeConfig,
+    delivery: &Delivery,
+    step: KernelDeliveryStep,
+) -> KernelDeliveryError {
+    let (mut runtime, script) = runtime(config);
+    let before = registered(&runtime);
+    let error = delivery.deliver(&mut runtime).expect_err("refused");
+    assert_eq!(error.step, step, "{error}");
+    assert!(script.requests.lock().unwrap().is_empty(), "{error}");
+    assert_eq!(registered(&runtime), before);
+    assert!(runtime.delivered_kernels().next().is_none());
+    error
+}
+
+#[test]
+fn an_eligible_bundle_is_prepared_and_registered_beside_the_built_in() {
+    let delivery = delivery("eligible");
+    let (mut runtime, script) = runtime(config());
+    let before = registered(&runtime);
+    let delivered = delivery.deliver(&mut runtime).expect("delivered");
+    assert_eq!(delivered.record.stage(), KernelDeliveryStage::Prepared);
+    assert_eq!(registered(&runtime), before + 1);
+    assert!(script.released.lock().unwrap().is_empty());
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].blob, delivery.blob());
+    assert_eq!(&*requests[0].bytes, b"cubin eligible");
+    assert_eq!(requests[0].architecture, ARCHITECTURE);
+}
+
+#[test]
+fn the_default_configuration_prepares_nothing() {
+    let delivery = delivery("default");
+    refused_before_the_provider(
+        RuntimeConfig::default(),
+        &delivery,
+        KernelDeliveryStep::Source,
+    );
+    // Even with a readable source, a signature and evidence.
+    let config = RuntimeConfig {
+        kernel_execution: Default::default(),
+        ..config()
+    };
+    refused_before_the_provider(config, &delivery, KernelDeliveryStep::Permission);
+}
+
+#[test]
+fn an_untrusted_bundle_is_refused() {
+    let mut unsigned = delivery("unsigned");
+    unsigned.signature = None;
+    refused_before_the_provider(config(), &unsigned, KernelDeliveryStep::Trust);
+    let mut stranger = delivery("stranger");
+    stranger.trust = KernelTrustStore::default();
+    refused_before_the_provider(config(), &stranger, KernelDeliveryStep::Trust);
+}
+
+#[test]
+fn a_revoked_manifest_key_or_blob_is_refused() {
+    let mut manifest = delivery("revoked-manifest");
+    let digest = manifest.descriptor.manifest_digest.clone();
+    manifest.trust = manifest.trust.revoke_manifest_digest(&digest);
+    refused_before_the_provider(config(), &manifest, KernelDeliveryStep::Trust);
+
+    let mut key = delivery("revoked-key");
+    let key_id = key.signature.as_ref().unwrap().key_id.clone();
+    key.trust = key.trust.revoke_key(key_id);
+    refused_before_the_provider(config(), &key, KernelDeliveryStep::Trust);
+
+    let mut blob = delivery("revoked-blob");
+    let digest = blob.blob();
+    blob.trust = blob.trust.revoke_manifest_digest(&digest);
+    refused_before_the_provider(config(), &blob, KernelDeliveryStep::Trust);
+}
+
+#[test]
+fn a_publisher_without_permission_is_refused() {
+    let mut config = config();
+    config.kernel_execution.permissions = BTreeSet::from([KernelExecutionPermission {
+        provider: REFERENCE_CPU_PROVIDER_NAME.into(),
+        artifact_format: "nvidia:cubin".into(),
+        publisher: "someone-else".into(),
+    }]);
+    refused_before_the_provider(
+        config,
+        &delivery("publisher"),
+        KernelDeliveryStep::Permission,
+    );
+}
+
+#[test]
+fn a_permission_for_another_provider_is_refused() {
+    let mut config = config();
+    config.kernel_execution.permissions = BTreeSet::from([KernelExecutionPermission {
+        provider: "nvidia".into(),
+        artifact_format: "nvidia:cubin".into(),
+        publisher: PUBLISHER.into(),
+    }]);
+    refused_before_the_provider(
+        config,
+        &delivery("provider"),
+        KernelDeliveryStep::Permission,
+    );
+}
+
+#[test]
+fn an_unknown_provider_or_device_is_refused() {
+    let mut other = delivery("unknown-provider");
+    other.provider = ProviderBinding::new("nvidia");
+    let (mut runtime, script) = runtime(config());
+    other.deliver(&mut runtime).expect_err("refused");
+    assert!(script.requests.lock().unwrap().is_empty());
+
+    let mut elsewhere = delivery("unknown-device");
+    elsewhere.device = DeviceBinding::new(crate::device::DeviceId::new("cpu:9"));
+    elsewhere.deliver(&mut runtime).expect_err("refused");
+    assert!(script.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn missing_and_stale_evidence_are_refused() {
+    let mut missing = delivery("missing-evidence");
+    missing.evidence.clear();
+    let error = refused_before_the_provider(config(), &missing, KernelDeliveryStep::Qualification);
+    assert_eq!(
+        error.cause,
+        KernelDeliveryCause::Qualification(KernelQualificationRefusal::Missing)
+    );
+
+    let stale = delivery("stale-evidence");
+    let mut config = config();
+    config.kernel_qualification.as_mut().unwrap().suite_version = "suite-2".into();
+    let error = refused_before_the_provider(config, &stale, KernelDeliveryStep::Qualification);
+    assert_eq!(
+        error.cause,
+        KernelDeliveryCause::Qualification(KernelQualificationRefusal::Stale)
+    );
+}
+
+#[test]
+fn another_blobs_evidence_does_not_qualify() {
+    let mut delivery = delivery("evidence-blob");
+    delivery.evidence = vec![evidence(
+        &delivery.identity,
+        &KernelBlobDigest::of_bytes(b"another"),
+        &delivery.operator,
+        |_| {},
+    )];
+    refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Qualification);
+}
+
+#[test]
+fn a_bundle_for_another_architecture_is_refused() {
+    let mut delivery = delivery_with("architecture", |manifest| {
+        manifest.artifacts[0].target.architecture = Some("sm_80".into());
+    });
+    // Qualified for that architecture, so only the target refuses it.
+    delivery.evidence = vec![evidence(
+        &delivery.identity,
+        &delivery.blob(),
+        &delivery.operator,
+        |identity| identity.target_architecture = "sm_80".into(),
+    )];
+    refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Target);
+}
+
+#[test]
+fn artifacts_that_differ_cannot_share_one_launch_descriptor() {
+    let delivery = delivery_with("differing", |manifest| {
+        let mut other = manifest.artifacts[0].clone();
+        other.target.architecture = Some("sm_80".into());
+        other.specialization.exact_dimensions.insert("m".into(), 8);
+        manifest.artifacts.push(other);
+    });
+    let error = refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Target);
+    assert!(error.to_string().contains("launch descriptor"), "{error}");
+}
+
+#[test]
+fn a_target_constraint_the_runtime_cannot_verify_is_refused() {
+    let delivery = delivery_with("constraint", |manifest| {
+        manifest.artifacts[0]
+            .target
+            .device_features
+            .insert("tensor-cores".into());
+    });
+    refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Target);
+}
+
+#[test]
+fn a_tampered_blob_is_refused() {
+    let mut delivery = delivery("tampered");
+    let start = delivery
+        .source
+        .bytes
+        .windows(6)
+        .position(|window| window == b"cubin ")
+        .expect("the blob is stored plainly");
+    delivery.source.bytes[start] = b'C';
+    refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Ingestion);
+}
+
+#[test]
+fn a_manifest_other_than_the_one_described_is_refused() {
+    let mut described = delivery("described");
+    let other = delivery("another");
+    described.source.bytes = other.source.bytes.clone();
+    described.descriptor.declared_size = other.descriptor.declared_size;
+    refused_before_the_provider(config(), &described, KernelDeliveryStep::Ingestion);
+}
+
+#[test]
+fn a_provider_failure_leaves_nothing_registered() {
+    let delivery = delivery("failure");
+    let (mut runtime, script) = runtime(config());
+    *script.failure.lock().unwrap() = Some(KernelPreparationError::MissingSymbol("x".into()));
+    let before = registered(&runtime);
+    let error = delivery.deliver(&mut runtime).expect_err("refused");
+    assert_eq!(error.step, KernelDeliveryStep::Preparation);
+    assert_eq!(registered(&runtime), before);
+}
+
+#[test]
+fn an_advertisement_claiming_something_else_is_released() {
+    let cases: [(&str, Mutation); 9] = [
+        ("name", Box::new(|a| a.id.name = matmul().id.name)),
+        ("empty", Box::new(|a| a.id.name = " ".into())),
+        (
+            "provider",
+            Box::new(|a| a.id.provider = ProviderBinding::new("nvidia")),
+        ),
+        (
+            "operator",
+            Box::new(|a| {
+                a.implemented_operator = reference_cpu_kernel_advertisements()
+                    .into_iter()
+                    .map(|other| other.id.operator)
+                    .find(|operator| operator.name() != "matmul")
+                    .unwrap();
+            }),
+        ),
+        (
+            "device",
+            Box::new(|a| {
+                a.devices
+                    .insert(DeviceBinding::new(crate::device::DeviceId::new("cpu:9")));
+            }),
+        ),
+        ("unbound", Box::new(|a| a.artifact = None)),
+        (
+            "blob",
+            Box::new(|a| {
+                a.artifact.as_mut().unwrap().compiled_artifact =
+                    CompiledKernelArtifactId::from_digest("sha256:other");
+            }),
+        ),
+        (
+            "bundle",
+            Box::new(|a| a.artifact.as_mut().unwrap().build_fingerprint = None),
+        ),
+        (
+            "profile",
+            Box::new(|a| a.id.conformance_profile = Some("strict".into())),
+        ),
+    ];
+    for (case, mutation) in cases {
+        let delivery = delivery(case);
+        let (mut runtime, script) = runtime(config());
+        *script.mutation.lock().unwrap() = Some(mutation);
+        let before = registered(&runtime);
+        let error = delivery.deliver(&mut runtime).expect_err(case);
+        assert_eq!(error.step, KernelDeliveryStep::Registration, "{case}");
+        assert_eq!(registered(&runtime), before, "{case}");
+        assert_eq!(script.released.lock().unwrap().len(), 1, "{case}");
+    }
+}
+
+#[test]
+fn a_handle_already_in_use_is_refused_and_not_released() {
+    let first = delivery("first-handle");
+    let second = delivery("second-handle");
+    let (mut runtime, script) = runtime(config());
+    let kept = script.ids.lock().unwrap().allocate();
+    *script.handle.lock().unwrap() = Some(kept);
+    first.deliver(&mut runtime).expect("delivered");
+    let error = second.deliver(&mut runtime).expect_err("refused");
+    assert_eq!(error.step, KernelDeliveryStep::Registration);
+    assert!(script.released.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_revocation_during_preparation_releases_the_kernel() {
+    let mut delivery = delivery("during");
+    let (mut runtime, script) = runtime(config());
+    let prepared = runtime
+        .begin_kernel_delivery(&delivery.request(), &mut || 0)
+        .expect("admitted")
+        .prepare()
+        .expect("prepared");
+    let digest = delivery.descriptor.manifest_digest.clone();
+    delivery.trust = delivery.trust.revoke_manifest_digest(&digest);
+    let error = runtime
+        .complete_kernel_delivery(prepared, &delivery.trust)
+        .expect_err("refused");
+    assert_eq!(error.step, KernelDeliveryStep::Trust);
+    assert_eq!(script.released.lock().unwrap().len(), 1);
+    assert!(runtime.delivered_kernels().next().is_none());
+}
+
+#[test]
+fn a_dropped_preparation_is_released() {
+    let delivery = delivery("dropped");
+    let (mut runtime, script) = runtime(config());
+    let prepared = runtime
+        .begin_kernel_delivery(&delivery.request(), &mut || 0)
+        .expect("admitted")
+        .prepare()
+        .expect("prepared");
+    drop(prepared);
+    assert_eq!(script.released.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn another_runtime_cannot_complete_a_delivery() {
+    let delivery = delivery("runtime");
+    let (mut first, script) = runtime(config());
+    let (mut second, _) = runtime(config());
+    let prepared = first
+        .begin_kernel_delivery(&delivery.request(), &mut || 0)
+        .expect("admitted")
+        .prepare()
+        .expect("prepared");
+    second
+        .complete_kernel_delivery(prepared, &delivery.trust)
+        .expect_err("refused");
+    assert_eq!(script.released.lock().unwrap().len(), 1);
+    assert!(second.delivered_kernels().next().is_none());
+}
+
+#[test]
+fn a_pin_is_refused_until_its_kernel_is_prepared() {
+    let delivery = delivery("pin");
+    let (mut runtime, _) = runtime(pinning(&delivery));
+    let refusals: Vec<_> = runtime.kernel_pin_refusals().collect();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].reason, KernelPinRefusalReason::Absent);
+    let delivered = delivery.deliver(&mut runtime).expect("delivered");
+    assert!(runtime.kernel_pin_refusals().next().is_none());
+    assert!(runtime.kernel_registry().is_pinned(&delivered.kernel));
+}
+
+#[test]
+fn a_pin_to_a_refused_bundle_records_why() {
+    let mut delivery = delivery("pin-refused");
+    delivery.evidence.clear();
+    let (mut runtime, _) = runtime(pinning(&delivery));
+    let error = delivery.deliver(&mut runtime).expect_err("refused");
+    let refusal = runtime.kernel_pin_refusals().next().expect("recorded");
+    assert_eq!(refusal.reason, KernelPinRefusalReason::NotPrepared(error));
+}
+
+#[test]
+fn re_evaluation_revokes_a_kernel_the_store_no_longer_trusts() {
+    let mut delivery = delivery("later");
+    let (mut runtime, script) = runtime(pinning(&delivery));
+    let delivered = delivery.deliver(&mut runtime).expect("delivered");
+    assert!(
+        runtime.revoke_delivered_kernels(&delivery.trust).is_empty(),
+        "still trusted"
+    );
+    let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+    let trusting = delivery.trust.clone();
+    delivery.trust = delivery.trust.revoke_key(key_id);
+    let revocations = runtime.revoke_delivered_kernels(&delivery.trust);
+    assert_eq!(revocations.len(), 1);
+    assert_eq!(revocations[0].kernel, delivered.kernel);
+    assert_eq!(script.released.lock().unwrap().len(), 1);
+    assert!(!runtime.kernel_registry().is_pinned(&delivered.kernel));
+    assert_eq!(
+        runtime.kernel_pin_refusals().next().unwrap().reason,
+        KernelPinRefusalReason::Revoked
+    );
+    // A store that forgot the revocation does not bring it back.
+    delivery.trust = trusting;
+    assert_eq!(
+        delivery.deliver(&mut runtime).expect_err("refused").step,
+        KernelDeliveryStep::Trust
+    );
+}
+
+#[test]
+fn a_refused_revoked_delivery_revokes_what_its_key_signed() {
+    let first = delivery("same-key-first");
+    let mut second = delivery("same-key-second");
+    let (mut runtime, _) = runtime(config());
+    first.deliver(&mut runtime).expect("delivered");
+    let key_id = second.signature.as_ref().unwrap().key_id.clone();
+    second.trust = second.trust.revoke_key(key_id);
+    second.deliver(&mut runtime).expect_err("refused");
+    assert!(runtime.delivered_kernels().all(|kernel| kernel.revoked));
+}

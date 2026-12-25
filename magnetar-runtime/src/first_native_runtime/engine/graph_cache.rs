@@ -611,9 +611,8 @@ pub(in crate::first_native_runtime) fn provider_advertises_operator(
     operator: &str,
 ) -> bool {
     let registry = runtime.kernel_registry();
-    registry.entries().any(|entry| {
-        entry.active
-            && &entry.advertisement.id.provider == provider
+    registry.selectable_entries().any(|entry| {
+        &entry.advertisement.id.provider == provider
             && entry.advertisement.implemented_operator.name() == operator
             && registry
                 .active_prepared_kernel(&entry.advertisement.id)

@@ -97,6 +97,10 @@ impl ProviderLoader {
     pub fn provider(&self, name: &str) -> Option<&dyn Provider> {
         self.providers.get(name).map(AsRef::as_ref)
     }
+    /// An owned handle, for work that must not borrow the loader.
+    pub fn provider_arc(&self, name: &str) -> Option<Arc<dyn Provider>> {
+        self.providers.get(name).cloned()
+    }
     pub fn provider_names(&self) -> impl Iterator<Item = &str> {
         self.providers.keys().map(String::as_str)
     }

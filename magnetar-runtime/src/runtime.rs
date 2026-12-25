@@ -130,6 +130,18 @@ pub struct RuntimeConfig {
     /// Empty by default: the loaded policy permits nothing, so no behavior
     /// changes.
     pub kernel_execution: crate::kernel_execution_config::KernelExecutionConfig,
+    /// Locator prefixes a local or OCI Kernel Artifact Source may be read
+    /// from. Empty by default: none is read.
+    pub kernel_sources: BTreeSet<String>,
+    /// What qualification evidence must show before an external kernel is
+    /// prepared. `None` by default: no kernel is qualified.
+    pub kernel_qualification: Option<crate::kernel_qualification::KernelQualificationRequirement>,
+    /// The external kernel, by bundle identity, that serves an operator where
+    /// it is compatible. A prepared kernel without a pin is never selected.
+    pub kernel_pins: BTreeMap<
+        crate::operator::OperatorId,
+        magnetar_kernel::kernel_artifact_source::KernelBundleIdentity,
+    >,
     /// Maximum session observations retained before the oldest are evicted.
     ///
     /// Zero retains nothing. Every eviction is counted by
@@ -145,6 +157,9 @@ impl Default for RuntimeConfig {
             memory: MemoryManagerConfig::default(),
             tuning: crate::tuning_policy::TuningPolicy::default(),
             kernel_execution: crate::kernel_execution_config::KernelExecutionConfig::default(),
+            kernel_sources: BTreeSet::new(),
+            kernel_qualification: None,
+            kernel_pins: BTreeMap::new(),
             session_observation_capacity: DEFAULT_SESSION_OBSERVATION_CAPACITY,
         }
     }
@@ -187,6 +202,8 @@ pub struct Runtime {
     kv_caches: KvCacheManager,
     prefix_caches: PrefixCacheManager,
     kernel_registry: KernelRegistry,
+    /// What external kernels were delivered to the registry.
+    pub(crate) kernel_delivery: crate::kernel_delivery::KernelDeliveryState,
     providers: ProviderLoader,
     model_execution_engine: Option<SharedRuntimeModelExecutionEngine>,
     sessions: BTreeMap<InferenceSessionId, InferenceSession>,
