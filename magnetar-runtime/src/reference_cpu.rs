@@ -4458,6 +4458,16 @@ impl ProviderExecutionApi for ReferenceCpuExecutor {
         ReferenceCpuExecutor::read_tensor(self, id)
     }
 
+    /// Four bytes a value: every weight is kept as `f32`. A compact KV store
+    /// is not a weight.
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        let storage = self.storage.lock().unwrap();
+        let StoredTensor::Host(tensor) = storage.get(id)? else {
+            return None;
+        };
+        Some(std::mem::size_of_val(tensor.data.as_slice()) as u64)
+    }
+
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
         Ok(ReferenceCpuExecutor::release_tensor(self, id))
     }

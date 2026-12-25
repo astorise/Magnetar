@@ -1437,6 +1437,9 @@ impl CopyFailingProvider {
 }
 
 impl ProviderExecutionApi for CopyFailingProvider {
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        ProviderExecutionApi::stored_weight_bytes(&self.inner, id)
+    }
     fn submit(
         &self,
         request: crate::scheduler::ProviderExecutionRequest,

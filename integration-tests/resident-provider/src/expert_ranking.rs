@@ -179,6 +179,9 @@ impl ProviderExecutionApi for LoadRecorder {
         self.inner.resident_shape(id)
     }
 
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        self.inner.stored_weight_bytes(id)
+    }
     fn submit(
         &self,
         request: ProviderExecutionRequest,

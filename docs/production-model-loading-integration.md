@@ -265,7 +265,9 @@ with a `quantization-unsupported` error that names the quantization and the memo
 values would take. To load such a checkpoint anyway, set
 `ProductionLoadOptions::allow_dequantized_weights` and use
 `ProductionLoadedModel::load_with_options` (or `LoadedInferenceComponent::load_with_options`).
-`ProductionLoadedModel::weight_storage` then reports these weights apart. The other 4-bit
+`ProductionLoadedModel::weight_storage` then reports these weights apart, and
+`ProductionLoadedModel::held_weights` what the Provider holds of each weight at the
+moment of the call, beside the bytes accounted for it. The other 4-bit
 GPTQ and AWQ projections stay packed and need no option: as `Q4_0` blocks when every zero
 point is 8 (symmetric GPTQ), else as `Q4Zp` blocks, which hold a zero point each.
 

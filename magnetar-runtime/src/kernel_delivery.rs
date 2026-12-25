@@ -756,9 +756,10 @@ impl Runtime {
             &mut transaction,
             contents.validated,
             &IngestionPipelineContext {
-                trust_policy_approved: true,
+                trust_policy_approved: trust.outcome == KernelTrustOutcome::Trusted,
                 signed: request.signature.is_some(),
-                signature_verified: true,
+                // The verdict names a publisher only for a signature it verified.
+                signature_verified: trust.publisher.is_some(),
                 qualification_current: true,
                 ..Default::default()
             },
