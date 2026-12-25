@@ -11,7 +11,7 @@ This is D08 of the roadmap (`quantize-and-tier-kv-storage`, which keeps D09, KV 
 - The **KV store resources keep their logical f32 contract**: `kv-write` still takes f32 rows and `attention` still sees f32 values. The Provider stores and reads them in the chosen precision; nothing in the WIT graph contract or the Components changes.
 - **Memory Manager admission at the stored size**: a store's admitted bytes follow its precision (`f32` 4, `bf16` 2, `q8_0` 34/32, `q4_0` 18/32 bytes per value), so the savings become capacity (longer contexts, more sequences), not only unused VRAM.
 - **CUDA kernels**:
-  - `kv-write` quantizes the new rows into the store (per 32-value block within a row: `d = max|x| / 127`, codes rounded half away from zero; `bf16` round to nearest even);
+  - `kv-write` quantizes the new rows into the store (per 32-value block within a row: `d = max|x| / 127`, codes rounded half away from zero, unlike the int8 activations, which round to nearest even; `bf16` round to nearest even);
   - every attention path (split-KV decode, grouped-query decode for 64- and 128-dim heads, block, tiled prefill, Tensor Core prefill) dequantizes K and V while staging them into shared memory, so global reads shrink by the precision ratio;
   - decode attention over quantized K may multiply int8 queries with int8 keys through `__dp4a` (queries quantized per block), measured against dequantize-then-f32.
 - **Compatibility**: KV precision joins the KV compatibility key (`kv-cache` "KV Cache Compatibility"), so a history written in one precision is never read as another; prefix reuse, rollback (`append-kv-history-in-place`) and tensor-parallel replication keep working per precision.
