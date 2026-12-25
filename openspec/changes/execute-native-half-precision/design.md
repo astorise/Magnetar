@@ -79,6 +79,20 @@ Device time of one decode matmul per projection shape (run 41718804397, `decode_
 - A prefill now downloads only the last row of its logits (`ProviderExecutionApi::read_tensor_rows`, `MaterializedEdges::LastRow`), the only row generation samples: 600 KB instead of 9.7 MB for a 16-token prompt. On the campaign's prompt the effect is within TTFT run-to-run spread (fastest run 26.6 vs 26.5 ms, run 41819510428; the campaign flags 10.5 % dispersion); it grows with prompt length.
 - A compact Kernel reading 8 weights per load was not kept. Taken for every shape, it raised TPOT to 6.4 ms (run 41715792007): 256 columns per block leave 896-column projections 4 blocks for 28 SMs. On the LM head alone it saved 18 us (805 against 823 us), not worth its Kernel.
 
+### Residency and copy trace (task 2.2)
+
+Qwen2.5-0.5B on an RTX 3060, dense GPU suite, run 51750784736. The CUDA Provider reports the bytes it holds for each weight and the bytes that cross the host bus.
+
+| | Bytes |
+|---|---|
+| 291 weights counted as f32 | 2,403.9 MiB |
+| 291 weights as held | 1,202.1 MiB |
+| Uploaded by the load | 1,260,477,952 (1,202.1 MiB) |
+| Uploaded while generating 32 tokens | 624 |
+
+- Every matrix of at least 65 536 values is held in two bytes a value, before and after the 32 tokens.
+- Each weight crosses the bus once, in the form it is held in. Smaller matrices and vectors are held in f32.
+
 ### Implementation boundary and data flow
 
 Propagate storage, compute and accumulation dtypes independently through tensor metadata, graph validation and Kernel Registry eligibility. Materialize native half storage; keep F32 reductions explicit. CUDA owns Tensor Core kernels and alignment handling, and Reference CPU remains the correctness oracle.

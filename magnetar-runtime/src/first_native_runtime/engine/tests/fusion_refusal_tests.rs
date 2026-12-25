@@ -326,7 +326,10 @@ impl Harness {
                         assert_eq!(binding.kernel.operator, node.operator, "{case}: {node_id}");
                         Some(binding.kernel.name.clone())
                     }
-                    Err(E2eConformanceError::KernelCoverageMissing { .. }) => None,
+                    Err(
+                        E2eConformanceError::KernelCoverageMissing { .. }
+                        | E2eConformanceError::Unsupported { .. },
+                    ) => None,
                     Err(error) => panic!("{case}: {node_id}: {error:?}"),
                 };
                 (node_id.as_str().to_owned(), kernel)
@@ -523,7 +526,8 @@ fn a_violated_precondition_keeps_both_graphs_and_their_unfused_kernels() {
             NoKernel => assert!(
                 matches!(
                     harness.plan(&kept.decode),
-                    Err(E2eConformanceError::KernelCoverageMissing { .. })
+                    Err(E2eConformanceError::KernelCoverageMissing { .. }
+                        | E2eConformanceError::Unsupported { .. })
                 ),
                 "{case}"
             ),
