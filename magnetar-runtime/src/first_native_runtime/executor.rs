@@ -2,7 +2,9 @@
 
 use super::*;
 
-/// Structured E2E conformance error categories. Every variant maps to a
+/// Structured E2E conformance error categories. `Unsupported` is a request the
+/// bound Provider's Kernels structurally cannot perform, kept apart from a
+/// coverage gap so a caller can match it without reading the text. Every variant maps to a
 /// stable `e2e-*` code via [`E2eConformanceError::code`].
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum E2eConformanceError {
@@ -19,6 +21,7 @@ pub enum E2eConformanceError {
     GraphValidationFailed { reason: String },
     OperatorCoverageMissing { reason: String },
     KernelCoverageMissing { reason: String },
+    Unsupported { reason: String },
     MemoryValidationFailed { reason: String },
     RedactionFailed { reason: String },
     BoundaryViolation { reason: String },
@@ -42,6 +45,7 @@ impl E2eConformanceError {
             Self::GraphValidationFailed { .. } => "e2e-graph-validation-failed",
             Self::OperatorCoverageMissing { .. } => "e2e-operator-coverage-missing",
             Self::KernelCoverageMissing { .. } => "e2e-kernel-coverage-missing",
+            Self::Unsupported { .. } => "e2e-unsupported",
             Self::MemoryValidationFailed { .. } => "e2e-memory-validation-failed",
             Self::RedactionFailed { .. } => "e2e-redaction-failed",
             Self::BoundaryViolation { .. } => "e2e-boundary-violation",
@@ -65,6 +69,7 @@ impl E2eConformanceError {
             | Self::GraphValidationFailed { reason }
             | Self::OperatorCoverageMissing { reason }
             | Self::KernelCoverageMissing { reason }
+            | Self::Unsupported { reason }
             | Self::MemoryValidationFailed { reason }
             | Self::RedactionFailed { reason }
             | Self::BoundaryViolation { reason }
