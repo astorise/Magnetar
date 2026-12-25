@@ -774,6 +774,20 @@ impl ComponentGraphCache {
         entries.push_back((key, graphs));
     }
 
+    /// Forgets the plans cached under any other set of pins than `in_force`.
+    pub(crate) fn retain_plans(&self, in_force: KernelPinSetId) {
+        fn keep<T>(cache: &PlanCache<T>, in_force: KernelPinSetId) {
+            let mut entries = cache.lock().unwrap();
+            entries.retain(|(key, _)| key.pin_set == in_force);
+        }
+        for (_, graphs) in self.entries.lock().unwrap().iter() {
+            match graphs {
+                CachedComponentGraph::Pair(graphs) => keep(&graphs.plans, in_force),
+                CachedComponentGraph::Extend(graphs) => keep(&graphs.plans, in_force),
+            }
+        }
+    }
+
     pub(crate) fn get(&self, prompt_token_count: u64) -> Option<Arc<CachedGraphs>> {
         match self.get_entry(&ComponentGraphCacheKey::Prompt(prompt_token_count))? {
             CachedComponentGraph::Pair(graphs) => Some(graphs),
@@ -1192,6 +1206,19 @@ impl ComponentGraphCache {
             total_fused += fused;
         }
         (graph, total_fused)
+    }
+
+    /// How many prepared plans, or plan pairs, are cached (tests).
+    #[cfg(test)]
+    pub(in crate::first_native_runtime) fn cached_plan_count(&self) -> usize {
+        let entries = self.entries.lock().unwrap();
+        entries
+            .iter()
+            .map(|(_, graphs)| match graphs {
+                CachedComponentGraph::Pair(graphs) => graphs.plans.lock().unwrap().len(),
+                CachedComponentGraph::Extend(graphs) => graphs.plans.lock().unwrap().len(),
+            })
+            .sum()
     }
 
     #[cfg(test)]

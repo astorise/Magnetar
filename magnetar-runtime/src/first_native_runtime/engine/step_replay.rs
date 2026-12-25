@@ -581,6 +581,34 @@ impl StepReplay {
         }
     }
 
+    /// Drops every recording and program made under one of `sets`.
+    pub(in crate::first_native_runtime) fn drop_pin_sets(&self, sets: &[KernelPinSetId]) {
+        if sets.is_empty() {
+            return;
+        }
+        let dropped = |set: &KernelPinSetId| sets.contains(set);
+        let mut released: Vec<RecordedDecodeStep> = Vec::new();
+        if let Ok(mut recorded) = self.0.recorded.lock() {
+            drop_recordings(&mut recorded, &dropped, &mut released);
+        }
+        if let Ok(mut prefills) = self.0.prefills.lock() {
+            prefills.warmed.retain(|key| !dropped(&key.3));
+            prefills.declined.retain(|key| !dropped(&key.3));
+            drop_recordings(&mut prefills.recorded, &dropped, &mut released);
+        }
+        if let Ok(mut decodes) = self.0.pooled_decodes.lock() {
+            decodes.warmed.retain(|key| !dropped(&key.2));
+            decodes.declined.retain(|key| !dropped(&key.2));
+            drop_recordings(&mut decodes.recorded, &dropped, &mut released);
+        }
+        if let Ok(mut programs) = self.0.programs.lock() {
+            programs.retain(|_, slot| !slot.pin_set().is_some_and(|set| dropped(&set)));
+        }
+        for step in released {
+            step.executor.release_step_capture(&step.capture);
+        }
+    }
+
     /// Forgets a request, releasing its capture.
     pub(in crate::first_native_runtime) fn release(&self, key: &str) {
         if let Ok(mut programs) = self.0.programs.lock() {
@@ -599,6 +627,21 @@ impl StepReplay {
             step.executor.release_step_capture(&step.capture);
         }
     }
+}
+
+/// Moves the recordings made under a dropped pin set into `released`.
+fn drop_recordings<K: Ord>(
+    recorded: &mut BTreeMap<K, RecordedDecodeStep>,
+    dropped: &impl Fn(&KernelPinSetId) -> bool,
+    released: &mut Vec<RecordedDecodeStep>,
+) {
+    recorded.retain(|_, step| {
+        let keep = !dropped(&step.pin_set);
+        if !keep {
+            released.push(step.clone());
+        }
+        keep
+    });
 }
 
 /// What replaying a request's captured decode step needs.

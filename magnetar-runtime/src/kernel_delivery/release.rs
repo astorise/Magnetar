@@ -1,0 +1,203 @@
+//! Which delivered kernels nothing uses any more, and their release.
+//!
+//! Running requests hold the set of pins their plans were prepared under
+//! (`KernelRegistry::drop_unheld_pin_sets`). A kernel replaced, and no longer
+//! kept to swap back to, or revoked, is released once no such set holds it.
+//! Whoever keeps recordings drops those of the dropped sets first
+//! (`ProductionLoadedModel::release_unused_kernels`).
+
+use super::*;
+use crate::kernel_registry::KernelPinSetId;
+
+/// What happened to delivered kernels since the Runtime started.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Counters {
+    swaps: u64,
+    rollbacks: u64,
+    pub(super) revocations: u64,
+    pub(super) releases: u64,
+    drains: u64,
+}
+
+/// Where a delivered kernel is in its life.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KernelSwapState {
+    /// Prepared and never replaced.
+    Prepared,
+    Pinned,
+    /// Replaced by its operator's last swap, and kept to swap back to.
+    KeptForRollback,
+    /// To be released. `holders` counts the prepared plans that still hold a
+    /// set of pins with it; at zero, the next drain releases it, or the
+    /// Provider has refused to so far.
+    Draining {
+        holders: usize,
+    },
+    Released,
+}
+
+/// One delivered kernel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelSwapStatus {
+    pub bundle: KernelBundleIdentity,
+    pub operator: OperatorId,
+    pub state: KernelSwapState,
+    pub revoked: bool,
+}
+
+/// The delivered kernels and what was done with them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelSwapReport {
+    pub kernels: Vec<KernelSwapStatus>,
+    /// Swaps that changed the pinned bundle.
+    pub swaps: u64,
+    /// Those of them that went back to the bundle kept.
+    pub rollbacks: u64,
+    pub revocations: u64,
+    pub releases: u64,
+    /// How many times unused kernels were looked for.
+    pub drains: u64,
+    /// The sets of pins remembered.
+    pub pin_sets: usize,
+}
+
+impl Runtime {
+    /// Records a swap of `operator` from `previous` to `bundle`: the bundle
+    /// replaced is kept until the next one.
+    pub(super) fn record_swap(
+        &mut self,
+        operator: &OperatorId,
+        previous: Option<&KernelBundleIdentity>,
+        bundle: Option<&KernelBundleIdentity>,
+    ) {
+        let state = &mut self.kernel_delivery;
+        state.release_pending = true;
+        if previous == bundle {
+            return;
+        }
+        state.counters.swaps += 1;
+        if bundle.is_some() && state.rollback.get(operator) == bundle {
+            state.counters.rollbacks += 1;
+        }
+        match previous {
+            Some(previous) => state.rollback.insert(operator.clone(), previous.clone()),
+            None => state.rollback.remove(operator),
+        };
+    }
+
+    /// Stops keeping the bundle `operator`'s last swap replaced, and returns
+    /// it. Its kernel is released once nothing uses it.
+    pub fn end_kernel_rollback(&mut self, operator: &OperatorId) -> Option<KernelBundleIdentity> {
+        let kept = self.kernel_delivery.rollback.remove(operator);
+        self.kernel_delivery.release_pending |= kept.is_some();
+        kept
+    }
+
+    /// Whether the kernel was replaced and is not kept.
+    fn is_retired(&self, delivered: &DeliveredKernel) -> bool {
+        delivered.was_pinned
+            && !self.kernel_registry().is_pinned(&delivered.kernel)
+            && !self.is_kept(delivered)
+    }
+
+    fn is_kept(&self, delivered: &DeliveredKernel) -> bool {
+        self.kernel_delivery.rollback.get(&delivered.operator) == Some(delivered.record.identity())
+    }
+
+    /// Whether the Provider still holds a kernel that is to be released.
+    fn is_to_release(&self, delivered: &DeliveredKernel) -> bool {
+        delivered.handle.is_some() && (delivered.revoked || self.is_retired(delivered))
+    }
+
+    pub(crate) fn kernel_release_pending(&self) -> bool {
+        self.kernel_delivery.release_pending
+    }
+
+    /// The first half of a drain: the sets of pins nobody holds any more.
+    pub(crate) fn drop_unheld_kernel_pin_sets(&mut self) -> Vec<KernelPinSetId> {
+        self.kernel_delivery.counters.drains += 1;
+        self.kernel_registry_mut().drop_unheld_pin_sets()
+    }
+
+    /// The second half, once no recording of a dropped set is left: releases
+    /// the kernels to release that no set holds. A Provider that refuses is
+    /// asked again by the next drain.
+    pub(crate) fn release_unheld_kernels(&mut self) {
+        let due: Vec<String> = self
+            .kernel_delivery
+            .delivered
+            .iter()
+            .filter(|(_, delivered)| {
+                self.is_to_release(delivered)
+                    && self
+                        .kernel_registry()
+                        .old_pin_set_holders(&delivered.kernel)
+                        .is_none()
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            let delivered = &self.kernel_delivery.delivered[&key];
+            let (kernel, revoked) = (delivered.kernel.clone(), delivered.revoked);
+            let provider = self.providers().provider_arc(delivered.provider.as_str());
+            let Some(handle) = delivered.handle else {
+                continue;
+            };
+            if release_handle(provider.as_ref(), &handle).is_some() {
+                continue;
+            }
+            // A revoked kernel stays registered as revoked.
+            if !revoked {
+                self.kernel_registry_mut().forget_external_kernel(&kernel);
+            }
+            if let Some(delivered) = self.kernel_delivery.delivered.get_mut(&key) {
+                delivered.handle = None;
+                self.kernel_delivery.counters.releases += 1;
+            }
+        }
+        let registry = self.kernel_registry();
+        let in_force = usize::from(registry.pins().id() != KernelPinSetId::default());
+        self.kernel_delivery.release_pending = registry.pin_set_count() > in_force
+            || self
+                .kernel_delivery
+                .delivered
+                .values()
+                .any(|delivered| self.is_to_release(delivered));
+    }
+
+    /// The delivered kernels, their states and what was done with them.
+    pub fn kernel_swap_report(&self) -> KernelSwapReport {
+        let registry = self.kernel_registry();
+        let status = |delivered: &DeliveredKernel| {
+            let state = if delivered.handle.is_none() {
+                KernelSwapState::Released
+            } else if registry.is_pinned(&delivered.kernel) {
+                KernelSwapState::Pinned
+            } else if self.is_to_release(delivered) {
+                KernelSwapState::Draining {
+                    holders: registry.old_pin_set_holders(&delivered.kernel).unwrap_or(0),
+                }
+            } else if self.is_kept(delivered) {
+                KernelSwapState::KeptForRollback
+            } else {
+                KernelSwapState::Prepared
+            };
+            KernelSwapStatus {
+                bundle: delivered.record.identity().clone(),
+                operator: delivered.operator.clone(),
+                state,
+                revoked: delivered.revoked,
+            }
+        };
+        let counters = self.kernel_delivery.counters;
+        KernelSwapReport {
+            kernels: self.delivered_kernels().map(status).collect(),
+            swaps: counters.swaps,
+            rollbacks: counters.rollbacks,
+            revocations: counters.revocations,
+            releases: counters.releases,
+            drains: counters.drains,
+            pin_sets: registry.pin_set_count(),
+        }
+    }
+}

@@ -52,7 +52,7 @@ pub(crate) struct Script {
     pub(crate) handle: Mutex<Option<PreparedKernelId>>,
     pub(crate) requests: Mutex<Vec<KernelPreparationRequest>>,
     pub(crate) released: Mutex<Vec<PreparedKernelId>>,
-    in_use: Mutex<bool>,
+    pub(crate) in_use: Mutex<bool>,
 }
 
 /// Reference CPU that also says it prepares `nvidia:cubin` kernels.
