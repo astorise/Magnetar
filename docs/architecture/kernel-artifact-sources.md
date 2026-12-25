@@ -148,10 +148,11 @@ by a positive integer. For example, a flat grid can use
 
 Derived sizes use exact specialization dimensions. Matmul binds its two
 inputs to `[m,k]` and `[k,n]`, silu-mul to two `[rows,width]` tensors and
-rmsnorm to `[rows,width]` and a weight of length `width` when required.
-Other derived shapes, optional inputs and unbounded i32 attributes are
-rejected. The Provider still needs to enforce invocation shapes and the
-actual Device limits before use.
+rmsnorm to `[rows,width]` and a weight of length `width`. An optional input,
+such as that weight, is accepted only when the specialization lists it in
+`bound_inputs` and the kernel is passed it. Other derived shapes and
+unbounded i32 attributes are rejected. The Provider still needs to enforce
+invocation shapes and the actual Device limits before use.
 
 The `magnetar:cpu-elf@1` metadata models the feature mask of the CPU
 Provider's C table. Target and host architecture must match. Only a subset
@@ -159,9 +160,16 @@ of the host's usable, policy-capped features is eligible. Unknown bits and
 bits for another architecture fail closed. Native code would run in process
 without isolation.
 
-These are contract checks. The Runtime's tests use a scripted Provider, so no
-external image has been launched or benchmarked through this path. Hardware
-qualification and capture lifetime tests remain pending.
+These are contract checks. The Runtime's tests use a scripted Provider.
+
+`tools/kernel-bundle-fixture` compiles checked-in `silu-mul` and `rmsnorm`
+sources with NVRTC and signs them with the caller's key. The Device test
+`external_kernel_serves_a_real_checkpoint` of
+`integration-tests/production-loading` qualifies them against the Reference CPU
+and serves `silu-mul` pinned on Qwen2.5-0.5B (the `external-kernel` group of the
+GPU smoke test). No external image has been launched through this path yet.
+`rmsnorm` is not served there: the model binds its weight, and the CUDA
+Provider prepares only the form without one.
 
 ## Runtime delivery
 
@@ -241,6 +249,10 @@ permitted, is revoked in the registry and released. A delivery that meets a
 revocation does the same for what it revokes. The Runtime does not watch the
 trust store: the deployment must call this when the store changes. A release
 the Provider refuses (`InUse`) is reported, and retried on the next call.
+
+A pin or a revocation also reaches a request that is decoding. At its next step
+the request selects its plan again and every captured step is dropped, since a
+replay reads no registry. That releases what a capture held.
 
 ## Non-goals
 

@@ -25,21 +25,38 @@ Runtime activation requires lot 0. No Provider enables external loading.
 
 ## 4. Fixture and CI
 
-- [ ] 4.1 `tools/kernel-bundle-fixture`: compile checked-in `silu_mul.cu` and `rmsnorm.cu` with NVRTC to an `sm_86` CUBIN; write a Kernel Exchange Bundle with the launch extension; sign the manifest digest with an ephemeral job key.
+- [x] 4.1 `tools/kernel-bundle-fixture`: compile checked-in `silu_mul.cu` and `rmsnorm.cu` with NVRTC to an `sm_86` CUBIN; write a Kernel Exchange Bundle with the launch extension; sign the manifest digest with an ephemeral job key.
+  Test: `nvrtc_compiles_each_fixture_into_a_bundle`. It skips on a machine without NVRTC.
 - [ ] 4.2 A GPU job (`gpu-runner-smoke.yml`):
   - build the fixtures;
   - configure a test trust store and permission set limited to the job key and `nvidia:cubin` on the CUDA Provider;
   - ingest, qualify, prepare, pin, run.
+  Written, not run: the `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Missing: a GPU run.
 
 ## 5. Tests and qualification
 
 - [ ] 5.1 Contract tests: no capability; ineligible artifact; missing symbol; an unknown parameter kind; an index past the binding; a block over the limit; a mismatched architecture; release while captured.
-  Open. The Runtime side is tested in magnetar-runtime/src/kernel_delivery/tests.rs with a scripted Provider. The CUDA Provider's own refusals, release while captured among them, are not covered here.
+  Open: the CUDA Provider's Device tests have not been run for this change.
+  In this repository:
+  - no capability: `a_provider_without_the_capability_prepares_nothing`;
+  - ineligible artifact: `an_untrusted_bundle_is_refused`, `a_revoked_manifest_key_or_blob_is_refused`, `a_publisher_without_permission_is_refused`, `missing_and_stale_evidence_are_refused`;
+  - unknown parameter kind: `rejects_unknown_parameter_kinds_and_extra_keys`;
+  - index past the binding: `rejects_input_output_and_dimension_indices_outside_contract`;
+  - block over the limit: `rejects_block_grid_shared_memory_and_arithmetic_overflow`;
+  - mismatched architecture: `a_bundle_for_another_architecture_is_refused`, `target_check_binds_device_format_architecture_and_staged_bytes`;
+  - release while captured, Runtime side: `a_refused_release_is_reported_and_tried_again`, `a_selection_change_drops_every_captured_step`.
+
+  In the CUDA Provider (`src/executor/prepared/tests.rs`):
+  - missing symbol, block over the limit, mismatched architecture: `refused_preparations_leave_the_built_in_serving_on_real_hardware` (Device), `driver_refusals_map_to_preparation_errors`;
+  - index past the binding: `a_hand_built_descriptor_is_checked_again`;
+  - release while captured: `a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware` (Device), `a_referenced_or_unknown_kernel_is_not_released`.
 - [ ] 5.2 Differential qualification on the GPU against the Reference CPU kernel, over the specialization's shapes with tails, before preparation is offered to selection.
+  Written, not run: the bench in `integration-tests/production-loading/src/kernel_qualification_bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Its evidence and the Runtime's acceptance of it are tested without a Device. Missing: a GPU run.
 - [ ] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
   - built-in versus pinned external `silu-mul`, then `rmsnorm`, on the same job;
   - identical tokens;
   - TTFT, TPOT, p50/p95, peak device memory, preparation time and the first launch recorded in this file.
+  Written, not run: `external_kernel_serves_a_real_checkpoint` covers `silu-mul`, with the `gated-matmul` fusion off in both arms, capture, release and a revocation mid-generation. Missing: a GPU run and its figures; `rmsnorm`, whose nodes bind a weight that the CUDA Provider refuses (`bound_inputs`, two inputs).
 - [ ] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's.
 
 ## 6. Documentation
