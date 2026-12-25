@@ -1546,7 +1546,8 @@ fn the_same_pins_keep_one_identity() {
     assert_eq!(seen, seen[..2].repeat(3));
     assert_ne!(seen[0], seen[1]);
     assert!(!seen.contains(&empty.id()));
-    assert_eq!(registry.pin_sets.len(), 2);
+    // The empty set and the two others.
+    assert_eq!(registry.pin_sets.len(), 3);
 }
 
 #[test]
@@ -1554,7 +1555,9 @@ fn a_pin_set_is_forgotten_only_once_nobody_holds_it() {
     let (mut registry, external) = registry_with_external(0);
     registry.pin_kernel(&external).expect("pins");
     let held = registry.pins().clone();
-    assert!(registry.drop_unheld_pin_sets().is_empty(), "in force");
+    // The empty set was replaced; this one is in force.
+    let empty = crate::KernelPinSetId::default();
+    assert_eq!(registry.drop_unheld_pin_sets(), [empty]);
     registry
         .swap_pins(std::slice::from_ref(&external), &[])
         .expect("unpins");
@@ -1567,7 +1570,28 @@ fn a_pin_set_is_forgotten_only_once_nobody_holds_it() {
     // The same pins again are another set: nothing keyed on the old id applies.
     registry.pin_kernel(&external).expect("pins");
     assert_ne!(registry.pins().id(), id);
-    assert_eq!(registry.pin_set_count(), 1);
+}
+
+#[test]
+fn the_empty_pin_set_is_forgotten_like_another() {
+    let (mut registry, external) = registry_with_external(0);
+    let empty = crate::KernelPinSetId::default();
+    let held = registry.pins().clone();
+    assert!(registry.drop_unheld_pin_sets().is_empty(), "in force");
+    for held in [Some(held), None] {
+        registry.pin_kernel(&external).expect("pins");
+        assert_eq!(registry.old_pin_set_count(), 1);
+        if let Some(held) = held {
+            assert!(registry.drop_unheld_pin_sets().is_empty(), "held");
+            drop(held);
+        }
+        assert_eq!(registry.drop_unheld_pin_sets(), [empty]);
+        assert_eq!(registry.old_pin_set_count(), 0);
+        registry
+            .swap_pins(std::slice::from_ref(&external), &[])
+            .expect("unpins");
+        assert_eq!(registry.pins().id(), empty);
+    }
 }
 
 #[test]
