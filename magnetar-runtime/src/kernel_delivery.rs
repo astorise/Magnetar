@@ -13,8 +13,9 @@
 //! [`KernelPreparationTicket::prepare`], on any thread, then
 //! [`Runtime::complete_kernel_delivery`].
 //!
-//! A prepared kernel changes nothing that runs until the configuration pins
-//! it ([`crate::RuntimeConfig::kernel_pins`]).
+//! A prepared kernel changes nothing that runs until it is pinned, by the
+//! configuration ([`crate::RuntimeConfig::kernel_pins`]) or by
+//! [`Runtime::swap_kernel_pin`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -174,18 +175,20 @@ fn refused(step: KernelDeliveryStep, reason: impl Into<String>) -> KernelDeliver
     refuse(step, KernelDeliveryCause::Refused(reason.into()))
 }
 
-/// Why a configured pin is not in force.
+/// Why a pin asked for is not in force.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KernelPinRefusalReason {
-    /// No delivery of the pinned bundle has been attempted.
+    /// No kernel of the bundle has been prepared.
     Absent,
     /// The kernel was revoked after it was prepared.
     Revoked,
-    /// A delivery of the pinned bundle was refused.
+    /// A delivery of the pinned bundle, or its pin, was refused.
     NotPrepared(KernelDeliveryError),
+    /// The bundle's kernel serves another operator.
+    OtherOperator,
 }
 
-/// A configured pin that selection goes on without.
+/// A pin asked for, which selection goes on without.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelPinRefusal {
     pub operator: OperatorId,
@@ -205,6 +208,9 @@ impl fmt::Display for KernelPinRefusal {
             KernelPinRefusalReason::Absent => f.write_str("no such kernel is prepared"),
             KernelPinRefusalReason::Revoked => f.write_str("the kernel is revoked"),
             KernelPinRefusalReason::NotPrepared(error) => write!(f, "{error}"),
+            KernelPinRefusalReason::OtherOperator => {
+                f.write_str("the kernel serves another operator")
+            }
         }
     }
 }
@@ -238,6 +244,8 @@ pub struct KernelRevocation {
 #[derive(Default)]
 pub(crate) struct KernelDeliveryState {
     delivered: BTreeMap<String, DeliveredKernel>,
+    /// The bundle asked for each operator: the configuration's, until a swap.
+    pins: BTreeMap<OperatorId, KernelBundleIdentity>,
     pin_refusals: BTreeMap<OperatorId, KernelPinRefusal>,
     /// Manifest digests revoked while this Runtime ran: a later store that
     /// forgets a revocation does not bring the bundle back.
@@ -250,6 +258,7 @@ impl KernelDeliveryState {
     /// Every configured pin starts refused: nothing is prepared yet.
     pub(crate) fn new(pins: &BTreeMap<OperatorId, KernelBundleIdentity>) -> Self {
         Self {
+            pins: pins.clone(),
             pin_refusals: pins
                 .iter()
                 .map(|(operator, bundle)| {
@@ -966,7 +975,7 @@ impl Runtime {
         }
         // Before the Runtime keeps the handle: a kernel it cannot pin is
         // released, not left registered with nobody to revoke it.
-        if self.runtime_config().kernel_pins.get(&admitted.operator) == Some(&admitted.bundle) {
+        if self.kernel_delivery.pins.get(&admitted.operator) == Some(&admitted.bundle) {
             let registry = self.kernel_registry_mut();
             if let Err(error) = registry.pin_kernel(&kernel) {
                 registry.revoke_kernel(&kernel, "pinning failed");
@@ -1087,7 +1096,77 @@ impl Runtime {
         self.kernel_delivery.delivered.values()
     }
 
-    /// The configured pins that are not in force, and why.
+    /// Pins the delivered kernel of `bundle` for `operator`, or no kernel
+    /// with `None`, in one change, and returns the bundle that was pinned:
+    /// swapping back to it is the rollback. Only later requests see the
+    /// change. The kernel unpinned stays prepared.
+    pub fn swap_kernel_pin(
+        &mut self,
+        operator: &OperatorId,
+        bundle: Option<&KernelBundleIdentity>,
+    ) -> Result<Option<KernelBundleIdentity>, KernelPinRefusal> {
+        let refusal = |bundle: &KernelBundleIdentity, reason| KernelPinRefusal {
+            operator: operator.clone(),
+            bundle: bundle.clone(),
+            reason,
+        };
+        let delivered = &self.kernel_delivery.delivered;
+        let serves = |kernel: &&DeliveredKernel| kernel.operator == *operator;
+        let mut pin = Vec::new();
+        if let Some(bundle) = bundle {
+            let of_bundle = || {
+                delivered
+                    .values()
+                    .filter(|kernel| kernel.record.identity() == bundle)
+            };
+            pin = of_bundle()
+                .filter(serves)
+                .filter(|kernel| !kernel.revoked)
+                .map(|kernel| kernel.kernel.clone())
+                .collect();
+            if pin.is_empty() {
+                let reason = if of_bundle().any(|kernel| serves(&kernel)) {
+                    KernelPinRefusalReason::Revoked
+                } else if of_bundle().next().is_some() {
+                    KernelPinRefusalReason::OtherOperator
+                } else {
+                    KernelPinRefusalReason::Absent
+                };
+                return Err(refusal(bundle, reason));
+            }
+        }
+        let registry = self.kernel_registry();
+        let previous = delivered
+            .values()
+            .filter(serves)
+            .find(|kernel| registry.is_pinned(&kernel.kernel))
+            .map(|kernel| kernel.record.identity().clone());
+        let unpin: Vec<KernelId> = delivered
+            .values()
+            .filter(serves)
+            .map(|kernel| kernel.kernel.clone())
+            .collect();
+        if let Err(error) = self.kernel_registry_mut().swap_pins(&unpin, &pin) {
+            let error = refuse(
+                KernelDeliveryStep::Registration,
+                KernelDeliveryCause::Registry(error),
+            );
+            let bundle = bundle.expect("only a pin can be refused");
+            return Err(refusal(bundle, KernelPinRefusalReason::NotPrepared(error)));
+        }
+        match bundle {
+            Some(bundle) => self
+                .kernel_delivery
+                .pins
+                .insert(operator.clone(), bundle.clone()),
+            None => self.kernel_delivery.pins.remove(operator),
+        };
+        self.kernel_delivery.pin_refusals.remove(operator);
+        Ok(previous)
+    }
+
+    /// The pins asked for, by the configuration or a swap, that are not in
+    /// force, and why.
     pub fn kernel_pin_refusals(&self) -> impl Iterator<Item = &KernelPinRefusal> {
         self.kernel_delivery.pin_refusals.values()
     }
@@ -1107,7 +1186,7 @@ impl Runtime {
         manifest: &KernelBlobDigest,
         error: &KernelDeliveryError,
     ) {
-        let Some(bundle) = self.runtime_config().kernel_pins.get(operator).cloned() else {
+        let Some(bundle) = self.kernel_delivery.pins.get(operator).cloned() else {
             return;
         };
         // A pin already in force stays in force.

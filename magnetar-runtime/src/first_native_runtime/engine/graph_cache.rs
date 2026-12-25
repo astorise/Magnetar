@@ -215,13 +215,12 @@ pub(crate) struct CachedGraphs {
     /// Digest of the graphs' content (`graph_content_fingerprint`), taken
     /// once when they were built. Part of every plan's cache key.
     pub(in crate::first_native_runtime) fingerprint: u64,
-    /// The Prepared Execution Plans last prepared for these graphs, with
-    /// what they were prepared against: one plan generation, replaced as
-    /// soon as its key or its bindings stop matching. A request whose key
-    /// matches and whose bindings still validate starts from a copy instead
-    /// of selecting a Kernel for every node again.
-    pub(in crate::first_native_runtime) plans:
-        std::sync::Mutex<Option<(FirstNativePlanCacheKey, FirstNativePreparedPlans)>>,
+    /// The Prepared Execution Plans last prepared for these graphs under
+    /// each pin set, with what they were prepared against, replaced as soon
+    /// as its key or its bindings stop matching. A request whose key matches
+    /// and whose bindings still validate starts from a copy instead of
+    /// selecting a Kernel for every node again.
+    pub(in crate::first_native_runtime) plans: PlanCache<FirstNativePreparedPlans>,
     /// The activation peaks of the prefill graph against the plan with this
     /// fingerprint (`prefill_admission::activation_peaks`), walked once per
     /// plan. The fingerprint covers the plan's bindings, so a rebind misses;
@@ -244,7 +243,7 @@ pub(crate) struct CachedExtendGraph {
     pub(in crate::first_native_runtime) memo: GraphExecutionMemo,
     pub(in crate::first_native_runtime) recurrent: bool,
     pub(in crate::first_native_runtime) fingerprint: u64,
-    plans: std::sync::Mutex<Option<(FirstNativePlanCacheKey, PreparedExecutionPlan)>>,
+    plans: PlanCache<PreparedExecutionPlan>,
     preparations: std::sync::atomic::AtomicU64,
     invalidations: std::sync::atomic::AtomicU64,
 }
@@ -337,10 +336,51 @@ pub(crate) struct FirstNativePlanCacheKey {
     /// simple and conservative.
     pub(in crate::first_native_runtime) devices: Vec<(DeviceId, DeviceAvailability)>,
     pub(in crate::first_native_runtime) registry_revision: u64,
+    /// The pins the plans' Kernels were selected under.
+    pub(in crate::first_native_runtime) pin_set: KernelPinSetId,
     /// `CachedGraphs::fingerprint`: the graphs the plans were prepared for.
     pub(in crate::first_native_runtime) graph_fingerprint: u64,
     /// The prompt length the plans were prepared for.
     pub(in crate::first_native_runtime) prompt_token_count: u64,
+}
+
+/// How many pin sets one cached graph keeps plans for: the pins in force and
+/// those requests still running hold.
+const PLAN_CACHE_PIN_SETS: usize = 4;
+
+/// One entry per pin set, so that requests holding different sets do not
+/// replace each other's plans.
+pub(in crate::first_native_runtime) type PlanCache<T> =
+    std::sync::Mutex<Vec<(FirstNativePlanCacheKey, T)>>;
+
+/// A copy of the plans cached for `key`, if `current` still accepts them. An
+/// entry of its pin set that no longer serves is dropped and counted.
+fn cached_plans<T: Clone>(
+    cache: &PlanCache<T>,
+    key: &FirstNativePlanCacheKey,
+    current: impl FnOnce(&T) -> bool,
+    invalidations: &std::sync::atomic::AtomicU64,
+) -> Option<T> {
+    let mut entries = cache.lock().unwrap();
+    let index = entries
+        .iter()
+        .position(|(cached, _)| cached.pin_set == key.pin_set)?;
+    let (cached, plans) = &entries[index];
+    if cached == key && current(plans) {
+        return Some(plans.clone());
+    }
+    entries.remove(index);
+    invalidations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    None
+}
+
+fn cache_plans<T>(cache: &PlanCache<T>, key: FirstNativePlanCacheKey, plans: T) {
+    let mut entries = cache.lock().unwrap();
+    entries.retain(|(cached, _)| cached.pin_set != key.pin_set);
+    if entries.len() == PLAN_CACHE_PIN_SETS {
+        entries.remove(0);
+    }
+    entries.push((key, plans));
 }
 
 /// The Devices `provider` exposes and their availability now, in Device ID
@@ -451,7 +491,7 @@ impl CachedGraphs {
             prefill_memo: GraphExecutionMemo::default(),
             decode_memo: GraphExecutionMemo::default(),
             fingerprint,
-            plans: std::sync::Mutex::new(None),
+            plans: PlanCache::default(),
             prefill_peaks: std::sync::Mutex::new(None),
             preparations: std::sync::atomic::AtomicU64::new(0),
             invalidations: std::sync::atomic::AtomicU64::new(0),
@@ -484,8 +524,8 @@ impl CachedGraphs {
 
     /// Prepared plans for these graphs: a copy of the cached ones when
     /// they were prepared against exactly `runtime`'s current instance
-    /// revision, `provider` and registry revision, freshly prepared (and
-    /// cached) otherwise. A plan is never shared: every request mutates
+    /// revision, `provider`, registry revision and pins, freshly prepared
+    /// (and cached) otherwise. A plan is never shared: every request mutates
     /// its own copy.
     pub(crate) fn prepared_plans(
         &self,
@@ -494,6 +534,24 @@ impl CachedGraphs {
         prompt_token_count: u64,
         provider: &ProviderBinding,
     ) -> Result<FirstNativePreparedPlans, E2eConformanceError> {
+        self.prepared_plans_under(
+            runtime,
+            instance,
+            prompt_token_count,
+            provider,
+            runtime.kernel_registry().pins(),
+        )
+    }
+
+    /// [`Self::prepared_plans`] for a request holding `pins`.
+    pub(crate) fn prepared_plans_under(
+        &self,
+        runtime: &Runtime,
+        instance: &ModelInstanceId,
+        prompt_token_count: u64,
+        provider: &ProviderBinding,
+        pins: &KernelPinSet,
+    ) -> Result<FirstNativePreparedPlans, E2eConformanceError> {
         let status = require_ready_first_native_instance(runtime, instance)?;
         let key = FirstNativePlanCacheKey {
             instance: instance.clone(),
@@ -501,6 +559,7 @@ impl CachedGraphs {
             provider: provider.clone(),
             devices: provider_device_states(runtime, provider),
             registry_revision: runtime.kernel_registry().revision(),
+            pin_set: pins.id(),
             graph_fingerprint: self.fingerprint,
             prompt_token_count,
         };
@@ -511,23 +570,12 @@ impl CachedGraphs {
         // is dropped before anything is submitted, and the plans are prepared
         // again below, where a state that is still not ready or feasible
         // fails the request instead of being cached.
-        {
-            let mut slot = self.plans.lock().unwrap();
-            match slot.as_ref() {
-                Some((cached_key, plans))
-                    if *cached_key == key
-                        && plan_bindings_current(runtime.kernel_registry(), plans)
-                        && plans_pass_live_guards(runtime, provider, plans, prompt_token_count) =>
-                {
-                    return Ok(plans.clone());
-                }
-                Some(_) => {
-                    *slot = None;
-                    self.invalidations
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                None => {}
-            }
+        let current = |plans: &FirstNativePreparedPlans| {
+            plan_bindings_current(runtime.kernel_registry(), plans)
+                && plans_pass_live_guards(runtime, provider, plans, prompt_token_count)
+        };
+        if let Some(plans) = cached_plans(&self.plans, &key, current, &self.invalidations) {
+            return Ok(plans);
         }
         let plans = prepare_first_native_execution_plans_serving(
             runtime,
@@ -540,23 +588,25 @@ impl CachedGraphs {
                 prompt_token_count
             },
             provider,
+            pins,
         )?;
         self.preparations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *self.plans.lock().unwrap() = Some((key, plans.clone()));
+        cache_plans(&self.plans, key, plans.clone());
         Ok(plans)
     }
 
-    /// Selects `plan`'s Kernels again if a pin or a revocation came after it
-    /// was prepared: a request already running follows both at its next step.
-    pub(crate) fn follow_selection(
+    /// Selects `plan`'s Kernels again, under the pins it holds, if a
+    /// revocation came after it was prepared: a request already running
+    /// follows it at its next step.
+    pub(crate) fn follow_revocations(
         &self,
         runtime: &Runtime,
         instance: &ModelInstanceId,
         prompt_token_count: u64,
         plan: &mut PreparedExecutionPlan,
     ) -> Result<(), InferenceApiError> {
-        if plan.selection_epoch == runtime.kernel_registry().selection_epoch() {
+        if plan.revocation_epoch == runtime.kernel_registry().revocation_epoch() {
             return Ok(());
         }
         let failed = |reason: String| InferenceApiError::GraphPlanningFailed { reason };
@@ -566,7 +616,13 @@ impl CachedGraphs {
             .clone()
             .ok_or_else(|| failed("the prepared plan names no Provider".into()))?;
         let plans = self
-            .prepared_plans(runtime, instance, prompt_token_count, &provider)
+            .prepared_plans_under(
+                runtime,
+                instance,
+                prompt_token_count,
+                &provider,
+                &plan.pin_set,
+            )
             .map_err(crate::first_native_runtime::prepared_plans::plan_preparation_error)?;
         *plan = if plan.scope.phase == PreparedExecutionPhase::Prefill {
             plans.prefill
@@ -597,7 +653,7 @@ impl CachedExtendGraph {
             memo: GraphExecutionMemo::default(),
             recurrent,
             fingerprint,
-            plans: std::sync::Mutex::new(None),
+            plans: PlanCache::default(),
             preparations: std::sync::atomic::AtomicU64::new(0),
             invalidations: std::sync::atomic::AtomicU64::new(0),
         }
@@ -613,6 +669,7 @@ impl CachedExtendGraph {
         instance: &ModelInstanceId,
         sequence_length: u64,
         provider: &ProviderBinding,
+        pins: &KernelPinSet,
     ) -> Result<PreparedExecutionPlan, E2eConformanceError> {
         let status = require_ready_first_native_instance(runtime, instance)?;
         let mutation_version = status.status().mutation_version;
@@ -622,45 +679,37 @@ impl CachedExtendGraph {
             provider: provider.clone(),
             devices: provider_device_states(runtime, provider),
             registry_revision: runtime.kernel_registry().revision(),
+            pin_set: pins.id(),
             graph_fingerprint: self.fingerprint,
             prompt_token_count: sequence_length,
         };
-        {
-            let mut slot = self.plans.lock().unwrap();
-            match slot.as_ref() {
-                Some((cached_key, plan))
-                    if *cached_key == key
-                        && prepared_plan_bindings_current(runtime.kernel_registry(), plan)
-                        && prepared_plan_passes_live_guards(
-                            runtime,
-                            provider,
-                            plan,
-                            PreparedExecutionPhase::Decode,
-                            sequence_length,
-                        ) =>
-                {
-                    return Ok(plan.clone());
-                }
-                Some(_) => {
-                    *slot = None;
-                    self.invalidations
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                None => {}
-            }
+        let current = |plan: &PreparedExecutionPlan| {
+            prepared_plan_bindings_current(runtime.kernel_registry(), plan)
+                && prepared_plan_passes_live_guards(
+                    runtime,
+                    provider,
+                    plan,
+                    PreparedExecutionPhase::Decode,
+                    sequence_length,
+                )
+        };
+        if let Some(plan) = cached_plans(&self.plans, &key, current, &self.invalidations) {
+            return Ok(plan);
         }
-        let plan = prepare_first_native_plan_for_graph(
+        let plan = prepare_first_native_plan_serving(
             runtime,
             &self.graph,
             instance,
             mutation_version,
             sequence_length,
+            sequence_length,
             PreparedExecutionPlanGeneration::new(1),
             provider,
+            pins,
         )?;
         self.preparations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *self.plans.lock().unwrap() = Some((key, plan.clone()));
+        cache_plans(&self.plans, key, plan.clone());
         Ok(plan)
     }
 
@@ -673,6 +722,12 @@ impl CachedExtendGraph {
     pub(crate) fn invalidations(&self) -> u64 {
         self.invalidations
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_plans(&self) -> Vec<PreparedExecutionPlan> {
+        let entries = self.plans.lock().unwrap();
+        entries.iter().map(|(_, plan)| plan.clone()).collect()
     }
 }
 

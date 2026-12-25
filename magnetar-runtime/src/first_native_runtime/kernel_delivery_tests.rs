@@ -1,12 +1,17 @@
 //! A delivered kernel against the first-native dispatch path, with the
 //! scripted Provider of `kernel_delivery::tests`: nothing here runs CUDA.
 
-use super::tests::new_kv_lifecycle_engine;
+use super::tests::{
+    ReplayingExecutor, new_copy_based_kv_lifecycle_engine, new_kv_lifecycle_engine,
+};
 use super::*;
+use crate::device::Device;
+use crate::inference_api::RuntimeModelExecutionEngine;
 use crate::kernel_delivery::DeliveredKernel;
 use crate::kernel_delivery::tests::{
     Delivery, ScriptedProvider, config, delivery, delivery_for, pinning,
 };
+use crate::kernel_preparation::ProviderKernelPreparationApi;
 
 /// [`FirstNativeChatSession::open`] over a Runtime with `configuration`.
 fn open(configuration: RuntimeConfig) -> (FirstNativeChatSession, ScriptedProvider) {
@@ -162,20 +167,78 @@ fn a_turn_decodes_while_a_preparation_is_blocked() {
         .expect("registered");
 }
 
-/// A pin and a revocation reach a request already decoding: its plan is
-/// selected again at its next step.
-#[test]
-fn a_running_request_follows_a_pin_and_a_revocation() {
-    let delivery = delivery_for("running", 1, 4, 4);
+/// Pins `to` in place of `from`.
+pub(super) fn repin(runtime: &mut Runtime, from: &DeliveredKernel, to: &DeliveredKernel) {
+    let previous = runtime
+        .swap_kernel_pin(&to.operator, Some(to.record.identity()))
+        .expect("swaps");
+    assert_eq!(previous.as_ref(), Some(from.record.identity()));
+}
+
+/// A revocation of a kernel nothing runs: every running request selects its
+/// kernels again.
+pub(super) fn revoke_another(runtime: &mut Runtime, delivered: &DeliveredKernel) {
+    let mut unknown = delivered.kernel.clone();
+    unknown.name = "unrelated".into();
+    runtime
+        .kernel_registry_mut()
+        .revoke_kernel(&unknown, "test");
+}
+
+/// The delivered kernels `plan` is bound to.
+pub(super) fn delivered_in(plan: &PreparedExecutionPlan) -> BTreeSet<String> {
+    plan.node_bindings
+        .iter()
+        .filter(|binding| binding.kernel.name.starts_with("test.prepared/"))
+        .map(|binding| binding.kernel.name.clone())
+        .collect()
+}
+
+pub(super) fn names(kernels: &[&DeliveredKernel]) -> BTreeSet<String> {
+    kernels
+        .iter()
+        .map(|delivered| delivered.kernel.name.clone())
+        .collect()
+}
+
+/// An engine's Runtime over a scripted Provider.
+struct Served {
+    fixture: E2eFixture,
+    runtime: Runtime,
+    instance: ModelInstanceId,
+    engine: E2eRuntimeModelExecutionEngine,
+    script: ScriptedProvider,
+}
+
+/// A request between its steps.
+struct Running {
+    request: GenerationRequest,
+    plans: FirstNativePreparedPlans,
+    generated: Vec<TokenId>,
+}
+
+fn served(
+    configuration: RuntimeConfig,
+    engine: impl FnOnce(&E2eFixture) -> E2eRuntimeModelExecutionEngine,
+) -> Served {
     let provider = ScriptedProvider::new();
-    let script = provider.sharing();
     provider.run_prepared_as_matmul();
+    let script = provider.sharing();
+    serve(configuration, engine, Arc::new(provider), script)
+}
+
+fn serve(
+    configuration: RuntimeConfig,
+    engine: impl FnOnce(&E2eFixture) -> E2eRuntimeModelExecutionEngine,
+    provider: Arc<dyn Provider>,
+    script: ScriptedProvider,
+) -> Served {
     let fixture = e2e_fixture().expect("fixture builds");
-    let engine = Arc::new(new_kv_lifecycle_engine(&fixture));
+    let engine = engine(&fixture);
     let mut runtime = Runtime::builder()
-        .register_provider(Arc::new(provider))
-        .config(pinning(&delivery))
-        .model_execution_engine(engine.clone())
+        .register_provider(provider)
+        .config(configuration)
+        .model_execution_engine(Arc::new(engine.clone()))
         .trust_store(
             ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
         )
@@ -184,67 +247,481 @@ fn a_running_request_follows_a_pin_and_a_revocation() {
     register_prepared_kernels_for_provider(&mut runtime, &script).expect("built-ins prepare");
     let (instance, _memory) =
         load_fixture_instance(&fixture, &mut runtime).expect("instance loads");
-    let tokenized = tokenize_prompt_input(
-        &fixture.tokenizer,
-        TokenizationRequest::new(PromptInput::TokenIds(vec![1, 2])),
-        None,
-    )
-    .expect("tokenizes");
-    let request = prepare_generation(
-        &runtime,
-        build_generation_request(
-            GenerationRequestId::new("running").expect("id"),
+    Served {
+        fixture,
+        runtime,
+        instance,
+        engine,
+        script,
+    }
+}
+
+impl Served {
+    fn deliver(&mut self, delivery: &Delivery) -> DeliveredKernel {
+        self.runtime
+            .deliver_kernel(&delivery.request(), &mut || 0)
+            .expect("delivered")
+    }
+
+    /// A request over `[1, 2]`, its plans prepared under the pins in force,
+    /// prefilled and committed.
+    fn start(&mut self, id: &str) -> Running {
+        let tokenized = tokenize_prompt_input(
+            &self.fixture.tokenizer,
+            TokenizationRequest::new(PromptInput::TokenIds(vec![1, 2])),
             None,
-            GenerationModelReference::ModelInstance(instance.clone()),
-            generation_tokenizer_reference(&fixture),
-            tokenized,
-            8,
-            GenerationParameters::greedy(),
-            StopConditions::default(),
-            StreamingMode::Disabled,
-        ),
-    )
-    .expect("request");
-    let mut plans = first_native_plans_for_prompt(
-        &runtime,
-        &fixture,
-        &instance,
-        request.input_token_ids.len() as u64,
-    )
-    .expect("plans");
-    let prefill = engine
-        .execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
-        .expect("prefill");
-    engine
-        .commit_generation_step(&mut runtime, &request, &[], 1, &prefill)
-        .expect("commit");
-    let mut generated = vec![1];
-    let mut decode = |runtime: &mut Runtime| {
-        let step = engine
-            .execute_generation_step(runtime, &request, &generated, Some(&mut plans.decode))
-            .expect("decode");
-        engine
-            .commit_generation_step(runtime, &request, &generated, 2, &step)
+        )
+        .expect("tokenizes");
+        let request = prepare_generation(
+            &self.runtime,
+            build_generation_request(
+                GenerationRequestId::new(id).expect("id"),
+                None,
+                GenerationModelReference::ModelInstance(self.instance.clone()),
+                generation_tokenizer_reference(&self.fixture),
+                tokenized,
+                8,
+                GenerationParameters::greedy(),
+                StopConditions::default(),
+                StreamingMode::Disabled,
+            ),
+        )
+        .expect("request");
+        let mut plans = self.plans(request.input_token_ids.len() as u64);
+        let prefill = self
+            .engine
+            .execute_generation_step(&mut self.runtime, &request, &[], Some(&mut plans.prefill))
+            .expect("prefill");
+        self.engine
+            .commit_generation_step(&mut self.runtime, &request, &[], 1, &prefill)
             .expect("commit");
-        generated.push(2);
-        step.node_events
+        Running {
+            request,
+            plans,
+            generated: vec![1],
+        }
+    }
+
+    fn plans(&mut self, prompt_tokens: u64) -> FirstNativePreparedPlans {
+        let Some(cache) = &self.engine.graph_cache else {
+            return first_native_plans_for_prompt(
+                &self.runtime,
+                &self.fixture,
+                &self.instance,
+                prompt_tokens,
+            )
+            .expect("plans");
+        };
+        let length = cache.prefill_graph_length(prompt_tokens);
+        let graphs = cache.get(length).unwrap_or_else(|| {
+            let graphs = first_native_component_graphs_for_prompt(&self.fixture, length)
+                .expect("graphs build");
+            let graphs = Arc::new(cache.prepare(&self.runtime, graphs, length));
+            cache.insert(length, Arc::clone(&graphs));
+            graphs
+        });
+        graphs
+            .prepared_plans(
+                &self.runtime,
+                &self.instance,
+                length,
+                &ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+            )
+            .expect("plans")
+    }
+
+    fn try_decode(&mut self, running: &mut Running) -> Result<Vec<String>, InferenceApiError> {
+        let step = self.engine.execute_generation_step(
+            &mut self.runtime,
+            &running.request,
+            &running.generated,
+            Some(&mut running.plans.decode),
+        )?;
+        self.engine.commit_generation_step(
+            &mut self.runtime,
+            &running.request,
+            &running.generated,
+            2,
+            &step,
+        )?;
+        running.generated.push(2);
+        Ok(step
+            .node_events
             .iter()
             .filter_map(|event| event.pinned_kernel.clone())
-            .collect::<Vec<_>>()
-    };
+            .collect())
+    }
 
-    assert_eq!(decode(&mut runtime), Vec::<String>::new());
-    let kernel = runtime
-        .deliver_kernel(&delivery.request(), &mut || 0)
-        .expect("delivered")
-        .kernel;
-    let pinned = decode(&mut runtime);
-    assert!(!pinned.is_empty());
-    assert!(pinned.iter().all(|name| *name == kernel.name));
+    /// One decode step: the delivered kernels its per-node events name.
+    fn decode(&mut self, running: &mut Running) -> BTreeSet<String> {
+        self.try_decode(running)
+            .expect("decode")
+            .into_iter()
+            .collect()
+    }
+
+    fn finish(&mut self, running: Running) {
+        self.engine
+            .release_request_state(&mut self.runtime, &running.request)
+            .expect("released");
+    }
+}
+
+/// Decode steps run per node, so that each names its kernels.
+fn per_node(configuration: RuntimeConfig) -> Served {
+    served(configuration, |fixture| {
+        let engine = new_kv_lifecycle_engine(fixture);
+        engine.step_replay.set_program_enabled(false);
+        engine
+    })
+}
+
+/// A pin leaves a running request on its kernels; a new request takes it. A
+/// revocation reaches the running one.
+#[test]
+fn a_running_request_keeps_its_kernels_until_a_revocation() {
+    let delivery = delivery_for("running", 1, 4, 4);
+    let mut served = per_node(pinning(&delivery));
+    let mut before = served.start("before");
+    assert!(served.decode(&mut before).is_empty());
+    let delivered = served.deliver(&delivery);
+    assert!(served.decode(&mut before).is_empty());
+
+    let mut after = served.start("after");
+    assert_eq!(served.decode(&mut after), names(&[&delivered]));
+    assert!(served.decode(&mut before).is_empty());
 
     let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
     let revoked = delivery.trust.clone().revoke_key(key_id);
-    assert_eq!(runtime.revoke_delivered_kernels(&revoked).len(), 1);
-    assert_eq!(decode(&mut runtime), Vec::<String>::new());
-    assert_eq!(script.script.released.lock().unwrap().len(), 1);
+    assert_eq!(served.runtime.revoke_delivered_kernels(&revoked).len(), 1);
+    assert!(served.decode(&mut after).is_empty());
+    assert_eq!(served.script.script.released.lock().unwrap().len(), 1);
+}
+
+/// Two generations run side by side, each request on the one it started
+/// with, step by step.
+#[test]
+fn a_swap_leaves_each_request_on_its_generation() {
+    let first = delivery_for("n", 1, 4, 4);
+    let second = delivery_for("n+1", 1, 4, 4);
+    let mut served = per_node(pinning(&first));
+    let n = served.deliver(&first);
+    let next = served.deliver(&second);
+    let (on_n, on_next) = (names(&[&n]), names(&[&next]));
+
+    let mut a = served.start("a");
+    assert_eq!(served.decode(&mut a), on_n);
+    repin(&mut served.runtime, &n, &next);
+    assert_eq!(served.decode(&mut a), on_n);
+    let mut b = served.start("b");
+    assert_eq!(served.decode(&mut b), on_next);
+    assert_eq!(served.decode(&mut a), on_n);
+    // A selects again, under the pins it holds.
+    revoke_another(&mut served.runtime, &n);
+    assert_eq!(served.decode(&mut a), on_n);
+    assert_eq!(served.decode(&mut b), on_next);
+
+    repin(&mut served.runtime, &next, &n);
+    let mut c = served.start("c");
+    assert_eq!(c.plans.decode.pin_set, a.plans.decode.pin_set);
+    assert_eq!(served.decode(&mut c), on_n);
+    assert_eq!(served.decode(&mut b), on_next);
+}
+
+/// The append of a copy-based history is no node of the plan: it selects its
+/// kernel at dispatch, under the plan's pins. No bundle can deliver a
+/// `concat`, so the registry is given one directly.
+#[test]
+fn a_kernel_selected_at_dispatch_follows_the_plans_pins() {
+    let mut served = served(config(), new_copy_based_kv_lifecycle_engine);
+    let mut before = served.start("before");
+    served.decode(&mut before);
+
+    let mut concat = crate::reference_cpu::reference_cpu_kernel_advertisements()
+        .into_iter()
+        .find(|advertisement| advertisement.id.operator.name() == "concat")
+        .expect("Reference CPU implements concat");
+    // The scripted executor runs this name as a matmul, so it cannot append.
+    concat.id.name = "test.prepared/concat".into();
+    concat.id.conformance_profile = None;
+    let kernel = concat.id.clone();
+    let registry = served.runtime.kernel_registry_mut();
+    registry
+        .register_external_advertisement(concat)
+        .expect("registers");
+    registry.pin_kernel(&kernel).expect("pins");
+
+    served.decode(&mut before);
+    let mut after = served.start("after");
+    assert!(served.try_decode(&mut after).is_err());
+}
+
+/// A node's optional form is checked against the pins its request holds.
+#[test]
+fn a_nodes_form_is_checked_under_the_plans_pins() {
+    let mut served = served(config(), |fixture| {
+        let mut engine = new_kv_lifecycle_engine(fixture);
+        engine.step_replay.set_program_enabled(false);
+        engine.graph_cache = Some(ComponentGraphCache::default());
+        engine
+    });
+    let cache = served.engine.graph_cache.clone().expect("cached");
+    let mut graphs = first_native_component_graphs_for_prompt(&served.fixture, 2).expect("graphs");
+    for graph in [&mut graphs.prefill, &mut graphs.decode] {
+        for node in graph.nodes.values_mut() {
+            if node.operator.name() == "embedding" {
+                let scale = OperatorAttributeValue::Float(1.0);
+                node.attributes.insert("scale".into(), scale);
+            }
+        }
+    }
+    let graphs = Arc::new(cache.prepare(&served.runtime, graphs, 2));
+    cache.insert(2, graphs);
+    let mut before = served.start("before");
+
+    // An `embedding` that declares no `scale`.
+    let mut plain = crate::reference_cpu::reference_cpu_kernel_advertisements()
+        .into_iter()
+        .find(|advertisement| advertisement.id.operator.name() == "embedding")
+        .expect("Reference CPU implements embedding");
+    plain.id.name = "test.prepared/embedding".into();
+    plain.id.conformance_profile = None;
+    plain.id.features.clear();
+    let kernel = plain.id.clone();
+    let registry = served.runtime.kernel_registry_mut();
+    registry
+        .register_external_advertisement(plain)
+        .expect("registers");
+    registry.pin_kernel(&kernel).expect("pins");
+
+    served.decode(&mut before);
+}
+
+/// [`ScriptedProvider`] over a Provider execution that captures steps.
+struct CapturingScripted {
+    scripted: ScriptedProvider,
+    executor: Arc<ReplayingExecutor>,
+}
+
+impl Provider for CapturingScripted {
+    fn metadata(&self) -> ProviderMetadata {
+        self.scripted.metadata()
+    }
+    fn register(&self, registry: &mut ProviderRegistry) -> Result<(), ProviderError> {
+        self.scripted.register(registry)
+    }
+    fn health(&self) -> ProviderHealth {
+        self.scripted.health()
+    }
+    fn devices(&self) -> Vec<Arc<dyn Device>> {
+        self.scripted.devices()
+    }
+    fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
+        self.scripted.kernel_advertisements()
+    }
+    fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
+        Some(self.executor.clone())
+    }
+    fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
+        Some(&self.scripted)
+    }
+}
+
+/// A [`Served`] whose Provider captures steps; with `buckets`, its requests
+/// use pooled stores and bucketed prefills.
+fn capturing(configuration: RuntimeConfig, buckets: bool) -> (Served, Arc<ReplayingExecutor>) {
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor
+        .inner
+        .prepared_as_matmul
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let scripted = ScriptedProvider::new();
+    let script = scripted.sharing();
+    let served = serve(
+        configuration,
+        |fixture| {
+            let mut engine = new_kv_lifecycle_engine(fixture);
+            engine.step_replay.set_enabled(true);
+            if buckets {
+                let cache = ComponentGraphCache::default();
+                cache.set_prefill_buckets(vec![8]);
+                engine.graph_cache = Some(cache);
+            }
+            engine
+        },
+        Arc::new(CapturingScripted {
+            scripted,
+            executor: executor.clone(),
+        }),
+        script,
+    );
+    (served, executor)
+}
+
+/// The delivered kernels each capture launches.
+fn captured(executor: &ReplayingExecutor) -> BTreeMap<StepCaptureId, BTreeSet<String>> {
+    let state = executor.state.lock().unwrap();
+    state
+        .captures
+        .iter()
+        .map(|(id, capture)| {
+            let kernels = capture
+                .invocations
+                .iter()
+                .map(|(_, _, invocation)| invocation.kernel.name.clone())
+                .filter(|name| name.starts_with("test.prepared/"))
+                .collect();
+            (id.clone(), kernels)
+        })
+        .collect()
+}
+
+/// The captures replayed since the last call.
+fn replayed(executor: &ReplayingExecutor) -> Vec<StepCaptureId> {
+    std::mem::take(&mut executor.state.lock().unwrap().replays)
+}
+
+/// The delivered kernels the decode captures among `ids` launch.
+fn decode_kernels(executor: &ReplayingExecutor, ids: &[StepCaptureId]) -> BTreeSet<String> {
+    let captures = captured(executor);
+    ids.iter().flat_map(|id| captures[id].clone()).collect()
+}
+
+/// A prefill and four decode steps of one request, its plans taken now.
+fn generate(served: &mut Served, id: &str) {
+    let mut running = served.start(id);
+    for _ in 0..4 {
+        served.decode(&mut running);
+    }
+    served.finish(running);
+}
+
+/// Pooled decode and bucketed prefill recordings of one store set are kept
+/// per pin set.
+#[test]
+fn a_pooled_recording_is_replayed_only_under_its_pins() {
+    let first = delivery_for("n", 1, 4, 4);
+    let second = delivery_for("n+1", 1, 4, 4);
+    let (mut served, executor) = capturing(pinning(&first), true);
+    let n = served.deliver(&first);
+    let next = served.deliver(&second);
+    let recordings = |served: &Served| {
+        (
+            served.engine.step_replay.prefill_recordings(),
+            served.engine.step_replay.pooled_decode_recordings(),
+        )
+    };
+
+    // A later request's first decode step is one position earlier than the
+    // first recording, so the second request records again.
+    for index in 0..2 {
+        generate(&mut served, &format!("n-{index}"));
+    }
+    replayed(&executor);
+    generate(&mut served, "n-2");
+    assert_eq!(recordings(&served), (1, 1));
+    let of_n: BTreeSet<_> = captured(&executor).into_keys().collect();
+    let replays = replayed(&executor);
+    assert!(replays.iter().all(|id| of_n.contains(id)));
+    assert_eq!(decode_kernels(&executor, &replays), names(&[&n]));
+
+    repin(&mut served.runtime, &n, &next);
+    for index in 0..2 {
+        generate(&mut served, &format!("next-{index}"));
+    }
+    replayed(&executor);
+    generate(&mut served, "next-2");
+    assert_eq!(recordings(&served), (2, 2));
+    assert_eq!(captured(&executor).len(), 2 * of_n.len());
+    let replays = replayed(&executor);
+    assert!(!replays.is_empty());
+    assert!(replays.iter().all(|id| !of_n.contains(id)));
+    assert_eq!(decode_kernels(&executor, &replays), names(&[&next]));
+
+    repin(&mut served.runtime, &next, &n);
+    let before = executor.counts().0;
+    generate(&mut served, "n-again");
+    assert_eq!(executor.counts().0, before, "nothing is captured again");
+    let replays = replayed(&executor);
+    // The prefill and every decode step.
+    assert_eq!(replays.len(), 5);
+    assert!(replays.iter().all(|id| of_n.contains(id)));
+
+    // A store set leaves the pool with every pin set's recordings.
+    served.engine.step_replay.release_prefill_set(1);
+    served.engine.step_replay.release_pooled_decode_set(1);
+    assert_eq!(recordings(&served), (0, 0));
+    assert!(captured(&executor).is_empty());
+}
+
+/// Two requests decode side by side, each replaying its own generation.
+#[test]
+fn concurrent_requests_replay_their_own_generation() {
+    let first = delivery_for("n", 1, 4, 4);
+    let second = delivery_for("n+1", 1, 4, 4);
+    let (mut served, executor) = capturing(pinning(&first), true);
+    let n = served.deliver(&first);
+    let next = served.deliver(&second);
+    let mut a = served.start("a");
+    repin(&mut served.runtime, &n, &next);
+    let mut b = served.start("b");
+    for _ in 0..4 {
+        served.decode(&mut a);
+        served.decode(&mut b);
+    }
+    assert_eq!(served.engine.step_replay.pooled_decode_recordings(), 2);
+    for (request, delivered) in [(&mut a, &n), (&mut b, &next)] {
+        replayed(&executor);
+        served.decode(request);
+        let replays = replayed(&executor);
+        assert_eq!(decode_kernels(&executor, &replays), names(&[delivered]));
+    }
+}
+
+/// A request's own capture is not replayed for a plan of other pins.
+#[test]
+fn a_requests_capture_is_not_replayed_under_other_pins() {
+    let first = delivery_for("n", 1, 4, 4);
+    let second = delivery_for("n+1", 1, 4, 4);
+    let (mut served, executor) = capturing(pinning(&first), false);
+    let n = served.deliver(&first);
+    let next = served.deliver(&second);
+    let mut running = served.start("own");
+    for _ in 0..3 {
+        served.decode(&mut running);
+    }
+    let replays = replayed(&executor);
+    assert_eq!(decode_kernels(&executor, &replays), names(&[&n]));
+    repin(&mut served.runtime, &n, &next);
+    running.plans = served.plans(2);
+    served.decode(&mut running);
+    assert!(replayed(&executor).is_empty());
+    served.decode(&mut running);
+    let replays = replayed(&executor);
+    assert_eq!(decode_kernels(&executor, &replays), names(&[&next]));
+}
+
+/// A delivery and a pin keep a running request's program. A plan of other
+/// pins does not replay it.
+#[test]
+fn a_program_lives_through_a_pin_change() {
+    let delivery = delivery_for("program", 1, 4, 4);
+    // No capture, over Provider-resident values: the steps are a program's.
+    let (mut served, _executor) = capturing(pinning(&delivery), false);
+    served.engine.step_replay.set_enabled(false);
+    let replayed = |served: &Served| {
+        let stats = served.engine.step_replay.program_stats();
+        (stats.replayed, stats.invalidated)
+    };
+    let mut running = served.start("program");
+    for _ in 0..3 {
+        served.decode(&mut running);
+    }
+    served.deliver(&delivery);
+    served.decode(&mut running);
+    assert_eq!(replayed(&served), (2, 0));
+
+    running.plans = served.plans(2);
+    served.decode(&mut running);
+    assert_eq!(replayed(&served), (2, 1));
 }

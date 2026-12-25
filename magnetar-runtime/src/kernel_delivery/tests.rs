@@ -1005,3 +1005,95 @@ fn a_refused_revoked_delivery_revokes_what_its_key_signed() {
     second.deliver(&mut runtime).expect_err("refused");
     assert!(runtime.delivered_kernels().all(|kernel| kernel.revoked));
 }
+
+/// A swap is its own rollback, and outlasts a later delivery of the bundle
+/// the configuration pins.
+#[test]
+fn a_swap_replaces_the_pin_and_returns_the_one_before() {
+    let first = delivery("swap-first");
+    let second = delivery("swap-second");
+    let (mut runtime, _) = runtime(pinning(&first));
+    let m = second.deliver(&mut runtime).expect("delivered");
+    let (operator, identity) = (&m.operator, m.record.identity());
+    let pinned = |runtime: &Runtime, kernel: &DeliveredKernel| {
+        runtime.kernel_registry().is_pinned(&kernel.kernel)
+    };
+
+    let before = runtime.swap_kernel_pin(operator, Some(identity));
+    assert_eq!(before, Ok(None));
+    assert!(pinned(&runtime, &m));
+    assert!(runtime.kernel_pin_refusals().next().is_none());
+    let n = first.deliver(&mut runtime).expect("delivered");
+    assert!(pinned(&runtime, &m) && !pinned(&runtime, &n));
+
+    let before = runtime.swap_kernel_pin(operator, Some(n.record.identity()));
+    assert_eq!(before.as_ref(), Ok(&Some(identity.clone())));
+    assert!(pinned(&runtime, &n) && !pinned(&runtime, &m));
+
+    let before = runtime.swap_kernel_pin(operator, None);
+    assert_eq!(before, Ok(Some(n.record.identity().clone())));
+    assert!(!pinned(&runtime, &n) && !pinned(&runtime, &m));
+    assert_eq!(runtime.swap_kernel_pin(operator, None), Ok(None));
+    assert!(runtime.kernel_pin_refusals().next().is_none());
+}
+
+#[test]
+fn a_refused_swap_changes_nothing() {
+    let mut kept = delivery("swap-kept");
+    let revoked = delivery("swap-revoked");
+    let absent = delivery("swap-absent");
+    let (mut runtime, _) = runtime(pinning(&kept));
+    let n = kept.deliver(&mut runtime).expect("delivered");
+    let m = revoked.deliver(&mut runtime).expect("delivered");
+    let other = OperatorId::magnetar("silu-mul", 1, crate::OperatorFamily::Activation);
+    let digest = revoked.descriptor.manifest_digest.clone();
+    kept.trust = kept.trust.revoke_manifest_digest(&digest);
+    assert_eq!(runtime.revoke_delivered_kernels(&kept.trust).len(), 1);
+    let revision = runtime.kernel_registry().revision();
+
+    let identity = |delivery: &Delivery| delivery.identity.clone();
+    for (operator, bundle, reason) in [
+        (
+            &n.operator,
+            identity(&absent),
+            KernelPinRefusalReason::Absent,
+        ),
+        (
+            &n.operator,
+            m.record.identity().clone(),
+            KernelPinRefusalReason::Revoked,
+        ),
+        (
+            &other,
+            n.record.identity().clone(),
+            KernelPinRefusalReason::OtherOperator,
+        ),
+    ] {
+        let refusal = runtime
+            .swap_kernel_pin(operator, Some(&bundle))
+            .expect_err("refused");
+        assert_eq!(refusal.reason, reason);
+        assert_eq!((&refusal.operator, &refusal.bundle), (operator, &bundle));
+    }
+    assert_eq!(runtime.kernel_registry().revision(), revision);
+    // A kernel the registry no longer accepts.
+    let provider = n.provider.clone();
+    runtime
+        .kernel_registry_mut()
+        .invalidate_provider(&provider, "test");
+    let invalidated = runtime.kernel_registry().revision();
+    let refusal = runtime
+        .swap_kernel_pin(&n.operator, Some(n.record.identity()))
+        .expect_err("refused");
+    assert!(matches!(
+        refusal.reason,
+        KernelPinRefusalReason::NotPrepared(KernelDeliveryError {
+            cause: KernelDeliveryCause::Registry(_),
+            ..
+        })
+    ));
+
+    assert_eq!(runtime.kernel_registry().revision(), invalidated);
+    assert!(runtime.kernel_registry().is_pinned(&n.kernel));
+    assert!(runtime.kernel_pin_refusals().next().is_none());
+}
