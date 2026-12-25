@@ -74,15 +74,65 @@ impl ProductionLoadedModel {
     /// against an adjacent position. Old Components are Unsupported; an
     /// invocation or validation failure is never a silent fallback.
     pub(super) fn verify_graphs(
-        &mut self,
+        &self,
         cached_token_count: u64,
         length: u64,
     ) -> Result<Arc<CachedExtendGraph>, InferenceApiError> {
         self.require_extend_graph_support()?;
+        // A cache hit reuses a graph built at an earlier start, so the
+        // context bound is checked for this pass on every call, not only
+        // when the graph is built. Refusal happens before any cache change.
+        self.check_extend_position_limit(cached_token_count, length)?;
+        self.verify_graphs_with(cached_token_count, length, |position, rows| {
+            self.component_extend_graph(position, rows)
+        })
+    }
+
+    /// Refuses a verification pass whose rows would end past the model's
+    /// position limit: the context length, or the geodesic hybrid limit when
+    /// the architecture declares one.
+    fn check_extend_position_limit(
+        &self,
+        cached_token_count: u64,
+        length: u64,
+    ) -> Result<(), InferenceApiError> {
+        let context_length = self.fixture.config.architecture.context_length;
+        let architecture = architecture_config_from_first_native_model_config(&self.fixture.config);
+        let limit = architecture
+            .decoder_extensions
+            .geodesic_hybrid
+            .as_ref()
+            .map_or(context_length, |hybrid| {
+                hybrid.max_positions.min(context_length)
+            });
+        let end = cached_token_count.checked_add(length).ok_or_else(|| {
+            InferenceApiError::GraphPlanningFailed {
+                reason: "the verification position overflows".into(),
+            }
+        })?;
+        if end > limit {
+            return Err(InferenceApiError::GraphPlanningFailed {
+                reason: format!(
+                    "verification at position {cached_token_count} with {length} rows ends at {end}, past the model's position limit {limit}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// [`Self::verify_graphs`] with the graph source given: the cache hit,
+    /// the adjacent-position qualification and the cache insert all run here,
+    /// so a Component's graph can be substituted without a real Component.
+    pub(super) fn verify_graphs_with(
+        &self,
+        cached_token_count: u64,
+        length: u64,
+        build: impl Fn(u64, u64) -> Result<ExecutionGraph, InferenceApiError>,
+    ) -> Result<Arc<CachedExtendGraph>, InferenceApiError> {
         if let Some(graphs) = self.graph_cache.get_extend(length) {
             return Ok(graphs);
         }
-        let graph = self.component_extend_graph(cached_token_count, length)?;
+        let graph = build(cached_token_count, length)?;
         // The cache is shared by every absolute position. Qualify that reuse
         // once per length and Component: adjacent positions must produce the
         // same operator nodes and tensor/KV edges (graph identity excepted).
@@ -93,7 +143,7 @@ impl ProductionLoadedModel {
         } else {
             1
         };
-        let adjacent = self.component_extend_graph(adjacent_position, length)?;
+        let adjacent = build(adjacent_position, length)?;
         if !extend_graph_nodes_and_edges_match(&graph, &adjacent) {
             return Err(InferenceApiError::GraphPlanningFailed {
                 reason: format!(
@@ -108,8 +158,8 @@ impl ProductionLoadedModel {
 
     /// Builds the extend graph through the same registered Component (or the
     /// digest-locked singleton) that produced this instance's other graphs.
-    fn component_extend_graph(
-        &mut self,
+    pub(super) fn component_extend_graph(
+        &self,
         cached_token_count: u64,
         length: u64,
     ) -> Result<ExecutionGraph, InferenceApiError> {

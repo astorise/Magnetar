@@ -13,6 +13,7 @@ use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, Adap
 mod offload_tests;
 mod serving_tests;
 mod steps_tests;
+mod verify_tests;
 
 /// The production model the step API is compared against, loaded through
 /// the registered Qwen Component, as the production tests do.
