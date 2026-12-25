@@ -5,12 +5,25 @@
 //! per-PR test, plus the real checked-in Qwen Component artifact
 //! registration both test files need.
 
-use magnetar_runtime::register_qwen_component_artifact;
+use magnetar_runtime::{ProductionLoadedModel, register_qwen_component_artifact};
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
 };
+
+/// Asserts, after `model` generated, that the graph gate refused no rewrite of
+/// its graphs. Prints how many it checked (`--show-output`) and returns that
+/// count, which is `0` for graphs no pass changes.
+pub(crate) fn assert_no_rewrite_refused(model: &ProductionLoadedModel, label: &str) -> u64 {
+    let stats = model.graph_rewrite_stats();
+    println!(
+        "[graph gate] {label}: {} rewrites checked, {} refused",
+        stats.checked, stats.refused
+    );
+    assert_eq!(stats.refused, 0, "{label}: the gate refused a rewrite");
+    stats.checked
+}
 
 /// Reads the checked-in, real Qwen Component artifact this repository
 /// ships and registers it for production first-native generation to use

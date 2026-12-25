@@ -14,6 +14,7 @@ mod rows;
 mod step_replay;
 
 pub(super) use self::capabilities::*;
+pub use self::graph_cache::GraphRewriteStats;
 pub(crate) use self::graph_cache::*;
 pub use self::kv_commit::*;
 pub(super) use self::rows::*;
