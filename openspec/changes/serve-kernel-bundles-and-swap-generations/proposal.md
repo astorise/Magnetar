@@ -55,7 +55,7 @@ Lot 2 of the [accelerator packages RFC](../../../docs/rfcs/accelerator-packages-
 
 ## Dependencies
 
-- Lot 0 ([`define-kernel-artifact-sources`](../define-kernel-artifact-sources/proposal.md)) and lot 1 ([`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md)).
+- Lot 0 ([`define-kernel-artifact-sources`](../archive/2026-12-25-define-kernel-artifact-sources/proposal.md)) and lot 1 ([`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md)).
 
 ## Compatibility and authority
 

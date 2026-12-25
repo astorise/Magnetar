@@ -58,8 +58,8 @@ pub struct KernelSwapReport {
     pub releases: u64,
     /// How many times unused kernels were looked for.
     pub drains: u64,
-    /// The sets of pins remembered.
-    pub pin_sets: usize,
+    /// The sets of pins no longer in force that a request still holds.
+    pub old_pin_sets: usize,
 }
 
 impl Runtime {
@@ -157,8 +157,7 @@ impl Runtime {
             }
         }
         let registry = self.kernel_registry();
-        let in_force = usize::from(registry.pins().id() != KernelPinSetId::default());
-        self.kernel_delivery.release_pending = registry.pin_set_count() > in_force
+        self.kernel_delivery.release_pending = registry.old_pin_set_count() > 0
             || self
                 .kernel_delivery
                 .delivered
@@ -198,7 +197,7 @@ impl Runtime {
             revocations: counters.revocations,
             releases: counters.releases,
             drains: counters.drains,
-            pin_sets: registry.pin_set_count(),
+            old_pin_sets: registry.old_pin_set_count(),
         }
     }
 }

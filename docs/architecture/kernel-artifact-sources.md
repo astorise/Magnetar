@@ -2,7 +2,7 @@
 
 Status: lot 0 of the [accelerator packages RFC](../rfcs/accelerator-packages-2026-11-23.md),
 implemented by
-[`define-kernel-artifact-sources`](../../openspec/changes/define-kernel-artifact-sources/proposal.md).
+[`define-kernel-artifact-sources`](../../openspec/changes/archive/2026-12-25-define-kernel-artifact-sources/proposal.md).
 The contracts are in `magnetar-kernel`: `kernel_artifact_source`,
 `kernel_execution_trust` and `kernel_delivery_lifecycle`. The Runtime path that
 delivers a bundle to a Provider is `magnetar-runtime`'s `kernel_delivery`
@@ -189,8 +189,8 @@ sources with NVRTC and signs them with the caller's key. The Device test
 `external_kernel_serves_a_real_checkpoint` of
 `integration-tests/production-loading` qualifies them against the Reference CPU
 and serves `silu-mul` pinned on Qwen2.5-0.5B (the `external-kernel` group of the
-GPU smoke test). On an RTX 3060 (run 51735359432) both kernels stayed within
-1e-6 of the Reference CPU, and `silu-mul` gave the built-in kernel's tokens at
+GPU smoke test). On an RTX 3060 (run 51735359432, CUDA Provider at `6147ba52`)
+both kernels stayed within 1e-6 of the Reference CPU, and `silu-mul` gave the built-in kernel's tokens at
 the same speed: 4.27 ms a token against 4.24. The other figures are in the
 tasks of `prepare-prebuilt-cuda-kernels`.
 `rmsnorm` is not served there: the model binds its weight, and the CUDA
@@ -285,7 +285,8 @@ replaced. The operator's next swap ends that window, and
 
 A request's plans hold the set of pins they were prepared under, so a set is in
 use while a plan still refers to it. Cached plans are dropped first and do not
-count. A closed step session and a registered prefix hold no set. A replaced
+count. A closed step session and a registered prefix hold no set. The empty set,
+under which only built-in kernels serve, counts like any other. A replaced
 kernel waits until no set in use contains it. Then, in this order:
 
 1. every recording and decode program made under a set nobody holds is dropped;

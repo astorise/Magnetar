@@ -27,7 +27,7 @@ none.
   Unticked 2026-12-25 (tech-lead review of #628, issue #667 task 1): no test fails if a prepared module stays loaded after `release` or shutdown; the Provider tests check `InUse` and a successful release only. Tick it again with a test that reads a counter of loaded modules on the executor after `release` and after shutdown.
 - [x] 3.4 Built-in advertisements unchanged; a revoked or failed prepared kernel leaves the built-in one selected.
 
-Evidence for 3.1 to 3.4: `src/executor/prepared/tests.rs` of [CUDA Provider PR 130](https://github.com/astorise/Magnetar-provider-CUDA/pull/130), whose Device tests passed on an RTX 3060 (run 51744914489, 295 passed):
+Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/prepared/tests.rs` of [CUDA Provider PR 130](https://github.com/astorise/Magnetar-provider-CUDA/pull/130), whose Device tests passed on an RTX 3060 (run 51744914489, 295 passed):
   - 3.1: `refused_preparations_leave_the_built_in_serving_on_real_hardware`;
   - 3.2: `prepared_kernels_match_the_reference_cpu_on_real_hardware`;
   - 3.3: `a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware`;
@@ -41,7 +41,7 @@ Evidence for 3.1 to 3.4: `src/executor/prepared/tests.rs` of [CUDA Provider PR 1
   - build the fixtures;
   - configure a test trust store and permission set limited to the job key and `nvidia:cubin` on the CUDA Provider;
   - ingest, qualify, prepare, pin, run.
-  The `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Run 51735359432 (2026-12-25, one RTX 3060, `sm_86`): passed.
+  The `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Run 51735359432 (2026-12-25, one RTX 3060, `sm_86`): passed, with the CUDA Provider at `6147ba52`.
 
 ## 5. Tests and qualification
 

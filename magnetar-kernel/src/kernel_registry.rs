@@ -559,8 +559,8 @@ pub struct KernelRegistry {
     pin_only_kernels: BTreeSet<String>,
     /// The pin-only kernels pinned now.
     pins: KernelPinSet,
-    /// Every non-empty set of pins in force now or still held, so that a set
-    /// keeps its id.
+    /// Every set of pins in force now or still held, so that a set keeps its
+    /// id. The empty set enters it when a first pin replaces it.
     pub(crate) pin_sets: BTreeMap<BTreeSet<String>, KernelPinSet>,
     /// The last id given to a set. It never goes back, so that nothing keyed
     /// on a dropped set's id meets another set.
@@ -568,8 +568,9 @@ pub struct KernelRegistry {
     revocation_epoch: u64,
     bound_revision: u64,
     /// Replaced, by every method that changes what a selection can return,
-    /// with a value no registry has had (`next_registry_revision`), so a caller holding selections made earlier (a cached
-    /// Prepared Execution Plan) can tell whether they still stand.
+    /// with a value no registry has had (`next_registry_revision`), so a caller
+    /// holding selections made earlier (a cached Prepared Execution Plan) can
+    /// tell whether they still stand.
     revision: u64,
 }
 
@@ -1135,15 +1136,20 @@ impl KernelRegistry {
     }
 
     fn set_pins(&mut self, kernels: BTreeSet<String>) {
-        if kernels.is_empty() {
-            self.pins = KernelPinSet::default();
-            return;
+        // What serves without a pin is a generation like another, with the
+        // requests that hold it.
+        if self.pins.kernels.is_empty() {
+            let without_pins = self.pins.clone();
+            self.pin_sets.entry(BTreeSet::new()).or_insert(without_pins);
         }
         let last = &mut self.last_pin_set_id;
         self.pins = self
             .pin_sets
             .entry(kernels)
             .or_insert_with_key(|kernels| {
+                if kernels.is_empty() {
+                    return KernelPinSet::default();
+                }
                 *last += 1;
                 KernelPinSet {
                     id: KernelPinSetId(*last),
@@ -1169,9 +1175,10 @@ impl KernelRegistry {
         dropped
     }
 
-    /// The sets of pins remembered: the one in force and those still held.
-    pub fn pin_set_count(&self) -> usize {
-        self.pin_sets.len()
+    /// How many sets of pins no longer in force are remembered.
+    pub fn old_pin_set_count(&self) -> usize {
+        let old = |set: &&KernelPinSet| set.id != self.pins.id;
+        self.pin_sets.values().filter(old).count()
     }
 
     /// How many holders the sets no longer in force that pin `kernel` have,
