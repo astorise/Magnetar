@@ -80,21 +80,15 @@ pub(crate) fn publish_or_keep(
 
 /// What the Runtime reads from a cached graph (prefill, decode, history
 /// decode or extend): the `logits` edge, which `finish-graph` renames the
-/// Component's output to, and each recurrent state's output. KV writes are
-/// side effects and survive without being named. A graph where no node
-/// produces `logits`, or whose recurrent bindings are invalid, has outputs
-/// that cannot be named: every edge no node reads is kept.
+/// Component's output to. What the session keeps (KV history, recurrent
+/// state) is a side effect of the passes and survives without being named. A
+/// graph where no node produces `logits` has outputs that cannot be named:
+/// every edge no node reads is kept.
 fn runtime_roots(graph: &ExecutionGraph) -> std::collections::BTreeSet<TensorEdgeId> {
     let produced = || graph.nodes.values().flat_map(|node| &node.outputs);
     let logits = TensorEdgeId::new("logits");
-    if produced().any(|edge| *edge == logits)
-        && let Ok(recurrent) = graph.recurrent_state_bindings()
-    {
-        return recurrent
-            .into_iter()
-            .map(|binding| binding.output_edge)
-            .chain([logits])
-            .collect();
+    if produced().any(|edge| *edge == logits) {
+        return [logits].into();
     }
     let read: std::collections::BTreeSet<&TensorEdgeId> =
         graph.nodes.values().flat_map(|node| &node.inputs).collect();

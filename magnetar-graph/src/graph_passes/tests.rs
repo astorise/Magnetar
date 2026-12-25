@@ -7,8 +7,9 @@ use super::*;
 use crate::graph_fusion::fuse_matmul_bias;
 use crate::{
     ComputeDType, DTypeDescriptor, ExecutionGraphId, ExecutionGraphPhase, GraphKvCacheBehavior,
-    GraphKvCacheMetadata, OperatorAttributeValue, OperatorFamily, OperatorId, ShapeDescriptor,
-    TensorDescriptor, initial_operator_catalog,
+    GraphKvCacheMetadata, GraphRecurrentStateBehavior, GraphRecurrentStateMetadata,
+    OperatorAttributeValue, OperatorFamily, OperatorId, ShapeDescriptor, TensorDescriptor,
+    initial_operator_catalog,
 };
 
 fn tensor(shape: &[u64]) -> TensorDescriptor {
@@ -250,6 +251,30 @@ fn dead_computation_removal_keeps_a_kv_write_whose_output_nobody_reads() {
     assert_eq!(removed, 0);
     assert!(pruned.nodes.contains_key(&ExecutionNodeId::new("write")));
     assert!(pruned.edges.contains_key(&TensorEdgeId::new("store_out")));
+}
+
+/// The Runtime names only `logits` as a root: recurrent state survives as a
+/// side effect.
+#[test]
+fn dead_computation_removal_keeps_a_recurrent_state_output_nobody_reads() {
+    let mut next = edge("next", &[2]);
+    next.recurrent_state = Some(GraphRecurrentStateMetadata {
+        resource_id: "state".into(),
+        layer: 0,
+        slot: "conv".into(),
+        behavior: GraphRecurrentStateBehavior::Output,
+        compatibility_key: "model".into(),
+    });
+    let source = graph(
+        vec![
+            node("update", "silu", &["x"], &["next"]),
+            node("out", "silu", &["x"], &["out"]),
+        ],
+        vec![edge("x", &[2]), next, edge("out", &[2])],
+    );
+    let (pruned, removed) = remove_dead_computation(&source, &roots(&["out"]));
+    assert_eq!(removed, 0);
+    assert_eq!(pruned, source);
 }
 
 #[test]
