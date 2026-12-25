@@ -23,7 +23,8 @@ none.
 
 - [x] 3.1 `nvidia:cubin` preparation: architecture check against the compute capability, in-memory module load, entry resolution, launch-descriptor checks against Device limits.
 - [x] 3.2 Generic launch from a descriptor on the Provider stream, with device-resident inputs and outputs.
-- [x] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
+- [ ] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
+  Unticked 2026-12-25 (tech-lead review of #628, issue #667 task 1): no test fails if a prepared module stays loaded after `release` or shutdown; the Provider tests check `InUse` and a successful release only. Tick it again with a test that reads a counter of loaded modules on the executor after `release` and after shutdown.
 - [x] 3.4 Built-in advertisements unchanged; a revoked or failed prepared kernel leaves the built-in one selected.
 
 Evidence for 3.1 to 3.4: `src/executor/prepared/tests.rs` of [CUDA Provider PR 130](https://github.com/astorise/Magnetar-provider-CUDA/pull/130), whose Device tests passed on an RTX 3060 (run 51744914489, 295 passed):
