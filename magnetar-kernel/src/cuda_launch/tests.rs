@@ -198,3 +198,40 @@ fn grid_and_parameter_bounds_come_from_the_referenced_input() {
         Err(LaunchDescriptorError::Specialization(_))
     ));
 }
+
+#[test]
+fn an_optional_input_is_accepted_only_when_the_specialization_binds_it() {
+    let semantic = KernelSemanticBinding::single(OperatorId::magnetar(
+        "rmsnorm",
+        1,
+        OperatorFamily::Normalization,
+    ));
+    let mut specialization = KernelManifestSpecialization {
+        exact_dimensions: BTreeMap::from([("rows".into(), 1), ("width".into(), 8)]),
+        dtype: Some("f32".into()),
+        layout: Some("contiguous".into()),
+        ..Default::default()
+    };
+    let weighted = json!({"entry":"rmsnorm_f32","parameters":[{"input":0},{"input":1},{"output":0},{"element_count":{"input":1}}],"block":[8,1,1],"grid":1,"dynamic_shared_bytes":0});
+    let unweighted = json!({"entry":"rmsnorm_f32","parameters":[{"input":0},{"output":0}],"block":[8,1,1],"grid":1,"dynamic_shared_bytes":0});
+    let parse = |data: &Value, specialization: &KernelManifestSpecialization| {
+        parse_cuda_launch_descriptor(
+            &extension(data.clone()),
+            &semantic,
+            specialization,
+            &CudaLaunchLimits::default(),
+        )
+    };
+    let refused = |result| matches!(result, Err(LaunchDescriptorError::SemanticBinding(_)));
+    assert!(refused(parse(&weighted, &specialization)));
+    parse(&unweighted, &specialization).unwrap();
+
+    specialization.bound_inputs = [1].into();
+    parse(&weighted, &specialization).unwrap();
+    // Declared but not passed, and a required or unknown index.
+    assert!(refused(parse(&unweighted, &specialization)));
+    for input in [0, 2] {
+        specialization.bound_inputs = [1, input].into();
+        assert!(refused(parse(&weighted, &specialization)), "{input}");
+    }
+}

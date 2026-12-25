@@ -20,7 +20,7 @@ Launch parameters SHALL be drawn from a closed vocabulary: an input or output te
 
 ### Requirement: Descriptor Validation Before Launch
 
-The Runtime and the Provider SHALL validate the descriptor at preparation against the semantic binding, the specialization and the Device limits: input and output indices that exist, attribute types, a block within limits, dynamic shared memory within limits, and integer parameters that cannot overflow for the specialization's shape range. A descriptor that fails SHALL fail preparation, never a launch.
+The Runtime and the Provider SHALL validate the descriptor at preparation against the semantic binding, the specialization and the Device limits: input and output indices that exist, attribute types, a block within limits, dynamic shared memory within limits, and integer parameters that cannot overflow for the specialization's shape range. A descriptor that fails SHALL fail preparation, never a launch. An optional operator input SHALL be accepted only when the specialization lists it in `bound_inputs`, and a listed input SHALL be one the kernel is passed.
 
 #### Scenario: A block over the Device limit
 
@@ -30,4 +30,9 @@ The Runtime and the Provider SHALL validate the descriptor at preparation agains
 #### Scenario: An index past the binding
 
 - **WHEN** a parameter names input 2 of an operator with two inputs
+- **THEN** preparation fails before any module is loaded
+
+#### Scenario: An optional input the specialization does not bind
+
+- **WHEN** a descriptor passes `rmsnorm`'s weight and `bound_inputs` does not list it
 - **THEN** preparation fails before any module is loaded

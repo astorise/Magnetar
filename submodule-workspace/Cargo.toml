@@ -16,5 +16,6 @@ members = [
     "../integration-tests/cuda-first-native",
     "../integration-tests/resident-provider",
     "../integration-tests/qnn-hardware",
+    "../tools/kernel-bundle-fixture",
 ]
 resolver = "2"

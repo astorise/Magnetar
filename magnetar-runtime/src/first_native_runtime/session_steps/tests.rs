@@ -10,7 +10,9 @@ use crate::generation::EosOutputPolicy;
 use crate::speculative_generation::SpeculationSettings;
 use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, AdapterSetId};
 
+mod held_pins_tests;
 mod offload_tests;
+mod revocation_tests;
 mod serving_tests;
 mod steps_tests;
 mod verify_tests;

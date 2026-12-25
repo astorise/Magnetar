@@ -52,7 +52,7 @@ pub(crate) struct Script {
     pub(crate) handle: Mutex<Option<PreparedKernelId>>,
     pub(crate) requests: Mutex<Vec<KernelPreparationRequest>>,
     pub(crate) released: Mutex<Vec<PreparedKernelId>>,
-    in_use: Mutex<bool>,
+    pub(crate) in_use: Mutex<bool>,
 }
 
 /// Reference CPU that also says it prepares `nvidia:cubin` kernels.
@@ -765,6 +765,20 @@ fn a_tampered_blob_is_refused() {
 }
 
 #[test]
+fn an_archive_cut_in_its_blob_is_refused() {
+    let mut delivery = delivery("cut");
+    let blob = delivery
+        .source
+        .bytes
+        .windows(6)
+        .position(|window| window == b"cubin ")
+        .expect("the blob is stored plainly");
+    delivery.source.bytes.truncate(blob + 3);
+    delivery.descriptor.declared_size = delivery.source.bytes.len() as u64;
+    refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Ingestion);
+}
+
+#[test]
 fn a_manifest_other_than_the_one_described_is_refused() {
     let mut described = delivery("described");
     let other = delivery("another");
@@ -1004,4 +1018,132 @@ fn a_refused_revoked_delivery_revokes_what_its_key_signed() {
     second.trust = second.trust.revoke_key(key_id);
     second.deliver(&mut runtime).expect_err("refused");
     assert!(runtime.delivered_kernels().all(|kernel| kernel.revoked));
+}
+
+/// A swap is its own rollback, and outlasts a later delivery of the bundle
+/// the configuration pins.
+#[test]
+fn a_swap_replaces_the_pin_and_returns_the_one_before() {
+    let first = delivery("swap-first");
+    let second = delivery("swap-second");
+    let (mut runtime, _) = runtime(pinning(&first));
+    let m = second.deliver(&mut runtime).expect("delivered");
+    let (operator, identity) = (&m.operator, m.record.identity());
+    let pinned = |runtime: &Runtime, kernel: &DeliveredKernel| {
+        runtime.kernel_registry().is_pinned(&kernel.kernel)
+    };
+
+    let before = runtime.swap_kernel_pin(operator, Some(identity));
+    assert_eq!(before, Ok(None));
+    assert!(pinned(&runtime, &m));
+    assert!(runtime.kernel_pin_refusals().next().is_none());
+    let n = first.deliver(&mut runtime).expect("delivered");
+    assert!(pinned(&runtime, &m) && !pinned(&runtime, &n));
+
+    let before = runtime.swap_kernel_pin(operator, Some(n.record.identity()));
+    assert_eq!(before.as_ref(), Ok(&Some(identity.clone())));
+    assert!(pinned(&runtime, &n) && !pinned(&runtime, &m));
+
+    let before = runtime.swap_kernel_pin(operator, None);
+    assert_eq!(before, Ok(Some(n.record.identity().clone())));
+    assert!(!pinned(&runtime, &n) && !pinned(&runtime, &m));
+    assert_eq!(runtime.swap_kernel_pin(operator, None), Ok(None));
+    assert!(runtime.kernel_pin_refusals().next().is_none());
+}
+
+#[test]
+fn a_refused_swap_changes_nothing() {
+    let mut kept = delivery("swap-kept");
+    let revoked = delivery("swap-revoked");
+    let absent = delivery("swap-absent");
+    let (mut runtime, _) = runtime(pinning(&kept));
+    let n = kept.deliver(&mut runtime).expect("delivered");
+    let m = revoked.deliver(&mut runtime).expect("delivered");
+    let other = OperatorId::magnetar("silu-mul", 1, crate::OperatorFamily::Activation);
+    let digest = revoked.descriptor.manifest_digest.clone();
+    kept.trust = kept.trust.revoke_manifest_digest(&digest);
+    assert_eq!(runtime.revoke_delivered_kernels(&kept.trust).len(), 1);
+    let revision = runtime.kernel_registry().revision();
+
+    let identity = |delivery: &Delivery| delivery.identity.clone();
+    for (operator, bundle, reason) in [
+        (
+            &n.operator,
+            identity(&absent),
+            KernelPinRefusalReason::Absent,
+        ),
+        (
+            &n.operator,
+            m.record.identity().clone(),
+            KernelPinRefusalReason::Revoked,
+        ),
+        (
+            &other,
+            n.record.identity().clone(),
+            KernelPinRefusalReason::OtherOperator,
+        ),
+    ] {
+        let refusal = runtime
+            .swap_kernel_pin(operator, Some(&bundle))
+            .expect_err("refused");
+        assert_eq!(refusal.reason, reason);
+        assert_eq!((&refusal.operator, &refusal.bundle), (operator, &bundle));
+    }
+    assert_eq!(runtime.kernel_registry().revision(), revision);
+    // A kernel the registry no longer accepts.
+    let provider = n.provider.clone();
+    runtime
+        .kernel_registry_mut()
+        .invalidate_provider(&provider, "test");
+    let invalidated = runtime.kernel_registry().revision();
+    let refusal = runtime
+        .swap_kernel_pin(&n.operator, Some(n.record.identity()))
+        .expect_err("refused");
+    assert!(matches!(
+        refusal.reason,
+        KernelPinRefusalReason::NotPrepared(KernelDeliveryError {
+            cause: KernelDeliveryCause::Registry(_),
+            ..
+        })
+    ));
+
+    assert_eq!(runtime.kernel_registry().revision(), invalidated);
+    assert!(runtime.kernel_registry().is_pinned(&n.kernel));
+    assert!(runtime.kernel_pin_refusals().next().is_none());
+}
+
+/// Source guard: the delivery path holds no file write. It covers
+/// `kernel_delivery.rs` and the validation it calls, the body of
+/// `validate_kernel_exchange_archive`. `extract_kernel_exchange_archive`
+/// writes entries as it reads them and is outside this guard.
+#[test]
+fn a_delivered_archive_is_never_written_to_disk() {
+    const FILE_APIS: [&str; 7] = [
+        "std::fs",
+        "fs::",
+        "File::create",
+        "File::options",
+        "OpenOptions",
+        "tempfile",
+        "tempdir",
+    ];
+    let delivery = include_str!("../kernel_delivery.rs");
+    let manifest = include_str!("../../../magnetar-kernel/src/kernel_artifact_manifest.rs");
+    let start = manifest
+        .find("pub fn validate_kernel_exchange_archive(")
+        .expect("the validation is in the manifest module");
+    let body = &manifest[start..];
+    // The function's closing brace is the first one at column 0.
+    let validate = &body[..body.find("\n}\n").expect("the function ends") + 2];
+    for (name, source) in [
+        ("kernel_delivery.rs", delivery),
+        ("validate_kernel_exchange_archive", validate),
+    ] {
+        for api in FILE_APIS {
+            assert!(
+                !source.contains(api),
+                "{name} must not touch the disk: found `{api}`"
+            );
+        }
+    }
 }

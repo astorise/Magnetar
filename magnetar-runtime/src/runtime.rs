@@ -137,11 +137,15 @@ pub struct RuntimeConfig {
     /// prepared. `None` by default: no kernel is qualified.
     pub kernel_qualification: Option<crate::kernel_qualification::KernelQualificationRequirement>,
     /// The external kernel, by bundle identity, that serves an operator where
-    /// it is compatible. A prepared kernel without a pin is never selected.
+    /// it is compatible, until [`crate::Runtime::swap_kernel_pin`] changes it.
+    /// A prepared kernel without a pin is never selected.
     pub kernel_pins: BTreeMap<
         crate::operator::OperatorId,
         magnetar_kernel::kernel_artifact_source::KernelBundleIdentity,
     >,
+    /// What a step session does when a kernel of the pins it holds is
+    /// revoked. By default it completes, without that kernel.
+    pub kernel_revocation_in_flight: crate::kernel_registry::RevocationInFlightPolicy,
     /// Maximum session observations retained before the oldest are evicted.
     ///
     /// Zero retains nothing. Every eviction is counted by
@@ -160,6 +164,7 @@ impl Default for RuntimeConfig {
             kernel_sources: BTreeSet::new(),
             kernel_qualification: None,
             kernel_pins: BTreeMap::new(),
+            kernel_revocation_in_flight: Default::default(),
             session_observation_capacity: DEFAULT_SESSION_OBSERVATION_CAPACITY,
         }
     }
@@ -328,6 +333,12 @@ impl Runtime {
 
     pub fn kernel_registry_mut(&mut self) -> &mut KernelRegistry {
         &mut self.kernel_registry
+    }
+
+    /// For a test of a Runtime that a loader built.
+    #[cfg(test)]
+    pub(crate) fn set_config_for_test(&mut self, config: RuntimeConfig) {
+        self.context.config = config;
     }
 
     /// The configuration this Runtime was built with.

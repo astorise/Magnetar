@@ -207,8 +207,8 @@ impl E2eRuntimeModelExecutionEngine {
                 .record(instance_clock, StepPhase::InstanceCheck);
             model_instance_ready = true;
             self.step_replay
-                .selection_changed(runtime.kernel_registry().selection_epoch());
-            component_graphs.follow_selection(
+                .drop_on_revocation(runtime.kernel_registry().revocation_epoch());
+            component_graphs.follow_revocations(
                 runtime,
                 model_instance,
                 graph_length,

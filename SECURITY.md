@@ -50,6 +50,16 @@ identification, trust/revocation, and the fail-closed verification
 precedence -- is recorded in
 [`docs/cryptographic-artifact-signatures.md`](docs/cryptographic-artifact-signatures.md).
 
+Native kernels that a Provider did not build are refused by default. The
+Runtime has a Provider prepare one only when its manifest carries a valid
+signature by a trusted, unrevoked publisher key, and when the deployment permits
+that publisher and format on that Provider. A pinned digest alone is not enough.
+The Component or file that delivers a kernel grants neither. The Runtime does
+not watch the trust store: after a revocation, the deployment calls
+`Runtime::revoke_delivered_kernels`, which stops and releases the kernels it
+covers. See
+[Kernel Artifact Sources](docs/architecture/kernel-artifact-sources.md).
+
 ## Known gaps
 
 These are tracked publicly and do not need a private report:
@@ -63,6 +73,9 @@ These are tracked publicly and do not need a private report:
 - Providers are trusted native code by architectural definition (see
   Scope above) and are explicitly out of scope for signature verification;
   a malicious Provider is outside this threat model regardless.
+- A native kernel, once permitted, runs without isolation in the Provider's
+  process or on its Device. A signature and a passing qualification do not
+  prove that it is safe.
 - Non-Wasmtime or future Component engines must provide equivalent fuel,
   deadline/interruption, resource-limit, and no-ambient-authority guarantees
   before they can satisfy the same native security profile.

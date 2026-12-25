@@ -2,21 +2,31 @@
 
 ### Requirement: Generation Leases
 
-The Runtime SHALL give every holder of dispatch-ready state a counted lease on each prepared kernel generation it can launch: a Ready Plan, a CPU or CUDA step capture, an in-flight request's plan. It SHALL release the lease when the holder is dropped, released, completed or cancelled.
+A prepared plan of a running request SHALL hold every prepared kernel it can launch. A cached plan, a closed session and a recording SHALL NOT hold one. A recording or decode program that launches a kernel SHALL be dropped before the kernel is released.
 
-#### Scenario: A capture holds a lease
+#### Scenario: A recording does not keep a kernel
 
-- **WHEN** a pooled decode capture recorded launches of generation N
-- **THEN** generation N's lease count includes that capture until the capture is released
+- **WHEN** a pooled decode capture launches a replaced kernel and no request holds that kernel
+- **THEN** the capture is released first, and the kernel after it
 
 ### Requirement: Drain Before Release
 
-The Runtime SHALL move a retired generation to draining and SHALL destroy it, letting the Provider release its native module, only when its lease count is zero and its rollback window allows.
+The Runtime of a loaded model SHALL release a replaced kernel, letting the Provider release its native module, once no running request holds it. A replaced kernel SHALL NOT be released while it is kept for rollback: each operator keeps the one its last swap replaced, until its next swap or until the host ends the window. A revoked kernel SHALL NOT wait for the requests that hold it, since none dispatches it again: the Runtime SHALL ask the Provider to release it at once. The Provider SHALL refuse while a capture or a launch still needs the kernel, and the Runtime SHALL then ask again once no request holds it.
 
-#### Scenario: Retirement while requests run
+#### Scenario: A swap while requests run
 
-- **WHEN** generation N is retired while a request still decodes on it
-- **THEN** N stays loaded until that request completes and its capture is released, and is released afterwards
+- **WHEN** kernel N is replaced and its rollback window ended while a request still decodes on it
+- **THEN** N stays loaded until that request completes, and is released afterwards
+
+#### Scenario: A revocation while a request runs
+
+- **WHEN** kernel N is revoked between two steps of a request that runs on it, and no capture launches N
+- **THEN** N is released at once, and the request, if it goes on, runs its next step on another eligible kernel
+
+#### Scenario: A revocation while a capture launches the kernel
+
+- **WHEN** kernel N is revoked while a capture of a running request launches it
+- **THEN** the Provider refuses the release, and N is released once that request no longer holds it
 
 ### Requirement: Promotion At Plan Boundaries
 
@@ -34,12 +44,12 @@ Promoting a generation SHALL publish a new registry revision without mutating an
 
 ### Requirement: Rollback And Revocation Without Restart
 
-The Runtime SHALL roll back by re-promoting a retained generation within its rollback window, and SHALL report a structured error outside it. Revocation SHALL remove a generation from selection at once. In-flight work SHALL follow the configured `RevocationInFlightPolicy` (allow to complete, cancel if safe, fail closed), and the revoked generation SHALL drain before release.
+The Runtime SHALL roll back by pinning again the bundle kept for rollback, and SHALL refuse a released bundle with a structured reason until it is delivered again. Revocation SHALL remove a generation from selection at once. In-flight work SHALL follow the configured `RevocationInFlightPolicy` (allow to complete, cancel if safe, fail closed). A request allowed to complete SHALL NOT dispatch the revoked generation again. A revoked generation the Provider still holds SHALL be released by a later attempt.
 
 #### Scenario: Rollback after a regression
 
-- **WHEN** N+1 is rolled back within the window
-- **THEN** new plans use N again, and N+1 drains and is released
+- **WHEN** N+1 is swapped back to N within the window
+- **THEN** new plans use N again, and N+1 is released after the next swap or the end of the window, once no request holds it
 
 #### Scenario: Revocation with fail-closed policy
 
@@ -48,9 +58,9 @@ The Runtime SHALL roll back by re-promoting a retained generation within its rol
 
 ### Requirement: No Leaked Native Handles
 
-A generation SHALL reach destroyed, and its Provider module SHALL be released, once every lease is gone. A draining generation whose leases never reach zero SHALL be observable.
+A replaced or revoked kernel SHALL have its Provider module released, at the latest once no request holds it. A refused release SHALL be tried again. A draining kernel whose holders never reach zero SHALL be observable.
 
-#### Scenario: Cancellation releases leases
+#### Scenario: Cancellation releases a kernel
 
-- **WHEN** a request on a draining generation is cancelled
-- **THEN** its leases are released, and the generation is destroyed if no other lease remains
+- **WHEN** the only request holding a replaced kernel is cancelled
+- **THEN** the kernel is released

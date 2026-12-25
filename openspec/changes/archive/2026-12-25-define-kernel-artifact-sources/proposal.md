@@ -1,6 +1,6 @@
 ## Why
 
-The [accelerator packages RFC](../../../docs/rfcs/accelerator-packages-2026-11-23.md) proposes kernels distributed independently of models and Providers, served by WebAssembly Components or resolved from OCI. They would run only after Runtime admission, qualification and Provider preparation. This change is its lot 0: the contracts the later lots build on.
+The [accelerator packages RFC](../../../../docs/rfcs/accelerator-packages-2026-11-23.md) proposes kernels distributed independently of models and Providers, served by WebAssembly Components or resolved from OCI. They would run only after Runtime admission, qualification and Provider preparation. This change is its lot 0: the contracts the later lots build on.
 
 `magnetar-kernel` already defines most of the chain:
 
@@ -58,11 +58,11 @@ No Provider loads anything in this lot. Lot 1 (`prepare-prebuilt-cuda-kernels`) 
 
 None. Lots 1 to 5 depend on this one:
 
-- [`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md);
-- [`serve-kernel-bundles-and-swap-generations`](../serve-kernel-bundles-and-swap-generations/proposal.md);
-- [`load-specialized-cpu-kernels`](../../../providers/cpu/openspec/changes/load-specialized-cpu-kernels/proposal.md);
-- [`prepare-compiled-graph-artifacts`](../prepare-compiled-graph-artifacts/proposal.md);
-- [`publish-accelerator-packages`](../publish-accelerator-packages/proposal.md).
+- [`prepare-prebuilt-cuda-kernels`](../../prepare-prebuilt-cuda-kernels/proposal.md);
+- [`serve-kernel-bundles-and-swap-generations`](../../serve-kernel-bundles-and-swap-generations/proposal.md);
+- [`load-specialized-cpu-kernels`](../../../../providers/cpu/openspec/changes/load-specialized-cpu-kernels/proposal.md);
+- [`prepare-compiled-graph-artifacts`](../../prepare-compiled-graph-artifacts/proposal.md);
+- [`publish-accelerator-packages`](../../publish-accelerator-packages/proposal.md).
 
 ## Compatibility and authority
 

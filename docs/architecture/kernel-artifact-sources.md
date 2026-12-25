@@ -2,7 +2,7 @@
 
 Status: lot 0 of the [accelerator packages RFC](../rfcs/accelerator-packages-2026-11-23.md),
 implemented by
-[`define-kernel-artifact-sources`](../../openspec/changes/define-kernel-artifact-sources/proposal.md).
+[`define-kernel-artifact-sources`](../../openspec/changes/archive/2026-12-25-define-kernel-artifact-sources/proposal.md).
 The contracts are in `magnetar-kernel`: `kernel_artifact_source`,
 `kernel_execution_trust` and `kernel_delivery_lifecycle`. The Runtime path that
 delivers a bundle to a Provider is `magnetar-runtime`'s `kernel_delivery`
@@ -74,10 +74,26 @@ bundles, a label over 256 bytes, a manifest digest that is not
 `sha256:<64 lowercase hex>`, or one digest twice. Declared sizes and chunks are
 bounded by the gateway, and the bytes are validated like those of any source.
 
-An `embedded` bundle is read through `read-chunk`. A `resolvable` one is listed
-by `ComponentServedSource::resolvable` and cannot be read: resolution from an
-OCI source is not implemented. No configuration field names a kernel-package
-Component: the embedding deployment loads it.
+An `embedded` bundle is read through `read-chunk`. A `resolvable` one is only
+named (`ComponentServedSource::resolvable`): the Runtime looks its manifest
+digest up in the operator's sources. No configuration field names a
+kernel-package Component: the embedding deployment loads it.
+
+## Bundle directories
+
+`Runtime::resolve_kernel_bundle` takes a manifest digest and returns the first
+entry of `kernel_sources`, in sorted order, that holds the bundle, as a
+`KernelBundleDirectory` (a `LocalPath` source) with a descriptor. The bundle is
+the regular file `<64 lowercase hex of the manifest digest>.tar` directly in
+that directory. Other names, subdirectories and symbolic links are ignored. The
+size is that of the file, never the Component's claim. `deliver_kernel` then
+checks the locator and the content as for any source.
+
+Only the operator's configuration names directories, by absolute paths: any
+other entry is skipped here. Only the operator should be able to write in them.
+A process that swaps a file while it is being read cannot have another kernel
+accepted, but a FIFO put there at that moment would block the delivery. There is
+no OCI client, so an OCI registry is not read.
 
 ## Trust versus execution permission
 
@@ -169,10 +185,11 @@ by a positive integer. For example, a flat grid can use
 
 Derived sizes use exact specialization dimensions. Matmul binds its two
 inputs to `[m,k]` and `[k,n]`, silu-mul to two `[rows,width]` tensors and
-rmsnorm to `[rows,width]` and a weight of length `width` when required.
-Other derived shapes, optional inputs and unbounded i32 attributes are
-rejected. The Provider still needs to enforce invocation shapes and the
-actual Device limits before use.
+rmsnorm to `[rows,width]` and a weight of length `width`. An optional input,
+such as that weight, is accepted only when the specialization lists it in
+`bound_inputs` and the kernel is passed it. Other derived shapes and
+unbounded i32 attributes are rejected. The Provider still needs to enforce
+invocation shapes and the actual Device limits before use.
 
 The `magnetar:cpu-elf@1` metadata models the feature mask of the CPU
 Provider's C table. Target and host architecture must match. Only a subset
@@ -180,9 +197,23 @@ of the host's usable, policy-capped features is eligible. Unknown bits and
 bits for another architecture fail closed. Native code would run in process
 without isolation.
 
-These are contract checks. The Runtime's tests use a scripted Provider, so no
-external image has been launched or benchmarked through this path. Hardware
-qualification and capture lifetime tests remain pending.
+These are contract checks. The Runtime's tests use a scripted Provider. The
+CUDA Provider prepares CUBINs; no other Provider prepares anything.
+
+`tools/kernel-bundle-fixture` compiles checked-in `silu-mul` and `rmsnorm`
+sources with NVRTC and signs them with the caller's key. The Device test
+`external_kernel_serves_a_real_checkpoint` of
+`integration-tests/production-loading` qualifies them against the Reference CPU
+and serves `silu-mul` pinned on Qwen2.5-0.5B (the `external-kernel` group of the
+GPU smoke test). The fixture also writes a `kernel-package` Component at run time
+(`component::kernel_package`): the test gets `silu-mul` from one that embeds it,
+and only resolves `rmsnorm`, which the same Component names. On an RTX 3060 (run
+51790115513, CUDA Provider at `d4d393d8`) both kernels stayed within 1e-6 of the
+Reference CPU, and `silu-mul` gave the built-in kernel's tokens at the same
+speed: 4.28 ms a token against 4.24. The other figures are in the tasks of
+`prepare-prebuilt-cuda-kernels`.
+`rmsnorm` is not served there: the model binds its weight, and the CUDA
+Provider prepares only the form without one.
 
 ## Runtime delivery
 
@@ -244,34 +275,98 @@ need benchmark evidence, which is lot 2.
 ## Pins
 
 A prepared external kernel changes nothing that runs. It is selected only when
-`kernel_pins` names its operator and bundle identity, and only for a request
-already bound to its Provider and Device. A kernel is built for one set of
-shapes: a decode step and a prompt need one each. The built-in kernel serves
+`kernel_pins` or a swap names its operator and bundle identity, and only for a
+request already bound to its Provider and Device. A kernel is built for one set
+of shapes: a decode step and a prompt need one each. The built-in kernel serves
 every other node.
 
+`Runtime::swap_kernel_pin` changes a pin while the Runtime runs. It pins a
+delivered, unrevoked kernel for the operator, or none with `None`, in one change,
+and returns the bundle that was pinned: swapping back to it is the rollback. A
+refused swap changes nothing. `kernel_pins` is only the initial choice.
+
 A pin that is not in force is listed by `Runtime::kernel_pin_refusals`: no such
-kernel, a refused delivery, or a revoked kernel. Selection goes on without it.
+kernel, a refused delivery, a revoked kernel or a released one. Selection goes
+on without it.
 A pinned dispatch carries `pinned-kernel=<name>` in the per-node event and
 `selection: pinned` in the selection observation.
+
+## Release
+
+`ProductionLoadedModel` releases a kernel nothing uses any more. A host that
+drives a `Runtime` alone releases only revoked kernels, as below.
+
+A kernel is to be released once it has been pinned, is not pinned now and is not
+kept for rollback, or once it is revoked. A kernel delivered and never pinned
+stays. Each operator keeps one bundle for rollback: the one its last swap
+replaced. The operator's next swap ends that window, and
+`end_kernel_rollback` ends it at once.
+
+A request's plans hold the set of pins they were prepared under, so a set is in
+use while a plan still refers to it. Cached plans are dropped first and do not
+count. A closed step session and a registered prefix hold no set. The empty set,
+under which only built-in kernels serve, counts like any other. A replaced
+kernel waits until no set in use contains it. Then, in this order:
+
+1. every recording and decode program made under a set nobody holds is dropped;
+2. the Provider releases the kernel;
+3. the registry forgets it, unless it is revoked. Pinning the bundle is refused
+   as `Released` until it is delivered again.
+
+A release the Provider refuses is asked again by the next drain. The model
+drains when a request ends, after a delivery, a swap or a revocation, and when a
+host calls `release_unused_kernels`. While nothing is replaced or revoked, a
+drain costs one comparison, and no token step does any of this.
+
+`kernel_swap_report` gives each delivered kernel's bundle, operator and state
+(prepared, pinned, kept for rollback, draining or released, and whether it is
+revoked), and counts swaps, rollbacks, revocations and releases. A draining
+kernel counts the plans that hold it, so one that is never let go shows there.
 
 ## Revocation
 
 `Runtime::revoke_delivered_kernels` evaluates every delivered kernel again. One
 whose bundle, blob or publisher key is revoked, or which is no longer trusted or
-permitted, is revoked in the registry and released. A delivery that meets a
-revocation does the same for what it revokes. The Runtime does not watch the
-trust store: the deployment must call this when the store changes. A release
-the Provider refuses (`InUse`) is reported, and retried on the next call.
+permitted, is revoked in the registry and released at once, whatever requests
+hold it: none dispatches it again. A delivery that meets a revocation does the
+same for what it revokes. The Runtime does not watch the trust store: the
+deployment must call this when the store changes. A release the Provider refuses
+(`InUse`) is reported, and retried by the next call or by a model's drain once
+no request holds the kernel.
 
-A pin or a revocation also reaches a request that is already running. At its next
-step the request selects its kernels again, and every captured step and decode
-program is dropped, since a replay reads no registry. That gives up what a
-capture held, so the next call can release it.
+A request keeps the pins it started with: its plans record them, and whatever
+prepares a plan for it again selects under them. A pin change reaches only the
+requests that start after it. Recordings are keyed by the pin set, so none is
+replayed for a plan of other pins.
+
+A revocation reaches a running request too. At its next step the request selects
+its kernels again, under the same pins and without the revoked kernel. Every
+captured step and decode program is dropped, since a replay reads no registry.
+That gives up what a capture held, so a later attempt can release it.
+
+`RuntimeConfig::kernel_revocation_in_flight` says what a step session does when
+the pins it holds contain a revoked kernel. The pins decide, not what the next
+step would launch: rows the kernel already computed count too. The revocation's
+observation names the policy.
+
+| Policy | The session |
+| --- | --- |
+| `AllowToComplete` (default) | completes, as above, without the revoked kernel |
+| `CancelIfSafe` | is refused its next step with `GenerationCancelled` |
+| `FailClosed` | is refused its next step with `KernelRevoked`, which names the kernel |
+| `ProviderSpecific` | as `FailClosed`: no Provider has a policy of its own |
+
+A refused session is closed at once, so its KV and its kernels are given up
+without waiting for the host. The tokens it committed stay valid. Committing a
+step that already ran is not a new step. In a served batch, `CancelIfSafe`
+gives `StepOutcome::Cancel`. `generate` and `generate_streaming` hold the model
+to their end, so no revocation reaches them. Rows of a registered prefix or of
+an exported state that the revoked kernel computed stay.
 
 ## Non-goals
 
-- Generation hot swap (lot 2), a CPU native ABI (lot 3), compiled graphs
-  (lot 4), publication (lot 5).
+- Automatic promotion and rollback (lot 2), a CPU native ABI (lot 3), compiled
+  graphs (lot 4), publication (lot 5).
 - Online revocation checks, key distribution, or a Tachyon dependency.
 - Treating a digest, a signature or a passing test as proof that native code is
   harmless. The execution permission is a deployment decision.

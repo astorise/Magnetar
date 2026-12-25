@@ -16,6 +16,8 @@ license = "MIT"
 publish = false
 
 [dev-dependencies]
+ed25519-dalek = { version = "3.0.0", features = ["signature"] }
+magnetar-kernel-bundle-fixture = { path = "../../tools/kernel-bundle-fixture" }
 magnetar-component-kev = { path = "../../components/kev" }
 magnetar-component-laya = { path = "../../components/laya" }
 magnetar-component-modernbert = { path = "../../components/modernbert" }
