@@ -2,10 +2,11 @@ use magnetar_runtime::{
     CapabilityVersion, ComputeDType, ComputePrecision, DTypeDescriptor, FallbackClass,
     KernelAdvertisement, KernelError, KernelErrorCode, KernelId, KernelImplementationFamily,
     KernelInvocation, KernelInvocationId, KernelMemoryClass, KernelObservation,
-    KernelObservationKind, KernelOperatorVersionRange, KernelPrecisionMetadata, KernelResource,
-    KernelShapeConstraints, KernelWorkspaceRequirements, MemoryAllocationId, OperatorFamily,
-    OperatorId, ProviderBinding, ResourceAffinity, ShapeDescriptor, TensorDescriptor,
-    TensorLayoutKind, TensorResourceDescriptor, TensorResourceId, initial_operator_catalog,
+    KernelObservationKind, KernelOperandShapes, KernelOperatorVersionRange,
+    KernelPrecisionMetadata, KernelResource, KernelShapeConstraints, KernelWorkspaceRequirements,
+    MemoryAllocationId, OperatorFamily, OperatorId, ProviderBinding, ResourceAffinity,
+    ShapeDescriptor, TensorDescriptor, TensorLayoutKind, TensorResourceDescriptor,
+    TensorResourceId, initial_operator_catalog,
 };
 
 fn matmul_kernel() -> (KernelAdvertisement, magnetar_runtime::OperatorSpec) {
@@ -106,6 +107,39 @@ fn kernel_rejects_operator_version_mismatch() {
         .validate_invocation(&operator, &invocation)
         .expect_err("operator version mismatch must fail");
     assert_eq!(error.code(), KernelErrorCode::KernelVersionUnsupported);
+}
+
+/// A kernel built for exact tensors takes those only. Each operand has its
+/// own shape.
+#[test]
+fn kernel_built_for_exact_operands_rejects_any_other() {
+    let (mut advertisement, operator) = matmul_kernel();
+    advertisement.shape = KernelShapeConstraints {
+        operands: Some(KernelOperandShapes {
+            inputs: vec![vec![8, 16], vec![16, 8]],
+            outputs: vec![vec![8, 8]],
+        }),
+        ..KernelShapeConstraints::default()
+    };
+    let exact = valid_invocation(&advertisement);
+    advertisement
+        .validate_invocation(&operator, &exact)
+        .expect("the shapes it is built for");
+
+    let mut other = exact.clone();
+    other.inputs[0] = resource("a", [8, 32], ComputeDType::Float16);
+    other.inputs[1] = resource("b", [32, 8], ComputeDType::Float16);
+    let mut missing = exact;
+    missing.inputs.pop();
+    for refused in [other, missing] {
+        assert_eq!(
+            advertisement
+                .validate_invocation(&operator, &refused)
+                .unwrap_err()
+                .code(),
+            KernelErrorCode::KernelShapeUnsupported
+        );
+    }
 }
 
 #[test]

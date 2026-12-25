@@ -217,17 +217,9 @@ pub fn parse_cuda_launch_descriptor(
             ));
         }
         let dims = &specialization.exact_dimensions;
-        let names = match (operator.name(), input) {
-            ("matmul", 0) => &["m", "k"][..],
-            ("matmul", 1) => &["k", "n"][..],
-            ("silu-mul", 0 | 1) | ("rmsnorm", 0) => &["rows", "width"][..],
-            ("rmsnorm", 1) => &["width"][..],
-            _ => {
-                return Err(LaunchDescriptorError::Specialization(
-                    "no exact shape rule for this input",
-                ));
-            }
-        };
+        let names = crate::kernel_preparation::input_axes(operator, input).ok_or(
+            LaunchDescriptorError::Specialization("no exact shape rule for this input"),
+        )?;
         let dim =
             |name: &str| {
                 dims.get(name).copied().filter(|n| *n > 0).ok_or(

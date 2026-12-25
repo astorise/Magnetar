@@ -2,11 +2,12 @@
 //! execution permission. The Runtime must authorize and qualify a bundle first.
 
 use crate::{
-    CudaLaunchLimits, KernelAdvertisement, KernelArtifactFormat, KernelBlobDigest,
-    KernelBundleIdentity, KernelManifestSpecialization, KernelSemanticBinding, LaunchDescriptor,
-    LaunchDescriptorError, PreparedKernelId,
+    CUDA_LAUNCH_NAMESPACE, CudaLaunchLimits, KernelAdvertisement, KernelArtifactFormat,
+    KernelBlobDigest, KernelBundleIdentity, KernelManifestArtifact, KernelManifestSpecialization,
+    KernelManifestV1, KernelOperandShapes, KernelSemanticBinding, LaunchDescriptor,
+    LaunchDescriptorError, PreparedKernelId, parse_cuda_launch_descriptor,
 };
-use magnetar_core::DeviceBinding;
+use magnetar_core::{DeviceBinding, OperatorId, shared_initial_operator_catalog};
 use std::sync::Arc;
 
 pub mod cpu_elf;
@@ -70,6 +71,79 @@ impl KernelPreparationRequest {
             .map(|t| t.limits)
             .ok_or(KernelPreparationError::IncompatibleTarget)
     }
+}
+
+/// Whether `namespace` is a launch extension this Runtime can parse.
+pub fn is_launch_namespace(namespace: &str) -> bool {
+    namespace == CUDA_LAUNCH_NAMESPACE
+}
+
+/// How `artifact` is launched on `target`, from the manifest's one launch
+/// extension.
+pub fn artifact_launch_descriptor(
+    manifest: &KernelManifestV1,
+    artifact: &KernelManifestArtifact,
+    target: &KernelPreparationTarget,
+) -> Result<LaunchDescriptor, LaunchDescriptorError> {
+    let mut extensions = manifest
+        .extensions
+        .iter()
+        .filter(|extension| is_launch_namespace(&extension.namespace));
+    let (Some(extension), None) = (extensions.next(), extensions.next()) else {
+        return Err(LaunchDescriptorError::Malformed(
+            "expected one launch extension",
+        ));
+    };
+    let semantic = artifact
+        .semantic_binding
+        .as_ref()
+        .ok_or(LaunchDescriptorError::SemanticBinding("none is declared"))?;
+    parse_cuda_launch_descriptor(
+        extension,
+        semantic,
+        &artifact.specialization,
+        &target.limits,
+    )
+}
+
+/// The specialization dimensions that give an input its shape, for the
+/// operators an external kernel can implement.
+pub(crate) fn input_axes(operator: &OperatorId, input: usize) -> Option<&'static [&'static str]> {
+    match (operator.name(), input) {
+        ("matmul", 0) => Some(&["m", "k"]),
+        ("matmul", 1) => Some(&["k", "n"]),
+        ("silu-mul", 0 | 1) | ("rmsnorm", 0) => Some(&["rows", "width"]),
+        ("rmsnorm", 1) => Some(&["width"]),
+        _ => None,
+    }
+}
+
+/// The only shapes a kernel built for `specialization` takes: its required
+/// inputs and its output. `None` when the specialization does not fix them.
+pub fn specialized_operand_shapes(
+    operator: &OperatorId,
+    specialization: &KernelManifestSpecialization,
+) -> Option<KernelOperandShapes> {
+    let shape = |axes: &[&str]| {
+        axes.iter()
+            .map(|axis| specialization.exact_dimensions.get(*axis).copied())
+            .collect::<Option<Vec<u64>>>()
+    };
+    let output: &[&str] = match operator.name() {
+        "matmul" => &["m", "n"],
+        "silu-mul" | "rmsnorm" => &["rows", "width"],
+        _ => return None,
+    };
+    let inputs = shared_initial_operator_catalog()
+        .get(operator)
+        .ok()?
+        .min_inputs;
+    Some(KernelOperandShapes {
+        inputs: (0..inputs)
+            .map(|input| shape(input_axes(operator, input)?))
+            .collect::<Option<_>>()?,
+        outputs: vec![shape(output)?],
+    })
 }
 
 #[derive(Debug)]
