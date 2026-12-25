@@ -2,7 +2,7 @@
 
 Status: lot 0 of the [accelerator packages RFC](../rfcs/accelerator-packages-2026-11-23.md),
 implemented by
-[`define-kernel-artifact-sources`](../../openspec/changes/define-kernel-artifact-sources/proposal.md).
+[`define-kernel-artifact-sources`](../../openspec/changes/archive/2026-12-25-define-kernel-artifact-sources/proposal.md).
 The contracts are in `magnetar-kernel`: `kernel_artifact_source`,
 `kernel_execution_trust` and `kernel_delivery_lifecycle`. The Runtime path that
 delivers a bundle to a Provider is `magnetar-runtime`'s `kernel_delivery`
