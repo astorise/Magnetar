@@ -1,0 +1,134 @@
+//! An operator-configured directory of bundle archives as a Kernel Artifact
+//! Source (`serve-kernel-bundles-and-swap-generations` 1.4). A bundle is the
+//! regular file `<hex of its manifest digest>.tar` directly in it.
+
+use std::{
+    fs,
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+use crate::kernel_artifact_manifest::KernelBlobDigest;
+use crate::kernel_artifact_source::{
+    KernelArtifactSource, KernelArtifactSourceKind, SourceBundleDescriptor, SourceError,
+    authorize_source_locator,
+};
+use crate::runtime::Runtime;
+
+/// The most bundles one source may list.
+pub(crate) const MAX_BUNDLES: usize = 256;
+
+#[derive(Clone, Debug)]
+pub struct KernelBundleDirectory {
+    locator: String,
+}
+
+impl KernelBundleDirectory {
+    /// The archive of `digest` and its length. The digest names a file only if
+    /// it is well formed, and a link is not followed.
+    fn archive(&self, digest: &KernelBlobDigest) -> Option<(PathBuf, u64)> {
+        if !digest.is_well_formed() {
+            return None;
+        }
+        let path = Path::new(&self.locator).join(format!("{}.tar", digest.value));
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        metadata.is_file().then_some((path, metadata.len()))
+    }
+
+    fn descriptor(&self, digest: &KernelBlobDigest) -> Option<SourceBundleDescriptor> {
+        let (_, declared_size) = self.archive(digest)?;
+        Some(SourceBundleDescriptor {
+            manifest_digest: digest.clone(),
+            declared_size,
+            transport_digest: None,
+        })
+    }
+}
+
+impl KernelArtifactSource for KernelBundleDirectory {
+    fn kind(&self) -> KernelArtifactSourceKind {
+        KernelArtifactSourceKind::LocalPath
+    }
+
+    /// The directory as configured.
+    fn locator(&self) -> &str {
+        &self.locator
+    }
+
+    fn descriptors(&self) -> Result<Vec<SourceBundleDescriptor>, SourceError> {
+        let mut descriptors = Vec::new();
+        for entry in fs::read_dir(&self.locator).map_err(io_error)? {
+            let name = entry.map_err(io_error)?.file_name();
+            let Some(descriptor) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".tar"))
+                .and_then(|hex| self.descriptor(&KernelBlobDigest::sha256(hex)))
+            else {
+                continue;
+            };
+            if descriptors.len() == MAX_BUNDLES {
+                return Err(unavailable("the directory holds too many bundles"));
+            }
+            descriptors.push(descriptor);
+        }
+        descriptors.sort_by(|a, b| a.manifest_digest.cmp(&b.manifest_digest));
+        Ok(descriptors)
+    }
+
+    fn read_chunk(
+        &self,
+        manifest_digest: &KernelBlobDigest,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, SourceError> {
+        let (path, _) = self
+            .archive(manifest_digest)
+            .ok_or_else(|| unavailable("the directory does not hold this bundle"))?;
+        let mut file = fs::File::open(path).map_err(io_error)?;
+        file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+        let mut chunk = Vec::new();
+        file.take(max_bytes as u64)
+            .read_to_end(&mut chunk)
+            .map_err(io_error)?;
+        Ok(chunk)
+    }
+}
+
+impl Runtime {
+    /// The first directory of [`crate::RuntimeConfig::kernel_sources`] that
+    /// holds the bundle, and its descriptor, taken from the file. Delivering it
+    /// is up to [`Runtime::deliver_kernel`].
+    pub fn resolve_kernel_bundle(
+        &self,
+        manifest_digest: &KernelBlobDigest,
+    ) -> Result<(KernelBundleDirectory, SourceBundleDescriptor), SourceError> {
+        let authority = self.kernel_source_authority();
+        self.runtime_config()
+            .kernel_sources
+            .iter()
+            .find_map(|locator| {
+                // An entry the delivery would refuse is not opened.
+                authorize_source_locator(KernelArtifactSourceKind::LocalPath, locator, &authority)
+                    .ok()?;
+                let directory = KernelBundleDirectory {
+                    locator: locator.clone(),
+                };
+                let descriptor = directory.descriptor(manifest_digest)?;
+                Some((directory, descriptor))
+            })
+            .ok_or_else(|| unavailable("no configured kernel source holds this bundle"))
+    }
+}
+
+fn unavailable(reason: impl ToString) -> SourceError {
+    SourceError::Unavailable {
+        reason: reason.to_string(),
+    }
+}
+
+fn io_error(error: io::Error) -> SourceError {
+    unavailable(error.kind())
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

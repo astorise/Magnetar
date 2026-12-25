@@ -1,10 +1,11 @@
 //! Kept in its own file so coverage tooling classifies it as test source. The
 //! Provider is the scripted one of `kernel_delivery`: nothing here runs CUDA.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use super::*;
 use crate::component_wasmtime::WasmtimeComponentEngine;
+use crate::kernel_bundle_directory::tests::{Scratch, put};
 use crate::kernel_delivery::tests::{Delivery, Script, ScriptedProvider, config, delivery};
 use crate::kernel_delivery::{
     DeliveredKernel, KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest,
@@ -131,20 +132,35 @@ fn a_bundle_a_component_serves_is_prepared_and_registered() {
 }
 
 #[test]
-fn the_same_bundle_from_a_component_and_a_path_has_one_identity() {
+fn the_same_bundle_embedded_and_from_a_directory_has_one_identity() {
     let source = source(1_000_000_000);
     let delivery = delivery("kernel-package");
     let (mut from_component, _) = runtime(config());
     let component = deliver(&mut from_component, &delivery, &source, &signed(&source))
         .expect("delivered from the Component");
-    let request = delivery.request();
-    assert_eq!(request.source.kind(), KernelArtifactSourceKind::LocalPath);
-    assert_ne!(request.source.locator(), source.locator());
-    let (mut from_path, _) = runtime(config());
-    let path = from_path
-        .deliver_kernel(&request, &mut || 0)
-        .expect("delivered from the path");
-    assert_eq!(component.record.identity(), path.record.identity());
+
+    let scratch = Scratch::new("identity");
+    let holding = scratch.dir("bundles");
+    put(&holding, &delivery, &delivery);
+    let (mut from_directory, _) = runtime(RuntimeConfig {
+        kernel_sources: BTreeSet::from([holding]),
+        ..config()
+    });
+    let (directory, descriptor) = from_directory
+        .resolve_kernel_bundle(delivery.identity.manifest_digest())
+        .expect("resolved");
+    assert_ne!(directory.locator(), source.locator());
+    let resolved = from_directory
+        .deliver_kernel(
+            &KernelDeliveryRequest {
+                source: &directory,
+                descriptor: &descriptor,
+                ..delivery.request()
+            },
+            &mut || 0,
+        )
+        .expect("delivered from the directory");
+    assert_eq!(component.record.identity(), resolved.record.identity());
 }
 
 #[test]

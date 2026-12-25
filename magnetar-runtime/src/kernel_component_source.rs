@@ -15,8 +15,8 @@ use crate::kernel_artifact_source::{
     KernelArtifactSource, KernelArtifactSourceKind, SourceBundleDescriptor, SourceError,
     signed_digest_string,
 };
+use crate::kernel_bundle_directory::MAX_BUNDLES;
 
-const MAX_BUNDLES: usize = 256;
 const MAX_LABEL_BYTES: usize = 256;
 
 pub struct ComponentServedSource {
