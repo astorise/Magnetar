@@ -2,8 +2,8 @@
 
 Status: tooling implemented by the OpenSpec change
 [`build-expert-rankings-from-routing-traces`](../../openspec/changes/build-expert-rankings-from-routing-traces/proposal.md)
-(tasks 1.x and 2.x done; Component bundling 3.x and the measurement 4.x remain
-open). The builder lives in `tools/` next to
+(tasks 1.1, 1.2, 1.4, 2.1 and 2.2 done; task 1.3, the Component bundling
+3.x and the measurement 4.x remain open). The builder lives in `tools/` next to
 [`tools/expert_policy_replay.py`](../../tools/expert_policy_replay.py); no
 Runtime crate, Provider or WIT contract changes. The `expert-priors` export
 (contract 1.20.0, advisory) that would serve a built ranking is unchanged. This
