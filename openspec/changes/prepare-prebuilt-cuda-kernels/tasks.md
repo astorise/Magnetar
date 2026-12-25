@@ -16,7 +16,7 @@ Runtime activation requires lot 0. No Provider enables external loading.
 - [x] 2.3 Preparation and release stay off the token path (asserted by a test that runs a decode while preparation is pending).
   Test: `a_turn_decodes_while_a_preparation_is_blocked`, with a scripted Provider.
 - [x] 2.4 The part of 2.1 that lot 1 delivers: after lot 0 eligibility, request preparation on the Device that the delivery request names, checked against the Runtime's registry. Register the returned advertisement under Provider authority, bound to the bundle identity, as generation 1. Record the stage prepared.
-  Tests: `an_eligible_bundle_is_prepared_and_registered_beside_the_built_in`, `an_advertisement_claiming_something_else_is_released`.
+  Tests: `an_eligible_bundle_is_prepared_and_registered_beside_the_built_in`, `the_device_the_request_names_is_the_one_served`, `an_advertisement_claiming_something_else_is_released`.
 
 ## 3. CUDA Provider
 

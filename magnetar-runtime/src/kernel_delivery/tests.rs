@@ -12,7 +12,7 @@ use magnetar_core::artifact_signature::{PublisherIdentity, SignatureRecord, key_
 
 use super::*;
 use crate::cuda_launch::{CUDA_LAUNCH_NAMESPACE, CudaLaunchLimits};
-use crate::device::Device;
+use crate::device::{Device, DeviceDescriptor, DeviceMetadata, DeviceType};
 use crate::kernel_artifact::KernelArtifactBinding;
 use crate::kernel_artifact_manifest::{
     KernelArtifactFormat, KernelBlobDescriptor, KernelBlobRole, KernelManifestExtension,
@@ -37,6 +37,7 @@ use crate::runtime::RuntimeConfig;
 pub(crate) const ARCHITECTURE: &str = "sm_90";
 const PUBLISHER: &str = "kernel-publisher";
 const SUITE: &str = "suite-1";
+const SECOND_DEVICE: &str = "cpu:1";
 
 type Mutation = Box<dyn Fn(&mut KernelAdvertisement) + Send>;
 
@@ -57,6 +58,7 @@ pub(crate) struct Script {
 /// Reference CPU that also says it prepares `nvidia:cubin` kernels.
 pub(crate) struct ScriptedProvider {
     inner: ReferenceCpuProvider,
+    second_device: bool,
     pub(crate) script: Arc<Script>,
 }
 
@@ -64,6 +66,7 @@ impl ScriptedProvider {
     pub(crate) fn new() -> Self {
         Self {
             inner: ReferenceCpuProvider::new(),
+            second_device: false,
             script: Arc::default(),
         }
     }
@@ -80,6 +83,7 @@ impl ScriptedProvider {
     pub(crate) fn sharing(&self) -> Self {
         Self {
             inner: ReferenceCpuProvider::new(),
+            second_device: false,
             script: self.script.clone(),
         }
     }
@@ -99,7 +103,16 @@ impl Provider for ScriptedProvider {
         self.inner.status_snapshot()
     }
     fn devices(&self) -> Vec<Arc<dyn Device>> {
-        self.inner.devices()
+        let mut devices = self.inner.devices();
+        if self.second_device {
+            devices.push(Arc::new(DeviceDescriptor::new(DeviceMetadata::new(
+                crate::device::DeviceId::new(SECOND_DEVICE),
+                "second",
+                DeviceType::Cpu,
+                REFERENCE_CPU_PROVIDER_NAME,
+            ))));
+        }
+        devices
     }
     fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
         self.inner.kernel_advertisements()
@@ -132,12 +145,16 @@ pub(crate) fn device() -> DeviceBinding {
 impl ProviderKernelPreparationApi for ScriptedProvider {
     fn capability(&self) -> KernelPreparationCapability {
         KernelPreparationCapability {
-            targets: vec![KernelPreparationTarget {
-                device: device(),
-                format: KernelArtifactFormat::new("nvidia", "cubin"),
-                architecture: ARCHITECTURE.to_owned(),
-                limits: CudaLaunchLimits::default(),
-            }],
+            targets: self
+                .devices()
+                .iter()
+                .map(|device| KernelPreparationTarget {
+                    device: DeviceBinding::new(device.id().clone()),
+                    format: KernelArtifactFormat::new("nvidia", "cubin"),
+                    architecture: ARCHITECTURE.to_owned(),
+                    limits: CudaLaunchLimits::default(),
+                })
+                .collect(),
         }
     }
 
@@ -387,7 +404,10 @@ pub(crate) fn pinning(delivery: &Delivery) -> RuntimeConfig {
 }
 
 fn runtime(config: RuntimeConfig) -> (Runtime, Arc<Script>) {
-    let provider = ScriptedProvider::new();
+    runtime_with(ScriptedProvider::new(), config)
+}
+
+fn runtime_with(provider: ScriptedProvider, config: RuntimeConfig) -> (Runtime, Arc<Script>) {
     let script = provider.script.clone();
     let runtime = Runtime::builder()
         .register_provider(Arc::new(provider))
@@ -462,6 +482,28 @@ fn an_eligible_bundle_is_prepared_and_registered_beside_the_built_in() {
 }
 
 #[test]
+fn the_device_the_request_names_is_the_one_served() {
+    let second = DeviceBinding::new(crate::device::DeviceId::new(SECOND_DEVICE));
+    for named in [device(), second] {
+        let provider = ScriptedProvider {
+            second_device: true,
+            ..ScriptedProvider::new()
+        };
+        let (mut runtime, script) = runtime_with(provider, config());
+        let mut delivery = delivery("named-device");
+        delivery.device = named.clone();
+        let delivered = delivery.deliver(&mut runtime).expect("delivered");
+        assert_eq!(delivered.device, named);
+        assert_eq!(script.requests.lock().unwrap()[0].device, named);
+        let advertised = runtime
+            .kernel_registry()
+            .advertisement(&delivered.kernel)
+            .expect("registered");
+        assert_eq!(advertised.devices, BTreeSet::from([named]));
+    }
+}
+
+#[test]
 fn the_default_configuration_prepares_nothing() {
     let delivery = delivery("default");
     refused_before_the_provider(
@@ -485,6 +527,22 @@ fn an_untrusted_bundle_is_refused() {
     let mut stranger = delivery("stranger");
     stranger.trust = KernelTrustStore::default();
     refused_before_the_provider(config(), &stranger, KernelDeliveryStep::Trust);
+}
+
+#[test]
+fn a_pinned_manifest_digest_is_trusted_and_permits_nothing() {
+    // The deployment permits the publisher, whose signature is missing.
+    let mut pinned = delivery("pinned-digest");
+    pinned.trust =
+        KernelTrustStore::default().pin_manifest_digest(&pinned.descriptor.manifest_digest);
+    pinned.signature = None;
+    refused_before_the_provider(config(), &pinned, KernelDeliveryStep::Permission);
+    // A signature does not help: the pin answers first, and names nobody.
+    let mut signed = delivery("pinned-and-signed");
+    signed.trust = signed
+        .trust
+        .pin_manifest_digest(&signed.descriptor.manifest_digest);
+    refused_before_the_provider(config(), &signed, KernelDeliveryStep::Permission);
 }
 
 #[test]
