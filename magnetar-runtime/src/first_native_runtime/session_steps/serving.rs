@@ -384,9 +384,12 @@ impl<'a> StepServingExecutor<'a> {
 
     /// The outcome of a step the model did not run.
     fn step_refused(&mut self, id: ServingSessionId, error: InferenceApiError) -> StepOutcome {
-        // The model cancelled the session itself, under its revocation policy.
-        if error == InferenceApiError::GenerationCancelled {
+        let cancelled = error == InferenceApiError::GenerationCancelled;
+        // The model closed the session itself, under its revocation policy.
+        if cancelled || matches!(error, InferenceApiError::KernelRevoked { .. }) {
             self.active.remove(&id);
+        }
+        if cancelled {
             return StepOutcome::Cancel(CancelReason::Requested);
         }
         StepOutcome::Failed(error.to_string())

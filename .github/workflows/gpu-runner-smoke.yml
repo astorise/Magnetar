@@ -261,7 +261,7 @@ jobs:
         env:
           # A missing CUDA device fails this test here instead of skipping it.
           MAGNETAR_REQUIRE_CUDA: "1"
-        run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_checkpoint -- --include-ignored --test-threads=1
+        run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_checkpoint -- --include-ignored --test-threads=1 --nocapture
       - name: Real-checkpoint CUDA logits against the Reference CPU corpus
         if: ${{ env.SUITE_DENSE == 'true' }}
         # qualify-real-checkpoint-performance A02: CUDA's per-step logits
@@ -731,52 +731,50 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_q8_0_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/qualification-reports/q8_0-gguf/dequantized.log"
-      - name: Q8_0 GGUF (Qwen2.5-0.5B) with f32 activations (disable control)
-        # MAGNETAR_CUDA_INT8_ACTIVATIONS=0: the packed decode matmuls keep
-        # f32 activations instead of rounding them to 8 bits per 32-value
-        # block (the default, multiplied with __dp4a). Outputs may differ
-        # from the default run, so token ids are compared as a report (a
+      - name: Q8_0 GGUF (Qwen2.5-0.5B) with int8 activations (option)
+        # MAGNETAR_CUDA_INT8_ACTIVATIONS=1: the packed decode matmuls round
+        # their activations to 8 bits per 32-value block and multiply with
+        # __dp4a. An option, not the default, because it changes tokens
+        # (docs/owner-decisions.md, J2): token ids are compared as a report (a
         # warning), but the answer must still start with "Paris".
-        # Also the f32-activation reference the tensor-parallel steps
-        # compare against exactly.
+        # Also the one-GPU reference of the tensor-parallel step with int8
+        # activations.
         if: ${{ !cancelled() && (env.SUITE_GGUF == 'true' || env.SUITE_MULTI_GPU == 'true') && env.MAGNETAR_QWEN_GGUF_Q8_0_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
-          MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
+          MAGNETAR_CUDA_INT8_ACTIVATIONS: "1"
         shell: bash
         run: |
           set -o pipefail
           dir="$RUNNER_TEMP/qualification-reports/q8_0-gguf"
           mkdir -p "$dir"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_q8_0_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/f32-activations.log"
-          grep -h 'TPOT' "$dir/packed.log" "$dir/f32-activations.log" || true
-          grep -Eq 'generated text " ?Paris' "$dir/f32-activations.log" || {
-            echo "::error::Q8_0 GGUF (Qwen2.5-0.5B): with f32 activations the greedy continuation of 'The capital of France is' does not start with 'Paris'"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_q8_0_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/int8-activations.log"
+          grep -h 'TPOT' "$dir/packed.log" "$dir/int8-activations.log" || true
+          grep -Eq 'generated text " ?Paris' "$dir/int8-activations.log" || {
+            echo "::error::Q8_0 GGUF (Qwen2.5-0.5B): with int8 activations the greedy continuation of 'The capital of France is' does not start with 'Paris'"
             exit 1
           }
-          int8="$(grep -m1 'generated token ids' "$dir/packed.log" || true)"
-          f32="$(grep -m1 'generated token ids' "$dir/f32-activations.log")"
+          f32="$(grep -m1 'generated token ids' "$dir/packed.log" || true)"
+          int8="$(grep -m1 'generated token ids' "$dir/int8-activations.log")"
           if [ "$f32" != "$int8" ]; then
-            echo "::warning::Q8_0 GGUF (Qwen2.5-0.5B): token ids differ between int8 (default) and f32 activations"
+            echo "::warning::Q8_0 GGUF (Qwen2.5-0.5B): token ids differ between f32 (default) and int8 activations"
             diff <(echo "$f32" | tr ',' '\n') <(echo "$int8" | tr ',' '\n') | head -20 || true
           fi
       - name: Q8_0 GGUF generates the same tokens packed and dequantized
-        # Packed weights with f32 activations against the same weights
-        # dequantized at load: the packing alone, so the tokens must be
-        # identical. The default run also rounds its activations to int8,
-        # which may flip a close greedy choice; the step above reports that
-        # difference as a warning.
+        # Packed weights, read as they are by default, against the same
+        # weights dequantized at load: the packing alone, so the tokens must
+        # be identical.
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' }}
         shell: bash
         run: |
           set -eu
-          packed="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/f32-activations.log")"
+          packed="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/packed.log")"
           dequantized="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/dequantized.log")"
           test -n "$packed"
           grep -h 'packed weights\|generated text' "$RUNNER_TEMP"/qualification-reports/q8_0-gguf/*.log
           if [ "$packed" != "$dequantized" ]; then
-            echo "::error::Q8_0 GGUF: tokens differ between packed (f32 activations) and dequantized weights"
+            echo "::error::Q8_0 GGUF: tokens differ between packed and dequantized weights"
             diff <(echo "$packed") <(echo "$dequantized") || true
             exit 1
           fi
@@ -862,11 +860,10 @@ jobs:
       - name: Q8_0 GGUF across two GPUs (tensor parallel)
         # enforce-local-multigpu-and-expert-placement tensor parallelism,
         # phase 1: every MLP split across both GPUs (gate/up by columns,
-        # down by rows, one reduction per layer), attention replicated. With
-        # f32 activations the tokens must match one GPU's: the reduction
-        # sums partials in another order, a difference of an ulp that int8
-        # activations can turn into a whole quantization step, so the
-        # exact comparison runs with them off and the default run follows.
+        # down by rows, one reduction per layer), attention replicated. The
+        # tokens must match one GPU's. The step after this one asks for int8
+        # activations, which can turn the ulp that another summation order
+        # makes into a whole quantization step: it only reports a difference.
         if: ${{ !cancelled() && env.SUITE_MULTI_GPU == 'true' && env.MAGNETAR_QWEN_GGUF_Q8_0_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 20
         env:
@@ -874,22 +871,21 @@ jobs:
           MAGNETAR_CUDA_DEVICES: "0,1"
           MAGNETAR_MULTI_GPU: tensor
           MAGNETAR_STEP_CAPTURE_TRACE: "1"
-          MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
         shell: bash
         run: |
           set -o pipefail
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_q8_0_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/qualification-reports/q8_0-gguf/two-gpus-tensor.log"
           grep -h '\[step capture\]' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/two-gpus-tensor.log" | sort | uniq -c | head -20 || true
-          single="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/f32-activations.log")"
+          single="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/packed.log")"
           tensor="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/two-gpus-tensor.log")"
           grep -h 'GPU(s)\|TPOT\|generated text' "$RUNNER_TEMP"/qualification-reports/q8_0-gguf/two-gpus-tensor.log || true
           if [ "$single" != "$tensor" ]; then
-            echo "::error::Q8_0 GGUF: with f32 activations, tokens differ between one GPU and two in tensor parallel"
+            echo "::error::Q8_0 GGUF: tokens differ between one GPU and two in tensor parallel"
             diff <(echo "$single") <(echo "$tensor") || true
             exit 1
           fi
       - name: Q8_0 GGUF across two GPUs (tensor parallel, int8 activations)
-        # The default int8 activations in tensor parallel: must answer
+        # Int8 activations (an option) in tensor parallel: must answer
         # "Paris"; token ids that differ from one GPU's are a warning.
         if: ${{ !cancelled() && env.SUITE_MULTI_GPU == 'true' && env.MAGNETAR_QWEN_GGUF_Q8_0_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 20
@@ -897,6 +893,7 @@ jobs:
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_CUDA_DEVICES: "0,1"
           MAGNETAR_MULTI_GPU: tensor
+          MAGNETAR_CUDA_INT8_ACTIVATIONS: "1"
         shell: bash
         run: |
           set -o pipefail
@@ -907,7 +904,7 @@ jobs:
             echo "::error::Q8_0 GGUF tensor parallel with int8 activations: the continuation does not start with 'Paris'"
             exit 1
           }
-          single="$(grep 'generated token ids' "$dir/packed.log" || true)"
+          single="$(grep 'generated token ids' "$dir/int8-activations.log" || true)"
           tensor="$(grep 'generated token ids' "$dir/two-gpus-tensor-int8.log")"
           if [ "$single" != "$tensor" ]; then
             echo "::warning::Q8_0 GGUF: with int8 activations, token ids differ between one GPU and two in tensor parallel"
@@ -916,7 +913,7 @@ jobs:
       - name: Q8_0 GGUF across two GPUs, tensor parallel without step capture (disable control)
         # MAGNETAR_CUDA_MULTI_CAPTURE=0: the tensor-parallel step runs
         # uncaptured, each invocation launched on both GPUs from the host;
-        # with f32 activations the tokens must still match one GPU's.
+        # the tokens must still match one GPU's.
         if: ${{ !cancelled() && env.SUITE_MULTI_GPU == 'true' && env.MAGNETAR_QWEN_GGUF_Q8_0_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 20
         env:
@@ -924,12 +921,11 @@ jobs:
           MAGNETAR_CUDA_DEVICES: "0,1"
           MAGNETAR_MULTI_GPU: tensor
           MAGNETAR_CUDA_MULTI_CAPTURE: "0"
-          MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
         shell: bash
         run: |
           set -o pipefail
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_q8_0_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/qualification-reports/q8_0-gguf/two-gpus-tensor-uncaptured.log"
-          single="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/f32-activations.log")"
+          single="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/packed.log")"
           uncaptured="$(grep 'generated token ids' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/two-gpus-tensor-uncaptured.log")"
           grep -h 'GPU(s)' "$RUNNER_TEMP/qualification-reports/q8_0-gguf/two-gpus-tensor-uncaptured.log" || true
           test "$single" = "$uncaptured"
@@ -1028,8 +1024,9 @@ jobs:
             exit 1
           }
       - name: Qwen2.5-0.5B-Instruct GPTQ-Int4 generates the same tokens packed and dequantized
-        # The packing alone: blocks read with f32 activations, against the
-        # same values dequantized at load.
+        # The packing alone: the previous step's blocks, against the same
+        # values dequantized at load. Then what int8 activations (an option)
+        # change, as a report.
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_QWEN_GPTQ_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 20
         env:
@@ -1042,13 +1039,13 @@ jobs:
           run() {
             cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_gptq_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/$1.log"
           }
-          MAGNETAR_CUDA_INT8_ACTIVATIONS=0 run f32-activations
           MAGNETAR_CUDA_PACKED_WEIGHTS=0 run dequantized
-          grep -h 'TPOT\|weights: ' "$dir/f32-activations.log" "$dir/dequantized.log" || true
-          packed="$(grep -m1 'generated token ids' "$dir/f32-activations.log")"
+          MAGNETAR_CUDA_INT8_ACTIVATIONS=1 run int8-activations
+          grep -h 'TPOT\|weights: ' "$dir/packed.log" "$dir/int8-activations.log" "$dir/dequantized.log" || true
+          packed="$(grep -m1 'generated token ids' "$dir/packed.log")"
           dequantized="$(grep -m1 'generated token ids' "$dir/dequantized.log")"
           if [ "$packed" != "$dequantized" ]; then
-            echo "::error::GPTQ-Int4 (Qwen2.5-0.5B): tokens differ between packed (f32 activations) and dequantized weights"
+            echo "::error::GPTQ-Int4 (Qwen2.5-0.5B): tokens differ between packed and dequantized weights"
             diff <(echo "$packed" | tr ',' '\n') <(echo "$dequantized" | tr ',' '\n') | head -20 || true
             exit 1
           fi
@@ -1148,8 +1145,8 @@ jobs:
         # execute-direct-quantized-weights B04: each AWQ group has a zero
         # point, which the loader writes in its Q4Zp blocks; the test fails
         # unless all 168 projections stay packed. It must answer "Paris", and
-        # give the same tokens from the blocks (f32 activations) as from the
-        # values dequantized at load.
+        # give the same tokens from the blocks as from the values dequantized
+        # at load; int8 activations (an option) are reported beside it.
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_QWEN_AWQ_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 20
         env:
@@ -1163,17 +1160,17 @@ jobs:
             cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_awq_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/$1.log"
           }
           run packed
-          MAGNETAR_CUDA_INT8_ACTIVATIONS=0 run f32-activations
+          MAGNETAR_CUDA_INT8_ACTIVATIONS=1 run int8-activations
           MAGNETAR_CUDA_PACKED_WEIGHTS=0 run dequantized
-          grep -h 'TPOT\|weights: \|generated text' "$dir/packed.log" "$dir/f32-activations.log" "$dir/dequantized.log" || true
+          grep -h 'TPOT\|weights: \|generated text' "$dir/packed.log" "$dir/int8-activations.log" "$dir/dequantized.log" || true
           grep -Eq 'generated text " ?Paris' "$dir/packed.log" || {
             echo "::error::AWQ (Qwen2.5-0.5B): the greedy continuation of 'The capital of France is' does not start with 'Paris'"
             exit 1
           }
-          packed="$(grep -m1 'generated token ids' "$dir/f32-activations.log")"
+          packed="$(grep -m1 'generated token ids' "$dir/packed.log")"
           dequantized="$(grep -m1 'generated token ids' "$dir/dequantized.log")"
           if [ "$packed" != "$dequantized" ]; then
-            echo "::error::AWQ (Qwen2.5-0.5B): tokens differ between packed (f32 activations) and dequantized weights"
+            echo "::error::AWQ (Qwen2.5-0.5B): tokens differ between packed and dequantized weights"
             diff <(echo "$packed" | tr ',' '\n') <(echo "$dequantized" | tr ',' '\n') | head -20 || true
             exit 1
           fi
@@ -1245,32 +1242,32 @@ jobs:
             echo "::error::Mistral 7B Q8_0: the greedy continuation of 'The capital of France is' does not start with 'Paris'"
             exit 1
           }
-      - name: Mistral-7B-Instruct-v0.3 Q8_0 GGUF with f32 activations (disable control)
-        # MAGNETAR_CUDA_INT8_ACTIVATIONS=0: the packed decode matmuls keep
-        # f32 activations instead of rounding them to 8 bits per 32-value
-        # block (the default, multiplied with __dp4a). Outputs may differ
-        # from the default run, so token ids are compared as a report (a
+      - name: Mistral-7B-Instruct-v0.3 Q8_0 GGUF with int8 activations (option)
+        # MAGNETAR_CUDA_INT8_ACTIVATIONS=1: the packed decode matmuls round
+        # their activations to 8 bits per 32-value block and multiply with
+        # __dp4a. An option, not the default, because it changes tokens
+        # (docs/owner-decisions.md, J2): token ids are compared as a report (a
         # warning), but the answer must still start with "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_Q8_0_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
-          MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
+          MAGNETAR_CUDA_INT8_ACTIVATIONS: "1"
         shell: bash
         run: |
           set -o pipefail
           dir="$RUNNER_TEMP/qualification-reports/mistral-7b-q8_0-gguf"
           mkdir -p "$dir"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_mistral_7b_q8_0_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/f32-activations.log"
-          grep -h 'TPOT' "$dir/packed.log" "$dir/f32-activations.log" || true
-          grep -Eq 'generated text " ?Paris' "$dir/f32-activations.log" || {
-            echo "::error::Mistral-7B-Instruct-v0.3 Q8_0 GGUF: with f32 activations the greedy continuation of 'The capital of France is' does not start with 'Paris'"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_mistral_7b_q8_0_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/int8-activations.log"
+          grep -h 'TPOT' "$dir/packed.log" "$dir/int8-activations.log" || true
+          grep -Eq 'generated text " ?Paris' "$dir/int8-activations.log" || {
+            echo "::error::Mistral-7B-Instruct-v0.3 Q8_0 GGUF: with int8 activations the greedy continuation of 'The capital of France is' does not start with 'Paris'"
             exit 1
           }
-          int8="$(grep -m1 'generated token ids' "$dir/packed.log" || true)"
-          f32="$(grep -m1 'generated token ids' "$dir/f32-activations.log")"
+          f32="$(grep -m1 'generated token ids' "$dir/packed.log" || true)"
+          int8="$(grep -m1 'generated token ids' "$dir/int8-activations.log")"
           if [ "$f32" != "$int8" ]; then
-            echo "::warning::Mistral-7B-Instruct-v0.3 Q8_0 GGUF: token ids differ between int8 (default) and f32 activations"
+            echo "::warning::Mistral-7B-Instruct-v0.3 Q8_0 GGUF: token ids differ between f32 (default) and int8 activations"
             diff <(echo "$f32" | tr ',' '\n') <(echo "$int8" | tr ',' '\n') | head -20 || true
           fi
       - name: Mistral-7B-Instruct-v0.3 Q8_0 GGUF across two GPUs (tensor parallel)
@@ -1335,28 +1332,34 @@ jobs:
             echo "::error::Mistral 7B Q4_K_M: the greedy continuation of 'The capital of France is' does not start with 'Paris'"
             exit 1
           }
-      - name: Mistral-7B-Instruct-v0.3 Q4_K_M GGUF with f32 activations (disable control)
-        # MAGNETAR_CUDA_INT8_ACTIVATIONS=0: the packed decode matmuls keep
-        # f32 activations instead of rounding them to 8 bits per 32-value
-        # block (the default, multiplied with __dp4a). Outputs may differ
-        # from the default run, so token ids are compared as a report (a
+      - name: Mistral-7B-Instruct-v0.3 Q4_K_M GGUF with int8 activations (option)
+        # MAGNETAR_CUDA_INT8_ACTIVATIONS=1: the packed decode matmuls round
+        # their activations to 8 bits per 32-value block and multiply with
+        # __dp4a. An option, not the default, because it changes tokens
+        # (docs/owner-decisions.md, J2): token ids are compared as a report (a
         # warning), but the answer must still start with "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_Q4_K_M_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
           MAGNETAR_REQUIRE_CUDA: "1"
-          MAGNETAR_CUDA_INT8_ACTIVATIONS: "0"
+          MAGNETAR_CUDA_INT8_ACTIVATIONS: "1"
         shell: bash
         run: |
           set -o pipefail
           dir="$RUNNER_TEMP/qualification-reports/mistral-7b-q4_k_m-gguf"
           mkdir -p "$dir"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_mistral_7b_q4_k_m_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/f32-activations.log"
-          grep -h 'TPOT' "$dir/packed.log" "$dir/f32-activations.log" || true
-          grep -Eq 'generated text " ?Paris' "$dir/f32-activations.log" || {
-            echo "::error::Mistral-7B-Instruct-v0.3 Q4_K_M GGUF: with f32 activations the greedy continuation of 'The capital of France is' does not start with 'Paris'"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_mistral_7b_q4_k_m_gguf_checkpoint_generates_on_cuda -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/int8-activations.log"
+          grep -h 'TPOT' "$dir/packed.log" "$dir/int8-activations.log" || true
+          grep -Eq 'generated text " ?Paris' "$dir/int8-activations.log" || {
+            echo "::error::Mistral-7B-Instruct-v0.3 Q4_K_M GGUF: with int8 activations the greedy continuation of 'The capital of France is' does not start with 'Paris'"
             exit 1
           }
+          f32="$(grep -m1 'generated token ids' "$dir/packed.log" || true)"
+          int8="$(grep -m1 'generated token ids' "$dir/int8-activations.log")"
+          if [ "$f32" != "$int8" ]; then
+            echo "::warning::Mistral-7B-Instruct-v0.3 Q4_K_M GGUF: token ids differ between f32 (default) and int8 activations"
+            diff <(echo "$f32" | tr ',' '\n') <(echo "$int8" | tr ',' '\n') | head -20 || true
+          fi
       - name: Mistral-7B-Instruct-v0.3 Q4_K_M GGUF with prefill replay off (disable control)
         # replay-bucketed-prefill's control on a 7B model: the measured
         # request's prefill at its exact length, per node, instead of a
@@ -1380,12 +1383,6 @@ jobs:
             echo "::error::Mistral 7B Q4_K_M: bucketed prefill replay changed the greedy tokens"
             exit 1
           }
-          int8="$(grep -m1 'generated token ids' "$dir/packed.log" || true)"
-          f32="$(grep -m1 'generated token ids' "$dir/f32-activations.log")"
-          if [ "$f32" != "$int8" ]; then
-            echo "::warning::Mistral-7B-Instruct-v0.3 Q4_K_M GGUF: token ids differ between int8 (default) and f32 activations"
-            diff <(echo "$f32" | tr ',' '\n') <(echo "$int8" | tr ',' '\n') | head -20 || true
-          fi
       - name: Mistral-7B-Instruct-v0.3 Q4_K_M GGUF on the optimized CPU Provider
         # execute-quantized-weights-on-cpu: the packed weights stay in host
         # memory in their checkpoint encoding and the matmuls read them with
@@ -1429,8 +1426,7 @@ jobs:
           curl -fsSL "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/$REVISION/Mistral-7B-Instruct-v0.3-Q3_K_M.gguf" -o "$dir/model.gguf"
           echo "MAGNETAR_MISTRAL_7B_GGUF_Q3_K_M_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Mistral-7B-Instruct-v0.3 Q3_K_M GGUF on CUDA with packed weights
-        # Every k-quant matrix read packed, with int8 activations; it must
-        # still answer "Paris".
+        # Every k-quant matrix read packed; it must still answer "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_Q3_K_M_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
@@ -1485,8 +1481,7 @@ jobs:
           curl -fsSL "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/$REVISION/Mistral-7B-Instruct-v0.3-Q2_K.gguf" -o "$dir/model.gguf"
           echo "MAGNETAR_MISTRAL_7B_GGUF_Q2_K_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Mistral-7B-Instruct-v0.3 Q2_K GGUF on CUDA with packed weights
-        # Every k-quant matrix read packed, with int8 activations; it must
-        # still answer "Paris".
+        # Every k-quant matrix read packed; it must still answer "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_Q2_K_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
@@ -1518,8 +1513,8 @@ jobs:
           curl -fsSL "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/$REVISION/Mistral-7B-Instruct-v0.3-IQ4_XS.gguf" -o "$dir/model.gguf"
           echo "MAGNETAR_MISTRAL_7B_GGUF_IQ4_XS_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Mistral-7B-Instruct-v0.3 IQ4_XS GGUF on CUDA with packed weights
-        # Every i-quant and k-quant matrix read packed, with int8
-        # activations; it must still answer "Paris".
+        # Every i-quant and k-quant matrix read packed; it must still answer
+        # "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_IQ4_XS_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
@@ -1574,8 +1569,8 @@ jobs:
           curl -fsSL "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/$REVISION/Mistral-7B-Instruct-v0.3-IQ4_NL.gguf" -o "$dir/model.gguf"
           echo "MAGNETAR_MISTRAL_7B_GGUF_IQ4_NL_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Mistral-7B-Instruct-v0.3 IQ4_NL GGUF on CUDA with packed weights
-        # Every i-quant and k-quant matrix read packed, with int8
-        # activations; it must still answer "Paris".
+        # Every i-quant and k-quant matrix read packed; it must still answer
+        # "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_IQ4_NL_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
@@ -1606,8 +1601,8 @@ jobs:
           curl -fsSL "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/$REVISION/Mistral-7B-Instruct-v0.3-IQ3_M.gguf" -o "$dir/model.gguf"
           echo "MAGNETAR_MISTRAL_7B_GGUF_IQ3_M_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Mistral-7B-Instruct-v0.3 IQ3_M GGUF on CUDA with packed weights
-        # Every i-quant and k-quant matrix read packed, with int8
-        # activations; it must still answer "Paris".
+        # Every i-quant and k-quant matrix read packed; it must still answer
+        # "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_IQ3_M_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
@@ -1661,8 +1656,8 @@ jobs:
           curl -fsSL "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/$REVISION/Mistral-7B-Instruct-v0.3-IQ3_XXS.gguf" -o "$dir/model.gguf"
           echo "MAGNETAR_MISTRAL_7B_GGUF_IQ3_XXS_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Mistral-7B-Instruct-v0.3 IQ3_XXS GGUF on CUDA with packed weights
-        # Every i-quant and k-quant matrix read packed, with int8
-        # activations; it must still answer "Paris".
+        # Every i-quant and k-quant matrix read packed; it must still answer
+        # "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_IQ3_XXS_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
@@ -1693,9 +1688,8 @@ jobs:
           curl -fsSL "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/$REVISION/Mistral-7B-Instruct-v0.3-IQ2_M.gguf" -o "$dir/model.gguf"
           echo "MAGNETAR_MISTRAL_7B_GGUF_IQ2_M_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Mistral-7B-Instruct-v0.3 IQ2_M GGUF on CUDA with packed weights
-        # Every i-quant and k-quant matrix read packed, with int8
-        # activations; a continuation without "Paris" is a
-        # warning: a 2-bit export may lose it.
+        # Every i-quant and k-quant matrix read packed; a continuation
+        # without "Paris" is a warning: a 2-bit export may lose it.
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_IQ2_M_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
@@ -1747,9 +1741,8 @@ jobs:
           curl -fsSL "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/$REVISION/Mistral-7B-Instruct-v0.3-IQ2_XS.gguf" -o "$dir/model.gguf"
           echo "MAGNETAR_MISTRAL_7B_GGUF_IQ2_XS_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Mistral-7B-Instruct-v0.3 IQ2_XS GGUF on CUDA with packed weights
-        # Every i-quant and k-quant matrix read packed, with int8
-        # activations; a continuation without "Paris" is a
-        # warning: a 2-bit export may lose it.
+        # Every i-quant and k-quant matrix read packed; a continuation
+        # without "Paris" is a warning: a 2-bit export may lose it.
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_IQ2_XS_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
@@ -1778,9 +1771,8 @@ jobs:
           curl -fsSL "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/$REVISION/Mistral-7B-Instruct-v0.3-IQ2_XXS.gguf" -o "$dir/model.gguf"
           echo "MAGNETAR_MISTRAL_7B_GGUF_IQ2_XXS_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Mistral-7B-Instruct-v0.3 IQ2_XXS GGUF on CUDA with packed weights
-        # Every i-quant and k-quant matrix read packed, with int8
-        # activations; a continuation without "Paris" is a
-        # warning: a 2-bit export may lose it.
+        # Every i-quant and k-quant matrix read packed; a continuation
+        # without "Paris" is a warning: a 2-bit export may lose it.
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_IQ2_XXS_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
         env:
