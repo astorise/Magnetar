@@ -1,13 +1,12 @@
 //! Kernel Artifact Sources: where Kernel Exchange Bundle bytes come from, and
 //! the bounded gateway read loop that stages them.
 //!
-//! Implements `openspec/changes/define-kernel-artifact-sources` tasks 1.1 to
-//! 1.3. A source describes bundles and serves chunked reads; it never grants
-//! trust, and it never redirects the Runtime: the gateway owns the loop, so
-//! every bound (chunk size, cumulative quota, chunk count, deadline, declared
-//! size) is enforced by the Runtime whatever the source claims. Staged bytes
-//! then enter the existing [`KernelIngestionTransaction`], whose validation is
-//! unchanged.
+//! Implements the `kernel-artifact-source` specification. A source describes
+//! bundles and serves chunked reads; it never grants trust, and it never
+//! redirects the Runtime: the gateway owns the loop, so every bound (chunk
+//! size, cumulative quota, chunk count, deadline, declared size) is enforced by
+//! the Runtime whatever the source claims. Staged bytes then enter the existing
+//! [`KernelIngestionTransaction`], whose validation is unchanged.
 //!
 //! Four identities are kept apart: the manifest digest, each blob digest, the
 //! bundle identity ([`KernelBundleIdentity`]: manifest digest plus the blob

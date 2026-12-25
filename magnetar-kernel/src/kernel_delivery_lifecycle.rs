@@ -2,9 +2,9 @@
 //! each transition owned by one authority. Receiving bytes never implies
 //! preparation, and preparation never implies activation.
 //!
-//! Implements `openspec/changes/define-kernel-artifact-sources` tasks 1.4 and
-//! 3.4 (design D4). The record is derived, never authoritative: the
-//! authoritative state stays in ingestion and in the registry.
+//! Implements the lifecycle of the `kernel-artifact-source` specification. The
+//! record is derived, never authoritative: the authoritative state stays in
+//! ingestion and in the registry.
 
 use std::{error::Error, fmt};
 
