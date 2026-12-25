@@ -76,8 +76,10 @@ Models use (`magnetar_core::artifact_signature`). The outcomes are `Trusted`,
 - Envelope metadata (`KernelSignatureEnvelope`) is not an input. Its
   `signature_material` is a digest-typed field, so it cannot carry a 64-byte
   Ed25519 signature. A verified signature is carried as a `SignatureRecord`.
-- A pinned manifest digest is `Trusted` without a publisher. It is for
-  development, and it never matches an execution permission.
+- A pinned manifest digest is `Trusted` without a publisher, even when the
+  bundle is also signed. It is for development, and it never matches an
+  execution permission: `Runtime::deliver_kernel` refuses such a bundle at the
+  permission step.
 - Unsigned bundles are `Untrusted` under the production policy.
 
 **Execution permission** answers whether a Provider may execute a format from a
