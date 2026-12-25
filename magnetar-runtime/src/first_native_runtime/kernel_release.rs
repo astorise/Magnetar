@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// The recordings go first: a Provider keeps a kernel that a capture launches,
+/// and the Runtime gives its kernels back when it is dropped next.
+impl Drop for ProductionLoadedModel {
+    fn drop(&mut self) {
+        if self.runtime.delivered_kernels().next().is_some() {
+            self.step_replay.drop_all();
+        }
+    }
+}
+
 impl ProductionLoadedModel {
     /// Releases the delivered kernels nothing uses any more: replaced and no
     /// longer kept to swap back to, or revoked. The model calls this when a

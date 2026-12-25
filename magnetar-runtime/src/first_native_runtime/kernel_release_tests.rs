@@ -403,6 +403,33 @@ fn recordings_of_a_replaced_set_stay_until_it_has_no_holder() {
     assert_eq!(model.model.kv_pool_bytes(), pooled);
 }
 
+#[test]
+fn an_unloaded_or_dropped_model_gives_its_kernels_back() {
+    for unload in [true, false] {
+        let mut model = load();
+        let (n, _) = model.two_generations();
+        for _ in 0..3 {
+            model.generate();
+        }
+        assert!(model.launched_by_captures(&n));
+        assert_eq!(model.released(), 0);
+        let Model {
+            model,
+            script,
+            executor,
+            ..
+        } = model;
+        if unload {
+            model.unload().expect("unloads");
+        } else {
+            drop(model);
+        }
+        assert!(captured(&executor).is_empty());
+        // The pinned kernel and the one never pinned.
+        assert_eq!(script.script.released.lock().unwrap().len(), 2, "{unload}");
+    }
+}
+
 /// What ran before the first pin goes like any replaced generation.
 #[test]
 fn recordings_of_the_built_in_kernels_go_with_their_last_request() {

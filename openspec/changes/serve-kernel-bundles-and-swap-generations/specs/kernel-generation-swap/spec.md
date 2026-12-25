@@ -48,9 +48,14 @@ The Runtime SHALL roll back by pinning again the bundle kept for rollback, and S
 
 ### Requirement: No Leaked Native Handles
 
-A replaced or revoked kernel SHALL have its Provider module released once no request holds it. A refused release SHALL be tried again. A draining kernel whose holders never reach zero SHALL be observable.
+A replaced or revoked kernel SHALL have its Provider module released once no request holds it. A Runtime that is dropped SHALL release every kernel it still holds. A refused release SHALL be tried again. A draining kernel whose holders never reach zero SHALL be observable.
 
 #### Scenario: Cancellation releases a kernel
 
 - **WHEN** the only request holding a replaced kernel is cancelled
 - **THEN** the kernel is released
+
+#### Scenario: A model is loaded again on the same Provider
+
+- **WHEN** a model that pins a delivered kernel is unloaded and another is loaded on the same Provider
+- **THEN** the same bundle is delivered to it

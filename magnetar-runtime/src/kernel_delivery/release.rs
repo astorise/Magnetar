@@ -61,6 +61,19 @@ pub struct KernelSwapReport {
     pub old_pin_sets: usize,
 }
 
+/// The Provider can outlive the Runtime, and prepares a bundle once: a kernel
+/// left there could not be delivered to the next Runtime.
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        for delivered in self.kernel_delivery.delivered.values() {
+            if let Some(handle) = &delivered.handle {
+                let provider = self.providers().provider_arc(delivered.provider.as_str());
+                let _ = release_handle(provider.as_ref(), handle);
+            }
+        }
+    }
+}
+
 impl Runtime {
     /// Records a swap of `operator` from `previous` to `bundle`: the bundle
     /// replaced is kept until the next one.

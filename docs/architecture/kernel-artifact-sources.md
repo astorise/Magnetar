@@ -316,6 +316,10 @@ drains when a request ends, after a delivery, a swap or a revocation, and when a
 host calls `release_unused_kernels`. While nothing is replaced or revoked, a
 drain costs one comparison, and no token step does any of this.
 
+A Runtime that is dropped releases every kernel it still holds, pinned or not;
+unloading a model drops its Runtime. The Provider can outlive it and prepares a
+bundle once, so a kernel left there would be refused to the next model.
+
 `kernel_swap_report` gives each delivered kernel's bundle, operator and state
 (prepared, pinned, kept for rollback, draining or released, and whether it is
 revoked), and counts swaps, rollbacks, revocations and releases. A draining

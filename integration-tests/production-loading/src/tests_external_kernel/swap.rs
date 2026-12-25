@@ -402,9 +402,10 @@ fn swap_under_load(bench: &Bench<'_>) {
 
     let started = Instant::now();
     let mut last = first.clone();
+    let mut candidate = None;
     for index in 0..NEW_IDENTITIES {
-        let candidate = bench.candidate(&format!("cycle-{index}"));
-        last = bench.deliver(&mut model, &candidate);
+        let candidate = candidate.insert(bench.candidate(&format!("cycle-{index}")));
+        last = bench.deliver(&mut model, candidate);
         pin(&mut model, &last);
         served_by(&mut model, bench, &last, &short);
         // The first swap keeps N and lets N+1 go.
@@ -428,6 +429,20 @@ fn swap_under_load(bench: &Bench<'_>) {
         memory(free_late, (bench.free_memory)())
     );
     model.unload().expect("unloads");
+
+    // 7. The Provider prepares a bundle once: a model that goes, unloaded or
+    // dropped, gives back the kernel it still pins.
+    let candidate = candidate.expect("a candidate");
+    for unload in [true, false, true] {
+        let mut model = bench.model(&candidate, None);
+        let again = bench.deliver(&mut model, &candidate);
+        pin(&mut model, &again);
+        served_by(&mut model, bench, &again, &short);
+        if unload {
+            model.unload().expect("unloads");
+        }
+    }
+    println!("[swap] the pinned kernel is delivered again to the 3 models loaded next");
 
     // 5. Revocation in the middle of a session, under each policy.
     for policy in [
@@ -613,18 +628,19 @@ fn a_kernel_is_swapped_while_requests_run_without_a_device() {
         production_model_fixture(ingested.manifest.clone(), metadata, Arc::new(tokenizer))
             .expect("the fixture");
     let reference = ReferenceCpuProvider::new();
+    let preparer = PreparesOnly {
+        inner: ReferenceCpuProvider::new(),
+        ids: Mutex::new(PreparedKernelIdAllocator::default()),
+        prepared: Mutex::default(),
+    };
+    let provider = Arc::new(RunsPreparedKernels::new(preparer, PREPARED_PREFIX));
     let load = |config| {
         load_configured(config, || {
-            let preparer = PreparesOnly {
-                inner: ReferenceCpuProvider::new(),
-                ids: Mutex::new(PreparedKernelIdAllocator::default()),
-            };
-            let provider = RunsPreparedKernels::new(preparer, PREPARED_PREFIX);
             ProductionLoadedModel::load_with_component(
                 fixture.clone(),
                 ingested.payload_source.as_ref(),
                 trust_store.clone(),
-                Arc::new(WithoutGatedMatmul(Arc::new(provider))),
+                Arc::new(WithoutGatedMatmul(provider.clone())),
                 None,
             )
         })

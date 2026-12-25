@@ -558,9 +558,13 @@ impl StepReplay {
     /// Drops every captured step and program when a revocation came since
     /// they were made: a replay reads no registry.
     pub(in crate::first_native_runtime) fn drop_on_revocation(&self, epoch: u64) {
-        if self.0.revocation_epoch.swap(epoch, Ordering::Relaxed) == epoch {
-            return;
+        if self.0.revocation_epoch.swap(epoch, Ordering::Relaxed) != epoch {
+            self.drop_all();
         }
+    }
+
+    /// Drops every captured step and program.
+    pub(in crate::first_native_runtime) fn drop_all(&self) {
         let mut released: Vec<RecordedDecodeStep> = Vec::new();
         if let Ok(mut recorded) = self.0.recorded.lock() {
             released.extend(std::mem::take(&mut *recorded).into_values());

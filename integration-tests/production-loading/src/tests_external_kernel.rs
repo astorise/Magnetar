@@ -636,6 +636,7 @@ fn a_comparison_beyond_tolerance_gives_rejected_evidence() {
 struct PreparesOnly {
     inner: ReferenceCpuProvider,
     ids: Mutex<PreparedKernelIdAllocator>,
+    prepared: Mutex<BTreeMap<PreparedKernelId, String>>,
 }
 
 fn reference_target(provider: &ReferenceCpuProvider) -> KernelPreparationTarget {
@@ -694,10 +695,20 @@ impl ProviderKernelPreparationApi for PreparesOnly {
             build_fingerprint: Some(request.bundle.key()),
         });
         let id: PreparedKernelId = self.ids.lock().unwrap().allocate();
+        // Like the CUDA Provider: one preparation of a bundle at a time.
+        let mut prepared = self.prepared.lock().unwrap();
+        if prepared.values().any(|name| *name == advertisement.id.name) {
+            return Err(KernelPreparationError::ProviderFailure(
+                "this bundle is already prepared".into(),
+            ));
+        }
+        prepared.insert(id, advertisement.id.name.clone());
         Ok(PreparedKernelHandle { id, advertisement })
     }
 
-    fn release(&self, _id: &PreparedKernelId) -> Result<(), KernelPreparationError> {
+    fn release(&self, id: &PreparedKernelId) -> Result<(), KernelPreparationError> {
+        let released = self.prepared.lock().unwrap().remove(id);
+        assert!(released.is_some(), "released once");
         Ok(())
     }
 }
@@ -722,6 +733,7 @@ fn the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence() {
         let provider = PreparesOnly {
             inner: ReferenceCpuProvider::new(),
             ids: Mutex::new(PreparedKernelIdAllocator::default()),
+            prepared: Mutex::default(),
         };
         let name = provider.metadata().name;
         let version = provider.metadata().version;
@@ -839,6 +851,7 @@ fn a_kernel_that_does_not_launch_is_not_qualified() {
     let provider = PreparesOnly {
         inner: ReferenceCpuProvider::new(),
         ids: Mutex::new(PreparedKernelIdAllocator::default()),
+        prepared: Mutex::default(),
     };
     let target = reference_target(&provider.inner);
     for fixture in Fixture::ALL {
