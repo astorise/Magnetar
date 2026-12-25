@@ -1400,13 +1400,13 @@ fn enabled_selection_on_an_empty_registry_keeps_the_existing_error() {
 
 /// An external kernel named to sort before the built-in, with the better
 /// fallback rank: the hardest case for "preparing changes nothing".
-fn registry_with_external() -> (KernelRegistry, KernelId) {
+fn registry_with_external(rank: u32) -> (KernelRegistry, KernelId) {
     let mut registry = registry_with(&[("builtin", 5, true)]);
     let external = registry_kernel("aaa-external");
     let mut advertisement = KernelAdvertisement::new(external.clone());
     advertisement
         .performance_hints
-        .insert("fallback-rank".into(), "0".into());
+        .insert("fallback-rank".into(), rank.to_string());
     advertisement
         .devices
         .insert(crate::DeviceBinding::new(crate::DeviceId::new("cpu-0")));
@@ -1431,7 +1431,7 @@ fn served(registry: &KernelRegistry, request: &KernelSelectionRequest) -> String
 
 #[test]
 fn an_external_kernel_is_not_selected_without_a_pin() {
-    let (registry, external) = registry_with_external();
+    let (registry, external) = registry_with_external(0);
     assert_eq!(served(&registry, &bound_request("cpu")), "builtin");
     assert!(!registry.is_pinned(&external));
     assert!(
@@ -1443,7 +1443,7 @@ fn an_external_kernel_is_not_selected_without_a_pin() {
 
 #[test]
 fn a_pinned_kernel_leads_only_for_its_own_provider_and_device() {
-    let (mut registry, external) = registry_with_external();
+    let (mut registry, external) = registry_with_external(0);
     let before = registry.revision();
     registry.pin_kernel(&external).expect("pins");
     assert_ne!(registry.revision(), before, "cached plans are redone");
@@ -1458,8 +1458,15 @@ fn a_pinned_kernel_leads_only_for_its_own_provider_and_device() {
 }
 
 #[test]
+fn a_pin_outranks_a_better_ranked_built_in() {
+    let (mut registry, external) = registry_with_external(9);
+    registry.pin_kernel(&external).expect("pins");
+    assert_eq!(served(&registry, &bound_request("cpu")), "aaa-external");
+}
+
+#[test]
 fn a_revoked_pin_returns_selection_to_the_built_in() {
-    let (mut registry, external) = registry_with_external();
+    let (mut registry, external) = registry_with_external(0);
     registry.pin_kernel(&external).expect("pins");
     registry.revoke_kernel(&external, "revoked by test");
     assert_eq!(served(&registry, &bound_request("cpu")), "builtin");
@@ -1468,7 +1475,7 @@ fn a_revoked_pin_returns_selection_to_the_built_in() {
 
 #[test]
 fn only_an_external_kernel_can_be_pinned_or_registered_once() {
-    let (mut registry, external) = registry_with_external();
+    let (mut registry, external) = registry_with_external(0);
     assert!(registry.pin_kernel(&registry_kernel("builtin")).is_err());
     for known in ["builtin", "aaa-external"] {
         assert!(
@@ -1485,7 +1492,7 @@ fn only_an_external_kernel_can_be_pinned_or_registered_once() {
 
 #[test]
 fn measured_selection_keeps_a_pinned_kernel() {
-    let (mut registry, external) = registry_with_external();
+    let (mut registry, external) = registry_with_external(0);
     registry.pin_kernel(&external).expect("pins");
     let key = decode_key();
     let (store, current) = (MeasurementStore::default(), provenance());

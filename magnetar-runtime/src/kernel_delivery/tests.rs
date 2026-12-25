@@ -50,6 +50,7 @@ pub(crate) struct Script {
     pub(crate) handle: Mutex<Option<PreparedKernelId>>,
     pub(crate) requests: Mutex<Vec<KernelPreparationRequest>>,
     pub(crate) released: Mutex<Vec<PreparedKernelId>>,
+    in_use: Mutex<bool>,
 }
 
 /// Reference CPU that also says it prepares `nvidia:cubin` kernels.
@@ -178,6 +179,9 @@ impl ProviderKernelPreparationApi for ScriptedProvider {
     }
 
     fn release(&self, id: &PreparedKernelId) -> Result<(), KernelPreparationError> {
+        if *self.script.in_use.lock().unwrap() {
+            return Err(KernelPreparationError::InUse);
+        }
         self.script.released.lock().unwrap().push(*id);
         Ok(())
     }
@@ -596,13 +600,87 @@ fn artifacts_that_differ_cannot_share_one_launch_descriptor() {
 
 #[test]
 fn a_target_constraint_the_runtime_cannot_verify_is_refused() {
-    let delivery = delivery_with("constraint", |manifest| {
+    type Spoil = fn(&mut KernelManifestArtifact);
+    let cases: [(&str, Spoil); 5] = [
+        ("device-features", |a| {
+            a.target.device_features.insert("tensor-cores".into());
+        }),
+        ("memory-classes", |a| {
+            a.target.memory_classes.insert("unified".into());
+        }),
+        ("driver", |a| {
+            a.target.runtime_driver_compatibility.insert("550".into());
+        }),
+        ("environment", |a| {
+            a.target.execution_environment = Some("container".into());
+        }),
+        ("quantization", |a| {
+            a.specialization.quantization_profile = Some("tq4".into());
+        }),
+    ];
+    for (case, spoil) in cases {
+        let delivery = delivery_with(case, |manifest| spoil(&mut manifest.artifacts[0]));
+        refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Target);
+    }
+}
+
+#[test]
+fn an_artifact_declared_for_another_provider_is_refused() {
+    let delivery = delivery_with("compatibility", |manifest| {
         manifest.artifacts[0]
             .target
-            .device_features
-            .insert("tensor-cores".into());
+            .provider_compatibility
+            .insert("nvidia".into());
     });
     refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Target);
+}
+
+#[test]
+fn a_launch_descriptor_that_does_not_fit_is_refused() {
+    type Spoil = fn(&mut serde_json::Value);
+    let cases: [(&str, Spoil); 3] = [
+        ("unknown-parameter", |data| {
+            data["parameters"] = serde_json::json!([{"pointer": 0}]);
+        }),
+        ("index", |data| {
+            data["parameters"] = serde_json::json!([{"input": 2}]);
+        }),
+        ("block", |data| {
+            data["block"] = serde_json::json!([2048, 1, 1]);
+        }),
+    ];
+    for (case, spoil) in cases {
+        let delivery = delivery_with(case, |manifest| spoil(&mut manifest.extensions[0].data));
+        refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Target);
+    }
+}
+
+#[test]
+fn a_provider_without_the_capability_prepares_nothing() {
+    let delivery = delivery("no-capability");
+    let mut runtime = Runtime::builder()
+        .register_provider(Arc::new(ReferenceCpuProvider::new()))
+        .config(config())
+        .build()
+        .expect("runtime builds");
+    let error = delivery.deliver(&mut runtime).expect_err("refused");
+    assert_eq!(error.step, KernelDeliveryStep::Target, "{error}");
+}
+
+#[test]
+fn a_refused_release_is_reported_and_tried_again() {
+    let mut delivery = delivery("in-use");
+    let (mut runtime, script) = runtime(config());
+    delivery.deliver(&mut runtime).expect("delivered");
+    let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+    delivery.trust = delivery.trust.revoke_key(key_id);
+    *script.in_use.lock().unwrap() = true;
+    let first = runtime.revoke_delivered_kernels(&delivery.trust);
+    assert_eq!(first[0].release_error, Some(KernelPreparationError::InUse));
+    *script.in_use.lock().unwrap() = false;
+    let second = runtime.revoke_delivered_kernels(&delivery.trust);
+    assert_eq!(second[0].release_error, None);
+    assert!(runtime.revoke_delivered_kernels(&delivery.trust).is_empty());
 }
 
 #[test]

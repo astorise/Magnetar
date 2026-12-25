@@ -148,6 +148,16 @@ fn only_current_passing_evidence_qualifies_a_delivered_kernel() {
             .unwrap()
     });
     assert_eq!(subject.verify(&[limited], "cuda"), Err(Stale));
+    let mut limited = subject.passing();
+    limited.record.compatibility_envelope = Some(ShapeEnvelope::default());
+    assert_eq!(subject.verify(&[limited], "cuda"), Err(Stale));
+    // Run under another version of the suite.
+    let mut requirement_changed = subject.passing();
+    requirement_changed
+        .record
+        .identity
+        .qualification_suite_version = "suite-0".into();
+    assert_eq!(subject.verify(&[requirement_changed], "cuda"), Err(Stale));
     // The Provider being qualified was its own oracle.
     assert_eq!(
         subject.verify(&[subject.passing()], "reference-cpu"),
