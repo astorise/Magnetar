@@ -559,9 +559,12 @@ pub struct KernelRegistry {
     pin_only_kernels: BTreeSet<String>,
     /// The pin-only kernels pinned now.
     pins: KernelPinSet,
-    /// Every non-empty set of pins that was in force, so that a set keeps its
-    /// id.
+    /// Every non-empty set of pins in force now or still held, so that a set
+    /// keeps its id.
     pub(crate) pin_sets: BTreeMap<BTreeSet<String>, KernelPinSet>,
+    /// The last id given to a set. It never goes back, so that nothing keyed
+    /// on a dropped set's id meets another set.
+    last_pin_set_id: u64,
     revocation_epoch: u64,
     bound_revision: u64,
     /// Replaced, by every method that changes what a selection can return,
@@ -1136,15 +1139,66 @@ impl KernelRegistry {
             self.pins = KernelPinSet::default();
             return;
         }
-        let id = KernelPinSetId(self.pin_sets.len() as u64 + 1);
+        let last = &mut self.last_pin_set_id;
         self.pins = self
             .pin_sets
             .entry(kernels)
-            .or_insert_with_key(|kernels| KernelPinSet {
-                id,
-                kernels: Arc::new(kernels.clone()),
+            .or_insert_with_key(|kernels| {
+                *last += 1;
+                KernelPinSet {
+                    id: KernelPinSetId(*last),
+                    kernels: Arc::new(kernels.clone()),
+                }
             })
             .clone();
+    }
+
+    /// Forgets every set of pins that is not in force and that nobody holds,
+    /// and returns their ids. A holder is a clone of the set: a short-lived
+    /// clone can only delay this, never allow it too early.
+    pub fn drop_unheld_pin_sets(&mut self) -> Vec<KernelPinSetId> {
+        let in_force = self.pins.id;
+        let mut dropped = Vec::new();
+        self.pin_sets.retain(|_, set| {
+            let keep = set.id == in_force || Arc::strong_count(&set.kernels) > 1;
+            if !keep {
+                dropped.push(set.id);
+            }
+            keep
+        });
+        dropped
+    }
+
+    /// The sets of pins remembered: the one in force and those still held.
+    pub fn pin_set_count(&self) -> usize {
+        self.pin_sets.len()
+    }
+
+    /// How many holders the sets no longer in force that pin `kernel` have,
+    /// or `None` if no such set remains.
+    pub fn old_pin_set_holders(&self, kernel: &KernelId) -> Option<usize> {
+        let key = kernel.stable_key();
+        self.pin_sets
+            .values()
+            .filter(|set| set.id != self.pins.id && set.kernels.contains(&key))
+            .map(|set| Arc::strong_count(&set.kernels) - 1)
+            .reduce(|total, holders| total + holders)
+    }
+
+    /// Forgets an external kernel that no set of pins holds, so that it can
+    /// be registered again. No selection changes: nothing could reach it.
+    /// A revoked kernel stays revoked.
+    pub fn forget_external_kernel(&mut self, kernel: &KernelId) {
+        let key = kernel.stable_key();
+        if !self.pin_only_kernels.remove(&key) {
+            return;
+        }
+        self.revision = next_registry_revision();
+        self.entries.remove(&key);
+        self.active_generations.remove(&key);
+        self.previous_generations.remove(&key);
+        self.prepared_kernels
+            .retain(|_, prepared| &prepared.kernel != kernel);
     }
 
     /// The pins in force.

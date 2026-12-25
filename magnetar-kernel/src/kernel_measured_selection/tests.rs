@@ -1550,6 +1550,27 @@ fn the_same_pins_keep_one_identity() {
 }
 
 #[test]
+fn a_pin_set_is_forgotten_only_once_nobody_holds_it() {
+    let (mut registry, external) = registry_with_external(0);
+    registry.pin_kernel(&external).expect("pins");
+    let held = registry.pins().clone();
+    assert!(registry.drop_unheld_pin_sets().is_empty(), "in force");
+    registry
+        .swap_pins(std::slice::from_ref(&external), &[])
+        .expect("unpins");
+    assert!(registry.drop_unheld_pin_sets().is_empty(), "held");
+    assert_eq!(registry.old_pin_set_holders(&external), Some(1));
+    let id = held.id();
+    drop(held);
+    assert_eq!(registry.drop_unheld_pin_sets(), [id]);
+    assert_eq!(registry.old_pin_set_holders(&external), None);
+    // The same pins again are another set: nothing keyed on the old id applies.
+    registry.pin_kernel(&external).expect("pins");
+    assert_ne!(registry.pins().id(), id);
+    assert_eq!(registry.pin_set_count(), 1);
+}
+
+#[test]
 fn a_held_pin_set_selects_what_it_held_until_a_revocation() {
     let (mut registry, external) = registry_with_external(0);
     let bound = registry.bound_revision();

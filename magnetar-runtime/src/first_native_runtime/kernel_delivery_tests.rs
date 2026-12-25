@@ -7,11 +7,15 @@ use super::tests::{
 use super::*;
 use crate::device::Device;
 use crate::inference_api::RuntimeModelExecutionEngine;
+use crate::kernel_artifact::PreparedKernelId;
 use crate::kernel_delivery::DeliveredKernel;
 use crate::kernel_delivery::tests::{
     Delivery, ScriptedProvider, config, delivery, delivery_for, pinning,
 };
-use crate::kernel_preparation::ProviderKernelPreparationApi;
+use crate::kernel_preparation::{
+    KernelPreparationCapability, KernelPreparationError, KernelPreparationRequest,
+    PreparedKernelHandle, ProviderKernelPreparationApi,
+};
 
 /// [`FirstNativeChatSession::open`] over a Runtime with `configuration`.
 fn open(configuration: RuntimeConfig) -> (FirstNativeChatSession, ScriptedProvider) {
@@ -497,10 +501,38 @@ fn a_nodes_form_is_checked_under_the_plans_pins() {
     served.decode(&mut before);
 }
 
-/// [`ScriptedProvider`] over a Provider execution that captures steps.
-struct CapturingScripted {
-    scripted: ScriptedProvider,
-    executor: Arc<ReplayingExecutor>,
+/// [`ScriptedProvider`] over a Provider execution that captures steps. It
+/// refuses to release a kernel a live capture launches.
+pub(super) struct CapturingScripted {
+    pub(super) scripted: ScriptedProvider,
+    pub(super) executor: Arc<ReplayingExecutor>,
+    /// The kernel behind each prepared handle.
+    pub(super) names: Mutex<BTreeMap<PreparedKernelId, String>>,
+}
+
+impl ProviderKernelPreparationApi for CapturingScripted {
+    fn capability(&self) -> KernelPreparationCapability {
+        self.scripted.capability()
+    }
+    fn prepare(
+        &self,
+        request: KernelPreparationRequest,
+    ) -> Result<PreparedKernelHandle, KernelPreparationError> {
+        let handle = self.scripted.prepare(request)?;
+        let name = handle.advertisement.id.name.clone();
+        self.names.lock().unwrap().insert(handle.id, name);
+        Ok(handle)
+    }
+    fn release(&self, id: &PreparedKernelId) -> Result<(), KernelPreparationError> {
+        let name = self.names.lock().unwrap()[id].clone();
+        if captured(&self.executor)
+            .values()
+            .any(|of| of.contains(&name))
+        {
+            return Err(KernelPreparationError::InUse);
+        }
+        self.scripted.release(id)
+    }
 }
 
 impl Provider for CapturingScripted {
@@ -523,7 +555,7 @@ impl Provider for CapturingScripted {
         Some(self.executor.clone())
     }
     fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
-        Some(&self.scripted)
+        Some(self)
     }
 }
 
@@ -552,6 +584,7 @@ fn capturing(configuration: RuntimeConfig, buckets: bool) -> (Served, Arc<Replay
         Arc::new(CapturingScripted {
             scripted,
             executor: executor.clone(),
+            names: Mutex::default(),
         }),
         script,
     );
@@ -559,7 +592,7 @@ fn capturing(configuration: RuntimeConfig, buckets: bool) -> (Served, Arc<Replay
 }
 
 /// The delivered kernels each capture launches.
-fn captured(executor: &ReplayingExecutor) -> BTreeMap<StepCaptureId, BTreeSet<String>> {
+pub(super) fn captured(executor: &ReplayingExecutor) -> BTreeMap<StepCaptureId, BTreeSet<String>> {
     let state = executor.state.lock().unwrap();
     state
         .captures

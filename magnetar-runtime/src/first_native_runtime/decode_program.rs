@@ -963,6 +963,17 @@ pub(super) enum ProgramSlot {
     Declined,
 }
 
+impl ProgramSlot {
+    /// The pin set the slot's steps were made under.
+    pub(super) fn pin_set(&self) -> Option<KernelPinSetId> {
+        match self {
+            Self::Ready(program) => Some(program.basis.pin_set),
+            Self::Observing(observed) => observed.as_ref().map(|step| step.basis.pin_set),
+            Self::Declined => None,
+        }
+    }
+}
+
 impl Default for ProgramSlot {
     fn default() -> Self {
         Self::Observing(None)
