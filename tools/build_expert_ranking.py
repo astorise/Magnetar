@@ -52,12 +52,12 @@ evidence) is recorded in design.md D1 of
 openspec/changes/build-expert-rankings-from-routing-traces, not wired into
 this CLI and not claimed as a measured-general default.
 
-Prompts manifest (initial versioned format, schema magnetar:expert-prompts@1;
-the representativeness semantics of design D2 and a larger first manifest
-remain open, tasks 2.1/2.2):
+Prompts manifest (versioned formats, schemas magnetar:expert-prompts@1 and
+magnetar:expert-prompts@2; tasks 2.1/2.2 of
+openspec/changes/build-expert-rankings-from-routing-traces):
 
   {
-    "schema": "magnetar:expert-prompts@1",
+    "schema": "magnetar:expert-prompts@1" | "magnetar:expert-prompts@2",
     "checkpoint": {
       "component_digest": "<nonempty string>",
       "model_revision": "<nonempty string>",
@@ -69,8 +69,24 @@ remain open, tasks 2.1/2.2):
       {"id": "<nonempty unique string>", "text": "<nonempty string>",
        "length_tokens": <nonnegative integer>},
       ...
-    ]
+    ],
+    "representativeness": {              // @2 only, optional
+      "distribution": "<nonempty string>",
+      "basis": "<nonempty string>",
+      "limitations": "<nonempty string>"}
   }
+
+@1 is the initial format and keeps loading unchanged. @2 adds the optional
+`representativeness` object: how a prompt set is declared representative of a
+distribution (design D2, task 2.1). The declaration is the manifest author's
+claim, carried verbatim into the sidecar and the display-only `source` string
+(the canonical manifest JSON embeds it); it declares the target distribution,
+the basis (the evidence or decision behind the claim) and the limitations.
+It is NOT a measurement: per design D2 a ranking is representative only for
+the distribution its manifest declares, and no ranking may be described as
+general unless a measurement on prompts held out from its manifest shows it
+(task 4). A `representativeness` field in an @1 manifest is refused as an
+unknown field, so the version always says exactly what was declared.
 
 The shape lives in `checkpoint` because the STRP header needs it and a
 looked-up (layer, expert) outside it is refused; it is only `layers` and
@@ -119,8 +135,10 @@ from fractions import Fraction
 import expert_policy_replay as replay
 
 BUILDER_NAME = "tools/build_expert_ranking.py"
-BUILDER_VERSION = "0.2.0"
-MANIFEST_SCHEMA = "magnetar:expert-prompts@1"
+BUILDER_VERSION = "0.3.0"
+MANIFEST_SCHEMA_V1 = "magnetar:expert-prompts@1"
+MANIFEST_SCHEMA_V2 = "magnetar:expert-prompts@2"
+MANIFEST_SCHEMAS = (MANIFEST_SCHEMA_V1, MANIFEST_SCHEMA_V2)
 PROVENANCE_SCHEMA = "magnetar:expert-ranking-provenance@1"
 TIE_BREAK = "weighted count descending, then layer ascending, then expert ascending"
 MAX_PAIR_HALF = 65536  # layers and experts_per_layer fit the uint16 halves of a pair
@@ -160,10 +178,27 @@ def load_manifest(path):
         doc = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise BuildError(f"{path}: the manifest is not valid JSON: {error}")
-    _require_object(doc, "the manifest", ["schema", "checkpoint", "template", "questions"])
-    if doc["schema"] != MANIFEST_SCHEMA:
+    if not isinstance(doc, dict):
+        raise BuildError("the manifest must be an object")
+    required = ["schema", "checkpoint", "template", "questions"]
+    unknown = sorted(set(doc) - set(required) - {"representativeness"})
+    if unknown:
+        raise BuildError(f"the manifest has unknown field(s): {', '.join(unknown)}")
+    missing = sorted(set(required) - set(doc))
+    if missing:
+        raise BuildError(f"the manifest is missing field(s): {', '.join(missing)}")
+    if doc["schema"] not in MANIFEST_SCHEMAS:
         raise BuildError(f"{path}: unknown manifest schema {doc['schema']!r} "
-                         f"(expected {MANIFEST_SCHEMA!r})")
+                         f"(expected one of {', '.join(repr(s) for s in MANIFEST_SCHEMAS)})")
+    if "representativeness" in doc:
+        if doc["schema"] != MANIFEST_SCHEMA_V2:
+            raise BuildError(f"the manifest has unknown field(s): representativeness "
+                             f"(it is defined only by {MANIFEST_SCHEMA_V2!r})")
+        _require_object(doc["representativeness"], "representativeness",
+                        ["distribution", "basis", "limitations"])
+        for field in ("distribution", "basis", "limitations"):
+            _require_nonempty_string(doc["representativeness"][field],
+                                     f"representativeness.{field}")
     checkpoint = doc["checkpoint"]
     _require_object(checkpoint, "checkpoint",
                     ["component_digest", "model_revision", "layers", "experts_per_layer"])
@@ -298,7 +333,7 @@ def build_sidecar(manifest, manifest_raw, manifest_path, trace_paths, shape,
     canonical_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":"),
                                     ensure_ascii=False)
     layers, experts = shape["layers"], shape["experts_per_layer"]
-    source = (f"{BUILDER_NAME} {BUILDER_VERSION}, prompts manifest {MANIFEST_SCHEMA} "
+    source = (f"{BUILDER_NAME} {BUILDER_VERSION}, prompts manifest {manifest['schema']} "
               f"sha256 {manifest_digest} canonical {canonical_manifest}, "
               f"traces sha256 {trace_digests}; display-only "
               f"provenance, representative only for the declared manifest")
