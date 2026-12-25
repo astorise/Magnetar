@@ -79,6 +79,7 @@ world kernel-package {
 GenerationRef = (KernelId, PreparedKernelGeneration)
 ```
 
+- Not built yet: today nothing counts leases, and a kernel that is unpinned stays prepared.
 - Each holder of dispatch-ready state records the set of generations it can launch and holds a counted lease on each:
   - a Ready Plan;
   - a step capture (CPU or CUDA);
@@ -90,6 +91,7 @@ GenerationRef = (KernelId, PreparedKernelGeneration)
 
 - Promotion publishes a new registry revision. The safe boundary is the plan: a plan resolved before the revision keeps its generations, and the next plan resolution after it picks N+1.
 - A request that is mid-decode keeps its plan, hence N, to completion. This matches `Plan Switch Occurs At Safe Generation Boundary` and `Dynamic Tuning Publication Preserves In-Flight Execution`.
+- The Runtime's recording keys carry the plan's pin set id today; Provider capture keys are unchanged.
 - Capture keys gain the generation set:
   - a capture keyed on N is not reused by a step resolved to N+1, which records a new capture;
   - the old capture is released when no pooled set references it, releasing its leases.

@@ -52,7 +52,7 @@ They showed where long contexts spend their time (run 41845390146, RTX 3060, Qwe
 
 ### Evidence: GGUF weights read packed (A08)
 
-Run 51680853135, green, one RTX 3060, Magnetar at commit `a98bba8e`, whose `repositories.lock` pins the CUDA Provider at `03325f24` (`main` pins `f4226e3f` as of this change). Each checkpoint is loaded three times: dequantized to `f32`, which is the reference; packed, multiplied with `f32` activations; packed, with the activations of the decode-step matmuls rounded to int8, which is the Provider's default. 48 texts of 512 tokens from `magnetar-quality-corpus` v1, 128 tokens each, as above; the times are medians over the texts (`packed_weights_quality_on_cuda`, the `packed_weights` input of `turboquant-kv-gains.yml`; the report prints only those medians, so the per-text timings are not archived).
+Run 51680853135, green, one RTX 3060, Magnetar at commit `a98bba8e`, whose `repositories.lock` pins the CUDA Provider at `03325f24` (`main` pinned `f4226e3f` when this was written). Each checkpoint is loaded three times: dequantized to `f32`, which is the reference; packed, multiplied with `f32` activations; packed, with the activations of the decode-step matmuls rounded to int8, which was the Provider's default at that commit. 48 texts of 512 tokens from `magnetar-quality-corpus` v1, 128 tokens each, as above; the times are medians over the texts (`packed_weights_quality_on_cuda`, the `packed_weights` input of `turboquant-kv-gains.yml`; the report prints only those medians, so the per-text timings are not archived).
 
 | Checkpoint | Weights | On the Device | Texts with the same 128 greedy tokens | Perplexity change | Mean abs logit error | Time per token | To the first token |
 |---|---|---|---|---|---|---|---|
@@ -68,11 +68,11 @@ Run 51680853135, green, one RTX 3060, Magnetar at commit `a98bba8e`, whose `repo
 
 - **Packed with `f32` activations passes A3's rule for a default** on the three checkpoints: the same tokens on every text, for 3.8 to 6.4 times fewer bytes and 1.6 to 2.5 times the decode speed of the dequantized weights.
 - **Int8 activations were the Provider's default at that run and do not pass A3's rule.** They change the tokens of 18 to 28 texts of 48, so by A3 they are an option: their perplexity stays within its 2 %. Run 43030585200 measured them with the switch off by default (`MAGNETAR_CUDA_INT8_ACTIVATIONS=1` turned them on); its archived entry reports that each of three checkpoints (Qwen2.5-0.5B `Q8_0`, Mistral 7B `Q8_0`, Mistral 7B `Q4_K_M`) generated the same 64 token ids as with `f32` activations, and then made int8 the default for the decode-step packed matmuls (design of the archived `execute-direct-quantized-weights`, "Int8 activations with `__dp4a`").
-- **What they buy depends on the format**: against `f32` activations, 4 % less time a token on `Q8_0`, 24 % on `Q4_K_M`, 41 % on `Q5_K_M`. As of CUDA#131 (open, not yet pinned), `Q2_K`, `Q3_K`, IQ2, IQ3 and the expert arena still read packed with int8 activations only, while its new `f32`-activation Kernels cover `Q4_0`, `Q4Zp`, `IQ4_NL` and `IQ4_XS`. A change of default cannot cover the int8-only formats, which are not measured here.
+- **What they buy depends on the format**: against `f32` activations, 4 % less time a token on `Q8_0`, 24 % on `Q4_K_M`, 41 % on `Q5_K_M`. Since Magnetar-provider-CUDA#131, `Q2_K`, `Q3_K`, IQ2, IQ3 and the expert arena still read packed with int8 activations only, while new `f32`-activation Kernels cover `Q4_0`, `Q4Zp`, `IQ4_NL` and `IQ4_XS`. The change of default does not cover the int8-only formats, which are not measured here (task 7.5).
 - **Not covered**: other architectures and lengths. The weights of Mistral 7B do not fit this card dequantized.
 - **Run and CI status.** The packed-weights quality test runs only from `turboquant-kv-gains.yml`, which is `workflow_dispatch` only. `gpu-runner-smoke.yml` runs on `workflow_dispatch` and a daily schedule, not on pull requests, so no GPU check runs on the pull request that changes this evidence.
 
-Which of the two is the default is the owner's to settle (task 7.4). The tech lead's decision under the owner's delegation, not yet ratified, is recorded as J1 in `docs/owner-decisions.md`.
+The default is `f32` activations, with int8 ones on request (task 7.4): J1 in `docs/owner-decisions.md`, confirmed as J2 by the tech lead under the owner's delegation (not ratified by the owner).
 
 ### Identity, eligibility and recovery
 
