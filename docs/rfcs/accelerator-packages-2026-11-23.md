@@ -338,9 +338,9 @@ Comparer **prefill et decode séparément** ; inclure plusieurs tailles de conte
 
 ## 13. Critères d'acceptation de la première expérimentation
 
-- [ ] Un `Component WASM` fournit un bundle depuis ses octets embarqués, sans permission GPU ni système.
-- [ ] Le même bundle peut être importé via le chemin OCI ou local autorisé, avec identité logique vérifiée.
-- [ ] Un bundle corrompu, mal ciblé, non qualifié ou non autorisé est rejeté/quarantainé et n'atteint jamais le dispatch.
+- [x] Un `Component WASM` fournit un bundle depuis ses octets embarqués, sans permission GPU ni système.
+- [x] Le même bundle peut être importé via le chemin OCI ou local autorisé, avec identité logique vérifiée.
+- [x] Un bundle corrompu, mal ciblé, non qualifié ou non autorisé est rejeté/quarantainé et n'atteint jamais le dispatch.
 - [x] Un Provider CUDA prépare un CUBIN externe et annonce le kernel selon les règles du registre existant.
 - [x] Le kernel qualifié est exécuté sur GPU réel avec résultats comparés au CPU de référence.
 - [ ] Une génération N+1 devient active sans redémarrer Magnetar ; les invocations déjà associées à N se terminent correctement.
@@ -373,6 +373,13 @@ Mesuré sur une RTX 3060 (`sm_86`), run 51735359432, avec le Provider CUDA au co
 - **Critère 4 :** le Provider CUDA prépare et annonce les CUBIN `silu-mul` et `rmsnorm` de `tools/kernel-bundle-fixture`.
 - **Critère 5 :** sur huit formes, écart maximal au CPU de référence de 4,8e-7 (`silu-mul`) et 6,0e-7 (`rmsnorm`).
 - **Critère 9 :** sur Qwen2.5-0.5B, `silu-mul` externe contre intégré donne les mêmes tokens, 4,27 contre 4,24 ms par token (234 contre 236 tokens/s), un TTFT de 11,4 contre 11,2 ms et la même mémoire de pointe. `rmsnorm` n'a pas été servi sur ce modèle.
+
+### Suivi lot 2 : critères 1, 2, 3, 6, 7 et 8
+
+- **Critère 1 :** un Component `kernel-package` est lié sans aucun import et sert les octets qu'il embarque (`a_package_that_imports_anything_does_not_link`, `a_bundle_a_component_serves_is_prepared_and_registered`). Sur la RTX 3060, un modèle a tourné avec un `silu-mul` lu dans un tel Component (run 51790115513).
+- **Critère 2 :** le même bundle, lu dans un Component ou dans un répertoire configuré, a une seule identité (`the_same_bundle_embedded_and_from_a_directory_has_one_identity`). Le chemin OCI n'existe pas.
+- **Critère 3 :** chaque refus a lieu avant tout appel au Provider, et rien n'est enregistré (`kernel_component_source/tests.rs`, `kernel_delivery/tests.rs`). La cible testée est un bundle `sm_90` sur `sm_86`.
+- **Critères 6, 7 et 8 :** démontrés avec un Provider simulé et sur le CPU de référence (`kernel_release_tests.rs`, `kernel_promotion_tests.rs`), pas encore sur un GPU : ils restent ouverts.
 
 ## 15. Décision recommandée
 

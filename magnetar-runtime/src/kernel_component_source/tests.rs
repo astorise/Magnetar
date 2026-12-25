@@ -48,7 +48,10 @@ fn source(fuel: u64) -> ComponentServedSource {
 }
 
 fn runtime(config: RuntimeConfig) -> (Runtime, Arc<Script>) {
-    let provider = ScriptedProvider::new();
+    runtime_with(ScriptedProvider::new(), config)
+}
+
+fn runtime_with(provider: ScriptedProvider, config: RuntimeConfig) -> (Runtime, Arc<Script>) {
     let script = provider.script.clone();
     let runtime = Runtime::builder()
         .register_provider(Arc::new(provider))
@@ -97,7 +100,17 @@ fn refused_before_the_provider(
     source: &ComponentServedSource,
     served: &SourceBundleDescriptor,
 ) -> KernelDeliveryError {
-    let (mut runtime, script) = runtime(config);
+    refused_by(ScriptedProvider::new(), config, delivery, source, served)
+}
+
+fn refused_by(
+    provider: ScriptedProvider,
+    config: RuntimeConfig,
+    delivery: &Delivery,
+    source: &ComponentServedSource,
+    served: &SourceBundleDescriptor,
+) -> KernelDeliveryError {
+    let (mut runtime, script) = runtime_with(provider, config);
     let before = runtime.kernel_registry().entries().count();
     let error = deliver(&mut runtime, delivery, source, served).expect_err("refused");
     assert!(script.requests.lock().unwrap().is_empty(), "{error}");
@@ -173,10 +186,32 @@ fn a_component_grants_neither_trust_nor_permission() {
     let error = refused_before_the_provider(config(), &unsigned, &source, &served);
     assert_eq!(error.step, KernelDeliveryStep::Trust, "{error}");
 
+    let mut revoked = delivery("kernel-package");
+    let key = revoked.signature.as_ref().unwrap().key_id.clone();
+    revoked.trust = revoked.trust.revoke_key(key);
+    let error = refused_before_the_provider(config(), &revoked, &source, &served);
+    assert_eq!(error.step, KernelDeliveryStep::Trust, "{error}");
+
     let mut config = config();
     config.kernel_execution = Default::default();
     let error = refused_before_the_provider(config, &delivery("kernel-package"), &source, &served);
     assert_eq!(error.step, KernelDeliveryStep::Permission, "{error}");
+}
+
+/// The bundle is an `sm_90` one, trusted, permitted and qualified.
+#[test]
+fn a_component_cannot_serve_a_kernel_of_another_architecture() {
+    let source = source(1_000_000_000);
+    let mut provider = ScriptedProvider::new();
+    provider.architecture = "sm_86";
+    let error = refused_by(
+        provider,
+        config(),
+        &delivery("kernel-package"),
+        &source,
+        &signed(&source),
+    );
+    assert_eq!(error.step, KernelDeliveryStep::Target, "{error}");
 }
 
 #[test]

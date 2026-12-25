@@ -1,4 +1,4 @@
-Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 to 3.5 are done. Requires lots 0 and 1.
+Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 5.1, 5.2 and 5.4 are done. Requires lots 0 and 1.
 
 ## 1. WIT and host
 
@@ -54,7 +54,8 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 to 3.5 are done. R
 
 - [ ] 4.1 Sources: corrupt archive, wrong digest, a size lie, an oversized chunk, a Component that traps, loops or imports; a resolvable bundle without a configured source; the same bundle embedded and from OCI.
   - Note: all covered for a Component source except the OCI case; one bundle identity is checked between a Component and a local-path source.
-- [ ] 4.2 Trust: a trusted Component serving an unsigned bundle, a revoked key, a wrong architecture (`sm_90` on `sm_86`).
+- [x] 4.2 Trust: a trusted Component serving an unsigned bundle, a revoked key, a wrong architecture (`sm_90` on `sm_86`).
+  - Note (2026-12-25): `magnetar-runtime/src/kernel_component_source/tests.rs`, with the checked-in fixture and a scripted Provider: each is refused before the Provider is asked.
 - [ ] 4.3 Swap, on the GPU runner:
   - prepare N+1 while 4 concurrent requests decode on N;
   - promote; check in-flight tokens are unchanged and the next requests use N+1;
@@ -67,8 +68,9 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 to 3.5 are done. R
 
 ## 5. Documentation
 
-- [ ] 5.1 `docs/architecture/kernel-artifact-sources.md`: the kernel-package world, embedded and resolvable bundles, leases, promotion boundary, drain, rollback.
-- [ ] 5.2 `docs/architecture/component-runtime.md`: the kernel-package role and its empty import set.
+- [x] 5.1 `docs/architecture/kernel-artifact-sources.md`: the kernel-package world, embedded and resolvable bundles, leases, promotion boundary, drain, rollback.
+- [x] 5.2 `docs/architecture/component-runtime.md`: the kernel-package role and its empty import set.
 - [ ] 5.3 RFC acceptance criteria 1, 2, 3, 6, 7 and 8 (section 13), checked against the tests.
-- [ ] 5.4 `docs/architecture/kernel-artifact-sources.md`: the promotion policy (bands, significance, guarded metrics, per-target scope, automatic rollback) and its parameters.
+  - Note (2026-12-25): 1, 2 and 3 are met and ticked in the RFC, with the tests that show them. 6, 7 and 8 wait for the Device run of task 4.3.
+- [x] 5.4 `docs/architecture/kernel-artifact-sources.md`: the promotion policy (bands, significance, guarded metrics, per-target scope, automatic rollback) and its parameters.
   - Note (2026-12-25): the "Promotion" section covers them for the live path.

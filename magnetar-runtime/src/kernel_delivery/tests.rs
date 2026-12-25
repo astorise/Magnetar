@@ -62,6 +62,8 @@ pub(crate) struct Script {
 pub(crate) struct ScriptedProvider {
     inner: ReferenceCpuProvider,
     second_device: bool,
+    /// The one it prepares kernels for.
+    pub(crate) architecture: &'static str,
     pub(crate) script: Arc<Script>,
 }
 
@@ -70,6 +72,7 @@ impl ScriptedProvider {
         Self {
             inner: ReferenceCpuProvider::new(),
             second_device: false,
+            architecture: ARCHITECTURE,
             script: Arc::default(),
         }
     }
@@ -87,6 +90,7 @@ impl ScriptedProvider {
         Self {
             inner: ReferenceCpuProvider::new(),
             second_device: false,
+            architecture: ARCHITECTURE,
             script: self.script.clone(),
         }
     }
@@ -154,7 +158,7 @@ impl ProviderKernelPreparationApi for ScriptedProvider {
                 .map(|device| KernelPreparationTarget {
                     device: DeviceBinding::new(device.id().clone()),
                     format: KernelArtifactFormat::new("nvidia", "cubin"),
-                    architecture: ARCHITECTURE.to_owned(),
+                    architecture: self.architecture.to_owned(),
                     limits: CudaLaunchLimits::default(),
                 })
                 .collect(),
