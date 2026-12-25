@@ -4,6 +4,7 @@
 //! source rather than Runtime implementation source.
 
 use super::*;
+use crate::quantization::iq1_m_scale_bits;
 
 /// One `block_q8_0`: scale `d` (as f16 bits) then 32 quants.
 fn q8_0_block(d_bits: u16, quants: [i8; 32]) -> Vec<u8> {
@@ -151,58 +152,77 @@ fn refuses_a_q4_zp_block_with_a_zero_point_out_of_range() {
     }
 }
 
-/// One `Q4_0` block: scale `d` (as f16 bits), then 16 bytes of codes.
-fn q4_0_block(d_bits: u16) -> Vec<u8> {
-    let mut block = d_bits.to_le_bytes().to_vec();
-    block.extend([0x88_u8; 16]);
-    block
-}
-
 /// f16 bit patterns of a quiet NaN, of +infinity and of -infinity.
 const NAN_F16: u16 = 0x7e00;
 const INFINITY_F16: u16 = 0x7c00;
 const NEG_INFINITY_F16: u16 = 0xfc00;
 
-/// A block whose scale is NaN or infinite is refused with the index of that block, in `Q4Zp`,
-/// `Q4_0` and `Q8_0`, and in a K-quant super-block's `dmin` and in `Q6K`'s `d`, which sit at other
-/// offsets.
+/// Every format with a scale at a plain `f16` offset, with the offsets its scales sit at, written
+/// out here rather than read from `f16_scale_offsets()`: a wrong offset in that function would
+/// otherwise pass. `Iq1M` has no plain offset (see its own test).
+const SCALE_OFFSETS: [(PackedWeightFormat, &[usize]); 16] = [
+    (PackedWeightFormat::Q8_0, &[0]),
+    (PackedWeightFormat::Q4_0, &[0]),
+    (PackedWeightFormat::Iq4Nl, &[0]),
+    (PackedWeightFormat::Q2_0, &[0]),
+    (PackedWeightFormat::Q4Zp, &[0]),
+    (PackedWeightFormat::Iq4Xs, &[0]),
+    (PackedWeightFormat::Iq2Xxs, &[0]),
+    (PackedWeightFormat::Iq2Xs, &[0]),
+    (PackedWeightFormat::Iq2S, &[0]),
+    (PackedWeightFormat::Iq3Xxs, &[0]),
+    (PackedWeightFormat::Iq3S, &[0]),
+    (PackedWeightFormat::Q4K, &[0, 2]),
+    (PackedWeightFormat::Q5K, &[0, 2]),
+    (PackedWeightFormat::Q2K, &[80, 82]),
+    (PackedWeightFormat::Q3K, &[108]),
+    (PackedWeightFormat::Q6K, &[208]),
+];
+
+/// A block whose scale is NaN or infinite is refused, naming block 0 and its format, wherever the
+/// scale sits: every format and every offset of [`SCALE_OFFSETS`] is checked and every failing case
+/// is reported together, not only the first.
 #[test]
 fn refuses_a_non_finite_scale_naming_its_block() {
-    for bad in [NAN_F16, INFINITY_F16, NEG_INFINITY_F16] {
-        let q4_zp = [q4_zp_block(0x3800, 15, |_| 3), q4_zp_block(bad, 15, |_| 3)].concat();
-        let error = PackedWeight::new(PackedWeightFormat::Q4Zp, 2, 32, false, q4_zp)
-            .expect_err("a Q4Zp block with a non-finite scale");
-        assert!(error.contains("block 1 of a q4_zp weight"), "{error}");
-
-        let q4_0 = [q4_0_block(0x3c00), q4_0_block(bad)].concat();
-        let error = PackedWeight::new(PackedWeightFormat::Q4_0, 2, 32, false, q4_0)
-            .expect_err("a Q4_0 block with a non-finite scale");
-        assert!(error.contains("block 1 of a q4_0 weight"), "{error}");
-
-        let q8_0 = [q8_0_block(bad, [0; 32]), q8_0_block(0x3c00, [0; 32])].concat();
-        let error = PackedWeight::new(PackedWeightFormat::Q8_0, 2, 32, false, q8_0)
-            .expect_err("a Q8_0 block with a non-finite scale");
-        assert!(error.contains("block 0 of a q8_0 weight"), "{error}");
-
-        // Two Q4_K super-blocks of 144 bytes: d at bytes 0..2, dmin at 2..4. The first one
-        // holds the bad dmin, its d = 1.0.
-        let mut first_q4_k = [0x3c_u8, 0].to_vec();
-        first_q4_k.extend(bad.to_le_bytes());
-        first_q4_k.resize(144, 0);
-        let mut second_q4_k = [0x3c_u8, 0, 0, 0].to_vec();
-        second_q4_k.resize(144, 0);
-        let bytes = [first_q4_k, second_q4_k].concat();
-        let error = PackedWeight::new(PackedWeightFormat::Q4K, 1, 512, false, bytes)
-            .expect_err("a Q4_K super-block with a non-finite dmin");
-        assert!(error.contains("block 0 of a q4_k weight"), "{error}");
-
-        // A Q6_K super-block: d at bytes 208..210.
-        let mut q6_k = vec![0_u8; 210];
-        q6_k[208..210].copy_from_slice(&bad.to_le_bytes());
-        let error = PackedWeight::new(PackedWeightFormat::Q6K, 1, 256, false, q6_k)
-            .expect_err("a Q6_K super-block with a non-finite d");
-        assert!(error.contains("block 0 of a q6_k weight"), "{error}");
+    let mut failures = Vec::new();
+    for (format, offsets) in SCALE_OFFSETS {
+        if format.f16_scale_offsets() != offsets {
+            failures.push(format!(
+                "{}: f16_scale_offsets() is {:?}, expected {offsets:?}",
+                format.as_str(),
+                format.f16_scale_offsets()
+            ));
+        }
+        for &offset in offsets {
+            for (pattern, bad) in [
+                ("NaN", NAN_F16),
+                ("+inf", INFINITY_F16),
+                ("-inf", NEG_INFINITY_F16),
+            ] {
+                let case = format!(
+                    "{} scale at offset {offset} holding {pattern}",
+                    format.as_str()
+                );
+                let mut block = vec![0_u8; format.block_bytes() as usize];
+                block[offset..offset + 2].copy_from_slice(&bad.to_le_bytes());
+                match PackedWeight::new(format, 1, format.block_elements(), false, block) {
+                    Ok(_) => failures.push(format!("{case}: accepted")),
+                    Err(error) => {
+                        let named = format!("block 0 of a {} weight", format.as_str());
+                        if !error.contains(&named) {
+                            failures.push(format!("{case}: refused with '{error}'"));
+                        }
+                    }
+                }
+            }
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "{} case(s) not refused naming block 0:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// A negative finite scale is valid: it multiplies its block's values as it is.
@@ -218,4 +238,43 @@ fn accepts_a_negative_finite_scale() {
         assert_eq!(values[j], -0.5 * f32::from(code(j)), "value {j}");
         assert_eq!(values[j + 32], 0.5 * f32::from(code(j)), "value {}", j + 32);
     }
+}
+
+/// One `block_iq1_m` block (56 bytes) whose assembled scale `d` is `d_bits`: the inverse of
+/// `iq1_m_scale_bits`, writing bits `4k..4k+4` of `d` into the top nibble of scale word `k`. The
+/// grid bytes are zero and the low twelve bits of each scale word are zero.
+fn iq1_m_block(d_bits: u16) -> Vec<u8> {
+    let mut block = vec![0_u8; 48];
+    for k in 0..4 {
+        let word = ((d_bits >> (4 * k)) & 0xf) << 12;
+        block.extend(word.to_le_bytes());
+    }
+    assert_eq!(block.len(), 56);
+    assert_eq!(
+        iq1_m_scale_bits(&block),
+        d_bits,
+        "the test block must assemble to its intended scale bits"
+    );
+    block
+}
+
+/// An `Iq1M` block whose assembled scale is NaN or infinite is refused with the index of that
+/// block. The grid bytes are zero, so the `f16` at offset 0 of the block is finite: a check that
+/// read the scale there instead of assembling it would accept these blocks.
+#[test]
+fn refuses_an_iq1_m_block_with_a_non_finite_assembled_scale_naming_its_block() {
+    for bad in [INFINITY_F16, NAN_F16] {
+        let bytes = [iq1_m_block(0x3c00), iq1_m_block(bad)].concat();
+        let error = PackedWeight::new(PackedWeightFormat::Iq1M, 1, 512, false, bytes)
+            .expect_err("an Iq1M block with a non-finite assembled scale");
+        assert!(error.contains("block 1 of a iq1_m weight"), "{error}");
+    }
+}
+
+/// An `Iq1M` block whose assembled scale is finite (1.0) is accepted.
+#[test]
+fn accepts_an_iq1_m_block_with_a_finite_assembled_scale() {
+    let bytes = [iq1_m_block(0x3c00), iq1_m_block(0xbc00)].concat();
+    PackedWeight::new(PackedWeightFormat::Iq1M, 1, 512, false, bytes)
+        .expect("a finite Iq1M scale is valid");
 }

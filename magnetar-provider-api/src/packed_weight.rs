@@ -16,7 +16,7 @@
 //! transpose (a checkpoint stores a projection as `[out, in]` with its
 //! blocks along `in`; the graph multiplies by `[in, out]`).
 
-use crate::quantization::f16_to_f32;
+use crate::quantization::{f16_to_f32, iq1_m_scale_bits};
 use crate::tensor::HostTensor;
 
 /// `magnetar_runtime::model::ModelTensorMetadata::layout` value declaring that a
@@ -140,8 +140,10 @@ impl PackedWeightFormat {
 
     /// Byte offsets, within a block, of the `f16` scales its values are
     /// multiplied by: the block's `d`, and a super-block's `dmin` where the
-    /// format has one. Empty for `Iq1M`, whose scale is spread over its
-    /// scale words rather than stored as a plain `f16`.
+    /// format has one. Empty for `Iq1M`, whose `d` is not a plain `f16`: it
+    /// is spread over the top nibbles of its scale words, and
+    /// [`crate::quantization::iq1_m_scale_bits`] assembles it for the
+    /// finiteness check.
     pub const fn f16_scale_offsets(self) -> &'static [usize] {
         match self {
             Self::Q8_0
@@ -199,8 +201,9 @@ pub struct PackedWeight {
 impl PackedWeight {
     /// Validates that `bytes` holds exactly `stored_rows` rows of
     /// `stored_cols` values in `format`, each row a whole number of blocks;
-    /// that every `f16` scale of every block (see
-    /// [`PackedWeightFormat::f16_scale_offsets`]) is finite, so a NaN or
+    /// that every scale of every block (see
+    /// [`PackedWeightFormat::f16_scale_offsets`] and
+    /// [`crate::quantization::iq1_m_scale_bits`]) is finite, so a NaN or
     /// infinite scale is refused with the index of its block; and that a
     /// `Q4Zp` block holds a zero point Kernels can subtract in eight bits.
     /// A negative finite scale is valid.
@@ -331,25 +334,27 @@ impl PackedWeight {
 
 /// Refuses `bytes` when a block of `format` holds an `f16` scale that is NaN
 /// or infinite: every value of such a block would be NaN or infinite, and a
-/// Provider would return that silently. `bytes` is a whole number of blocks
-/// (checked by the caller).
-fn check_finite_scales(format: PackedWeightFormat, bytes: &[u8]) -> Result<(), String> {
+/// Provider would return that silently. The error names the first such block.
+/// `bytes` must be a whole number of blocks: a trailing partial block is not
+/// checked, so callers check the length first.
+pub fn check_finite_scales(format: PackedWeightFormat, bytes: &[u8]) -> Result<(), String> {
     let offsets = format.f16_scale_offsets();
-    if offsets.is_empty() {
-        return Ok(());
-    }
     for (block, bytes) in bytes
         .chunks_exact(format.block_bytes() as usize)
         .enumerate()
     {
-        for &offset in offsets {
-            let scale = f16_to_f32(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]));
-            if !scale.is_finite() {
-                return Err(format!(
-                    "block {block} of a {} weight holds a NaN or infinite scale",
-                    format.as_str()
-                ));
-            }
+        let finite = if format == PackedWeightFormat::Iq1M {
+            f16_to_f32(iq1_m_scale_bits(bytes)).is_finite()
+        } else {
+            offsets.iter().all(|&offset| {
+                f16_to_f32(u16::from_le_bytes([bytes[offset], bytes[offset + 1]])).is_finite()
+            })
+        };
+        if !finite {
+            return Err(format!(
+                "block {block} of a {} weight holds a NaN or infinite scale",
+                format.as_str()
+            ));
         }
     }
     Ok(())
