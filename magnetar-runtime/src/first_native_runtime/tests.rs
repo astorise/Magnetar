@@ -436,6 +436,9 @@ impl FailableProviderExecutionApi {
 }
 
 impl ProviderExecutionApi for FailableProviderExecutionApi {
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        ProviderExecutionApi::stored_weight_bytes(&self.inner, id)
+    }
     fn submit(
         &self,
         request: ProviderExecutionRequest,
@@ -654,6 +657,9 @@ impl KernelFailableProviderExecutionApi {
 }
 
 impl ProviderExecutionApi for KernelFailableProviderExecutionApi {
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        ProviderExecutionApi::stored_weight_bytes(&self.inner, id)
+    }
     fn submit(
         &self,
         request: ProviderExecutionRequest,
@@ -830,6 +836,9 @@ impl OpaqueReportingExecutor {
 }
 
 impl ProviderExecutionApi for OpaqueReportingExecutor {
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        ProviderExecutionApi::stored_weight_bytes(&self.inner, id)
+    }
     fn submit(
         &self,
         request: ProviderExecutionRequest,
@@ -6885,6 +6894,8 @@ pub(super) struct ReplayingExecutor {
     pub(super) divergent_kv_stored_bytes_report: AtomicBool,
     /// The `a` row count of each invocation writing the logits edge.
     pub(super) logits_rows: Mutex<Vec<u64>>,
+    /// Weights reported held in two bytes a value.
+    pub(super) compact_weights: Mutex<Option<BTreeSet<TensorResourceId>>>,
 }
 
 #[derive(Default)]
@@ -6922,6 +6933,7 @@ impl ReplayingExecutor {
             zeroed_tensors: AtomicU64::new(0),
             divergent_kv_stored_bytes_report: AtomicBool::new(false),
             logits_rows: Mutex::default(),
+            compact_weights: Mutex::default(),
         }
     }
 
@@ -6948,6 +6960,14 @@ impl ReplayingExecutor {
 }
 
 impl ProviderExecutionApi for ReplayingExecutor {
+    /// The Reference CPU's answer, halved for the weights listed in
+    /// `compact_weights`; nothing while there is no list.
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        let compact = self.compact_weights.lock().unwrap();
+        let full = ProviderExecutionApi::stored_weight_bytes(&self.inner, id)?;
+        let halved = compact.as_ref()?.contains(id);
+        Some(if halved { full / 2 } else { full })
+    }
     fn submit(
         &self,
         request: ProviderExecutionRequest,
