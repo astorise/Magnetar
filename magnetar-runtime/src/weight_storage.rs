@@ -130,5 +130,88 @@ impl fmt::Display for WeightStorageReport {
     }
 }
 
+/// What one weight takes: the bytes the Memory Manager accounts for it and
+/// the bytes its Provider says it holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeldWeight {
+    pub accounted: u64,
+    /// `None`: the Provider did not say.
+    pub held: Option<u64>,
+}
+
+/// [`WeightStorageReport`] beside what the Provider holds at the moment it was
+/// asked, by canonical tensor name: a Provider may keep a weight in fewer
+/// bytes than are accounted, and may expand it later. Its `Display` is one
+/// line of totals, the weights not reported apart from the others.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HeldWeightReport {
+    weights: BTreeMap<String, HeldWeight>,
+}
+
+impl HeldWeightReport {
+    pub fn new(storage: &WeightStorageReport, held: impl Fn(&str) -> Option<u64>) -> Self {
+        let weights = storage
+            .iter()
+            .map(|(name, storage)| {
+                let weight = HeldWeight {
+                    accounted: storage.bytes,
+                    held: held(name),
+                };
+                (name.to_string(), weight)
+            })
+            .collect();
+        Self { weights }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, HeldWeight)> {
+        self.weights
+            .iter()
+            .map(|(name, weight)| (name.as_str(), *weight))
+    }
+
+    pub fn accounted_bytes(&self) -> u64 {
+        self.weights.values().map(|weight| weight.accounted).sum()
+    }
+
+    /// The sum over the weights the Provider answered for; `None` when it
+    /// answered for none.
+    pub fn held_bytes(&self) -> Option<u64> {
+        self.weights
+            .values()
+            .filter_map(|weight| weight.held)
+            .reduce(|total, held| total + held)
+    }
+
+    pub fn not_reported(&self) -> usize {
+        self.weights
+            .values()
+            .filter(|weight| weight.held.is_none())
+            .count()
+    }
+}
+
+impl fmt::Display for HeldWeightReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mebibytes = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+        let silent = self.weights.values().filter(|weight| weight.held.is_none());
+        let silent: u64 = silent.map(|weight| weight.accounted).sum();
+        write!(f, "{} weights: ", self.weights.len())?;
+        if let Some(held) = self.held_bytes() {
+            write!(
+                f,
+                "{:.1} MiB held of {:.1} MiB accounted, ",
+                mebibytes(held),
+                mebibytes(self.accounted_bytes() - silent)
+            )?;
+        }
+        write!(
+            f,
+            "{} not reported ({:.1} MiB accounted)",
+            self.not_reported(),
+            mebibytes(silent)
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests;

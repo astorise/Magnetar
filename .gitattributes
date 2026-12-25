@@ -5,3 +5,4 @@ magnetar-runtime/fixtures/components/*.wat text eol=lf
 magnetar-runtime/fixtures/components/*.yaml text eol=lf
 magnetar-runtime/wit/model-component-graph.wit text eol=lf
 integration-tests/production-loading/fixtures/qualification/quality-corpus-v1.txt text eol=lf
+openspec/changes/build-expert-rankings-from-routing-traces/first-prompts-manifest.json text eol=lf
