@@ -735,8 +735,8 @@ pub(super) fn provider_memory_class(
     }
 
     let mut ad_flags = MemoryClassFlags::default();
-    for entry in runtime.kernel_registry().entries() {
-        if entry.active && entry.advertisement.id.provider == *provider {
+    for entry in runtime.kernel_registry().selectable_entries() {
+        if entry.advertisement.id.provider == *provider {
             ad_flags.extend(&entry.advertisement.memory_classes);
         }
     }
@@ -813,8 +813,8 @@ pub(super) fn default_host_provider_binding(runtime: &Runtime) -> ProviderBindin
     for name in deviceless_providers {
         let mut has_host = false;
         let mut has_non_host = false;
-        for entry in runtime.kernel_registry().entries() {
-            if entry.active && entry.advertisement.id.provider.as_str() == name {
+        for entry in runtime.kernel_registry().selectable_entries() {
+            if entry.advertisement.id.provider.as_str() == name {
                 for &class in &entry.advertisement.memory_classes {
                     if is_host_memory_class(class) {
                         has_host = true;
@@ -1012,6 +1012,8 @@ pub(crate) struct PerNodeCausalEvent {
     pub(crate) kind: InferenceApiObservationKind,
     pub(crate) node: ExecutionNodeId,
     pub(crate) resource: Option<TensorResourceId>,
+    /// The Kernel, when the configuration pinned it.
+    pub(crate) pinned_kernel: Option<String>,
 }
 
 impl PerNodeCausalEvent {
@@ -1020,7 +1022,15 @@ impl PerNodeCausalEvent {
             kind,
             node,
             resource: None,
+            pinned_kernel: None,
         }
+    }
+
+    pub(super) fn with_pin(mut self, registry: &KernelRegistry, kernel: &KernelId) -> Self {
+        if registry.is_pinned(kernel) {
+            self.pinned_kernel = Some(kernel.name.clone());
+        }
+        self
     }
 
     pub(super) fn with_resource(mut self, resource: TensorResourceId) -> Self {
@@ -1325,10 +1335,13 @@ fn dispatch_reference_cpu_operator_multi_inner(
         .ok_or_else(|| InferenceApiError::KernelUnavailable {
             reason: format!("selected advertisement for {operation_id} is no longer active"),
         })?;
-    ctx.node_events.push(PerNodeCausalEvent::new(
-        InferenceApiObservationKind::PreparedKernelResolved,
-        node.clone(),
-    ));
+    ctx.node_events.push(
+        PerNodeCausalEvent::new(
+            InferenceApiObservationKind::PreparedKernelResolved,
+            node.clone(),
+        )
+        .with_pin(registry, selection.kernel()),
+    );
     let mut plan = match &selection {
         HotPathKernelSelection::Prepared(prepared) => {
             KernelDispatchPlan::from_prepared_node_execution_owned(

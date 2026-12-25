@@ -72,6 +72,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(test)]
+mod kernel_delivery_tests;
+#[cfg(test)]
 mod kv_store_allocation_tests;
 #[cfg(test)]
 mod prefill_admission_tests;

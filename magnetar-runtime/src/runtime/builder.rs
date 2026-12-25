@@ -88,6 +88,9 @@ impl RuntimeBuilder {
             kv_caches: KvCacheManager::new(),
             prefix_caches: PrefixCacheManager::new(),
             kernel_registry,
+            kernel_delivery: crate::kernel_delivery::KernelDeliveryState::new(
+                &self.config.kernel_pins,
+            ),
             providers,
             model_execution_engine: self.model_execution_engine,
             sessions: BTreeMap::new(),

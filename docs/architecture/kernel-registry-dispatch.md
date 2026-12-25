@@ -8,6 +8,8 @@ directly.
 Kernel bytes reach the registry through Kernel Artifact Sources, trust and
 permission, as described in
 [Kernel Artifact Sources And Execution Trust](kernel-artifact-sources.md).
+A kernel prepared from such bytes is held back from selection until the
+configuration pins it, and a pin moves no work to another Provider or Device.
 
 Kernel Registry is separate from the Kernel Contract. The Kernel Contract
 defines portable metadata, validation, invocation, result, conformance, and

@@ -1659,3 +1659,29 @@ fn extend_plan_cache_reuses_only_current_bindings() {
         &third
     ));
 }
+
+/// A replay reads no registry: a pin or a revocation drops what was captured.
+#[test]
+fn a_selection_change_drops_every_captured_step() {
+    let mut lifecycle = ReplayingLifecycle::new();
+    let mut request = lifecycle.start("selection-change", None);
+    lifecycle.decode(&mut request, 4);
+    let held = |lifecycle: &ReplayingLifecycle| {
+        let state = lifecycle.executor.state.lock().unwrap();
+        state.captures.keys().cloned().collect::<BTreeSet<_>>()
+    };
+    let before = held(&lifecycle);
+    assert!(!before.is_empty());
+
+    lifecycle.decode(&mut request, 1);
+    assert_eq!(held(&lifecycle), before);
+
+    let mut unknown = request.plans.decode.node_bindings[0].kernel.clone();
+    unknown.name = "unrelated".into();
+    lifecycle
+        .runtime
+        .kernel_registry_mut()
+        .revoke_kernel(&unknown, "test");
+    lifecycle.decode(&mut request, 1);
+    assert!(held(&lifecycle).is_disjoint(&before));
+}

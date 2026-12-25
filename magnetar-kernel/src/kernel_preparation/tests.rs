@@ -5,6 +5,47 @@ use crate::{
 use magnetar_core::{OperatorFamily, OperatorId, device::DeviceId};
 
 #[test]
+fn a_specialization_fixes_the_shape_of_every_required_operand() {
+    let shapes = |operator: &str, dimensions: &[(&str, u64)]| {
+        let catalog = shared_initial_operator_catalog();
+        let operator = catalog
+            .operators
+            .values()
+            .map(|spec| &spec.id)
+            .find(|id| id.name() == operator)
+            .expect("in the catalog");
+        specialized_operand_shapes(
+            operator,
+            &KernelManifestSpecialization {
+                exact_dimensions: dimensions
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), *value))
+                    .collect(),
+                ..Default::default()
+            },
+        )
+    };
+    let expected = |inputs: &[&[u64]], output: &[u64]| {
+        Some(KernelOperandShapes {
+            inputs: inputs.iter().map(|shape| shape.to_vec()).collect(),
+            outputs: vec![output.to_vec()],
+        })
+    };
+    assert_eq!(
+        shapes("matmul", &[("m", 1), ("k", 4), ("n", 8)]),
+        expected(&[&[1, 4], &[4, 8]], &[1, 8])
+    );
+    let rows = [("rows", 1), ("width", 8)];
+    assert_eq!(
+        shapes("silu-mul", &rows),
+        expected(&[&[1, 8], &[1, 8]], &[1, 8])
+    );
+    assert_eq!(shapes("rmsnorm", &rows), expected(&[&[1, 8]], &[1, 8]));
+    assert_eq!(shapes("matmul", &[("m", 1), ("k", 4)]), None);
+    assert_eq!(shapes("add", &rows), None);
+}
+
+#[test]
 fn target_check_binds_device_format_architecture_and_staged_bytes() {
     let bytes: Arc<[u8]> = Arc::from(b"fixture".as_slice());
     let blob = KernelBlobDigest::of_bytes(&bytes);

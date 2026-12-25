@@ -1006,6 +1006,8 @@ pub enum MeasuredFallbackReason {
     /// cannot be checked.
     CurrentChoiceNotMeasured,
     PromotionGate(PromotionGateRefusal),
+    /// The operator's configuration pinned the existing choice.
+    Pinned,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1105,6 +1107,11 @@ impl KernelRegistry {
                 basis: MeasuredRegistryBasis::Kept(reason),
             }
         };
+        if let Some(selected) = baseline.selected.as_ref()
+            && self.is_pinned(&selected.kernel)
+        {
+            return Ok(kept(baseline, MeasuredFallbackReason::Pinned));
+        }
         let Some(current) = baseline.selected.as_ref().map(registry_identity) else {
             return Ok(kept(baseline, MeasuredFallbackReason::NoRankedCandidate));
         };
