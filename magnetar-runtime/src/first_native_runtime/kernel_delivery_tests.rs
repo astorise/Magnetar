@@ -169,13 +169,10 @@ fn a_turn_decodes_while_a_preparation_is_blocked() {
 
 /// Pins `to` in place of `from`.
 pub(super) fn repin(runtime: &mut Runtime, from: &DeliveredKernel, to: &DeliveredKernel) {
-    runtime
-        .kernel_registry_mut()
-        .swap_pins(
-            std::slice::from_ref(&from.kernel),
-            std::slice::from_ref(&to.kernel),
-        )
-        .expect("pins");
+    let previous = runtime
+        .swap_kernel_pin(&to.operator, Some(to.record.identity()))
+        .expect("swaps");
+    assert_eq!(previous.as_ref(), Some(from.record.identity()));
 }
 
 /// A revocation of a kernel nothing runs: every running request selects its

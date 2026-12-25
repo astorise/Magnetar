@@ -2141,6 +2141,16 @@ impl ProductionLoadedModel {
         self.runtime.deliver_kernel(request, clock)
     }
 
+    /// [`Runtime::swap_kernel_pin`] on this instance's Runtime.
+    pub fn swap_kernel_pin(
+        &mut self,
+        operator: &crate::OperatorId,
+        bundle: Option<&crate::kernel_artifact_source::KernelBundleIdentity>,
+    ) -> Result<Option<crate::kernel_artifact_source::KernelBundleIdentity>, crate::KernelPinRefusal>
+    {
+        self.runtime.swap_kernel_pin(operator, bundle)
+    }
+
     /// [`Runtime::revoke_delivered_kernels`] on this instance's Runtime.
     pub fn revoke_delivered_kernels(
         &mut self,

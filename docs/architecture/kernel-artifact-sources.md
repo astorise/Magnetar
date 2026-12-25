@@ -237,10 +237,17 @@ need benchmark evidence, which is lot 2.
 ## Pins
 
 A prepared external kernel changes nothing that runs. It is selected only when
-`kernel_pins` names its operator and bundle identity, and only for a request
-already bound to its Provider and Device. A kernel is built for one set of
-shapes: a decode step and a prompt need one each. The built-in kernel serves
+`kernel_pins` or a swap names its operator and bundle identity, and only for a
+request already bound to its Provider and Device. A kernel is built for one set
+of shapes: a decode step and a prompt need one each. The built-in kernel serves
 every other node.
+
+`Runtime::swap_kernel_pin` changes a pin while the Runtime runs. It pins a
+delivered, unrevoked kernel for the operator, or none with `None`, in one change,
+and returns the bundle that was pinned: swapping back to it is the rollback. A
+refused swap changes nothing. The kernel unpinned stays prepared, with its
+module loaded: there are no leases and no drain yet. `kernel_pins` is only the
+initial choice.
 
 A pin that is not in force is listed by `Runtime::kernel_pin_refusals`: no such
 kernel, a refused delivery, or a revoked kernel. Selection goes on without it.

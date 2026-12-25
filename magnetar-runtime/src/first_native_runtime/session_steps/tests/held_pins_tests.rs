@@ -3,7 +3,7 @@
 use super::super::super::kernel_delivery_tests::{delivered_in, names, repin, revoke_another};
 use super::*;
 use crate::kernel_delivery::DeliveredKernel;
-use crate::kernel_delivery::tests::{Delivery, ScriptedProvider, delivery_for, pinning};
+use crate::kernel_delivery::tests::{Delivery, ScriptedProvider, config, delivery_for};
 
 /// [`loaded_model`] over a scripted Provider, with `first` pinned and
 /// `second` prepared beside it.
@@ -31,7 +31,7 @@ fn model_with_generations(
         Some(digest),
     )
     .expect("production loading succeeds");
-    model.runtime.set_config_for_test(pinning(first));
+    model.runtime.set_config_for_test(config());
     let deliver = |model: &mut ProductionLoadedModel, delivery: &Delivery| {
         model
             .deliver_kernel(&delivery.request(), &mut || 0)
@@ -39,6 +39,9 @@ fn model_with_generations(
     };
     let n = deliver(&mut model, first);
     let next = deliver(&mut model, second);
+    model
+        .swap_kernel_pin(&n.operator, Some(n.record.identity()))
+        .expect("pins");
     (model, n, next)
 }
 
