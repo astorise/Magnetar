@@ -58,6 +58,10 @@ pub use magnetar_kernel::kernel_autotuning;
 pub use magnetar_kernel::kernel_benchmark;
 pub use magnetar_kernel::kernel_cache;
 pub use magnetar_kernel::kernel_compilation;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub mod kernel_component_source;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use kernel_component_source::ComponentServedSource;
 pub use magnetar_kernel::kernel_delivery_lifecycle;
 pub use magnetar_kernel::kernel_dispatch;
 pub use magnetar_kernel::kernel_execution_plan;
