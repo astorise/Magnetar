@@ -59,7 +59,6 @@ const PATHS: [Path; 3] = [
 impl Path {
     /// Sets this path's variable alone, for the Provider created next.
     fn select(&self) {
-        let (asked, value) = self.asked;
         for variable in [PACKED_WEIGHTS_ENV, INT8_ACTIVATIONS_ENV] {
             // SAFETY: the test runs alone in its process
             // (`--test-threads=1`, one test selected) and holds no model or
