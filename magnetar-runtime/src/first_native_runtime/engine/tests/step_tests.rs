@@ -1050,66 +1050,69 @@ fn the_graph_passes_publish_the_fixture_graphs_unchanged() {
     // from this Qwen-shaped configuration (Gemma and OLMo need their own
     // architecture configuration, so they are not covered here): their graphs
     // must come out of the passes unchanged too.
-    let pinned: [(&[u8], &[u8]); 4] = [
-        (
-            include_bytes!("../../../../fixtures/components/deepseek-real.component.wasm"),
-            include_bytes!(
-                "../../../../fixtures/components/deepseek-real.component.wasm.magnetar-component.yaml"
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+    {
+        let pinned: [(&[u8], &[u8]); 4] = [
+            (
+                include_bytes!("../../../../fixtures/components/deepseek-real.component.wasm"),
+                include_bytes!(
+                    "../../../../fixtures/components/deepseek-real.component.wasm.magnetar-component.yaml"
+                ),
             ),
-        ),
-        (
-            include_bytes!("../../../../fixtures/components/llama-real.component.wasm"),
-            include_bytes!(
-                "../../../../fixtures/components/llama-real.component.wasm.magnetar-component.yaml"
+            (
+                include_bytes!("../../../../fixtures/components/llama-real.component.wasm"),
+                include_bytes!(
+                    "../../../../fixtures/components/llama-real.component.wasm.magnetar-component.yaml"
+                ),
             ),
-        ),
-        (
-            include_bytes!("../../../../fixtures/components/mistral-real.component.wasm"),
-            include_bytes!(
-                "../../../../fixtures/components/mistral-real.component.wasm.magnetar-component.yaml"
+            (
+                include_bytes!("../../../../fixtures/components/mistral-real.component.wasm"),
+                include_bytes!(
+                    "../../../../fixtures/components/mistral-real.component.wasm.magnetar-component.yaml"
+                ),
             ),
-        ),
-        (
-            include_bytes!("../../../../fixtures/components/smollm2-graph.component.wasm"),
-            include_bytes!(
-                "../../../../fixtures/components/smollm2-graph.component.wasm.magnetar-component.yaml"
+            (
+                include_bytes!("../../../../fixtures/components/smollm2-graph.component.wasm"),
+                include_bytes!(
+                    "../../../../fixtures/components/smollm2-graph.component.wasm.magnetar-component.yaml"
+                ),
             ),
-        ),
-    ];
-    for (bytes, manifest) in pinned {
-        let digest = crate::ComponentDigest::sha256(bytes);
-        let trust = crate::ComponentTrustStore::default().trust_digest(&digest.value);
-        crate::first_native_runtime::component_graphs::register_inference_component_artifact(
-            bytes.to_vec(),
-            manifest.to_vec(),
-            &trust,
-        )
-        .expect("the pinned Component registers");
-        let mut config = crate::first_native_runtime::production::architecture_config_from_first_native_model_config(
-            &fixture.config,
-        );
-        config.hidden_activation = Some("silu".into());
-        let (built, _, _) = crate::first_native_runtime::component_graphs::build_first_native_graphs_from_named_component(
-            &digest,
-            &config,
-            &fixture.identity,
-            2,
-        )
-        .expect("the pinned Component builds its graphs");
-        let cache = ComponentGraphCache::default();
-        let disabled = cache.optimize(&runtime, FirstNativeComponentGraphs::clone(&built));
-        cache.set_graph_passes(true);
-        let enabled = cache.optimize(&runtime, FirstNativeComponentGraphs::clone(&built));
-        assert!(
-            disabled.prefill == enabled.prefill && disabled.decode == enabled.decode,
-            "the passes changed the graphs of {digest:?}"
-        );
-        assert_eq!(
-            (enabled.prefill_node_count, enabled.decode_node_count),
-            (built.prefill_node_count, built.decode_node_count),
-            "the passes removed nodes of {digest:?}"
-        );
-        assert_eq!(cache.rejected_rewrites(), 0);
+        ];
+        for (bytes, manifest) in pinned {
+            let digest = crate::ComponentDigest::sha256(bytes);
+            let trust = crate::ComponentTrustStore::default().trust_digest(&digest.value);
+            crate::first_native_runtime::component_graphs::register_inference_component_artifact(
+                bytes.to_vec(),
+                manifest.to_vec(),
+                &trust,
+            )
+            .expect("the pinned Component registers");
+            let mut config = crate::first_native_runtime::production::architecture_config_from_first_native_model_config(
+                &fixture.config,
+            );
+            config.hidden_activation = Some("silu".into());
+            let (built, _, _) = crate::first_native_runtime::component_graphs::build_first_native_graphs_from_named_component(
+                &digest,
+                &config,
+                &fixture.identity,
+                2,
+            )
+            .expect("the pinned Component builds its graphs");
+            let cache = ComponentGraphCache::default();
+            let disabled = cache.optimize(&runtime, FirstNativeComponentGraphs::clone(&built));
+            cache.set_graph_passes(true);
+            let enabled = cache.optimize(&runtime, FirstNativeComponentGraphs::clone(&built));
+            assert!(
+                disabled.prefill == enabled.prefill && disabled.decode == enabled.decode,
+                "the passes changed the graphs of {digest:?}"
+            );
+            assert_eq!(
+                (enabled.prefill_node_count, enabled.decode_node_count),
+                (built.prefill_node_count, built.decode_node_count),
+                "the passes removed nodes of {digest:?}"
+            );
+            assert_eq!(cache.rejected_rewrites(), 0);
+        }
     }
 }
 
