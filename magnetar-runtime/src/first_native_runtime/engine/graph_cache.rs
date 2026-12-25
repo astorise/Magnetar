@@ -100,7 +100,10 @@ pub(crate) fn publish_or_keep(
             (published, fused)
         }
         Err(refusal) => {
-            count_rewrite(stats, Some(&refusal));
+            // Without a fusion, what the gate refuses is `graph` itself.
+            if fused > 0 {
+                count_rewrite(stats, Some(&refusal));
+            }
             (graph.clone(), 0)
         }
     }

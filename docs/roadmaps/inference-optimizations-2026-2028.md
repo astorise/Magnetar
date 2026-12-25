@@ -163,7 +163,7 @@ These ticket labels are preserved as roadmap references; no external issue has b
 | MAG-PERF-002 | A02/A08: pinned logits/tokens and downstream precision/quantization quality |
 | MAG-PERF-003 | A06: phase attribution, actual Device timings, copies and memory peaks |
 | MAG-PERF-004 | A05: production CLI plus concurrent harness before a heavier service |
-| MAG-KERN-001 | B01/B02: native F16/BF16 storage/compute and CUDA MatMul |
+| MAG-KERN-001 | B01/B02: BF16 weight storage and exact-only F16 weight storage (Providers pinned by Magnetar#594), BF16 Tensor Core prefill matmuls (task 3.4); F32 activations and sums; end-to-end B01 residency and the F16 Tensor Core path are not done |
 | MAG-KERN-002 | B03: direct Q8_0 followed by Q4_K/Q5_K with a real checkpoint |
 | MAG-MEM-001 | D01: redacted accesses and fixed-budget cache/residency simulator |
 | MAG-MEM-002 | D02: WeightResidencyPlan over MemoryManager/ResourceAffinity |

@@ -1282,3 +1282,84 @@ fn qwen35_norm_offset_and_per_head_split_are_kernel_features() {
             .is_err()
     );
 }
+
+#[test]
+fn attention_takes_the_inputs_its_attributes_name_and_no_others() {
+    let catalog = initial_operator_catalog();
+    let attention = catalog
+        .get(&OperatorId::magnetar(
+            "attention",
+            1,
+            OperatorFamily::Attention,
+        ))
+        .unwrap();
+    let tensor = TensorDescriptor::materialized(
+        ShapeDescriptor::new([2, 8]),
+        DTypeDescriptor::portable(ComputeDType::Float32),
+    );
+    let validate = |count: usize, extra: &[(&str, OperatorAttributeValue)]| {
+        let mut attributes = BTreeMap::from([
+            ("head_count".into(), OperatorAttributeValue::Integer(2)),
+            ("head_dimension".into(), OperatorAttributeValue::Integer(4)),
+        ]);
+        for (name, value) in extra {
+            attributes.insert((*name).into(), value.clone());
+        }
+        attention.validate_invocation(
+            &vec![tensor.clone(); count],
+            std::slice::from_ref(&tensor),
+            &attributes,
+        )
+    };
+    let selection = ("token_selection", OperatorAttributeValue::Boolean(true));
+    let no_selection = ("token_selection", OperatorAttributeValue::Boolean(false));
+    let latent = ("latent_kv_width", OperatorAttributeValue::Integer(4));
+
+    assert_eq!(validate(3, &[]), Ok(()));
+    assert_eq!(validate(3, std::slice::from_ref(&no_selection)), Ok(()));
+    assert_eq!(validate(4, std::slice::from_ref(&selection)), Ok(()));
+    assert_eq!(validate(5, std::slice::from_ref(&latent)), Ok(()));
+    assert_eq!(validate(5, &[latent.clone(), no_selection.clone()]), Ok(()));
+
+    let refused = |attribute: &str, reason: &str| {
+        Err(OperatorError::OperatorAttributeInvalid {
+            attribute: attribute.into(),
+            reason: reason.into(),
+        })
+    };
+    let plain = "attention without token_selection or latent_kv_width takes 3 inputs, got";
+    for extra in [&[][..], std::slice::from_ref(&no_selection)] {
+        assert_eq!(
+            validate(4, extra),
+            refused("token_selection", &format!("{plain} 4"))
+        );
+        assert_eq!(
+            validate(5, extra),
+            refused("latent_kv_width", &format!("{plain} 5"))
+        );
+    }
+    for count in [3, 5] {
+        assert_eq!(
+            validate(count, std::slice::from_ref(&selection)),
+            refused(
+                "token_selection",
+                &format!("attention with token_selection takes 4 inputs, got {count}")
+            )
+        );
+    }
+    for count in [3, 4] {
+        assert_eq!(
+            validate(count, std::slice::from_ref(&latent)),
+            refused(
+                "latent_kv_width",
+                &format!("attention with latent_kv_width takes 5 inputs, got {count}")
+            )
+        );
+    }
+    for count in [3, 4, 5] {
+        assert_eq!(
+            validate(count, &[selection.clone(), latent.clone()]),
+            refused("token_selection", "does not combine with latent_kv_width")
+        );
+    }
+}

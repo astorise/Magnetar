@@ -18,7 +18,8 @@ delivers a bundle to a Provider is `magnetar-runtime`'s `kernel_delivery`
   reads. It never grants trust.
 - **`kernel-package` Component role**: a Component that acts only as a Kernel
   Artifact Source. It exports bytes, imports nothing, selects no Provider or
-  Device, and registers nothing. Its WIT world is lot 2.
+  Device, and registers nothing. Its WIT world is
+  `magnetar:kernel-source@0.1.0` (below).
 - **Accelerator artifact kinds**: `OperatorKernel`, `FusedKernel` and
   `CompiledGraph`. Only the names are reserved here. `CompiledGraph` is
   specified in lot 4.
@@ -59,6 +60,24 @@ ingestion validation, which is unchanged.
 `ArtifactSourceAuthority` authorizes their locator (`authorize_source_locator`).
 A `ComponentServed` source needs no locator authority: the deployment loaded the
 Component. A locator a manifest names on its own authority is never followed.
+
+## Kernel-package Components
+
+A `kernel-package` Component exports `source` (`list-bundles`, `read-chunk`) of
+`magnetar:kernel-source@0.1.0`. `WasmtimeComponentEngine::load_kernel_package`
+hosts it (see the [Component Runtime](component-runtime.md)), and
+`ComponentServedSource` in `magnetar-runtime` makes it a `ComponentServed`
+source whose locator is the digest of the verified artifact.
+
+The listing is read once. It is refused whole if it holds more than 256
+bundles, a label over 256 bytes, a manifest digest that is not
+`sha256:<64 lowercase hex>`, or one digest twice. Declared sizes and chunks are
+bounded by the gateway, and the bytes are validated like those of any source.
+
+An `embedded` bundle is read through `read-chunk`. A `resolvable` one is listed
+by `ComponentServedSource::resolvable` and cannot be read: resolution from an
+OCI source is not implemented. No configuration field names a kernel-package
+Component: the embedding deployment loads it.
 
 ## Trust versus execution permission
 
@@ -275,7 +294,7 @@ That gives up what a capture held, so the next call can release it.
 
 ## Non-goals
 
-- The `kernel-package` WIT world and generation hot swap (lot 2), a CPU native ABI (lot 3), compiled graphs
+- Generation hot swap (lot 2), a CPU native ABI (lot 3), compiled graphs
   (lot 4), publication (lot 5).
 - Online revocation checks, key distribution, or a Tachyon dependency.
 - Treating a digest, a signature or a passing test as proof that native code is

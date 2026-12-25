@@ -1126,6 +1126,9 @@ impl OperatorSpec {
                 actual: outputs.len(),
             });
         }
+        if self.id.name() == "attention" {
+            validate_attention_inputs(inputs.len(), attributes)?;
+        }
         validate_shape_rule(&self.shape_rule, inputs, outputs, attributes)?;
         for tensor in inputs.iter().chain(outputs) {
             validate_dtype_contracts(&self.dtype_contracts, tensor)?;
@@ -1552,8 +1555,9 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
             1,
             ShapeRule::SameShape,
         ),
-        // Q, K and V; with `latent_kv_width`, the latent K and V's key and
-        // value projections (`chunk-latent-prefills`).
+        // Q, K and V; with `token_selection`, the selection; with
+        // `latent_kv_width`, the latent K and V's key and value projections
+        // (`chunk-latent-prefills`).
         ("attention", OperatorFamily::Attention, 5, 1, ShapeRule::Any),
         // Single-sequence bidirectional attention with a binary key mask and
         // an optional inclusive symmetric local radius.
@@ -2550,6 +2554,46 @@ fn default_attribute_schema(name: &str) -> OperatorAttributeSchema {
         ),
         _ => OperatorAttributeSchema::default(),
     }
+}
+
+/// `attention` reads an input past Q, K and V only when an attribute names it.
+/// A Kernel would ignore any other one, such as a mask.
+fn validate_attention_inputs(
+    count: usize,
+    attributes: &BTreeMap<String, OperatorAttributeValue>,
+) -> Result<(), OperatorError> {
+    let selection = matches!(
+        attributes.get("token_selection"),
+        Some(OperatorAttributeValue::Boolean(true))
+    );
+    let latent = attributes.contains_key("latent_kv_width");
+    let (attribute, form, expected) = match (selection, latent) {
+        (true, true) => {
+            return Err(OperatorError::OperatorAttributeInvalid {
+                attribute: "token_selection".into(),
+                reason: "does not combine with latent_kv_width".into(),
+            });
+        }
+        (true, false) => ("token_selection", "with token_selection", 4),
+        (false, true) => ("latent_kv_width", "with latent_kv_width", 5),
+        (false, false) => (
+            // The attribute that would name the extra inputs.
+            if count == 4 {
+                "token_selection"
+            } else {
+                "latent_kv_width"
+            },
+            "without token_selection or latent_kv_width",
+            3,
+        ),
+    };
+    if count == expected {
+        return Ok(());
+    }
+    Err(OperatorError::OperatorAttributeInvalid {
+        attribute: attribute.into(),
+        reason: format!("attention {form} takes {expected} inputs, got {count}"),
+    })
 }
 
 /// `split`: the last dimension into two halves; with `head_count` heads,

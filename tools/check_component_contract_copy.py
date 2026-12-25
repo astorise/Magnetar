@@ -18,16 +18,37 @@ file is updated to match, in one pull request.
 
 import argparse
 import hashlib
+import http.client
 import pathlib
 import re
 import sys
-import urllib.error
+import time
 import urllib.request
 
 # A commit of magnetar-component-api that holds the version the Runtime serves.
 API_REV = "9a23abf0d9e9cff1999fbbb318783787a1149622"
 RUNTIME_FILE = pathlib.Path("magnetar-runtime/wit/model-component-graph.wit")
 RAW = "https://raw.githubusercontent.com/astorise/magnetar-component-api/{rev}/wit/{version}/model-component-graph.wit"
+
+
+NOT_TRANSIENT = {401, 403, 404}
+
+
+def fetch(url: str) -> bytes:
+    """The file at `url`. A 401, 403 or 404 answer is raised at once: the
+    request is refused or the file does not exist. Any other failure (network,
+    busy or failing server, a body cut short) is tried again."""
+    pauses = [2, 5, 15]
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read()
+        except (OSError, http.client.HTTPException) as error:
+            if not pauses or getattr(error, "code", None) in NOT_TRANSIENT:
+                raise
+            pause = pauses.pop(0)
+            print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
+            time.sleep(pause)
 
 
 def digest(data: bytes) -> str:
@@ -52,13 +73,15 @@ def main() -> int:
     else:
         source = RAW.format(rev=API_REV, version=version)
         try:
-            with urllib.request.urlopen(source, timeout=60) as response:
-                api = response.read()
-        except urllib.error.HTTPError as error:
-            print(
-                f"magnetar-component-api has no wit/{version}/ at {API_REV} ({error}).\n"
-                "Release the version there first, then move API_REV in this script."
-            )
+            api = fetch(source)
+        except (OSError, http.client.HTTPException) as error:
+            if getattr(error, "code", None) == 404:
+                print(
+                    f"magnetar-component-api has no wit/{version}/ at {API_REV}.\n"
+                    "Release the version there first, then move API_REV in this script."
+                )
+            else:
+                print(f"could not download {source}: {error}. Nothing was compared.")
             return 1
 
     if runtime == api:
@@ -74,4 +97,5 @@ def main() -> int:
     return 1
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())
