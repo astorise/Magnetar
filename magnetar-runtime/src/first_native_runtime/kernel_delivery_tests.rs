@@ -1,0 +1,141 @@
+//! A delivered kernel against the first-native dispatch path, with the
+//! scripted Provider of `kernel_delivery::tests`: nothing here runs CUDA.
+
+use super::*;
+use crate::kernel_delivery::DeliveredKernel;
+use crate::kernel_delivery::tests::{Delivery, ScriptedProvider, config, delivery, pinning};
+
+/// [`FirstNativeChatSession::open`] over a Runtime with `configuration`.
+fn open(configuration: RuntimeConfig) -> (FirstNativeChatSession, ScriptedProvider) {
+    let provider = ScriptedProvider::new();
+    let handle = provider.sharing();
+    if !configuration.kernel_pins.is_empty() {
+        provider.run_prepared_as_matmul();
+    }
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = Runtime::builder()
+        .register_provider(Arc::new(provider))
+        .config(configuration)
+        .model_execution_engine(Arc::new(E2eRuntimeModelExecutionEngine {
+            fixture: fixture.clone(),
+            kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_kv_states: Arc::new(Mutex::new(BTreeMap::new())),
+            model_bound_instance: Arc::new(Mutex::new(None)),
+            component_digest: None,
+            forced_token: None,
+            graph_cache: None,
+            copy_based_kv: false,
+            step_replay: StepReplay::default(),
+            kv_pool: KvStorePool::default(),
+        }))
+        .trust_store(
+            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        )
+        .build()
+        .expect("runtime builds");
+    register_prepared_kernels_for_provider(&mut runtime, &handle).expect("built-ins prepare");
+    let (instance, _memory) =
+        load_fixture_instance(&fixture, &mut runtime).expect("instance loads");
+    let session = create_inference_session(
+        &mut runtime,
+        SessionCreationRequest {
+            model: GenerationModelReference::ModelInstance(instance.clone()),
+            tokenizer: generation_tokenizer_reference(&fixture),
+            generation_defaults: GenerationParameters::greedy(),
+            policy: SessionPolicy::default(),
+            memory: SessionMemoryBudget::default(),
+            allowed_capabilities: BTreeSet::new(),
+            correlation_id: None,
+            created_at_millis: 0,
+        },
+    )
+    .expect("session opens");
+    let chat = FirstNativeChatSession {
+        fixture,
+        runtime,
+        instance,
+        session,
+        next_request: 0,
+    };
+    (chat, handle)
+}
+
+/// The decoded text, and the pinned kernels its nodes dispatched to.
+fn turn(chat: &mut FirstNativeChatSession) -> (String, BTreeSet<String>) {
+    let generation = chat.turn("hello", 4).expect("turn runs");
+    let pinned = generation
+        .observer
+        .observations()
+        .iter()
+        .filter_map(|observation| {
+            format!("{observation:?}")
+                .split_once("pinned-kernel=")
+                .map(|(_, rest)| rest.split('"').next().unwrap_or_default().to_owned())
+        })
+        .collect();
+    (generation.text, pinned)
+}
+
+fn deliver(chat: &mut FirstNativeChatSession, delivery: &Delivery) -> DeliveredKernel {
+    chat.runtime
+        .deliver_kernel(&delivery.request(), &mut || 0)
+        .expect("delivered")
+}
+
+#[test]
+fn only_a_pin_changes_what_dispatches() {
+    let delivery = delivery("dispatch");
+
+    let (mut unpinned, _) = open(config());
+    let (text, pinned) = turn(&mut unpinned);
+    assert!(pinned.is_empty());
+    deliver(&mut unpinned, &delivery);
+    let (after, pinned) = turn(&mut unpinned);
+    assert!(pinned.is_empty(), "{pinned:?}");
+    assert_eq!(after, text);
+
+    let (mut chat, script) = open(pinning(&delivery));
+    let kernel = deliver(&mut chat, &delivery).kernel;
+    let (after, pinned) = turn(&mut chat);
+    assert_eq!(pinned, BTreeSet::from([kernel.name.clone()]));
+    assert_eq!(after, text);
+
+    // Revoked, it is no longer selected: the built-in serves.
+    let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+    let revoked = delivery.trust.clone().revoke_key(key_id);
+    assert_eq!(chat.runtime.revoke_delivered_kernels(&revoked).len(), 1);
+    let (after, pinned) = turn(&mut chat);
+    assert!(pinned.is_empty(), "{pinned:?}");
+    assert_eq!(after, text);
+    assert_eq!(script.script.released.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_turn_decodes_while_a_preparation_is_blocked() {
+    let delivery = delivery("concurrent");
+    let (mut chat, provider) = open(config());
+    let (text, _) = turn(&mut chat);
+
+    let (started, starting) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    *provider.script.gate.lock().unwrap() = Some((started, gate));
+    let ticket = chat
+        .runtime
+        .begin_kernel_delivery(&delivery.request(), &mut || 0)
+        .expect("admitted");
+    let preparing = std::thread::spawn(move || ticket.prepare());
+    // The timeouts only turn a hang into a failure.
+    starting
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("preparation started");
+
+    let (during, _) = turn(&mut chat);
+    assert_eq!(during, text);
+    assert!(!preparing.is_finished(), "the turn ran during preparation");
+
+    release.send(()).expect("preparation is waiting");
+    let prepared = preparing.join().expect("no panic").expect("prepared");
+    chat.runtime
+        .complete_kernel_delivery(prepared, &delivery.trust)
+        .expect("registered");
+}
