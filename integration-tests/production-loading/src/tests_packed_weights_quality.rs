@@ -4,7 +4,7 @@
 //!
 //! One checkpoint, loaded three times on one GPU: its weights dequantized to
 //! `f32`, which is the reference; packed, as the CUDA Provider reads them by
-//! default (`f32` activations wherever a Kernel takes them, decision I9 of
+//! default (`f32` activations wherever a Kernel takes them, decision J2 of
 //! `docs/owner-decisions.md`); packed, multiplied with int8 activations, which
 //! is an option. Each runs the texts of the pinned corpus as
 //! [`crate::tests_kv_precision_quality`] does: 128 greedy tokens, then the
