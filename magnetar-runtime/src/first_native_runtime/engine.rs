@@ -205,6 +205,27 @@ impl E2eRuntimeModelExecutionEngine {
                 .phase_ledger_mut()
                 .record(instance_clock, StepPhase::InstanceCheck);
             model_instance_ready = true;
+            // A pin or a revocation since the plan was prepared: the request
+            // takes the new selection at this step.
+            let selection_epoch = runtime.kernel_registry().selection_epoch();
+            self.step_replay.selection_changed(selection_epoch);
+            if execution_plan.selection_epoch != selection_epoch {
+                let provider = execution_plan.scope.provider.clone().ok_or_else(|| {
+                    InferenceApiError::GraphPlanningFailed {
+                        reason: "the prepared plan names no Provider".into(),
+                    }
+                })?;
+                let plans = component_graphs
+                    .prepared_plans(runtime, model_instance, graph_length, &provider)
+                    .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                        reason: error.to_string(),
+                    })?;
+                *execution_plan = if generated_tokens.is_empty() {
+                    plans.prefill
+                } else {
+                    plans.decode
+                };
+            }
             // The graph, not a hand-written Rust sequence, is the
             // authoritative recipe for prefill/decode execution (see
             // `execute_first_native_graph`'s doc comment). Its output edge

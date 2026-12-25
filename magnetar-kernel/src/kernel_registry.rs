@@ -536,6 +536,7 @@ pub struct KernelRegistry {
     pin_only_kernels: BTreeSet<String>,
     /// The pin-only kernels an operator's configuration pinned.
     pinned_kernels: BTreeSet<String>,
+    selection_epoch: u64,
     /// Replaced, by every method that changes what a selection can return,
     /// with a value no registry has had (`next_registry_revision`), so a caller holding selections made earlier (a cached
     /// Prepared Execution Plan) can tell whether they still stand.
@@ -923,6 +924,7 @@ impl KernelRegistry {
         let key = kernel.stable_key();
         self.revoked_kernels.insert(key.clone());
         self.pinned_kernels.remove(&key);
+        self.selection_epoch += 1;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.active = false;
             entry.invalidation_reason = Some(reason.into());
@@ -1058,7 +1060,14 @@ impl KernelRegistry {
             return Err(KernelRegistryError::PromotionNotEligible { kernel: key });
         }
         self.pinned_kernels.insert(key);
+        self.selection_epoch += 1;
         Ok(())
+    }
+
+    /// Changes with every pin and revocation. A plan or a captured step made
+    /// before it may name a kernel that selection no longer gives.
+    pub fn selection_epoch(&self) -> u64 {
+        self.selection_epoch
     }
 
     pub fn is_pinned(&self, kernel: &KernelId) -> bool {

@@ -37,6 +37,8 @@ pub(in crate::first_native_runtime) struct StepReplayState {
     pub(in crate::first_native_runtime) programs:
         Mutex<BTreeMap<String, super::super::decode_program::ProgramSlot>>,
     pub(in crate::first_native_runtime) program_stats: Mutex<DecodeProgramStats>,
+    /// The registry selection epoch the recordings were made at.
+    selection_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// What the decode programs did (`compile-decode-programs-at-load`).
@@ -164,6 +166,7 @@ impl Default for StepReplayState {
             ),
             programs: Mutex::default(),
             program_stats: Mutex::default(),
+            selection_epoch: std::sync::atomic::AtomicU64::default(),
         }
     }
 }
@@ -536,6 +539,37 @@ impl StepReplay {
     ) {
         if let Ok(mut stats) = self.0.program_stats.lock() {
             count(&mut stats);
+        }
+    }
+
+    /// Drops every captured step and program when a pin or a revocation
+    /// changed selection since they were made: a replay reads no registry.
+    pub(in crate::first_native_runtime) fn selection_changed(&self, epoch: u64) {
+        if self.0.selection_epoch.swap(epoch, Ordering::Relaxed) == epoch {
+            return;
+        }
+        let mut released: Vec<RecordedDecodeStep> = Vec::new();
+        if let Ok(mut recorded) = self.0.recorded.lock() {
+            released.extend(std::mem::take(&mut *recorded).into_values());
+        }
+        if let Ok(mut prefills) = self.0.prefills.lock() {
+            released.extend(std::mem::take(&mut prefills.recorded).into_values());
+            prefills.warmed.clear();
+            prefills.declined.clear();
+        }
+        if let Ok(mut decodes) = self.0.pooled_decodes.lock() {
+            released.extend(std::mem::take(&mut decodes.recorded).into_values());
+            decodes.warmed.clear();
+            decodes.declined.clear();
+        }
+        if let Ok(mut declined) = self.0.declined.lock() {
+            declined.clear();
+        }
+        if let Ok(mut programs) = self.0.programs.lock() {
+            programs.clear();
+        }
+        for step in released {
+            step.executor.release_step_capture(&step.capture);
         }
     }
 

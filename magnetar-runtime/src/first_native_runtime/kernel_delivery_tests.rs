@@ -1,6 +1,7 @@
 //! A delivered kernel against the first-native dispatch path, with the
 //! scripted Provider of `kernel_delivery::tests`: nothing here runs CUDA.
 
+use super::tests::new_kv_lifecycle_engine;
 use super::*;
 use crate::kernel_delivery::DeliveredKernel;
 use crate::kernel_delivery::tests::{
@@ -159,4 +160,91 @@ fn a_turn_decodes_while_a_preparation_is_blocked() {
     chat.runtime
         .complete_kernel_delivery(prepared, &delivery.trust)
         .expect("registered");
+}
+
+/// A pin and a revocation reach a request already decoding: its plan is
+/// selected again at its next step.
+#[test]
+fn a_running_request_follows_a_pin_and_a_revocation() {
+    let delivery = delivery_for("running", 1, 4, 4);
+    let provider = ScriptedProvider::new();
+    let script = provider.sharing();
+    provider.run_prepared_as_matmul();
+    let fixture = e2e_fixture().expect("fixture builds");
+    let engine = Arc::new(new_kv_lifecycle_engine(&fixture));
+    let mut runtime = Runtime::builder()
+        .register_provider(Arc::new(provider))
+        .config(pinning(&delivery))
+        .model_execution_engine(engine.clone())
+        .trust_store(
+            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        )
+        .build()
+        .expect("runtime builds");
+    register_prepared_kernels_for_provider(&mut runtime, &script).expect("built-ins prepare");
+    let (instance, _memory) =
+        load_fixture_instance(&fixture, &mut runtime).expect("instance loads");
+    let tokenized = tokenize_prompt_input(
+        &fixture.tokenizer,
+        TokenizationRequest::new(PromptInput::TokenIds(vec![1, 2])),
+        None,
+    )
+    .expect("tokenizes");
+    let request = prepare_generation(
+        &runtime,
+        build_generation_request(
+            GenerationRequestId::new("running").expect("id"),
+            None,
+            GenerationModelReference::ModelInstance(instance.clone()),
+            generation_tokenizer_reference(&fixture),
+            tokenized,
+            8,
+            GenerationParameters::greedy(),
+            StopConditions::default(),
+            StreamingMode::Disabled,
+        ),
+    )
+    .expect("request");
+    let mut plans = first_native_plans_for_prompt(
+        &runtime,
+        &fixture,
+        &instance,
+        request.input_token_ids.len() as u64,
+    )
+    .expect("plans");
+    let prefill = engine
+        .execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
+        .expect("prefill");
+    engine
+        .commit_generation_step(&mut runtime, &request, &[], 1, &prefill)
+        .expect("commit");
+    let mut generated = vec![1];
+    let mut decode = |runtime: &mut Runtime| {
+        let step = engine
+            .execute_generation_step(runtime, &request, &generated, Some(&mut plans.decode))
+            .expect("decode");
+        engine
+            .commit_generation_step(runtime, &request, &generated, 2, &step)
+            .expect("commit");
+        generated.push(2);
+        step.node_events
+            .iter()
+            .filter_map(|event| event.pinned_kernel.clone())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(decode(&mut runtime), Vec::<String>::new());
+    let kernel = runtime
+        .deliver_kernel(&delivery.request(), &mut || 0)
+        .expect("delivered")
+        .kernel;
+    let pinned = decode(&mut runtime);
+    assert!(!pinned.is_empty());
+    assert!(pinned.iter().all(|name| *name == kernel.name));
+
+    let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+    let revoked = delivery.trust.clone().revoke_key(key_id);
+    assert_eq!(runtime.revoke_delivered_kernels(&revoked).len(), 1);
+    assert_eq!(decode(&mut runtime), Vec::<String>::new());
+    assert_eq!(script.script.released.lock().unwrap().len(), 1);
 }
