@@ -302,7 +302,8 @@ replaced. The operator's next swap ends that window, and
 
 A request's plans hold the set of pins they were prepared under, so a set is in
 use while a plan still refers to it. Cached plans are dropped first and do not
-count. A closed step session and a registered prefix hold no set. A kernel to
+count. A closed step session and a registered prefix hold no set. The empty set,
+under which only built-in kernels serve, counts like any other. A kernel to
 release waits until no set in use contains it. Then, in this order:
 
 1. every recording and decode program made under a set nobody holds is dropped;

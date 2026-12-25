@@ -403,6 +403,42 @@ fn recordings_of_a_replaced_set_stay_until_it_has_no_holder() {
     assert_eq!(model.model.kv_pool_bytes(), pooled);
 }
 
+/// What ran before the first pin goes like any replaced generation.
+#[test]
+fn recordings_of_the_built_in_kernels_go_with_their_last_request() {
+    let mut model = load();
+    let delivery = model.bundle("n");
+    let n = model.deliver(&delivery);
+    let expected = model.generate();
+    model.generate();
+    model.generate();
+    let recorded = model.recordings();
+    assert!(recorded.0 > 0 && recorded.1 > 0, "{recorded:?}");
+
+    let mut session = model.session(1);
+    model.pin(&n);
+    assert_eq!(model.recordings(), recorded);
+    assert_eq!(model.model.kernel_swap_report().old_pin_sets, 1);
+    model.decode(&mut session);
+    model.model.step_finish(&mut session).expect("finish");
+    assert_eq!(model.recordings(), (0, 0));
+    assert!(captured(&model.executor).is_empty());
+
+    for _ in 0..3 {
+        assert_eq!(model.generate(), expected);
+    }
+    assert_eq!(model.recordings(), recorded);
+    assert!(model.launched_by_captures(&n));
+
+    // And back: the external kernel's recordings go in turn.
+    model
+        .model
+        .swap_kernel_pin(&n.operator, None)
+        .expect("unpins");
+    assert_eq!(model.recordings(), (0, 0));
+    assert_eq!(model.generate(), expected);
+}
+
 #[test]
 fn a_registered_prefix_holds_no_kernel() {
     let mut model = load();
@@ -438,7 +474,7 @@ fn repeated_swaps_leave_nothing_behind() {
     }
     let bounded = |model: &Model| {
         let report = model.model.kernel_swap_report();
-        assert_eq!(report.pin_sets, 1);
+        assert_eq!(report.old_pin_sets, 0);
         assert!(model.model.graph_cache.cached_plan_count() <= plans);
         let now = model.recordings();
         assert!(now.0 <= recordings.0 && now.1 <= recordings.1, "{now:?}");
@@ -480,7 +516,7 @@ fn without_a_replaced_or_revoked_kernel_a_drain_does_nothing() {
     let n = model.deliver(&delivery);
     model.generate();
     let report = model.model.kernel_swap_report();
-    assert_eq!((report.drains, report.pin_sets), (0, 0));
+    assert_eq!((report.drains, report.old_pin_sets), (0, 0));
 
     // One pinned kernel and nothing replaced: the swap looks once.
     model.pin(&n);
