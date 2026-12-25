@@ -1,5 +1,6 @@
-Status: **In progress (RFC lot 1).** The cold-path contracts are additive.
-Runtime activation requires lot 0. No Provider enables external loading.
+Status: **In progress (RFC lot 1).** The CUDA Provider prepares external CUBINs
+and the Runtime serves them when pinned. The default configuration prepares
+none.
 
 ## 1. Contracts
 
@@ -20,10 +21,16 @@ Runtime activation requires lot 0. No Provider enables external loading.
 
 ## 3. CUDA Provider
 
-- [ ] 3.1 `nvidia:cubin` preparation: architecture check against the compute capability, in-memory module load, entry resolution, launch-descriptor checks against Device limits.
-- [ ] 3.2 Generic launch from a descriptor on the Provider stream, with device-resident inputs and outputs.
-- [ ] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
-- [ ] 3.4 Built-in advertisements unchanged; a revoked or failed prepared kernel leaves the built-in one selected.
+- [x] 3.1 `nvidia:cubin` preparation: architecture check against the compute capability, in-memory module load, entry resolution, launch-descriptor checks against Device limits.
+- [x] 3.2 Generic launch from a descriptor on the Provider stream, with device-resident inputs and outputs.
+- [x] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
+- [x] 3.4 Built-in advertisements unchanged; a revoked or failed prepared kernel leaves the built-in one selected.
+
+Evidence for 3.1 to 3.4: `src/executor/prepared/tests.rs` of [CUDA Provider PR 130](https://github.com/astorise/Magnetar-provider-CUDA/pull/130), whose Device tests passed on an RTX 3060 (run 51744914489, 295 passed):
+  - 3.1: `refused_preparations_leave_the_built_in_serving_on_real_hardware`;
+  - 3.2: `prepared_kernels_match_the_reference_cpu_on_real_hardware`;
+  - 3.3: `a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware`;
+  - 3.4: the test of 3.1 for a refusal; for a revocation, `external_kernel_serves_a_real_checkpoint`, which revokes the kernel in the middle of a request and gets the same tokens.
 
 ## 4. Fixture and CI
 
@@ -37,8 +44,7 @@ Runtime activation requires lot 0. No Provider enables external loading.
 
 ## 5. Tests and qualification
 
-- [ ] 5.1 Contract tests: no capability; ineligible artifact; missing symbol; an unknown parameter kind; an index past the binding; a block over the limit; a mismatched architecture; release while captured.
-  Open: the CUDA Provider's Device tests have not been run for this change.
+- [x] 5.1 Contract tests: no capability; ineligible artifact; missing symbol; an unknown parameter kind; an index past the binding; a block over the limit; a mismatched architecture; release while captured.
   In this repository:
   - no capability: `a_provider_without_the_capability_prepares_nothing`;
   - ineligible artifact: `an_untrusted_bundle_is_refused`, `a_revoked_manifest_key_or_blob_is_refused`, `a_publisher_without_permission_is_refused`, `missing_and_stale_evidence_are_refused`;
@@ -72,13 +78,13 @@ Runtime activation requires lot 0. No Provider enables external loading.
   The tokens are the same, in the request revoked mid-generation too. Delivery takes 0.61 ms, preparation included; preparation alone 0.11 ms and the first launch 0.023 ms for `silu-mul` (0.15 and 0.023 ms for `rmsnorm`). The external kernel computes what the built-in one does, so the same speed is the expected result: the run shows that the delivery path costs nothing per token.
 
   Open: `rmsnorm` on the checkpoint. Its nodes bind a weight that the CUDA Provider refuses (`bound_inputs`, two inputs).
-- [ ] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's.
+- [x] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's. In the `quality` checks a merge requires, and in the CUDA Provider's CI.
 
 ## 6. Documentation
 
-- [ ] 6.1 `docs/architecture/kernel-artifact-sources.md`: preparation, the launch descriptor, the experiment's evidence.
+- [x] 6.1 `docs/architecture/kernel-artifact-sources.md`: preparation, the launch descriptor, the experiment's evidence.
 - [x] 6.2 The CUDA Provider README: precompiled kernel preparation, its limits (CUBIN only, declarative launches) and the execution permission it requires. See [CUDA Provider PR 93](https://github.com/astorise/Magnetar-provider-CUDA/pull/93).
-- [ ] 6.3 RFC acceptance criteria 4, 5 and 9 (section 13), checked against the recorded evidence.
+- [x] 6.3 RFC acceptance criteria 4, 5 and 9 (section 13), checked against the recorded evidence. Met for `silu-mul`; the RFC's follow-up of lot 1 cites the runs.
 
 ## 7. Inherited items
 

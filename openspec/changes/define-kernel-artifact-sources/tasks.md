@@ -47,7 +47,7 @@ Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1 and 2.3, 3.2 to 3.5 and 
   - the vocabulary (Kernel Exchange Bundle, Kernel Artifact Source, `kernel-package` role, `OperatorKernel` / `FusedKernel` / `CompiledGraph`);
   - the four identities and the delivery lifecycle;
   - trust versus execution permission.
-- [ ] 4.2 (open: the `SECURITY.md` part. `kernel_delivery` now uses the trust store; the control is not listed there yet. The link from `kernel-registry-dispatch.md` is done.) Link it from `docs/architecture/kernel-registry-dispatch.md` and from `SECURITY.md`'s implemented controls once implemented.
+- [x] 4.2 Link it from `docs/architecture/kernel-registry-dispatch.md` and from `SECURITY.md`'s implemented controls once implemented.
 - [x] 4.3 Record the answers to RFC questions 1, 3 and 4 (design D5) in the RFC's follow-up notes.
 
 ### Delivery gate (this slice)
