@@ -456,6 +456,47 @@ fn a_kernel_selected_at_dispatch_follows_the_plans_pins() {
     assert!(served.try_decode(&mut after).is_err());
 }
 
+/// A node's optional form is checked against the pins its request holds.
+#[test]
+fn a_nodes_form_is_checked_under_the_plans_pins() {
+    let mut served = served(config(), |fixture| {
+        let mut engine = new_kv_lifecycle_engine(fixture);
+        engine.step_replay.set_program_enabled(false);
+        engine.graph_cache = Some(ComponentGraphCache::default());
+        engine
+    });
+    let cache = served.engine.graph_cache.clone().expect("cached");
+    let mut graphs = first_native_component_graphs_for_prompt(&served.fixture, 2).expect("graphs");
+    for graph in [&mut graphs.prefill, &mut graphs.decode] {
+        for node in graph.nodes.values_mut() {
+            if node.operator.name() == "embedding" {
+                let scale = OperatorAttributeValue::Float(1.0);
+                node.attributes.insert("scale".into(), scale);
+            }
+        }
+    }
+    let graphs = Arc::new(cache.prepare(&served.runtime, graphs, 2));
+    cache.insert(2, graphs);
+    let mut before = served.start("before");
+
+    // An `embedding` that declares no `scale`.
+    let mut plain = crate::reference_cpu::reference_cpu_kernel_advertisements()
+        .into_iter()
+        .find(|advertisement| advertisement.id.operator.name() == "embedding")
+        .expect("Reference CPU implements embedding");
+    plain.id.name = "test.prepared/embedding".into();
+    plain.id.conformance_profile = None;
+    plain.id.features.clear();
+    let kernel = plain.id.clone();
+    let registry = served.runtime.kernel_registry_mut();
+    registry
+        .register_external_advertisement(plain)
+        .expect("registers");
+    registry.pin_kernel(&kernel).expect("pins");
+
+    served.decode(&mut before);
+}
+
 /// [`ScriptedProvider`] over a Provider execution that captures steps.
 struct CapturingScripted {
     scripted: ScriptedProvider,

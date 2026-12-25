@@ -1166,11 +1166,19 @@ impl KernelRegistry {
     /// external kernel awaiting a pin. Whatever reads advertisements to shape
     /// what runs (features, memory classes) reads these.
     pub fn selectable_entries(&self) -> impl Iterator<Item = &KernelRegistryEntry> {
+        self.selectable_entries_under(&self.pins)
+    }
+
+    /// [`Self::selectable_entries`] with the pins of `pins`.
+    pub fn selectable_entries_under<'a>(
+        &'a self,
+        pins: &'a KernelPinSet,
+    ) -> impl Iterator<Item = &'a KernelRegistryEntry> {
         self.entries
             .iter()
             .filter(|(key, entry)| {
                 entry.active
-                    && (!self.pin_only_kernels.contains(*key) || self.pins.kernels.contains(*key))
+                    && (!self.pin_only_kernels.contains(*key) || pins.kernels.contains(*key))
             })
             .map(|(_, entry)| entry)
     }

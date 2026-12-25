@@ -152,8 +152,20 @@ pub(in crate::first_native_runtime) fn provider_kernels_declare(
     operator: &str,
     feature: &str,
 ) -> bool {
+    let pins = runtime.kernel_registry().pins();
+    provider_kernels_declare_under(runtime, pins, provider, operator, feature)
+}
+
+/// [`provider_kernels_declare`] for a request holding `pins`.
+pub(in crate::first_native_runtime) fn provider_kernels_declare_under(
+    runtime: &Runtime,
+    pins: &KernelPinSet,
+    provider: &ProviderBinding,
+    operator: &str,
+    feature: &str,
+) -> bool {
     let mut found = false;
-    for entry in runtime.kernel_registry().selectable_entries() {
+    for entry in runtime.kernel_registry().selectable_entries_under(pins) {
         if &entry.advertisement.id.provider != provider
             || entry.advertisement.implemented_operator.name() != operator
         {
