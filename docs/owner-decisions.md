@@ -381,6 +381,33 @@ Reasons:
 Reopen when a profile shows activations bounding a phase, or a Device whose Kernels only take
 half-precision operands.
 
+## J. Packed GGUF weights on CUDA (2026-12-25)
+
+**J1 `f32` activations by default for packed weights on CUDA (2026-12-25).** Taken by the tech
+lead under the owner's delegation, 2026-12-25. **Not yet ratified by the owner**; it is
+reversible like the others and stays open until the owner ratifies it. Today the decode-step
+matmuls over packed weights round their activations to int8 by default. Run 51680853135
+(`openspec/changes/qualify-real-checkpoint-performance/design.md`, "Evidence: GGUF weights
+read packed"; one RTX 3060; Qwen2.5 0.5B `Q8_0`, 1.5B `Q4_K_M` and 1.5B `Q5_K_M`; 48 texts of
+512 tokens, 128 greedy tokens each) gives:
+- Texts with the same 128 greedy tokens: 48 of 48 with `f32` activations, against 30, 26 and 20
+  of 48 with int8.
+- Perplexity change against the dequantized weights: 0.0000 % with `f32` activations, against
+  +0.05 to +0.16 % with int8.
+- Time per token: 3.41 to 12.47 ms with `f32` activations, against 3.28 to 7.38 ms with int8.
+
+Decision: `f32` is the default for the formats that have an `f32`-activation Kernel, and int8
+stays an explicit option (`MAGNETAR_CUDA_INT8_ACTIVATIONS=1`).
+
+*Exception, once CUDA#131 is pinned:* `Q2_K`, `Q3_K`, IQ2, IQ3 and the expert arena have no
+`f32`-activation Kernel and keep int8 activations, the default included. They are not measured
+in run 51680853135, so this record does not qualify them. They need their own measurement,
+or a separate exception to A3 with its reason, before they change.
+
+*Why:* principle 2 (quality is a hard gate, not a trade). Int8 changes greedy output on 18 to
+28 texts of 48, so it is an option, not the default; the speed it buys is kept for those who
+set it.
+
 ## What this unblocks
 
 - Ready to implement in this repository: B1/B2 qualification harness, H1, the Track A

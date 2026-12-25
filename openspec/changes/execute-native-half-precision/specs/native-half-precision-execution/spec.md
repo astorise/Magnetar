@@ -2,7 +2,7 @@
 
 ### Requirement: B01 End to end native half precision
 
-Validated profiles SHALL store dense F16 and BF16 weight matrices in two bytes per value on the Device, without loss, and SHALL keep the KV history in the precision the profile declares (F32 or BF16). Activations, intermediates and accumulations SHALL be F32, and every point where a half-precision value becomes F32 SHALL be declared: inside the Kernel that reads it, or once when an operand has no Kernel for its form.
+Validated profiles SHALL store dense BF16 weight matrices, and dense F16 weight matrices under exact-only F16 storage (a weight whose every value is exactly representable in F16), in two bytes per value on the Device, without loss. A weight of fewer than 65,536 values stays F32 in both cases. Validated profiles SHALL keep the KV history in the precision the profile declares (F32 or BF16). Activations, intermediates and accumulations SHALL be F32, and every point where a half-precision value becomes F32 SHALL be declared: inside the Kernel that reads it, or once when an operand has no Kernel for its form.
 
 #### Scenario: B01 Qualified execution
 

@@ -14,14 +14,14 @@ What the change qualifies, by owner decision I8 ([`docs/owner-decisions.md`](../
 
 | | Stored as | Where it is `f32` |
 |---|---|---|
-| Dense weights | bfloat16 or F16 bits, when every value is exactly one | Converted inside the Kernel, value by value; for good when an operand without such a Kernel reads the weight |
+| Dense weights | bfloat16 or F16 bits, for a matrix of at least 65,536 values whose every value is exactly one | Converted inside the Kernel, value by value; for good when an operand without such a Kernel reads the weight |
 | KV history | `f32`, or `bf16` on request ([`quantize-kv-history`](../quantize-kv-history/proposal.md)) | Converted inside the attention Kernel |
 | Activations and intermediates | `f32` | Split into two `bf16` terms at the entry of a Tensor Core matmul |
 | Sums | `f32` | Always |
 
 Tensor Core matmuls read `bf16` weights. An F16 weight takes the CUDA-core Kernels: the matrices it was added for are an embedding table and an output head, and a prefill computes the head for its last row only.
 
-F16 storage is in the Providers' pull requests astorise/Magnetar-provider-CUDA#128 and astorise/Magnetar-provider-CPU#55, not pinned here yet. Until then an F16 matrix that is not also exactly bfloat16 stays `f32`.
+F16 storage is in astorise/Magnetar-provider-CUDA#128 and astorise/Magnetar-provider-CPU#55, pinned by astorise/Magnetar#594 (`providers/cuda` f4226e3f, `providers/cpu` d104e15a in `repositories.lock`). Both Providers store a matrix of at least 65,536 values as F16 bits only when every value is exactly representable in F16 (exact-only); a bfloat16-exact matrix is stored as bfloat16 bits first. Smaller weights, and any weight not exact in either encoding, stay `f32`.
 
 `ProductionLoadedModel::held_weights` gives, for each weight, the bytes the Memory Manager accounts beside those the Provider says it holds at the moment of the call (`ProviderExecutionApi::stored_weight_bytes`). A weight expanded for good after some tokens shows there. It is the Provider's own word, so task 2.2 checks it beside residency and copy traces, not instead of them. A Provider that does not implement the query is reported as silent, not as holding nothing.
 
@@ -44,7 +44,7 @@ The first increment keeps every activation, intermediate, KV row and accumulatio
 
 **Limits.**
 - MemoryManager admission still counts 4 bytes per weight value, so it overstates the Device memory compact weights use.
-- An F16 checkpoint, or a BF16 checkpoint whose weights are transformed before materialization so that they stop being bfloat16 values, keeps f32 weights.
+- A BF16 checkpoint whose weights are transformed before materialization so that they stop being bfloat16 values, or an F16 one whose weights stop being exact F16 values, keeps f32 weights for those values.
 - It covered weights only. The `bf16` KV history came with [`quantize-kv-history`](../quantize-kv-history/design.md), and the Tensor Core matmuls and attention over `bf16` weights with [`qualify-fusion-and-optimized-attention`](../qualify-fusion-and-optimized-attention/design.md) (runs 41904874231 and 41999569272). Activations stay `f32` (owner decision I8).
 
 ### Evidence for the initial profile
