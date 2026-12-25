@@ -28,18 +28,20 @@
 //! was named).
 
 use crate::test_support::register_real_qwen_component;
+use crate::tests_gguf_real_checkpoint_smoke::load_ingested;
 use magnetar_loader_huggingface::{
     HuggingFaceChatTemplateFormatter, HuggingFaceIngestor, HuggingFaceTokenizer,
     parse_tokenizer_config,
 };
+use magnetar_provider_cuda::kernels::COMPACT_WEIGHT_MIN_ELEMENTS;
 use magnetar_runtime::model::ModelTrustStore;
 use magnetar_runtime::production_model_ingestion::{
     ProductionModelArtifactIngestor, ProductionModelSource,
 };
 use magnetar_runtime::tokenizer::Tokenizer;
 use magnetar_runtime::{
-    ChatMessage, ModelArtifactSource, ModelGenerationDefaults, PromptInput,
-    production_model_fixture,
+    ChatMessage, GenerationParameters, ModelArtifactSource, ModelGenerationDefaults,
+    ProductionGenerationRequest, PromptInput, StopConditions, production_model_fixture,
 };
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -508,6 +510,127 @@ fn real_public_checkpoint_multi_token_decode_matches_between_cpu_and_cuda() {
         active_profile().repo,
         cpu_outcome.text
     );
+}
+
+/// Residency and copy trace of a bfloat16 checkpoint on CUDA
+/// (`execute-native-half-precision` 2.2): its large matrices are held in two
+/// bytes a value and never cross the bus as f32, at load or while generating.
+/// Skips as the CPU and CUDA comparison above does.
+#[test]
+#[ignore = "downloads/holds a ~1GB real checkpoint; manual/nightly hardware profile only"]
+fn real_public_checkpoint_keeps_its_half_precision_weights_on_cuda() {
+    let provider = Arc::new(magnetar_provider_cuda::CudaProvider::new());
+    if !provider.is_available() {
+        let require_cuda = std::env::var("MAGNETAR_REQUIRE_CUDA").ok();
+        if without_cuda(require_cuda.as_deref()) == WithoutCuda::Fail {
+            panic!("MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available");
+        }
+        return;
+    }
+    let executor = provider
+        .executor()
+        .expect("an available Provider has an executor");
+    let dir = require_checkpoint_dir();
+    let source = verified_checkpoint_source(&dir);
+    let mut ingested = HuggingFaceIngestor::new()
+        .ingest(&source)
+        .expect("real pinned checkpoint bundle ingests");
+    let tokenizer_config = parse_tokenizer_config(
+        &fs::read(dir.join("tokenizer_config.json")).expect("tokenizer_config.json readable"),
+    )
+    .expect("real tokenizer_config.json parses");
+    let tokenizer = HuggingFaceTokenizer::from_bytes(
+        &fs::read(dir.join("tokenizer.json")).expect("tokenizer.json readable"),
+        Some(&tokenizer_config),
+        active_profile().id,
+        Some(active_profile().vocab_size),
+    )
+    .expect("real tokenizer.json loads and matches the declared vocab_size");
+
+    let before_load = executor.host_transfers();
+    let mut model = load_ingested(&mut ingested, Arc::new(tokenizer), provider.clone(), 32);
+    let loaded = model.held_weights().expect("held weights after the load");
+    let after_load = executor.host_transfers();
+    let outcome = model
+        .generate(
+            ProductionGenerationRequest {
+                prompt: PromptInput::PlainText("The capital of France is".into()),
+                parameters: GenerationParameters::greedy(),
+                stop_conditions: StopConditions::default(),
+                max_new_tokens: Some(32),
+                max_generation_millis: None,
+            },
+            None,
+        )
+        .expect("CUDA generates on the real checkpoint");
+    let generated = model.held_weights().expect("held weights after the tokens");
+    let after_tokens = executor.host_transfers();
+
+    let tokens = outcome.result.output.generated_token_ids.len();
+    let load_bytes = after_load.upload_bytes - before_load.upload_bytes;
+    let step_bytes = after_tokens.upload_bytes - after_load.upload_bytes;
+    eprintln!(
+        "real {} half precision on CUDA: {loaded}; {load_bytes} bytes uploaded at load, \
+         {step_bytes} for {tokens} tokens; counts before the load {before_load:?}, after it \
+         {after_load:?}, after the tokens {after_tokens:?}",
+        active_profile().repo
+    );
+    // A stop token may end it before 32; the CPU and CUDA comparison above
+    // gets 16 from this prompt.
+    assert!(tokens >= 16, "{tokens} tokens generated");
+    assert_eq!(
+        loaded.not_reported(),
+        0,
+        "every weight is reported: {loaded}"
+    );
+
+    let compact_values = COMPACT_WEIGHT_MIN_ELEMENTS as u64;
+    let mut compact = 0;
+    for (name, weight) in loaded.iter() {
+        let shape = &ingested
+            .manifest
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .unwrap_or_else(|| panic!("weight '{name}' is a declared tensor"))
+            .shape;
+        if shape.len() != 2 || shape.iter().product::<u64>() < compact_values {
+            continue;
+        }
+        compact += 1;
+        // Two bytes a value, and the one f32 the Provider allocates in place
+        // of the f32 values (`CudaKernels::upload_weight`).
+        assert_eq!(
+            weight.held,
+            Some(weight.accounted / 2 + 4),
+            "'{name}' {shape:?}: a matrix of at least {compact_values} values of a bfloat16 \
+             checkpoint is stored as bfloat16 unless MAGNETAR_CUDA_COMPACT_WEIGHTS=0"
+        );
+    }
+    assert!(compact > 0, "the checkpoint has large matrices");
+    assert_eq!(generated, loaded, "generating expands no weight");
+
+    // Each weight crosses once, in the form it is held in. The placeholders
+    // above are zeroed on the Device and cross nothing.
+    let held = loaded.held_bytes().expect("every weight is reported");
+    let weight_bytes = held - 4 * compact;
+    let smallest_f32 = 4 * compact_values;
+    assert!(
+        (weight_bytes..weight_bytes + smallest_f32).contains(&load_bytes)
+            && load_bytes < loaded.accounted_bytes(),
+        "the load uploads the {weight_bytes} bytes the weights are held in, and less than one \
+         more f32 matrix of {compact_values} values, not their {} f32 bytes: {load_bytes}",
+        loaded.accounted_bytes()
+    );
+    // A step uploads its token id, positions and what greedy selection
+    // excludes. The smallest compact matrix takes 2 bytes a value.
+    let smallest_compact = 2 * compact_values;
+    assert!(
+        step_bytes < smallest_compact,
+        "generating uploads token ids and selection inputs, far below the {smallest_compact} \
+         bytes of the smallest compact matrix: {step_bytes}"
+    );
+    model.unload().expect("the real checkpoint unloads");
 }
 
 /// Every pinned profile has a distinct id, a full sha256 and a 40-hex

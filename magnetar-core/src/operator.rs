@@ -1126,7 +1126,10 @@ impl OperatorSpec {
                 actual: outputs.len(),
             });
         }
-        if self.id.name() == "attention" {
+        // The gate encodes the magnetar `attention` Operator's attribute
+        // semantics, so it matches the namespace as well as the name: a
+        // foreign Operator named `attention` keeps its own input contract.
+        if self.id.namespace() == OPERATOR_NAMESPACE && self.id.name() == "attention" {
             validate_attention_inputs(inputs.len(), attributes)?;
         }
         validate_shape_rule(&self.shape_rule, inputs, outputs, attributes)?;
@@ -1568,6 +1571,13 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
             1,
             ShapeRule::Any,
         ),
+        // Exactly Q, K and V over a paged KV cache: an input past them is
+        // already refused by arity, so no unnamed input can occur and the
+        // `attention` input gate does not apply (issue #595). The shared
+        // attribute schema still accepts `token_selection` and
+        // `latent_kv_width`, which name inputs this Operator cannot take;
+        // refusing them would reject currently accepted graphs, so the
+        // decision is recorded here rather than enforced.
         (
             "paged-attention",
             OperatorFamily::Attention,

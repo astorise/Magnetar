@@ -1046,6 +1046,74 @@ fn the_graph_passes_publish_the_fixture_graphs_unchanged() {
         (graphs.prefill_node_count, graphs.decode_node_count)
     );
     assert_eq!(cache.rejected_rewrites(), 0);
+    // The other pinned Components whose checked-in Wasm fixtures build graphs
+    // from this Qwen-shaped configuration (Gemma and OLMo need their own
+    // architecture configuration, so they are not covered here): their graphs
+    // must come out of the passes unchanged too.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+    {
+        let pinned: [(&[u8], &[u8]); 4] = [
+            (
+                include_bytes!("../../../../fixtures/components/deepseek-real.component.wasm"),
+                include_bytes!(
+                    "../../../../fixtures/components/deepseek-real.component.wasm.magnetar-component.yaml"
+                ),
+            ),
+            (
+                include_bytes!("../../../../fixtures/components/llama-real.component.wasm"),
+                include_bytes!(
+                    "../../../../fixtures/components/llama-real.component.wasm.magnetar-component.yaml"
+                ),
+            ),
+            (
+                include_bytes!("../../../../fixtures/components/mistral-real.component.wasm"),
+                include_bytes!(
+                    "../../../../fixtures/components/mistral-real.component.wasm.magnetar-component.yaml"
+                ),
+            ),
+            (
+                include_bytes!("../../../../fixtures/components/smollm2-graph.component.wasm"),
+                include_bytes!(
+                    "../../../../fixtures/components/smollm2-graph.component.wasm.magnetar-component.yaml"
+                ),
+            ),
+        ];
+        for (bytes, manifest) in pinned {
+            let digest = crate::ComponentDigest::sha256(bytes);
+            let trust = crate::ComponentTrustStore::default().trust_digest(&digest.value);
+            crate::first_native_runtime::component_graphs::register_inference_component_artifact(
+                bytes.to_vec(),
+                manifest.to_vec(),
+                &trust,
+            )
+            .expect("the pinned Component registers");
+            let mut config = crate::first_native_runtime::production::architecture_config_from_first_native_model_config(
+                &fixture.config,
+            );
+            config.hidden_activation = Some("silu".into());
+            let (built, _, _) = crate::first_native_runtime::component_graphs::build_first_native_graphs_from_named_component(
+                &digest,
+                &config,
+                &fixture.identity,
+                2,
+            )
+            .expect("the pinned Component builds its graphs");
+            let cache = ComponentGraphCache::default();
+            let disabled = cache.optimize(&runtime, FirstNativeComponentGraphs::clone(&built));
+            cache.set_graph_passes(true);
+            let enabled = cache.optimize(&runtime, FirstNativeComponentGraphs::clone(&built));
+            assert!(
+                disabled.prefill == enabled.prefill && disabled.decode == enabled.decode,
+                "the passes changed the graphs of {digest:?}"
+            );
+            assert_eq!(
+                (enabled.prefill_node_count, enabled.decode_node_count),
+                (built.prefill_node_count, built.decode_node_count),
+                "the passes removed nodes of {digest:?}"
+            );
+            assert_eq!(cache.rejected_rewrites(), 0);
+        }
+    }
 }
 
 /// C03 (3.1): greedy generation on the production-shaped Qwen fixture
@@ -1148,11 +1216,16 @@ fn the_graph_passes_remove_an_unread_branch_from_cached_graphs() {
         first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build");
     let branched = with_unread_branches(&graphs);
     let cache = ComponentGraphCache::default();
-    let kept = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&branched), 2);
     let original = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&graphs), 2);
     cache.set_graph_passes(true);
     let pruned = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&branched), 2);
     assert_eq!(cache.rejected_rewrites(), 0);
+    // With the passes on, the cached graphs are the original graphs, so they
+    // carry the original fingerprint. The branched content is fingerprinted
+    // directly: with `MAGNETAR_GRAPH_PASSES=1` every prepare prunes, so no
+    // prepared graph is a passes-off reference.
+    assert_eq!(pruned.fingerprint, original.fingerprint);
+    assert_ne!(pruned.fingerprint, graph_content_fingerprint(&branched));
     assert!(pruned.graphs.prefill == original.graphs.prefill);
     assert!(pruned.graphs.decode == original.graphs.decode);
     assert_eq!(
@@ -1165,9 +1238,66 @@ fn the_graph_passes_remove_an_unread_branch_from_cached_graphs() {
             original.graphs.decode_node_count
         )
     );
-    if std::env::var("MAGNETAR_GRAPH_PASSES").as_deref() != Ok("1") {
-        assert_ne!(pruned.fingerprint, kept.fingerprint);
+}
+
+/// Adds to `graph` a node that appends to the KV cache and that nothing
+/// reads: it copies a KV-appending node's operator and inputs, and writes a
+/// fresh KV edge whose only effect is the cache.
+fn with_unread_kv_append(graph: &ExecutionGraph) -> ExecutionGraph {
+    let mut graph = graph.clone();
+    let write = graph
+        .nodes
+        .values()
+        .find(|node| {
+            node.outputs
+                .iter()
+                .any(|edge| graph.edges[edge].kv_cache.is_some())
+        })
+        .expect("the graph appends to its KV cache")
+        .clone();
+    let (id, out) = (
+        ExecutionNodeId::new("kv.append"),
+        TensorEdgeId::new("kv.append.out"),
+    );
+    let mut edge = graph.edges[&write.outputs[0]].clone();
+    edge.id = out.clone();
+    edge.logical_tensor_id = "kv.append.out".into();
+    edge.producer = Some(id.clone());
+    edge.consumers.clear();
+    edge.aliasing = TensorAliasing::None;
+    let mut node = ExecutionNode::new(id.clone(), write.operator.clone());
+    node.attributes = write.attributes.clone();
+    for input in &write.inputs {
+        let source = graph.edges.get_mut(input).unwrap();
+        if !source.consumers.is_empty() {
+            source.consumers.insert(id.clone());
+        }
+        node = node.with_input(input.clone());
     }
+    graph.edges.insert(out.clone(), edge);
+    graph.nodes.insert(id, node.with_output(out));
+    graph
+}
+
+/// The Runtime roots a cached graph at `logits` alone. A KV
+/// append whose only effect is the cache must survive the passes.
+#[test]
+fn the_graph_passes_keep_a_kv_append_nobody_reads() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let graph = first_native_component_graphs_for_prompt(&fixture, 2)
+        .expect("component graphs build")
+        .decode;
+    let branched = with_unread_kv_append(&graph);
+    let cache = ComponentGraphCache::default();
+    let (published, removed) = cache.run_graph_passes(&branched);
+    assert_eq!(cache.rejected_rewrites(), 0);
+    assert_eq!(removed, 0);
+    assert!(published == branched);
+    assert!(
+        published
+            .nodes
+            .contains_key(&ExecutionNodeId::new("kv.append"))
+    );
 }
 
 /// C03 (3.1): a graph with no `logits` edge has outputs the Runtime cannot
