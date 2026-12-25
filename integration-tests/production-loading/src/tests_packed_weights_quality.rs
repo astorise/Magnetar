@@ -11,8 +11,9 @@
 //! logits and the loss over the tokens that follow each text. A3 of the same
 //! file judges two paths of one checkpoint, so its verdict is printed for each.
 //!
-//! Measured, not gated: the test fails when a path did not read the weights as
-//! it says, never on a verdict. The checkpoint has to fit the card dequantized.
+//! Measured, not gated: the test fails when a path did not read the weights or
+//! round the activations as it says, never on a verdict. The checkpoint has to
+//! fit the card dequantized.
 
 use crate::tests_gguf_real_checkpoint_smoke::{cuda_provider, load_ingested};
 use crate::tests_kv_precision_quality::{
@@ -56,8 +57,9 @@ const PATHS: [Path; 3] = [
 ];
 
 impl Path {
-    /// Sets the variables of this path alone, for the Provider created next.
+    /// Sets this path's variable alone, for the Provider created next.
     fn select(&self) {
+        let (asked, value) = self.asked;
         for variable in [PACKED_WEIGHTS_ENV, INT8_ACTIVATIONS_ENV] {
             // SAFETY: the test runs alone in its process
             // (`--test-threads=1`, one test selected) and holds no model or
@@ -198,5 +200,16 @@ fn measure(
         &rows,
     );
     eprintln!("{table}");
+    // The weights' form says nothing of the activations. Rounding them to int8
+    // moves the logits; in `f32` they stay within float rounding of the
+    // reference (0.05 against 1e-5 on average, run 51680853135). A path that
+    // ignored its variable would give the other one's logits.
+    let [exact, rounded] = [1, 2].map(|path: usize| rows[path].logits.mean_abs());
+    assert!(
+        exact * 10.0 < rounded,
+        "{}: {exact:e} from the reference, {}: {rounded:e}",
+        PATHS[1].name,
+        PATHS[2].name
+    );
     (table, comparisons)
 }

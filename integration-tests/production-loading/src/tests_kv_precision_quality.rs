@@ -170,7 +170,7 @@ pub(crate) struct Quality {
     ttft_ms: Vec<f64>,
     tpot_ms: Vec<f64>,
     same_first: usize,
-    logits: LogitDifferences,
+    pub(crate) logits: LogitDifferences,
     measurement: QualityMeasurement,
 }
 

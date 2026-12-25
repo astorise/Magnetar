@@ -3547,3 +3547,112 @@ fn qwen35_gated_attention_block_matches_pinned_reference() {
         );
     }
 }
+
+/// Generation prepares a Component's graphs ([`CachedGraphs::prepared_plans`])
+/// before it runs any step: a matmul with half-precision operands is refused
+/// there when the Provider's Kernels advertise Float32 only. The graph is
+/// built here because a Component's graph-builder has no dtype to ask for.
+#[test]
+fn preparing_a_half_precision_matmul_is_refused_before_any_execution() {
+    let a = TensorEdgeId::new("input.a");
+    let b = TensorEdgeId::new("input.b");
+    let output = TensorEdgeId::new("logits");
+    let matmul = |phase, dtype| {
+        let operand = |shape: &[u64]| {
+            let mut descriptor = f32_tensor_descriptor_from_shape(shape);
+            descriptor.dtype = DTypeDescriptor::portable(dtype);
+            descriptor
+        };
+        let graph = ExecutionGraph::new(ExecutionGraphId::new("half-matmul"), phase)
+            .with_edge(TensorEdge::new(a.clone(), operand(&[2, 3])))
+            .with_edge(TensorEdge::new(b.clone(), operand(&[3, 2])))
+            .with_edge(TensorEdge::new(
+                output.clone(),
+                f32_tensor_descriptor_from_shape(&[2, 2]),
+            ))
+            .with_node(
+                ExecutionNode::new(
+                    ExecutionNodeId::new("matmul"),
+                    OperatorId::magnetar("matmul", 1, OperatorFamily::LinearAlgebra),
+                )
+                .with_input(a.clone())
+                .with_input(b.clone())
+                .with_output(output.clone()),
+            );
+        graph.validate(&initial_operator_catalog()).unwrap();
+        validate_first_scope_graph(&graph).unwrap();
+        graph
+    };
+
+    let fixture = e2e_fixture().unwrap();
+    let executor = Arc::new(ReplayingExecutor::new());
+    let provider = Arc::new(ReplayingProvider {
+        inner: ReferenceCpuProvider::new(),
+        executor: executor.clone(),
+    });
+    assert!(
+        provider
+            .kernel_advertisements()
+            .iter()
+            .filter(|kernel| kernel.implemented_operator.name() == "matmul")
+            .flat_map(|kernel| kernel.supported_dtypes.values())
+            .all(|dtypes| dtypes.iter().eq([&ComputeDType::Float32]))
+    );
+    let mut runtime =
+        build_runtime_with_model_execution_engine_and_provider(&fixture, provider).unwrap();
+    let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let binding = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    let prepare = |runtime: &Runtime, dtype| {
+        CachedGraphs::new(FirstNativeComponentGraphs {
+            prefill: matmul(ExecutionGraphPhase::Prefill, dtype),
+            prefill_node_count: 1,
+            decode: matmul(ExecutionGraphPhase::Decode, dtype),
+            decode_node_count: 1,
+        })
+        .prepared_plans(runtime, &instance, 2, &binding)
+    };
+    executor.state.lock().unwrap().recording = Some(RecordingCapture::default());
+    let invocations = || {
+        let state = executor.state.lock().unwrap();
+        state.recording.as_ref().unwrap().invocations.len()
+    };
+    let allocations = runtime.memory().allocations().count();
+    let tensors = executor.inner.stored_tensor_count();
+
+    let refusal = crate::KernelRegistryError::CandidateIncompatible {
+        reason: crate::KernelCandidateRejection::DTypeUnsupported,
+    }
+    .to_string();
+    for dtype in [ComputeDType::Float16, ComputeDType::BrainFloat16] {
+        let error = prepare(&runtime, dtype).err().expect("refused");
+        let E2eConformanceError::KernelCoverageMissing { reason } = &error else {
+            panic!("{dtype:?}: {error:?}");
+        };
+        assert!(reason.contains("node matmul"), "{reason}");
+        assert!(reason.ends_with(&refusal), "{reason}");
+    }
+    assert_eq!(invocations(), 0);
+    assert_eq!(runtime.memory().allocations().count(), allocations);
+    assert_eq!(executor.inner.stored_tensor_count(), tensors);
+
+    let mut plans = prepare(&runtime, ComputeDType::Float32).unwrap();
+    let graph = matmul(ExecutionGraphPhase::Prefill, ComputeDType::Float32);
+    let (_, outputs, _, _) = execute_first_native_graph(
+        &mut runtime,
+        &fixture,
+        &instance,
+        &KvCacheId::new("half-matmul").unwrap(),
+        &graph,
+        &mut plans.prefill,
+        BTreeMap::from([
+            (a.clone(), HostTensor::new([2, 3], vec![1.0; 6]).unwrap()),
+            (b.clone(), HostTensor::new([3, 2], vec![2.0; 6]).unwrap()),
+        ]),
+        None,
+        Some(0),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(outputs[&output].data, [6.0; 4]);
+    assert_eq!(invocations(), 1);
+}

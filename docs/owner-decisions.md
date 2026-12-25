@@ -361,6 +361,26 @@ profile for drawn steps, which is not tested; task 2.2 stays unticked until a te
 on the head, or until this decision is ratified as putting drawn steps out of scope of B10.
 Taken by the tech lead under the owner's delegation, 2026-12-24.
 
+**I8 Half precision covers weights and the KV history, not activations (2026-12-24).** Taken
+by the engineering assistant under the delegation at the top of this file; the owner has not
+ratified it separately, and it is reversible like the others. The profile of
+`execute-native-half-precision` stores dense half-precision weights in two bytes and lets the
+KV history be `bf16`; activations, intermediates and sums stay `f32`, declared as such.
+Reasons:
+- Speed: feeding the Tensor Core matmuls `bf16` activations was measured twice on one RTX
+  3060 (Qwen2.5-0.5B). It gained nothing at first (run 41918957621: 106.2 against 106.5 ms to
+  the first token at 512 prompt tokens, 1020 against 1038 ms at 4,096), then 5 % and 8 % once
+  the Kernels were pipelined (run 42054671809: 56.0 against 59.0 ms, 425.3 against 464.5 ms).
+  A3 asks for 10 %. A decode step reads one row of activations against whole weights, so it
+  has less still to gain.
+- Quality: a `bf16` activation keeps about 8 significant bits. Principle 2 asks a default not
+  to change greedy output; those runs gave the same tokens, on one model and three prompts,
+  which does not qualify one.
+- Memory: activations live for a step, so weights and KV decide what fits (principle 1).
+
+Reopen when a profile shows activations bounding a phase, or a Device whose Kernels only take
+half-precision operands.
+
 **I9 Packed weights are multiplied with `f32` activations by default on CUDA (2026-12-25).**
 Taken by the owner. The decode-step matmuls over packed weights rounded their activations to
 int8 by default; now they do so only on request (`MAGNETAR_CUDA_INT8_ACTIVATIONS=1`).
@@ -371,9 +391,9 @@ none. Cost, on the same run and one RTX 3060: the time per token goes from 3.28 
 the Device do not change. Int8 stays within A3's limit for an option (perplexity +0.16 % at
 most).
 The new default was then run on more checkpoints (run 51728366714, 64 tokens). It gives the
-tokens of the dequantized weights on Qwen2.5-0.5B in `Q8_0`, GPTQ and AWQ. On Mistral-7B the time per token goes from 25.9 to 28.1 ms in `Q8_0`, from 17.2 to
-24.3 ms in `Q4_K_M` and from 18.2 to 34.8 ms in `IQ4_XS` (int8 figure of the scheduled run
-51557147530 for the last). `IQ4` had no `f32` Kernel when the decision was taken, so its cost
+tokens of the dequantized weights on Qwen2.5-0.5B in `Q8_0`, GPTQ and AWQ. On Mistral-7B the
+time per token goes from 25.9 to 28.1 ms in `Q8_0`, from 17.2 to 24.3 ms in `Q4_K_M` and from
+18.2 to 34.8 ms in `IQ4_XS` (int8 figure of the scheduled run 51557147530 for the last). `IQ4` had no `f32` Kernel when the decision was taken, so its cost
 was not among the figures above.
 Three cases keep int8 activations by default, because the Provider has no other Kernel that
 reads them packed: `Q2_K` and `Q3_K`, the IQ2 and IQ3 formats, and the expert arena, whatever
