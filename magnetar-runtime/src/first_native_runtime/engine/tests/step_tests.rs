@@ -1089,6 +1089,198 @@ fn greedy_tokens_are_the_same_with_the_graph_passes_on_and_off() {
     assert_eq!(on.graph_cache.rejected_rewrites(), 0);
 }
 
+/// `graph` with a branch nothing reads: two `silu`s over the LM head's
+/// input, under the names `dead.0` and `dead.1`.
+fn with_unread_branch(graph: &ExecutionGraph) -> ExecutionGraph {
+    let mut graph = graph.clone();
+    let producer = |edge: &TensorEdgeId| {
+        graph
+            .nodes
+            .values()
+            .find(|node| node.outputs.contains(edge))
+            .expect("the edge is produced")
+    };
+    let mut read = producer(&TensorEdgeId::new("logits")).inputs[0].clone();
+    for name in ["dead.0", "dead.1"] {
+        let (id, out) = (ExecutionNodeId::new(name), TensorEdgeId::new(name));
+        let mut edge = graph.edges[&read].clone();
+        edge.id = out.clone();
+        edge.logical_tensor_id = name.into();
+        edge.producer = Some(id.clone());
+        edge.consumers.clear();
+        let source = graph.edges.get_mut(&read).unwrap();
+        if !source.consumers.is_empty() {
+            source.consumers.insert(id.clone());
+        }
+        let node = ExecutionNode::new(
+            id.clone(),
+            OperatorId::magnetar("silu", 1, OperatorFamily::Activation),
+        )
+        .with_input(read)
+        .with_output(out.clone());
+        graph.edges.insert(out.clone(), edge);
+        graph.nodes.insert(id, node);
+        read = out;
+    }
+    graph
+}
+
+fn with_unread_branches(graphs: &FirstNativeComponentGraphs) -> FirstNativeComponentGraphs {
+    FirstNativeComponentGraphs {
+        prefill: with_unread_branch(&graphs.prefill),
+        prefill_node_count: graphs.prefill_node_count + 2,
+        decode: with_unread_branch(&graphs.decode),
+        decode_node_count: graphs.decode_node_count + 2,
+    }
+}
+
+/// C03 (3.1): the Runtime names what it reads, so an unread branch is
+/// removed from cached graphs. The plan key tells the two graphs apart.
+#[test]
+fn the_graph_passes_remove_an_unread_branch_from_cached_graphs() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let runtime = build_runtime_with_model_execution_engine(&fixture);
+    let graphs =
+        first_native_component_graphs_for_prompt(&fixture, 2).expect("component graphs build");
+    let branched = with_unread_branches(&graphs);
+    let cache = ComponentGraphCache::default();
+    let kept = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&branched), 2);
+    let original = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&graphs), 2);
+    cache.set_graph_passes(true);
+    let pruned = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&branched), 2);
+    assert_eq!(cache.rejected_rewrites(), 0);
+    assert!(pruned.graphs.prefill == original.graphs.prefill);
+    assert!(pruned.graphs.decode == original.graphs.decode);
+    assert_eq!(
+        (
+            pruned.graphs.prefill_node_count,
+            pruned.graphs.decode_node_count
+        ),
+        (
+            original.graphs.prefill_node_count,
+            original.graphs.decode_node_count
+        )
+    );
+    if std::env::var("MAGNETAR_GRAPH_PASSES").as_deref() != Ok("1") {
+        assert_ne!(pruned.fingerprint, kept.fingerprint);
+    }
+}
+
+/// C03 (3.1): a graph with no `logits` edge has outputs the Runtime cannot
+/// name, so every edge nobody reads stays a root and nothing is removed.
+#[test]
+fn a_graph_whose_outputs_cannot_be_named_keeps_every_unread_edge() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut graph = with_unread_branch(
+        &first_native_component_graphs_for_prompt(&fixture, 2)
+            .expect("component graphs build")
+            .decode,
+    );
+    let logits = TensorEdgeId::new("logits");
+    let renamed = TensorEdgeId::new("edge.other");
+    let mut edge = graph.edges.remove(&logits).unwrap();
+    edge.id = renamed.clone();
+    graph.edges.insert(renamed.clone(), edge);
+    for node in graph.nodes.values_mut() {
+        for output in node.outputs.iter_mut().filter(|output| **output == logits) {
+            *output = renamed.clone();
+        }
+    }
+    let cache = ComponentGraphCache::default();
+    let (published, removed) = cache.run_graph_passes(&graph);
+    assert!(published == graph && removed == 0);
+    assert_eq!(cache.rejected_rewrites(), 0);
+}
+
+/// C03 (3.1): an extend graph keeps every row of its logits.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn the_graph_passes_remove_an_unread_branch_from_an_extend_graph() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let runtime = build_runtime_with_model_execution_engine(&fixture);
+    let graph =
+        crate::first_native_runtime::component_graphs::build_first_native_extend_graph_for_config(
+            &fixture.config,
+            &fixture.identity,
+            2,
+            3,
+        )
+        .expect("a real three-row extend graph builds");
+    let cache = ComponentGraphCache::default();
+    cache.set_graph_passes(true);
+    let pruned = cache.prepare_extend(&runtime, with_unread_branch(&graph));
+    assert!(pruned.graph == graph);
+    assert_eq!(
+        pruned.graph.edges[&TensorEdgeId::new("logits")]
+            .descriptor
+            .shape
+            .dimensions[0],
+        3
+    );
+    assert_eq!(cache.rejected_rewrites(), 0);
+}
+
+/// C03 (3.1): generation from pruned cached graphs, KV writes included,
+/// gives the tokens of the graphs the Component built.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn generation_from_pruned_graphs_gives_the_same_tokens() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let load = || {
+        let mut model = ProductionLoadedModel::load(
+            fixture.clone(),
+            &payload_source,
+            ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+            Arc::new(ReferenceCpuProvider::new()),
+        )
+        .expect("production loading succeeds");
+        model.set_prefill_buckets(Vec::new());
+        model
+    };
+    let request = || ProductionGenerationRequest {
+        prompt: PromptInput::PlainText("hi there".into()),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(6),
+        max_generation_millis: None,
+    };
+    let mut reference = load();
+    let expected = reference
+        .generate(request(), None)
+        .unwrap()
+        .result
+        .output
+        .generated_token_ids;
+    let [length] = reference.graph_cache.prompt_lengths()[..] else {
+        panic!("one prompt length is cached");
+    };
+
+    let mut pruned = load();
+    pruned.graph_cache.set_graph_passes(true);
+    let graphs =
+        first_native_component_graphs_for_prompt(&fixture, length).expect("component graphs build");
+    let runtime = build_runtime_with_model_execution_engine(&fixture);
+    let cached = Arc::new(pruned.graph_cache.prepare(
+        &runtime,
+        with_unread_branches(&graphs),
+        length,
+    ));
+    for graph in [&cached.graphs.prefill, &cached.graphs.decode] {
+        assert!(!graph.nodes.contains_key(&ExecutionNodeId::new("dead.0")));
+    }
+    pruned.graph_cache.insert(length, Arc::clone(&cached));
+    let tokens = pruned
+        .generate(request(), None)
+        .unwrap()
+        .result
+        .output
+        .generated_token_ids;
+    assert!(!expected.is_empty());
+    assert_eq!(tokens, expected);
+    assert!(cached.preparations() > 0, "the pruned graphs were run");
+    assert_eq!(pruned.graph_cache.rejected_rewrites(), 0);
+}
+
 /// C02 (2.2): a cached binding to a revoked Kernel is not reused. The
 /// registry keeps the revoked Kernel's generation active, so only the
 /// trust check (not the binding's generation check) tells the plan apart.

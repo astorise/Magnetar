@@ -16,7 +16,9 @@
 //! - every graph output and every caller-named root survives with the same
 //!   descriptor, produced either by a node or as a folded constant;
 //! - every surviving edge keeps its descriptor, and every constant value
-//!   matches the shape of its edge.
+//!   matches the shape of its edge;
+//! - no node's declared output dtype, layout or shape disagrees with its
+//!   inputs ([`check_propagation`]) where the original graph agreed.
 //!
 //! Only a candidate that passes all of these is returned, so no partial or
 //! unvalidated optimized graph is ever published. A fusion pass that keeps
@@ -26,6 +28,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+
+mod propagation;
+
+pub use propagation::{Propagation, check_propagation};
 
 use crate::OperatorCatalog;
 use crate::execution_graph::{
@@ -81,6 +87,8 @@ pub struct OptimizedGraph {
     pub folded_nodes: usize,
     /// Nodes that no root, side effect or live node needed.
     pub removed_nodes: usize,
+    /// Nodes of `graph` whose Operator has no propagation rule.
+    pub unchecked_nodes: usize,
 }
 
 /// Why a candidate graph was not published.
@@ -106,6 +114,11 @@ pub enum GraphPassRejection {
     DescriptorChanged { edge: TensorEdgeId },
     /// A constant is not on a produced-free edge of its declared shape.
     ConstantInvalid { edge: TensorEdgeId },
+    /// A node's declared outputs no longer agree with its inputs.
+    PropagationMismatch {
+        node: ExecutionNodeId,
+        reason: String,
+    },
 }
 
 impl fmt::Display for GraphPassRejection {
@@ -128,6 +141,9 @@ impl fmt::Display for GraphPassRejection {
             }
             Self::ConstantInvalid { edge } => {
                 write!(f, "constant for '{edge}' does not match its edge")
+            }
+            Self::PropagationMismatch { node, reason } => {
+                write!(f, "candidate node '{node}' does not propagate: {reason}")
             }
         }
     }
@@ -428,7 +444,50 @@ pub fn validate_candidate(
             });
         }
     }
+
+    for (node_id, node) in &candidate.nodes {
+        if let Propagation::Disagrees(reason) = check_propagation(candidate, node)
+            && !disagreed_already(original, candidate, node)
+        {
+            return Err(GraphPassRejection::PropagationMismatch {
+                node: node_id.clone(),
+                reason,
+            });
+        }
+    }
     Ok(())
+}
+
+/// Whether what `node` computes already disagreed in `original`: in the
+/// producer of one of its outputs, or in a producer of an intermediate that
+/// the candidate folded into `node`. Only a disagreement a pass introduces
+/// refuses the candidate.
+fn disagreed_already(
+    original: &ExecutionGraph,
+    candidate: &ExecutionGraph,
+    node: &ExecutionNode,
+) -> bool {
+    let producers = producers_by_edge(original);
+    let mut pending: Vec<&TensorEdgeId> = node.outputs.iter().collect();
+    while let Some(edge) = pending.pop() {
+        let Some(producer) = producers.get(edge) else {
+            continue;
+        };
+        let source = &original.nodes[*producer];
+        if matches!(
+            check_propagation(original, source),
+            Propagation::Disagrees(_)
+        ) {
+            return true;
+        }
+        pending.extend(
+            source
+                .inputs
+                .iter()
+                .filter(|input| !candidate.edges.contains_key(*input)),
+        );
+    }
+    false
 }
 
 /// The edges no node reads and some node produces: the outputs of a graph.
@@ -459,7 +518,13 @@ pub fn optimize_graph(
     values.retain(|edge, _| pruned.edges.contains_key(edge));
     sync_topology(&mut pruned);
     validate_candidate(graph, &pruned, &values, roots, catalog)?;
+    let unchecked_nodes = pruned
+        .nodes
+        .values()
+        .filter(|node| check_propagation(&pruned, node) == Propagation::Unchecked)
+        .count();
     Ok(OptimizedGraph {
+        unchecked_nodes,
         graph: pruned,
         constants: values,
         folded_nodes,

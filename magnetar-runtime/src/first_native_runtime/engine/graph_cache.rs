@@ -78,6 +78,32 @@ pub(crate) fn publish_or_keep(
     }
 }
 
+/// What the Runtime reads from a cached graph (prefill, decode, history
+/// decode or extend): the `logits` edge, which `finish-graph` renames the
+/// Component's output to, and each recurrent state's output. KV writes are
+/// side effects and survive without being named. A graph where no node
+/// produces `logits`, or whose recurrent bindings are invalid, has outputs
+/// that cannot be named: every edge no node reads is kept.
+fn runtime_roots(graph: &ExecutionGraph) -> std::collections::BTreeSet<TensorEdgeId> {
+    let produced = || graph.nodes.values().flat_map(|node| &node.outputs);
+    let logits = TensorEdgeId::new("logits");
+    if produced().any(|edge| *edge == logits)
+        && let Ok(recurrent) = graph.recurrent_state_bindings()
+    {
+        return recurrent
+            .into_iter()
+            .map(|binding| binding.output_edge)
+            .chain([logits])
+            .collect();
+    }
+    let read: std::collections::BTreeSet<&TensorEdgeId> =
+        graph.nodes.values().flat_map(|node| &node.inputs).collect();
+    produced()
+        .filter(|edge| !read.contains(edge))
+        .cloned()
+        .collect()
+}
+
 /// A graph-cache key. Extend lengths are a separate key family rather than
 /// being packed into the prompt length, so a verify graph is never mistaken
 /// for a prefill/decode pair of the same length.
@@ -947,22 +973,11 @@ impl ComponentGraphCache {
     }
 
     /// Runs constant folding and dead computation removal on `graph`
-    /// (`graph_passes::optimize_graph`). The graph declares no outputs, so
-    /// the roots are every edge no node reads: a node whose output nobody
-    /// reads is kept, so this rule removes nothing from a Component graph
-    /// unless the graph declares its outputs. A rejected result keeps
-    /// `graph` whole: nothing partial is published. Returns the graph and
-    /// how many nodes it removed or folded.
+    /// (`graph_passes::optimize_graph`), rooted at [`runtime_roots`]. A
+    /// rejected result keeps `graph` whole: nothing partial is published.
+    /// Returns the graph and how many nodes it removed or folded.
     pub(crate) fn run_graph_passes(&self, graph: &ExecutionGraph) -> (ExecutionGraph, usize) {
-        let read: std::collections::BTreeSet<&TensorEdgeId> =
-            graph.nodes.values().flat_map(|node| &node.inputs).collect();
-        let roots: std::collections::BTreeSet<TensorEdgeId> = graph
-            .nodes
-            .values()
-            .flat_map(|node| &node.outputs)
-            .filter(|edge| !read.contains(edge))
-            .cloned()
-            .collect();
+        let roots = runtime_roots(graph);
         let no_evaluator = |_: &ExecutionNode, _: &[&crate::graph_passes::ConstantValue]| None;
         let evaluate: &crate::graph_passes::ConstantEvaluator<'_> = &no_evaluator;
         match crate::graph_passes::optimize_graph(

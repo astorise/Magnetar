@@ -35,6 +35,9 @@ fn node(id: &str, operator: &str, inputs: &[&str], outputs: &[&str]) -> Executio
     if operator == KV_WRITE_OPERATOR {
         node = node.with_attribute("row_offset", OperatorAttributeValue::Integer(0));
     }
+    if operator == "position-range" {
+        node = node.with_attribute("position_offset", OperatorAttributeValue::Integer(0));
+    }
     for input in inputs {
         node = node.with_input(TensorEdgeId::new(*input));
     }
@@ -464,4 +467,113 @@ fn a_fusion_pass_passes_the_gate_and_keeps_the_kv_write() {
     let published = publish_rewrite(&source, fused, &initial_operator_catalog())
         .expect("fused candidate passes the gate");
     assert!(published.nodes.contains_key(&ExecutionNodeId::new("write")));
+}
+
+/// `out = matmul(x, w)`, then `silu(out)`, with spare weights of other types.
+fn matmul_graph() -> ExecutionGraph {
+    let mut half = edge("half", &[3, 4]);
+    half.descriptor.dtype = DTypeDescriptor::portable(ComputeDType::Float16);
+    graph(
+        vec![
+            node("product", "matmul", &["x", "w"], &["hidden"]),
+            node("out", "silu", &["hidden"], &["out"]),
+        ],
+        vec![
+            edge("x", &[2, 3]),
+            edge("w", &[3, 4]),
+            edge("wide", &[3, 5]),
+            half,
+            edge("hidden", &[2, 4]),
+            edge("out", &[2, 4]),
+        ],
+    )
+}
+
+fn rewired(node: &str, index: usize, input: &str) -> ExecutionGraph {
+    let mut graph = matmul_graph();
+    graph
+        .nodes
+        .get_mut(&ExecutionNodeId::new(node))
+        .unwrap()
+        .inputs[index] = TensorEdgeId::new(input);
+    graph
+}
+
+fn mismatch(result: Result<(), GraphPassRejection>) -> String {
+    match result {
+        Err(GraphPassRejection::PropagationMismatch { node, reason }) => {
+            format!("{node}: {reason}")
+        }
+        other => panic!("expected a propagation mismatch, got {other:?}"),
+    }
+}
+
+/// The catalog accepts both rewirings (matmul only checks the inner
+/// dimensions, and each dtype alone): only propagation refuses them.
+#[test]
+fn the_gate_rejects_a_candidate_whose_output_shape_or_dtype_no_longer_follows() {
+    let original = matmul_graph();
+    let wide = rewired("product", 1, "wide");
+    wide.validate(&initial_operator_catalog()).unwrap();
+    assert!(
+        mismatch(validate_gate(&original, &wide, &["out"])).starts_with("product: output shape")
+    );
+
+    let mut half = rewired("out", 0, "half");
+    half.edges
+        .get_mut(&TensorEdgeId::new("half"))
+        .unwrap()
+        .descriptor
+        .shape = ShapeDescriptor::new([2, 4]);
+    let mut original = matmul_graph();
+    original.edges = half.edges.clone();
+    half.validate(&initial_operator_catalog()).unwrap();
+    assert!(mismatch(validate_gate(&original, &half, &["out"])).starts_with("out: output dtype"));
+}
+
+/// A graph that already disagreed is not refused for it, fused or not.
+#[test]
+fn the_gate_keeps_a_disagreement_the_original_graph_already_had() {
+    let wrong = rewired("product", 1, "wide");
+    validate_gate(&wrong, &wrong, &["out"]).unwrap();
+
+    // The disagreeing node is folded into its consumer.
+    let mut fused = wrong.clone();
+    fused.nodes.remove(&ExecutionNodeId::new("product"));
+    fused.edges.remove(&TensorEdgeId::new("hidden"));
+    let out = fused.nodes.get_mut(&ExecutionNodeId::new("out")).unwrap();
+    out.operator = OperatorId::magnetar("silu-mul", 1, OperatorFamily::Activation);
+    out.inputs = vec![TensorEdgeId::new("x"), TensorEdgeId::new("x")];
+    validate_gate(&wrong, &fused, &["out"]).unwrap();
+    assert!(
+        mismatch(validate_gate(&matmul_graph(), &fused, &["out"])).starts_with("out: output shape")
+    );
+}
+
+#[test]
+fn an_operator_without_a_propagation_rule_is_counted_as_unchecked() {
+    let graph = graph(
+        vec![
+            node("positions", "position-range", &["ids"], &["positions"]),
+            node("out", "silu", &["positions"], &["out"]),
+        ],
+        vec![
+            edge("ids", &[2]),
+            edge("positions", &[2]),
+            edge("out", &[2]),
+        ],
+    );
+    assert_eq!(
+        check_propagation(&graph, &graph.nodes[&ExecutionNodeId::new("positions")]),
+        Propagation::Unchecked
+    );
+    let optimized = optimize_graph(
+        &graph,
+        &BTreeMap::new(),
+        &roots(&["out"]),
+        &elementwise,
+        &initial_operator_catalog(),
+    )
+    .unwrap();
+    assert_eq!(optimized.unchecked_nodes, 1);
 }
