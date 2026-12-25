@@ -16,11 +16,13 @@
 
 use crate::tests_gguf_real_checkpoint_smoke::{cuda_provider, load_ingested};
 use crate::tests_kv_precision_quality::{
-    Quality, commit_label, corpus, corpus_prompts, parse_cases, quality_report, run,
+    Case, Quality, commit_label, corpus, corpus_prompts, parse_cases, quality_report, run,
 };
 use crate::tests_turboquant_kv_gains::env_or;
 use magnetar_inference_qualification::campaign::{CheckpointIdentity, EvidenceClass};
-use magnetar_inference_qualification::quality::COMPARED_NEW_TOKENS as NEW_TOKENS;
+use magnetar_inference_qualification::quality::{
+    COMPARED_NEW_TOKENS as NEW_TOKENS, QualityComparison,
+};
 use magnetar_loader_gguf::GgufIngestor;
 use magnetar_provider_cuda::kernels::{INT8_ACTIVATIONS_ENV, PACKED_WEIGHTS_ENV};
 use magnetar_runtime::production_model_ingestion::{
@@ -85,13 +87,33 @@ fn packed_weights_quality_on_cuda() {
     );
     let label = env_or("MAGNETAR_KV_GAINS_LABEL", "checkpoint");
     let cases = parse_cases(&env_or("MAGNETAR_KV_QUALITY_CASES", "512x48"));
-    let [case] = cases[..] else {
-        panic!("one case, as in 512x48: {cases:?}");
-    };
     let source = ProductionModelSource::authorized_local_bundle(
         ModelArtifactSource::LocalPath(dir.clone()),
         dir,
     );
+    let commit = commit_label(std::env::var("GITHUB_SHA").ok().as_deref());
+    let mut report = String::new();
+    let mut comparisons = Vec::new();
+    for case in cases {
+        let (table, compared) = measure(&source, &label, &commit, case);
+        report.push_str(&table);
+        comparisons.extend(compared);
+        // The cases so far: a run stopped by its time limit keeps them.
+        if let Some(path) = std::env::var_os("MAGNETAR_KV_GAINS_REPORT").map(PathBuf::from) {
+            std::fs::write(&path, &report).expect("the report is writable");
+            let evidence = serde_json::to_vec_pretty(&comparisons).expect("the evidence is JSON");
+            std::fs::write(path.with_extension("json"), evidence).expect("the evidence is written");
+        }
+    }
+}
+
+/// `case`'s table and the comparisons behind it, every path loaded in turn.
+fn measure(
+    source: &ProductionModelSource,
+    label: &str,
+    commit: &str,
+    case: Case,
+) -> (String, Vec<QualityComparison>) {
     let dataset = corpus();
     let mut prompts = Vec::new();
     // The reference's logits stay in memory: 3.7 GB of them for 48 texts and
@@ -102,7 +124,7 @@ fn packed_weights_quality_on_cuda() {
         path.select();
         let (provider, _) = cuda_provider().expect("it was available");
         let mut ingested = GgufIngestor::new()
-            .ingest(&source)
+            .ingest(source)
             .expect("the checkpoint ingests");
         let vocab_size = ingested
             .manifest
@@ -112,7 +134,7 @@ fn packed_weights_quality_on_cuda() {
             .vocab_size;
         let tokenizer = Arc::new(
             magnetar_loader_gguf::load_gguf_tokenizer(
-                &source,
+                source,
                 format!("{label}-tokenizer"),
                 Some(vocab_size),
             )
@@ -122,7 +144,7 @@ fn packed_weights_quality_on_cuda() {
             prompts = corpus_prompts(tokenizer.as_ref(), case);
         }
         let checkpoint = CheckpointIdentity {
-            name: label.clone(),
+            name: label.into(),
             revision: std::env::var("MAGNETAR_KV_GAINS_REVISION").ok(),
             weights_digest: Some(ingested.manifest.id.digest.value.clone()),
             // The ingestion hashed the file it reads.
@@ -167,18 +189,13 @@ fn packed_weights_quality_on_cuda() {
         model.unload().expect("the checkpoint unloads");
     }
 
-    let commit = commit_label(std::env::var("GITHUB_SHA").ok().as_deref());
-    let (report, comparisons) = quality_report(
+    let (table, comparisons) = quality_report(
         &format!("Packed weights quality: {label}"),
         "Weights",
-        &commit,
+        commit,
         case,
         &rows,
     );
-    eprintln!("{report}");
-    if let Some(path) = std::env::var_os("MAGNETAR_KV_GAINS_REPORT").map(PathBuf::from) {
-        std::fs::write(&path, &report).expect("the report is writable");
-        let evidence = serde_json::to_vec_pretty(&comparisons).expect("the evidence is JSON");
-        std::fs::write(path.with_extension("json"), evidence).expect("the evidence is written");
-    }
+    eprintln!("{table}");
+    (table, comparisons)
 }
