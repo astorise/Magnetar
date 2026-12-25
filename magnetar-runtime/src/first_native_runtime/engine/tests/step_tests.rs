@@ -1833,3 +1833,48 @@ fn a_revocation_drops_every_captured_step() {
     lifecycle.decode(&mut request, 1);
     assert!(held(&lifecycle).is_disjoint(&before));
 }
+
+/// A pin swap bumps no revocation epoch: a plan still made under the old pins
+/// replays its captured step. A plan made under the new pins captures again,
+/// and the old capture is released.
+#[test]
+fn a_pin_swap_drops_the_captured_steps_of_the_old_pins() {
+    let mut lifecycle = ReplayingLifecycle::new();
+    let mut request = lifecycle.start("pin-swap", None);
+    lifecycle.decode(&mut request, 4);
+    let held = |lifecycle: &ReplayingLifecycle| {
+        let state = lifecycle.executor.state.lock().unwrap();
+        state.captures.keys().cloned().collect::<BTreeSet<_>>()
+    };
+    let before = held(&lifecycle);
+    assert!(!before.is_empty());
+    let old_pins = request.plans.decode.pin_set.id();
+
+    // A kernel no decode node binds: the pin set changes, the bindings do not.
+    let mut pinned = crate::reference_cpu::reference_cpu_kernel_advertisements()
+        .into_iter()
+        .find(|advertisement| advertisement.id.operator.name() == "concat")
+        .expect("Reference CPU implements concat");
+    pinned.id.name = "test.pinned/concat".into();
+    pinned.id.conformance_profile = None;
+    let kernel = pinned.id.clone();
+    let registry = lifecycle.runtime.kernel_registry_mut();
+    registry
+        .register_external_advertisement(pinned)
+        .expect("registers");
+    registry.pin_kernel(&kernel).expect("pins");
+
+    lifecycle.decode(&mut request, 1);
+    assert_eq!(held(&lifecycle), before);
+
+    request.plans = first_native_plans_for_prompt(
+        &lifecycle.runtime,
+        &lifecycle.fixture,
+        &lifecycle.instance,
+        request.request.input_token_ids.len() as u64,
+    )
+    .unwrap();
+    assert_ne!(request.plans.decode.pin_set.id(), old_pins);
+    lifecycle.decode(&mut request, 1);
+    assert!(held(&lifecycle).is_disjoint(&before));
+}
