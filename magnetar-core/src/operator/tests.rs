@@ -1363,3 +1363,98 @@ fn attention_takes_the_inputs_its_attributes_name_and_no_others() {
         );
     }
 }
+
+/// The `attention` input gate matches the Operator's namespace as well as
+/// its name (issue #595): a foreign Operator named `attention` keeps its own
+/// input contract instead of inheriting the magnetar one.
+#[test]
+fn attention_input_gate_matches_the_magnetar_namespace() {
+    let tensor = TensorDescriptor::materialized(
+        ShapeDescriptor::new([2, 8]),
+        DTypeDescriptor::portable(ComputeDType::Float32),
+    );
+    let foreign = OperatorSpec::new(
+        OperatorId::new("acme", "attention", 1, OperatorFamily::Attention),
+        4,
+        1,
+    )
+    .with_dtype_contract(OperatorDTypeContract::new(TensorRole::Input, []));
+    assert_eq!(
+        foreign.validate_invocation(
+            &vec![tensor.clone(); 4],
+            std::slice::from_ref(&tensor),
+            &BTreeMap::new(),
+        ),
+        Ok(())
+    );
+    let catalog = initial_operator_catalog();
+    let attention = catalog
+        .get(&OperatorId::magnetar(
+            "attention",
+            1,
+            OperatorFamily::Attention,
+        ))
+        .unwrap();
+    assert!(
+        attention
+            .validate_invocation(
+                &vec![tensor.clone(); 4],
+                std::slice::from_ref(&tensor),
+                &BTreeMap::new(),
+            )
+            .is_err()
+    );
+}
+
+/// `paged-attention` takes exactly Q, K and V: an input past them is refused
+/// by arity whatever the attributes, so no unnamed input can reach a Kernel
+/// and the `attention` gate does not apply (issue #595 decision, recorded on
+/// the catalog entry).
+#[test]
+fn paged_attention_refuses_any_input_past_q_k_v() {
+    let catalog = initial_operator_catalog();
+    let paged = catalog
+        .get(&OperatorId::magnetar(
+            "paged-attention",
+            1,
+            OperatorFamily::Attention,
+        ))
+        .unwrap();
+    let tensor = TensorDescriptor::materialized(
+        ShapeDescriptor::new([2, 8]),
+        DTypeDescriptor::portable(ComputeDType::Float32),
+    );
+    let attributes = BTreeMap::from([
+        ("head_count".into(), OperatorAttributeValue::Integer(2)),
+        ("head_dimension".into(), OperatorAttributeValue::Integer(4)),
+    ]);
+    assert_eq!(
+        paged.validate_invocation(
+            &vec![tensor.clone(); 3],
+            std::slice::from_ref(&tensor),
+            &attributes,
+        ),
+        Ok(())
+    );
+    for extra in [
+        &[][..],
+        &[("token_selection", OperatorAttributeValue::Boolean(true))][..],
+        &[("latent_kv_width", OperatorAttributeValue::Integer(4))][..],
+    ] {
+        let mut named = attributes.clone();
+        for (name, value) in extra {
+            named.insert((*name).into(), value.clone());
+        }
+        assert_eq!(
+            paged.validate_invocation(
+                &vec![tensor.clone(); 4],
+                std::slice::from_ref(&tensor),
+                &named,
+            ),
+            Err(OperatorError::InputArityInvalid {
+                expected: 3,
+                actual: 4,
+            })
+        );
+    }
+}
