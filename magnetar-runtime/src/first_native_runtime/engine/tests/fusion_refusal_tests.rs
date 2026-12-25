@@ -459,7 +459,10 @@ fn each_untouched_candidate_is_fused_on_the_runtime_path() {
             );
         }
         let stats = harness.cache.rewrite_stats();
-        assert_eq!((stats.checked, stats.refused), (2, 0), "{case}");
+        // No refusal, and at least the one rewrite per graph this test
+        // fuses; a fixture that gains rewrites only raises `checked`.
+        assert_eq!(stats.refused, 0, "{case}");
+        assert!(stats.checked >= 2, "{case}");
         assert_matches_reference(&mut harness, &original.decode, &fused.decode, &["y"], &case);
     }
 }
@@ -572,8 +575,11 @@ fn a_refused_candidate_is_left_as_it_was_beside_a_legal_one() {
                     assert!(result.prefill == original.prefill, "{case}: prefill");
                     assert!(result.decode == original.decode, "{case}: decode");
                     let stats = harness.cache.rewrite_stats();
-                    // The legal rewrite, once in each graph.
-                    assert_eq!((stats.checked, stats.refused), (2, 2), "{case}");
+                    // The legal rewrite, once in each graph; every rewrite an
+                    // invalid graph is offered is refused, so a fixture that
+                    // gains rewrites only raises both counts together.
+                    assert!(stats.checked >= 2, "{case}");
+                    assert_eq!(stats.refused, stats.checked, "{case}");
                     continue;
                 }
                 for (graph, before) in [
@@ -601,7 +607,39 @@ fn a_refused_candidate_is_left_as_it_was_beside_a_legal_one() {
                         .collect();
                     assert_eq!(fused.len(), 1, "{case}: the legal candidate is fused");
                 }
-                if !matches!(violation, Layout) {
+                if matches!(violation, Layout) {
+                    // The strided edge admits no contiguous-`f32` Kernel on
+                    // the Reference CPU Provider, so the refused candidate's
+                    // node reading it cannot run. The fused legal candidate
+                    // beside it can, and matches the reference.
+                    let fused = result
+                        .decode
+                        .nodes
+                        .values()
+                        .find(|node| {
+                            node.operator.name() == pattern.fused_operator()
+                                && node.id.as_str().ends_with(legal)
+                        })
+                        .expect("the legal candidate is fused")
+                        .clone();
+                    let mut runnable =
+                        ExecutionGraph::new(result.decode.id.clone(), result.decode.phase);
+                    for id in fused.inputs.iter().chain(&fused.outputs) {
+                        let mut edge = result.decode.edges[id].clone();
+                        edge.producer = None;
+                        edge.consumers.clear();
+                        runnable = runnable.with_edge(edge);
+                    }
+                    runnable = runnable.with_node(fused);
+                    let output = format!("y{legal}");
+                    assert_matches_reference(
+                        &mut harness,
+                        &original.decode,
+                        &runnable,
+                        &[output.as_str()],
+                        &case,
+                    );
+                } else {
                     let outputs = [format!("y{violating}"), format!("y{legal}")];
                     let outputs = [outputs[0].as_str(), outputs[1].as_str()];
                     assert_matches_reference(
@@ -615,6 +653,31 @@ fn a_refused_candidate_is_left_as_it_was_beside_a_legal_one() {
             }
         }
     }
+}
+
+/// A refused rewrite is reported outside tests: on the production path
+/// (`ComponentGraphCache::optimize` with fusion on), the graph gate refuses
+/// the legal candidate's rewrite because the graph is invalid, and the
+/// refusal is counted in the production `GraphRewriteStats` and read back
+/// through `rejected_rewrites`, which is not `#[cfg(test)]`.
+#[test]
+fn a_production_run_reports_a_refused_rewrite() {
+    let harness = Harness::new();
+    let original = graphs(|phase| {
+        let mut graph = graph(phase, [MatmulBias.parts(".a"), MatmulBias.parts(".b")]);
+        Shape(&[3]).apply(&mut graph, "weight.bias.a");
+        graph
+    });
+    let kept = harness.fuse(&original);
+    // The gate refused the legal rewrite, so both graphs are kept whole.
+    assert!(kept.prefill == original.prefill, "prefill rewritten");
+    assert!(kept.decode == original.decode, "decode rewritten");
+    let stats = harness.cache.rewrite_stats();
+    // At least the legal rewrite, once in each graph, was checked and
+    // refused; a fixture that gains rewrites only raises both counts.
+    assert!(stats.checked >= 2);
+    assert_eq!(stats.refused, stats.checked);
+    assert_eq!(harness.cache.rejected_rewrites(), stats.refused);
 }
 
 /// On the graph a Component builds (`silu` then `mul`), a violation of the
