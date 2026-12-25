@@ -425,6 +425,7 @@ fn repeated_swaps_leave_nothing_behind() {
     let mut plans = 0;
     let mut recordings = (0, 0);
     let mut captures = 0;
+    let mut marked = 0;
     for round in 0..100 {
         model.pin(if round % 2 == 0 { &next } else { &n });
         assert_eq!(model.generate(), expected);
@@ -432,6 +433,7 @@ fn repeated_swaps_leave_nothing_behind() {
             plans = model.model.graph_cache.cached_plan_count();
             recordings = model.recordings();
             captures = captured(&model.executor).len();
+            marked = model.model.step_replay.marked_keys();
         }
     }
     let bounded = |model: &Model| {
@@ -441,6 +443,7 @@ fn repeated_swaps_leave_nothing_behind() {
         let now = model.recordings();
         assert!(now.0 <= recordings.0 && now.1 <= recordings.1, "{now:?}");
         assert!(captured(&model.executor).len() <= captures);
+        assert!(model.model.step_replay.marked_keys() <= marked);
         report
     };
     let report = bounded(&model);

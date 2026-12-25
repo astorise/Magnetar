@@ -485,6 +485,17 @@ impl StepReplay {
             .map_or(0, |decodes| decodes.recorded.len())
     }
 
+    /// The keys ready to capture or refused a capture (tests).
+    #[cfg(test)]
+    pub(in crate::first_native_runtime) fn marked_keys(&self) -> usize {
+        let prefills = self.0.prefills.lock().unwrap();
+        let decodes = self.0.pooled_decodes.lock().unwrap();
+        prefills.warmed.len()
+            + prefills.declined.len()
+            + decodes.warmed.len()
+            + decodes.declined.len()
+    }
+
     /// Turning programs off drops the ones held.
     pub(crate) fn set_program_enabled(&self, enabled: bool) {
         self.0.program_enabled.store(enabled, Ordering::Relaxed);
