@@ -344,7 +344,8 @@ an exported state that the revoked kernel computed stay.
 
 ## Non-goals
 
-- Automatic promotion and rollback (lot 2); a CPU native ABI (lot 3), compiled graphs (lot 4), publication (lot 5).
+- Automatic promotion and rollback (lot 2), a CPU native ABI (lot 3), compiled
+  graphs (lot 4), publication (lot 5).
 - Online revocation checks, key distribution, or a Tachyon dependency.
 - Treating a digest, a signature or a passing test as proof that native code is
   harmless. The execution permission is a deployment decision.

@@ -1077,7 +1077,7 @@ fn a_revocation_cancels_or_fails_a_served_step() {
         };
         let clock = SystemServingClock::new();
         let mut executor = StepServingExecutor::new(&mut model, 4, [(spec, None)], &clock);
-        // One session in its prefill, then the same one in its decode.
+        // Revoked between two chunks of the prefill.
         assert_eq!(executor.prefill(&chunk(0, 4)), None);
         executor
             .model_for_tests()
