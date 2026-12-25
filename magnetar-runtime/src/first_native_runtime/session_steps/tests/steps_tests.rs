@@ -260,6 +260,60 @@ fn cancelled_span_prefill_leaves_no_state_for_the_next_session() {
     assert_eq!(spanned, expected);
 }
 
+/// Makes `plan` name a Kernel selection no longer gives, and revokes it.
+fn revoke_first_binding(runtime: &mut Runtime, plan: &mut PreparedExecutionPlan) {
+    let kernel = &mut plan.node_bindings[0].kernel;
+    kernel.name = "revoked".into();
+    runtime.kernel_registry_mut().revoke_kernel(kernel, "test");
+}
+
+/// A Kernel revoked between two spans of a prompt: the next span selects
+/// again.
+#[test]
+fn a_span_prefill_plan_follows_a_revocation() {
+    let run = |revoke: bool| {
+        let mut model = loaded_model();
+        let prompt = prompt_tokens(&mut model, "abcdefgh");
+        let rows = prompt.len() as u64;
+        let mut session = model
+            .begin_step_session(PromptInput::TokenIds(prompt), 1)
+            .expect("session begins");
+        model
+            .step_prefill_span(&mut session, rows - 1)
+            .expect("first span");
+        if revoke {
+            revoke_first_binding(&mut model.runtime, &mut session.plans.prefill);
+        }
+        model
+            .step_prefill_span(&mut session, 1)
+            .expect("last span")
+            .expect("the prompt's logits")
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// The same over copy-based history, whose decode plan moves with the
+/// position.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_history_decode_plan_follows_a_revocation() {
+    let run = |revoke: bool| {
+        let (mut model, _, _) = copy_history_probe_model(false);
+        let mut session = model
+            .begin_step_session(PromptInput::TokenIds(vec![1, 2, 3]), 3)
+            .expect("session begins");
+        model.step_prefill(&mut session).expect("prefill step");
+        model.step_commit(&mut session, 1).expect("commit");
+        model.step_decode(&mut session).expect("decode step");
+        if revoke {
+            revoke_first_binding(&mut model.runtime, &mut session.plans.decode);
+        }
+        model.step_commit(&mut session, 2).expect("commit");
+        model.step_decode(&mut session).expect("decode step")
+    };
+    assert_eq!(run(true), run(false));
+}
+
 /// The continuous serving loop, driving the step API with chunked prefills,
 /// serves several sessions of different prompt lengths to the same tokens as
 /// the generation loop does for each prompt on its own.

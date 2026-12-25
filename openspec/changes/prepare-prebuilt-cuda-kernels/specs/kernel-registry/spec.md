@@ -16,9 +16,14 @@ The Runtime SHALL register the advertisement of a prepared external kernel under
 
 ### Requirement: Explicit Pin For Experiments
 
-The Runtime SHALL accept, from its policy configuration only, an explicit pin of an operator to an eligible prepared candidate. It SHALL record the pin in dispatch observations and SHALL refuse a pin to an ineligible candidate rather than fall back silently.
+The Runtime SHALL accept, from its policy configuration only, an explicit pin of an operator to an eligible prepared candidate. It SHALL record the pin in dispatch observations and SHALL refuse a pin to an ineligible candidate rather than fall back silently. A pin and a revocation SHALL reach the requests already running at their next step, replayed steps included.
 
 #### Scenario: A pin to a revoked artifact
 
 - **WHEN** the configured pin names a revoked bundle
 - **THEN** the pin is refused with a structured error, and selection proceeds without it
+
+#### Scenario: A revocation during a generation
+
+- **WHEN** a pinned kernel is revoked while a request that uses it is decoding
+- **THEN** the request's next step selects the built-in kernel, and no captured step runs the revoked one

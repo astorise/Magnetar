@@ -250,9 +250,10 @@ revocation does the same for what it revokes. The Runtime does not watch the
 trust store: the deployment must call this when the store changes. A release
 the Provider refuses (`InUse`) is reported, and retried on the next call.
 
-A pin or a revocation also reaches a request that is decoding. At its next step
-the request selects its plan again and every captured step is dropped, since a
-replay reads no registry. That releases what a capture held.
+A pin or a revocation also reaches a request that is already running. At its next
+step the request selects its kernels again, and every captured step and decode
+program is dropped, since a replay reads no registry. That gives up what a
+capture held, so the next call can release it.
 
 ## Non-goals
 
