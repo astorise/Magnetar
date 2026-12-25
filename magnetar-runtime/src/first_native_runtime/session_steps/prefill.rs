@@ -26,6 +26,7 @@ impl ProductionLoadedModel {
             &[FirstNativeStepPhase::Open, FirstNativeStepPhase::Prefilling],
             "prefill span",
         )?;
+        self.refuse_revoked(session)?;
         let prompt = session.prompt_token_count();
         let start = session.staged.as_ref().map_or(0, |staged| staged.rows);
         if rows == 0 || start + rows > prompt {
@@ -49,7 +50,7 @@ impl ProductionLoadedModel {
             });
         }
         let graphs = self.prompt_graphs(span_len)?;
-        graphs.follow_selection(
+        graphs.follow_revocations(
             &self.runtime,
             &self.instance,
             span_len,
@@ -182,11 +183,12 @@ impl ProductionLoadedModel {
         // request was prepared with serves every decode step, as it does for
         // the generation loop.
         session.plans.prefill = graphs
-            .prepared_plans(
+            .prepared_plans_under(
                 &self.runtime,
                 &self.instance,
                 span_len,
                 &self.provider_binding,
+                &session.plans.prefill.pin_set,
             )
             .map_err(|error| InferenceApiError::GraphPlanningFailed {
                 reason: error.to_string(),

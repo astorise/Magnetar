@@ -2158,6 +2158,40 @@ impl ProductionLoadedModel {
         self.graph_cache.tensor_parallel()
     }
 
+    /// [`Runtime::deliver_kernel`] on this instance's Runtime. Delivery is
+    /// allowed by its `RuntimeConfig` alone (`set_production_runtime_config`).
+    pub fn deliver_kernel(
+        &mut self,
+        request: &crate::KernelDeliveryRequest<'_>,
+        clock: &mut dyn FnMut() -> u64,
+    ) -> Result<crate::DeliveredKernel, crate::KernelDeliveryError> {
+        let delivered = self.runtime.deliver_kernel(request, clock);
+        self.release_unused_kernels();
+        delivered
+    }
+
+    /// [`Runtime::swap_kernel_pin`] on this instance's Runtime.
+    pub fn swap_kernel_pin(
+        &mut self,
+        operator: &crate::OperatorId,
+        bundle: Option<&crate::kernel_artifact_source::KernelBundleIdentity>,
+    ) -> Result<Option<crate::kernel_artifact_source::KernelBundleIdentity>, crate::KernelPinRefusal>
+    {
+        let previous = self.runtime.swap_kernel_pin(operator, bundle);
+        self.release_unused_kernels();
+        previous
+    }
+
+    /// [`Runtime::revoke_delivered_kernels`] on this instance's Runtime.
+    pub fn revoke_delivered_kernels(
+        &mut self,
+        trust: &crate::kernel_execution_trust::KernelTrustStore,
+    ) -> Vec<crate::KernelRevocation> {
+        let revocations = self.runtime.revoke_delivered_kernels(trust);
+        self.release_unused_kernels();
+        revocations
+    }
+
     /// Turns graph fusion (`graph_fusion`) on or off for later requests. On
     /// by default; it only fuses what this instance's Provider advertises. A
     /// tuning-policy disable of `fusion` (task 4.1, C09), validated when the
@@ -2352,6 +2386,17 @@ impl ProductionLoadedModel {
         request: ProductionGenerationRequest,
         chat_formatter: Option<&dyn ChatTemplateFormatter>,
     ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
+        let generation = self.generate_request(request, chat_formatter);
+        // The request's plans are gone, however it ended.
+        self.release_unused_kernels();
+        generation
+    }
+
+    fn generate_request(
+        &mut self,
+        request: ProductionGenerationRequest,
+        chat_formatter: Option<&dyn ChatTemplateFormatter>,
+    ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
         if request.parameters.uses_step_path() {
             if let Some(refusal) = crate::output_constraints::step_path_refusal(&request.parameters)
             {
@@ -2426,6 +2471,18 @@ impl ProductionLoadedModel {
     }
 
     pub(super) fn generate_streaming_inner(
+        &mut self,
+        request: ProductionGenerationRequest,
+        chat_formatter: Option<&dyn ChatTemplateFormatter>,
+        on_event: &mut dyn FnMut(GenerationStreamEvent) -> std::ops::ControlFlow<()>,
+        on_logits: Option<LogitsObserver<'_>>,
+    ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
+        let generation = self.stream_request(request, chat_formatter, on_event, on_logits);
+        self.release_unused_kernels();
+        generation
+    }
+
+    fn stream_request(
         &mut self,
         request: ProductionGenerationRequest,
         chat_formatter: Option<&dyn ChatTemplateFormatter>,

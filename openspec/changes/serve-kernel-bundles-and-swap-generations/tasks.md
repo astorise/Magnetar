@@ -1,4 +1,4 @@
-Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.3 and 3.3 are done. Requires lots 0 and 1.
+Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done. Requires lots 0 and 1.
 
 ## 1. WIT and host
 
@@ -6,10 +6,10 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.3 and 3.3 are done. Requires
   - `quality / wit` validates the file and checks that the checked-in fixture conforms to its world, and `magnetar-engine` loads and calls that fixture. No other package changed. The existing tests of `magnetar-engine` and `magnetar-runtime` link and run every other checked-in Component, except `olmo-real.component.wasm`, which `integration-tests/production-loading` runs (`tests_olmo3_logits.rs`).
 - [x] 1.2 `magnetar-engine`: instantiate a kernel-package Component with an empty linker, `StoreLimits`, per-call fuel and epoch deadline, after Component trust verification.
 - [x] 1.3 A `ComponentServedSource` implementing the lot 0 `KernelArtifactSource` over `list-bundles` and `read-chunk`.
-- [ ] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources through `ArtifactSourceAuthority`. With no configured source, no request is made.
-  - Note: a `resolvable` descriptor is listed (`ComponentServedSource::resolvable`) and never read or requested. Missing: there is no OCI or local `KernelArtifactSource`, no lookup by manifest digest, and `kernel_sources` holds locator prefixes only, not a source to query.
+- [x] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources through `ArtifactSourceAuthority`. With no configured source, no request is made.
+  - Note: `Runtime::resolve_kernel_bundle`, tested in `magnetar-runtime/src/kernel_bundle_directory/tests.rs` and `tests_external_kernel.rs` (`the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence`). The only sources are local directories: there is no OCI client.
 - [ ] 1.5 `components/kernel-package-fixture` (test-only): embeds the lot 1 bundles and lists one resolvable bundle.
-  - Note: `tools/component-fixtures/kernel-package` (built into `magnetar-runtime/fixtures/components/kernel-package.component.wasm`) lists one resolvable bundle but embeds a small signed test bundle, not the lot 1 bundles.
+  - Note: there is no checked-in Component of the lot 1 bundles. `tools/kernel-bundle-fixture` writes one at run time (`component::kernel_package`) from bundles compiled on the machine; the Device test embeds `silu-mul` and names `rmsnorm` (run 51790115513: a Component of 10,392 bytes, loaded in 6.0 ms, its bundle read in 0.05 ms). The checked-in fixture (`tools/component-fixtures/kernel-package`) embeds a small signed test bundle.
 
 ## 2. Generation leases and swap
 
@@ -18,7 +18,11 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.3 and 3.3 are done. Requires
 - [ ] 2.3 Capture keys (CUDA pooled decode and prefill captures, CPU captures) include the generation set. A step resolved to another generation records a new capture.
 - [ ] 2.4 Promotion publishes a revision without mutating plans. Rollback re-promotes within the window. Revocation follows `RevocationInFlightPolicy`.
 - [ ] 2.5 Observability: lease counts per generation, draining generations, promotions, rollbacks and revocations, with bundle identities and no payload data.
-  - Note (2.1 to 2.5 stay unticked): `magnetar-runtime/src/kernel_generation_leases.rs` is a pure model of the leases, drain, capture keys, promotion, rollback, revocation and counters, tested in `magnetar-runtime/src/tests/kernel_generation_leases_tests.rs`. Nothing is wired yet: no Ready Plan, CPU or CUDA step capture or in-flight request takes a lease through it, no Provider releases a module on `GenerationEvent::Destroyed`, and no live request enforces `RevocationInFlightPolicy` at a step boundary.
+  - Note (2.1 to 2.5 stay unticked): `magnetar-runtime/src/kernel_generation_leases.rs` is a pure model of the leases, drain, capture keys, promotion, rollback, revocation and counters, tested in `magnetar-runtime/src/tests/kernel_generation_leases_tests.rs`. It stays a model: nothing live goes through it, no Provider releases a module on `GenerationEvent::Destroyed`, and its own handling of `RevocationInFlightPolicy` is not the live one. What is live is in the notes below.
+  - Note (2026-12-25, 2.3): the Runtime's pooled decode, bucketed prefill and per-request recordings and its decode programs are bound to the plan's pin set, so a step under another pin set records again. This covers external kernels chosen by a pin, not generations of one `KernelId`, and Provider capture keys are unchanged. Not run on CUDA or on the optimized CPU Provider.
+  - Note (2026-12-25, 2.1 and 2.2): live in `ProductionLoadedModel`: a request's plans hold their pin set, and a replaced or revoked delivered kernel is released once no set in use contains it, after the recordings of unused sets and outside the rollback window of one bundle per operator. Missing: `GenerationRef` leases, leases by captures (a capture is dropped instead), and any of this for a host driving a `Runtime` alone or for generations of one `KernelId`. Tested with a scripted Provider, not run on CUDA.
+  - Note (2026-12-25, 2.4): a change of pin is the live promotion and swapping back the rollback, within the window. A revocation reaches a step session at its next step under `RuntimeConfig::kernel_revocation_in_flight`: it completes without the kernel, is cancelled or fails; `ProviderSpecific` fails closed. Missing: promotion of a prepared generation. Tested with a scripted Provider, not run on CUDA.
+  - Note (2026-12-25, 2.5): `kernel_swap_report` lists each delivered kernel with its bundle, operator, state and the plans holding it while it drains, and counts swaps, rollbacks, revocations and releases. Missing: promotions, and counts per generation of one `KernelId`.
 
 ## 3. Promotion policy (design D6)
 

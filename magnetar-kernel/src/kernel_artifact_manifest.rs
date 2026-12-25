@@ -645,6 +645,8 @@ pub struct KernelManifestSpecialization {
     pub quantization_profile: Option<String>,
     pub execution_phase: Option<KernelExecutionPhase>,
     pub device_features: BTreeSet<String>,
+    /// Optional operator inputs, by index, that the kernel reads.
+    pub bound_inputs: BTreeSet<u64>,
 }
 
 impl KernelManifestSpecialization {
@@ -1710,6 +1712,18 @@ fn specialization_to_canonical_value(
             ),
         );
     }
+    if !specialization.bound_inputs.is_empty() {
+        entry.insert(
+            "bound_inputs".into(),
+            serde_json::Value::Array(
+                specialization
+                    .bound_inputs
+                    .iter()
+                    .map(|value| serde_json::Value::Number((*value).into()))
+                    .collect(),
+            ),
+        );
+    }
     serde_json::Value::Object(entry)
 }
 
@@ -2506,6 +2520,24 @@ fn parse_specialization(
             .collect::<Result<BTreeSet<_>, _>>()?,
         None => BTreeSet::new(),
     };
+    let bound_inputs = match object.get("bound_inputs") {
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| KernelManifestError::SpecializationInvalid {
+                reason: "specialization.bound_inputs must be an array".into(),
+            })?
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_u64()
+                    .ok_or_else(|| KernelManifestError::SpecializationInvalid {
+                        reason: "specialization.bound_inputs entries must be non-negative integers"
+                            .into(),
+                    })
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?,
+        None => BTreeSet::new(),
+    };
     let specialization = KernelManifestSpecialization {
         exact_dimensions,
         batch_range: u64_pair("batch_range")?,
@@ -2533,6 +2565,7 @@ fn parse_specialization(
             .map(str::to_string),
         execution_phase,
         device_features,
+        bound_inputs,
     };
     specialization.validate()?;
     Ok(specialization)
@@ -3231,58 +3264,10 @@ fn extract_archive_entries(
     Ok(())
 }
 
-/// Extracts a tar (optionally gzip-compressed) Kernel Exchange Bundle
-/// archive into `destination`, implementing "Support archive
-/// representation" and "Allow transport compression" (tasks). Every entry's
-/// path is checked with [`validate_bundle_relative_path`] and every entry's
-/// type is checked with `reject_unsafe_tar_entry_type` *before* any bytes
-/// are written to disk -- path traversal and unsafe entry types fail closed
-/// rather than partially extracting. Returns a [`KernelExchangeBundle`]
-/// rooted at `destination`; callers run it through
-/// [`validate_kernel_exchange_bundle`] exactly as they would a
-/// directory-transport bundle -- "Digest logical uncompressed blob bytes"
-/// (tasks) falls out naturally, since digest computation only ever sees the
-/// fully-extracted plain bytes on disk, never archive/compression framing.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn extract_kernel_exchange_archive(
-    reader: impl std::io::Read,
-    gzip_compressed: bool,
-    destination: &Path,
-    limits: &KernelExchangeArchiveLimits,
-) -> Result<KernelExchangeBundle, KernelManifestError> {
-    fn extract_entries(
-        archive: tar::Archive<impl std::io::Read>,
-        destination: &Path,
-        limits: &KernelExchangeArchiveLimits,
-    ) -> Result<(), KernelManifestError> {
-        let io_error = |error: std::io::Error| KernelManifestError::InternalError {
-            reason: error.to_string(),
-        };
-        extract_archive_entries(archive, limits, |path_text, bytes| {
-            let target_path = destination.join(path_text);
-            let Some(bytes) = bytes else {
-                return fs::create_dir_all(target_path).map_err(io_error);
-            };
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent).map_err(io_error)?;
-            }
-            fs::write(&target_path, &bytes).map_err(io_error)
-        })
-    }
-
-    fs::create_dir_all(destination).map_err(|error| KernelManifestError::InternalError {
-        reason: error.to_string(),
-    })?;
-
-    if gzip_compressed {
-        let decoder = flate2::read::GzDecoder::new(reader);
-        extract_entries(tar::Archive::new(decoder), destination, limits)?;
-    } else {
-        extract_entries(tar::Archive::new(reader), destination, limits)?;
-    }
-
-    Ok(KernelExchangeBundle::open(destination.to_path_buf()))
-}
+mod extraction;
+#[cfg(not(target_arch = "wasm32"))]
+pub use extraction::extract_kernel_exchange_archive;
 
 // ---------------------------------------------------------------------
 // Compatibility evaluation

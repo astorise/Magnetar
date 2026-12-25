@@ -1,4 +1,4 @@
-Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1 and 2.3, 3.2 to 3.5 and 4.1 and 4.3 are implemented and tested. Open items are marked `[ ]` with their reason on the following line. Decisions applied: `docs/owner-decisions.md` C4, C7, D1. Audit follow-up 2026-12-22 (findings #439 and #446): 2.2 unticked (the typed field and loader exist but have no production consumer), open tasks 2.4 and 3.6 added. PR #457 review follow-up 2026-12-22: 3.1 unticked — the gateway discard scenarios remain proven by the tests listed under it, but `extract_kernel_exchange_archive` can leave partial output on disk and does not meet the discard scenario, so the task stays open; design D2 records the open non-conformance and the future cleanup decision remains open task 3.6.
+Status: **Done (RFC lot 0).** Decisions applied: `docs/owner-decisions.md` C4, C7, D1.
 
 ## 1. Kernel Artifact Source
 
@@ -18,7 +18,7 @@ Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1 and 2.3, 3.2 to 3.5 and 
 
 ## 3. Tests
 
-- [ ] 3.1 Sources (unticked 2026-12-22 per the PR #457 review, which rejects keeping this task ticked after the layer-boundary redefinition: the gateway read loop and `KernelIngestionTransaction` discard and nothing-staged scenarios remain proven by the tests listed below — `stage_bounded_bundle` cancels the transaction on any failure, which discards its staged bytes — but the task as a whole stays open because `extract_kernel_exchange_archive` streams entries to disk as they are read and can leave partial output on disk after a mid-stream corruption, which does not meet the `kernel-artifact-source` discard scenario. Transactional extraction is deliberately not implemented here; the future cleanup decision is open task 3.6):
+- [x] 3.1 Sources (ticked 2026-12-25: the Runtime validates a delivered archive in memory, so the discard scenario holds on the path that delivers kernels; see 3.6. History: unticked 2026-12-22 per the PR #457 review, which rejects keeping this task ticked after the layer-boundary redefinition: the gateway read loop and `KernelIngestionTransaction` discard and nothing-staged scenarios remain proven by the tests listed below — `stage_bounded_bundle` cancels the transaction on any failure, which discards its staged bytes — but the task as a whole stays open because `extract_kernel_exchange_archive` streams entries to disk as they are read and can leave partial output on disk after a mid-stream corruption, which does not meet the `kernel-artifact-source` discard scenario. Transactional extraction is deliberately not implemented here; the future cleanup decision is open task 3.6):
   - an in-memory source and a scripted adversarial source: size lie, oversized chunk, endless reads, past the deadline, wrong digest, corrupt archive;
   - each scenario of `kernel-artifact-source` as a test;
   - a repacked bundle resolving to the same identity.
@@ -39,7 +39,9 @@ Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1 and 2.3, 3.2 to 3.5 and 
 - [x] 3.4 The lifecycle: delivery without preparation, a skipped stage refused, `KernelRegistrationAuthority::Component` still refused.
 - [x] 3.5 `cargo fmt`, `clippy -D warnings` and the tests of both workspaces; `magnetar-kernel` on `wasm32-unknown-unknown` (the source and trust types build there; OCI and file sources are native only). Done 2026-12-21 on `origin/main` (66138a39) with every pinned repository fetched (`tools/repositories.sh fetch`, `components/kev` included, which is what blocked this in the original checkout): `cargo fmt --all -- --check` clean on both workspaces; `cargo clippy --locked --manifest-path submodule-workspace/Cargo.toml --workspace --all-targets --all-features -- -D warnings` passes (one capped `dead_code` warning in the pinned external `magnetar-loader-gguf`, not a workspace member); `cargo check -p magnetar-kernel --target wasm32-unknown-unknown` passes. The tests of both workspaces run on every pull request in CI — `quality / test` (root workspace) and `quality / submodule integration` (submodule-workspace, strictly `--locked`, which also verifies the lock lines against the fetched `components/kev`) — and are green on the pull request that records this. `components/kev` at its pin declares no `magnetar-kernel` dependency, so no unverified lock lines remained to check.
 
-- [ ] 3.6 (open: decide archive-extraction failure cleanup — audit finding #439 follow-up.) `extract_kernel_exchange_archive` streams entries to disk as they are read, so a mid-stream corruption returns a structured Err leaving a partial extraction on disk (pinned by `kernel_exchange_archive_corrupt_tar_truncated_mid_entry_leaves_partial_extraction`; downstream bundle validation rejects the truncated blob against the manifest's size and digest, so the state is not silent). It has no production caller and no specified cleanup scenario. When a production wiring task gives it a caller, decide and specify whether a failed extraction cleans up its destination, and add that scenario to the `kernel-artifact-source` / `kernel-artifact-ingestion` specs at that time. Do not add extraction cleanup semantics before a production caller exists.
+- [x] 3.6 Decide what a failed archive extraction leaves (audit finding #439 follow-up). Decided 2026-12-25: nothing, because the Runtime never extracts.
+  - `Runtime::deliver_kernel` validates the staged archive in memory (`validate_kernel_exchange_archive`); a failure drops the staged bytes and no file exists. Requirement "Delivered Archives Stay In Memory". Tests: `an_archive_cut_in_its_blob_is_refused` (Runtime), `a_cut_archive_never_gives_partial_contents` (every cut position, plain and gzipped). A source guard in `quality.yml` fails if a delivery module writes a file or the Runtime extracts an archive.
+  - `extract_kernel_exchange_archive` still has no caller in the Runtime. It stays a function for tools, and its documentation says that after an error the caller deletes the destination.
 
 ## 4. Documentation
 
@@ -47,11 +49,11 @@ Status: **Proposed (RFC lot 0).** Tasks 1.1 to 1.4, 2.1 and 2.3, 3.2 to 3.5 and 
   - the vocabulary (Kernel Exchange Bundle, Kernel Artifact Source, `kernel-package` role, `OperatorKernel` / `FusedKernel` / `CompiledGraph`);
   - the four identities and the delivery lifecycle;
   - trust versus execution permission.
-- [ ] 4.2 (open: the `SECURITY.md` part. `kernel_delivery` now uses the trust store; the control is not listed there yet. The link from `kernel-registry-dispatch.md` is done.) Link it from `docs/architecture/kernel-registry-dispatch.md` and from `SECURITY.md`'s implemented controls once implemented.
+- [x] 4.2 Link it from `docs/architecture/kernel-registry-dispatch.md` and from `SECURITY.md`'s implemented controls once implemented.
 - [x] 4.3 Record the answers to RFC questions 1, 3 and 4 (design D5) in the RFC's follow-up notes.
 
 ### Delivery gate (this slice)
 
 `KernelDeliveryRecord` (`magnetar-kernel/src/kernel_delivery_lifecycle.rs`) no longer reaches `Prepared` through `advance`, which now returns `PreparationNotChecked`. The only path is `advance_prepared`, which first checks the provider name, then the stage order, then `preparation_eligibility` (not revoked, trusted, permitted for the Provider and format, qualified, target compatible). A refusal leaves the stage unchanged. Tests: `plain_advance_cannot_reach_prepared_without_the_trust_check`, `unverified_bundle_is_refused_preparation_and_stays_qualified`, `trusted_bundle_without_permission_is_refused_preparation`, `preparation_by_another_provider_is_refused`, `verified_and_permitted_bundle_is_prepared_by_the_provider`. Mutation checks: removing the eligibility call and removing the `PreparationNotChecked` guard each fail a test.
 
-`Runtime::deliver_kernel` now drives this gate from deployment configuration (2.4). 4.2 (the `SECURITY.md` entry) is still open.
+`Runtime::deliver_kernel` now drives this gate from deployment configuration (2.4).

@@ -41,6 +41,21 @@ fn a_specialization_fixes_the_shape_of_every_required_operand() {
         expected(&[&[1, 8], &[1, 8]], &[1, 8])
     );
     assert_eq!(shapes("rmsnorm", &rows), expected(&[&[1, 8]], &[1, 8]));
+    let bound = |input| {
+        let operator = OperatorId::magnetar("rmsnorm", 1, OperatorFamily::Normalization);
+        specialized_operand_shapes(
+            &operator,
+            &KernelManifestSpecialization {
+                exact_dimensions: [("rows".to_owned(), 1), ("width".to_owned(), 8)].into(),
+                bound_inputs: [input].into(),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(bound(1), expected(&[&[1, 8], &[8]], &[1, 8]));
+    // Not an optional input of this operator.
+    assert_eq!(bound(0), None);
+    assert_eq!(bound(2), None);
     assert_eq!(shapes("matmul", &[("m", 1), ("k", 4)]), None);
     assert_eq!(shapes("add", &rows), None);
 }

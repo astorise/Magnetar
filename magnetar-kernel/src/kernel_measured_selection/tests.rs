@@ -1513,3 +1513,105 @@ fn measured_selection_keeps_a_pinned_kernel() {
         outcome.basis
     );
 }
+
+fn served_under(registry: &KernelRegistry, pins: &crate::KernelPinSet) -> String {
+    let selection = registry
+        .select_under(&bound_request("cpu"), pins)
+        .expect("a kernel serves");
+    selection.selected.expect("selected").kernel.name
+}
+
+#[test]
+fn the_same_pins_keep_one_identity() {
+    let (mut registry, first) = registry_with_external(0);
+    let second = registry_kernel("external-next");
+    registry
+        .register_external_advertisement(KernelAdvertisement::new(second.clone()))
+        .expect("registers");
+    let empty = registry.pins().clone();
+    assert_eq!(empty.id(), crate::KernelPinSetId::default());
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        registry.pin_kernel(&first).expect("pins");
+        seen.push(registry.pins().id());
+        registry
+            .swap_pins(std::slice::from_ref(&first), std::slice::from_ref(&second))
+            .expect("swaps");
+        seen.push(registry.pins().id());
+        registry
+            .swap_pins(std::slice::from_ref(&second), &[])
+            .expect("unpins");
+        assert_eq!(registry.pins(), &empty);
+    }
+    assert_eq!(seen, seen[..2].repeat(3));
+    assert_ne!(seen[0], seen[1]);
+    assert!(!seen.contains(&empty.id()));
+    // The empty set and the two others.
+    assert_eq!(registry.pin_sets.len(), 3);
+}
+
+#[test]
+fn a_pin_set_is_forgotten_only_once_nobody_holds_it() {
+    let (mut registry, external) = registry_with_external(0);
+    registry.pin_kernel(&external).expect("pins");
+    let held = registry.pins().clone();
+    // The empty set was replaced; this one is in force.
+    let empty = crate::KernelPinSetId::default();
+    assert_eq!(registry.drop_unheld_pin_sets(), [empty]);
+    registry
+        .swap_pins(std::slice::from_ref(&external), &[])
+        .expect("unpins");
+    assert!(registry.drop_unheld_pin_sets().is_empty(), "held");
+    assert_eq!(registry.old_pin_set_holders(&external), Some(1));
+    let id = held.id();
+    drop(held);
+    assert_eq!(registry.drop_unheld_pin_sets(), [id]);
+    assert_eq!(registry.old_pin_set_holders(&external), None);
+    // The same pins again are another set: nothing keyed on the old id applies.
+    registry.pin_kernel(&external).expect("pins");
+    assert_ne!(registry.pins().id(), id);
+}
+
+#[test]
+fn the_empty_pin_set_is_forgotten_like_another() {
+    let (mut registry, external) = registry_with_external(0);
+    let empty = crate::KernelPinSetId::default();
+    let held = registry.pins().clone();
+    assert!(registry.drop_unheld_pin_sets().is_empty(), "in force");
+    for held in [Some(held), None] {
+        registry.pin_kernel(&external).expect("pins");
+        assert_eq!(registry.old_pin_set_count(), 1);
+        if let Some(held) = held {
+            assert!(registry.drop_unheld_pin_sets().is_empty(), "held");
+            drop(held);
+        }
+        assert_eq!(registry.drop_unheld_pin_sets(), [empty]);
+        assert_eq!(registry.old_pin_set_count(), 0);
+        registry
+            .swap_pins(std::slice::from_ref(&external), &[])
+            .expect("unpins");
+        assert_eq!(registry.pins().id(), empty);
+    }
+}
+
+#[test]
+fn a_held_pin_set_selects_what_it_held_until_a_revocation() {
+    let (mut registry, external) = registry_with_external(0);
+    let bound = registry.bound_revision();
+    let without = registry.pins().clone();
+    registry.pin_kernel(&external).expect("pins");
+    let with = registry.pins().clone();
+    assert_eq!(served_under(&registry, &without), "builtin");
+    registry
+        .swap_pins(std::slice::from_ref(&external), &[])
+        .expect("unpins");
+    assert_eq!(served_under(&registry, &with), "aaa-external");
+    // Neither a pin nor a kernel that serves only if pinned binds a value anew.
+    assert_eq!(registry.bound_revision(), bound);
+    assert_eq!(registry.revocation_epoch(), 0);
+
+    registry.revoke_kernel(&external, "revoked by test");
+    assert_eq!(served_under(&registry, &with), "builtin");
+    assert_eq!(registry.revocation_epoch(), 1);
+    assert_ne!(registry.bound_revision(), bound);
+}

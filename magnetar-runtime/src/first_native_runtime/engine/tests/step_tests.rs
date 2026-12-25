@@ -768,7 +768,7 @@ fn a_cached_binding_to_a_kernel_that_is_not_active_is_prepared_again() {
         .unwrap();
     {
         let mut slot = graphs.plans.lock().unwrap();
-        let (_, plans) = slot.as_mut().expect("plans were cached");
+        let (_, plans) = slot.last_mut().expect("plans were cached");
         let binding = plans
             .decode
             .node_bindings
@@ -912,7 +912,7 @@ fn cached_plans_are_keyed_by_the_device_states_they_were_prepared_for() {
         .unwrap();
     {
         let mut slot = graphs.plans.lock().unwrap();
-        let (key, _) = slot.as_mut().expect("plans were cached");
+        let (key, _) = slot.last_mut().expect("plans were cached");
         assert_eq!(key.devices, live);
         key.devices.clear();
     }
@@ -948,7 +948,7 @@ fn cached_plans_are_rechecked_against_their_guards_on_every_reuse() {
     {
         // The request's two tokens are a total no guard allows any more.
         let mut slot = graphs.plans.lock().unwrap();
-        let (_, plans) = slot.as_mut().expect("plans were cached");
+        let (_, plans) = slot.last_mut().expect("plans were cached");
         plans.prefill.add_guard(PlanGuard::TotalTokens { max: 0 });
     }
     graphs
@@ -1434,7 +1434,7 @@ fn a_cached_binding_to_a_revoked_kernel_is_not_reused() {
         .plans
         .lock()
         .unwrap()
-        .as_ref()
+        .last()
         .expect("plans were cached")
         .1
         .clone();
@@ -1478,7 +1478,7 @@ fn cached_plans_are_rechecked_against_the_memory_admission_on_reuse() {
     });
     {
         let mut slot = graphs.plans.lock().unwrap();
-        let (_, plans) = slot.as_mut().expect("plans were cached");
+        let (_, plans) = slot.last_mut().expect("plans were cached");
         plans
             .prefill
             .memory_requirements
@@ -1756,10 +1756,22 @@ fn extend_plan_cache_reuses_only_current_bindings() {
     let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
 
     let first = cached
-        .prepared_plan(&runtime, &instance, 3, &provider)
+        .prepared_plan(
+            &runtime,
+            &instance,
+            3,
+            &provider,
+            runtime.kernel_registry().pins(),
+        )
         .unwrap();
     let second = cached
-        .prepared_plan(&runtime, &instance, 3, &provider)
+        .prepared_plan(
+            &runtime,
+            &instance,
+            3,
+            &provider,
+            runtime.kernel_registry().pins(),
+        )
         .unwrap();
     assert_eq!(first, second);
     assert_eq!((cached.preparations(), cached.invalidations()), (1, 0));
@@ -1769,7 +1781,13 @@ fn extend_plan_cache_reuses_only_current_bindings() {
         std::collections::BTreeSet::<String>::new(),
     );
     let third = cached
-        .prepared_plan(&runtime, &instance, 3, &provider)
+        .prepared_plan(
+            &runtime,
+            &instance,
+            3,
+            &provider,
+            runtime.kernel_registry().pins(),
+        )
         .expect("changed bindings are prepared again");
     assert_eq!((cached.preparations(), cached.invalidations()), (2, 1));
 
@@ -1790,9 +1808,9 @@ fn extend_plan_cache_reuses_only_current_bindings() {
     ));
 }
 
-/// A replay reads no registry: a pin or a revocation drops what was captured.
+/// A replay reads no registry: a revocation drops what was captured.
 #[test]
-fn a_selection_change_drops_every_captured_step() {
+fn a_revocation_drops_every_captured_step() {
     let mut lifecycle = ReplayingLifecycle::new();
     let mut request = lifecycle.start("selection-change", None);
     lifecycle.decode(&mut request, 4);
@@ -1812,6 +1830,51 @@ fn a_selection_change_drops_every_captured_step() {
         .runtime
         .kernel_registry_mut()
         .revoke_kernel(&unknown, "test");
+    lifecycle.decode(&mut request, 1);
+    assert!(held(&lifecycle).is_disjoint(&before));
+}
+
+/// A pin swap bumps no revocation epoch: a plan still made under the old pins
+/// replays its captured step. A plan made under the new pins captures again,
+/// and the old capture is released.
+#[test]
+fn a_pin_swap_drops_the_captured_steps_of_the_old_pins() {
+    let mut lifecycle = ReplayingLifecycle::new();
+    let mut request = lifecycle.start("pin-swap", None);
+    lifecycle.decode(&mut request, 4);
+    let held = |lifecycle: &ReplayingLifecycle| {
+        let state = lifecycle.executor.state.lock().unwrap();
+        state.captures.keys().cloned().collect::<BTreeSet<_>>()
+    };
+    let before = held(&lifecycle);
+    assert!(!before.is_empty());
+    let old_pins = request.plans.decode.pin_set.id();
+
+    // A kernel no decode node binds: the pin set changes, the bindings do not.
+    let mut pinned = crate::reference_cpu::reference_cpu_kernel_advertisements()
+        .into_iter()
+        .find(|advertisement| advertisement.id.operator.name() == "concat")
+        .expect("Reference CPU implements concat");
+    pinned.id.name = "test.pinned/concat".into();
+    pinned.id.conformance_profile = None;
+    let kernel = pinned.id.clone();
+    let registry = lifecycle.runtime.kernel_registry_mut();
+    registry
+        .register_external_advertisement(pinned)
+        .expect("registers");
+    registry.pin_kernel(&kernel).expect("pins");
+
+    lifecycle.decode(&mut request, 1);
+    assert_eq!(held(&lifecycle), before);
+
+    request.plans = first_native_plans_for_prompt(
+        &lifecycle.runtime,
+        &lifecycle.fixture,
+        &lifecycle.instance,
+        request.request.input_token_ids.len() as u64,
+    )
+    .unwrap();
+    assert_ne!(request.plans.decode.pin_set.id(), old_pins);
     lifecycle.decode(&mut request, 1);
     assert!(held(&lifecycle).is_disjoint(&before));
 }

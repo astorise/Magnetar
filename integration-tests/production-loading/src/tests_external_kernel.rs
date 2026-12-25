@@ -1,0 +1,845 @@
+//! A real precompiled kernel on a real checkpoint
+//! (`prepare-prebuilt-cuda-kernels` 4.2 and 5.3). The fixture compiles
+//! `silu-mul` for the Device, the bench qualifies it, and the Runtime of one
+//! loaded Qwen2.5-0.5B serves it pinned, beside the built-in kernels.
+//!
+//! The Runtime gets `silu-mul` from a `kernel-package` Component that embeds
+//! it, and `rmsnorm` from a configured directory, which the same Component
+//! only names.
+//!
+//! Needs a CUDA Device, NVRTC and `MAGNETAR_QWEN_REAL_CHECKPOINT_DIR` (see
+//! `tests_real_checkpoint_smoke.rs`):
+//! `cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
+//!    external_kernel_serves_a_real_checkpoint -- --include-ignored --test-threads=1 --nocapture`
+//!
+//! `rmsnorm` runs in the bench only: the model's `rmsnorm` nodes bind a
+//! weight, which the CUDA Provider does not prepare.
+
+use crate::tests_kernel_package_component::load;
+use crate::tests_real_checkpoint_qualification::{REAL_PROMPT, load_real_checkpoint};
+use ed25519_dalek::SigningKey;
+use magnetar_inference_qualification::statistics::summarize;
+use magnetar_kernel_bundle_fixture::bench::{
+    SUITE_VERSION, compare, evidence, launch_once, qualify, shapes, tolerance,
+};
+use magnetar_kernel_bundle_fixture::component::kernel_package;
+use magnetar_kernel_bundle_fixture::{Fixture, KernelBundle, compile_cubin};
+use magnetar_provider_cuda::CudaProvider;
+use magnetar_runtime::OperatorAttributeValue;
+use magnetar_runtime::affinity::{DeviceBinding, ProviderBinding};
+use magnetar_runtime::artifact_signature::PublisherIdentity;
+use magnetar_runtime::device::{Device, DeviceId};
+use magnetar_runtime::kernel::KernelAdvertisement;
+use magnetar_runtime::kernel_artifact::{
+    CompiledKernelArtifactId, KernelArtifactBinding, PreparedKernelId, PreparedKernelIdAllocator,
+};
+use magnetar_runtime::kernel_artifact_source::{
+    KernelArtifactSource, SourceBundleDescriptor, SourceReadLimits, read_bounded_bundle,
+    signed_digest_string,
+};
+use magnetar_runtime::kernel_execution_trust::{KernelExecutionPermission, KernelTrustStore};
+use magnetar_runtime::kernel_preparation::{
+    KernelPreparationCapability, KernelPreparationError, KernelPreparationRequest,
+    KernelPreparationTarget, PreparedKernelHandle, ProviderKernelPreparationApi,
+};
+use magnetar_runtime::kernel_qualification::{
+    DifferentialOutcome, KernelQualificationEvidence, KernelQualificationRequirement,
+    QualificationProfile, QualificationStatus, evaluate_differential,
+};
+use magnetar_runtime::provider::ProviderExecutionApi;
+use magnetar_runtime::{
+    ComponentServedSource, GenerationParameters, GenerationStreamEvent, KernelDeliveryRequest,
+    ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider, ProviderError,
+    ProviderHealth, ProviderMetadata, ProviderRegistry, ReferenceCpuProvider, Runtime,
+    RuntimeConfig, StopConditions, production_model_fixture, set_production_runtime_config,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    ops::ControlFlow,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const PUBLISHER: &str = "kernel-bundle-fixture";
+const NEW_TOKENS: usize = 32;
+const MEASURED_RUNS: usize = 5;
+
+fn ephemeral_key() -> SigningKey {
+    let mut seed = [0; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut seed))
+        .expect("the system gives random bytes");
+    SigningKey::from_bytes(&seed)
+}
+
+/// Trusts this bundle's key and nothing else.
+fn trust(bundle: &KernelBundle) -> KernelTrustStore {
+    KernelTrustStore::default()
+        .trust_publisher_key(bundle.public_key, PublisherIdentity::new(PUBLISHER))
+}
+
+/// Allows exactly this bundle's publisher on `provider`, and pins it.
+fn configuration(
+    provider: &str,
+    fixture: Fixture,
+    bundle: &KernelBundle,
+    directory: Option<&Path>,
+) -> RuntimeConfig {
+    let mut config = RuntimeConfig {
+        kernel_sources: directory
+            .map(|path| path.to_str().expect("a UTF-8 path").to_owned())
+            .into_iter()
+            .collect(),
+        kernel_qualification: Some(KernelQualificationRequirement {
+            suite_version: SUITE_VERSION.into(),
+            profile: QualificationProfile::baseline_correctness(),
+        }),
+        kernel_pins: BTreeMap::from([(fixture.operator(), bundle.identity.clone())]),
+        ..RuntimeConfig::default()
+    };
+    config
+        .kernel_execution
+        .permissions
+        .insert(KernelExecutionPermission {
+            provider: provider.into(),
+            artifact_format: "nvidia:cubin".into(),
+            publisher: PUBLISHER.into(),
+        });
+    config
+}
+
+/// Writes `bundle` where the Runtime looks a digest up.
+fn publish(directory: &Path, bundle: &KernelBundle) {
+    let name = format!("{}.tar", bundle.manifest.digest().value);
+    std::fs::write(directory.join(name), &bundle.archive).expect("writes the bundle");
+}
+
+/// The CUDA Provider without the built-in `gated-matmul`, so that graph
+/// fusion leaves a `silu-mul` node. No Runtime switch turns off that fusion
+/// alone.
+struct WithoutGatedMatmul(Arc<CudaProvider>);
+
+impl Provider for WithoutGatedMatmul {
+    fn metadata(&self) -> ProviderMetadata {
+        self.0.metadata()
+    }
+    fn register(&self, registry: &mut ProviderRegistry) -> Result<(), ProviderError> {
+        self.0.register(registry)
+    }
+    fn health(&self) -> ProviderHealth {
+        self.0.health()
+    }
+    fn health_report(&self) -> magnetar_runtime::ProviderHealthReport {
+        self.0.health_report()
+    }
+    fn status_snapshot(&self) -> magnetar_runtime::ProviderStatusSnapshot {
+        self.0.status_snapshot()
+    }
+    fn capability_health(
+        &self,
+        capability: &magnetar_runtime::CapabilityBinding,
+    ) -> Option<magnetar_runtime::CapabilityHealth> {
+        self.0.capability_health(capability)
+    }
+    fn devices(&self) -> Vec<Arc<dyn Device>> {
+        self.0.devices()
+    }
+    fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
+        let mut advertisements = self.0.kernel_advertisements();
+        advertisements.retain(|advertisement| advertisement.id.operator.name() != "gated-matmul");
+        advertisements
+    }
+    fn initialize(&self) -> Result<(), ProviderError> {
+        self.0.initialize()
+    }
+    fn shutdown(&self) -> Result<(), ProviderError> {
+        self.0.shutdown()
+    }
+    fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
+        self.0.execution_api()
+    }
+    fn kernel_compilation_capability(
+        &self,
+    ) -> Option<magnetar_runtime::kernel_compilation::KernelCompilationCapabilityDescriptor> {
+        self.0.kernel_compilation_capability()
+    }
+    fn kernel_compilation_api(
+        &self,
+    ) -> Option<&dyn magnetar_runtime::kernel_compilation::ProviderKernelCompilationApi> {
+        self.0.kernel_compilation_api()
+    }
+    fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
+        self.0.kernel_preparation_api()
+    }
+    fn expert_popularity_api(
+        &self,
+    ) -> Option<Arc<dyn magnetar_provider_api::expert_popularity::ProviderExpertPopularityApi>>
+    {
+        self.0.expert_popularity_api()
+    }
+    fn supports_multi_step_decode(&self) -> bool {
+        self.0.supports_multi_step_decode()
+    }
+    fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
+        self.0.free_memory_bytes(device)
+    }
+}
+
+/// The least free Device memory seen.
+struct LowWater {
+    provider: Arc<CudaProvider>,
+    device: DeviceId,
+    least: u64,
+}
+
+impl LowWater {
+    fn free(&self) -> u64 {
+        self.provider
+            .free_memory_bytes(&self.device)
+            .expect("CUDA reports free memory")
+    }
+
+    fn sample(&mut self) {
+        self.least = self.least.min(self.free());
+    }
+}
+
+struct Run {
+    tokens: Vec<u32>,
+    prompt_tokens: usize,
+    ttft_ms: f64,
+    tpot_ms: f64,
+    end_to_end_ms: f64,
+    gaps_ms: Vec<f64>,
+    /// Dispatches observed of each pinned kernel, by name.
+    pinned: BTreeMap<String, usize>,
+}
+
+fn millis(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1_000.0
+}
+
+fn request() -> ProductionGenerationRequest {
+    ProductionGenerationRequest {
+        prompt: PromptInput::PlainText(REAL_PROMPT.into()),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(NEW_TOKENS),
+        max_generation_millis: None,
+    }
+}
+
+fn run(model: &mut ProductionLoadedModel, memory: &mut LowWater) -> Run {
+    let started = Instant::now();
+    let mut tokens = Vec::new();
+    let mut arrivals = Vec::new();
+    let generation = model
+        .generate_streaming(request(), None, &mut |event| {
+            if let GenerationStreamEvent::Token { token_id, .. } = event {
+                arrivals.push(Instant::now());
+                tokens.push(token_id);
+                memory.sample();
+            }
+            ControlFlow::Continue(())
+        })
+        .expect("the request generates");
+    let end_to_end_ms = millis(started.elapsed());
+    assert!(arrivals.len() > 1, "a run generates several tokens");
+    let gaps_ms: Vec<f64> = arrivals
+        .windows(2)
+        .map(|pair| millis(pair[1] - pair[0]))
+        .collect();
+    let mut pinned = BTreeMap::new();
+    for observation in generation.observer.observations() {
+        if let Some((_, rest)) = observation.message.split_once("pinned-kernel=") {
+            let name = rest.split_whitespace().next().unwrap_or_default();
+            *pinned.entry(name.to_owned()).or_insert(0) += 1;
+        }
+    }
+    Run {
+        prompt_tokens: generation.result.output.usage.prompt_tokens,
+        ttft_ms: millis(arrivals[0] - started),
+        tpot_ms: gaps_ms.iter().sum::<f64>() / gaps_ms.len() as f64,
+        end_to_end_ms,
+        gaps_ms,
+        tokens,
+        pinned,
+    }
+}
+
+fn report(arm: &str, label: &str, run: &Run) {
+    println!(
+        "[cuda] {arm} {label}: {} tokens, TTFT {:.1} ms, TPOT {:.1} ms, end-to-end {:.0} ms",
+        run.tokens.len(),
+        run.ttft_ms,
+        run.tpot_ms,
+        run.end_to_end_ms,
+    );
+}
+
+/// A cold, a warmup and the measured requests of one arm.
+fn arm(name: &str, model: &mut ProductionLoadedModel, memory: &mut LowWater) -> Vec<Run> {
+    memory.least = u64::MAX;
+    memory.sample();
+    let mut runs = Vec::new();
+    for index in 0..2 + MEASURED_RUNS {
+        let label = match index {
+            0 => "cold".to_owned(),
+            1 => "warmup".to_owned(),
+            _ => format!("measured #{}", index - 2),
+        };
+        let run = run(model, memory);
+        report(name, &label, &run);
+        runs.push(run);
+    }
+    let summary = |values: Vec<f64>| summarize(&values).expect("finite samples");
+    let measured = &runs[2..];
+    let ttft = summary(measured.iter().map(|run| run.ttft_ms).collect());
+    let tpot = summary(measured.iter().map(|run| run.tpot_ms).collect());
+    let gaps = summary(
+        measured
+            .iter()
+            .flat_map(|run| run.gaps_ms.clone())
+            .collect(),
+    );
+    println!(
+        "[cuda] {name}: TTFT p50 {:.1} p95 {:.1} ms, TPOT p50 {:.2} p95 {:.2} ms, \
+         inter-token p50 {:.2} p95 {:.2} ms",
+        ttft.median, ttft.p95, tpot.median, tpot.p95, gaps.median, gaps.p95,
+    );
+    println!(
+        "[device] {} prompt tokens: generated token ids {:?}",
+        runs[0].prompt_tokens, runs[0].tokens
+    );
+    runs
+}
+
+fn greedy(logits: &[f32]) -> u32 {
+    let mut best = 0;
+    for (index, value) in logits.iter().enumerate() {
+        if *value > logits[best] {
+            best = index;
+        }
+    }
+    u32::try_from(best).expect("a token id")
+}
+
+/// One greedy request step by step, revoking the kernel halfway. Returns the
+/// tokens, and whether a captured step still held the kernel at the
+/// revocation.
+fn revoke_halfway(
+    model: &mut ProductionLoadedModel,
+    revoked: &KernelTrustStore,
+    steps: usize,
+) -> (Vec<u32>, bool) {
+    let mut session = model
+        .begin_step_session(PromptInput::PlainText(REAL_PROMPT.into()), steps)
+        .expect("a step session opens");
+    let mut tokens = vec![greedy(&model.step_prefill(&mut session).expect("prefill"))];
+    model
+        .step_commit(&mut session, tokens[0])
+        .expect("prefill commits");
+    let mut held = false;
+    for step in 1..steps {
+        if step == steps / 2 {
+            let revocations = model.revoke_delivered_kernels(revoked);
+            assert_eq!(revocations.len(), 1, "one delivered kernel");
+            match &revocations[0].release_error {
+                Some(KernelPreparationError::InUse) => held = true,
+                None => {}
+                Some(error) => panic!("release failed: {error:?}"),
+            }
+        }
+        let token = greedy(&model.step_decode(&mut session).expect("decode"));
+        model
+            .step_commit(&mut session, token)
+            .expect("decode commits");
+        tokens.push(token);
+        if held && step == steps / 2 {
+            // The step after the revocation dropped the captured steps.
+            let again = model.revoke_delivered_kernels(revoked);
+            assert_eq!(again.len(), 1);
+            assert_eq!(again[0].release_error, None, "released once dropped");
+        }
+    }
+    model.step_finish(&mut session).expect("finishes");
+    (tokens, held)
+}
+
+#[test]
+#[ignore = "needs a CUDA Device, NVRTC and the real checkpoint"]
+fn external_kernel_serves_a_real_checkpoint() {
+    let cuda = Arc::new(CudaProvider::new());
+    assert!(cuda.is_available(), "no CUDA Device");
+    let device = cuda.devices()[0].id().clone();
+    let provider_name = cuda.metadata().name;
+    let target = cuda
+        .kernel_preparation_api()
+        .expect("the CUDA Provider prepares precompiled kernels")
+        .capability()
+        .targets
+        .into_iter()
+        .find(|target| target.device == DeviceBinding::new(device.clone()))
+        .expect("the first Device takes precompiled kernels");
+    let checkpoint = load_real_checkpoint(NEW_TOKENS);
+    let fixture = production_model_fixture(
+        checkpoint.ingested.manifest.clone(),
+        checkpoint.tokenizer_metadata,
+        checkpoint.tokenizer,
+    )
+    .expect("the checkpoint's fixture");
+    let width = fixture.config.architecture.intermediate_size;
+    let hidden = fixture.config.architecture.hidden_size;
+    let key = ephemeral_key();
+
+    let mut qualified = Vec::new();
+    for (kernel, delivered) in [
+        (Fixture::SiluMul, [1, width]),
+        (Fixture::RmsNorm, [1, hidden]),
+    ] {
+        let image = compile_cubin(kernel.source(), &target.architecture)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let measured = qualify(
+            cuda.as_ref(),
+            &ReferenceCpuProvider::new(),
+            kernel,
+            &image,
+            &target,
+            delivered,
+            &key,
+        );
+        let bundle = KernelBundle::sign(
+            kernel,
+            delivered[0],
+            delivered[1],
+            &target.architecture,
+            &image,
+            &key,
+        )
+        .expect("bundles");
+        let record = evidence(
+            kernel,
+            &bundle,
+            &target.architecture,
+            &cuda.metadata().version,
+            &ReferenceCpuProvider::new(),
+            &measured.outcome,
+        );
+        println!(
+            "[qualification] {kernel:?} on {}: {:?} over {:?}, max absolute {:e}, \
+             max relative {:e}, tolerance {:e}; preparation {:.2} ms, first launch {:.3} ms",
+            target.architecture,
+            record.record.status(),
+            shapes(delivered),
+            measured.outcome.max_absolute_error,
+            measured.outcome.max_relative_error,
+            tolerance(kernel).absolute.unwrap_or_default(),
+            millis(measured.preparation),
+            millis(measured.first_launch),
+        );
+        assert_eq!(record.record.status(), QualificationStatus::Qualified);
+        qualified.push((bundle, record));
+    }
+    let (bundle, record) = qualified.swap_remove(0);
+    let (named, _) = qualified.swap_remove(0);
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    publish(directory.path(), &named);
+    let component = kernel_package(&[&bundle], &[named.descriptor()]).expect("the Component");
+    let config = configuration(
+        &provider_name,
+        Fixture::SiluMul,
+        &bundle,
+        Some(directory.path()),
+    );
+
+    let started = Instant::now();
+    let source = ComponentServedSource::new(load(&component)).expect("the listing");
+    let loaded = millis(started.elapsed());
+    let descriptor = source.descriptors().expect("lists").remove(0);
+    let started = Instant::now();
+    let read = read_bounded_bundle(
+        &source,
+        &descriptor,
+        &SourceReadLimits::default(),
+        &mut || 0,
+    )
+    .expect("the Component serves silu-mul");
+    println!(
+        "[cuda] kernel-package Component: {} bytes, silu-mul archive {} bytes; loaded in \
+         {loaded:.2} ms, bundle read in {:.3} ms",
+        component.len(),
+        read.bytes.len(),
+        millis(started.elapsed()),
+    );
+    assert_eq!(read.bytes, bundle.archive);
+
+    let runtime = Runtime::builder()
+        .config(config.clone())
+        .build()
+        .expect("the Runtime builds");
+    let claimed = &source.resolvable()[0];
+    let (found, resolved) = runtime
+        .resolve_kernel_bundle(&claimed.manifest_digest)
+        .expect("rmsnorm is in the configured directory");
+    let read = read_bounded_bundle(&found, &resolved, &SourceReadLimits::default(), &mut || 0)
+        .expect("the directory serves rmsnorm");
+    assert_eq!(read.bytes, named.archive);
+    println!(
+        "[cuda] rmsnorm: named by the Component, {} bytes resolved from the configured \
+         directory; not delivered to the model",
+        read.bytes.len()
+    );
+
+    let mut memory = LowWater {
+        provider: cuda.clone(),
+        device: device.clone(),
+        least: u64::MAX,
+    };
+    let free_before_load = memory.free();
+    set_production_runtime_config(Some(config));
+    let model = ProductionLoadedModel::load_with_component(
+        fixture,
+        checkpoint.ingested.payload_source.as_ref(),
+        checkpoint.trust_store,
+        Arc::new(WithoutGatedMatmul(cuda.clone())),
+        Some(checkpoint.component),
+    );
+    set_production_runtime_config(None);
+    let mut model = model.expect("the model loads on CUDA");
+    let peak = |memory: &LowWater| {
+        free_before_load.saturating_sub(memory.least) as f64 / (1024.0 * 1024.0)
+    };
+    println!(
+        "[cuda] gated-matmul fusion off in both arms; silu-mul [1, {width}] pinned in the \
+         external arm; rmsnorm stays built-in"
+    );
+
+    let built_in = arm("built-in", &mut model, &mut memory);
+    println!(
+        "[cuda] built-in: peak Device memory {:.1} MiB",
+        peak(&memory)
+    );
+    let expected = built_in[0].tokens.clone();
+    for run in &built_in {
+        assert_eq!(run.tokens, expected, "greedy decoding repeats");
+        assert!(run.pinned.is_empty(), "{:?}", run.pinned);
+    }
+
+    let trusted = trust(&bundle);
+    let records = [record];
+    let started = Instant::now();
+    let delivered = model
+        .deliver_kernel(
+            &KernelDeliveryRequest {
+                source: &source,
+                descriptor: &descriptor,
+                limits: SourceReadLimits::default(),
+                trust: &trusted,
+                signature: Some(&bundle.signature),
+                evidence: &records,
+                operator: Fixture::SiluMul.operator(),
+                provider: ProviderBinding::new(provider_name.clone()),
+                device: DeviceBinding::new(device.clone()),
+            },
+            &mut || 0,
+        )
+        .expect("the bundle is delivered");
+    println!(
+        "[cuda] delivery, preparation included: {:.2} ms",
+        millis(started.elapsed())
+    );
+
+    let external = arm("external", &mut model, &mut memory);
+    println!(
+        "[cuda] external: peak Device memory {:.1} MiB",
+        peak(&memory)
+    );
+    let mut dispatches = 0;
+    for run in &external {
+        assert_eq!(run.tokens, expected, "the external kernel changes no token");
+        for (name, count) in &run.pinned {
+            assert_eq!(name, &delivered.kernel.name);
+            dispatches += count;
+        }
+    }
+    println!("[cuda] external kernel dispatches observed: {dispatches} (replayed steps add none)");
+    assert!(dispatches > 0, "the external kernel never ran");
+
+    let revoked = trusted.clone().revoke_key(bundle.signature.key_id.clone());
+    let (tokens, held) = revoke_halfway(&mut model, &revoked, expected.len());
+    assert_eq!(tokens, expected, "the built-in takes over unchanged");
+    if held {
+        println!(
+            "[cuda] a captured step held the external kernel: release refused, then \
+             accepted once the built-in took over"
+        );
+    } else {
+        println!("[cuda] the external kernel did NOT run inside a captured step");
+    }
+    let after = run(&mut model, &mut memory);
+    report("revoked", "request", &after);
+    assert_eq!(after.tokens, expected);
+    assert!(after.pinned.is_empty(), "{:?}", after.pinned);
+    model.unload().expect("unloads");
+}
+
+// Without a Device: what the bench concludes, and what the Runtime accepts.
+
+#[test]
+fn a_comparison_beyond_tolerance_gives_rejected_evidence() {
+    let bundle = KernelBundle::sign(Fixture::SiluMul, 1, 4, "sm_86", b"cubin", &ephemeral_key())
+        .expect("bundles");
+    let status = |outcome: &DifferentialOutcome| {
+        evidence(
+            Fixture::SiluMul,
+            &bundle,
+            "sm_86",
+            "1",
+            &ReferenceCpuProvider::new(),
+            outcome,
+        )
+        .record
+        .status()
+    };
+    let expected = [1.0, -2.0, 0.0, 8.0];
+    assert_eq!(
+        status(&compare(&expected, &expected)),
+        QualificationStatus::Qualified
+    );
+    for wrong in [
+        vec![1.0, -2.0, 0.0, 8.01],
+        vec![1.0, -2.0, f32::NAN, 8.0],
+        vec![1.0, -2.0, 0.0],
+    ] {
+        assert_eq!(
+            status(&compare(&wrong, &expected)),
+            QualificationStatus::Rejected,
+            "{wrong:?}"
+        );
+    }
+}
+
+/// The Reference CPU saying it prepares CUBINs. Nothing is launched.
+struct PreparesOnly {
+    inner: ReferenceCpuProvider,
+    ids: Mutex<PreparedKernelIdAllocator>,
+}
+
+fn reference_target(provider: &ReferenceCpuProvider) -> KernelPreparationTarget {
+    KernelPreparationTarget {
+        device: DeviceBinding::new(provider.devices()[0].id().clone()),
+        format: magnetar_runtime::kernel_artifact_manifest::KernelArtifactFormat::new(
+            "nvidia", "cubin",
+        ),
+        architecture: "sm_86".into(),
+        limits: Default::default(),
+    }
+}
+
+impl Provider for PreparesOnly {
+    fn metadata(&self) -> ProviderMetadata {
+        self.inner.metadata()
+    }
+    fn register(&self, registry: &mut ProviderRegistry) -> Result<(), ProviderError> {
+        self.inner.register(registry)
+    }
+    fn devices(&self) -> Vec<Arc<dyn Device>> {
+        self.inner.devices()
+    }
+    fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
+        Some(self)
+    }
+}
+
+impl ProviderKernelPreparationApi for PreparesOnly {
+    fn capability(&self) -> KernelPreparationCapability {
+        KernelPreparationCapability {
+            targets: vec![reference_target(&self.inner)],
+        }
+    }
+
+    fn prepare(
+        &self,
+        request: KernelPreparationRequest,
+    ) -> Result<PreparedKernelHandle, KernelPreparationError> {
+        let operator = &request.semantic.operators[0];
+        let mut advertisement = self
+            .inner
+            .kernel_advertisements()
+            .into_iter()
+            .find(|advertisement| &advertisement.id.operator == operator)
+            .expect("the Reference CPU implements the operator");
+        let blob = signed_digest_string(&request.blob);
+        advertisement.id.name = format!("test.prepared/{blob}");
+        advertisement.id.build_fingerprint = Some(blob.clone());
+        advertisement.id.conformance_profile = None;
+        advertisement.fusion = None;
+        advertisement.devices = BTreeSet::from([request.device.clone()]);
+        advertisement.artifact = Some(KernelArtifactBinding {
+            compiled_artifact: CompiledKernelArtifactId::from_digest(blob),
+            source_artifact: None,
+            build_fingerprint: Some(request.bundle.key()),
+        });
+        let id: PreparedKernelId = self.ids.lock().unwrap().allocate();
+        Ok(PreparedKernelHandle { id, advertisement })
+    }
+
+    fn release(&self, _id: &PreparedKernelId) -> Result<(), KernelPreparationError> {
+        Ok(())
+    }
+}
+
+/// How the bundle reaches the Runtime.
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    Embedded,
+    /// Named by a Component, resolved from a configured directory.
+    Named,
+}
+
+#[test]
+fn the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence() {
+    for (fixture, route) in Fixture::ALL
+        .into_iter()
+        .flat_map(|fixture| [(fixture, Route::Embedded), (fixture, Route::Named)])
+    {
+        let case = format!("{fixture:?} {route:?}");
+        let bundle = KernelBundle::sign(fixture, 1, 8, "sm_86", b"cubin", &ephemeral_key())
+            .expect("bundles");
+        let provider = PreparesOnly {
+            inner: ReferenceCpuProvider::new(),
+            ids: Mutex::new(PreparedKernelIdAllocator::default()),
+        };
+        let name = provider.metadata().name;
+        let version = provider.metadata().version;
+        let device = reference_target(&provider.inner).device;
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let component = match route {
+            Route::Embedded => kernel_package(&[&bundle], &[]),
+            Route::Named => {
+                publish(directory.path(), &bundle);
+                kernel_package(&[], &[bundle.descriptor()])
+            }
+        }
+        .expect("the Component");
+        let served = ComponentServedSource::new(load(&component)).expect("the listing");
+        let mut runtime = Runtime::builder()
+            .register_provider(Arc::new(provider))
+            .config(configuration(
+                &name,
+                fixture,
+                &bundle,
+                matches!(route, Route::Named).then(|| directory.path()),
+            ))
+            .build()
+            .expect("the Runtime builds");
+        let found;
+        let (source, descriptor): (&dyn KernelArtifactSource, SourceBundleDescriptor) = match route
+        {
+            Route::Embedded => (&served, served.descriptors().expect("lists").remove(0)),
+            Route::Named => {
+                assert!(served.descriptors().expect("lists").is_empty(), "{case}");
+                let (directory, descriptor) = runtime
+                    .resolve_kernel_bundle(&served.resolvable()[0].manifest_digest)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                found = directory;
+                (&found, descriptor)
+            }
+        };
+        let trusted = trust(&bundle);
+        let mut deliver = |records: &[KernelQualificationEvidence]| {
+            runtime.deliver_kernel(
+                &KernelDeliveryRequest {
+                    source,
+                    descriptor: &descriptor,
+                    limits: SourceReadLimits::default(),
+                    trust: &trusted,
+                    signature: Some(&bundle.signature),
+                    evidence: records,
+                    operator: fixture.operator(),
+                    provider: ProviderBinding::new(name.clone()),
+                    device: device.clone(),
+                },
+                &mut || 0,
+            )
+        };
+        let rejected = DifferentialOutcome {
+            error_behavior_match: false,
+            ..DifferentialOutcome::matching()
+        };
+        // The stand-in is the Reference CPU: evidence must name another oracle.
+        let record = |outcome| {
+            let mut evidence = evidence(
+                fixture,
+                &bundle,
+                "sm_86",
+                &version,
+                &ReferenceCpuProvider::new(),
+                outcome,
+            );
+            evidence.record.oracle.provider = ProviderBinding::new("stand-in-oracle");
+            [evidence]
+        };
+        assert!(deliver(&record(&rejected)).is_err(), "{case}");
+        let delivered = deliver(&record(&DifferentialOutcome::matching()))
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(delivered.record.identity(), &bundle.identity, "{case}");
+        assert_eq!(runtime.kernel_pin_refusals().count(), 0, "{case}");
+    }
+}
+
+/// The bench's oracle side, on the invocations it also gives the Device.
+#[test]
+fn the_bench_launches_each_operator_on_the_reference_cpu() {
+    let reference = ReferenceCpuProvider::new();
+    for fixture in Fixture::ALL {
+        let advertisement = reference
+            .kernel_advertisements()
+            .into_iter()
+            .find(|advertisement| advertisement.id.operator == fixture.operator())
+            .expect("the Reference CPU implements the operator");
+        let inputs = vec![vec![1.0; 21]; if fixture == Fixture::SiluMul { 2 } else { 1 }];
+        let attributes = if fixture == Fixture::SiluMul {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([("epsilon".into(), OperatorAttributeValue::Float(1e-12))])
+        };
+        let output = launch_once(&reference, &advertisement, &inputs, [3, 7], &attributes)
+            .unwrap_or_else(|error| panic!("{fixture:?}: {error}"))
+            .output;
+        // silu(1) * 1, and a row of ones normalized.
+        let expected = match fixture {
+            Fixture::SiluMul => 1.0 / (1.0 + (-1.0_f32).exp()),
+            Fixture::RmsNorm => 1.0,
+        };
+        assert!(
+            evaluate_differential(&compare(&output, &[expected; 21]), &tolerance(fixture)).is_ok(),
+            "{fixture:?}: {output:?}"
+        );
+    }
+}
+
+/// A Provider that prepares and cannot launch: the bench goes through every
+/// shape, releases each kernel and reports the failure as a mismatch.
+#[test]
+fn a_kernel_that_does_not_launch_is_not_qualified() {
+    let provider = PreparesOnly {
+        inner: ReferenceCpuProvider::new(),
+        ids: Mutex::new(PreparedKernelIdAllocator::default()),
+    };
+    let target = reference_target(&provider.inner);
+    for fixture in Fixture::ALL {
+        let measured = qualify(
+            &provider,
+            &ReferenceCpuProvider::new(),
+            fixture,
+            b"cubin",
+            &target,
+            [1, 64],
+            &ephemeral_key(),
+        );
+        assert!(!measured.outcome.error_behavior_match, "{fixture:?}");
+    }
+}

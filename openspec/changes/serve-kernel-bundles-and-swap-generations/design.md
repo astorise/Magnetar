@@ -73,36 +73,36 @@ world kernel-package {
 - A `resolvable` descriptor is resolved by the Runtime from operator-configured sources through `ArtifactSourceAuthority`, looking up the manifest digest. The Component supplies nothing else: no URL, no credentials.
 - The observed source is `ComponentServed { component_digest }` for embedded bytes, and the authorized OCI locator for resolved ones.
 
-### D3. Generation references
+### D3. Who holds a kernel
 
-```text
-GenerationRef = (KernelId, PreparedKernelGeneration)
-```
+Each delivered bundle gets its own `KernelId`, at generation 1, so a generation is one delivered kernel.
 
-- Each holder of dispatch-ready state records the set of generations it can launch and holds a counted lease on each:
-  - a Ready Plan;
-  - a step capture (CPU or CUDA);
-  - an in-flight request's plan.
-- `retire_prepared_kernel` moves a generation to draining. It is destroyed, and its Provider module released, only when its lease count is zero. The rollback window still applies (`destroy_prepared_kernel_with_rollback_window`).
-- Leases are released on plan drop, capture release and request completion or cancellation. A leak shows up as a draining generation that never reaches zero, which is observable and tested.
+- A lease is not counted per generation. A plan holds the `KernelPinSet` it was prepared under, and the set is in use while a plan refers to it (the count of its shared reference, less the registry's own). There is no bookkeeping per token.
+- A cached plan is not a holder: the drain drops the cached plans of every set not in force before it counts. A running request owns a copy of its plan. A closed step session and a registered prefix give their set up.
+- A recording or decode program is not a holder. It is keyed on the set's id, and is dropped once the set has no holder, before the kernel is released. Set ids are never reused, except that of the empty set, which is dropped like the others.
+- A kernel is to be released once it was pinned, is not pinned now and is not kept for rollback, or is revoked. A replaced kernel is released when no set in use contains it. A revoked one is released at once (D5). A refused release is tried again when no set in use contains the kernel.
+- The registry then forgets a released, unrevoked kernel, so that the bundle can be delivered again.
+- `ProductionLoadedModel` does this; a host driving a `Runtime` alone releases only on revocation.
+- A leak shows up in the report as a draining kernel whose holders never reach zero.
+
+`kernel_generation_leases.rs` stays an unwired model of several generations of one `KernelId`.
 
 ### D4. Promotion boundary
 
-- Promotion publishes a new registry revision. The safe boundary is the plan: a plan resolved before the revision keeps its generations, and the next plan resolution after it picks N+1.
-- A request that is mid-decode keeps its plan, hence N, to completion. This matches `Plan Switch Occurs At Safe Generation Boundary` and `Dynamic Tuning Publication Preserves In-Flight Execution`.
-- Capture keys gain the generation set:
-  - a capture keyed on N is not reused by a step resolved to N+1, which records a new capture;
-  - the old capture is released when no pooled set references it, releasing its leases.
+- A change of pin is the live promotion. The safe boundary is the plan: a plan prepared before it keeps its kernels, and the next plan picks the new ones.
+- A request that is mid-decode keeps its plan, hence its kernels, to completion. This matches `Plan Switch Occurs At Safe Generation Boundary` and `Dynamic Tuning Publication Preserves In-Flight Execution`.
+- The Runtime's recording keys carry the plan's pin set id; Provider capture keys are unchanged. A step under another set records again.
+- Promotion of another generation of one `KernelId` is not live.
 
 ### D5. Rollback and revocation
 
-- **Rollback** re-promotes the retained generation N while it is inside its window; otherwise rollback fails with a structured error. Draining N+1 then follows D3.
-- **Revocation** removes the generation from selection immediately. In-flight requests then follow `RevocationInFlightPolicy`:
-  - `AllowToComplete`: they finish on it;
-  - `CancelIfSafe`: they are cancelled at the next step boundary;
-  - `FailClosed`: they fail there with a structured error.
-
-  Draining applies in every case.
+- **Rollback** swaps back to the bundle the operator's last swap replaced. The window holds that one bundle, until the operator's next swap or until the host ends it. A released bundle is refused (`Released`) and must be delivered again.
+- **Revocation** removes the kernel from selection immediately and asks the Provider to release it at once, whatever requests hold it: a running request selects again at its next step, so none dispatches the kernel again. The Provider refuses (`InUse`) while a capture or a launch needs the kernel, and the release is retried once no request holds it.
+- `RevocationInFlightPolicy`, set by the deployment, applies to a step session whose pins hold the revoked kernel:
+  - `AllowToComplete` (default): it completes, never on the revoked kernel;
+  - `CancelIfSafe`: it is cancelled at the next step boundary;
+  - `FailClosed` and `ProviderSpecific`: it fails there with a structured error, as no Provider has a policy of its own.
+- A refused session is closed by the model, so the kernel is released without waiting for the host.
 - Revocation survives re-import (`Revocation Survives Re-Import`).
 
 ### D6. Promotion policy (RFC Q9, decided)

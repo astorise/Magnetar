@@ -119,7 +119,8 @@ pub(crate) fn input_axes(operator: &OperatorId, input: usize) -> Option<&'static
 }
 
 /// The only shapes a kernel built for `specialization` takes: its required
-/// inputs and its output. `None` when the specialization does not fix them.
+/// and bound inputs and its output. `None` when the specialization does not fix
+/// them.
 pub fn specialized_operand_shapes(
     operator: &OperatorId,
     specialization: &KernelManifestSpecialization,
@@ -134,10 +135,13 @@ pub fn specialized_operand_shapes(
         "silu-mul" | "rmsnorm" => &["rows", "width"],
         _ => return None,
     };
-    let inputs = shared_initial_operator_catalog()
-        .get(operator)
-        .ok()?
-        .min_inputs;
+    let spec = shared_initial_operator_catalog().get(operator).ok()?;
+    let inputs = spec.min_inputs + specialization.bound_inputs.len();
+    let trailing = (spec.min_inputs..inputs)
+        .all(|input| specialization.bound_inputs.contains(&(input as u64)));
+    if !trailing || inputs > spec.inputs {
+        return None;
+    }
     Some(KernelOperandShapes {
         inputs: (0..inputs)
             .map(|input| shape(input_axes(operator, input)?))

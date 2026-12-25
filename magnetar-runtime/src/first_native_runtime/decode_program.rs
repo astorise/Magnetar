@@ -246,19 +246,26 @@ impl StepInputs {
 pub(super) struct ProgramBasis {
     /// The Model Instance's mutation version.
     instance_revision: u64,
-    /// The Kernel Registry's revision.
+    /// The Kernel Registry's bound revision: a pin change keeps a program.
     registry_revision: u64,
+    /// The pins of the step's plan.
+    pin_set: KernelPinSetId,
 }
 
 impl ProgramBasis {
-    fn of(runtime: &Runtime, instance: &ModelInstanceId) -> Result<Self, InferenceApiError> {
+    fn of(
+        runtime: &Runtime,
+        instance: &ModelInstanceId,
+        plan: &PreparedExecutionPlan,
+    ) -> Result<Self, InferenceApiError> {
         Ok(Self {
             instance_revision: runtime
                 .model_instance(instance)
                 .map_err(InferenceApiError::from)?
                 .definition
                 .mutation_version,
-            registry_revision: runtime.kernel_registry().revision(),
+            registry_revision: runtime.kernel_registry().bound_revision(),
+            pin_set: plan.pin_set.id(),
         })
     }
 }
@@ -678,7 +685,7 @@ pub(super) fn replay(
     // Everything the replay needs is checked before the first Kernel runs: a
     // step that stops half way would have to run again per node. That its
     // Kernels are still active is the basis' check: a Kernel stops being
-    // active only under a new revision of the registry.
+    // active only under a new bound revision of the registry.
     for event in &program.events {
         let ProgramEvent::Submission(submission) = event else {
             continue;
@@ -956,6 +963,17 @@ pub(super) enum ProgramSlot {
     Declined,
 }
 
+impl ProgramSlot {
+    /// The pin set the slot's steps were made under.
+    pub(super) fn pin_set(&self) -> Option<KernelPinSetId> {
+        match self {
+            Self::Ready(program) => Some(program.basis.pin_set),
+            Self::Observing(observed) => observed.as_ref().map(|step| step.basis.pin_set),
+            Self::Declined => None,
+        }
+    }
+}
+
 impl Default for ProgramSlot {
     fn default() -> Self {
         Self::Observing(None)
@@ -981,7 +999,7 @@ impl E2eRuntimeModelExecutionEngine {
         selecting: Option<&DeviceSelectionPlan<'_>>,
     ) -> Result<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>), InferenceApiError> {
         let key = Self::kv_state_key(request);
-        let basis = ProgramBasis::of(runtime, model_instance)?;
+        let basis = ProgramBasis::of(runtime, model_instance, execution_plan)?;
         let mut observed = match self.step_replay.take_program(&key) {
             // This step runs per node and observes again.
             ProgramSlot::Ready(program) if program.basis != basis => {

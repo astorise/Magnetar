@@ -1026,8 +1026,9 @@ impl PerNodeCausalEvent {
         }
     }
 
-    pub(super) fn with_pin(mut self, registry: &KernelRegistry, kernel: &KernelId) -> Self {
-        if registry.is_pinned(kernel) {
+    /// Names `kernel` when `pins`, the plan's, hold it.
+    pub(super) fn with_pin(mut self, pins: &KernelPinSet, kernel: &KernelId) -> Self {
+        if pins.contains(kernel) {
             self.pinned_kernel = Some(kernel.name.clone());
         }
         self
@@ -1340,7 +1341,12 @@ fn dispatch_reference_cpu_operator_multi_inner(
             InferenceApiObservationKind::PreparedKernelResolved,
             node.clone(),
         )
-        .with_pin(registry, selection.kernel()),
+        .with_pin(
+            ctx.prepared_plan
+                .as_deref()
+                .map_or(registry.pins(), |plan| &plan.pin_set),
+            selection.kernel(),
+        ),
     );
     let mut plan = match &selection {
         HotPathKernelSelection::Prepared(prepared) => {
@@ -1951,10 +1957,10 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
     let candidate = match &ctx.internal_selection {
         Some((key, candidate)) if *key == selection_key => candidate.clone(),
         _ => {
-            let selection = ctx
-                .runtime
-                .kernel_registry()
-                .select(&selection_request)
+            let registry = ctx.runtime.kernel_registry();
+            let pins = ctx.prepared_plan.as_deref().map(|plan| &plan.pin_set);
+            let selection = registry
+                .select_under(&selection_request, pins.unwrap_or(registry.pins()))
                 .map_err(|error| InferenceApiError::KernelUnavailable {
                     reason: format!("{operation_id}: {error}"),
                 })?;

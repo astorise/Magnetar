@@ -41,6 +41,8 @@ mod tests_early_prefill_refusal;
 #[cfg(test)]
 mod tests_expert_ranking;
 #[cfg(test)]
+mod tests_external_kernel;
+#[cfg(test)]
 mod tests_fp8_logits;
 #[cfg(test)]
 mod tests_gemma4_logits;
@@ -54,6 +56,8 @@ mod tests_gguf_real_checkpoint_smoke;
 mod tests_glm_logits;
 #[cfg(test)]
 mod tests_gptq_real_checkpoint;
+#[cfg(test)]
+mod tests_kernel_package_component;
 #[cfg(test)]
 mod tests_kev_real_head;
 #[cfg(test)]

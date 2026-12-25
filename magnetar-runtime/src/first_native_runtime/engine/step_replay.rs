@@ -37,8 +37,8 @@ pub(in crate::first_native_runtime) struct StepReplayState {
     pub(in crate::first_native_runtime) programs:
         Mutex<BTreeMap<String, super::super::decode_program::ProgramSlot>>,
     pub(in crate::first_native_runtime) program_stats: Mutex<DecodeProgramStats>,
-    /// The registry selection epoch the recordings were made at.
-    selection_epoch: std::sync::atomic::AtomicU64,
+    /// The registry revocation epoch the recordings were made at.
+    revocation_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// What the decode programs did (`compile-decode-programs-at-load`).
@@ -56,10 +56,10 @@ pub struct DecodeProgramStats {
     pub last_decline: Option<String>,
 }
 
-/// A prefill recording's key: the prefill graph, its bucket length and the
-/// pooled store set its KV stores belong to.
+/// A prefill recording's key: the prefill graph, its bucket length, the
+/// pooled store set its KV stores belong to and the plan's pin set.
 pub(in crate::first_native_runtime) type PrefillRecordingKey =
-    (ExecutionGraphSemanticFingerprint, u64, u64);
+    (ExecutionGraphSemanticFingerprint, u64, u64, KernelPinSetId);
 
 /// Recorded bucketed prefills, and where each key is in its
 /// per-node / capture / replay sequence.
@@ -77,8 +77,10 @@ pub(in crate::first_native_runtime) struct PrefillRecordings {
 }
 
 /// A pooled decode recording's key (`reuse-decode-captures-across-requests`):
-/// the decode graph and the pooled store set its KV stores belong to.
-pub(in crate::first_native_runtime) type PooledDecodeKey = (ExecutionGraphSemanticFingerprint, u64);
+/// the decode graph, the pooled store set its KV stores belong to and the
+/// plan's pin set.
+pub(in crate::first_native_runtime) type PooledDecodeKey =
+    (ExecutionGraphSemanticFingerprint, u64, KernelPinSetId);
 
 /// Decode steps recorded for pooled store sets, and where each key is in
 /// its per-node / capture / replay sequence.
@@ -166,7 +168,7 @@ impl Default for StepReplayState {
             ),
             programs: Mutex::default(),
             program_stats: Mutex::default(),
-            selection_epoch: std::sync::atomic::AtomicU64::default(),
+            revocation_epoch: std::sync::atomic::AtomicU64::default(),
         }
     }
 }
@@ -483,6 +485,17 @@ impl StepReplay {
             .map_or(0, |decodes| decodes.recorded.len())
     }
 
+    /// The keys ready to capture or refused a capture (tests).
+    #[cfg(test)]
+    pub(in crate::first_native_runtime) fn marked_keys(&self) -> usize {
+        let prefills = self.0.prefills.lock().unwrap();
+        let decodes = self.0.pooled_decodes.lock().unwrap();
+        prefills.warmed.len()
+            + prefills.declined.len()
+            + decodes.warmed.len()
+            + decodes.declined.len()
+    }
+
     /// Turning programs off drops the ones held.
     pub(crate) fn set_program_enabled(&self, enabled: bool) {
         self.0.program_enabled.store(enabled, Ordering::Relaxed);
@@ -542,10 +555,10 @@ impl StepReplay {
         }
     }
 
-    /// Drops every captured step and program when a pin or a revocation
-    /// changed selection since they were made: a replay reads no registry.
-    pub(in crate::first_native_runtime) fn selection_changed(&self, epoch: u64) {
-        if self.0.selection_epoch.swap(epoch, Ordering::Relaxed) == epoch {
+    /// Drops every captured step and program when a revocation came since
+    /// they were made: a replay reads no registry.
+    pub(in crate::first_native_runtime) fn drop_on_revocation(&self, epoch: u64) {
+        if self.0.revocation_epoch.swap(epoch, Ordering::Relaxed) == epoch {
             return;
         }
         let mut released: Vec<RecordedDecodeStep> = Vec::new();
@@ -579,6 +592,34 @@ impl StepReplay {
         }
     }
 
+    /// Drops every recording and program made under one of `sets`.
+    pub(in crate::first_native_runtime) fn drop_pin_sets(&self, sets: &[KernelPinSetId]) {
+        if sets.is_empty() {
+            return;
+        }
+        let dropped = |set: &KernelPinSetId| sets.contains(set);
+        let mut released: Vec<RecordedDecodeStep> = Vec::new();
+        if let Ok(mut recorded) = self.0.recorded.lock() {
+            drop_recordings(&mut recorded, &dropped, &mut released);
+        }
+        if let Ok(mut prefills) = self.0.prefills.lock() {
+            prefills.warmed.retain(|key| !dropped(&key.3));
+            prefills.declined.retain(|key| !dropped(&key.3));
+            drop_recordings(&mut prefills.recorded, &dropped, &mut released);
+        }
+        if let Ok(mut decodes) = self.0.pooled_decodes.lock() {
+            decodes.warmed.retain(|key| !dropped(&key.2));
+            decodes.declined.retain(|key| !dropped(&key.2));
+            drop_recordings(&mut decodes.recorded, &dropped, &mut released);
+        }
+        if let Ok(mut programs) = self.0.programs.lock() {
+            programs.retain(|_, slot| !slot.pin_set().is_some_and(|set| dropped(&set)));
+        }
+        for step in released {
+            step.executor.release_step_capture(&step.capture);
+        }
+    }
+
     /// Forgets a request, releasing its capture.
     pub(in crate::first_native_runtime) fn release(&self, key: &str) {
         if let Ok(mut programs) = self.0.programs.lock() {
@@ -599,6 +640,21 @@ impl StepReplay {
     }
 }
 
+/// Moves the recordings made under a dropped pin set into `released`.
+fn drop_recordings<K: Ord>(
+    recorded: &mut BTreeMap<K, RecordedDecodeStep>,
+    dropped: &impl Fn(&KernelPinSetId) -> bool,
+    released: &mut Vec<RecordedDecodeStep>,
+) {
+    recorded.retain(|_, step| {
+        let keep = !dropped(&step.pin_set);
+        if !keep {
+            released.push(step.clone());
+        }
+        keep
+    });
+}
+
 /// What replaying a request's captured decode step needs.
 #[derive(Clone)]
 pub(in crate::first_native_runtime) struct RecordedDecodeStep {
@@ -606,6 +662,8 @@ pub(in crate::first_native_runtime) struct RecordedDecodeStep {
     /// The Provider holding the capture.
     pub(in crate::first_native_runtime) executor: Arc<dyn ProviderExecutionApi>,
     pub(in crate::first_native_runtime) provider: ProviderBinding,
+    /// The pins of the plan the step was captured under.
+    pub(in crate::first_native_runtime) pin_set: KernelPinSetId,
     /// The absolute position of the captured step.
     pub(in crate::first_native_runtime) position: u64,
     /// The inputs the captured step read, in the order a replay writes

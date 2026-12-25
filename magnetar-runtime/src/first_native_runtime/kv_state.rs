@@ -439,7 +439,11 @@ impl E2eRuntimeModelExecutionEngine {
         // recorded once for every request the set serves
         // (`reuse-decode-captures-across-requests`).
         if replayable && let Some(set) = kv_stores.and_then(|spec| spec.pool_set) {
-            let pooled = (graphs.decode_memo.fingerprint(&graphs.decode).clone(), set);
+            let pooled = (
+                graphs.decode_memo.fingerprint(&graphs.decode).clone(),
+                set,
+                execution_plan.pin_set.id(),
+            );
             if let Some(output) = self.execute_pooled_decode_step(
                 runtime,
                 kv_state,
@@ -457,7 +461,15 @@ impl E2eRuntimeModelExecutionEngine {
             }
         }
         if replayable {
-            if let Some(recorded) = self.step_replay.recorded(&key) {
+            // A request whose plan was replaced by one of other pins captures
+            // again.
+            if let Some(recorded) = self.step_replay.recorded(&key).filter(|recorded| {
+                let same = recorded.pin_set == execution_plan.pin_set.id();
+                if !same {
+                    self.step_replay.release(&key);
+                }
+                same
+            }) {
                 if let Some(output) = replay_decode_step(
                     runtime,
                     &recorded,
@@ -830,6 +842,7 @@ impl E2eRuntimeModelExecutionEngine {
             capture,
             executor: executor.clone(),
             provider: provider.clone(),
+            pin_set: execution_plan.pin_set.id(),
             position: step.position,
             inputs: input_resources,
             logits: (logits, logits_shape),

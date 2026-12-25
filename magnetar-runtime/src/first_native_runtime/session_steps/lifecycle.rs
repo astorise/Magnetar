@@ -1,6 +1,7 @@
 //! Step session lifecycle: begin, the prefill, decode, commit, finish and cancel steps.
 
 use super::*;
+use crate::kernel_registry::RevocationInFlightPolicy;
 
 impl ProductionLoadedModel {
     /// Begins a step session: validates and tokenizes the prompt, opens an
@@ -172,6 +173,7 @@ impl ProductionLoadedModel {
         kind: StepKind,
         decode: bool,
     ) -> Result<RuntimeModelExecutionStep, InferenceApiError> {
+        self.refuse_revoked(session)?;
         let engine = self.step_engine()?;
         if decode {
             // As the generation loop does before each decode, let the engine
@@ -203,6 +205,37 @@ impl ProductionLoadedModel {
         result
     }
 
+    /// Called before a step of `session` runs. If a kernel of its pins was
+    /// revoked and the policy does not let it complete, the session is closed
+    /// and the step refused. The pins decide, not the plans: rows the kernel
+    /// already computed count too.
+    pub(super) fn refuse_revoked(
+        &mut self,
+        session: &mut FirstNativeStepSession,
+    ) -> Result<(), InferenceApiError> {
+        let registry = self.runtime.kernel_registry();
+        let epoch = registry.revocation_epoch();
+        let plans = &session.plans;
+        if plans.prefill.revocation_epoch == epoch && plans.decode.revocation_epoch == epoch {
+            return Ok(());
+        }
+        let Some(kernel) = registry.revoked_kernel_in(&plans.prefill.pin_set) else {
+            return Ok(());
+        };
+        let refusal = match self.runtime.runtime_config().kernel_revocation_in_flight {
+            RevocationInFlightPolicy::AllowToComplete => return Ok(()),
+            RevocationInFlightPolicy::CancelIfSafe => InferenceApiError::GenerationCancelled,
+            RevocationInFlightPolicy::FailClosed | RevocationInFlightPolicy::ProviderSpecific => {
+                InferenceApiError::KernelRevoked {
+                    kernel: kernel.to_owned(),
+                }
+            }
+        };
+        // The refusal is what the caller has to see, not a release failure.
+        let _ = self.step_cancel(session);
+        Err(refusal)
+    }
+
     pub(super) fn close_step_session(
         &mut self,
         session: &mut FirstNativeStepSession,
@@ -211,6 +244,7 @@ impl ProductionLoadedModel {
         let released = engine.release_request_state(&mut self.runtime, &session.request);
         session.phase = FirstNativeStepPhase::Closed;
         session.committed.clear();
+        session.release_pins();
         let closed = close_inference_session(&mut self.runtime, &session.session);
         let forgotten = if closed.is_ok() {
             self.runtime
@@ -219,6 +253,7 @@ impl ProductionLoadedModel {
         } else {
             Ok(())
         };
+        self.release_unused_kernels();
         released.and(closed).and(forgotten)
     }
 }

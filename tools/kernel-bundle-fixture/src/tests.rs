@@ -1,0 +1,85 @@
+use std::io::Read;
+
+use magnetar_core::artifact_signature::PublisherIdentity;
+use magnetar_kernel::cuda_launch::{CudaLaunchLimits, parse_cuda_launch_descriptor};
+use magnetar_kernel::kernel_artifact_manifest::{
+    KernelExchangeArchiveLimits, KernelManifestLimits, validate_kernel_exchange_archive,
+};
+use magnetar_kernel::kernel_execution_trust::{KernelTrustOutcome, KernelTrustStore};
+
+use super::*;
+
+fn ephemeral_key() -> SigningKey {
+    let mut seed = [0; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut seed))
+        .expect("the system gives random bytes");
+    SigningKey::from_bytes(&seed)
+}
+
+fn accepts(fixture: Fixture, image: &[u8]) {
+    let bundle = KernelBundle::sign(fixture, 3, 257, "sm_86", image, &ephemeral_key()).unwrap();
+    let contents = validate_kernel_exchange_archive(
+        &bundle.archive,
+        &KernelManifestLimits::default(),
+        &KernelExchangeArchiveLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        contents.validated.digest,
+        bundle.descriptor().manifest_digest
+    );
+    assert_eq!(&*contents.blobs[&bundle.blob], image);
+    let artifact = &contents.validated.manifest.artifacts[0];
+    let launch = parse_cuda_launch_descriptor(
+        &contents.validated.manifest.extensions[0],
+        artifact.semantic_binding.as_ref().unwrap(),
+        &artifact.specialization,
+        &CudaLaunchLimits::default(),
+    )
+    .unwrap();
+    assert!(fixture.source().contains(&launch.entry));
+    let trust = KernelTrustStore::default()
+        .trust_publisher_key(bundle.public_key, PublisherIdentity::new("fixture"));
+    let decision = trust.evaluate(&contents.validated.digest, Some(&bundle.signature));
+    assert_eq!(decision.outcome, KernelTrustOutcome::Trusted);
+    let other = KernelTrustStore::default().trust_publisher_key(
+        ephemeral_key().verifying_key().to_bytes(),
+        PublisherIdentity::new("fixture"),
+    );
+    let decision = other.evaluate(&contents.validated.digest, Some(&bundle.signature));
+    assert_ne!(decision.outcome, KernelTrustOutcome::Trusted);
+}
+
+#[test]
+fn a_signed_bundle_passes_the_checks_a_delivery_runs() {
+    for fixture in Fixture::ALL {
+        accepts(fixture, b"stands in for a CUBIN");
+    }
+}
+
+#[test]
+fn nvrtc_compiles_each_fixture_into_a_bundle() {
+    for fixture in Fixture::ALL {
+        let image = match compile_cubin(fixture.source(), "sm_86") {
+            Ok(image) => image,
+            Err(CompileError::NvrtcNotInstalled) => {
+                eprintln!("skipped: {}", CompileError::NvrtcNotInstalled);
+                return;
+            }
+            Err(error) => panic!("{fixture:?}: {error}"),
+        };
+        assert!(image.starts_with(b"\x7fELF"), "{fixture:?}");
+        println!("{fixture:?}: {} bytes of sm_86 CUBIN", image.len());
+        accepts(fixture, &image);
+    }
+}
+
+#[test]
+fn a_source_nvrtc_refuses_reports_its_log() {
+    match compile_cubin("this is not CUDA", "sm_86") {
+        Err(CompileError::Refused(log)) => assert!(log.contains("error"), "{log}"),
+        Err(CompileError::NvrtcNotInstalled) => eprintln!("skipped: NVRTC is not installed"),
+        Ok(_) => panic!("nonsense compiled"),
+    }
+}
