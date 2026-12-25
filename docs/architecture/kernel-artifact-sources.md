@@ -181,7 +181,7 @@ It denies by default. An empty `RuntimeConfig` prepares nothing:
 
 | Field | Grants |
 | --- | --- |
-| `kernel_sources` | locator prefixes a local or OCI source may be read from |
+| `kernel_sources` | locator prefixes a local or OCI source may be read from, whole path segments only; a locator with `..` is refused |
 | `kernel_execution` | (Provider, artifact format, publisher) permissions |
 | `kernel_qualification` | the suite version and profile evidence must meet |
 | `kernel_pins` | which prepared kernel serves an operator |

@@ -932,6 +932,16 @@ impl Runtime {
             registry.revoke_kernel(&kernel, "promotion failed");
             return Err(registry_error(error));
         }
+        // Before the Runtime keeps the handle: a kernel it cannot pin is
+        // released, not left registered with nobody to revoke it.
+        if self.runtime_config().kernel_pins.get(&admitted.operator) == Some(&admitted.bundle) {
+            let registry = self.kernel_registry_mut();
+            if let Err(error) = registry.pin_kernel(&kernel) {
+                registry.revoke_kernel(&kernel, "pinning failed");
+                return Err(registry_error(error));
+            }
+            self.kernel_delivery.pin_refusals.remove(&admitted.operator);
+        }
 
         let delivered = DeliveredKernel {
             kernel: kernel.clone(),
@@ -945,12 +955,6 @@ impl Runtime {
             handle: Some(guard.id),
         };
         guard.armed = false;
-        if self.runtime_config().kernel_pins.get(&admitted.operator) == Some(&admitted.bundle) {
-            self.kernel_registry_mut()
-                .pin_kernel(&kernel)
-                .map_err(registry_error)?;
-            self.kernel_delivery.pin_refusals.remove(&admitted.operator);
-        }
         self.kernel_delivery
             .delivered
             .insert(kernel.stable_key(), delivered.clone());

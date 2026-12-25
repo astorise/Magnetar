@@ -615,10 +615,29 @@ pub struct ArtifactSourceAuthority {
 }
 
 impl ArtifactSourceAuthority {
+    /// Whether `locator` is under an authorized prefix: `/srv/kernels`
+    /// authorizes neither `/srv/kernels-other` nor
+    /// `/srv/kernels/../other`. Encoded separators and dots count as what
+    /// they stand for.
     pub fn is_authorized(&self, locator: &str) -> bool {
+        let decoded = locator
+            .to_ascii_lowercase()
+            .replace("%2e", ".")
+            .replace("%2f", "/")
+            .replace("%5c", "\\");
+        if decoded.split(['/', '\\']).any(|part| part == "..") {
+            return false;
+        }
         self.authorized_prefixes
             .iter()
-            .any(|prefix| locator.starts_with(prefix.as_str()))
+            .filter(|prefix| !prefix.is_empty())
+            .any(|prefix| {
+                locator.strip_prefix(prefix.as_str()).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with(['/', '\\'])
+                        || prefix.ends_with(['/', '\\', ':', '@'])
+                })
+            })
     }
 
     /// Implements "Source Fetch Integrity" and "Source Mutation" (proposal):

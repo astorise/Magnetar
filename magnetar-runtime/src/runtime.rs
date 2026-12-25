@@ -131,7 +131,7 @@ pub struct RuntimeConfig {
     /// changes.
     pub kernel_execution: crate::kernel_execution_config::KernelExecutionConfig,
     /// Locator prefixes a local or OCI Kernel Artifact Source may be read
-    /// from. Empty by default: none is read.
+    /// from, matched on whole path segments. Empty by default: none is read.
     pub kernel_sources: BTreeSet<String>,
     /// What qualification evidence must show before an external kernel is
     /// prepared. `None` by default: no kernel is qualified.
