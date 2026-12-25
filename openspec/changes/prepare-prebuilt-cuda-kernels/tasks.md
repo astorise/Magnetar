@@ -23,10 +23,11 @@ none.
 
 - [x] 3.1 `nvidia:cubin` preparation: architecture check against the compute capability, in-memory module load, entry resolution, launch-descriptor checks against Device limits.
 - [x] 3.2 Generic launch from a descriptor on the Provider stream, with device-resident inputs and outputs.
-- [x] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
+- [ ] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
+  Open: the references and the refusal are tested. The code unloads the module, but no test fails if it stays loaded.
 - [x] 3.4 Built-in advertisements unchanged; a revoked or failed prepared kernel leaves the built-in one selected.
 
-Evidence for 3.1 to 3.4: `src/executor/prepared/tests.rs` of [CUDA Provider PR 130](https://github.com/astorise/Magnetar-provider-CUDA/pull/130), whose Device tests passed on an RTX 3060 (run 51744914489, 295 passed):
+Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/prepared/tests.rs` of [CUDA Provider PR 130](https://github.com/astorise/Magnetar-provider-CUDA/pull/130), whose Device tests passed on an RTX 3060 (run 51744914489, 295 passed):
   - 3.1: `refused_preparations_leave_the_built_in_serving_on_real_hardware`;
   - 3.2: `prepared_kernels_match_the_reference_cpu_on_real_hardware`;
   - 3.3: `a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware`;
@@ -40,7 +41,7 @@ Evidence for 3.1 to 3.4: `src/executor/prepared/tests.rs` of [CUDA Provider PR 1
   - build the fixtures;
   - configure a test trust store and permission set limited to the job key and `nvidia:cubin` on the CUDA Provider;
   - ingest, qualify, prepare, pin, run.
-  The `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Run 51735359432 (2026-12-25, one RTX 3060, `sm_86`): passed.
+  The `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Run 51735359432 (2026-12-25, one RTX 3060, `sm_86`): passed, with the CUDA Provider at `6147ba52`.
 
 ## 5. Tests and qualification
 
@@ -52,7 +53,7 @@ Evidence for 3.1 to 3.4: `src/executor/prepared/tests.rs` of [CUDA Provider PR 1
   - index past the binding: `rejects_input_output_and_dimension_indices_outside_contract`;
   - block over the limit: `rejects_block_grid_shared_memory_and_arithmetic_overflow`;
   - mismatched architecture: `a_bundle_for_another_architecture_is_refused`, `target_check_binds_device_format_architecture_and_staged_bytes`;
-  - release while captured, Runtime side: `a_refused_release_is_reported_and_tried_again`, `a_selection_change_drops_every_captured_step`.
+  - release while captured, Runtime side: `a_refused_release_is_reported_and_tried_again`, `a_revocation_drops_every_captured_step`.
 
   In the CUDA Provider (`src/executor/prepared/tests.rs`):
   - missing symbol, block over the limit, mismatched architecture: `refused_preparations_leave_the_built_in_serving_on_real_hardware` (Device), `driver_refusals_map_to_preparation_errors`;

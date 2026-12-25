@@ -189,8 +189,8 @@ sources with NVRTC and signs them with the caller's key. The Device test
 `external_kernel_serves_a_real_checkpoint` of
 `integration-tests/production-loading` qualifies them against the Reference CPU
 and serves `silu-mul` pinned on Qwen2.5-0.5B (the `external-kernel` group of the
-GPU smoke test). On an RTX 3060 (run 51735359432) both kernels stayed within
-1e-6 of the Reference CPU, and `silu-mul` gave the built-in kernel's tokens at
+GPU smoke test). On an RTX 3060 (run 51735359432, CUDA Provider at `6147ba52`)
+both kernels stayed within 1e-6 of the Reference CPU, and `silu-mul` gave the built-in kernel's tokens at
 the same speed: 4.27 ms a token against 4.24. The other figures are in the
 tasks of `prepare-prebuilt-cuda-kernels`.
 `rmsnorm` is not served there: the model binds its weight, and the CUDA
