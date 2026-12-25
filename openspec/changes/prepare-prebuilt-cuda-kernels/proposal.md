@@ -65,7 +65,7 @@ Loading a precompiled CUBIN is not compiling a source, and the RFC asks to keep 
 
 ## Dependencies
 
-- Lot 0: [`define-kernel-artifact-sources`](../define-kernel-artifact-sources/proposal.md) (sources, trust store, execution permission, lifecycle).
+- Lot 0: [`define-kernel-artifact-sources`](../archive/2026-12-25-define-kernel-artifact-sources/proposal.md) (sources, trust store, execution permission, lifecycle).
 - C09 pinned selection in [`select-kernels-from-measured-context`](../select-kernels-from-measured-context/proposal.md): an explicit pin suffices until C09 lands.
 
 ## Compatibility and authority

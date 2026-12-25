@@ -61,7 +61,7 @@ None. Provider-specific requirements land in each gating change.
 
 ## Dependencies
 
-- Lots 0 to 2 ([`define-kernel-artifact-sources`](../define-kernel-artifact-sources/proposal.md), [`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md), [`serve-kernel-bundles-and-swap-generations`](../serve-kernel-bundles-and-swap-generations/proposal.md)). Lot 3 for the CPU variants it lists.
+- Lots 0 to 2 ([`define-kernel-artifact-sources`](../archive/2026-12-25-define-kernel-artifact-sources/proposal.md), [`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md), [`serve-kernel-bundles-and-swap-generations`](../serve-kernel-bundles-and-swap-generations/proposal.md)). Lot 3 for the CPU variants it lists.
 - Per Provider: the gating changes listed above.
 
 ## Compatibility and authority

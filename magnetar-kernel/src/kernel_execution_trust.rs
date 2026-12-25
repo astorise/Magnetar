@@ -1,11 +1,11 @@
 //! Kernel execution trust: whether a publisher's bytes are trusted, and
 //! whether a Provider may execute them. Two separate decisions.
 //!
-//! Implements `openspec/changes/define-kernel-artifact-sources` tasks 2.1 to
-//! 2.3. Signature verification is the one used for Component and Model
-//! Artifacts (`magnetar_core::artifact_signature`). Revocation is read from the
-//! same trust-store document as Components and Models (owner decision C4), so
-//! there is one revocation mechanism. Trust never implies permission, and no
+//! Implements the `kernel-execution-trust` specification. Signature
+//! verification is the one used for Component and Model Artifacts
+//! (`magnetar_core::artifact_signature`). Revocation is read from the same
+//! trust-store document as Components and Models (owner decision C4), so there
+//! is one revocation mechanism. Trust never implies permission, and no
 //! permission is granted by default.
 
 use std::{

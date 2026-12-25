@@ -126,6 +126,18 @@ pub(super) fn prepare_first_native_plan_for_graph(
     )
 }
 
+/// The generation-path error for a plan that could not be prepared: a
+/// structural refusal reaches the caller as `Unsupported`, anything else as
+/// `GraphPlanningFailed` with the conformance error's text.
+pub(super) fn plan_preparation_error(error: E2eConformanceError) -> InferenceApiError {
+    match error {
+        E2eConformanceError::Unsupported { reason } => InferenceApiError::Unsupported { reason },
+        other => InferenceApiError::GraphPlanningFailed {
+            reason: other.to_string(),
+        },
+    }
+}
+
 /// [`prepare_first_native_plan_for_graph`] for a graph of `token_count`
 /// rows serving workloads of up to `max_sequence` tokens: the chunk's
 /// prefill graph serves longer prompts in passes (`chunk-long-prefills`).
@@ -207,11 +219,17 @@ pub(super) fn prepare_first_native_plan_serving(
         let selection = runtime
             .kernel_registry()
             .select_under(&selection_request, pins)
-            .map_err(|error| E2eConformanceError::KernelCoverageMissing {
-                reason: format!(
+            .map_err(|error| {
+                let reason = format!(
                     "Kernel Registry selection failed for node {node_id} ({operator}): {error}",
                     operator = node.operator,
-                ),
+                );
+                match error {
+                    KernelRegistryError::CandidateIncompatible {
+                        reason: KernelCandidateRejection::DTypeUnsupported,
+                    } => E2eConformanceError::Unsupported { reason },
+                    _ => E2eConformanceError::KernelCoverageMissing { reason },
+                }
             })?;
         let candidate =
             selection
