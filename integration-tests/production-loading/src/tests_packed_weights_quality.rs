@@ -3,13 +3,13 @@
 //! `.github/workflows/turboquant-kv-gains.yml` with its `packed_weights` input.
 //!
 //! One checkpoint, loaded three times on one GPU: its weights dequantized to
-//! `f32`, which is the reference; packed, multiplied with `f32` activations;
-//! packed, multiplied with int8 activations, which is what the CUDA Provider
-//! does by default. Each runs the texts of the pinned corpus as
+//! `f32`, which is the reference; packed, as the CUDA Provider reads them by
+//! default (`f32` activations wherever a Kernel takes them, decision I9 of
+//! `docs/owner-decisions.md`); packed, multiplied with int8 activations, which
+//! is an option. Each runs the texts of the pinned corpus as
 //! [`crate::tests_kv_precision_quality`] does: 128 greedy tokens, then the
-//! logits and the loss over the tokens that follow each text. A3 of
-//! `docs/owner-decisions.md` judges two paths of one checkpoint, so its verdict
-//! is printed for each.
+//! logits and the loss over the tokens that follow each text. A3 of the same
+//! file judges two paths of one checkpoint, so its verdict is printed for each.
 //!
 //! Measured, not gated: the test fails when a path did not read the weights as
 //! it says, never on a verdict. The checkpoint has to fit the card dequantized.
@@ -32,26 +32,26 @@ use magnetar_runtime::weight_storage::WeightStorageForm;
 use magnetar_runtime::{KvPrecisions, ModelArtifactSource};
 use std::{path::PathBuf, sync::Arc};
 
-/// A way of reading the weights: the variable that turns off what the Provider
-/// does by default, if any.
+/// A way of reading the weights: the variable that asks for it and its value,
+/// or none for what the Provider does by default.
 struct Path {
     name: &'static str,
-    turned_off: Option<&'static str>,
+    asked: Option<(&'static str, &'static str)>,
 }
 
 /// The reference first.
 const PATHS: [Path; 3] = [
     Path {
         name: "dequantized",
-        turned_off: Some(PACKED_WEIGHTS_ENV),
+        asked: Some((PACKED_WEIGHTS_ENV, "0")),
     },
     Path {
-        name: "packed, f32 activations",
-        turned_off: Some(INT8_ACTIVATIONS_ENV),
+        name: "packed, by default",
+        asked: None,
     },
     Path {
         name: "packed, int8 activations",
-        turned_off: None,
+        asked: Some((INT8_ACTIVATIONS_ENV, "1")),
     },
 ];
 
@@ -64,10 +64,11 @@ impl Path {
             // Provider here, so no thread of ours reads the environment. The
             // CUDA driver reads its own when it starts, before the second path.
             unsafe {
-                if self.turned_off == Some(variable) {
-                    std::env::set_var(variable, "0");
-                } else {
-                    std::env::remove_var(variable);
+                match self.asked {
+                    Some((asked, value)) if asked == variable => {
+                        std::env::set_var(variable, value);
+                    }
+                    _ => std::env::remove_var(variable),
                 }
             }
         }
@@ -159,7 +160,7 @@ fn measure(
             .filter(|(_, weight)| matches!(weight.form, WeightStorageForm::Packed(_)))
             .count();
         let dequantized = weights.dequantized().count();
-        let read_as_named = if path.turned_off == Some(PACKED_WEIGHTS_ENV) {
+        let read_as_named = if path.asked == Some((PACKED_WEIGHTS_ENV, "0")) {
             packed == 0 && dequantized > 0
         } else {
             packed > 0 && dequantized == 0

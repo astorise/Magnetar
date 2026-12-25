@@ -361,6 +361,25 @@ profile for drawn steps, which is not tested; task 2.2 stays unticked until a te
 on the head, or until this decision is ratified as putting drawn steps out of scope of B10.
 Taken by the tech lead under the owner's delegation, 2026-12-24.
 
+**I9 Packed weights are multiplied with `f32` activations by default on CUDA (2026-12-25).**
+Taken by the owner. The decode-step matmuls over packed weights rounded their activations to
+int8 by default; now they do so only on request (`MAGNETAR_CUDA_INT8_ACTIVATIONS=1`).
+Reason: A3 and principle 2. On three GGUF checkpoints (run 51680853135, 48 texts, 128 greedy
+tokens each) int8 activations changed the tokens of 18 to 28 texts, and `f32` activations of
+none. Cost, on the same run and one RTX 3060: the time per token goes from 3.28 to 3.41 ms for
+`Q8_0`, from 6.18 to 8.08 ms for `Q4_K_M` and from 7.38 to 12.47 ms for `Q5_K_M`; the bytes on
+the Device do not change. Int8 stays within A3's limit for an option (perplexity +0.16 % at
+most).
+Three cases keep int8 activations by default, because the Provider has no other Kernel that
+reads them packed: `Q2_K` and `Q3_K`, the IQ2 and IQ3 formats, and the expert arena, whatever
+its formats. This is an exception to A3, not a pass: dequantizing them takes the memory that
+principle 1 protects, and what int8 costs them in quality is not measured (task 7.5 of
+`qualify-real-checkpoint-performance`). `MAGNETAR_CUDA_INT8_ACTIVATIONS=0` turns it off for them
+too.
+Not covered: the optimized CPU Provider, which has its own switch
+(`MAGNETAR_CPU_INT8_ACTIVATIONS`) and still rounds by default. It has not been measured
+against A3.
+
 ## What this unblocks
 
 - Ready to implement in this repository: B1/B2 qualification harness, H1, the Track A
