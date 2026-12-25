@@ -98,10 +98,11 @@ Each delivered bundle gets its own `KernelId`, at generation 1, so a generation 
 
 - **Rollback** swaps back to the bundle the operator's last swap replaced. The window holds that one bundle, until the operator's next swap or until the host ends it. A released bundle is refused (`Released`) and must be delivered again.
 - **Revocation** removes the kernel from selection immediately and asks the Provider to release it at once, whatever requests hold it: a running request selects again at its next step, so none dispatches the kernel again. The Provider refuses (`InUse`) while a capture or a launch needs the kernel, and the release is retried once no request holds it.
-- `RevocationInFlightPolicy` is not enforced yet. The intent is:
-  - `AllowToComplete`: they finish on it;
-  - `CancelIfSafe`: they are cancelled at the next step boundary;
-  - `FailClosed`: they fail there with a structured error.
+- `RevocationInFlightPolicy`, set by the deployment, applies to a step session whose pins hold the revoked kernel:
+  - `AllowToComplete` (default): it completes, never on the revoked kernel;
+  - `CancelIfSafe`: it is cancelled at the next step boundary;
+  - `FailClosed` and `ProviderSpecific`: it fails there with a structured error, as no Provider has a policy of its own.
+- A refused session is closed by the model, so the kernel is released without waiting for the host.
 - Revocation survives re-import (`Revocation Survives Re-Import`).
 
 ### D6. Promotion policy (RFC Q9, decided)

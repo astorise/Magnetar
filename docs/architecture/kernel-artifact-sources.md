@@ -90,8 +90,10 @@ size is that of the file, never the Component's claim. `deliver_kernel` then
 checks the locator and the content as for any source.
 
 Only the operator's configuration names directories, by absolute paths: any
-other entry is skipped here. There is no OCI client, so an OCI registry is not
-read.
+other entry is skipped here. Only the operator should be able to write in them.
+A process that swaps a file while it is being read cannot have another kernel
+accepted, but a FIFO put there at that moment would block the delivery. There is
+no OCI client, so an OCI registry is not read.
 
 ## Trust versus execution permission
 
@@ -342,10 +344,29 @@ its kernels again, under the same pins and without the revoked kernel. Every
 captured step and decode program is dropped, since a replay reads no registry.
 That gives up what a capture held, so a later attempt can release it.
 
+`RuntimeConfig::kernel_revocation_in_flight` says what a step session does when
+the pins it holds contain a revoked kernel. The pins decide, not what the next
+step would launch: rows the kernel already computed count too. The revocation's
+observation names the policy.
+
+| Policy | The session |
+| --- | --- |
+| `AllowToComplete` (default) | completes, as above, without the revoked kernel |
+| `CancelIfSafe` | is refused its next step with `GenerationCancelled` |
+| `FailClosed` | is refused its next step with `KernelRevoked`, which names the kernel |
+| `ProviderSpecific` | as `FailClosed`: no Provider has a policy of its own |
+
+A refused session is closed at once, so its KV and its kernels are given up
+without waiting for the host. The tokens it committed stay valid. Committing a
+step that already ran is not a new step. In a served batch, `CancelIfSafe`
+gives `StepOutcome::Cancel`. `generate` and `generate_streaming` hold the model
+to their end, so no revocation reaches them. Rows of a registered prefix or of
+an exported state that the revoked kernel computed stay.
+
 ## Non-goals
 
-- Automatic promotion and rollback, and in-flight revocation policies (lot 2);
-  a CPU native ABI (lot 3), compiled graphs (lot 4), publication (lot 5).
+- Automatic promotion and rollback (lot 2), a CPU native ABI (lot 3), compiled
+  graphs (lot 4), publication (lot 5).
 - Online revocation checks, key distribution, or a Tachyon dependency.
 - Treating a digest, a signature or a passing test as proof that native code is
   harmless. The execution permission is a deployment decision.

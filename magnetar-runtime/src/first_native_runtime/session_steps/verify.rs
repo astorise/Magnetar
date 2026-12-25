@@ -209,6 +209,7 @@ impl ProductionLoadedModel {
         drafts: &[TokenId],
     ) -> Result<Vec<Vec<f32>>, InferenceApiError> {
         require_phase(session, &[FirstNativeStepPhase::Committed], "verify")?;
+        self.refuse_revoked(session)?;
         self.require_extend_graph_support()?;
         let pending =
             *session
@@ -418,6 +419,7 @@ impl ProductionLoadedModel {
                     .expect("a verify pass has a pending token"),
             );
             replay.extend_from_slice(&new_tokens);
+            self.refuse_revoked(session)?;
             self.replay_verify_prefix(session, &replay)?;
             processed = accepted as u32 + 1;
         }

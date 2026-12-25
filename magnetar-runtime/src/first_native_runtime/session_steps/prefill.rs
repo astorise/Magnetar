@@ -26,6 +26,7 @@ impl ProductionLoadedModel {
             &[FirstNativeStepPhase::Open, FirstNativeStepPhase::Prefilling],
             "prefill span",
         )?;
+        self.refuse_revoked(session)?;
         let prompt = session.prompt_token_count();
         let start = session.staged.as_ref().map_or(0, |staged| staged.rows);
         if rows == 0 || start + rows > prompt {
