@@ -9,12 +9,14 @@ Runtime activation requires lot 0. No Provider enables external loading.
 
 ## 2. Runtime
 
-- [x] 2.1 After lot 0 eligibility, request preparation on the Device of the delivery request, checked against the Runtime's registry. Register the returned advertisement under Provider authority, bound to the bundle identity, as generation 1. Record the stage prepared.
-  The record stops at prepared: ready needs benchmark evidence, which is lot 2. The embedder names the Device; the Runtime does not choose one. Tests: `an_eligible_bundle_is_prepared_and_registered_beside_the_built_in`, `an_advertisement_claiming_something_else_is_released`.
+- [ ] 2.1 After lot 0 eligibility, request preparation on the Runtime-selected Device. Register the returned advertisement under Provider authority, bound to the bundle identity, as generation 1. Record the stages prepared and ready.
+  Open: the Runtime does not choose the Device, and nothing records ready, which needs the benchmark evidence of lot 2. What is done is 2.4.
 - [x] 2.2 The explicit pin `(operator, bundle identity)` from policy configuration: refused when ineligible, recorded in dispatch observations.
   Tests: `only_a_pin_changes_what_dispatches`, `a_pin_to_a_refused_bundle_records_why`, `re_evaluation_revokes_a_kernel_the_store_no_longer_trusts`. A refused pin is listed by `Runtime::kernel_pin_refusals`.
 - [x] 2.3 Preparation and release stay off the token path (asserted by a test that runs a decode while preparation is pending).
   Test: `a_turn_decodes_while_a_preparation_is_blocked`, with a scripted Provider.
+- [x] 2.4 The part of 2.1 that lot 1 delivers: after lot 0 eligibility, request preparation on the Device that the delivery request names, checked against the Runtime's registry. Register the returned advertisement under Provider authority, bound to the bundle identity, as generation 1. Record the stage prepared.
+  Tests: `an_eligible_bundle_is_prepared_and_registered_beside_the_built_in`, `an_advertisement_claiming_something_else_is_released`.
 
 ## 3. CUDA Provider
 
