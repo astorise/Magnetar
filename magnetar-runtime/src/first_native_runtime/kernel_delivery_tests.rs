@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::kernel_delivery::DeliveredKernel;
-use crate::kernel_delivery::tests::{Delivery, ScriptedProvider, config, delivery, pinning};
+use crate::kernel_delivery::tests::{
+    Delivery, ScriptedProvider, config, delivery, delivery_for, pinning,
+};
 
 /// [`FirstNativeChatSession::open`] over a Runtime with `configuration`.
 fn open(configuration: RuntimeConfig) -> (FirstNativeChatSession, ScriptedProvider) {
@@ -60,8 +62,8 @@ fn open(configuration: RuntimeConfig) -> (FirstNativeChatSession, ScriptedProvid
     (chat, handle)
 }
 
-/// The decoded text, and the pinned kernels its nodes dispatched to.
-fn turn(chat: &mut FirstNativeChatSession) -> (String, BTreeSet<String>) {
+/// The decoded text, and the pinned kernel of each node that ran one.
+fn turn(chat: &mut FirstNativeChatSession) -> (String, Vec<String>) {
     let generation = chat.turn("hello", 4).expect("turn runs");
     let pinned = generation
         .observer
@@ -84,7 +86,8 @@ fn deliver(chat: &mut FirstNativeChatSession, delivery: &Delivery) -> DeliveredK
 
 #[test]
 fn only_a_pin_changes_what_dispatches() {
-    let delivery = delivery("dispatch");
+    // The model's square projections of a decode step.
+    let delivery = delivery_for("dispatch", 1, 4, 4);
 
     let (mut unpinned, _) = open(config());
     let (text, pinned) = turn(&mut unpinned);
@@ -97,7 +100,8 @@ fn only_a_pin_changes_what_dispatches() {
     let (mut chat, script) = open(pinning(&delivery));
     let kernel = deliver(&mut chat, &delivery).kernel;
     let (after, pinned) = turn(&mut chat);
-    assert_eq!(pinned, BTreeSet::from([kernel.name.clone()]));
+    assert!(!pinned.is_empty());
+    assert!(pinned.iter().all(|name| *name == kernel.name));
     assert_eq!(after, text);
 
     // Revoked, it is no longer selected: the built-in serves.
@@ -108,6 +112,23 @@ fn only_a_pin_changes_what_dispatches() {
     assert!(pinned.is_empty(), "{pinned:?}");
     assert_eq!(after, text);
     assert_eq!(script.script.released.lock().unwrap().len(), 1);
+}
+
+/// A pinned kernel serves the nodes with its own shapes. The built-in serves
+/// the others: nothing is dispatched to a kernel that would refuse it.
+#[test]
+fn a_pinned_kernel_serves_only_its_own_shapes() {
+    let (mut built_in, _) = open(config());
+    let (text, _) = turn(&mut built_in);
+    // The gate and up projections of the prompt's 5 rows, then no node.
+    for (rows, served) in [(5, 2), (3, 0)] {
+        let delivery = delivery_for("shapes", rows, 4, 8);
+        let (mut chat, _) = open(pinning(&delivery));
+        deliver(&mut chat, &delivery);
+        let (after, pinned) = turn(&mut chat);
+        assert_eq!(pinned.len(), served, "{rows} rows: {pinned:?}");
+        assert_eq!(after, text);
+    }
 }
 
 #[test]

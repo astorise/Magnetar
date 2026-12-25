@@ -11,6 +11,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use magnetar_core::artifact_signature::{PublisherIdentity, SignatureRecord, key_id_for};
 
 use super::*;
+use crate::cuda_launch::{CUDA_LAUNCH_NAMESPACE, CudaLaunchLimits};
 use crate::device::Device;
 use crate::kernel_artifact::KernelArtifactBinding;
 use crate::kernel_artifact_manifest::{
@@ -248,6 +249,15 @@ fn archive(manifest: &[u8], blob: &KernelBlobDigest, bytes: &[u8]) -> Vec<u8> {
 
 pub(crate) fn delivery(seed: &str) -> Delivery {
     delivery_with(seed, |_| {})
+}
+
+/// A kernel for the product `[m, k] x [k, n]` and no other.
+pub(crate) fn delivery_for(seed: &str, m: u64, k: u64, n: u64) -> Delivery {
+    delivery_with(seed, |manifest| {
+        manifest.artifacts[0].specialization.exact_dimensions = [("m", m), ("k", k), ("n", n)]
+            .map(|(name, value)| (name.to_owned(), value))
+            .into();
+    })
 }
 
 pub(crate) fn delivery_with(seed: &str, spoil: impl FnOnce(&mut KernelManifestV1)) -> Delivery {
@@ -716,9 +726,51 @@ fn a_provider_failure_leaves_nothing_registered() {
     assert_eq!(registered(&runtime), before);
 }
 
+/// The scripted Provider advertises the built-in matmul's whole range; the
+/// Runtime registers what the artifact was admitted for.
+#[test]
+fn a_kernel_is_held_to_its_specialization() {
+    let delivery = delivery_for("narrow", 1, 4, 8);
+    let (mut runtime, _) = runtime(config());
+    let kernel = delivery.deliver(&mut runtime).expect("delivered").kernel;
+    let advertisement = runtime
+        .kernel_registry()
+        .entries()
+        .map(|entry| &entry.advertisement)
+        .find(|advertisement| advertisement.id == kernel)
+        .expect("registered");
+    let only = |role| (role, BTreeSet::from([ComputeDType::Float32]));
+    assert_eq!(
+        advertisement.supported_dtypes,
+        BTreeMap::from([only(TensorRole::Input), only(TensorRole::Output)])
+    );
+    assert_eq!(
+        advertisement.supported_layouts,
+        BTreeSet::from([TensorLayoutKind::Contiguous])
+    );
+    assert_eq!(
+        advertisement.shape.operands,
+        Some(KernelOperandShapes {
+            inputs: vec![vec![1, 4], vec![4, 8]],
+            outputs: vec![vec![1, 8]],
+        })
+    );
+}
+
 #[test]
 fn an_advertisement_claiming_something_else_is_released() {
-    let cases: [(&str, Mutation); 9] = [
+    let bf16 = || BTreeSet::from([ComputeDType::BrainFloat16]);
+    let cases: [(&str, Mutation); 11] = [
+        (
+            "dtype",
+            Box::new(move |a| {
+                a.supported_dtypes.insert(TensorRole::Output, bf16());
+            }),
+        ),
+        (
+            "layout",
+            Box::new(|a| a.supported_layouts = BTreeSet::from([TensorLayoutKind::Strided])),
+        ),
         ("name", Box::new(|a| a.id.name = matmul().id.name)),
         ("empty", Box::new(|a| a.id.name = " ".into())),
         (

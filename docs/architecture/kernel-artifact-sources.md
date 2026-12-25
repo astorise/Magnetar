@@ -208,7 +208,9 @@ specialization.
 
 **Provider answer.** The advertisement is untrusted. It must name the requested
 Provider, operator, Device and artifact, under a name no other kernel has.
-Otherwise the kernel is released.
+Otherwise the kernel is released. Whatever wider use it claims, the Runtime
+registers the kernel for the dtype, layout and exact tensor shapes of its
+specialization only.
 
 **Preparing off the token path.** `begin_kernel_delivery` runs every check.
 `KernelPreparationTicket::prepare` calls the Provider and borrows nothing from
@@ -222,8 +224,9 @@ need benchmark evidence, which is lot 2.
 
 A prepared external kernel changes nothing that runs. It is selected only when
 `kernel_pins` names its operator and bundle identity, and only for a request
-already bound to its Provider and Device. Where it is not compatible with a
-node, the built-in kernel serves that node.
+already bound to its Provider and Device. A kernel is built for one set of
+shapes: a decode step and a prompt need one each. The built-in kernel serves
+every other node.
 
 A pin that is not in force is listed by `Runtime::kernel_pin_refusals`: no such
 kernel, a refused delivery, or a revoked kernel. Selection goes on without it.

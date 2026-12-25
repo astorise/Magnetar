@@ -1783,8 +1783,8 @@ fn is_known_required_extension(namespace: &str) -> bool {
     // "Unknown required extension SHALL make the manifest unsupported"
     // (spec, "Extensions"). The CUDA launch descriptor is the one known: a
     // compiled CUDA artifact must carry it. Its data is checked at
-    // preparation, by `parse_cuda_launch_descriptor`.
-    namespace == crate::cuda_launch::CUDA_LAUNCH_NAMESPACE
+    // preparation, by `artifact_launch_descriptor`.
+    crate::kernel_preparation::is_launch_namespace(namespace)
 }
 
 /// Detects a dependency cycle among artifact digests, implementing "Cycles

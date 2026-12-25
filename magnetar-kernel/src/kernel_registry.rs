@@ -1672,6 +1672,11 @@ fn pressure_score(pressure: ProviderPressureLevel) -> u32 {
 }
 
 fn shape_compatible(advertisement: &KernelAdvertisement, request: &KernelSelectionRequest) -> bool {
+    if let Some(operands) = &advertisement.shape.operands
+        && !operands.matches(&request.inputs, &request.outputs)
+    {
+        return false;
+    }
     request
         .inputs
         .iter()

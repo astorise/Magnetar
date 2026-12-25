@@ -26,10 +26,9 @@ use std::{
 use magnetar_core::artifact_signature::SignatureRecord;
 
 use crate::affinity::{DeviceBinding, ExecutionContextId, ProviderBinding};
-use crate::cuda_launch::{
-    CUDA_LAUNCH_NAMESPACE, CudaLaunchLimits, LaunchDescriptor, parse_cuda_launch_descriptor,
+use crate::kernel::{
+    KernelAdvertisement, KernelId, KernelOperandShapes, KernelOperatorVersionRange,
 };
-use crate::kernel::{KernelAdvertisement, KernelId, KernelOperatorVersionRange};
 use crate::kernel_artifact::{
     CompiledKernelArtifactId, PreparedKernel, PreparedKernelGeneration, PreparedKernelId,
     PreparedKernelIdAllocator,
@@ -57,6 +56,7 @@ use crate::kernel_execution_trust::{
 };
 use crate::kernel_preparation::{
     KernelPreparationError, KernelPreparationRequest, KernelPreparationTarget,
+    artifact_launch_descriptor, specialized_operand_shapes,
 };
 use crate::kernel_qualification::{
     KernelQualificationEvidence, KernelQualificationRefusal, KernelQualificationSubject,
@@ -66,13 +66,16 @@ use crate::kernel_registry::KernelRegistryError;
 use crate::operator::OperatorId;
 use crate::provider::Provider;
 use crate::runtime::Runtime;
-use crate::{ComputeDType, TensorLayoutKind};
+use crate::{ComputeDType, LaunchDescriptor, TensorLayoutKind, TensorRole};
 
 use crate::kernel_execution_config::{KernelExecutionConfigError, load_kernel_execution_policy};
 
 /// Ids of delivered Prepared Kernels start here, far from the allocators
 /// that count built-in ones from the start.
 const PREPARED_ID_BASE: u64 = 1 << 62;
+
+/// The one tensor layout an external kernel is prepared for.
+const LAYOUT: TensorLayoutKind = TensorLayoutKind::Contiguous;
 
 /// What the caller hands the Runtime to deliver one bundle. Everything here
 /// is checked; nothing here grants anything by itself.
@@ -291,6 +294,8 @@ struct Admitted {
     operator: OperatorId,
     provider_binding: ProviderBinding,
     device: DeviceBinding,
+    dtype: ComputeDType,
+    shapes: KernelOperandShapes,
     signature: Option<SignatureRecord>,
     /// At `Qualified`.
     record: KernelDeliveryRecord,
@@ -451,25 +456,8 @@ fn check_target(
         },
     )
     .map_err(|error| error.to_string())?;
-    let mut extensions = validated
-        .manifest
-        .extensions
-        .iter()
-        .filter(|extension| extension.namespace == CUDA_LAUNCH_NAMESPACE);
-    let (Some(extension), None) = (extensions.next(), extensions.next()) else {
-        return Err(format!("expected one {CUDA_LAUNCH_NAMESPACE} extension"));
-    };
-    let semantic = artifact
-        .semantic_binding
-        .as_ref()
-        .ok_or("no semantic binding")?;
-    let launch = parse_cuda_launch_descriptor(
-        extension,
-        semantic,
-        &artifact.specialization,
-        &CudaLaunchLimits { ..target.limits },
-    )
-    .map_err(|error| error.to_string())?;
+    let launch = artifact_launch_descriptor(&validated.manifest, artifact, target)
+        .map_err(|error| error.to_string())?;
     Ok((launch, target.architecture.clone()))
 }
 
@@ -520,6 +508,37 @@ fn check_advertisement(
     if id.conformance_profile.is_some() || advertisement.fusion.is_some() {
         return Err("a prepared kernel claims no conformance profile and no fusion");
     }
+    Ok(())
+}
+
+/// Holds the kernel to what its artifact was admitted and qualified for,
+/// whatever wider use the Provider advertises: selection then leaves every
+/// other request to the built-in kernel.
+fn narrow_to_specialization(
+    advertisement: &mut KernelAdvertisement,
+    admitted: &Admitted,
+) -> Result<(), &'static str> {
+    let roles = [TensorRole::Input, TensorRole::Output];
+    if roles.iter().any(|role| {
+        advertisement
+            .supported_dtypes
+            .get(role)
+            .is_some_and(|dtypes| !dtypes.is_empty() && !dtypes.contains(&admitted.dtype))
+    }) {
+        return Err("the kernel does not claim the dtype it was built for");
+    }
+    if !advertisement.supported_layouts.is_empty()
+        && !advertisement.supported_layouts.contains(&LAYOUT)
+    {
+        return Err("the kernel does not claim the layout it was built for");
+    }
+    advertisement.supported_dtypes = roles
+        .map(|role| (role, BTreeSet::from([admitted.dtype])))
+        .into();
+    advertisement.supported_layouts = BTreeSet::from([LAYOUT]);
+    advertisement.shape.rank = None;
+    advertisement.shape.static_dimensions.clear();
+    advertisement.shape.operands = Some(admitted.shapes.clone());
     Ok(())
 }
 
@@ -690,7 +709,7 @@ impl Runtime {
                         provider: provider_name,
                         provider_version: &provider.metadata().version,
                         dtype,
-                        layout: TensorLayoutKind::Contiguous,
+                        layout: LAYOUT,
                     },
                 )
             }
@@ -721,6 +740,15 @@ impl Runtime {
             return Err(refuse(step, cause));
         }
         let (launch, architecture) = target.map_err(|reason| refused(Step::Target, reason))?;
+        let (Some(dtype), Some(shapes)) = (
+            specialization_dtype(artifact),
+            specialized_operand_shapes(&request.operator, &artifact.specialization),
+        ) else {
+            return Err(refused(
+                Step::Target,
+                "the specialization does not fix the kernel's dtype and shapes",
+            ));
+        };
         let provider =
             provider.ok_or_else(|| refused(Step::Target, "no such Provider and Device"))?;
 
@@ -802,6 +830,8 @@ impl Runtime {
                 operator: request.operator.clone(),
                 provider_binding: request.provider.clone(),
                 device: request.device.clone(),
+                dtype,
+                shapes,
                 signature: request.signature.cloned(),
                 record,
             },
@@ -833,7 +863,7 @@ impl Runtime {
         use KernelDeliveryStep as Step;
         let PreparedKernelDelivery {
             admitted,
-            advertisement,
+            mut advertisement,
             mut guard,
         } = prepared;
         // A Provider that hands out a live handle twice must not have it
@@ -886,6 +916,7 @@ impl Runtime {
             })?;
 
         check_advertisement(&advertisement, &admitted)
+            .and_then(|()| narrow_to_specialization(&mut advertisement, &admitted))
             .map_err(|reason| refused(Step::Registration, reason))?;
         let name = &advertisement.id.name;
         if self
