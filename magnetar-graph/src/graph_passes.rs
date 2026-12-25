@@ -18,7 +18,8 @@
 //! - every surviving edge keeps its descriptor, and every constant value
 //!   matches the shape of its edge;
 //! - no node's declared output dtype, layout or shape disagrees with its
-//!   inputs ([`check_propagation`]) where the original graph agreed.
+//!   inputs ([`check_propagation`]), unless the node computes what the
+//!   original chain computes for that output.
 //!
 //! Only a candidate that passes all of these is returned, so no partial or
 //! unvalidated optimized graph is ever published. A fusion pass that keeps
@@ -30,6 +31,8 @@ use std::error::Error;
 use std::fmt;
 
 mod propagation;
+
+use propagation::{Described, computed_outputs};
 
 pub use propagation::{Propagation, check_propagation};
 
@@ -447,7 +450,7 @@ pub fn validate_candidate(
 
     for (node_id, node) in &candidate.nodes {
         if let Propagation::Disagrees(reason) = check_propagation(candidate, node)
-            && !disagreed_already(original, candidate, node)
+            && !computes_what_original_does(original, candidate, node)
         {
             return Err(GraphPassRejection::PropagationMismatch {
                 node: node_id.clone(),
@@ -458,36 +461,69 @@ pub fn validate_candidate(
     Ok(())
 }
 
-/// Whether what `node` computes already disagreed in `original`: in the
-/// producer of one of its outputs, or in a producer of an intermediate that
-/// the candidate folded into `node`. Only a disagreement a pass introduces
-/// refuses the candidate.
-fn disagreed_already(
+/// What the chain of `original` computes for each edge it produces, over the
+/// edges `candidate` keeps: a node reads the declared descriptor of a kept or
+/// unproduced edge, and the computed one of an intermediate that `candidate`
+/// removed. Empty when `original` has no execution order.
+fn computed_in_original(
+    original: &ExecutionGraph,
+    candidate: &ExecutionGraph,
+) -> BTreeMap<TensorEdgeId, Described> {
+    let mut computed: BTreeMap<TensorEdgeId, Described> = BTreeMap::new();
+    let declared = |edge: &TensorEdgeId| {
+        original
+            .edges
+            .get(edge)
+            .map(|edge| Described::from(&edge.descriptor))
+    };
+    // A topological order, so a cycle ends here instead of being followed.
+    for node_id in topological_order(original).unwrap_or_default() {
+        let node = &original.nodes[&node_id];
+        let inputs: Option<Vec<Described>> = node
+            .inputs
+            .iter()
+            .map(|input| match computed.get(input) {
+                Some(value) if !candidate.edges.contains_key(input) => Some(value.clone()),
+                _ => declared(input),
+            })
+            .collect();
+        let outputs: Option<Vec<Described>> = node.outputs.iter().map(declared).collect();
+        let (Some(inputs), Some(outputs)) = (inputs, outputs) else {
+            continue;
+        };
+        let values = computed_outputs(node, &inputs, outputs);
+        computed.extend(node.outputs.iter().cloned().zip(values));
+    }
+    computed
+}
+
+/// Whether `node` of `candidate` computes, for each of its outputs, what
+/// `original` computes there. A disagreement with the declared descriptor is
+/// then the original's own, not one the pass introduced.
+fn computes_what_original_does(
     original: &ExecutionGraph,
     candidate: &ExecutionGraph,
     node: &ExecutionNode,
 ) -> bool {
-    let producers = producers_by_edge(original);
-    let mut pending: Vec<&TensorEdgeId> = node.outputs.iter().collect();
-    while let Some(edge) = pending.pop() {
-        let Some(producer) = producers.get(edge) else {
-            continue;
-        };
-        let source = &original.nodes[*producer];
-        if matches!(
-            check_propagation(original, source),
-            Propagation::Disagrees(_)
-        ) {
-            return true;
-        }
-        pending.extend(
-            source
-                .inputs
-                .iter()
-                .filter(|input| !candidate.edges.contains_key(*input)),
-        );
-    }
-    false
+    let described = |edges: &[TensorEdgeId]| {
+        edges
+            .iter()
+            .map(|edge| {
+                candidate
+                    .edges
+                    .get(edge)
+                    .map(|edge| Described::from(&edge.descriptor))
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(inputs), Some(outputs)) = (described(&node.inputs), described(&node.outputs)) else {
+        return false;
+    };
+    let expected = computed_in_original(original, candidate);
+    node.outputs
+        .iter()
+        .zip(computed_outputs(node, &inputs, outputs))
+        .all(|(edge, value)| expected.get(edge) == Some(&value))
 }
 
 /// The edges no node reads and some node produces: the outputs of a graph.

@@ -8,9 +8,9 @@
 //! and matmul no output shape. Only that missing part is here. An Operator
 //! without a rule is unchecked, never refused.
 
-use crate::execution_graph::{ExecutionGraph, ExecutionNode};
-use crate::operator::{OperatorAttributeValue, layout_kind};
-use crate::{DTypeDescriptor, TensorDescriptor};
+use crate::execution_graph::{ExecutionGraph, ExecutionNode, TensorEdgeId};
+use crate::operator::{ConcatAxis, OperatorAttributeValue, concat_axis, layout_kind};
+use crate::{DTypeDescriptor, TensorDescriptor, TensorLayoutKind};
 
 /// What the propagation rule of one node says about its declared outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,18 +21,35 @@ pub enum Propagation {
     Unchecked,
 }
 
-/// Checks `node`'s declared outputs against its inputs in `graph`.
-pub fn check_propagation(graph: &ExecutionGraph, node: &ExecutionNode) -> Propagation {
-    let descriptors = |edges: &[crate::execution_graph::TensorEdgeId]| {
-        edges
-            .iter()
-            .map(|edge| graph.edges.get(edge).map(|edge| &edge.descriptor))
-            .collect::<Option<Vec<_>>>()
-    };
-    let (Some(inputs), Some(outputs)) = (descriptors(&node.inputs), descriptors(&node.outputs))
-    else {
-        return Propagation::Unchecked;
-    };
+/// What the rules read and state about one tensor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Described {
+    dtype: DTypeDescriptor,
+    layout: TensorLayoutKind,
+    shape: Vec<u64>,
+}
+
+impl From<&TensorDescriptor> for Described {
+    fn from(descriptor: &TensorDescriptor) -> Self {
+        Self {
+            dtype: descriptor.dtype.clone(),
+            layout: layout_kind(&descriptor.layout),
+            shape: descriptor.shape.dimensions.clone(),
+        }
+    }
+}
+
+/// What the rule of one node states about its outputs.
+struct Implied {
+    dtype: DTypeDescriptor,
+    layout: TensorLayoutKind,
+    /// `None` where [`expected_shape`] states none.
+    shape: Option<Vec<u64>>,
+}
+
+/// The rule of `node` applied to `inputs`, or `None` when its Operator has no
+/// rule.
+fn implied(node: &ExecutionNode, inputs: &[Described]) -> Option<Implied> {
     // The input whose dtype and layout the outputs take.
     let source = match node.operator.name() {
         // The gathered rows come from the table, not from the indices.
@@ -42,11 +59,9 @@ pub fn check_propagation(graph: &ExecutionGraph, node: &ExecutionNode) -> Propag
         | "rope" | "softmax" | "activation" | "gelu" | "gelu-exact" | "silu" | "l2-normalize"
         | "add-scalar" | "remainder-scalar" | "geodesic-residual" | "concat" | "split"
         | "moe-experts" | "dtype-conversion" | "layout-conversion" => 0,
-        _ => return Propagation::Unchecked,
+        _ => return None,
     };
-    let Some(&source) = inputs.get(source) else {
-        return Propagation::Unchecked;
-    };
+    let source = inputs.get(source)?;
 
     // The two conversions state their result in an attribute.
     let dtype = match (node.operator.name(), node.attributes.get("dtype")) {
@@ -57,7 +72,39 @@ pub fn check_propagation(graph: &ExecutionGraph, node: &ExecutionNode) -> Propag
     };
     let layout = match (node.operator.name(), node.attributes.get("layout")) {
         ("layout-conversion", Some(OperatorAttributeValue::Layout(layout))) => *layout,
-        _ => layout_kind(&source.layout),
+        _ => source.layout,
+    };
+    Some(Implied {
+        dtype,
+        layout,
+        shape: expected_shape(node, inputs),
+    })
+}
+
+/// Checks `node`'s declared outputs against its inputs in `graph`.
+pub fn check_propagation(graph: &ExecutionGraph, node: &ExecutionNode) -> Propagation {
+    let descriptors = |edges: &[TensorEdgeId]| {
+        edges
+            .iter()
+            .map(|edge| {
+                graph
+                    .edges
+                    .get(edge)
+                    .map(|edge| Described::from(&edge.descriptor))
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(inputs), Some(outputs)) = (descriptors(&node.inputs), descriptors(&node.outputs))
+    else {
+        return Propagation::Unchecked;
+    };
+    let Some(Implied {
+        dtype,
+        layout,
+        shape,
+    }) = implied(node, &inputs)
+    else {
+        return Propagation::Unchecked;
     };
     for output in &outputs {
         if output.dtype != dtype {
@@ -66,34 +113,81 @@ pub fn check_propagation(graph: &ExecutionGraph, node: &ExecutionNode) -> Propag
                 output.dtype
             ));
         }
-        if layout_kind(&output.layout) != layout {
+        if output.layout != layout {
             return Propagation::Disagrees(format!(
                 "output layout is {:?}, the inputs imply {layout:?}",
-                layout_kind(&output.layout)
+                output.layout
             ));
         }
     }
 
-    match (expected_shape(node, &inputs), outputs.first()) {
-        (Some(expected), Some(output)) if output.shape.dimensions != expected => {
+    match (shape, outputs.first()) {
+        (Some(expected), Some(output)) if output.shape != expected => {
             Propagation::Disagrees(format!(
                 "output shape is {:?}, the inputs imply {expected:?}",
-                output.shape.dimensions
+                output.shape
             ))
         }
         _ => Propagation::Agrees,
     }
 }
 
+/// What `node` computes from `inputs`: its `declared` outputs with the dtype,
+/// layout and shape its rule and its `ShapeRule` give them. Whatever neither
+/// states stays as declared.
+pub(super) fn computed_outputs(
+    node: &ExecutionNode,
+    inputs: &[Described],
+    declared: Vec<Described>,
+) -> Vec<Described> {
+    let Some(implied) = implied(node, inputs) else {
+        return declared;
+    };
+    let shape = implied.shape.or_else(|| catalog_shape(node, inputs));
+    declared
+        .into_iter()
+        .map(|output| Described {
+            dtype: implied.dtype.clone(),
+            layout: implied.layout,
+            shape: shape.clone().unwrap_or(output.shape),
+        })
+        .collect()
+}
+
+/// The output shape the `ShapeRule` of `node`'s Operator states. Graph
+/// validation checks it on declared descriptors; this gives it for computed
+/// ones.
+fn catalog_shape(node: &ExecutionNode, inputs: &[Described]) -> Option<Vec<u64>> {
+    let first = &inputs.first()?.shape;
+    match node.operator.name() {
+        "add" | "residual-add" | "mul" | "rmsnorm" | "layernorm" | "rope" | "softmax"
+        | "activation" | "gelu" | "gelu-exact" | "silu" | "l2-normalize" | "add-scalar"
+        | "remainder-scalar" | "geodesic-residual" => Some(first.clone()),
+        "split" => {
+            let (width, outer) = first.split_last()?;
+            let mut half = outer.to_vec();
+            half.push(width / 2);
+            Some(half)
+        }
+        // Rows only: a head concatenation keeps its declared shape.
+        "concat" => {
+            let rows_axis = concat_axis(&node.attributes) == Some(ConcatAxis::Rows);
+            let (rows, rest) = first.split_first()?;
+            let (more, other) = inputs.get(1)?.shape.split_first()?;
+            (rows_axis && rest == other)
+                .then(|| rows.checked_add(*more))
+                .flatten()
+                .map(|rows| std::iter::once(rows).chain(rest.iter().copied()).collect())
+        }
+        _ => None,
+    }
+}
+
 /// The output shape of the Operators whose `ShapeRule` does not state it.
 /// `None` where graph validation already states it, or where the inputs are
 /// not of the ranks the rule covers.
-fn expected_shape(node: &ExecutionNode, inputs: &[&TensorDescriptor]) -> Option<Vec<u64>> {
-    let shape = |index: usize| {
-        inputs
-            .get(index)
-            .map(|input| input.shape.dimensions.as_slice())
-    };
+fn expected_shape(node: &ExecutionNode, inputs: &[Described]) -> Option<Vec<u64>> {
+    let shape = |index: usize| inputs.get(index).map(|input| input.shape.as_slice());
     // A rank-2 matmul operand as `(rows, columns)`, transposed on request.
     let matrix = |index: usize, transpose: &str| {
         let &[rows, columns] = shape(index)? else {

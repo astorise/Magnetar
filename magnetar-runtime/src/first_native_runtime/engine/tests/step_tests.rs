@@ -1013,13 +1013,17 @@ fn a_rejected_rewrite_keeps_its_graph_and_is_counted() {
     let mut dropped = graph.clone();
     dropped.nodes.remove(&kv_write);
     let catalog = crate::shared_initial_operator_catalog();
-    let rejected = std::sync::atomic::AtomicU64::new(0);
-    let (kept, fused) = publish_or_keep(&graph, dropped, 3, catalog, &rejected);
+    let stats = std::sync::Mutex::new(GraphRewriteStats::default());
+    let counted = || *stats.lock().unwrap();
+    let (kept, fused) = publish_or_keep(&graph, dropped, 3, catalog, &stats);
     assert!(kept == graph && fused == 0);
-    assert_eq!(rejected.load(std::sync::atomic::Ordering::Relaxed), 1);
-    let (published, fused) = publish_or_keep(&graph, graph.clone(), 3, catalog, &rejected);
+    assert_eq!((counted().checked, counted().refused), (1, 1));
+    let (published, fused) = publish_or_keep(&graph, graph.clone(), 3, catalog, &stats);
     assert!(published == graph && fused == 3);
-    assert_eq!(rejected.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!((counted().checked, counted().refused), (2, 1));
+    // A pass that fused nothing rewrote nothing.
+    publish_or_keep(&graph, graph.clone(), 0, catalog, &stats);
+    assert_eq!((counted().checked, counted().refused), (2, 1));
 }
 
 /// C03 (3.1): the validated graph passes are off unless enabled. Enabled,

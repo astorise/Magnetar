@@ -556,23 +556,71 @@ fn the_gate_rejects_a_candidate_whose_output_shape_or_dtype_no_longer_follows() 
     assert!(mismatch(validate_gate(&original, &half, &["out"])).starts_with("out: output dtype"));
 }
 
-/// A graph that already disagreed is not refused for it, fused or not.
-#[test]
-fn the_gate_keeps_a_disagreement_the_original_graph_already_had() {
-    let wrong = rewired("product", 1, "wide");
-    validate_gate(&wrong, &wrong, &["out"]).unwrap();
+/// [`matmul_graph`] reading `wide`: it computes [2, 5] where [2, 4] is
+/// declared, on `hidden` and so on `out`.
+fn disagreeing_graph() -> ExecutionGraph {
+    rewired("product", 1, "wide")
+}
 
-    // The disagreeing node is folded into its consumer.
-    let mut fused = wrong.clone();
+/// `graph` with `product` and `silu(hidden)` replaced by one node `out`
+/// running `operator` over `inputs`.
+fn folded(
+    graph: &ExecutionGraph,
+    operator: &str,
+    family: OperatorFamily,
+    inputs: [&str; 2],
+) -> ExecutionGraph {
+    let mut fused = graph.clone();
     fused.nodes.remove(&ExecutionNodeId::new("product"));
     fused.edges.remove(&TensorEdgeId::new("hidden"));
     let out = fused.nodes.get_mut(&ExecutionNodeId::new("out")).unwrap();
-    out.operator = OperatorId::magnetar("silu-mul", 1, OperatorFamily::Activation);
-    out.inputs = vec![TensorEdgeId::new("x"), TensorEdgeId::new("x")];
+    out.operator = OperatorId::magnetar(operator, 1, family);
+    out.inputs = inputs.map(TensorEdgeId::new).to_vec();
+    fused
+}
+
+/// A graph that already disagreed is not refused for it, fused or not.
+#[test]
+fn the_gate_keeps_a_disagreement_the_original_graph_already_had() {
+    let wrong = disagreeing_graph();
+    validate_gate(&wrong, &wrong, &["out"]).unwrap();
+
+    // The disagreeing node is folded into its consumer, which computes the
+    // same [2, 5].
+    let fused = folded(
+        &wrong,
+        "matmul",
+        OperatorFamily::LinearAlgebra,
+        ["x", "wide"],
+    );
     validate_gate(&wrong, &fused, &["out"]).unwrap();
     assert!(
         mismatch(validate_gate(&matmul_graph(), &fused, &["out"])).starts_with("out: output shape")
     );
+}
+
+/// The original computes [2, 5] for `out`; this fusion computes [2, 3].
+#[test]
+fn the_gate_rejects_a_fusion_that_computes_another_shape_than_a_disagreeing_original() {
+    let wrong = disagreeing_graph();
+    let fused = folded(&wrong, "silu-mul", OperatorFamily::Activation, ["x", "x"]);
+    assert!(mismatch(validate_gate(&wrong, &fused, &["out"])).starts_with("out: output shape"));
+}
+
+/// The fusion computes the original's [2, 5], in another dtype.
+#[test]
+fn the_gate_rejects_a_fusion_that_adds_a_dtype_disagreement_to_a_shape_disagreement() {
+    let mut wrong = disagreeing_graph();
+    let mut half = edge("half_x", &[2, 3]);
+    half.descriptor.dtype = DTypeDescriptor::portable(ComputeDType::Float16);
+    wrong.edges.insert(TensorEdgeId::new("half_x"), half);
+    let fused = folded(
+        &wrong,
+        "matmul",
+        OperatorFamily::LinearAlgebra,
+        ["half_x", "wide"],
+    );
+    assert!(mismatch(validate_gate(&wrong, &fused, &["out"])).starts_with("out: output dtype"));
 }
 
 #[test]

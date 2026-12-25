@@ -48,10 +48,8 @@ pub(crate) struct ComponentGraphCache {
     /// run on every built graph. Off by default; `MAGNETAR_GRAPH_PASSES=1`
     /// turns them on as well.
     pub(in crate::first_native_runtime) graph_passes: Arc<std::sync::atomic::AtomicBool>,
-    /// How many candidate rewrites the graph gate rejected. A rejected
-    /// rewrite leaves its graph unoptimized; this counter is the only
-    /// trace of it.
-    pub(in crate::first_native_runtime) rejected_rewrites: Arc<std::sync::atomic::AtomicU64>,
+    /// What the graph gate did with the rewrites of this model's graphs.
+    pub(in crate::first_native_runtime) rewrite_stats: Arc<Mutex<GraphRewriteStats>>,
     /// The reason the tuning policy disabled graph fusion for this cache,
     /// when it did (`select-kernels-from-measured-context` task 4.1): the
     /// operator's diagnostic reason, retained beside the fusion slot it
@@ -59,20 +57,50 @@ pub(crate) struct ComponentGraphCache {
     pub(in crate::first_native_runtime) fusion_disabled_reason: Arc<Mutex<Option<String>>>,
 }
 
-/// Publishes `candidate`, the output of one rewrite of `graph`, only if the
-/// graph gate accepts it. A rejected candidate keeps `graph` (and counts
-/// as no fusion) and is counted in `rejected`.
+/// The graph rewrites (fusions and graph passes) the graph gate checked. A
+/// pass that leaves a graph as it was is not a rewrite.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GraphRewriteStats {
+    /// Rewrites submitted to the gate, accepted or not.
+    pub checked: u64,
+    /// Rewrites it refused; each kept its graph as it was.
+    pub refused: u64,
+}
+
+/// Counts one gate verdict and reports a refusal, which is otherwise only a
+/// graph left unoptimized.
+fn count_rewrite(
+    stats: &Mutex<GraphRewriteStats>,
+    refusal: Option<&crate::graph_passes::GraphPassRejection>,
+) {
+    if let Some(refusal) = refusal {
+        eprintln!("[graph gate] warning: rewrite refused, graph kept: {refusal}");
+    }
+    let mut stats = stats.lock().unwrap();
+    stats.checked += 1;
+    stats.refused += u64::from(refusal.is_some());
+}
+
+/// Publishes `candidate`, the output of one rewrite of `graph` that fused
+/// `fused` nodes, only if the graph gate accepts it. A rejected candidate
+/// keeps `graph` (and counts as no fusion). The verdict is counted in
+/// `stats`, unless the pass changed nothing.
 pub(crate) fn publish_or_keep(
     graph: &ExecutionGraph,
     candidate: ExecutionGraph,
     fused: usize,
     catalog: &OperatorCatalog,
-    rejected: &std::sync::atomic::AtomicU64,
+    stats: &Mutex<GraphRewriteStats>,
 ) -> (ExecutionGraph, usize) {
     match crate::graph_passes::publish_rewrite(graph, candidate, catalog) {
-        Ok(published) => (published, fused),
-        Err(_) => {
-            rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(published) => {
+            if fused > 0 {
+                count_rewrite(stats, None);
+            }
+            (published, fused)
+        }
+        Err(refusal) => {
+            count_rewrite(stats, Some(&refusal));
             (graph.clone(), 0)
         }
     }
@@ -953,11 +981,15 @@ impl ComponentGraphCache {
         self.entries.lock().unwrap().clear();
     }
 
+    /// What the graph gate did with the rewrites of the graphs built so far.
+    pub(crate) fn rewrite_stats(&self) -> GraphRewriteStats {
+        *self.rewrite_stats.lock().unwrap()
+    }
+
     /// How many candidate rewrites the graph gate has rejected.
     #[cfg(test)]
     pub(crate) fn rejected_rewrites(&self) -> u64 {
-        self.rejected_rewrites
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.rewrite_stats().refused
     }
 
     /// The reason the tuning policy disabled graph fusion, when it did.
@@ -981,13 +1013,15 @@ impl ComponentGraphCache {
             evaluate,
             shared_initial_operator_catalog(),
         ) {
-            Ok(optimized) => (
-                optimized.graph,
-                optimized.folded_nodes + optimized.removed_nodes,
-            ),
-            Err(_) => {
-                self.rejected_rewrites
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(optimized) => {
+                let changed = optimized.folded_nodes + optimized.removed_nodes;
+                if changed > 0 {
+                    count_rewrite(&self.rewrite_stats, None);
+                }
+                (optimized.graph, changed)
+            }
+            Err(refusal) => {
+                count_rewrite(&self.rewrite_stats, Some(&refusal));
                 (graph.clone(), 0)
             }
         }
@@ -1060,7 +1094,7 @@ impl ComponentGraphCache {
         let catalog = shared_initial_operator_catalog();
         let gated = |graph: &ExecutionGraph, pass: &Pass<'_>| {
             let (candidate, fused) = pass(graph);
-            publish_or_keep(graph, candidate, fused, catalog, &self.rejected_rewrites)
+            publish_or_keep(graph, candidate, fused, catalog, &self.rewrite_stats)
         };
         let mut total_fused = 0usize;
         for (operator, pass) in passes {

@@ -2241,6 +2241,13 @@ impl ProductionLoadedModel {
         Some(instance.weight_storage())
     }
 
+    /// How many rewrites of this model's graphs the graph gate has checked
+    /// and refused. Graphs are built at generation, so both are `0` before
+    /// the first request.
+    pub fn graph_rewrite_stats(&self) -> super::engine::GraphRewriteStats {
+        self.graph_cache.rewrite_stats()
+    }
+
     /// What the decode programs did since this model was loaded.
     pub fn decode_program_stats(&self) -> super::engine::DecodeProgramStats {
         self.step_replay.program_stats()

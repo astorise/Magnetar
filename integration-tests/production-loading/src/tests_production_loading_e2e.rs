@@ -537,6 +537,37 @@ fn tiny_production_fixture_and_ingestion(
     (fixture, ingested, trust_store)
 }
 
+/// The graph gate refuses no rewrite of the graphs the real Qwen Component
+/// builds for a `qwen2` checkpoint.
+#[test]
+fn the_graph_gate_refuses_no_rewrite_of_the_real_qwen_component_graphs() {
+    register_real_qwen_component();
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, ingested, trust_store) = tiny_production_fixture_and_ingestion(dir.path());
+    let mut model = magnetar_runtime::ProductionLoadedModel::load(
+        fixture,
+        ingested.payload_source.as_ref(),
+        trust_store,
+        Arc::new(magnetar_runtime::ReferenceCpuProvider::new()),
+    )
+    .expect("the qwen2 bundle loads with the real Qwen Component");
+    model
+        .generate(
+            magnetar_runtime::ProductionGenerationRequest {
+                prompt: magnetar_runtime::PromptInput::PlainText("hi".into()),
+                parameters: magnetar_runtime::GenerationParameters::greedy(),
+                stop_conditions: magnetar_runtime::StopConditions::default(),
+                max_new_tokens: Some(3),
+                max_generation_millis: None,
+            },
+            None,
+        )
+        .expect("the loaded model generates");
+    let checked =
+        crate::test_support::assert_no_rewrite_refused(&model, "qwen2 (tiny production bundle)");
+    assert!(checked > 0, "no rewrite reached the gate");
+}
+
 /// `expose-production-generation-parameters` task 3.1/3.5 (part 1): the new
 /// `run_production_qwen_generation_for_provider_with_request` entry point
 /// actually forwards caller-supplied `GenerationParameters` -- including a
