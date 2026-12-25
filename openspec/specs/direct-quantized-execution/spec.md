@@ -79,6 +79,13 @@ Qualified GPTQ/AWQ profiles SHALL validate the packing, the bit width, the group
 - **WHEN** a block holds a zero point above 15, or a non-zero padding byte
 - **THEN** the load fails before the weight reaches a Provider
 
+#### Scenario: A scale that is NaN or infinite
+
+- **WHEN** a packed block holds an `f16` scale that is NaN or infinite (the block's `d`, and the `dmin` of a super-block that has one; for `Iq1M`, the `d` assembled from the top nibbles of its scale words)
+- **THEN** the load fails before the weight reaches a Provider, with the index of the block, because every value of such a block would be NaN or infinite and a Provider would return it silently
+- **AND** a negative finite scale is valid
+- **AND** the refusal holds on every path that holds packed blocks: `PackedWeight::new`, the raw-bytes tensors of Model Loading, and the experts an expert table reads, which are checked once per expert, on the bytes read from the file and never on the page-locked memory a Provider copies them into
+
 #### Scenario: B04 Ineligible or failed execution
 
 - **WHEN** a packing, a bit width, a group layout or a zero-point convention is unsupported
