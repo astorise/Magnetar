@@ -338,6 +338,7 @@ fn compare_mapping(
             },
         )
         .unwrap_or_else(|error| panic!("{variant} generates: {error}"));
+    crate::test_support::assert_no_rewrite_refused(&model, &format!("{family} ({variant})"));
     let candidate = recorder.finish(
         reference.checkpoint.clone(),
         provider_label,

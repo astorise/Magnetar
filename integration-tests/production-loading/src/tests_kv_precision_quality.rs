@@ -79,7 +79,7 @@ pub(crate) fn corpus() -> QualityDataset {
 const SKIPPED: &str = "SKIPPED kv_precision_quality_on_cuda: no CUDA-capable Device, nothing was measured (MAGNETAR_REQUIRE_CUDA=1 fails instead)";
 
 /// The repository commit a report is stamped with: `GITHUB_SHA` when set.
-fn commit_label(github_sha: Option<&str>) -> String {
+pub(crate) fn commit_label(github_sha: Option<&str>) -> String {
     github_sha
         .filter(|sha| !sha.is_empty())
         .unwrap_or("unknown")
@@ -164,18 +164,19 @@ pub(crate) struct Run {
     pub(crate) forced: Vec<Vec<f32>>,
 }
 
-/// One precision over the texts of a case, against f32.
-struct Quality {
+/// One precision, or another path of one checkpoint, over the texts of a case,
+/// against the first one's runs.
+pub(crate) struct Quality {
     ttft_ms: Vec<f64>,
     tpot_ms: Vec<f64>,
     same_first: usize,
-    logits: LogitDifferences,
+    pub(crate) logits: LogitDifferences,
     measurement: QualityMeasurement,
 }
 
 impl Quality {
-    fn new(
-        precision: &KvPrecisions,
+    pub(crate) fn new(
+        path: String,
         (provider, evidence_class): (&str, EvidenceClass),
         checkpoint: &CheckpointIdentity,
         dataset: &QualityDataset,
@@ -186,7 +187,7 @@ impl Quality {
             same_first: 0,
             logits: LogitDifferences::default(),
             measurement: QualityMeasurement {
-                path: precision_label(precision),
+                path,
                 provider: provider.into(),
                 evidence_class,
                 checkpoint: checkpoint.clone(),
@@ -196,7 +197,12 @@ impl Quality {
         }
     }
 
-    fn add(&mut self, (prompt, following): &(Vec<u32>, Vec<u32>), reference: &Run, run: &Run) {
+    pub(crate) fn add(
+        &mut self,
+        (prompt, following): &(Vec<u32>, Vec<u32>),
+        reference: &Run,
+        run: &Run,
+    ) {
         self.ttft_ms.push(run.ttft_ms);
         self.tpot_ms.push(run.tpot_ms);
         self.same_first += usize::from(reference.tokens.first() == run.tokens.first());
@@ -340,9 +346,11 @@ pub(crate) fn run(
     }
 }
 
-/// `case`'s table, f32 first, and the comparisons behind it.
-fn quality_report(
-    label: &str,
+/// `case`'s table, the reference first, and the comparisons behind it.
+/// `column` heads the paths' names.
+pub(crate) fn quality_report(
+    title: &str,
+    column: &str,
     commit: &str,
     case: Case,
     rows: &[Quality],
@@ -350,10 +358,10 @@ fn quality_report(
     let reference = &rows[0];
     let dataset = &reference.measurement.dataset;
     let mut report = format!(
-        "### KV precision quality: {label}, {} texts of {} tokens, at commit `{commit}`\n\n\
-         {} {}. Greedy tokens and logits against f32's; the logits and the perplexity over the \
+        "### {title}, {} texts of {} tokens, at commit `{commit}`\n\n\
+         {} {}. Greedy tokens and logits against {}'s; the logits and the perplexity over the \
          {NEW_TOKENS} tokens that follow each text. Medians for TTFT and TPOT.\n\n\
-         | KV precision | Same {NEW_TOKENS} greedy tokens | Same first token | Perplexity | \
+         | {column} | Same {NEW_TOKENS} greedy tokens | Same first token | Perplexity | \
          Change | Max \\|Δ logit\\| | Mean \\|Δ logit\\| | TTFT (ms) | TPOT (ms) | \
          A3 allows |\n|---|---|---|---|---|---|---|---|---|---|\n\
          | {} | - | - | {:.5} | - | - | - | {:.1} | {:.2} | reference |\n",
@@ -361,6 +369,7 @@ fn quality_report(
         case.prompt_tokens,
         dataset.name,
         dataset.revision,
+        reference.measurement.path,
         reference.measurement.path,
         reference.measurement.perplexity(),
         median(&reference.ttft_ms),
@@ -526,7 +535,7 @@ fn kv_precision_quality_on_cuda() {
             &precisions,
             &|precision| {
                 let source = ("cuda", EvidenceClass::RealCheckpoint);
-                Quality::new(precision, source, &checkpoint, &dataset)
+                Quality::new(precision_label(precision), source, &checkpoint, &dataset)
             },
             &mut |index, started| {
                 eprintln!(
@@ -543,7 +552,13 @@ fn kv_precision_quality_on_cuda() {
                 .into_iter()
                 .map(|failure| format!("{} tokens: {failure}", case.prompt_tokens)),
         );
-        let (table, compared) = quality_report(&label, &commit, case, &rows);
+        let (table, compared) = quality_report(
+            &format!("KV precision quality: {label}"),
+            "KV precision",
+            &commit,
+            case,
+            &rows,
+        );
         report.push_str(&table);
         comparisons.extend(compared);
         // The cases so far: a run stopped by its time limit keeps them.
@@ -633,7 +648,7 @@ fn fixture_kv_quality_is_held_to_its_profile() {
         &precisions,
         &|precision| {
             let source = ("reference-cpu", EvidenceClass::FixtureOnly);
-            Quality::new(precision, source, &checkpoint, &dataset)
+            Quality::new(precision_label(precision), source, &checkpoint, &dataset)
         },
         &mut |_, _| {},
     );
@@ -675,7 +690,7 @@ fn fixture_kv_quality_is_held_to_its_profile() {
         prompt_tokens: 24,
         texts: 3,
     };
-    let (report, comparisons) = quality_report("tiny", "abc", case, &rows);
+    let (report, comparisons) = quality_report("tiny", "KV precision", "abc", case, &rows);
     assert_eq!(comparisons, [comparison]);
     let lines: Vec<&str> = report
         .lines()
