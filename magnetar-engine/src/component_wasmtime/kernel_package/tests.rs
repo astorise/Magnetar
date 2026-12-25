@@ -227,6 +227,64 @@ fn a_package_with_several_memories_cannot_exceed_the_memory_limit() {
     ));
 }
 
+/// Lists `$count` bundles whose labels are the same 64 KiB.
+const REPEATED_LABEL: &str = r#"(component
+    (core module $m
+        (memory (export "memory") 3)
+        (func (export "list") (result i32) (local $at i32)
+            (local.set $at (i32.const 65552))
+            (loop $next
+                (i32.store offset=4 (local.get $at) (i32.const 65536))
+                (local.set $at (i32.add (local.get $at) (i32.const 32)))
+                (br_if $next (i32.lt_u (local.get $at)
+                    (i32.const (; 65552 + 32 * 1000 ;) 97552))))
+            (i32.store (i32.const 65536) (i32.const 65552))
+            (i32.store (i32.const 65540) (i32.const $count))
+            (i32.const 65536)))
+    (core instance $i (instantiate $m))
+    (type $availability (enum "embedded" "resolvable"))
+    (type $bundle (record (field "label" string) (field "manifest-digest" string)
+        (field "size" u64) (field "availability" $availability)))
+    (func $list (result (list $bundle))
+        (canon lift (core func $i "list") (memory (core memory $i "memory"))))
+    (component $names
+        (type $enum (enum "embedded" "resolvable"))
+        (import "availability" (type $in-enum (eq $enum)))
+        (type $record (record (field "label" string) (field "manifest-digest" string)
+            (field "size" u64) (field "availability" $in-enum)))
+        (import "bundle" (type $in-record (eq $record)))
+        (import "list" (func $in-list (result (list $in-record))))
+        (export $out-enum "availability" (type $enum))
+        (type $out (record (field "label" string) (field "manifest-digest" string)
+            (field "size" u64) (field "availability" $out-enum)))
+        (export $out-record "bundle-descriptor" (type $out))
+        (export "list-bundles" (func $in-list) (func (result (list $out-record)))))
+    (instance $source (instantiate $names
+        (with "availability" (type $availability))
+        (with "bundle" (type $bundle))
+        (with "list" (func $list))))
+    (export "magnetar:kernel-source/source@0.1.0" (instance $source)))"#;
+
+#[test]
+fn a_listing_cannot_have_the_host_copy_more_than_the_memory_limit() {
+    let listing = |count: u32| {
+        let component = REPEATED_LABEL.replace("$count", &count.to_string());
+        wat("repeated-label", &component, "[]")
+            .expect("the Component loads")
+            .list_bundles()
+            .map(|bundles| {
+                bundles
+                    .iter()
+                    .map(|bundle| bundle.label.len())
+                    .sum::<usize>()
+            })
+    };
+    assert_eq!(listing(10).expect("640 KiB of labels"), 10 * 65536);
+    // 62.5 MiB from a memory of 192 KiB, under a limit of 16 MiB.
+    let error = listing(1000).expect_err("the copy is refused");
+    assert!(matches!(error, ComponentError::Trap { .. }), "{error}");
+}
+
 #[test]
 fn instantiation_runs_under_the_fuel_budget() {
     let component = r#"(component

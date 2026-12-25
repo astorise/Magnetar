@@ -142,10 +142,9 @@ impl KernelPackage {
 
     fn instantiate(&self) -> Result<LiveKernelPackage, ComponentError> {
         // The memory limit holds for each linear memory, so there is one.
-        let mut limits = StoreLimitsBuilder::new().memories(1);
-        if let Some(bytes) = self.limits.max_memory_bytes {
-            limits = limits.memory_size(usize::try_from(bytes).unwrap_or(usize::MAX));
-        }
+        let memory =
+            usize::try_from(self.limits.max_memory_bytes.unwrap_or_default()).unwrap_or(usize::MAX);
+        let limits = StoreLimitsBuilder::new().memories(1).memory_size(memory);
         let mut store = Store::new(
             &self.engine,
             WasmtimeStoreState {
@@ -156,6 +155,9 @@ impl KernelPackage {
         );
         store.limiter(|state| &mut state.limits);
         store.epoch_deadline_trap();
+        // What one call may have the host copy. A listing can name the same
+        // bytes many times, so its size in the Component's memory is no bound.
+        store.set_hostcall_fuel(memory);
         self.arm(&mut store)?;
         let instance = WasmtimeLinker::new(&self.engine)
             .instantiate(&mut store, &self.component)
