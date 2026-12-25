@@ -142,7 +142,7 @@ pub struct HeldWeight {
 /// [`WeightStorageReport`] beside what the Provider holds at the moment it was
 /// asked, by canonical tensor name: a Provider may keep a weight in fewer
 /// bytes than are accounted, and may expand it later. Its `Display` is one
-/// line of totals.
+/// line of totals, the weights not reported apart from the others.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HeldWeightReport {
     weights: BTreeMap<String, HeldWeight>,
@@ -193,15 +193,22 @@ impl HeldWeightReport {
 impl fmt::Display for HeldWeightReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mebibytes = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+        let silent = self.weights.values().filter(|weight| weight.held.is_none());
+        let silent: u64 = silent.map(|weight| weight.accounted).sum();
         write!(f, "{} weights: ", self.weights.len())?;
         if let Some(held) = self.held_bytes() {
-            write!(f, "{:.1} MiB held of ", mebibytes(held))?;
+            write!(
+                f,
+                "{:.1} MiB held of {:.1} MiB accounted, ",
+                mebibytes(held),
+                mebibytes(self.accounted_bytes() - silent)
+            )?;
         }
         write!(
             f,
-            "{:.1} MiB accounted, {} not reported",
-            mebibytes(self.accounted_bytes()),
-            self.not_reported()
+            "{} not reported ({:.1} MiB accounted)",
+            self.not_reported(),
+            mebibytes(silent)
         )
     }
 }

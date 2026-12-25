@@ -8,7 +8,8 @@ Validated profiles SHALL store dense F16 and BF16 weight matrices in two bytes p
 
 - **GIVEN** an explicitly selected profile with its required dependencies and authorized resources
 - **WHEN** a qualified half-precision checkpoint generates multiple tokens
-- **THEN** the bytes the Provider reports for each weight, read after those tokens, show no mandatory global F32 weight expansion
+- **THEN** residency and copy traces demonstrate no mandatory global F32 weight expansion
+- **AND** the bytes the Provider reports for each weight, read after those tokens, agree with those traces
 
 #### Scenario: B01 Ineligible or failed execution
 

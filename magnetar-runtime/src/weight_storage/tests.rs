@@ -88,13 +88,13 @@ fn held_bytes_are_totalled_apart_from_the_weights_not_reported() {
     );
     assert_eq!(
         report.to_string(),
-        "3 weights: 4.0 MiB held of 7.0 MiB accounted, 1 not reported"
+        "3 weights: 4.0 MiB held of 6.0 MiB accounted, 1 not reported (1.0 MiB accounted)"
     );
 
     let silent = HeldWeightReport::new(&storage, |_| None);
     assert_eq!(silent.held_bytes(), None);
     assert_eq!(
         silent.to_string(),
-        "3 weights: 7.0 MiB accounted, 3 not reported"
+        "3 weights: 3 not reported (7.0 MiB accounted)"
     );
 }

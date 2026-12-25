@@ -271,7 +271,7 @@ fn a_loaded_model_says_how_each_weight_is_stored() {
 fn held_weights_follow_what_the_provider_holds_now() {
     let (fixture, payload_source) = production_shaped_fixture(wide_head_fixture_config());
     let executor = Arc::new(ReplayingExecutor::new());
-    let model = ProductionLoadedModel::load(
+    let mut model = ProductionLoadedModel::load(
         fixture.clone(),
         &payload_source,
         ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
@@ -334,6 +334,13 @@ fn held_weights_follow_what_the_provider_holds_now() {
         after.held_bytes().expect("reported") - compact.held_bytes().expect("reported"),
         weight(&after).accounted / 2
     );
+
+    // A Provider that cannot be asked is an error, not an empty answer.
+    model.provider_binding = ProviderBinding::new("absent");
+    assert!(matches!(
+        model.held_weights(),
+        Err(InferenceApiError::ProviderUnavailable { .. })
+    ));
 }
 
 /// A model some of whose weights its loader dequantized loads only when the

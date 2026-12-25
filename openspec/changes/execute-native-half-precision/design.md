@@ -23,7 +23,7 @@ Tensor Core matmuls read `bf16` weights. An F16 weight takes the CUDA-core Kerne
 
 F16 storage is in the Providers' pull requests astorise/Magnetar-provider-CUDA#128 and astorise/Magnetar-provider-CPU#55, not pinned here yet. Until then an F16 matrix that is not also exactly bfloat16 stays `f32`.
 
-`ProductionLoadedModel::held_weights` gives, for each weight, the bytes the Memory Manager accounts beside those the Provider says it holds at the moment of the call (`ProviderExecutionApi::stored_weight_bytes`). A weight expanded for good after some tokens shows there, which is how task 2.2 is to be checked. A Provider that does not implement the query is reported as silent, not as holding nothing.
+`ProductionLoadedModel::held_weights` gives, for each weight, the bytes the Memory Manager accounts beside those the Provider says it holds at the moment of the call (`ProviderExecutionApi::stored_weight_bytes`). A weight expanded for good after some tokens shows there. It is the Provider's own word, so task 2.2 checks it beside residency and copy traces, not instead of them. A Provider that does not implement the query is reported as silent, not as holding nothing.
 
 ### Initial profile: lossless bfloat16 weight storage (task 1.1)
 

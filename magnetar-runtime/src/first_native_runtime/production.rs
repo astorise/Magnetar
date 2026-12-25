@@ -2243,12 +2243,13 @@ impl ProductionLoadedModel {
 
     /// What the Provider holds of every weight now, beside the bytes accounted
     /// for it. Asked at each call: the form can change after the load.
-    pub fn held_weights(&self) -> Option<crate::weight_storage::HeldWeightReport> {
-        let instance = self.runtime.model_instance(&self.instance).ok()?;
-        let execution =
-            resolve_kernel_execution_provider(&self.runtime, &self.provider_binding).ok()?;
+    pub fn held_weights(
+        &self,
+    ) -> Result<crate::weight_storage::HeldWeightReport, InferenceApiError> {
+        let instance = self.runtime.model_instance(&self.instance)?;
+        let execution = resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)?;
         let resources = &instance.definition.resource_bindings.weights;
-        Some(crate::weight_storage::HeldWeightReport::new(
+        Ok(crate::weight_storage::HeldWeightReport::new(
             instance.weight_storage(),
             |name| execution.stored_weight_bytes(resources.get(name)?),
         ))
