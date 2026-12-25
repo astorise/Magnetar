@@ -6,9 +6,9 @@ Status: tooling implemented by the OpenSpec change
 3.x and the measurement 4.x remain open). The builder lives in `tools/` next to
 [`tools/expert_policy_replay.py`](../../tools/expert_policy_replay.py); no
 Runtime crate, Provider or WIT contract changes. The `expert-priors` export
-(contract 1.20.0, advisory) that would serve a built ranking is unchanged. This
-document describes what the code does today and claims nothing the open tasks
-have not measured.
+(added in 1.20.0; the Runtime copy is 1.21.0, advisory) that would serve a
+built ranking is unchanged. This document describes what the code does
+today and claims nothing the open tasks have not measured.
 
 ## How a ranking is built
 
@@ -98,17 +98,20 @@ with the manifest (every question text is embedded); any export size bound is
 a Component-side decision (tasks 3.1/3.3, open).
 
 **Display-only means display-only.** Per the change's spec delta on
-`model-component-graph-contract`: no token a Model Instance computes depends
-on the declaration; the Runtime validates a trace-built ranking exactly as it
-validates any ranking (shape, pairs, bounds) and carries the declaration
-through to display and diagnostics unchanged; no Provider treats a declared
-ranking as representative of any distribution other than the one its manifest
-declares; seeding stays the Provider's opt-in decision within its quota, and a
-request whose prompts fall outside the declared manifest computes the same
-tokens as without the ranking — only which experts are resident first may
-differ. A ranking whose `source` declares no prompts manifest (Strata's
-bundled files, a hand-written ranking) is served and validated exactly as
-before, and nothing infers representativeness from its absence.
+`model-component-graph-contract`, the specification requires that no token a
+Model Instance computes depends on the declaration; that the Runtime validates
+a trace-built ranking exactly as it validates any ranking (shape, pairs,
+bounds) and carries the declaration through to display and diagnostics
+unchanged; that no Provider treats a declared ranking as representative of any
+distribution other than the one its manifest declares; that seeding stays the
+Provider's opt-in decision within its quota, and that a request whose prompts
+fall outside the declared manifest computes the same tokens as without the
+ranking — only which experts are resident first may differ. The specification
+also requires that a ranking whose `source` declares no prompts manifest
+(Strata's bundled files, a hand-written ranking) is served and validated
+exactly as before, and that nothing infers representativeness from its
+absence. No built ranking is served yet, so these requirements are not
+exercised by a served ranking today.
 
 ## What representativeness means — and does not mean
 
