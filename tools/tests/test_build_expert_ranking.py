@@ -19,6 +19,7 @@ from fractions import Fraction
 from unittest import mock
 
 TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(TOOLS_DIR)
 sys.path.insert(0, TOOLS_DIR)
 
 import build_expert_ranking as builder  # noqa: E402
@@ -424,7 +425,7 @@ class ManifestValidationTest(BuilderCase):
             builder.load_manifest(path)
 
     def test_unknown_schema_is_refused(self):
-        self.assert_refused(manifest_doc(schema="magnetar:expert-prompts@2"))
+        self.assert_refused(manifest_doc(schema="magnetar:expert-prompts@3"))
 
     def test_unknown_fields_are_refused(self):
         doc = manifest_doc()
@@ -468,6 +469,170 @@ class ManifestValidationTest(BuilderCase):
         loaded, _ = builder.load_manifest(path)
         self.assertEqual(loaded["template"], "")
         self.assertEqual(loaded["questions"][0]["length_tokens"], 0)
+
+
+class RepresentativenessDeclarationTest(BuilderCase):
+    """Task 2.1 (design D2): schema magnetar:expert-prompts@2 adds the optional
+    `representativeness` declaration — the target distribution, its basis and
+    its limitations — carried verbatim into the sidecar and the display-only
+    `source` string. @1 keeps loading unchanged and refuses the field."""
+
+    def manifest_v2(self, representativeness=None, **overrides):
+        doc = manifest_doc(schema="magnetar:expert-prompts@2")
+        if representativeness is not None:
+            doc["representativeness"] = representativeness
+        doc.update(overrides)
+        return doc
+
+    DECLARATION = {
+        "distribution": "the recorded qwen4exp harness prompt family on this checkpoint",
+        "basis": "every question text is the verbatim output of the harness's prompt constructors",
+        "limitations": "four questions, one checkpoint, no held-out measurement (task 4.1 open)",
+    }
+
+    def test_v2_with_a_declaration_is_accepted_and_carried_into_the_sidecar_and_source(self):
+        doc = self.manifest_v2(representativeness=dict(self.DECLARATION))
+        trace = self.trace(TRACE_A)
+        _, provenance, _, side = self.build([trace], weight="1", doc=doc)
+        # the sidecar carries the declaration verbatim, inside the manifest identity
+        self.assertEqual(provenance["manifest"]["representativeness"], self.DECLARATION)
+        self.assertEqual(provenance["manifest"]["schema"], "magnetar:expert-prompts@2")
+        # the display-only source string carries it in the canonical manifest JSON
+        canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False)
+        self.assertIn(canonical, provenance["source"])
+        self.assertIn('"distribution":"the recorded qwen4exp harness prompt family on this checkpoint"',
+                      provenance["source"])
+        self.assertIn("display-only", provenance["source"])
+        # deterministic serialization of the sidecar is preserved
+        raw = read_bytes(side)
+        self.assertEqual(raw, (json.dumps(provenance, sort_keys=True, indent=2) + "\n").encode())
+
+    def test_v2_without_a_declaration_is_accepted(self):
+        # the declaration is optional: a manifest may declare no representativeness
+        doc = self.manifest_v2()
+        path = self.manifest(doc)
+        loaded, _ = builder.load_manifest(path)
+        self.assertNotIn("representativeness", loaded)
+
+    def test_v1_keeps_loading_unchanged(self):
+        path = self.manifest(manifest_doc())
+        loaded, _ = builder.load_manifest(path)
+        self.assertEqual(loaded["schema"], "magnetar:expert-prompts@1")
+
+    def test_v1_refuses_the_representativeness_field(self):
+        doc = manifest_doc()
+        doc["representativeness"] = dict(self.DECLARATION)
+        path = self.manifest(doc)
+        with self.assertRaises(builder.BuildError) as raised:
+            builder.load_manifest(path)
+        self.assertIn("unknown field", str(raised.exception))
+        self.assertIn("representativeness", str(raised.exception))
+
+    def test_malformed_declarations_are_refused(self):
+        for mutate in (
+            lambda d: d["representativeness"].update(extra="x"),
+            lambda d: d["representativeness"].pop("basis"),
+            lambda d: d["representativeness"].update(distribution=""),
+            lambda d: d["representativeness"].update(limitations=5),
+            lambda d: d["representativeness"].update(basis=True),
+            lambda d: d.update(representativeness="none"),
+        ):
+            doc = self.manifest_v2(representativeness=dict(self.DECLARATION))
+            mutate(doc)
+            path = self.manifest(doc)
+            with self.assertRaises(builder.BuildError, msg=str(mutate)):
+                builder.load_manifest(path)
+
+    def test_the_declaration_does_not_change_the_ranking(self):
+        # the declaration is display-only provenance: the same questions and
+        # trace give byte-identical STRP bytes with and without it
+        trace = self.trace(TRACE_A)
+        plain, _, _, _ = self.build([trace], weight="1", doc=manifest_doc(),
+                                    output="plain.strp")
+        declared, _, _, _ = self.build(
+            [trace], weight="1",
+            doc=self.manifest_v2(representativeness=dict(self.DECLARATION)),
+            output="declared.strp")
+        self.assertEqual(plain, declared)
+
+    def test_two_builds_of_a_declared_manifest_are_byte_identical(self):
+        doc = self.manifest_v2(representativeness=dict(self.DECLARATION))
+        trace = self.trace(TRACE_A)
+        first, prov1, _, _ = self.build([trace], weight="1", doc=doc, output="a.strp")
+        second, prov2, _, _ = self.build([trace], weight="1", doc=doc, output="b.strp")
+        self.assertEqual(first, second)
+        self.assertEqual(prov1["manifest"], prov2["manifest"])
+        self.assertEqual(prov1["source"].split(", traces sha256")[0],
+                         prov2["source"].split(", traces sha256")[0])
+
+
+class FirstPromptsManifestTest(unittest.TestCase):
+    """Issue #578 (follow-up to PR #576), task 1, and the PR #576 review
+    follow-up on line endings: the committed first prompts manifest is pinned
+    so that editing it fails a test — its SHA-256 over the RAW working-tree
+    bytes, exactly what the builder hashes for `manifest_sha256`, its four
+    question ids with their lengths, and its loadability through the builder's
+    own strict validation. The path-specific `.gitattributes` `eol=lf` rule
+    (asserted below) keeps those raw bytes LF on every checkout, so the pinned
+    digest is the committed blob's digest on any platform and a CRLF working
+    copy fails here instead of silently recording a different sidecar digest."""
+
+    MANIFEST_REL = os.path.join("openspec", "changes",
+                                "build-expert-rankings-from-routing-traces",
+                                "first-prompts-manifest.json")
+    # SHA-256 of the raw file bytes (LF), i.e. the committed git blob
+    MANIFEST_SHA256 = "bfa1fec82c1bd81b8c70486006ea60e72824de0291a6b3c5bbecfd57306db1da"
+    QUESTIONS = [("capital-france", 5), ("harbour-compiler-venus", 60),
+                 ("proof-orchestra-glaciers", 60), ("market-enzymes-notebook", 66)]
+
+    def test_the_committed_first_manifest_is_pinned_and_loads(self):
+        path = os.path.join(REPO_ROOT, self.MANIFEST_REL)
+        with open(path, "rb") as f:
+            raw = f.read()
+        # the raw bytes, exactly what builder.load_manifest hashes — no
+        # normalization: a CRLF working copy must fail here, not silently
+        # record a different sidecar manifest_sha256
+        self.assertNotIn(b"\r\n", raw,
+                         "the manifest must be LF in the working tree (the "
+                         ".gitattributes eol=lf rule guarantees it on fresh "
+                         "checkouts); re-checkout the file if your copy is CRLF")
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), self.MANIFEST_SHA256)
+        doc = json.loads(raw)
+        self.assertEqual(doc["schema"], "magnetar:expert-prompts@2")
+        self.assertEqual([(q["id"], q["length_tokens"]) for q in doc["questions"]],
+                         self.QUESTIONS)
+        self.assertEqual((doc["checkpoint"]["layers"],
+                          doc["checkpoint"]["experts_per_layer"]), (48, 512))
+        self.assertEqual(sorted(doc["representativeness"]),
+                         ["basis", "distribution", "limitations"])
+        # each trace hash is recorded together with its run and commit (issue #578 task 3)
+        basis = doc["representativeness"]["basis"]
+        for run, commit, digest in (
+            ("48495499785", "be86ec90122afa7d9e1687b583839b5eb20a5131",
+             "219835271055b094e1cdc30b2f452d0f2270c3f090fc34eeec245c375a50259f"),
+            ("48512819431", "b9835cbae88d81b1342059bd78c5af959d02b93d",
+             "bef1092e595072544baa3d317b8d47dd4c68fb4bff8b05c7ffe0d7a56d04e171"),
+        ):
+            self.assertIn(run, basis)
+            self.assertIn(commit, basis)
+            self.assertIn(digest, basis)
+        # the tokenizer identity is recorded as metadata digests, not a fabricated revision
+        self.assertIn("5ee0f927bcaa4b9fe85c244776ae9487468e427f83e053fc81f2a186f14936a3", basis)
+        self.assertIn("7e299304d9ad9dc312acdbcb1f6ccf0dce1256bf1aa986d651f13814dfd27e7b", basis)
+        # and the manifest loads through the builder's own strict validation
+        loaded, _ = builder.load_manifest(path)
+        self.assertEqual([q["id"] for q in loaded["questions"]],
+                         [qid for qid, _ in self.QUESTIONS])
+
+    def test_the_gitattributes_eol_rule_keeps_the_manifest_lf_on_every_checkout(self):
+        # the builder hashes raw manifest bytes, so the file must be LF in
+        # every working tree; the path-specific rule is what guarantees it
+        # regardless of core.autocrlf
+        with open(os.path.join(REPO_ROOT, ".gitattributes"), encoding="utf-8") as f:
+            rules = f.read()
+        manifest_rule = self.MANIFEST_REL.replace(os.sep, "/") + " text eol=lf"
+        self.assertIn(manifest_rule, rules)
 
 
 class FilesystemAliasTest(BuilderCase):
