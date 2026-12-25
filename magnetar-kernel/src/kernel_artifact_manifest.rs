@@ -2136,6 +2136,21 @@ fn operator_family_from_id(id: &str) -> Option<OperatorFamily> {
         .find(|family| family.id() == id)
 }
 
+/// The operator version in `key` of the object named `context`.
+fn version_number(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    context: &str,
+) -> Result<u32, KernelManifestError> {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|version| u32::try_from(version).ok())
+        .ok_or_else(|| KernelManifestError::SemanticBindingInvalid {
+            reason: format!("{context}.{key} is missing or not a 32-bit version number"),
+        })
+}
+
 /// The `operator` object of a manifest: `namespace`, `name`, `version` and
 /// `family`.
 pub fn parse_operator(value: &serde_json::Value) -> Result<OperatorId, KernelManifestError> {
@@ -2156,12 +2171,7 @@ pub fn parse_operator(value: &serde_json::Value) -> Result<OperatorId, KernelMan
             })?,
         "operator.name",
     )?;
-    let version = object
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| KernelManifestError::SemanticBindingInvalid {
-            reason: "operator missing numeric 'version'".into(),
-        })?;
+    let version = version_number(object, "version", "operator")?;
     let family_id = as_str(
         object
             .get("family")
@@ -2175,7 +2185,7 @@ pub fn parse_operator(value: &serde_json::Value) -> Result<OperatorId, KernelMan
             reason: format!("unknown operator family '{family_id}'"),
         }
     })?;
-    Ok(OperatorId::new(namespace, name, version as u32, family))
+    Ok(OperatorId::new(namespace, name, version, family))
 }
 
 fn parse_format(
@@ -2734,21 +2744,9 @@ fn parse_artifact(
         };
         if let Some(range) = object.get("operator_version_range") {
             let range_object = as_object(range, "artifact.operator_version_range")?;
-            let min = range_object
-                .get("min")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| KernelManifestError::SemanticBindingInvalid {
-                    reason: "operator_version_range missing numeric 'min'".into(),
-                })?;
-            let max = range_object
-                .get("max")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| KernelManifestError::SemanticBindingInvalid {
-                    reason: "operator_version_range missing numeric 'max'".into(),
-                })?;
             binding.primary_version_requirements = Some(KernelOperatorVersionRange {
-                min: min as u32,
-                max: max as u32,
+                min: version_number(range_object, "min", "operator_version_range")?,
+                max: version_number(range_object, "max", "operator_version_range")?,
             });
         }
         binding.validate()?;

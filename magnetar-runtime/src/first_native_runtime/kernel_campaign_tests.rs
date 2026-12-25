@@ -250,6 +250,23 @@ fn a_rolled_back_result_is_barred() {
 }
 
 #[test]
+fn an_explicit_swap_back_does_not_bar_a_result() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    let document = result(&campaign).to_string();
+    for _ in 0..2 {
+        assert!(
+            submit_signed(&mut campaign, &document)
+                .expect("admitted")
+                .promoted
+        );
+        campaign.assert_serves(Some(&next));
+        campaign.model.pin(&n);
+        campaign.assert_serves(Some(&n));
+    }
+}
+
+#[test]
 fn a_promotion_by_a_result_releases_what_the_last_swap_kept() {
     let mut campaign = start();
     let n = campaign.n.clone();
@@ -495,6 +512,19 @@ const CASES: &[Case] = &[
                 .revoke_manifest_digest(second.identity.manifest_digest());
             campaign.model.model.revoke_delivered_kernels(&revoked);
             signed(result(campaign).to_string())
+        },
+        |refusal| matches!(refusal, KernelCampaignRefusal::CandidateRevoked { .. }),
+    ),
+    (
+        "candidate revoked in the store it is judged by",
+        |campaign| {
+            let submission = signed(result(campaign).to_string());
+            Submission {
+                trust: submission
+                    .trust
+                    .revoke_manifest_digest(campaign.next.record.identity().manifest_digest()),
+                ..submission
+            }
         },
         |refusal| matches!(refusal, KernelCampaignRefusal::CandidateRevoked { .. }),
     ),

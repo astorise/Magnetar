@@ -12,6 +12,7 @@ use super::*;
 use crate::kernel_artifact_manifest::{
     KernelManifestLimits, parse_operator, scan_manifest_structure,
 };
+use crate::kernel_artifact_source::signed_digest_string;
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardComparison, GuardSet, HardwareTarget, PromotionRecord,
     TuningPromotionError, is_identifier,
@@ -298,7 +299,8 @@ impl Runtime {
     /// `signature` is over `sha256:<hex>` of the exact bytes of `document`.
     /// The keys `trust` authorizes are those that may sign campaign results;
     /// its pinned digests are not read. The candidate must have been delivered
-    /// to this Runtime for the operator and not be revoked. Delivery required
+    /// to this Runtime for the operator, and be revoked neither there nor in
+    /// `trust`. Delivery required
     /// trust, permission and qualification evidence, so this is the
     /// qualification check. `free_device_memory_bytes` is the caller's, a fact
     /// of this machine.
@@ -331,6 +333,12 @@ impl Runtime {
         if let Some(privilege) = result.requested_privileges.first() {
             return Err(Refusal::Privilege {
                 privilege: privilege.clone(),
+            });
+        }
+        let candidate = signed_digest_string(&result.candidate);
+        if trust.revoked_manifest_digests.contains(&candidate) {
+            return Err(Refusal::CandidateRevoked {
+                candidate: result.candidate,
             });
         }
         let operator = &result.operator;

@@ -1243,6 +1243,52 @@ fn kernel_manifest_operator_version_range_compatibility() {
 }
 
 #[test]
+fn a_version_over_32_bits_is_refused_rather_than_truncated() {
+    // 4294967297 is 1 in 32 bits.
+    let manifest = |version: &str, min: &str, max: &str| {
+        format!(
+            r#"{{
+  "schema": "magnetar:kernel-manifest@1.0",
+  "artifacts": [
+    {{
+      "role": "compiled-kernel",
+      "format": "nvidia:cubin",
+      "digest": "sha256:{digest}",
+      "size": 4,
+      "storage_mode": "embedded",
+      "operators": [
+        {{ "namespace": "magnetar:operator", "name": "matmul", "version": {version}, "family": "linear-algebra" }}
+      ],
+      "operator_version_range": {{ "min": {min}, "max": {max} }}
+    }}
+  ]
+}}"#,
+            digest = KernelBlobDigest::of_bytes(b"version-range-fixture").value
+        )
+    };
+    let limits = KernelManifestLimits::default();
+    parse_manifest_json(&manifest("1", "1", "3"), &limits).expect("parses");
+    for (field, text) in [
+        ("operator.version", manifest("4294967297", "1", "3")),
+        (
+            "operator_version_range.min",
+            manifest("1", "4294967297", "3"),
+        ),
+        (
+            "operator_version_range.max",
+            manifest("1", "1", "4294967299"),
+        ),
+    ] {
+        match parse_manifest_json(&text, &limits) {
+            Err(KernelManifestError::SemanticBindingInvalid { reason }) => {
+                assert!(reason.contains(field), "{field}: {reason}");
+            }
+            other => panic!("{field}: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn kernel_manifest_fused_semantic_binding_preserves_operator_order() {
     let limits = KernelManifestLimits::default();
     let text = format!(
