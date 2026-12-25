@@ -88,7 +88,7 @@ What this says against the rules (`docs/owner-decisions.md`, A3 and A4):
 
 ## Evidence: q8_0 on the CUDA Provider
 
-Run 51425932391, one RTX 3060, the CUDA Provider of astorise/Magnetar-provider-CUDA#105 (`0a70b900`), K and V in the same precision, the same kind of texts as above. That Provider also has the staged decode attention of astorise/Magnetar-provider-CUDA#104, so its times per token replace the ones above. The run ended in error on its last case: Mistral 7B's second text of 16,384 tokens ran out of Device memory. The same case had passed with f32 and bf16 alone, so it is the third precision run between them that no longer fits; the cause is not established. The first text's results were not written.
+Run 51425932391, one RTX 3060, the CUDA Provider of astorise/Magnetar-provider-CUDA#105 (`0a70b900`), K and V in the same precision, the same kind of texts as above. That Provider also has the staged decode attention of astorise/Magnetar-provider-CUDA#104, so its times per token replace the ones above. The run ended in error on its last case: Mistral 7B's second text of 16,384 tokens ran out of Device memory. The same case had passed with f32 and bf16 alone, so it is the third precision run between them that no longer fits; the cause is not established. The first text's results were not written. Its log holds the three Qwen 0.5B `q8_0` summaries of the table below, which match it, but no Mistral 7B `q8_0` summary: the Mistral 7B `q8_0` rows of the table could not be matched to that log and stand as recorded then. No passing run of this workflow records these pure `q8_0` figures; the passing runs with a `q8_0` value are 51541869853 (timings only) and 51553221643 (`bf16` K with `q8_0` V, not pure `q8_0`).
 
 | Checkpoint | Texts | Texts with f32's 128 greedy tokens, bf16 / q8_0 | Perplexity change, bf16 / q8_0 | Mean abs logit error, bf16 / q8_0 |
 |---|---|---|---|---|
@@ -179,19 +179,19 @@ All use `magnetar-quality-corpus` v1, and score the 128 tokens that follow each 
 | Mistral 7B | bf16 / q8_0 | 100,352 | +0.01 % | -0.02 % | not measured | 33 of 48, 5 of 8 | 0.025 / 0.025 |
 | | bf16 / q4_0 | 83,968 | -0.07 % | -0.10 % | +0.22 % | 15 of 48, 0 of 8, 1 of 2 | 0.073 / 0.074 |
 
-Milliseconds per token, 64 tokens after one prompt a length (Qwen2.5 0.5B in run 51600952404, Mistral 7B in run 51656629202):
+Milliseconds per token, 64 tokens after one prompt a length. Each row's figures are from the run in its Run column, all checked against that run's timing step (its log's KV gains table). Run 51656629202 is a failed run: its timing step passed, and it ended in error later, in its quality step.
 
-| Checkpoint | Prompt | f32 | bf16 | q8_0 | bf16 / q8_0 | bf16 / q4_0 |
-|---|---|---|---|---|---|---|
-| Qwen2.5 0.5B `Q8_0` | 4,096 tokens | 4.88 | 4.64 | 4.58 | 4.61 | 4.64 |
-| | 16,384 | 8.54 | 7.65 | 7.61 | 7.89 | 7.70 |
-| Mistral 7B `Q4_K_M` | 4,096 | 22.63 | not run | not run | 20.25 | 20.49 |
-| | 16,384 | 37.45 | not run | not run | 29.51 | 29.10 |
+| Checkpoint | Prompt | f32 | bf16 | q8_0 | bf16 / q8_0 | bf16 / q4_0 | Run |
+|---|---|---|---|---|---|---|---|
+| Qwen2.5 0.5B `Q8_0` | 4,096 tokens | 4.88 | 4.64 | 4.58 | 4.61 | 4.64 | 51600952404 |
+| | 16,384 | 8.54 | 7.65 | 7.61 | 7.89 | 7.70 | 51600952404 |
+| Mistral 7B `Q4_K_M` | 4,096 | 22.63 | not run | not run | 20.25 | 20.49 | 51656629202 |
+| | 16,384 | 37.45 | not run | not run | 29.51 | 29.10 | 51656629202 |
 
-- **`bf16` K with `q4_0` V is an option on both checkpoints**, within A3's 2 % at every length measured, for 3.12 times fewer bytes than f32. That verdict rests on the perplexity alone, and the 16,384-token one on two texts.
+- **`bf16` K with `q4_0` V is an option on both checkpoints**, within A3's 2 % at every length measured, for 3.12 times fewer bytes than f32. That verdict rests on the perplexity alone, and the 16,384-token one on two texts: run 51674657269's log reads "2 texts of 16384 tokens" (texts 1 and 2 of 2), so the +0.22 % is the change over those two texts only.
 - **It changes the output far more often than a `q8_0` V.** Most texts leave f32's greedy tokens within the 128, and all 8 of 4,096 tokens do, on both checkpoints. Its mean logit error is 2.6 times that of a `q8_0` V on Qwen2.5 0.5B and 2.9 to 3 times on Mistral 7B. `f32` stays the default: no compact precision keeps the greedy tokens of every text.
-- **On Mistral 7B's two texts of 16,384 tokens** (run 51674657269), one keeps f32's 128 greedy tokens and the other leaves them at the 58th; the mean absolute logit error is 0.064. Over those tokens a step takes 29.50 ms against 37.67 for f32, 22 % less.
-- **Against `bf16` in both**, it takes as long a token on Qwen2.5 0.5B, in one run. On Mistral 7B `bf16` was not in these runs: run 51541869853 gives it 30.78 ms at 16,384 tokens against 29.10 here, on another build: nothing says the pair is slower, and the gain is not established.
+- **On Mistral 7B's two texts of 16,384 tokens** (run 51674657269), one keeps f32's 128 greedy tokens and the other leaves them at the 58th; the mean absolute logit error over those two texts is 0.064. In the same run the median time per token is 29.50 ms against 37.67 for f32, 22 % less.
+- **Against `bf16` in both**, it takes as long a token on Qwen2.5 0.5B, in one run. On Mistral 7B `bf16` was not in these runs: run 51541869853 gives it 30.78 ms at 16,384 tokens against 29.10 in run 51656629202, on another build: nothing says the pair is slower, and the gain is not established.
 - **It is no faster than `bf16` K with `q8_0` V**, within 3 % either way. What it buys is memory: 1.2 times fewer bytes.
 - **On Qwen2.5 0.5B the bits still matter more in K than in V.** `bf16` K with a 4-bit V costs less perplexity than `q8_0` in both, which exceeds the 2 % at 4,096 tokens and stays no option.
 - **On its own tokens, Qwen2.5 0.5B gives the same verdicts as before**: `bf16`, and `bf16` K with `q8_0` V, are options; `q8_0` in both is not.
