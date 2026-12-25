@@ -489,14 +489,9 @@ fn a_violated_precondition_keeps_both_graphs_and_their_unfused_kernels() {
         let valid = matches!(unfused, Runs | NoKernel);
         let validation = original.decode.validate(shared_initial_operator_catalog());
         assert_eq!(validation.is_ok(), valid, "{case}: {validation:?}");
+        // Refused by the pass itself, so there was no rewrite to check.
         let stats = harness.cache.rewrite_stats();
-        if valid {
-            // Refused by the pass itself: nothing even reached the graph gate.
-            assert_eq!(stats, GraphRewriteStats::default(), "{case}");
-        } else {
-            // The gate rejects whatever it is handed for an invalid graph.
-            assert_eq!(stats.checked, stats.refused, "{case}: nothing is published");
-        }
+        assert_eq!(stats, GraphRewriteStats::default(), "{case}");
 
         for graph in [&kept.prefill, &kept.decode] {
             let kernels = harness.kernels(graph, &case);
@@ -577,8 +572,8 @@ fn a_refused_candidate_is_left_as_it_was_beside_a_legal_one() {
                     assert!(result.prefill == original.prefill, "{case}: prefill");
                     assert!(result.decode == original.decode, "{case}: decode");
                     let stats = harness.cache.rewrite_stats();
-                    assert!(stats.refused > 0, "{case}: the gate saw the legal rewrite");
-                    assert_eq!(stats.checked, stats.refused, "{case}");
+                    // The legal rewrite, once in each graph.
+                    assert_eq!((stats.checked, stats.refused), (2, 2), "{case}");
                     continue;
                 }
                 for (graph, before) in [
