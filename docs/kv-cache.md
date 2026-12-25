@@ -86,8 +86,8 @@ that costs quality; which one is acceptable depends on the checkpoint.
 | `tq4` | `d / 2 + 4` | powers of two from 8 | 7.5x |
 | `tq3` | `3 d / 8 + 4` | powers of two from 8 | 9.8x |
 
-The CUDA Provider and the Reference CPU store `bf16`, `q8_0`, `tq4` and `tq3`;
-only the Reference CPU stores `q4_0` and `q2_0`. The CPU Provider accepts `tq4`
+The CUDA Provider and the Reference CPU store `bf16`, `q8_0`, `q4_0`, `tq4` and
+`tq3`; only the Reference CPU stores `q2_0`. The CPU Provider accepts `tq4`
 and `tq3` but keeps the rounded values in `f32`: it shows their effect on a
 model's output and saves no memory.
 
@@ -141,33 +141,31 @@ option may change the perplexity by 2 % at most. A default may change it by 0.5 
 at most and must also keep f32's greedy tokens on every text, which none of these
 does ([`owner-decisions.md`](owner-decisions.md), A3).
 
-| Checkpoint | K / V | Perplexity change at 600 / 4,096 / 16,384 tokens | An option? |
-|---|---|---|---|
-| Mistral 7B `Q4_K_M` | `bf16` / `bf16` | -0.04 / +0.15 / -0.01 % | yes |
-| | `q8_0` / `q8_0` | -0.01 / -0.04 % / not measured | yes, up to 4,096 tokens |
-| Qwen2.5 0.5B `Q8_0` | `bf16` / `bf16` | +0.18 / +0.13 / -0.55 % | yes |
-| | `bf16` / `q8_0` | +0.09 / -0.30 / -0.71 % | yes |
-| | `q8_0` / `q8_0` | +2.03 / +1.36 / +0.62 % | no |
+| Checkpoint | K / V | Under f32 | Perplexity change at 512 / 4,096 / 16,384 tokens | Texts of 512 tokens with f32's greedy tokens | An option? |
+|---|---|---|---|---|---|
+| Mistral 7B `Q4_K_M` | `bf16` / `bf16` | 2.0x | -0.04 / +0.15 / -0.01 % (*) | 34 of 48 (*) | yes |
+| | `q8_0` / `q8_0` | 3.8x | -0.01 / -0.04 % (*) / not measured | 28 of 48 (*) | yes, up to 4,096 tokens |
+| | `bf16` / `q8_0` | 2.6x | +0.01 / -0.02 % / not measured | 33 of 48 | yes, up to 4,096 tokens |
+| | `bf16` / `q4_0` | 3.1x | -0.07 / -0.10 / +0.22 % | 15 of 48 | yes |
+| Qwen2.5 0.5B `Q8_0` | `bf16` / `bf16` | 2.0x | -0.02 / -0.16 / +0.55 % | 28 of 48 | yes |
+| | `bf16` / `q8_0` | 2.6x | -0.04 / +0.03 / -0.43 % | 31 of 48 | yes |
+| | `bf16` / `q4_0` | 3.1x | +0.59 / +1.14 / +0.44 % | 8 of 48 | yes |
+| | `q8_0` / `q8_0` | 3.8x | +1.76 / +2.10 / +1.86 % | 9 of 48 | no |
 
-The two checkpoints were measured on different texts, so their rows do not
-compare with each other. On an earlier set of texts `q8_0` moved Qwen2.5 0.5B by
-2.8 % at 4,096 tokens, also past the limit. On that checkpoint it is K that needs
-the bits, not V.
+(*) On an earlier set of texts, 600 tokens long instead of 512: these two rows do
+not compare with the others. On Qwen2.5 0.5B it is K that needs the bits, not V.
 
-On the CUDA Provider a decode step reads three choices in place: `bf16` for both
-K and V, `q8_0` for both, and `bf16` K with `q8_0` V. At 16,384 tokens each takes
-8 to 22 % less time a token than f32 on these two checkpoints. Any other mix of `f32`, `bf16` and `q8_0` is first
-expanded to f32 at every step, and on Qwen2.5 0.5B a step took 19 to 35 % longer
-than f32's (run 51453753006). Expanding changes nothing over the same stored
-values, but the stored values are rounded: `q8_0` K beside f32 V moves that
-checkpoint's perplexity by +1.86 % at 600 tokens.
-
-The Qwen2.5 texts were cut with GPT-2's pattern instead of the checkpoint's own,
-a loader defect fixed since. Each row compares two precisions over the same
-tokens, but its limits have to be measured again on well-formed text.
+On the CUDA Provider a decode step reads four choices in place: `bf16` for both
+K and V, `q8_0` for both, and `bf16` K with `q8_0` or `q4_0` V. At 16,384 tokens
+each takes 8 to 22 % less time a token than f32 on these two checkpoints. Any
+other mix of `f32`, `bf16`, `q8_0` and `q4_0` is first expanded to f32 at every
+step: on Qwen2.5 0.5B a step of the mixes measured took 19 to 35 % longer than
+f32's (run 51453753006). Expanding changes nothing over the same stored values,
+but the stored values are rounded: `q8_0` K beside f32 V moved that checkpoint's
+perplexity by +1.86 % at 600 tokens, on the earlier texts.
 
 Nothing here covers another checkpoint: measure it first, with the
-`turboquant-kv-gains.yml` workflow. `tq4`, `tq3`, `q4_0` and `q2_0` have not been
+`turboquant-kv-gains.yml` workflow. `tq4`, `tq3` and `q2_0` have not been
 measured against these limits. The campaigns, with speeds, are in the design of
 [`quantize-kv-history`](../openspec/changes/quantize-kv-history/design.md).
 
