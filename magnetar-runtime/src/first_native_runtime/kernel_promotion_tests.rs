@@ -795,6 +795,33 @@ fn a_rollback_under_a_hold_never_revives_a_revoked_kernel() {
 }
 
 #[test]
+fn a_policy_that_would_hold_nothing_by_mistake_starts_no_promotion() {
+    for (name, reason) in [("adaptive_retunning", "frozen"), ("adaptive_retuning", " ")] {
+        let mut model = load();
+        let operator = model.bundle("n").operator.clone();
+        let mut config = model.model.runtime.runtime_config().clone();
+        config
+            .tuning
+            .disabled_optimizations
+            .insert(name.into(), reason.into());
+        model.model.runtime.set_config_for_test(config);
+        assert!(
+            matches!(
+                model.model.start_kernel_promotions(
+                    &operator,
+                    target_of(ARCHITECTURE),
+                    PromotionPolicy::default(),
+                    windows(),
+                ),
+                Err(KernelPromotionError::Policy(_))
+            ),
+            "{name}"
+        );
+        assert_eq!(model.model.kernel_promotion_report(&operator), None);
+    }
+}
+
+#[test]
 fn the_tuning_policy_holds_every_operator_and_no_resume_lifts_it() {
     let mut campaign = start_under_policy("frozen for an audit");
     let (n, next) = (campaign.n.clone(), campaign.next.clone());

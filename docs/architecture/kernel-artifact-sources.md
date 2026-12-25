@@ -350,7 +350,8 @@ rollback is automatic. `swap_kernel_pin`, `request_kernel_rollback` and
 
 A tuning policy that disables `adaptive_retuning`
 (`TuningPolicy::disabled_optimizations`) holds every operator from the start,
-with its reason, and no resume lifts it. `kernel_promotion_report` says whether
+with its reason, and no resume lifts it. Promotions do not start under a policy
+with an unknown name or a blank reason. `kernel_promotion_report` says whether
 the operator is held and why, and keeps each hold: its tick, the generation then
 in force, its reason, and the tick and reason of the resume.
 

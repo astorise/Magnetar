@@ -16,7 +16,9 @@
 use std::{error::Error, fmt};
 
 use super::*;
-use crate::tuning_policy::{Optimization, select_path_under};
+use crate::tuning_policy::{
+    DisabledOptimizationError, Optimization, select_path_under, validate_disabled_optimizations,
+};
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardObservation, HardwareTarget, ObservationOutcome,
     ObservationWindows, PromotionPolicy, PromotionRecord, RollbackRecord,
@@ -101,6 +103,9 @@ pub enum KernelPromotionError {
         reason: String,
     },
     NotHeld,
+    /// The tuning policy disables an optimization nothing knows, or without a
+    /// reason: it may have meant to hold the promotions.
+    Policy(DisabledOptimizationError),
     /// The tuning policy disables `adaptive_retuning`: no resume lifts it.
     HeldByPolicy {
         reason: String,
@@ -130,6 +135,15 @@ impl fmt::Display for KernelPromotionError {
             Self::Held { reason } => write!(f, "kernel promotions are held: {reason}"),
             Self::AlreadyHeld { reason } => {
                 write!(f, "kernel promotions are already held: {reason}")
+            }
+            Self::Policy(DisabledOptimizationError::UnknownOptimization(name)) => {
+                write!(
+                    f,
+                    "the tuning policy disables an unknown optimization '{name}'"
+                )
+            }
+            Self::Policy(DisabledOptimizationError::EmptyReason) => {
+                f.write_str("the tuning policy disables an optimization without a reason")
             }
             Self::NotHeld => f.write_str("kernel promotions are not held"),
             Self::HeldByPolicy { reason } => {
@@ -247,6 +261,8 @@ impl Runtime {
         if self.kernel_delivery.promotions.contains_key(operator) {
             return Err(KernelPromotionError::AlreadyStarted);
         }
+        validate_disabled_optimizations(&self.runtime_config().tuning.disabled_optimizations)
+            .map_err(KernelPromotionError::Policy)?;
         let provider = self
             .providers()
             .provider_arc(target.provider())
