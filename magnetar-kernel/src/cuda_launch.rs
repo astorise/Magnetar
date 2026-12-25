@@ -197,7 +197,10 @@ pub fn parse_cuda_launch_descriptor(
     }
     // An optional input has a pointer only when the specialization binds it.
     for &input in &specialization.bound_inputs {
-        let optional = (spec.min_inputs as u64..spec.inputs as u64).contains(&input);
+        // Optional inputs are trailing: one is bound only after those before it.
+        let optional = (spec.min_inputs as u64..spec.inputs as u64).contains(&input)
+            && (input == spec.min_inputs as u64
+                || specialization.bound_inputs.contains(&(input - 1)));
         let passed = parameters
             .iter()
             .any(|p| matches!(p, LaunchParameter::Input(i) if *i as u64 == input));
