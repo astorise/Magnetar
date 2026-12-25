@@ -370,6 +370,11 @@ none. Cost, on the same run and one RTX 3060: the time per token goes from 3.28 
 `Q8_0`, from 6.18 to 8.08 ms for `Q4_K_M` and from 7.38 to 12.47 ms for `Q5_K_M`; the bytes on
 the Device do not change. Int8 stays within A3's limit for an option (perplexity +0.16 % at
 most).
+The new default was then run on more checkpoints (run 51728366714, 64 tokens). It gives the
+tokens of the dequantized weights on Qwen2.5-0.5B in `Q8_0`, GPTQ and AWQ. On Mistral-7B the time per token goes from 25.9 to 28.1 ms in `Q8_0`, from 17.2 to
+24.3 ms in `Q4_K_M` and from 18.2 to 34.8 ms in `IQ4_XS` (int8 figure of the scheduled run
+51557147530 for the last). `IQ4` had no `f32` Kernel when the decision was taken, so its cost
+was not among the figures above.
 Three cases keep int8 activations by default, because the Provider has no other Kernel that
 reads them packed: `Q2_K` and `Q3_K`, the IQ2 and IQ3 formats, and the expert arena, whatever
 its formats. This is an exception to A3, not a pass: dequantizing them takes the memory that
