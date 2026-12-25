@@ -368,7 +368,7 @@ Comparer **prefill et decode séparément** ; inclure plusieurs tailles de conte
 
 ### Suivi lot 1 : critères 4, 5 et 9
 
-Mesuré sur une RTX 3060 (`sm_86`), run 51735359432. Le détail est dans les tâches de `prepare-prebuilt-cuda-kernels`.
+Mesuré sur une RTX 3060 (`sm_86`), run 51735359432, avec le Provider CUDA au commit `6147ba52`. Le détail est dans les tâches de `prepare-prebuilt-cuda-kernels`.
 
 - **Critère 4 :** le Provider CUDA prépare et annonce les CUBIN `silu-mul` et `rmsnorm` de `tools/kernel-bundle-fixture`.
 - **Critère 5 :** sur huit formes, écart maximal au CPU de référence de 4,8e-7 (`silu-mul`) et 6,0e-7 (`rmsnorm`).

@@ -329,7 +329,7 @@ The ingestion gateway SHALL record a bundle served by a Component as observed fr
 
 ### Requirement: Delivered Archives Stay In Memory
 
-The Runtime SHALL validate a delivered bundle archive in memory and SHALL NOT write its entries to disk. An archive that is cut or corrupt SHALL fail its transaction before any Provider is asked to prepare it, and its staged bytes SHALL be discarded.
+The Runtime SHALL validate a delivered bundle archive in memory and SHALL NOT write its entries to disk. This covers delivery through the Runtime: `extract_kernel_exchange_archive`, which tools may call to get the files, is outside it, and the Runtime SHALL NOT call it. An archive that is cut or corrupt SHALL fail its transaction before any Provider is asked to prepare it, and its staged bytes SHALL be discarded.
 
 #### Scenario: An archive is cut in the middle of a blob
 
