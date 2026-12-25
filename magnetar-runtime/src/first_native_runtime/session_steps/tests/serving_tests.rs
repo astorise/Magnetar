@@ -1044,6 +1044,7 @@ fn a_revocation_cancels_or_fails_a_served_step() {
     for policy in [
         RevocationInFlightPolicy::CancelIfSafe,
         RevocationInFlightPolicy::FailClosed,
+        RevocationInFlightPolicy::ProviderSpecific,
     ] {
         let shapes = loaded_model();
         let first = projection(&shapes, 1, "n");
@@ -1088,9 +1089,6 @@ fn a_revocation_cancels_or_fails_a_served_step() {
         match policy {
             RevocationInFlightPolicy::CancelIfSafe => {
                 assert_eq!(outcome, Some(StepOutcome::Cancel(CancelReason::Requested)));
-                // The session is gone, not left to be cancelled again.
-                assert!(matches!(executor.decode(id), StepOutcome::Failed(reason)
-                    if reason.contains("no open step session")));
             }
             _ => assert!(
                 matches!(&outcome, Some(StepOutcome::Failed(reason))
@@ -1098,5 +1096,12 @@ fn a_revocation_cancels_or_fails_a_served_step() {
                 "{outcome:?}"
             ),
         }
+        // The session is gone, not left until the executor closes.
+        let after = executor.decode(id);
+        assert!(
+            matches!(&after, StepOutcome::Failed(reason)
+                if reason.contains("no open step session")),
+            "{policy:?}: {after:?}"
+        );
     }
 }
