@@ -141,16 +141,16 @@ option may change the perplexity by 2 % at most. A default may change it by 0.5 
 at most and must also keep f32's greedy tokens on every text, which none of these
 does ([`owner-decisions.md`](owner-decisions.md), A3).
 
-| Checkpoint | K / V | Under f32 | Perplexity change at 512 / 4,096 / 16,384 tokens | An option? |
-|---|---|---|---|---|
-| Mistral 7B `Q4_K_M` | `bf16` / `bf16` | 2.0x | -0.04 / +0.15 / -0.01 % (*) | yes |
-| | `q8_0` / `q8_0` | 3.8x | -0.01 / -0.04 % (*) / not measured | yes, up to 4,096 tokens |
-| | `bf16` / `q8_0` | 2.6x | +0.01 / -0.02 % / not measured | yes, up to 4,096 tokens |
-| | `bf16` / `q4_0` | 3.1x | -0.07 / -0.10 / +0.22 % | yes |
-| Qwen2.5 0.5B `Q8_0` | `bf16` / `bf16` | 2.0x | -0.02 / -0.16 / +0.55 % | yes |
-| | `bf16` / `q8_0` | 2.6x | -0.04 / +0.03 / -0.43 % | yes |
-| | `bf16` / `q4_0` | 3.1x | +0.59 / +1.14 / +0.44 % | yes |
-| | `q8_0` / `q8_0` | 3.8x | +1.76 / +2.10 / +1.86 % | no |
+| Checkpoint | K / V | Under f32 | Perplexity change at 512 / 4,096 / 16,384 tokens | Texts of 512 tokens with f32's greedy tokens | An option? |
+|---|---|---|---|---|---|
+| Mistral 7B `Q4_K_M` | `bf16` / `bf16` | 2.0x | -0.04 / +0.15 / -0.01 % (*) | 34 of 48 (*) | yes |
+| | `q8_0` / `q8_0` | 3.8x | -0.01 / -0.04 % (*) / not measured | 28 of 48 (*) | yes, up to 4,096 tokens |
+| | `bf16` / `q8_0` | 2.6x | +0.01 / -0.02 % / not measured | 33 of 48 | yes, up to 4,096 tokens |
+| | `bf16` / `q4_0` | 3.1x | -0.07 / -0.10 / +0.22 % | 15 of 48 | yes |
+| Qwen2.5 0.5B `Q8_0` | `bf16` / `bf16` | 2.0x | -0.02 / -0.16 / +0.55 % | 28 of 48 | yes |
+| | `bf16` / `q8_0` | 2.6x | -0.04 / +0.03 / -0.43 % | 31 of 48 | yes |
+| | `bf16` / `q4_0` | 3.1x | +0.59 / +1.14 / +0.44 % | 8 of 48 | yes |
+| | `q8_0` / `q8_0` | 3.8x | +1.76 / +2.10 / +1.86 % | 9 of 48 | no |
 
 (*) On an earlier set of texts, 600 tokens long instead of 512: these two rows do
 not compare with the others. On Qwen2.5 0.5B it is K that needs the bits, not V.
