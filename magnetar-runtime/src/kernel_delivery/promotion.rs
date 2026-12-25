@@ -53,6 +53,10 @@ pub enum KernelPromotionError {
     },
     /// No bundle of the operator has this number.
     UnknownGeneration(PreparedKernelGeneration),
+    /// The candidate was delivered to another Provider than the target's.
+    OtherProvider {
+        provider: String,
+    },
     /// The candidate cannot be pinned, and is not promoted.
     Pin(KernelPinRefusal),
     Controller(TuningPromotionError),
@@ -71,6 +75,9 @@ impl fmt::Display for KernelPromotionError {
             }
             Self::UnknownGeneration(generation) => {
                 write!(f, "no bundle is generation {}", generation.value())
+            }
+            Self::OtherProvider { provider } => {
+                write!(f, "the bundle was delivered to Provider '{provider}'")
             }
             Self::Pin(refusal) => write!(f, "{refusal}"),
             Self::Controller(error) => write!(f, "{error}"),
@@ -210,7 +217,8 @@ impl Runtime {
 
     /// Decides `evidence` and, if it promotes, pins its candidate. An offer
     /// for manual promotion applies only with `operator_approves_manual`. A
-    /// candidate that cannot be pinned leaves the controller as it was.
+    /// candidate that cannot be pinned, or that another Provider than the
+    /// target's prepared, leaves the controller as it was.
     pub fn submit_kernel_evidence(
         &mut self,
         operator: &OperatorId,
@@ -227,6 +235,16 @@ impl Runtime {
                 let bundle = runtime
                     .generation_bundle(operator, candidate)
                     .ok_or(KernelPromotionError::UnknownGeneration(candidate))?;
+                // The target says what was measured: not another Provider.
+                if let Some(elsewhere) = runtime.delivered_kernels().find(|kernel| {
+                    kernel.operator == *operator
+                        && Some(kernel.record.identity()) == bundle.as_ref()
+                        && kernel.provider.as_str() != controller.target().provider()
+                }) {
+                    return Err(KernelPromotionError::OtherProvider {
+                        provider: elsewhere.provider.as_str().to_owned(),
+                    });
+                }
                 let replaced = runtime
                     .swap_kernel_pin(operator, bundle.as_ref())
                     .map_err(KernelPromotionError::Pin)?;

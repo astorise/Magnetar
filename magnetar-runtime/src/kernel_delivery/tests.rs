@@ -33,6 +33,9 @@ use crate::reference_cpu::{
     reference_cpu_kernel_advertisements,
 };
 use crate::runtime::RuntimeConfig;
+use crate::tuning_promotion::{
+    AbEvidence, DeviceTarget, GuardSet, HardwareTarget, ObservationWindows, PromotionPolicy,
+};
 
 pub(crate) const ARCHITECTURE: &str = "sm_90";
 const PUBLISHER: &str = "kernel-publisher";
@@ -1049,6 +1052,83 @@ fn a_swap_replaces_the_pin_and_returns_the_one_before() {
     assert!(!pinned(&runtime, &n) && !pinned(&runtime, &m));
     assert_eq!(runtime.swap_kernel_pin(operator, None), Ok(None));
     assert!(runtime.kernel_pin_refusals().next().is_none());
+}
+
+/// Another Provider for the same architecture.
+struct SecondProvider(ScriptedProvider);
+
+const SECOND_PROVIDER: &str = "magnetar:provider/second";
+
+impl Provider for SecondProvider {
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata::new(SECOND_PROVIDER, "1", "test", "second")
+    }
+    fn register(&self, _: &mut ProviderRegistry) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
+        Some(&self.0)
+    }
+}
+
+/// What a target measured says nothing of a kernel another Provider runs.
+#[test]
+fn a_bundle_of_another_provider_is_not_promoted_on_the_target() {
+    let mut runtime = Runtime::builder()
+        .register_provider(Arc::new(ScriptedProvider::new()))
+        .register_provider(Arc::new(SecondProvider(ScriptedProvider::new())))
+        .config(config())
+        .build()
+        .expect("runtime builds");
+    let kernel = delivery("elsewhere")
+        .deliver(&mut runtime)
+        .expect("delivered");
+    let operator = &kernel.operator;
+    let device = DeviceTarget::Accelerator {
+        architecture: ARCHITECTURE.into(),
+    };
+    let target = HardwareTarget::new(SECOND_PROVIDER, device, 1).expect("target");
+    let windows = ObservationWindows::new(10, 20).expect("windows");
+    runtime
+        .start_kernel_promotions(
+            operator,
+            target.clone(),
+            PromotionPolicy::default(),
+            windows,
+        )
+        .expect("starts");
+    let generation = |runtime: &mut Runtime, bundle| {
+        runtime
+            .kernel_generation(operator, bundle)
+            .expect("known generation")
+    };
+    let evidence = AbEvidence {
+        evidence_id: "gain".into(),
+        target,
+        workload_id: "decode".into(),
+        candidate: generation(&mut runtime, Some(kernel.record.identity())),
+        incumbent: generation(&mut runtime, None),
+        interleaved: true,
+        candidate_runs: 5,
+        incumbent_runs: 5,
+        gain_permille: 110,
+        gain_lower_bound_permille: 80,
+        quality_canary_passed: true,
+        guards: GuardSet::default(),
+        candidate_peak_memory_bytes: 1,
+        candidate_p95_latency_us: 1,
+        free_device_memory_bytes: 1 << 30,
+    };
+
+    assert_eq!(
+        runtime.submit_kernel_evidence(operator, evidence, false),
+        Err(KernelPromotionError::OtherProvider {
+            provider: REFERENCE_CPU_PROVIDER_NAME.into()
+        })
+    );
+    assert!(!runtime.kernel_registry().is_pinned(&kernel.kernel));
+    let report = runtime.kernel_promotion_report(operator).expect("started");
+    assert!(report.bundle.is_none() && report.decisions.is_empty());
 }
 
 #[test]

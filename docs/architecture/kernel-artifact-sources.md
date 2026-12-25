@@ -319,7 +319,8 @@ beyond the tolerance refuses any gain, as does a failed correctness check. The
 policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm (5,
 or more) and optional budgets for peak memory and p95 latency. The candidate
 must also fit in 90% of the free device memory. A candidate that cannot be
-pinned is not promoted, and the controller does not change.
+pinned, or that was delivered to another Provider than the target's, is not
+promoted, and the controller does not change.
 
 Windows are in ticks, which the caller advances with
 `advance_kernel_promotions`: there is no clock. `observe_promoted_kernel` takes
