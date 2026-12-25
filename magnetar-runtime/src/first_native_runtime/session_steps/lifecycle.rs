@@ -211,6 +211,7 @@ impl ProductionLoadedModel {
         let released = engine.release_request_state(&mut self.runtime, &session.request);
         session.phase = FirstNativeStepPhase::Closed;
         session.committed.clear();
+        session.release_pins();
         let closed = close_inference_session(&mut self.runtime, &session.session);
         let forgotten = if closed.is_ok() {
             self.runtime
@@ -219,6 +220,7 @@ impl ProductionLoadedModel {
         } else {
             Ok(())
         };
+        self.release_unused_kernels();
         released.and(closed).and(forgotten)
     }
 }
