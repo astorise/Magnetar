@@ -59,3 +59,42 @@ fn the_report_counts_each_form_apart() {
     report.clear();
     assert_eq!(report.iter().count(), 0);
 }
+
+#[test]
+fn held_bytes_are_totalled_apart_from_the_weights_not_reported() {
+    let mut storage = WeightStorageReport::default();
+    for (name, bytes) in [("a", 4 << 20), ("b", 2 << 20), ("c", 1 << 20)] {
+        let form = WeightStorageForm::FullPrecision;
+        storage.record(name.into(), WeightStorage { form, bytes });
+    }
+
+    let report = HeldWeightReport::new(&storage, |name| match name {
+        "a" => Some(2 << 20),
+        "b" => Some(2 << 20),
+        _ => None,
+    });
+    assert_eq!(report.accounted_bytes(), 7 << 20);
+    assert_eq!(report.held_bytes(), Some(4 << 20));
+    assert_eq!(report.not_reported(), 1);
+    assert_eq!(
+        report.iter().last(),
+        Some((
+            "c",
+            HeldWeight {
+                accounted: 1 << 20,
+                held: None
+            }
+        ))
+    );
+    assert_eq!(
+        report.to_string(),
+        "3 weights: 4.0 MiB held of 6.0 MiB accounted, 1 not reported (1.0 MiB accounted)"
+    );
+
+    let silent = HeldWeightReport::new(&storage, |_| None);
+    assert_eq!(silent.held_bytes(), None);
+    assert_eq!(
+        silent.to_string(),
+        "3 weights: 3 not reported (7.0 MiB accounted)"
+    );
+}
