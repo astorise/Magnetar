@@ -86,7 +86,7 @@ struct PreparedKernelHandle { id: PreparedKernelId, advertisement: KernelAdverti
 ### D4. Registry and selection
 
 - After `prepare`, the Runtime registers the returned advertisement under `KernelRegistrationAuthority::Provider`, bound to the bundle identity, as generation 1 of that kernel.
-- It competes as a candidate for the same operator as the built-in kernel. Ranking follows `kernel-selection-policy`: filter before rank, no hidden cross-Provider fallback.
+- It is registered beside the built-in kernel for the same operator, and stays out of selection until a pin names it: nothing has measured it yet, and preparing a kernel must not change what runs. Ranking it by measurements belongs to lot 2. No hidden cross-Provider fallback.
 - For the experiment, the Runtime takes an explicit pin `(operator, bundle identity)` from its policy configuration. The pin is recorded in dispatch observations and refused if the candidate is ineligible. When C09 lands, its pin replaces this one.
 
 ### D5. Fixture production without downloaded binaries

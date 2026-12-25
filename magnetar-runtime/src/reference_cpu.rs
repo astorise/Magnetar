@@ -2254,6 +2254,9 @@ impl StoredTensor {
 /// storage keyed by [`TensorResourceId`]; the Runtime only ever references
 /// resources by identity.
 pub struct ReferenceCpuExecutor {
+    /// Lets a delivery test dispatch its scripted prepared kernel.
+    #[cfg(test)]
+    pub(crate) prepared_as_matmul: std::sync::atomic::AtomicBool,
     /// One map for f32 tensors and compact KV stores, so that a write of one
     /// kind replaces the other in a single step.
     storage: Mutex<BTreeMap<TensorResourceId, StoredTensor>>,
@@ -2278,6 +2281,8 @@ pub struct ReferenceCpuExecutor {
 impl Default for ReferenceCpuExecutor {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            prepared_as_matmul: Default::default(),
             storage: Mutex::new(BTreeMap::new()),
             observations: Mutex::new(Vec::new()),
             submitted: Mutex::new(BTreeMap::new()),
@@ -3181,6 +3186,14 @@ impl ReferenceCpuExecutor {
 
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
         let name = invocation.kernel.name.as_str();
+        #[cfg(test)]
+        let name = if name.starts_with("test.prepared/")
+            && self.prepared_as_matmul.load(Ordering::Relaxed)
+        {
+            "matmul"
+        } else {
+            name
+        };
         if matches!(
             name,
             "affine-layernorm"
