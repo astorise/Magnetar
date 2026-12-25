@@ -240,7 +240,7 @@ jobs:
         env:
           # A missing CUDA device fails this test here instead of skipping it.
           MAGNETAR_REQUIRE_CUDA: "1"
-        run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_checkpoint -- --include-ignored --test-threads=1
+        run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_checkpoint -- --include-ignored --test-threads=1 --nocapture
       - name: Real-checkpoint CUDA logits against the Reference CPU corpus
         if: ${{ env.SUITE_DENSE == 'true' }}
         # qualify-real-checkpoint-performance A02: CUDA's per-step logits
