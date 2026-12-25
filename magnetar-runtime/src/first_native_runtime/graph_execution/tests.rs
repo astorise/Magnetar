@@ -3625,11 +3625,18 @@ fn preparing_a_half_precision_matmul_is_refused_before_any_execution() {
     .to_string();
     for dtype in [ComputeDType::Float16, ComputeDType::BrainFloat16] {
         let error = prepare(&runtime, dtype).err().expect("refused");
-        let E2eConformanceError::KernelCoverageMissing { reason } = &error else {
+        let E2eConformanceError::Unsupported { reason } = &error else {
             panic!("{dtype:?}: {error:?}");
         };
         assert!(reason.contains("node matmul"), "{reason}");
         assert!(reason.ends_with(&refusal), "{reason}");
+        // The generation path hands the refusal on as the structured
+        // `Unsupported`, not as planning text.
+        let api = super::super::prepared_plans::plan_preparation_error(error.clone());
+        assert!(
+            matches!(&api, InferenceApiError::Unsupported { reason: text } if text == reason),
+            "{dtype:?}: {api:?}"
+        );
     }
     assert_eq!(invocations(), 0);
     assert_eq!(runtime.memory().allocations().count(), allocations);
@@ -3655,4 +3662,16 @@ fn preparing_a_half_precision_matmul_is_refused_before_any_execution() {
     .unwrap();
     assert_eq!(outputs[&output].data, [6.0; 4]);
     assert_eq!(invocations(), 1);
+}
+
+#[test]
+fn a_kernel_coverage_gap_stays_a_planning_failure_on_the_generation_path() {
+    use super::super::prepared_plans::plan_preparation_error;
+    let gap = E2eConformanceError::KernelCoverageMissing {
+        reason: "no Kernel Registry candidate selected for node matmul".into(),
+    };
+    assert!(matches!(
+        plan_preparation_error(gap),
+        InferenceApiError::GraphPlanningFailed { reason } if reason.contains("node matmul")
+    ));
 }

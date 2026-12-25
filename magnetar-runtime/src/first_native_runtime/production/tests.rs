@@ -341,6 +341,13 @@ fn held_weights_follow_what_the_provider_holds_now() {
         model.held_weights(),
         Err(InferenceApiError::ProviderUnavailable { .. })
     ));
+    // An instance that is not there is an error too, not an empty report.
+    model.provider_binding = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+    model.instance = ModelInstanceId::new("absent-instance").expect("instance id");
+    assert!(matches!(
+        model.held_weights(),
+        Err(InferenceApiError::ModelInstanceUnavailable { .. })
+    ));
 }
 
 /// A model some of whose weights its loader dequantized loads only when the
@@ -2724,4 +2731,51 @@ fn a_provider_answers_only_for_a_weight_it_holds_and_can_measure() {
     // A compact KV store is not a weight.
     assert!(cpu.write_zeroed_kv_store(&id, &[4, 32], KvStorePrecision::Tq4, 32));
     assert_eq!(answer(), None);
+}
+
+/// Two stored weights, `a` and `b`, of two bytes each.
+fn two_stored_weights() -> crate::weight_storage::WeightStorageReport {
+    use crate::weight_storage::{WeightStorage, WeightStorageForm, WeightStorageReport};
+    let mut storage = WeightStorageReport::default();
+    for name in ["a", "b"] {
+        let form = WeightStorageForm::FullPrecision;
+        storage.record(name.into(), WeightStorage { form, bytes: 2 });
+    }
+    storage
+}
+
+#[test]
+fn a_weight_with_no_binding_is_a_structured_error_not_a_silent_gap() {
+    let storage = two_stored_weights();
+    let bindings = BTreeMap::from([
+        ("a".to_string(), TensorResourceId::new("resource-a")),
+        ("b".to_string(), TensorResourceId::new("resource-b")),
+    ]);
+    let report = held_weight_report(&storage, &bindings, |_| Some(1)).expect("both bound");
+    assert_eq!(report.held_bytes(), Some(2));
+    assert_eq!(report.not_reported(), 0);
+
+    // Not loaded: `b` has no resource, which is an error, not "not reported".
+    let unbound = BTreeMap::from([("a".to_string(), TensorResourceId::new("resource-a"))]);
+    let error = held_weight_report(&storage, &unbound, |_| Some(1)).expect_err("b is not loaded");
+    assert!(
+        matches!(&error, InferenceApiError::ModelInstanceNotReady { reason } if reason.contains("'b'")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_provider_that_does_not_hold_a_bound_weight_reports_it_as_not_reported() {
+    let storage = two_stored_weights();
+    let bindings = BTreeMap::from([
+        ("a".to_string(), TensorResourceId::new("resource-a")),
+        ("b".to_string(), TensorResourceId::new("resource-b")),
+    ]);
+    // The Provider answers for `a` only: `b` is silent, which is not an error.
+    let report = held_weight_report(&storage, &bindings, |resource| {
+        (resource.as_str() == "resource-a").then_some(1)
+    })
+    .expect("both bound");
+    assert_eq!(report.held_bytes(), Some(1));
+    assert_eq!(report.not_reported(), 1);
 }
