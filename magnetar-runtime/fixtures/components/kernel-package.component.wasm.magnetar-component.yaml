@@ -1,0 +1,37 @@
+schema: magnetar-component-artifact
+schema_version: 1
+artifact:
+  kind: component
+  digest:
+    algorithm: sha256
+    value: "sha256:e317eae73c80c395c1fe69aa8f84147d18d3be61e60d09d2821e4c5f517a1eed"
+component:
+  name: "magnetar.test.kernel-package"
+  version: "0.1.0"
+  description: "Test-only kernel-package Component: serves one signed bundle and lists adversarial ones beside it."
+  role: "kernel-package"
+runtime:
+  magnetar:
+    min_version: "0.1.0"
+wit:
+  imports: []
+  exports:
+    - package: "magnetar:kernel-source"
+      interface: "source"
+      version: "0.1.0"
+capabilities:
+  requires: []
+authority:
+  requires: []
+engine:
+  profile: "native"
+  features:
+    - component-model
+    - resource-limits
+publisher:
+  id: "local-dev"
+  name: "Local Development"
+source:
+  kind: "local"
+  uri: "./fixtures/components/kernel-package.component.wasm"
+signatures: []
