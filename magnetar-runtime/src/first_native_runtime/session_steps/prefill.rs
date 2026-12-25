@@ -48,6 +48,13 @@ impl ProductionLoadedModel {
                 ),
             });
         }
+        let graphs = self.prompt_graphs(span_len)?;
+        graphs.follow_selection(
+            &self.runtime,
+            &self.instance,
+            span_len,
+            &mut session.plans.prefill,
+        )?;
         let mut kv = if start == 0 {
             let mut kv = self
                 .execution_engine
@@ -66,7 +73,6 @@ impl ProductionLoadedModel {
             self.execution_engine
                 .take_pending_kv_state(&self.runtime, &session.request)?
         };
-        let graphs = self.prompt_graphs(span_len)?;
         let ids = &session.request.input_token_ids[start as usize..(start + rows) as usize];
         let mut inputs = BTreeMap::from([(
             TensorEdgeId::new("input.token_ids"),

@@ -58,5 +58,8 @@ serde_norway = "0.9"
 sha2 = "0.11"
 
 [dev-dependencies]
+# `kernel_delivery` tests sign and package the bundles they deliver.
+ed25519-dalek = { version = "3.0.0", features = ["signature"] }
+tar = { version = "0.4", default-features = false }
 # `first_native_runtime` tests inspect Memory Manager bookkeeping.
 magnetar-graph = { path = "../magnetar-graph", version = "=1.0.0", features = ["test-support"] }

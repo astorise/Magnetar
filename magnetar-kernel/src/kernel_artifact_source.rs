@@ -272,6 +272,19 @@ impl KernelBundleIdentity {
         }
     }
 
+    /// An identity written out by deployment configuration (a pin), from the
+    /// digests a bundle is published with. It names a bundle and grants
+    /// nothing.
+    pub fn from_digests(
+        manifest_digest: KernelBlobDigest,
+        blob_digests: impl IntoIterator<Item = KernelBlobDigest>,
+    ) -> Self {
+        Self {
+            manifest_digest,
+            blob_digests: blob_digests.into_iter().collect(),
+        }
+    }
+
     pub fn manifest_digest(&self) -> &KernelBlobDigest {
         &self.manifest_digest
     }

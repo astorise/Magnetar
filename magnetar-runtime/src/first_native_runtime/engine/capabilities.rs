@@ -40,9 +40,8 @@ pub(in crate::first_native_runtime) fn in_place_kv_supported(
     provider: &ProviderBinding,
 ) -> bool {
     let mut attention = false;
-    for entry in runtime.kernel_registry().entries() {
-        if !entry.active
-            || &entry.advertisement.id.provider != provider
+    for entry in runtime.kernel_registry().selectable_entries() {
+        if &entry.advertisement.id.provider != provider
             || entry.advertisement.implemented_operator.name() != "attention"
         {
             continue;
@@ -154,9 +153,8 @@ pub(in crate::first_native_runtime) fn provider_kernels_declare(
     feature: &str,
 ) -> bool {
     let mut found = false;
-    for entry in runtime.kernel_registry().entries() {
-        if !entry.active
-            || &entry.advertisement.id.provider != provider
+    for entry in runtime.kernel_registry().selectable_entries() {
+        if &entry.advertisement.id.provider != provider
             || entry.advertisement.implemented_operator.name() != operator
         {
             continue;

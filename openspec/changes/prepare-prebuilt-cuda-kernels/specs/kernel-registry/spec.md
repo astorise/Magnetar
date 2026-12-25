@@ -2,18 +2,28 @@
 
 ### Requirement: Candidates From Provider-Prepared Artifacts
 
-The Runtime SHALL register the advertisement of a prepared external kernel under Provider authority, bound to its bundle identity and blob digest as a prepared generation, beside the Provider's built-in kernels for the same operator. It SHALL rank such candidates by the normal selection policy after eligibility filtering.
+The Runtime SHALL register the advertisement of a prepared external kernel under Provider authority, bound to its bundle identity and blob digest as a prepared generation, beside the Provider's built-in kernels for the same operator. Preparing a kernel SHALL NOT change what runs: such a candidate SHALL stay out of selection until the configuration pins it, since nothing has measured it against the built-in kernel yet.
 
 #### Scenario: Two candidates for one operator
 
-- **WHEN** a prepared `silu-mul` and the built-in `silu-mul` are both eligible
-- **THEN** selection ranks them by policy, and the selection explanation names the bundle identity of the external one
+- **WHEN** a prepared `silu-mul` and the built-in `silu-mul` are both registered and no pin names the prepared one
+- **THEN** the built-in one is selected, whatever their names and registration order
+
+#### Scenario: A pinned candidate
+
+- **WHEN** the configuration pins the prepared `silu-mul` and it is compatible with the request, which is bound to its Provider and Device
+- **THEN** it is selected before the built-in one, and the selection observation names it as pinned
 
 ### Requirement: Explicit Pin For Experiments
 
-The Runtime SHALL accept, from its policy configuration only, an explicit pin of an operator to an eligible prepared candidate. It SHALL record the pin in dispatch observations and SHALL refuse a pin to an ineligible candidate rather than fall back silently.
+The Runtime SHALL accept, from its policy configuration only, an explicit pin of an operator to an eligible prepared candidate. It SHALL record the pin in dispatch observations and SHALL refuse a pin to an ineligible candidate rather than fall back silently. A pin and a revocation SHALL reach the requests already running at their next step, replayed steps included.
 
 #### Scenario: A pin to a revoked artifact
 
 - **WHEN** the configured pin names a revoked bundle
 - **THEN** the pin is refused with a structured error, and selection proceeds without it
+
+#### Scenario: A revocation during a generation
+
+- **WHEN** a pinned kernel is revoked while a request that uses it is decoding
+- **THEN** the request's next step selects the built-in kernel, and no captured step runs the revoked one

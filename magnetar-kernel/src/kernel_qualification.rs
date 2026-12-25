@@ -977,6 +977,125 @@ pub fn evaluate_eligibility(
 }
 
 // ---------------------------------------------------------------------
+// Evidence for preparing an external kernel
+// ---------------------------------------------------------------------
+
+/// Qualification evidence a test bench produced for one operator of one
+/// bundle. [`QualificationRecord`] names the blob, the operator version, the
+/// suite, the target and the Provider version. It does not name the operator
+/// or the bundle, whose launch descriptor decides how the blob is run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelQualificationEvidence {
+    pub bundle: crate::KernelBundleIdentity,
+    pub operator: OperatorId,
+    pub record: QualificationRecord,
+}
+
+/// What the deployment requires of evidence before it counts as current.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelQualificationRequirement {
+    pub suite_version: String,
+    pub profile: QualificationProfile,
+}
+
+/// The kernel evidence must be about.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelQualificationSubject<'a> {
+    pub bundle: &'a crate::KernelBundleIdentity,
+    pub blob: &'a crate::KernelBlobDigest,
+    pub operator: &'a OperatorId,
+    pub architecture: &'a str,
+    pub provider: &'a str,
+    pub provider_version: &'a str,
+    pub dtype: ComputeDType,
+    pub layout: TensorLayoutKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KernelQualificationRefusal {
+    /// No evidence is about this blob, operator, bundle and target.
+    Missing,
+    /// Some is, but none is current under the requirement.
+    Stale,
+    /// Evidence about this target rejected, revoked or expired the kernel.
+    Negative,
+}
+
+impl fmt::Display for KernelQualificationRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "no qualification evidence for this kernel and target",
+            Self::Stale => "qualification evidence is not current",
+            Self::Negative => "qualification evidence refuses this kernel on this target",
+        })
+    }
+}
+
+/// Current evidence for `subject`. Nothing qualifies a kernel by default, a
+/// refusal on the same target outweighs any pass, and evidence limited to a
+/// shape envelope does not count: it cannot be checked against a
+/// specialization. The oracle may not be the Provider being qualified.
+pub fn verify_kernel_qualification(
+    evidence: &[KernelQualificationEvidence],
+    requirement: &KernelQualificationRequirement,
+    subject: &KernelQualificationSubject<'_>,
+) -> Result<(), KernelQualificationRefusal> {
+    let blob =
+        crate::CompiledKernelArtifactId::from_digest(crate::signed_digest_string(subject.blob));
+    let mut refusal = KernelQualificationRefusal::Missing;
+    let mut current = false;
+    for entry in evidence {
+        let identity = &entry.record.identity;
+        if &entry.operator != subject.operator
+            || identity.compiled_artifact != blob
+            || identity.operator_semantic_version != subject.operator.version()
+            || identity.target_architecture != subject.architecture
+        {
+            continue;
+        }
+        let status = entry.record.status();
+        if matches!(
+            status,
+            QualificationStatus::Rejected
+                | QualificationStatus::Revoked
+                | QualificationStatus::Expired
+        ) {
+            return Err(KernelQualificationRefusal::Negative);
+        }
+        if &entry.bundle != subject.bundle {
+            continue;
+        }
+        refusal = KernelQualificationRefusal::Stale;
+        let reference = crate::KernelEvidenceReference {
+            digest: subject.blob.clone(),
+            profile: entry.record.profile.stable_key(),
+            suite_or_workload_version: Some(identity.qualification_suite_version.clone()),
+            oracle_or_provider_identity: Some(entry.record.oracle.provider.as_str().to_owned()),
+            target_compatibility: BTreeSet::new(),
+            status: if status == QualificationStatus::Qualified {
+                crate::KernelEvidenceStatus::Passed
+            } else {
+                crate::KernelEvidenceStatus::Pending
+            },
+            storage_mode: crate::KernelArtifactStorageMode::External,
+            workload_profile: None,
+            device_context: None,
+            provider_context: None,
+            workload_metadata: None,
+        };
+        current |=
+            crate::evaluate_qualification_evidence_currency(&reference, &requirement.suite_version)
+                && entry.record.profile.satisfies(&requirement.profile)
+                && entry.record.compatibility_envelope.is_none()
+                && entry.record.oracle.provider.as_str() != subject.provider
+                && identity.provider_version == subject.provider_version
+                && identity.dtype.contains(&subject.dtype)
+                && identity.layout.contains(&subject.layout);
+    }
+    if current { Ok(()) } else { Err(refusal) }
+}
+
+// ---------------------------------------------------------------------
 // Qualification Record / Qualified Kernel Artifact
 // ---------------------------------------------------------------------
 

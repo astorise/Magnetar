@@ -1836,3 +1836,103 @@ fn published_kernel_bundle_validates_identically_from_an_archive_or_a_plain_dire
     fs::remove_dir_all(&archive_extract_dir).unwrap();
     fs::remove_dir_all(&local_copy_dir).unwrap();
 }
+
+fn archive_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, *data).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// A one-artifact manifest with a required CUDA launch extension.
+fn launch_bundle() -> (KernelManifestV1, String, Vec<u8>) {
+    let bytes = b"cubin".to_vec();
+    let digest = KernelBlobDigest::of_bytes(&bytes);
+    let path = format!("blobs/sha256/{}", digest.value);
+    let manifest = KernelManifestV1 {
+        artifacts: vec![KernelManifestArtifact::new(KernelBlobDescriptor::new(
+            KernelBlobRole::new(KernelBlobRole::COMPILED_KERNEL),
+            KernelArtifactFormat::new("nvidia", "cubin"),
+            digest,
+            bytes.len() as u64,
+        ))],
+        extensions: vec![KernelManifestExtension {
+            namespace: crate::cuda_launch::CUDA_LAUNCH_NAMESPACE.into(),
+            required: true,
+            data: serde_json::json!({}),
+        }],
+        ..KernelManifestV1::new()
+    };
+    (manifest, path, bytes)
+}
+
+fn read(
+    archive: &[u8],
+    max_total: u64,
+) -> Result<KernelExchangeArchiveContents, KernelManifestError> {
+    validate_kernel_exchange_archive(
+        archive,
+        &KernelManifestLimits::default(),
+        &KernelExchangeArchiveLimits {
+            max_entries: 8,
+            max_entry_decompressed_bytes: max_total,
+            max_total_decompressed_bytes: max_total,
+        },
+    )
+}
+
+#[test]
+fn an_archive_is_validated_in_memory_plain_or_gzipped() {
+    let (manifest, path, bytes) = launch_bundle();
+    let archive = archive_of(&[
+        ("kernel.manifest.json", &manifest.canonical_bytes()),
+        (&path, &bytes),
+    ]);
+    let contents = read(&archive, 1 << 20).expect("validates");
+    assert_eq!(contents.validated.digest, manifest.digest());
+    assert_eq!(&*contents.blobs[&KernelBlobDigest::of_bytes(&bytes)], bytes);
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &archive).unwrap();
+    let gzipped = encoder.finish().unwrap();
+    assert!(read(&gzipped, 1 << 20).is_ok());
+    // The cap is on what decompresses, not on what arrived.
+    assert!(read(&gzipped, 1024).is_err());
+}
+
+#[test]
+fn an_archive_with_a_tampered_missing_or_repeated_entry_is_refused() {
+    let (manifest, path, bytes) = launch_bundle();
+    let manifest = manifest.canonical_bytes();
+    let tampered = archive_of(&[("kernel.manifest.json", &manifest), (&path, b"cubiN")]);
+    assert!(matches!(
+        read(&tampered, 1 << 20),
+        Err(KernelManifestError::BundleBlobDigestMismatch { .. })
+    ));
+    let missing = archive_of(&[("kernel.manifest.json", &manifest)]);
+    assert!(read(&missing, 1 << 20).is_err());
+    let repeated = archive_of(&[
+        ("kernel.manifest.json", &manifest),
+        (&path, &bytes),
+        (&path, &bytes),
+    ]);
+    assert!(read(&repeated, 1 << 20).is_err());
+    let unsafe_path = archive_of(&[("kernel.manifest.json", &manifest), ("blobs/x", &bytes)]);
+    assert!(read(&unsafe_path, 1 << 20).is_err());
+}
+
+#[test]
+fn a_required_extension_nothing_here_reads_is_still_refused() {
+    let (mut manifest, path, bytes) = launch_bundle();
+    manifest.extensions[0].namespace = "magnetar:cuda-launch@2".into();
+    let archive = archive_of(&[
+        ("kernel.manifest.json", &manifest.canonical_bytes()),
+        (&path, &bytes),
+    ]);
+    assert!(read(&archive, 1 << 20).is_err());
+}
