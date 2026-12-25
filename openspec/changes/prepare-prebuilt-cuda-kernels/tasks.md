@@ -9,9 +9,12 @@ Runtime activation requires lot 0. No Provider enables external loading.
 
 ## 2. Runtime
 
-- [ ] 2.1 After lot 0 eligibility, request preparation on the Runtime-selected Device. Register the returned advertisement under Provider authority, bound to the bundle identity, as generation 1. Record the stages prepared and ready.
-- [ ] 2.2 The explicit pin `(operator, bundle identity)` from policy configuration: refused when ineligible, recorded in dispatch observations.
-- [ ] 2.3 Preparation and release stay off the token path (asserted by a test that runs a decode while preparation is pending).
+- [x] 2.1 After lot 0 eligibility, request preparation on the Device of the delivery request, checked against the Runtime's registry. Register the returned advertisement under Provider authority, bound to the bundle identity, as generation 1. Record the stage prepared.
+  The record stops at prepared: ready needs benchmark evidence, which is lot 2. The embedder names the Device; the Runtime does not choose one. Tests: `an_eligible_bundle_is_prepared_and_registered_beside_the_built_in`, `an_advertisement_claiming_something_else_is_released`.
+- [x] 2.2 The explicit pin `(operator, bundle identity)` from policy configuration: refused when ineligible, recorded in dispatch observations.
+  Tests: `only_a_pin_changes_what_dispatches`, `a_pin_to_a_refused_bundle_records_why`, `re_evaluation_revokes_a_kernel_the_store_no_longer_trusts`. A refused pin is listed by `Runtime::kernel_pin_refusals`.
+- [x] 2.3 Preparation and release stay off the token path (asserted by a test that runs a decode while preparation is pending).
+  Test: `a_turn_decodes_while_a_preparation_is_blocked`, with a scripted Provider.
 
 ## 3. CUDA Provider
 
@@ -31,6 +34,7 @@ Runtime activation requires lot 0. No Provider enables external loading.
 ## 5. Tests and qualification
 
 - [ ] 5.1 Contract tests: no capability; ineligible artifact; missing symbol; an unknown parameter kind; an index past the binding; a block over the limit; a mismatched architecture; release while captured.
+  Open. The Runtime side is tested in magnetar-runtime/src/kernel_delivery/tests.rs with a scripted Provider. The CUDA Provider's own refusals, release while captured among them, are not covered here.
 - [ ] 5.2 Differential qualification on the GPU against the Reference CPU kernel, over the specialization's shapes with tails, before preparation is offered to selection.
 - [ ] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
   - built-in versus pinned external `silu-mul`, then `rmsnorm`, on the same job;

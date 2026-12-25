@@ -4,8 +4,9 @@ Status: lot 0 of the [accelerator packages RFC](../rfcs/accelerator-packages-202
 implemented by
 [`define-kernel-artifact-sources`](../../openspec/changes/define-kernel-artifact-sources/proposal.md).
 The contracts are in `magnetar-kernel`: `kernel_artifact_source`,
-`kernel_execution_trust` and `kernel_delivery_lifecycle`. Nothing loads an
-external kernel yet. That is lot 1.
+`kernel_execution_trust` and `kernel_delivery_lifecycle`. The Runtime path that
+delivers a bundle to a Provider is `magnetar-runtime`'s `kernel_delivery`
+(lot 1). No released Provider has been qualified for external kernels.
 
 ## Vocabulary
 
@@ -158,14 +159,89 @@ of the host's usable, policy-capped features is eligible. Unknown bits and
 bits for another architecture fail closed. Native code would run in process
 without isolation.
 
-These are contract checks. No external image is loaded, pinned, launched or
-benchmarked by this path. Hardware qualification and capture lifetime tests
-remain pending.
+These are contract checks. The Runtime's tests use a scripted Provider, so no
+external image has been launched or benchmarked through this path. Hardware
+qualification and capture lifetime tests remain pending.
+
+## Runtime delivery
+
+`Runtime::deliver_kernel` takes a source, a bundle descriptor, read limits, a
+trust store, a signature record, qualification evidence, an operator, a Provider
+and a Device. It runs these steps in order:
+
+```text
+source -> staging -> ingestion -> trust -> permission -> qualification
+       -> target -> preparation -> registration
+```
+
+A refusal names its step (`KernelDeliveryError`) and leaves nothing staged,
+prepared or registered.
+
+It denies by default. An empty `RuntimeConfig` prepares nothing:
+
+| Field | Grants |
+| --- | --- |
+| `kernel_sources` | locator prefixes a local or OCI source may be read from |
+| `kernel_execution` | (Provider, artifact format, publisher) permissions |
+| `kernel_qualification` | the suite version and profile evidence must meet |
+| `kernel_pins` | which prepared kernel serves an operator |
+
+No file format or environment variable fills these. A Component gains nothing
+by serving a bundle.
+
+**Archive.** The staged bytes are a tar or tar.gz archive. It is read in memory,
+with a cap on what decompresses, and is never written to disk. On `wasm32` no
+archive is read, so nothing is prepared.
+
+**Qualified** means current evidence (`KernelQualificationEvidence`) about this
+bundle, blob, operator, architecture, Provider version, dtype and layout. The
+oracle must not be the Provider under test. Evidence limited to a shape envelope
+does not count. A rejected, revoked or expired record about the same blob,
+operator and architecture outweighs any pass. Evidence is not signed: the
+embedding deployment is trusted to pass what its test bench produced.
+
+**Target.** A target constraint the Runtime cannot verify refuses the artifact:
+device type or features, vendor, execution environment, driver compatibility,
+memory classes, quantization and dependencies. One launch descriptor serves the
+whole manifest, so artifacts of one format must agree on operator and
+specialization.
+
+**Provider answer.** The advertisement is untrusted. It must name the requested
+Provider, operator, Device and artifact, under a name no other kernel has.
+Otherwise the kernel is released.
+
+**Preparing off the token path.** `begin_kernel_delivery` runs every check.
+`KernelPreparationTicket::prepare` calls the Provider and borrows nothing from
+the Runtime, so it can run on another thread while turns decode.
+`complete_kernel_delivery` evaluates trust again, then registers.
+
+**Record.** The delivery record stops at `Prepared`. `Benchmarked` and `Ready`
+need benchmark evidence, which is lot 2.
+
+## Pins
+
+A prepared external kernel changes nothing that runs. It is selected only when
+`kernel_pins` names its operator and bundle identity, and only for a request
+already bound to its Provider and Device. Where it is not compatible with a
+node, the built-in kernel serves that node.
+
+A pin that is not in force is listed by `Runtime::kernel_pin_refusals`: no such
+kernel, a refused delivery, or a revoked kernel. Selection goes on without it.
+A pinned dispatch carries `pinned-kernel=<name>` in the per-node event and
+`selection: pinned` in the selection observation.
+
+## Revocation
+
+`Runtime::revoke_delivered_kernels` evaluates every delivered kernel again. One
+whose bundle, blob or publisher key is revoked, or which is no longer trusted or
+permitted, is revoked in the registry and released. A delivery that meets a
+revocation does the same for what it revokes. The Runtime does not watch the
+trust store: the deployment must call this when the store changes. A release
+the Provider refuses (`InUse`) is reported, and retried on the next call.
 
 ## Non-goals
 
-- Executing an external kernel (lot 1), the `kernel-package` WIT world and
-  generation hot swap (lot 2), a CPU native ABI (lot 3), compiled graphs
+- The `kernel-package` WIT world and generation hot swap (lot 2), a CPU native ABI (lot 3), compiled graphs
   (lot 4), publication (lot 5).
 - Online revocation checks, key distribution, or a Tachyon dependency.
 - Treating a digest, a signature or a passing test as proof that native code is

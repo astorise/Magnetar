@@ -13,9 +13,8 @@
 //! as `validate_disabled_optimizations` does for targeted disables).
 //!
 //! The default config declares nothing, so the loaded policy permits nothing
-//! and no behavior changes. No delivery path reads the policy yet: wiring it
-//! into `KernelDeliveryRecord::advance_prepared` is the runtime loader work
-//! tracked in the change's delivery gate note, and it is not started here.
+//! and no behavior changes. [`crate::kernel_delivery`] reads the policy and
+//! enforces it before a Provider prepares anything.
 
 use magnetar_kernel::kernel_execution_trust::{KernelExecutionPermission, KernelExecutionPolicy};
 use std::collections::BTreeSet;
