@@ -147,10 +147,10 @@ against the trust store like any Component, then links it with an empty set of
 imports: a Component that needs any import, WASI included, is refused. No Link
 Plan or Capability applies to it.
 
-Memory, fuel and deadline limits are all required. Instantiation and each call
-get their own fuel and deadline. A trap or an exhausted limit fails that call,
-and the next one uses a new instance. See
-[Kernel Artifact Sources](kernel-artifact-sources.md).
+Memory, fuel and deadline limits are all required, and the Component may have
+one linear memory. Instantiation and each call get their own fuel and deadline.
+A trap or an exhausted limit fails that call, and the next one uses a new
+instance. See [Kernel Artifact Sources](kernel-artifact-sources.md).
 
 ## Resource Limits and Concurrency
 

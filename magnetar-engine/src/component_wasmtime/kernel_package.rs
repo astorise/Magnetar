@@ -141,10 +141,15 @@ impl KernelPackage {
     }
 
     fn instantiate(&self) -> Result<LiveKernelPackage, ComponentError> {
+        // The memory limit holds for each linear memory, so there is one.
+        let mut limits = StoreLimitsBuilder::new().memories(1);
+        if let Some(bytes) = self.limits.max_memory_bytes {
+            limits = limits.memory_size(usize::try_from(bytes).unwrap_or(usize::MAX));
+        }
         let mut store = Store::new(
             &self.engine,
             WasmtimeStoreState {
-                limits: store_limits(&self.limits),
+                limits: limits.build(),
                 host_calls: 0,
                 pending_interruption: None,
             },

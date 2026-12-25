@@ -216,6 +216,18 @@ fn a_package_over_the_memory_limit_is_refused() {
 }
 
 #[test]
+fn a_package_with_several_memories_cannot_exceed_the_memory_limit() {
+    let component =
+        |instances: &str| format!("(component (core module $m (memory 1)) {instances})");
+    let instance = "(core instance (instantiate $m))";
+    wat("one-memory", &component(instance), "[]").expect("one memory is within the limit");
+    assert!(matches!(
+        wat("two-memories", &component(&instance.repeat(2)), "[]"),
+        Err(ComponentError::InstantiationFailed { .. })
+    ));
+}
+
+#[test]
 fn instantiation_runs_under_the_fuel_budget() {
     let component = r#"(component
         (core module $m
