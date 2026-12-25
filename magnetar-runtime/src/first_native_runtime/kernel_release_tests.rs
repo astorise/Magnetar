@@ -1,0 +1,533 @@
+//! A production model releases the kernels nothing uses any more, over the
+//! scripted Provider of `kernel_delivery::tests` with step captures.
+
+use super::kernel_delivery_tests::{CapturingScripted, captured};
+use super::session_steps::greedy_token_from_logits;
+use super::tests::{
+    ProductionIntegrationPayloadSource, ReplayingExecutor, production_shaped_canonical_fixture,
+};
+use super::*;
+use crate::kernel_delivery::tests::{Delivery, ScriptedProvider, config, delivery_for};
+use crate::kernel_delivery::{DeliveredKernel, KernelPinRefusalReason};
+use crate::kernel_preparation::KernelPreparationError;
+use crate::{KernelSwapState, KernelSwapStatus};
+
+struct Model {
+    model: ProductionLoadedModel,
+    executor: Arc<ReplayingExecutor>,
+    script: ScriptedProvider,
+    width: u64,
+}
+
+fn load() -> Model {
+    let (fixture, payloads): (E2eFixture, ProductionIntegrationPayloadSource) =
+        production_shaped_canonical_fixture();
+    let width = fixture.config.architecture.hidden_size;
+    let component_trust = ComponentTrustStore::default()
+        .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value);
+    let digest = register_inference_component_artifact(
+        QWEN_REAL_COMPONENT_BYTES.to_vec(),
+        QWEN_REAL_COMPONENT_MANIFEST_BYTES.to_vec(),
+        &component_trust,
+    )
+    .expect("registration succeeds")
+    .digest;
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor
+        .inner
+        .prepared_as_matmul
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let scripted = ScriptedProvider::new();
+    let script = scripted.sharing();
+    let mut model = ProductionLoadedModel::load_with_component(
+        fixture.clone(),
+        &payloads,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(CapturingScripted {
+            scripted,
+            executor: executor.clone(),
+            names: Mutex::default(),
+        }),
+        Some(digest),
+    )
+    .expect("production loading succeeds");
+    model.runtime.set_config_for_test(config());
+    model.set_prefill_buckets(vec![8]);
+    Model {
+        model,
+        executor,
+        script,
+        width,
+    }
+}
+
+impl Model {
+    /// A decode step's projection, under `seed`'s bundle.
+    fn bundle(&self, seed: &str) -> Delivery {
+        delivery_for(seed, 1, self.width, self.width)
+    }
+
+    fn deliver(&mut self, delivery: &Delivery) -> DeliveredKernel {
+        self.model
+            .deliver_kernel(&delivery.request(), &mut || 0)
+            .expect("delivered")
+    }
+
+    fn pin(&mut self, kernel: &DeliveredKernel) {
+        self.model
+            .swap_kernel_pin(&kernel.operator, Some(kernel.record.identity()))
+            .expect("pins");
+    }
+
+    /// Two delivered generations, the first pinned.
+    fn two_generations(&mut self) -> (DeliveredKernel, DeliveredKernel) {
+        let first = self.bundle("n");
+        let second = self.bundle("n+1");
+        let n = self.deliver(&first);
+        let next = self.deliver(&second);
+        self.pin(&n);
+        (n, next)
+    }
+
+    /// Pins `to` and ends the window that keeps the replaced kernel.
+    fn replace(&mut self, to: &DeliveredKernel) {
+        self.pin(to);
+        self.model.end_kernel_rollback(&to.operator);
+    }
+
+    fn status(&self, kernel: &DeliveredKernel) -> KernelSwapStatus {
+        let report = self.model.kernel_swap_report();
+        report
+            .kernels
+            .into_iter()
+            .find(|status| &status.bundle == kernel.record.identity())
+            .expect("reported")
+    }
+
+    fn state(&self, kernel: &DeliveredKernel) -> KernelSwapState {
+        self.status(kernel).state
+    }
+
+    fn released(&self) -> usize {
+        self.script.script.released.lock().unwrap().len()
+    }
+
+    fn generate(&mut self) -> Vec<TokenId> {
+        self.model
+            .generate(request(), None)
+            .expect("generates")
+            .result
+            .output
+            .generated_token_ids
+    }
+
+    /// A step session that has prefilled and decoded `steps` tokens.
+    fn session(&mut self, steps: usize) -> FirstNativeStepSession {
+        let mut session = self
+            .model
+            .begin_step_session(PromptInput::PlainText("hi".into()), 16)
+            .expect("session begins");
+        let logits = self.model.step_prefill(&mut session).expect("prefill");
+        self.commit(&mut session, logits);
+        for _ in 0..steps {
+            self.decode(&mut session);
+        }
+        session
+    }
+
+    fn commit(&mut self, session: &mut FirstNativeStepSession, logits: Vec<f32>) {
+        let token = greedy_token_from_logits(&logits).expect("a token");
+        self.model.step_commit(session, token).expect("commit");
+    }
+
+    fn decode(&mut self, session: &mut FirstNativeStepSession) {
+        let logits = self.model.step_decode(session).expect("decode");
+        self.commit(session, logits);
+    }
+
+    fn launched_by_captures(&self, kernel: &DeliveredKernel) -> bool {
+        captured(&self.executor)
+            .values()
+            .any(|kernels| kernels.contains(&kernel.kernel.name))
+    }
+
+    fn recordings(&self) -> (usize, usize) {
+        (
+            self.model.step_replay.prefill_recordings(),
+            self.model.step_replay.pooled_decode_recordings(),
+        )
+    }
+}
+
+fn request() -> ProductionGenerationRequest {
+    ProductionGenerationRequest {
+        prompt: PromptInput::PlainText("hi".into()),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(5),
+        max_generation_millis: None,
+    }
+}
+
+/// The holders of one running request: its prefill and its decode plan.
+const ONE_REQUEST: KernelSwapState = KernelSwapState::Draining { holders: 2 };
+
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    Finish,
+    Cancel,
+    FailedStep,
+}
+
+#[test]
+fn a_replaced_kernel_is_released_after_the_request_that_holds_it() {
+    for ending in [Ending::Finish, Ending::Cancel, Ending::FailedStep] {
+        let mut model = load();
+        let (n, next) = model.two_generations();
+        if matches!(ending, Ending::FailedStep) {
+            // A replayed step submits nothing that could fail.
+            model.model.set_step_replay(false);
+        }
+        let mut session = model.session(3);
+        model.replace(&next);
+        assert_eq!(model.state(&n), ONE_REQUEST, "{ending:?}");
+        model.decode(&mut session);
+        assert_eq!(model.released(), 0, "{ending:?}");
+
+        match ending {
+            Ending::Finish => model.model.step_finish(&mut session).expect("finish"),
+            Ending::Cancel => model.model.step_cancel(&mut session).expect("cancel"),
+            Ending::FailedStep => {
+                model
+                    .executor
+                    .fail_submission_in
+                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                assert!(model.model.step_decode(&mut session).is_err());
+                assert_eq!(model.state(&n), ONE_REQUEST);
+                model.model.step_cancel(&mut session).expect("cancel");
+            }
+        }
+        // The closed session is still alive and holds nothing.
+        assert_eq!(model.state(&n), KernelSwapState::Released, "{ending:?}");
+        assert_eq!(model.released(), 1, "{ending:?}");
+        assert!(!model.launched_by_captures(&n), "{ending:?}");
+        let refusal = model
+            .model
+            .swap_kernel_pin(&n.operator, Some(n.record.identity()))
+            .expect_err("released");
+        assert_eq!(refusal.reason, KernelPinRefusalReason::Released);
+    }
+}
+
+#[test]
+fn a_replaced_kernel_waits_for_every_request_that_holds_it() {
+    let mut model = load();
+    let (n, next) = model.two_generations();
+    let mut first = model.session(1);
+    let mut second = model.session(1);
+    model.replace(&next);
+    assert_eq!(model.state(&n), KernelSwapState::Draining { holders: 4 });
+    model.model.step_finish(&mut first).expect("finish");
+    assert_eq!(model.state(&n), ONE_REQUEST);
+    assert_eq!(model.released(), 0);
+    model.model.step_finish(&mut second).expect("finish");
+    assert_eq!(model.state(&n), KernelSwapState::Released);
+    assert_eq!(model.released(), 1);
+}
+
+#[test]
+fn the_replaced_kernel_is_kept_until_the_next_swap() {
+    let mut model = load();
+    let (n, next) = model.two_generations();
+    let expected = model.generate();
+    model.pin(&next);
+    assert_eq!(model.state(&n), KernelSwapState::KeptForRollback);
+    // Back within the window.
+    model.pin(&n);
+    assert_eq!(model.state(&n), KernelSwapState::Pinned);
+    assert_eq!(model.state(&next), KernelSwapState::KeptForRollback);
+    assert_eq!(model.released(), 0);
+    let report = model.model.kernel_swap_report();
+    // None to n, n to n+1, n+1 back to n.
+    assert_eq!((report.swaps, report.rollbacks), (3, 1));
+
+    let third = model.bundle("n+2");
+    let last = model.deliver(&third);
+    assert_eq!(model.state(&last), KernelSwapState::Prepared);
+    model.pin(&last);
+    assert_eq!(model.state(&next), KernelSwapState::Released);
+    assert_eq!(model.state(&n), KernelSwapState::KeptForRollback);
+    assert_eq!(model.released(), 1);
+    let refusal = model
+        .model
+        .swap_kernel_pin(&next.operator, Some(next.record.identity()))
+        .expect_err("released");
+    assert_eq!(refusal.reason, KernelPinRefusalReason::Released);
+
+    let second = model.bundle("n+1");
+    let again = model.deliver(&second);
+    assert_eq!(model.state(&again), KernelSwapState::Prepared);
+    model.pin(&again);
+    assert_eq!(model.state(&again), KernelSwapState::Pinned);
+    assert_eq!(model.generate(), expected);
+}
+
+#[test]
+fn a_refused_release_is_tried_again_by_the_next_drain() {
+    let mut model = load();
+    let (n, next) = model.two_generations();
+    *model.script.script.in_use.lock().unwrap() = true;
+    model.replace(&next);
+    assert_eq!(model.state(&n), KernelSwapState::Draining { holders: 0 });
+    *model.script.script.in_use.lock().unwrap() = false;
+    assert_eq!(model.released(), 0);
+    // The end of a request.
+    model.generate();
+    assert_eq!(model.state(&n), KernelSwapState::Released);
+    assert_eq!(model.released(), 1);
+
+    // And of a streamed one.
+    *model.script.script.in_use.lock().unwrap() = true;
+    let third = model.bundle("n+2");
+    let last = model.deliver(&third);
+    model.replace(&last);
+    *model.script.script.in_use.lock().unwrap() = false;
+    model
+        .model
+        .generate_streaming(
+            request(),
+            None,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+        )
+        .expect("streams");
+    assert_eq!(model.state(&next), KernelSwapState::Released);
+}
+
+/// The Provider refuses while a capture launches the kernel, and no second
+/// revocation is needed: with the request stepping on, or ending at once.
+#[test]
+fn a_revoked_kernel_held_by_a_capture_is_released_by_a_drain() {
+    for steps_on in [true, false] {
+        let mut model = load();
+        let delivery = model.bundle("n");
+        let n = model.deliver(&delivery);
+        model.pin(&n);
+        // The third request replays what the first two recorded.
+        model.generate();
+        model.generate();
+        let mut session = model.session(3);
+        assert!(model.launched_by_captures(&n));
+
+        let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+        let revoked = delivery.trust.clone().revoke_key(key_id);
+        let revocations = model.model.revoke_delivered_kernels(&revoked);
+        assert_eq!(
+            revocations[0].release_error,
+            Some(KernelPreparationError::InUse)
+        );
+        assert!(model.status(&n).revoked);
+        assert_eq!(model.state(&n), ONE_REQUEST);
+        if steps_on {
+            model.decode(&mut session);
+            assert_eq!(model.released(), 0);
+        }
+        model.model.step_finish(&mut session).expect("finish");
+        assert_eq!(model.state(&n), KernelSwapState::Released);
+        assert!(model.status(&n).revoked);
+        assert_eq!(model.released(), 1);
+        let report = model.model.kernel_swap_report();
+        assert_eq!((report.revocations, report.releases), (1, 1));
+    }
+}
+
+/// With no request left, the revocation itself drops the recordings in the
+/// way and releases the kernel.
+#[test]
+fn a_revocation_between_requests_releases_at_once() {
+    let mut model = load();
+    let delivery = model.bundle("n");
+    let n = model.deliver(&delivery);
+    model.pin(&n);
+    for _ in 0..3 {
+        model.generate();
+    }
+    assert!(model.launched_by_captures(&n));
+    let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+    let revoked = delivery.trust.clone().revoke_key(key_id);
+    model.model.revoke_delivered_kernels(&revoked);
+    assert_eq!(model.state(&n), KernelSwapState::Released);
+    assert_eq!(model.released(), 1);
+}
+
+/// A running request does not hold a revoked kernel's release back when no
+/// capture launches it: its next step no longer dispatches the kernel.
+#[test]
+fn a_revocation_releases_under_a_running_request() {
+    let mut model = load();
+    let expected = model.generate();
+    let delivery = model.bundle("n");
+    let n = model.deliver(&delivery);
+    model.pin(&n);
+    let mut session = model.session(0);
+    assert!(!model.launched_by_captures(&n));
+
+    let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+    let revoked = delivery.trust.clone().revoke_key(key_id);
+    let revocations = model.model.revoke_delivered_kernels(&revoked);
+    assert_eq!(revocations[0].release_error, None);
+    assert_eq!(model.state(&n), KernelSwapState::Released);
+    assert_eq!(model.released(), 1);
+    assert_eq!(
+        model
+            .model
+            .runtime
+            .kernel_registry()
+            .old_pin_set_holders(&n.kernel),
+        Some(2)
+    );
+
+    // From here a dispatch of the released kernel fails.
+    model
+        .executor
+        .inner
+        .prepared_as_matmul
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..3 {
+        model.decode(&mut session);
+    }
+    model.model.step_finish(&mut session).expect("finish");
+    assert_eq!(model.generate(), expected);
+    let report = model.model.kernel_swap_report();
+    assert_eq!((report.revocations, report.releases), (1, 1));
+}
+
+#[test]
+fn an_abandoned_session_holds_no_kernel() {
+    let mut model = load();
+    // Without pooled stores the capture is the request's own.
+    model.model.set_prefill_buckets(Vec::new());
+    let (n, next) = model.two_generations();
+    let session = model.session(3);
+    assert!(model.launched_by_captures(&n));
+    drop(session);
+    model.replace(&next);
+    assert_eq!(model.state(&n), KernelSwapState::Released);
+    assert!(!model.launched_by_captures(&n));
+}
+
+#[test]
+fn recordings_of_a_replaced_set_stay_until_it_has_no_holder() {
+    let mut model = load();
+    let (n, next) = model.two_generations();
+    let expected = model.generate();
+    model.generate();
+    model.generate();
+    let recorded = model.recordings();
+    assert!(recorded.0 > 0 && recorded.1 > 0, "{recorded:?}");
+    let pooled = model.model.kv_pool_bytes();
+    assert!(pooled > 0);
+    let mut session = model.session(1);
+    model.replace(&next);
+    assert_eq!(model.recordings(), recorded);
+    model.decode(&mut session);
+    model.model.step_finish(&mut session).expect("finish");
+    assert_eq!(model.state(&n), KernelSwapState::Released);
+    assert_eq!(model.recordings(), (0, 0));
+    assert!(captured(&model.executor).is_empty());
+    assert_eq!(model.released(), 1);
+
+    // The pooled store sets serve the next generation.
+    assert_eq!(model.model.kv_pool_bytes(), pooled);
+    for _ in 0..3 {
+        assert_eq!(model.generate(), expected);
+    }
+    assert_eq!(model.recordings(), recorded);
+    assert_eq!(model.model.kv_pool_bytes(), pooled);
+}
+
+#[test]
+fn a_registered_prefix_holds_no_kernel() {
+    let mut model = load();
+    let (n, next) = model.two_generations();
+    let tokens: Vec<TokenId> = vec![1, 2, 3, 4];
+    model
+        .model
+        .register_prefix("tenant", None, &tokens)
+        .expect("registers");
+    model.replace(&next);
+    assert_eq!(model.state(&n), KernelSwapState::Released);
+    assert_eq!(model.model.registered_prefix_count(), 1);
+}
+
+#[test]
+fn repeated_swaps_leave_nothing_behind() {
+    let mut model = load();
+    let (n, next) = model.two_generations();
+    let expected = model.generate();
+    let mut plans = 0;
+    let mut recordings = (0, 0);
+    let mut captures = 0;
+    let mut marked = 0;
+    for round in 0..100 {
+        model.pin(if round % 2 == 0 { &next } else { &n });
+        assert_eq!(model.generate(), expected);
+        if round == 3 {
+            plans = model.model.graph_cache.cached_plan_count();
+            recordings = model.recordings();
+            captures = captured(&model.executor).len();
+            marked = model.model.step_replay.marked_keys();
+        }
+    }
+    let bounded = |model: &Model| {
+        let report = model.model.kernel_swap_report();
+        assert_eq!(report.pin_sets, 1);
+        assert!(model.model.graph_cache.cached_plan_count() <= plans);
+        let now = model.recordings();
+        assert!(now.0 <= recordings.0 && now.1 <= recordings.1, "{now:?}");
+        assert!(captured(&model.executor).len() <= captures);
+        assert!(model.model.step_replay.marked_keys() <= marked);
+        report
+    };
+    let report = bounded(&model);
+    // The first pin, then 100 changes, each but the first of them back.
+    assert_eq!(
+        (report.swaps, report.rollbacks, report.releases),
+        (101, 99, 0)
+    );
+
+    for round in 0..100 {
+        let delivery = model.bundle(&format!("new-{round}"));
+        let new = model.deliver(&delivery);
+        model.pin(&new);
+        assert_eq!(model.generate(), expected);
+    }
+    let report = bounded(&model);
+    assert_eq!((report.swaps, report.releases), (201, 100));
+    assert_eq!(model.released(), 100);
+    let prepared = report
+        .kernels
+        .iter()
+        .filter(|status| status.state != KernelSwapState::Released);
+    // The kernel pinned and the one kept.
+    assert_eq!(prepared.count(), 2);
+}
+
+#[test]
+fn without_a_replaced_or_revoked_kernel_a_drain_does_nothing() {
+    let mut model = load();
+    model.generate();
+    let mut session = model.session(1);
+    model.model.step_finish(&mut session).expect("finish");
+    let delivery = model.bundle("n");
+    let n = model.deliver(&delivery);
+    model.generate();
+    let report = model.model.kernel_swap_report();
+    assert_eq!((report.drains, report.pin_sets), (0, 0));
+
+    // One pinned kernel and nothing replaced: the swap looks once.
+    model.pin(&n);
+    let drains = model.model.kernel_swap_report().drains;
+    model.generate();
+    model.model.release_unused_kernels();
+    assert_eq!(model.model.kernel_swap_report().drains, drains);
+}
