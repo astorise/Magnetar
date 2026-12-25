@@ -141,10 +141,16 @@ impl KernelPackage {
     }
 
     fn instantiate(&self) -> Result<LiveKernelPackage, ComponentError> {
-        // The memory limit holds for each linear memory, so there is one.
+        // Wasmtime bounds the size of each memory and table, not their sum, so
+        // there is one of each. A table may take as many bytes as the memory.
         let memory =
             usize::try_from(self.limits.max_memory_bytes.unwrap_or_default()).unwrap_or(usize::MAX);
-        let limits = StoreLimitsBuilder::new().memories(1).memory_size(memory);
+        let limits = StoreLimitsBuilder::new()
+            .instances(1)
+            .memories(1)
+            .memory_size(memory)
+            .tables(1)
+            .table_elements(memory / size_of::<usize>());
         let mut store = Store::new(
             &self.engine,
             WasmtimeStoreState {

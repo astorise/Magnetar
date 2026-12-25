@@ -216,15 +216,28 @@ fn a_package_over_the_memory_limit_is_refused() {
 }
 
 #[test]
-fn a_package_with_several_memories_cannot_exceed_the_memory_limit() {
-    let component =
-        |instances: &str| format!("(component (core module $m (memory 1)) {instances})");
-    let instance = "(core instance (instantiate $m))";
-    wat("one-memory", &component(instance), "[]").expect("one memory is within the limit");
-    assert!(matches!(
-        wat("two-memories", &component(&instance.repeat(2)), "[]"),
-        Err(ComponentError::InstantiationFailed { .. })
-    ));
+fn a_package_cannot_allocate_around_the_memory_limit() {
+    let load = |name: &str, module: &str, instances: usize| {
+        let instance = "(core instance (instantiate $m))".repeat(instances);
+        let component = format!("(component (core module $m {module}) {instance})");
+        wat(name, &component, "[]")
+    };
+    load("one-of-each", "(memory 1) (table 1 funcref)", 1).expect("within the limits");
+    for (name, module, instances) in [
+        ("two-instances", "", 2),
+        ("two-memories", "(memory 1) (memory 1)", 1),
+        ("two-tables", "(table 1 funcref) (table 1 funcref)", 1),
+        // 24 MB of table under a limit of 16 MiB.
+        ("large-table", "(table 3000000 funcref)", 1),
+    ] {
+        assert!(
+            matches!(
+                load(name, module, instances),
+                Err(ComponentError::InstantiationFailed { .. })
+            ),
+            "{name}"
+        );
+    }
 }
 
 /// Lists `$count` bundles whose labels are the same 64 KiB.
