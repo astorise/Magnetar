@@ -85,6 +85,8 @@ mod tests_olala_windowed_attention;
 #[cfg(test)]
 mod tests_olmo3_logits;
 #[cfg(test)]
+mod tests_packed_weights_quality;
+#[cfg(test)]
 mod tests_production_loading_cuda_e2e;
 #[cfg(test)]
 mod tests_production_loading_e2e;
