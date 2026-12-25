@@ -90,8 +90,10 @@ size is that of the file, never the Component's claim. `deliver_kernel` then
 checks the locator and the content as for any source.
 
 Only the operator's configuration names directories, by absolute paths: any
-other entry is skipped here. There is no OCI client, so an OCI registry is not
-read.
+other entry is skipped here. Only the operator should be able to write in them.
+A process that swaps a file while it is being read cannot have another kernel
+accepted, but a FIFO put there at that moment would block the delivery. There is
+no OCI client, so an OCI registry is not read.
 
 ## Trust versus execution permission
 
