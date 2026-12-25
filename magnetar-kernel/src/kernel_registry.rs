@@ -24,6 +24,7 @@ use crate::model_identity::*;
 use crate::operator::*;
 use crate::provider_status::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::{error::Error, fmt};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -498,6 +499,28 @@ pub struct KernelSelectionResult {
     pub observations: Vec<KernelObservation>,
 }
 
+/// Names a set of pins: equal sets have equal ids, the empty set the default.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct KernelPinSetId(u64);
+
+/// The pins in force at one moment. A selection made under it can be made
+/// again after the pins changed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KernelPinSet {
+    id: KernelPinSetId,
+    kernels: Arc<BTreeSet<String>>,
+}
+
+impl KernelPinSet {
+    pub fn id(&self) -> KernelPinSetId {
+        self.id
+    }
+
+    pub fn contains(&self, kernel: &KernelId) -> bool {
+        !self.kernels.is_empty() && kernel.with_stable_key(|key| self.kernels.contains(key))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct KernelRegistry {
     entries: BTreeMap<String, KernelRegistryEntry>,
@@ -534,9 +557,13 @@ pub struct KernelRegistry {
     /// Kernels backed by an external artifact: none is selectable without a
     /// pin, so preparing one changes nothing that runs.
     pin_only_kernels: BTreeSet<String>,
-    /// The pin-only kernels an operator's configuration pinned.
-    pinned_kernels: BTreeSet<String>,
-    selection_epoch: u64,
+    /// The pin-only kernels pinned now.
+    pins: KernelPinSet,
+    /// Every non-empty set of pins that was in force, so that a set keeps its
+    /// id.
+    pub(crate) pin_sets: BTreeMap<BTreeSet<String>, KernelPinSet>,
+    revocation_epoch: u64,
+    bound_revision: u64,
     /// Replaced, by every method that changes what a selection can return,
     /// with a value no registry has had (`next_registry_revision`), so a caller holding selections made earlier (a cached
     /// Prepared Execution Plan) can tell whether they still stand.
@@ -563,6 +590,27 @@ impl KernelRegistry {
         self.revision
     }
 
+    /// [`Self::revision`], except that it does not move for a pin, nor for a
+    /// kernel only a pin reaches and that was never active: neither can
+    /// change what an already made selection stands on.
+    pub fn bound_revision(&self) -> u64 {
+        self.bound_revision
+    }
+
+    fn changed(&mut self) {
+        self.revision = next_registry_revision();
+        self.bound_revision = self.revision;
+    }
+
+    /// [`Self::changed`] for a change of `kernel` alone.
+    fn changed_kernel(&mut self, kernel: &str) {
+        if self.pin_only_kernels.contains(kernel) && !self.active_generations.contains_key(kernel) {
+            self.revision = next_registry_revision();
+        } else {
+            self.changed();
+        }
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &KernelRegistryEntry> {
         self.entries.values()
     }
@@ -582,7 +630,7 @@ impl KernelRegistry {
     /// executable pointer through this call, implementing "Registry Does
     /// Not Own Native Handles".
     pub fn register_prepared_kernel(&mut self, prepared: PreparedKernel) {
-        self.revision = next_registry_revision();
+        self.changed_kernel(&prepared.kernel.stable_key());
         self.artifact_observations.push(
             KernelArtifactObservation::new(KernelArtifactObservationKind::PreparedKernelRegistered)
                 .with_artifact(prepared.kernel.stable_key())
@@ -640,7 +688,7 @@ impl KernelRegistry {
         &mut self,
         id: &PreparedKernelId,
     ) -> Result<(), KernelArtifactError> {
-        self.revision = next_registry_revision();
+        self.changed();
         let prepared = self.prepared_kernels.get_mut(id).ok_or_else(|| {
             KernelArtifactError::PreparedHandleInvalid {
                 reason: format!("unknown Prepared Kernel {id}"),
@@ -661,7 +709,7 @@ impl KernelRegistry {
         &mut self,
         id: &PreparedKernelId,
     ) -> Result<(), KernelArtifactError> {
-        self.revision = next_registry_revision();
+        self.changed();
         let prepared = self.prepared_kernels.get_mut(id).ok_or_else(|| {
             KernelArtifactError::PreparedHandleInvalid {
                 reason: format!("unknown Prepared Kernel {id}"),
@@ -688,7 +736,7 @@ impl KernelRegistry {
         id: &PreparedKernelId,
         policy: RollbackWindowPolicy,
     ) -> Result<(), KernelArtifactError> {
-        self.revision = next_registry_revision();
+        self.changed();
         if policy.retain_previous_generation
             && self
                 .previous_generations
@@ -754,7 +802,7 @@ impl KernelRegistry {
         kernel: &KernelId,
         candidate: PreparedKernelId,
     ) -> Result<(), KernelRegistryError> {
-        self.revision = next_registry_revision();
+        self.changed_kernel(&kernel.stable_key());
         if self.revoked_kernels.contains(&kernel.stable_key()) {
             return Err(KernelRegistryError::KernelRevoked {
                 kernel: kernel.stable_key(),
@@ -819,7 +867,7 @@ impl KernelRegistry {
         qualification_status: crate::kernel_qualification::QualificationStatus,
         policy: &crate::kernel_qualification::KernelEligibilityPolicy,
     ) -> Result<(), KernelRegistryError> {
-        self.revision = next_registry_revision();
+        self.changed();
         crate::kernel_qualification::evaluate_eligibility(trust, qualification_status, policy)
             .map_err(|error| KernelRegistryError::PromotionNotEligible {
                 kernel: format!("{}: {error}", kernel.stable_key()),
@@ -838,7 +886,7 @@ impl KernelRegistry {
         candidate: PreparedKernelId,
         required_device: &DeviceBinding,
     ) -> Result<(), KernelRegistryError> {
-        self.revision = next_registry_revision();
+        self.changed();
         let device_matches = self
             .prepared_kernels
             .get(&candidate)
@@ -857,7 +905,7 @@ impl KernelRegistry {
     /// available only while a retained previous generation still exists and
     /// remains dispatchable.
     pub fn rollback_generation(&mut self, kernel: &KernelId) -> Result<(), KernelRegistryError> {
-        self.revision = next_registry_revision();
+        self.changed();
         let key = kernel.stable_key();
         let previous = self
             .previous_generations
@@ -902,7 +950,7 @@ impl KernelRegistry {
     /// invocations are unaffected -- this only stops new candidate lookups
     /// (see `candidate_for_entry`) from selecting it.
     pub fn revoke_kernel(&mut self, kernel: &KernelId, reason: impl Into<String>) {
-        self.revision = next_registry_revision();
+        self.changed();
         self.revoke_kernel_with_policy(kernel, reason, RevocationInFlightPolicy::AllowToComplete);
     }
 
@@ -920,11 +968,14 @@ impl KernelRegistry {
         reason: impl Into<String>,
         in_flight_policy: RevocationInFlightPolicy,
     ) {
-        self.revision = next_registry_revision();
+        self.changed();
         let key = kernel.stable_key();
         self.revoked_kernels.insert(key.clone());
-        self.pinned_kernels.remove(&key);
-        self.selection_epoch += 1;
+        let mut pins = BTreeSet::clone(&self.pins.kernels);
+        if pins.remove(&key) {
+            self.set_pins(pins);
+        }
+        self.revocation_epoch += 1;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.active = false;
             entry.invalidation_reason = Some(reason.into());
@@ -941,7 +992,7 @@ impl KernelRegistry {
     }
 
     pub fn set_provider_status(&mut self, status: ProviderStatusSnapshot) {
-        self.revision = next_registry_revision();
+        self.changed();
         let provider = status.provider.clone();
         let reason = match status.provider_health_compat() {
             HealthState::Draining => Some("provider draining"),
@@ -958,7 +1009,7 @@ impl KernelRegistry {
     }
 
     pub fn set_device_status(&mut self, status: DeviceStatus) {
-        self.revision = next_registry_revision();
+        self.changed();
         let device = status.device.clone();
         let reason = match status.availability {
             HealthState::Available | HealthState::Degraded | HealthState::Draining => None,
@@ -978,7 +1029,7 @@ impl KernelRegistry {
         provider: ProviderBinding,
         features: impl IntoIterator<Item = impl Into<String>>,
     ) {
-        self.revision = next_registry_revision();
+        self.changed();
         self.provider_features
             .insert(provider, features.into_iter().map(Into::into).collect());
     }
@@ -988,7 +1039,7 @@ impl KernelRegistry {
         device: DeviceBinding,
         features: impl IntoIterator<Item = impl Into<String>>,
     ) {
-        self.revision = next_registry_revision();
+        self.changed();
         self.device_features
             .insert(device, features.into_iter().map(Into::into).collect());
     }
@@ -1010,7 +1061,7 @@ impl KernelRegistry {
         &mut self,
         advertisement: KernelAdvertisement,
     ) -> Result<(), KernelRegistryError> {
-        self.revision = next_registry_revision();
+        self.changed();
         self.register_advertisement(advertisement, KernelRegistrationAuthority::Provider)
     }
 
@@ -1018,7 +1069,7 @@ impl KernelRegistry {
         &mut self,
         advertisement: KernelAdvertisement,
     ) -> Result<(), KernelRegistryError> {
-        self.revision = next_registry_revision();
+        self.changed();
         self.register_advertisement(
             advertisement,
             KernelRegistrationAuthority::RuntimeTestFixture,
@@ -1040,7 +1091,7 @@ impl KernelRegistry {
             )));
         }
         self.pin_only_kernels.insert(key.clone());
-        self.register_advertisement(advertisement, KernelRegistrationAuthority::Provider)
+        self.insert_advertisement(advertisement, KernelRegistrationAuthority::Provider)
             .inspect_err(|_| {
                 self.pin_only_kernels.remove(&key);
             })
@@ -1049,30 +1100,66 @@ impl KernelRegistry {
     /// Pins an external kernel: it ranks first where it is compatible, for a
     /// request bound to its own Provider and Device.
     pub fn pin_kernel(&mut self, kernel: &KernelId) -> Result<(), KernelRegistryError> {
+        self.swap_pins(&[], std::slice::from_ref(kernel))
+    }
+
+    /// Unpins `unpin` and pins `pin` in one change. A kernel that cannot be
+    /// pinned changes nothing.
+    pub fn swap_pins(
+        &mut self,
+        unpin: &[KernelId],
+        pin: &[KernelId],
+    ) -> Result<(), KernelRegistryError> {
+        let mut kernels = BTreeSet::clone(&self.pins.kernels);
+        for kernel in unpin {
+            kernels.remove(&kernel.stable_key());
+        }
+        for kernel in pin {
+            let key = kernel.stable_key();
+            if self.revoked_kernels.contains(&key) {
+                return Err(KernelRegistryError::KernelRevoked { kernel: key });
+            }
+            if !self.pin_only_kernels.contains(&key)
+                || !self.entries.get(&key).is_some_and(|entry| entry.active)
+            {
+                return Err(KernelRegistryError::PromotionNotEligible { kernel: key });
+            }
+            kernels.insert(key);
+        }
         self.revision = next_registry_revision();
-        let key = kernel.stable_key();
-        if self.revoked_kernels.contains(&key) {
-            return Err(KernelRegistryError::KernelRevoked { kernel: key });
-        }
-        if !self.pin_only_kernels.contains(&key)
-            || !self.entries.get(&key).is_some_and(|entry| entry.active)
-        {
-            return Err(KernelRegistryError::PromotionNotEligible { kernel: key });
-        }
-        self.pinned_kernels.insert(key);
-        self.selection_epoch += 1;
+        self.set_pins(kernels);
         Ok(())
     }
 
-    /// Changes with every pin and revocation. A plan or a captured step made
-    /// before it may name a kernel that selection no longer gives.
-    pub fn selection_epoch(&self) -> u64 {
-        self.selection_epoch
+    fn set_pins(&mut self, kernels: BTreeSet<String>) {
+        if kernels.is_empty() {
+            self.pins = KernelPinSet::default();
+            return;
+        }
+        let id = KernelPinSetId(self.pin_sets.len() as u64 + 1);
+        self.pins = self
+            .pin_sets
+            .entry(kernels)
+            .or_insert_with_key(|kernels| KernelPinSet {
+                id,
+                kernels: Arc::new(kernels.clone()),
+            })
+            .clone();
+    }
+
+    /// The pins in force.
+    pub fn pins(&self) -> &KernelPinSet {
+        &self.pins
+    }
+
+    /// Changes with every revocation. A plan or a captured step made before it
+    /// may name a revoked kernel.
+    pub fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
     }
 
     pub fn is_pinned(&self, kernel: &KernelId) -> bool {
-        !self.pinned_kernels.is_empty()
-            && kernel.with_stable_key(|key| self.pinned_kernels.contains(key))
+        self.pins.contains(kernel)
     }
 
     /// The entries that can take part in execution: active, and not an
@@ -1083,7 +1170,7 @@ impl KernelRegistry {
             .iter()
             .filter(|(key, entry)| {
                 entry.active
-                    && (!self.pin_only_kernels.contains(*key) || self.pinned_kernels.contains(*key))
+                    && (!self.pin_only_kernels.contains(*key) || self.pins.kernels.contains(*key))
             })
             .map(|(_, entry)| entry)
     }
@@ -1093,7 +1180,15 @@ impl KernelRegistry {
         advertisement: KernelAdvertisement,
         authority: KernelRegistrationAuthority,
     ) -> Result<(), KernelRegistryError> {
-        self.revision = next_registry_revision();
+        self.changed();
+        self.insert_advertisement(advertisement, authority)
+    }
+
+    fn insert_advertisement(
+        &mut self,
+        advertisement: KernelAdvertisement,
+        authority: KernelRegistrationAuthority,
+    ) -> Result<(), KernelRegistryError> {
         self.observations.push(
             KernelObservation::new(KernelObservationKind::KernelAdvertisementReceived)
                 .with_kernel(&advertisement.id),
@@ -1124,7 +1219,7 @@ impl KernelRegistry {
     }
 
     pub fn invalidate_provider(&mut self, provider: &ProviderBinding, reason: impl Into<String>) {
-        self.revision = next_registry_revision();
+        self.changed();
         let reason = reason.into();
         for entry in self.entries.values_mut() {
             if &entry.advertisement.id.provider == provider {
@@ -1140,7 +1235,7 @@ impl KernelRegistry {
     }
 
     pub fn invalidate_device(&mut self, device: &DeviceBinding, reason: impl Into<String>) {
-        self.revision = next_registry_revision();
+        self.changed();
         let reason = reason.into();
         for entry in self.entries.values_mut() {
             if entry.advertisement.devices.contains(device) {
@@ -1156,7 +1251,7 @@ impl KernelRegistry {
     }
 
     pub fn revoke_conformance_profile(&mut self, profile: impl Into<String>) {
-        self.revision = next_registry_revision();
+        self.changed();
         let profile = profile.into();
         self.revoked_conformance_profiles.insert(profile.clone());
         for entry in self.entries.values_mut() {
@@ -1173,7 +1268,7 @@ impl KernelRegistry {
     }
 
     pub fn apply_policy_change(&mut self, generation: u64) {
-        self.revision = next_registry_revision();
+        self.changed();
         self.policy_generation = generation;
         for entry in self.entries.values_mut() {
             entry.active = false;
@@ -1187,6 +1282,14 @@ impl KernelRegistry {
     }
 
     pub fn candidates(&self, request: &KernelSelectionRequest) -> Vec<KernelCandidate> {
+        self.candidates_under(request, &self.pins)
+    }
+
+    fn candidates_under(
+        &self,
+        request: &KernelSelectionRequest,
+        pins: &KernelPinSet,
+    ) -> Vec<KernelCandidate> {
         self.observations_for_lookup(request);
         self.entries
             .values()
@@ -1194,7 +1297,7 @@ impl KernelRegistry {
                 entry.advertisement.implemented_operator.namespace() == request.operator.namespace()
                     && entry.advertisement.implemented_operator.name() == request.operator.name()
             })
-            .map(|entry| self.candidate_for_entry(entry, request))
+            .map(|entry| self.candidate_for_entry(entry, request, pins))
             .collect()
     }
 
@@ -1202,7 +1305,17 @@ impl KernelRegistry {
         &self,
         request: &KernelSelectionRequest,
     ) -> Result<KernelSelectionResult, KernelRegistryError> {
-        let mut candidates = self.candidates(request);
+        self.select_under(request, &self.pins)
+    }
+
+    /// [`Self::select`] with the pins of `pins` rather than those in force. A
+    /// revoked kernel is not selected, whatever set holds it.
+    pub fn select_under(
+        &self,
+        request: &KernelSelectionRequest,
+        pins: &KernelPinSet,
+    ) -> Result<KernelSelectionResult, KernelRegistryError> {
+        let mut candidates = self.candidates_under(request, pins);
         if candidates.is_empty() {
             return Err(KernelRegistryError::CandidateNotFound {
                 operator: request.operator.clone(),
@@ -1271,7 +1384,7 @@ impl KernelRegistry {
             KernelObservation::new(KernelObservationKind::KernelSelected)
                 .with_kernel(&selected_candidate.kernel)
                 .with_redacted_metadata("request_id", request.request_id.clone());
-        if self.is_pinned(&selected_candidate.kernel) {
+        if pins.contains(&selected_candidate.kernel) {
             selected_observation =
                 selected_observation.with_redacted_metadata("selection", "pinned");
         }
@@ -1291,6 +1404,7 @@ impl KernelRegistry {
         &self,
         entry: &KernelRegistryEntry,
         request: &KernelSelectionRequest,
+        pins: &KernelPinSet,
     ) -> KernelCandidate {
         let advertisement = &entry.advertisement;
         if self
@@ -1308,7 +1422,7 @@ impl KernelRegistry {
         if !self.pin_only_kernels.is_empty() {
             let key = advertisement.id.stable_key();
             if self.pin_only_kernels.contains(&key) {
-                if !self.pinned_kernels.contains(&key) {
+                if !pins.kernels.contains(&key) {
                     return KernelCandidate::rejected(
                         advertisement,
                         KernelCandidateRejection::PolicyDenied,

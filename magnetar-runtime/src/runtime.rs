@@ -330,6 +330,12 @@ impl Runtime {
         &mut self.kernel_registry
     }
 
+    /// For a test of a Runtime that a loader built.
+    #[cfg(test)]
+    pub(crate) fn set_config_for_test(&mut self, config: RuntimeConfig) {
+        self.context.config = config;
+    }
+
     /// The configuration this Runtime was built with.
     pub fn runtime_config(&self) -> &RuntimeConfig {
         self.context.config()

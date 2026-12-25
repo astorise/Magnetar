@@ -1513,3 +1513,60 @@ fn measured_selection_keeps_a_pinned_kernel() {
         outcome.basis
     );
 }
+
+fn served_under(registry: &KernelRegistry, pins: &crate::KernelPinSet) -> String {
+    let selection = registry
+        .select_under(&bound_request("cpu"), pins)
+        .expect("a kernel serves");
+    selection.selected.expect("selected").kernel.name
+}
+
+#[test]
+fn the_same_pins_keep_one_identity() {
+    let (mut registry, first) = registry_with_external(0);
+    let second = registry_kernel("external-next");
+    registry
+        .register_external_advertisement(KernelAdvertisement::new(second.clone()))
+        .expect("registers");
+    let empty = registry.pins().clone();
+    assert_eq!(empty.id(), crate::KernelPinSetId::default());
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        registry.pin_kernel(&first).expect("pins");
+        seen.push(registry.pins().id());
+        registry
+            .swap_pins(std::slice::from_ref(&first), std::slice::from_ref(&second))
+            .expect("swaps");
+        seen.push(registry.pins().id());
+        registry
+            .swap_pins(std::slice::from_ref(&second), &[])
+            .expect("unpins");
+        assert_eq!(registry.pins(), &empty);
+    }
+    assert_eq!(seen, seen[..2].repeat(3));
+    assert_ne!(seen[0], seen[1]);
+    assert!(!seen.contains(&empty.id()));
+    assert_eq!(registry.pin_sets.len(), 2);
+}
+
+#[test]
+fn a_held_pin_set_selects_what_it_held_until_a_revocation() {
+    let (mut registry, external) = registry_with_external(0);
+    let bound = registry.bound_revision();
+    let without = registry.pins().clone();
+    registry.pin_kernel(&external).expect("pins");
+    let with = registry.pins().clone();
+    assert_eq!(served_under(&registry, &without), "builtin");
+    registry
+        .swap_pins(std::slice::from_ref(&external), &[])
+        .expect("unpins");
+    assert_eq!(served_under(&registry, &with), "aaa-external");
+    // Neither a pin nor a kernel that serves only if pinned binds a value anew.
+    assert_eq!(registry.bound_revision(), bound);
+    assert_eq!(registry.revocation_epoch(), 0);
+
+    registry.revoke_kernel(&external, "revoked by test");
+    assert_eq!(served_under(&registry, &with), "builtin");
+    assert_eq!(registry.revocation_epoch(), 1);
+    assert_ne!(registry.bound_revision(), bound);
+}

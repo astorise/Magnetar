@@ -340,14 +340,16 @@ fn replace_canonical_history_plan(
         .provider
         .as_ref()
         .ok_or_else(|| fail("the previous plan has no Provider".into()))?;
-    let canonical = prepare_first_native_plan_for_graph(
+    let canonical = prepare_first_native_plan_serving(
         runtime,
         previous_graph,
         instance,
         revision,
         previous_tokens,
+        previous_tokens,
         plan.generation,
         provider,
+        &plan.pin_set,
     )
     .map_err(|error| fail(error.to_string()))?;
     if plan.id != canonical.id
@@ -387,14 +389,16 @@ fn replace_canonical_history_plan(
         .value()
         .checked_add(1)
         .ok_or_else(|| fail(format!("{kind} plan generation overflow")))?;
-    let mut replacement = prepare_first_native_plan_for_graph(
+    let mut replacement = prepare_first_native_plan_serving(
         runtime,
         next_graph,
         instance,
         revision,
         next_tokens,
+        next_tokens,
         PreparedExecutionPlanGeneration::new(generation),
         provider,
+        &plan.pin_set,
     )
     .map_err(|error| fail(error.to_string()))?;
     let next_context = first_native_plan_context(phase, next_tokens);
