@@ -614,15 +614,9 @@ impl Runtime {
         })
     }
 
-    fn admit_kernel(
-        &mut self,
-        request: &KernelDeliveryRequest<'_>,
-        clock: &mut dyn FnMut() -> u64,
-    ) -> Result<KernelPreparationTicket, KernelDeliveryError> {
-        use KernelDeliveryStep as Step;
-
-        let source = request.source;
-        let authority = ArtifactSourceAuthority {
+    /// What the operator's configuration lets a local or OCI source read.
+    pub(crate) fn kernel_source_authority(&self) -> ArtifactSourceAuthority {
+        ArtifactSourceAuthority {
             authorized_prefixes: self
                 .runtime_config()
                 .kernel_sources
@@ -631,7 +625,18 @@ impl Runtime {
                 .cloned()
                 .collect(),
             ..Default::default()
-        };
+        }
+    }
+
+    fn admit_kernel(
+        &mut self,
+        request: &KernelDeliveryRequest<'_>,
+        clock: &mut dyn FnMut() -> u64,
+    ) -> Result<KernelPreparationTicket, KernelDeliveryError> {
+        use KernelDeliveryStep as Step;
+
+        let source = request.source;
+        let authority = self.kernel_source_authority();
         authorize_source_locator(source.kind(), source.locator(), &authority)
             .map_err(|error| refuse(Step::Source, KernelDeliveryCause::Source(error)))?;
         let observed = match source.kind() {
