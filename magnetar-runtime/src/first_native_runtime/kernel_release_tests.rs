@@ -359,6 +359,48 @@ fn a_revocation_between_requests_releases_at_once() {
     assert_eq!(model.released(), 1);
 }
 
+/// A running request does not hold a revoked kernel's release back when no
+/// capture launches it: its next step no longer dispatches the kernel.
+#[test]
+fn a_revocation_releases_under_a_running_request() {
+    let mut model = load();
+    let expected = model.generate();
+    let delivery = model.bundle("n");
+    let n = model.deliver(&delivery);
+    model.pin(&n);
+    let mut session = model.session(0);
+    assert!(!model.launched_by_captures(&n));
+
+    let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+    let revoked = delivery.trust.clone().revoke_key(key_id);
+    let revocations = model.model.revoke_delivered_kernels(&revoked);
+    assert_eq!(revocations[0].release_error, None);
+    assert_eq!(model.state(&n), KernelSwapState::Released);
+    assert_eq!(model.released(), 1);
+    assert_eq!(
+        model
+            .model
+            .runtime
+            .kernel_registry()
+            .old_pin_set_holders(&n.kernel),
+        Some(2)
+    );
+
+    // From here a dispatch of the released kernel fails.
+    model
+        .executor
+        .inner
+        .prepared_as_matmul
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..3 {
+        model.decode(&mut session);
+    }
+    model.model.step_finish(&mut session).expect("finish");
+    assert_eq!(model.generate(), expected);
+    let report = model.model.kernel_swap_report();
+    assert_eq!((report.revocations, report.releases), (1, 1));
+}
+
 #[test]
 fn an_abandoned_session_holds_no_kernel() {
     let mut model = load();

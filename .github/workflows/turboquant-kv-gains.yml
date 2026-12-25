@@ -32,10 +32,10 @@ name: TurboQuant KV gains
 #
 # With `packed_weights` as well, the quality step compares the readings of one
 # checkpoint's weights instead (`packed_weights_quality_on_cuda`,
-# `execute-direct-quantized-weights`): dequantized, packed with f32 activations,
-# and packed with int8 ones. The gains, the precisions and `quality_defaults`
-# are then not read, and nothing is gated. Pick a checkpoint that fits the card
-# dequantized: not mistral-7b-q4_k_m.
+# `execute-direct-quantized-weights`): dequantized, packed as the Provider reads
+# them by default, and packed with int8 activations. The gains, the precisions
+# and `quality_defaults` are then not read, and nothing is gated. Pick a
+# checkpoint that fits the card dequantized: not mistral-7b-q4_k_m.
 on:
   workflow_dispatch:
     inputs:
