@@ -163,6 +163,8 @@ jobs:
         # `submodule-integration` job in quality.yml exercises its graceful
         # `!provider.is_available()` early-return path on every PR; this is
         # the one place its real-hardware path actually runs.
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
         run: cargo test --locked --manifest-path integration-tests/cuda-first-native/Cargo.toml
       - name: Build and test real multi-Device execution (Reference CPU + real CUDA, one Runtime)
         if: ${{ env.SUITE_DENSE == 'true' }}

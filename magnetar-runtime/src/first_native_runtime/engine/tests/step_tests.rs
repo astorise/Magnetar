@@ -1373,3 +1373,93 @@ fn an_unused_device_change_re_prepares_the_cached_plans() {
         .expect("plans bound to the healthy Device are prepared again and accepted");
     assert_eq!((graphs.preparations(), graphs.invalidations()), (2, 1));
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn extend_cache_keys_keep_length_and_prompt_families_separate() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let graph =
+        crate::first_native_runtime::component_graphs::build_first_native_extend_graph_for_config(
+            &fixture.config,
+            &fixture.identity,
+            2,
+            3,
+        )
+        .expect("a real three-row extend graph builds");
+    assert_eq!(
+        graph
+            .edges
+            .get(&TensorEdgeId::new("input.token_ids"))
+            .unwrap()
+            .descriptor
+            .shape
+            .dimensions,
+        [3],
+        "the stored graph really has the row count its key claims"
+    );
+    let extend = Arc::new(CachedExtendGraph::new(graph));
+    let cache = ComponentGraphCache::default();
+    cache.insert_extend(3, Arc::clone(&extend));
+
+    assert!(Arc::ptr_eq(&cache.get_extend(3).unwrap(), &extend));
+    assert!(cache.get_extend(4).is_none());
+
+    let pair = Arc::new(CachedGraphs::new(
+        first_native_component_graphs_for_prompt(&fixture, 3).expect("component graphs build"),
+    ));
+    cache.insert(3, Arc::clone(&pair));
+    assert!(Arc::ptr_eq(&cache.get(3).unwrap(), &pair));
+    assert!(Arc::ptr_eq(&cache.get_extend(3).unwrap(), &extend));
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn extend_plan_cache_reuses_only_current_bindings() {
+    let fixture = e2e_fixture().expect("fixture builds");
+    let mut runtime = build_runtime_with_model_execution_engine(&fixture);
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let graph =
+        crate::first_native_runtime::component_graphs::build_first_native_extend_graph_for_config(
+            &fixture.config,
+            &fixture.identity,
+            2,
+            3,
+        )
+        .expect("a real three-row extend graph builds");
+    let cached = CachedExtendGraph::new(graph);
+    let provider = ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME);
+
+    let first = cached
+        .prepared_plan(&runtime, &instance, 3, &provider)
+        .unwrap();
+    let second = cached
+        .prepared_plan(&runtime, &instance, 3, &provider)
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!((cached.preparations(), cached.invalidations()), (1, 0));
+
+    runtime.kernel_registry_mut().set_provider_features(
+        provider.clone(),
+        std::collections::BTreeSet::<String>::new(),
+    );
+    let third = cached
+        .prepared_plan(&runtime, &instance, 3, &provider)
+        .expect("changed bindings are prepared again");
+    assert_eq!((cached.preparations(), cached.invalidations()), (2, 1));
+
+    // Isolate the trust guard from the registry-revision key: revocation also
+    // bumps that key, but this assertion fails if the guard itself is removed.
+    let kernel = third
+        .node_bindings
+        .first()
+        .expect("the extend plan binds at least one node")
+        .kernel
+        .clone();
+    runtime
+        .kernel_registry_mut()
+        .revoke_kernel(&kernel, "owner revoked the kernel");
+    assert!(!prepared_plan_bindings_current(
+        runtime.kernel_registry(),
+        &third
+    ));
+}

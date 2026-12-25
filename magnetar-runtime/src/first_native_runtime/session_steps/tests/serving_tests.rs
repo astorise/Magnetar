@@ -60,23 +60,53 @@ fn scripted_all_accepted_and_all_rejected_verify_steps_match_generation() {
             {
                 let mut target = ProductionVerifyTarget::new(&mut model, &mut step);
                 speculative.prefill(&mut target).expect("prefill");
-                while speculative.finish_reason().is_none() {
-                    let generated = speculative.generated().len();
-                    let want = k.min(max_new - generated - 1);
-                    let wrong = |token: TokenId| if token == 0 { 1 } else { 0 };
-                    let proposed: Vec<TokenId> = match drafts {
-                        Drafts::AllAccepted => expected[generated..generated + want].to_vec(),
-                        Drafts::AllRejected => vec![wrong(expected[generated]); want],
-                    };
-                    let report = speculative
+            }
+            let mut previous_extend = None;
+            while speculative.finish_reason().is_none() {
+                let generated = speculative.generated().len();
+                let want = k.min(max_new - generated - 1);
+                let wrong = |token: TokenId| if token == 0 { 1 } else { 0 };
+                let proposed: Vec<TokenId> = match drafts {
+                    Drafts::AllAccepted => expected[generated..generated + want].to_vec(),
+                    Drafts::AllRejected => vec![wrong(expected[generated]); want],
+                };
+                let report = {
+                    let mut target = ProductionVerifyTarget::new(&mut model, &mut step);
+                    speculative
                         .step_with_drafts(&mut target, proposed)
-                        .expect("verification step");
-                    assert_eq!(report.drafted, want, "k={k}");
-                    match drafts {
-                        Drafts::AllAccepted => assert_eq!(report.accepted, want, "k={k}"),
-                        Drafts::AllRejected => assert_eq!(report.accepted, 0, "k={k}"),
+                        .expect("verification step")
+                };
+                assert_eq!(report.drafted, want, "k={k}");
+                match drafts {
+                    Drafts::AllAccepted => assert_eq!(report.accepted, want, "k={k}"),
+                    Drafts::AllRejected => assert_eq!(report.accepted, 0, "k={k}"),
+                }
+                if matches!(drafts, Drafts::AllRejected) && k == 1 && want == 1 {
+                    // Successive all-rejected passes advance the absolute
+                    // start while retaining two rows. The identical Arc proves
+                    // the graph entry was reused, not replaced at each start;
+                    // token identity below proves execution at the new position.
+                    let current = model
+                        .graph_cache
+                        .get_extend(2)
+                        .expect("the two-row extend graph is cached");
+                    if let Some(previous) = &previous_extend {
+                        assert!(
+                            Arc::ptr_eq(previous, &current),
+                            "an advancing verify pass rebuilt the cached graph"
+                        );
+                    } else {
+                        previous_extend = Some(current);
                     }
                 }
+            }
+            if matches!(drafts, Drafts::AllRejected) && k == 1 {
+                let cached = previous_extend.expect("repeated two-row verify passes ran");
+                assert_eq!(
+                    cached.preparations(),
+                    1,
+                    "the reused graph prepared its multi-row plan only once"
+                );
             }
             assert_eq!(speculative.generated(), expected.as_slice(), "k={k}");
             assert_eq!(
@@ -965,4 +995,42 @@ fn serving_refuses_a_batch_that_mixes_qos_profiles() {
             reason: "sessions of one batch must name the same QoS profile, or none",
         }
     );
+}
+
+#[test]
+fn verify_rejects_execution_reported_kv_row_count_mismatch() {
+    let layer = |rows| FirstNativeLayerKvState {
+        k: TensorResourceId::new("verify-test.k"),
+        v: TensorResourceId::new("verify-test.v"),
+        rows,
+        history_schema: None,
+        history_owner: None,
+        history_position: None,
+    };
+    let mut committed = LayerKvMap::new();
+    committed.insert(0, layer(Some(3)));
+    let mut extended = LayerKvMap::new();
+    extended.insert(0, layer(Some(6)));
+    assert!(validate_extended_kv_rows(&committed, &extended, 3, 3).is_ok());
+
+    extended.insert(0, layer(Some(5)));
+    let error = validate_extended_kv_rows(&committed, &extended, 3, 3)
+        .expect_err("a divergent execution-reported row count must fail closed");
+    assert!(error.to_string().contains("expected 6"), "{error}");
+
+    extended.insert(0, layer(None));
+    assert!(
+        validate_extended_kv_rows(&committed, &extended, 3, 3).is_err(),
+        "copy-based history cannot prove an in-place extend"
+    );
+    assert!(
+        validate_extended_kv_rows(&LayerKvMap::new(), &LayerKvMap::new(), 3, 3).is_err(),
+        "an empty layer map cannot prove an in-place extend"
+    );
+
+    committed.insert(1, layer(Some(3)));
+    extended.insert(0, layer(Some(6)));
+    let error = validate_extended_kv_rows(&committed, &extended, 3, 3)
+        .expect_err("an omitted layer must fail closed");
+    assert!(error.to_string().contains("set of KV layers"), "{error}");
 }

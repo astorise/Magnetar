@@ -4,6 +4,7 @@
 //! source rather than Runtime implementation source.
 
 use super::*;
+use crate::quantization::iq1_m_scale_bits;
 
 /// One `block_q8_0`: scale `d` (as f16 bits) then 32 quants.
 fn q8_0_block(d_bits: u16, quants: [i8; 32]) -> Vec<u8> {
@@ -218,4 +219,43 @@ fn accepts_a_negative_finite_scale() {
         assert_eq!(values[j], -0.5 * f32::from(code(j)), "value {j}");
         assert_eq!(values[j + 32], 0.5 * f32::from(code(j)), "value {}", j + 32);
     }
+}
+
+/// One `block_iq1_m` block (56 bytes) whose assembled scale `d` is `d_bits`: the inverse of
+/// `iq1_m_scale_bits`, writing bits `4k..4k+4` of `d` into the top nibble of scale word `k`. The
+/// grid bytes are zero and the low twelve bits of each scale word are zero.
+fn iq1_m_block(d_bits: u16) -> Vec<u8> {
+    let mut block = vec![0_u8; 48];
+    for k in 0..4 {
+        let word = ((d_bits >> (4 * k)) & 0xf) << 12;
+        block.extend(word.to_le_bytes());
+    }
+    assert_eq!(block.len(), 56);
+    assert_eq!(
+        iq1_m_scale_bits(&block),
+        d_bits,
+        "the test block must assemble to its intended scale bits"
+    );
+    block
+}
+
+/// An `Iq1M` block whose assembled scale is NaN or infinite is refused with the index of that
+/// block. The grid bytes are zero, so the `f16` at offset 0 of the block is finite: a check that
+/// read the scale there instead of assembling it would accept these blocks.
+#[test]
+fn refuses_an_iq1_m_block_with_a_non_finite_assembled_scale_naming_its_block() {
+    for bad in [INFINITY_F16, NAN_F16] {
+        let bytes = [iq1_m_block(0x3c00), iq1_m_block(bad)].concat();
+        let error = PackedWeight::new(PackedWeightFormat::Iq1M, 1, 512, false, bytes)
+            .expect_err("an Iq1M block with a non-finite assembled scale");
+        assert!(error.contains("block 1 of a iq1_m weight"), "{error}");
+    }
+}
+
+/// An `Iq1M` block whose assembled scale is finite (1.0) is accepted.
+#[test]
+fn accepts_an_iq1_m_block_with_a_finite_assembled_scale() {
+    let bytes = [iq1_m_block(0x3c00), iq1_m_block(0xbc00)].concat();
+    PackedWeight::new(PackedWeightFormat::Iq1M, 1, 512, false, bytes)
+        .expect("a finite Iq1M scale is valid");
 }
