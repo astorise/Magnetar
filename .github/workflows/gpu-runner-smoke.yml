@@ -23,7 +23,7 @@ name: GPU Runner Smoke Test
 # combination.
 #
 # Step groups: a manual dispatch's `suite` input picks groups (dense,
-# long-context, gguf, multi-gpu, moe, gemma, kv, hybrid); its default,
+# long-context, gguf, multi-gpu, moe, gemma, kv, hybrid, external-kernel); its default,
 # "standard", leaves out the long-context campaigns (Tensor Cores on and off,
 # about a third of the run) and the TurboQuant KV checks (kv), which the daily
 # schedule still runs with every other group. TurboQuant's gains are measured
@@ -34,7 +34,8 @@ on:
       suite:
         description: >-
           Comma-separated groups to run: dense, long-context, gguf,
-          multi-gpu, moe, gemma, kv, hybrid, qwen4exp; or "standard" (all but long-context and kv) or "all".
+          multi-gpu, moe, gemma, kv, hybrid, qwen4exp, external-kernel; or "standard" (all but
+          long-context and kv) or "all".
           "latent" (the f32 latent history's context ceiling, 16.7 GB to download) is never part of
           "standard" or "all". The daily schedule always runs "all".
         required: false
@@ -69,10 +70,10 @@ jobs:
           set -eu
           suite="$(echo "$SUITE" | tr -d ' ')"
           case ",$suite," in
-            *,all,*) suite="dense,long-context,gguf,multi-gpu,moe,gemma,kv,hybrid,qwen4exp" ;;
-            *,standard,*) suite="$suite,dense,gguf,multi-gpu,moe,gemma,hybrid,qwen4exp" ;;
+            *,all,*) suite="dense,long-context,gguf,multi-gpu,moe,gemma,kv,hybrid,qwen4exp,external-kernel" ;;
+            *,standard,*) suite="$suite,dense,gguf,multi-gpu,moe,gemma,hybrid,qwen4exp,external-kernel" ;;
           esac
-          for group in dense long-context gguf multi-gpu moe gemma kv hybrid qwen4exp latent; do
+          for group in dense long-context gguf multi-gpu moe gemma kv hybrid qwen4exp external-kernel latent; do
             var="SUITE_$(echo "$group" | tr 'a-z-' 'A-Z_')"
             case ",$suite," in
               *",$group,"*) echo "$var=true" >> "$GITHUB_ENV"; echo "$group: on" ;;
@@ -81,7 +82,7 @@ jobs:
           done
           for group in $(echo "$suite" | tr ',' ' '); do
             case "$group" in
-              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|qwen4exp|latent) ;;
+              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|qwen4exp|external-kernel|latent) ;;
               *) echo "::error::unknown suite group: $group"; exit 1 ;;
             esac
           done
@@ -190,7 +191,7 @@ jobs:
         # step) and would otherwise panic here for a missing env var.
         run: cargo test --locked --manifest-path integration-tests/production-loading/Cargo.toml tests_production_loading -- --include-ignored
       - name: Download the pinned real Qwen2.5-0.5B-Instruct checkpoint
-        if: ${{ (env.SUITE_DENSE == 'true' || env.SUITE_LONG_CONTEXT == 'true') }}
+        if: ${{ (env.SUITE_DENSE == 'true' || env.SUITE_LONG_CONTEXT == 'true' || env.SUITE_EXTERNAL_KERNEL == 'true') }}
         # implement-production-qwen-model-loading task 12.4/12.5: pinned by
         # exact revision; `tests_real_checkpoint_smoke.rs` independently
         # verifies model.safetensors' real sha256 against the digest that
@@ -229,6 +230,24 @@ jobs:
           verify tokenizer.json "$TOKENIZER_JSON_SHA256"
           verify tokenizer_config.json "$TOKENIZER_CONFIG_JSON_SHA256"
           echo "MAGNETAR_QWEN_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
+      - name: A signed precompiled kernel on the real checkpoint
+        # prepare-prebuilt-cuda-kernels 4.2 and 5.3: compiles silu-mul with
+        # NVRTC, qualifies it on the Device, and serves it pinned on
+        # Qwen2.5-0.5B beside the built-in arm. The test fails unless the
+        # pinned kernel is dispatched and every arm gives the same tokens.
+        if: ${{ !cancelled() && env.SUITE_EXTERNAL_KERNEL == 'true' && env.MAGNETAR_QWEN_REAL_CHECKPOINT_DIR != '' }}
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -o pipefail
+          dir="$RUNNER_TEMP/qualification-reports/external-kernel"
+          mkdir -p "$dir"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml external_kernel_serves_a_real_checkpoint -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
+          grep -h '^\[qualification\]\|^\[cuda\]\|^\[device\]' "$dir/run.log" || true
+          grep -q 'test result: ok\. 1 passed' "$dir/run.log" || {
+            echo "::error::the external kernel Device test did not run"
+            exit 1
+          }
       - name: Test the real public checkpoint on Reference CPU and real CUDA
         if: ${{ env.SUITE_DENSE == 'true' }}
         # task 12.4: full production pipeline (real config.json/tokenizer.
