@@ -237,6 +237,9 @@ jobs:
         # checkpoint, not only tiny synthetic bundles. task 12.5: the same
         # checkpoint's greedy prefill token/text compared between
         # Reference CPU and this same real CUDA hardware.
+        env:
+          # A missing CUDA device fails this test here instead of skipping it.
+          MAGNETAR_REQUIRE_CUDA: "1"
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_public_checkpoint -- --include-ignored --test-threads=1
       - name: Real-checkpoint CUDA logits against the Reference CPU corpus
         if: ${{ env.SUITE_DENSE == 'true' }}
