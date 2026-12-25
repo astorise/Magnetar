@@ -2,13 +2,14 @@
 
 ### Requirement: B01 End to end native half precision
 
-Validated profiles SHALL preserve F16/BF16 weights, activations, intermediates and KV across ingestion, graph descriptors, preparation and execution, with explicitly declared F32 accumulation or conversion points.
+Validated profiles SHALL store dense F16 and BF16 weight matrices in two bytes per value on the Device, without loss, and SHALL keep the KV history in the precision the profile declares (F32 or BF16). Activations, intermediates and accumulations SHALL be F32, and every point where a half-precision value becomes F32 SHALL be declared: inside the Kernel that reads it, or once when an operand has no Kernel for its form.
 
 #### Scenario: B01 Qualified execution
 
 - **GIVEN** an explicitly selected profile with its required dependencies and authorized resources
 - **WHEN** a qualified half-precision checkpoint generates multiple tokens
 - **THEN** residency and copy traces demonstrate no mandatory global F32 weight expansion
+- **AND** the bytes the Provider reports for each weight, read after those tokens, agree with those traces
 
 #### Scenario: B01 Ineligible or failed execution
 
@@ -17,7 +18,7 @@ Validated profiles SHALL preserve F16/BF16 weights, activations, intermediates a
 
 ### Requirement: B02 CUDA Tensor Core matrix execution
 
-The CUDA Provider SHALL implement qualified FP16/BF16 MatMul/GEMM using supported Tensor Core paths with declared accumulation, alignment and epilogues and a verified Reference CPU fallback.
+The CUDA Provider SHALL run prefill matmuls over BF16 weights on Tensor Cores where the Device supports them, with declared F32 accumulation, alignment and epilogues, and SHALL run every other shape, precision or Device on its CUDA-core Kernels. Both SHALL be checked against the Reference CPU. A weight stored as F16 SHALL take the CUDA-core Kernels.
 
 #### Scenario: B02 Qualified execution
 

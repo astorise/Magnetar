@@ -347,6 +347,15 @@ pub trait ProviderExecutionApi: Send + Sync {
         self.write_tensor(id, tensor)
     }
 
+    /// The bytes this Provider holds right now for the values of weight
+    /// `id`, in whatever form it chose or has since changed it to; `None`
+    /// when it does not hold it or does not say. A query made outside any
+    /// step: it must not block on the Device. An expert table read from the
+    /// artifact is not covered: `None`.
+    fn stored_weight_bytes(&self, _id: &TensorResourceId) -> Option<u64> {
+        None
+    }
+
     /// Offers a Model Instance weight in its packed, block-quantized form
     /// (`execute-direct-quantized-weights`). A Provider that computes
     /// directly from `weight`'s format stores it under `id` and answers
