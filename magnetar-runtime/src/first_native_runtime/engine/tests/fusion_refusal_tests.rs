@@ -461,6 +461,19 @@ fn each_untouched_candidate_is_fused_on_the_runtime_path() {
                 [Some(pattern.fused_operator().to_owned())],
             );
         }
+        // No rewrite is refused here, so each unfused node's Kernel must carry
+        // its own Operator's name. The refusal cases below assert the same
+        // equality per node; a rename of either side fails here first.
+        for graph in [&original.prefill, &original.decode] {
+            let kernels = harness.kernels(graph, &case);
+            for (node_id, node) in &graph.nodes {
+                assert_eq!(
+                    kernels[node_id.as_str()],
+                    Some(node.operator.name().to_owned()),
+                    "{case}: {node_id}"
+                );
+            }
+        }
         let stats = harness.cache.rewrite_stats();
         // Every candidate here is legal, so no rewrite is refused: the
         // refused count is pinned at exactly zero. The one fusion per graph
@@ -637,11 +650,13 @@ fn a_refused_candidate_is_left_as_it_was_beside_a_legal_one() {
                             let expected = (!touched).then(|| node.operator.name().to_owned());
                             assert_eq!(kernels[node_id.as_str()], expected, "{case}: {node_id}");
                         }
+                        // No node touching the strided edge has a Kernel, so
+                        // the missing coverage is the reason, not a dtype
+                        // rejection (`Unsupported`).
                         assert!(
                             matches!(
                                 harness.plan(graph),
-                                Err(E2eConformanceError::KernelCoverageMissing { .. }
-                                    | E2eConformanceError::Unsupported { .. })
+                                Err(E2eConformanceError::KernelCoverageMissing { .. })
                             ),
                             "{case}: the kept graph admits no plan"
                         );
@@ -694,6 +709,14 @@ fn a_refused_candidate_is_left_as_it_was_beside_a_legal_one() {
 /// the legal candidate's rewrite because the graph is invalid, and the
 /// refusal is counted in the production `GraphRewriteStats` and read back
 /// through `rejected_rewrites`, which is not `#[cfg(test)]`.
+///
+/// Where #596 box 3's "every rewrite refused" relation (`refused == checked`)
+/// lives now: an accepted rewrite raises `checked` alone, so the relation is
+/// not an invariant of the fixture. It is pinned as exact counts instead:
+/// `refused` is exactly two here (one per graph), in
+/// `a_refused_candidate_is_left_as_it_was_beside_a_legal_one` and in
+/// `refusal_trace_trigger`, and exactly zero in
+/// `each_untouched_candidate_is_fused_on_the_runtime_path`.
 #[test]
 fn a_production_run_reports_a_refused_rewrite() {
     let harness = Harness::new();
@@ -707,10 +730,10 @@ fn a_production_run_reports_a_refused_rewrite() {
     assert!(kept.prefill == original.prefill, "prefill rewritten");
     assert!(kept.decode == original.decode, "decode rewritten");
     let stats = harness.cache.rewrite_stats();
-    // At least the legal rewrite, once in each graph, was checked and
-    // refused; a fixture that gains rewrites only raises both counts.
+    // The legal rewrite, once in each graph, was checked and refused; the
+    // refused count is exact, and `checked` keeps its floor.
     assert!(stats.checked >= 2);
-    assert_eq!(stats.refused, stats.checked);
+    assert_eq!(stats.refused, 2);
     assert_eq!(harness.cache.rejected_rewrites(), stats.refused);
 }
 
