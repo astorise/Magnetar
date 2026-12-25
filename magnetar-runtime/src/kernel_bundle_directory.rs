@@ -96,8 +96,8 @@ impl KernelArtifactSource for KernelBundleDirectory {
 
 impl Runtime {
     /// The first directory of [`crate::RuntimeConfig::kernel_sources`], an
-    /// absolute path, that holds the bundle, and its descriptor, taken from the file. Delivering it
-    /// is up to [`Runtime::deliver_kernel`].
+    /// absolute path, that holds the bundle, and its descriptor, taken from the
+    /// file. Delivering it is up to [`Runtime::deliver_kernel`].
     pub fn resolve_kernel_bundle(
         &self,
         manifest_digest: &KernelBlobDigest,
