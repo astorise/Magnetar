@@ -323,11 +323,16 @@ pub struct RollbackWindowPolicy {
 /// invocations SHALL follow policy: allow-to-complete, cancel-if-safe,
 /// fail-closed, Provider-specific." See
 /// [`KernelRegistry::revoke_kernel_with_policy`].
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum RevocationInFlightPolicy {
+    /// The request completes, without the revoked kernel.
+    #[default]
     AllowToComplete,
+    /// The request is cancelled before its next step.
     CancelIfSafe,
+    /// The request fails at its next step.
     FailClosed,
+    /// No Provider has a policy of its own, so this acts as `FailClosed`.
     ProviderSpecific,
 }
 
@@ -959,12 +964,9 @@ impl KernelRegistry {
 
     /// Implements "Define in-flight revocation policy" (proposal): "Existing
     /// invocations SHALL follow policy: allow-to-complete, cancel-if-safe,
-    /// fail-closed, Provider-specific." Recorded alongside the revocation
-    /// observation; enforcing cancellation/fail-closed behavior against a
-    /// live invocation is a Provider/execution-layer concern outside this
-    /// Registry's scope -- this Registry only stops *new* dispatches (see
-    /// `candidate_for_entry`) and records which policy governs the
-    /// in-flight ones.
+    /// fail-closed, Provider-specific." This Registry only stops *new*
+    /// dispatches (see `candidate_for_entry`) and records which policy
+    /// governs the in-flight ones; the execution layer enforces it.
     pub fn revoke_kernel_with_policy(
         &mut self,
         kernel: &KernelId,
@@ -992,6 +994,14 @@ impl KernelRegistry {
 
     pub fn is_kernel_revoked(&self, kernel: &KernelId) -> bool {
         kernel.with_stable_key(|key| self.revoked_kernels.contains(key))
+    }
+
+    /// The stable key of a kernel of `pins` that was revoked since.
+    pub fn revoked_kernel_in<'a>(&self, pins: &'a KernelPinSet) -> Option<&'a str> {
+        pins.kernels
+            .iter()
+            .find(|key| self.revoked_kernels.contains(*key))
+            .map(String::as_str)
     }
 
     pub fn set_provider_status(&mut self, status: ProviderStatusSnapshot) {
