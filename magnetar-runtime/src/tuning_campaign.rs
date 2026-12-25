@@ -1,58 +1,39 @@
 //! Bounded, off-path autotuning campaigns (`run-bounded-external-autotuning`
-//! tasks 2.1 to 2.3, C06).
+//! task 2.1, C06).
 //!
-//! A [`TuningCampaign`] walks an ordered list of candidate generations that
-//! are already qualified. For each candidate it collects A/B evidence, then a
-//! canary over tail-latency samples, and only then promotes through the
-//! existing [`TargetPromotionController`] and [`GenerationRegistry`]. The
-//! campaign is a pure state machine stepped by its caller:
+//! A campaign is a gate in front of the live kernel promotion of one operator
+//! (`Runtime::start_tuning_campaign`). It walks a list of delivered bundles:
+//! for each, qualifying A/B evidence, then a canary over tail latency. Only
+//! then is the last evidence submitted to the promotion, which alone decides
+//! and pins. The caller measures: nothing here runs a benchmark, spawns a
+//! thread, reads a clock or is called on a token step.
 //!
-//! - it runs no benchmark, spawns no thread and never reads a clock. Time is
-//!   the tick counter of the controller, advanced only by [`TuningCampaign::advance`];
-//! - it is not on the token path. Nothing here is called by dispatch, and no
-//!   production code calls it yet;
-//! - a failed or exhausted campaign leaves the last valid generation as the
-//!   active one. Promotion is the only mutation of the registry, and it is
-//!   reached only through a qualified, canary-checked decision.
-//!
-//! Guards, in the order a step checks them:
-//!
-//! - **Qualification.** A candidate must be [`KernelAutotuningCandidate::is_eligible`]
-//!   and [`GenerationLifecycle::Prepared`] in the registry, or construction fails.
-//! - **Budgets.** Four explicit budgets: candidate evaluations (one per
-//!   evidence round), compute ticks, memory bytes and wall ticks. Each is
-//!   checked with `used > budget`; a campaign over budget is
-//!   [`CampaignPhase::Exhausted`] and never promotes. Charges are recorded at
-//!   once and enforced at the next step boundary.
-//! - **Hysteresis.** A candidate needs `hysteresis_rounds` consecutive
-//!   qualifying evidence rounds (auto-promote or manual offer). A non-qualifying
-//!   round drops the candidate and resets the streak.
-//! - **Canary.** A tail-latency regression beyond the policy's guard tolerance
-//!   (2 percent, the floor of [`PromotionPolicy`]) stops the campaign. A
-//!   sample exactly at the tolerance does not.
-//! - **Cool-down.** After a promotion, canary windows observed before
-//!   `last_promotion + cooldown_ticks` are not counted.
-//! - **Promotion.** The controller decides the evidence again. An automatic
-//!   promotion applies at once. A 5 to 10 percent offer applies only when the
-//!   configuration approves manual promotion. The registry is prechecked for
-//!   the same incumbent and a prepared candidate before the controller is
-//!   changed, so the two stay in step.
+//! - **Budgets.** Candidate evaluations (one per evidence round), compute
+//!   ticks, memory bytes and wall ticks, each exceeded when `used > budget`.
+//!   Charges are enforced at the next step. Wall ticks are the ticks of the
+//!   operator's promotions since the start.
+//! - **Hysteresis.** `hysteresis_rounds` consecutive qualifying rounds
+//!   (automatic or manual offer). A round that does not qualify drops the
+//!   candidate.
+//! - **Canary.** A tail latency beyond the policy's guard tolerance stops the
+//!   campaign. A sample exactly at the tolerance does not.
+//! - **Cool-down.** After a promotion by the campaign, canary windows before
+//!   `promotion + cooldown_ticks` are not counted.
+//! - **Outside changes.** The campaign stops if what serves changes and it did
+//!   not do it, or if the candidate whose turn it is was revoked or released.
+//!   It does not skip such a candidate: the list the caller gave no longer
+//!   stands, and a new start says which one is gone.
 
-use crate::kernel::KernelId;
+use crate::KernelPromotionError;
 use crate::kernel_artifact::PreparedKernelGeneration;
-use crate::kernel_autotuning::KernelAutotuningCandidate;
-use crate::kernel_generation_leases::{
-    GenerationLeaseError, GenerationLifecycle, GenerationRef, GenerationRegistry,
-};
+use crate::kernel_artifact_source::{KernelBundleIdentity, signed_digest_string};
 use crate::tuning_promotion::{
-    AbEvidence, PromotionDecision, PromotionPolicy, RejectReason, TargetPromotionController,
-    TuningPromotionError, decide_promotion,
+    AbEvidence, HardwareTarget, PromotionDecision, PromotionPolicy, PromotionRecord, RejectReason,
+    decide_promotion,
 };
 use std::fmt;
 
-/// The explicit budgets of one campaign. Every value must be at least 1: a
-/// campaign that may spend nothing is refused at construction rather than
-/// silently exhausted on its first step.
+/// The explicit budgets of one campaign. Every value must be at least 1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CampaignBudget {
     max_candidate_evaluations: u32,
@@ -69,25 +50,18 @@ impl CampaignBudget {
         max_memory_bytes: u64,
         max_wall_ticks: u64,
     ) -> Result<Self, TuningCampaignError> {
-        if max_candidate_evaluations == 0 {
-            return Err(TuningCampaignError::InvalidBudget {
-                field: "candidate evaluations",
-            });
-        }
-        if max_compute_ticks == 0 {
-            return Err(TuningCampaignError::InvalidBudget {
-                field: "compute ticks",
-            });
-        }
-        if max_memory_bytes == 0 {
-            return Err(TuningCampaignError::InvalidBudget {
-                field: "memory bytes",
-            });
-        }
-        if max_wall_ticks == 0 {
-            return Err(TuningCampaignError::InvalidBudget {
-                field: "wall ticks",
-            });
+        for (field, value) in [
+            (
+                "candidate evaluations",
+                u64::from(max_candidate_evaluations),
+            ),
+            ("compute ticks", max_compute_ticks),
+            ("memory bytes", max_memory_bytes),
+            ("wall ticks", max_wall_ticks),
+        ] {
+            if value == 0 {
+                return Err(TuningCampaignError::InvalidBudget { field });
+            }
         }
         Ok(Self {
             max_candidate_evaluations,
@@ -97,7 +71,8 @@ impl CampaignBudget {
         })
     }
 
-    /// The most evidence rounds the campaign may submit.
+    /// The most evidence rounds the campaign may submit, and so the most
+    /// candidates it may list.
     pub fn max_candidate_evaluations(&self) -> u32 {
         self.max_candidate_evaluations
     }
@@ -175,32 +150,6 @@ impl CampaignConfig {
     }
 }
 
-/// One candidate of a campaign: a prepared generation and its qualification.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CampaignCandidate {
-    generation: PreparedKernelGeneration,
-    assessment: KernelAutotuningCandidate,
-}
-
-impl CampaignCandidate {
-    /// Pairs a generation with its assessment. Qualification is checked when a
-    /// campaign is built, not here.
-    pub fn new(
-        generation: PreparedKernelGeneration,
-        assessment: KernelAutotuningCandidate,
-    ) -> Self {
-        Self {
-            generation,
-            assessment,
-        }
-    }
-
-    /// The generation this candidate would promote.
-    pub fn generation(&self) -> PreparedKernelGeneration {
-        self.generation
-    }
-}
-
 /// One tail-latency sample of a canary window: the candidate's p95 and the
 /// incumbent's p95 measured in the same window, in microseconds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -218,7 +167,7 @@ pub enum BudgetDimension {
     WallTicks,
 }
 
-/// Why a campaign stopped without promoting.
+/// Why a campaign stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StopReason {
     /// The canary's tail latency regressed beyond the tolerance.
@@ -226,33 +175,44 @@ pub enum StopReason {
         candidate_p95_us: u64,
         incumbent_p95_us: u64,
     },
-    /// The controller refused a candidate that the campaign had found
-    /// qualifying. This is a fail-closed backstop: the two checks are the same
-    /// decision, so it is reached only when the active generation changed.
+    /// The promotion refused a candidate that the campaign had found
+    /// qualifying: a fail-closed backstop.
     ControllerRefused { reason: RejectReason },
+    /// A swap, a revocation, a rollback or a promotion on other evidence
+    /// changed what serves.
+    ServingChanged,
+    /// The candidate at `index` was revoked.
+    CandidateRevoked { index: usize },
+    /// The candidate at `index` was released: it must be delivered again.
+    CandidateReleased { index: usize },
 }
 
-/// The phase of a campaign. Only `Evaluating` and `Canary` are running. The
-/// others are terminal, and the active generation is whatever it was when the
-/// campaign reached them.
+/// The phase of a campaign. Only `Evaluating` and `Canary` are running; the
+/// others are terminal. `index` is into the candidates of the report.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CampaignPhase {
-    /// Collecting evidence for the candidate at `index`; `qualifying` is the
-    /// current consecutive streak.
-    Evaluating { index: usize, qualifying: u32 },
-    /// The candidate at `index` met the hysteresis; `passed_windows` canary
-    /// windows have passed so far.
-    Canary { index: usize, passed_windows: u32 },
+    /// Collecting evidence; `qualifying` is the current consecutive streak.
+    Evaluating {
+        index: usize,
+        qualifying: u32,
+    },
+    /// The candidate met the hysteresis; `passed_windows` canary windows have
+    /// passed so far.
+    Canary {
+        index: usize,
+        passed_windows: u32,
+    },
     /// Every candidate was considered.
     Completed,
-    /// A candidate qualified only as a manual offer and no operator approved it.
+    /// The candidate qualified only as a manual offer and no operator approved it.
     AwaitingOperator {
-        generation: PreparedKernelGeneration,
+        index: usize,
     },
-    /// Stopped by a canary regression or a controller refusal.
     Stopped(StopReason),
     /// A budget was exceeded.
     Exhausted(BudgetDimension),
+    /// The caller ended it.
+    Ended,
 }
 
 impl CampaignPhase {
@@ -264,10 +224,11 @@ impl CampaignPhase {
             Self::AwaitingOperator { .. } => "awaiting operator",
             Self::Stopped(_) => "stopped",
             Self::Exhausted(_) => "exhausted",
+            Self::Ended => "ended",
         }
     }
 
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         matches!(self, Self::Evaluating { .. } | Self::Canary { .. })
     }
 }
@@ -282,23 +243,52 @@ pub struct CampaignUsage {
     pub wall_ticks: u64,
 }
 
-/// A failure of a campaign's constructor or step. A budget that is exceeded
-/// is a phase, not an error.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// The campaign of one operator, running or over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TuningCampaignReport {
+    pub phase: CampaignPhase,
+    pub usage: CampaignUsage,
+    pub budget: CampaignBudget,
+    pub candidates: Vec<KernelBundleIdentity>,
+}
+
+/// A refused start or step. A budget that is exceeded is a phase, not an error.
+#[derive(Clone, Debug, PartialEq)]
 pub enum TuningCampaignError {
+    /// What the operator's promotion refused: not started, held, or a
+    /// candidate it could not pin.
+    Promotion(KernelPromotionError),
+    NoCampaign,
+    AlreadyRunning,
     EmptyCandidateList,
     TooManyCandidates {
         count: usize,
         max: u32,
     },
     DuplicateCandidate {
-        generation: PreparedKernelGeneration,
+        bundle: Box<KernelBundleIdentity>,
     },
-    UnqualifiedCandidate {
-        generation: PreparedKernelGeneration,
+    /// The bundle was never delivered for the operator.
+    UndeliveredCandidate {
+        bundle: Box<KernelBundleIdentity>,
     },
-    UnpreparedCandidate {
-        generation: PreparedKernelGeneration,
+    RevokedCandidate {
+        bundle: Box<KernelBundleIdentity>,
+    },
+    ReleasedCandidate {
+        bundle: Box<KernelBundleIdentity>,
+    },
+    /// The candidate was prepared by another Provider than the target's.
+    OtherProviderCandidate {
+        bundle: Box<KernelBundleIdentity>,
+        provider: String,
+    },
+    /// The candidate was rolled back: only new evidence can promote it.
+    BarredCandidate {
+        bundle: Box<KernelBundleIdentity>,
+    },
+    ServingCandidate {
+        bundle: Box<KernelBundleIdentity>,
     },
     InvalidBudget {
         field: &'static str,
@@ -306,17 +296,12 @@ pub enum TuningCampaignError {
     InvalidConfig {
         reason: &'static str,
     },
-    /// The registry and the controller disagree about the active generation,
-    /// or a candidate is not prepared.
-    RegistryMismatch {
-        reason: &'static str,
-    },
     /// The evidence is for a different candidate than the one under evaluation.
     CandidateMismatch {
         expected: PreparedKernelGeneration,
         found: PreparedKernelGeneration,
     },
-    /// The evidence was measured against a generation other than the active one.
+    /// The evidence was measured against a generation that does not serve.
     IncumbentMismatch {
         active: PreparedKernelGeneration,
         measured_against: PreparedKernelGeneration,
@@ -326,38 +311,51 @@ pub enum TuningCampaignError {
         phase: &'static str,
         step: &'static str,
     },
-    /// The campaign is terminal and takes no more steps.
+    /// The campaign is over and takes no more steps.
     Finished {
         phase: &'static str,
     },
     ArithmeticOverflow,
-    Promotion(TuningPromotionError),
-    Registry(GenerationLeaseError),
 }
 
 impl fmt::Display for TuningCampaignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let named = |bundle: &KernelBundleIdentity| signed_digest_string(bundle.manifest_digest());
         match self {
-            Self::EmptyCandidateList => write!(f, "a campaign needs at least one candidate"),
+            Self::Promotion(error) => write!(f, "{error}"),
+            Self::NoCampaign => f.write_str("the operator has no tuning campaign"),
+            Self::AlreadyRunning => f.write_str("a tuning campaign is running for the operator"),
+            Self::EmptyCandidateList => f.write_str("a campaign needs at least one candidate"),
             Self::TooManyCandidates { count, max } => {
                 write!(f, "{count} candidates exceed the budget of {max}")
             }
-            Self::DuplicateCandidate { generation } => {
-                write!(f, "candidate {} is listed twice", generation.value())
+            Self::DuplicateCandidate { bundle } => {
+                write!(f, "candidate {} is listed twice", named(bundle))
             }
-            Self::UnqualifiedCandidate { generation } => {
-                write!(f, "candidate {} is not qualified", generation.value())
+            Self::UndeliveredCandidate { bundle } => write!(
+                f,
+                "candidate {} was not delivered for the operator",
+                named(bundle)
+            ),
+            Self::RevokedCandidate { bundle } => {
+                write!(f, "candidate {} is revoked", named(bundle))
             }
-            Self::UnpreparedCandidate { generation } => {
-                write!(
-                    f,
-                    "candidate {} is not prepared in the registry",
-                    generation.value()
-                )
+            Self::ReleasedCandidate { bundle } => {
+                write!(f, "candidate {} is released", named(bundle))
+            }
+            Self::OtherProviderCandidate { bundle, provider } => write!(
+                f,
+                "candidate {} was delivered to Provider '{provider}'",
+                named(bundle)
+            ),
+            Self::BarredCandidate { bundle } => {
+                write!(f, "candidate {} is barred", named(bundle))
+            }
+            Self::ServingCandidate { bundle } => {
+                write!(f, "candidate {} already serves", named(bundle))
             }
             Self::InvalidBudget { field } => write!(f, "budget for {field} must be at least 1"),
             Self::InvalidConfig { reason } => write!(f, "invalid campaign config: {reason}"),
-            Self::RegistryMismatch { reason } => write!(f, "registry mismatch: {reason}"),
             Self::CandidateMismatch { expected, found } => write!(
                 f,
                 "evidence for candidate {} but candidate {} is under evaluation",
@@ -369,7 +367,7 @@ impl fmt::Display for TuningCampaignError {
                 measured_against,
             } => write!(
                 f,
-                "evidence measured against {} but generation {} is active",
+                "evidence measured against {} but generation {} serves",
                 measured_against.value(),
                 active.value()
             ),
@@ -379,24 +377,16 @@ impl fmt::Display for TuningCampaignError {
             Self::Finished { phase } => {
                 write!(f, "the campaign is {phase} and takes no more steps")
             }
-            Self::ArithmeticOverflow => write!(f, "campaign arithmetic overflowed"),
-            Self::Promotion(error) => write!(f, "promotion controller: {error}"),
-            Self::Registry(error) => write!(f, "generation registry: {error:?}"),
+            Self::ArithmeticOverflow => f.write_str("campaign arithmetic overflowed"),
         }
     }
 }
 
 impl std::error::Error for TuningCampaignError {}
 
-impl From<TuningPromotionError> for TuningCampaignError {
-    fn from(error: TuningPromotionError) -> Self {
+impl From<KernelPromotionError> for TuningCampaignError {
+    fn from(error: KernelPromotionError) -> Self {
         Self::Promotion(error)
-    }
-}
-
-impl From<GenerationLeaseError> for TuningCampaignError {
-    fn from(error: GenerationLeaseError) -> Self {
-        Self::Registry(error)
     }
 }
 
@@ -413,231 +403,213 @@ fn tail_regressed(sample: CanarySample, tolerance_permille: u32) -> bool {
     }
 }
 
-/// A bounded autotuning campaign over already-qualified candidates.
-///
-/// Holds the controller that decides promotions, so the controller's active
-/// generation is the campaign's incumbent. The registry is passed to each step
-/// that can promote, which keeps the leases in one place.
-#[derive(Debug)]
-pub struct TuningCampaign {
-    kernel: KernelId,
-    controller: TargetPromotionController,
-    policy: PromotionPolicy,
+/// The state of one campaign. It decides nothing about what serves: the
+/// promotion it gates does.
+#[derive(Clone, Debug)]
+pub(crate) struct TuningCampaign {
+    candidates: Vec<(KernelBundleIdentity, PreparedKernelGeneration)>,
     budget: CampaignBudget,
     config: CampaignConfig,
-    candidates: Vec<CampaignCandidate>,
     phase: CampaignPhase,
     usage: CampaignUsage,
     start_tick: u64,
+    /// What served when the campaign started, or what it promoted since.
+    incumbent: PreparedKernelGeneration,
     last_promotion_tick: Option<u64>,
     last_evidence: Option<AbEvidence>,
 }
 
 impl TuningCampaign {
-    /// Builds a campaign on `kernel`. Every candidate must be qualified, must be
-    /// prepared in `registry`, and must be unique. The registry's active
-    /// generation must be the controller's active generation.
-    pub fn new(
-        registry: &GenerationRegistry,
-        kernel: KernelId,
-        controller: TargetPromotionController,
-        candidates: Vec<CampaignCandidate>,
+    /// `candidates` are not empty, within the budget and distinct.
+    pub(crate) fn new(
+        candidates: Vec<(KernelBundleIdentity, PreparedKernelGeneration)>,
         budget: CampaignBudget,
         config: CampaignConfig,
-    ) -> Result<Self, TuningCampaignError> {
-        if candidates.is_empty() {
-            return Err(TuningCampaignError::EmptyCandidateList);
-        }
-        if candidates.len() > budget.max_candidate_evaluations() as usize {
-            return Err(TuningCampaignError::TooManyCandidates {
-                count: candidates.len(),
-                max: budget.max_candidate_evaluations(),
-            });
-        }
-        for (position, candidate) in candidates.iter().enumerate() {
-            if !candidate.assessment.is_eligible() {
-                return Err(TuningCampaignError::UnqualifiedCandidate {
-                    generation: candidate.generation,
-                });
-            }
-            if candidates[..position]
-                .iter()
-                .any(|earlier| earlier.generation == candidate.generation)
-            {
-                return Err(TuningCampaignError::DuplicateCandidate {
-                    generation: candidate.generation,
-                });
-            }
-            let reference = GenerationRef::new(kernel.clone(), candidate.generation);
-            if registry.phase(&reference) != Some(GenerationLifecycle::Prepared) {
-                return Err(TuningCampaignError::UnpreparedCandidate {
-                    generation: candidate.generation,
-                });
-            }
-        }
-        if registry.active(&kernel) != Some(GenerationRef::new(kernel.clone(), controller.active()))
-        {
-            return Err(TuningCampaignError::RegistryMismatch {
-                reason: "the registry and the controller disagree about the active generation",
-            });
-        }
-        let start_tick = controller.now_tick();
-        Ok(Self {
-            kernel,
-            policy: *controller.policy(),
-            controller,
+        now: u64,
+        incumbent: PreparedKernelGeneration,
+    ) -> Self {
+        Self {
+            candidates,
             budget,
             config,
-            candidates,
             phase: CampaignPhase::Evaluating {
                 index: 0,
                 qualifying: 0,
             },
             usage: CampaignUsage::default(),
-            start_tick,
+            start_tick: now,
+            incumbent,
             last_promotion_tick: None,
             last_evidence: None,
-        })
+        }
     }
 
-    /// The current phase.
-    pub fn phase(&self) -> CampaignPhase {
+    pub(crate) fn phase(&self) -> CampaignPhase {
         self.phase
     }
 
-    /// What the campaign has spent so far.
-    pub fn usage(&self) -> CampaignUsage {
-        self.usage
+    pub(crate) fn config(&self) -> CampaignConfig {
+        self.config
     }
 
-    /// The controller, with the active generation and every decision.
-    pub fn controller(&self) -> &TargetPromotionController {
-        &self.controller
+    pub(crate) fn incumbent(&self) -> PreparedKernelGeneration {
+        self.incumbent
     }
 
-    /// The budgets this campaign runs under.
-    pub fn budget(&self) -> CampaignBudget {
-        self.budget
+    pub(crate) fn report(&self) -> TuningCampaignReport {
+        TuningCampaignReport {
+            phase: self.phase,
+            usage: self.usage,
+            budget: self.budget,
+            candidates: self
+                .candidates
+                .iter()
+                .map(|(bundle, _)| bundle.clone())
+                .collect(),
+        }
     }
 
-    /// The tick at which the next canary window may count, if a promotion has
-    /// happened and the cool-down has not ended.
-    pub fn cooldown_gate_tick(&self) -> Result<Option<u64>, TuningCampaignError> {
+    /// The candidate whose turn it is, while the campaign runs.
+    pub(crate) fn current(&self) -> Option<(usize, &KernelBundleIdentity)> {
+        match self.phase {
+            CampaignPhase::Evaluating { index, .. } | CampaignPhase::Canary { index, .. } => {
+                Some((index, &self.candidates[index].0))
+            }
+            _ => None,
+        }
+    }
+
+    /// The tick from which a canary window counts again.
+    pub(crate) fn cooldown_gate_tick(&self) -> Option<u64> {
         self.last_promotion_tick
-            .map(|tick| {
-                tick.checked_add(self.config.cooldown_ticks())
-                    .ok_or(TuningCampaignError::ArithmeticOverflow)
-            })
-            .transpose()
+            .map(|tick| tick.saturating_add(self.config.cooldown_ticks))
     }
 
-    /// Advances the injected tick counter by `ticks`. The wall budget is
-    /// enforced here, and the advance is also applied to the controller.
-    pub fn advance(&mut self, ticks: u64) -> Result<CampaignPhase, TuningCampaignError> {
-        self.controller.advance(ticks)?;
-        self.refresh_budget()?;
-        Ok(self.phase)
+    /// A terminal campaign stays as it is.
+    pub(crate) fn stop(&mut self, reason: StopReason) {
+        self.finish(CampaignPhase::Stopped(reason));
     }
 
-    /// Records the compute and memory a step spent. The budget is enforced at
-    /// the next step boundary, so a charge never promotes or stops by itself.
-    pub fn charge(
+    fn finish(&mut self, phase: CampaignPhase) {
+        if self.phase.is_running() {
+            self.phase = phase;
+            self.last_evidence = None;
+        }
+    }
+
+    pub(crate) fn end(&mut self) -> Result<(), TuningCampaignError> {
+        self.ensure_running()?;
+        self.finish(CampaignPhase::Ended);
+        Ok(())
+    }
+
+    /// Exhausts a running campaign whose budget is over, checked in the order
+    /// candidate evaluations, compute, memory, wall.
+    pub(crate) fn refresh_budget(&mut self, now: u64) {
+        if !self.phase.is_running() {
+            return;
+        }
+        self.usage.wall_ticks = now.saturating_sub(self.start_tick);
+        let (usage, budget) = (self.usage, self.budget);
+        let exhausted = if usage.candidate_evaluations > budget.max_candidate_evaluations {
+            BudgetDimension::CandidateEvaluations
+        } else if usage.compute_ticks > budget.max_compute_ticks {
+            BudgetDimension::ComputeTicks
+        } else if usage.memory_bytes > budget.max_memory_bytes {
+            BudgetDimension::MemoryBytes
+        } else if usage.wall_ticks > budget.max_wall_ticks {
+            BudgetDimension::WallTicks
+        } else {
+            return;
+        };
+        self.finish(CampaignPhase::Exhausted(exhausted));
+    }
+
+    /// Records what a step spent. A charge alone never stops the campaign.
+    pub(crate) fn charge(
         &mut self,
         compute_ticks: u64,
         memory_bytes: u64,
     ) -> Result<(), TuningCampaignError> {
-        self.usage.compute_ticks = self
-            .usage
-            .compute_ticks
-            .checked_add(compute_ticks)
-            .ok_or(TuningCampaignError::ArithmeticOverflow)?;
-        self.usage.memory_bytes = self
-            .usage
-            .memory_bytes
-            .checked_add(memory_bytes)
-            .ok_or(TuningCampaignError::ArithmeticOverflow)?;
+        self.ensure_running()?;
+        let add = |used: u64, more| {
+            used.checked_add(more)
+                .ok_or(TuningCampaignError::ArithmeticOverflow)
+        };
+        let compute_ticks = add(self.usage.compute_ticks, compute_ticks)?;
+        self.usage.memory_bytes = add(self.usage.memory_bytes, memory_bytes)?;
+        self.usage.compute_ticks = compute_ticks;
         Ok(())
     }
 
-    /// Submits one evidence round for the candidate under evaluation.
-    pub fn submit_evidence(
+    /// One evidence round for the candidate under evaluation.
+    pub(crate) fn submit_evidence(
         &mut self,
+        now: u64,
         evidence: AbEvidence,
+        target: &HardwareTarget,
+        policy: &PromotionPolicy,
     ) -> Result<CampaignPhase, TuningCampaignError> {
         self.ensure_running()?;
-        self.refresh_budget()?;
+        self.refresh_budget(now);
         if !self.phase.is_running() {
             return Ok(self.phase);
         }
         let CampaignPhase::Evaluating { index, qualifying } = self.phase else {
             return Err(self.invalid_phase("submit_evidence"));
         };
-        let expected = self.candidates[index].generation;
+        let expected = self.candidates[index].1;
         if evidence.candidate != expected {
             return Err(TuningCampaignError::CandidateMismatch {
                 expected,
                 found: evidence.candidate,
             });
         }
-        let active = self.controller.active();
-        if evidence.incumbent != active {
+        if evidence.incumbent != self.incumbent {
             return Err(TuningCampaignError::IncumbentMismatch {
-                active,
+                active: self.incumbent,
                 measured_against: evidence.incumbent,
             });
         }
-        self.usage.candidate_evaluations = self
-            .usage
-            .candidate_evaluations
-            .checked_add(1)
-            .ok_or(TuningCampaignError::ArithmeticOverflow)?;
-        self.refresh_budget()?;
+        self.usage.candidate_evaluations = self.usage.candidate_evaluations.saturating_add(1);
+        self.refresh_budget(now);
         if !self.phase.is_running() {
             return Ok(self.phase);
         }
 
-        let decision = decide_promotion(&evidence, self.controller.target(), &self.policy).decision;
-        match decision {
+        match decide_promotion(&evidence, target, policy).decision {
             PromotionDecision::AutoPromote | PromotionDecision::OfferManual => {
-                let streak = qualifying
-                    .checked_add(1)
-                    .ok_or(TuningCampaignError::ArithmeticOverflow)?;
+                let qualifying = qualifying.saturating_add(1);
                 self.last_evidence = Some(evidence);
-                self.phase = if streak >= self.config.hysteresis_rounds() {
+                self.phase = if qualifying >= self.config.hysteresis_rounds {
                     CampaignPhase::Canary {
                         index,
                         passed_windows: 0,
                     }
                 } else {
-                    CampaignPhase::Evaluating {
-                        index,
-                        qualifying: streak,
-                    }
+                    CampaignPhase::Evaluating { index, qualifying }
                 };
             }
             PromotionDecision::Reject(_) => {
-                // A non-qualifying round drops the candidate and resets the
-                // streak, so the next candidate starts from zero.
                 self.last_evidence = None;
-                self.phase = self.next_candidate(index)?;
+                self.phase = self.after(index);
             }
         }
         Ok(self.phase)
     }
 
-    /// Submits one canary window of tail-latency samples for the candidate
-    /// under canary. A regression stops the campaign. When the required windows
-    /// have passed, the candidate is promoted through the controller and the
-    /// registry.
-    pub fn observe_canary(
+    /// One canary window. Returns the evidence to submit to the promotion once
+    /// every window has passed; [`Self::decided`] then takes its answer.
+    pub(crate) fn observe_canary(
         &mut self,
-        registry: &GenerationRegistry,
+        now: u64,
         sample: CanarySample,
-    ) -> Result<CampaignPhase, TuningCampaignError> {
+        tolerance_permille: u32,
+    ) -> Result<Option<AbEvidence>, TuningCampaignError> {
         self.ensure_running()?;
-        self.refresh_budget()?;
+        self.refresh_budget(now);
         if !self.phase.is_running() {
-            return Ok(self.phase);
+            return Ok(None);
         }
         let CampaignPhase::Canary {
             index,
@@ -646,132 +618,60 @@ impl TuningCampaign {
         else {
             return Err(self.invalid_phase("observe_canary"));
         };
-        if tail_regressed(sample, self.policy.guard_tolerance_permille()) {
-            self.phase = CampaignPhase::Stopped(StopReason::CanaryTailRegression {
+        if tail_regressed(sample, tolerance_permille) {
+            self.stop(StopReason::CanaryTailRegression {
                 candidate_p95_us: sample.candidate_p95_us,
                 incumbent_p95_us: sample.incumbent_p95_us,
             });
-            return Ok(self.phase);
+            return Ok(None);
         }
-        if let Some(gate) = self.cooldown_gate_tick()?
-            && self.controller.now_tick() < gate
-        {
-            // Inside the cool-down the window is not counted.
-            return Ok(self.phase);
+        if self.cooldown_gate_tick().is_some_and(|gate| now < gate) {
+            return Ok(None);
         }
-        let passed_windows = passed_windows
-            .checked_add(1)
-            .ok_or(TuningCampaignError::ArithmeticOverflow)?;
-        if passed_windows < self.config.canary_windows() {
+        let passed_windows = passed_windows.saturating_add(1);
+        if passed_windows < self.config.canary_windows {
             self.phase = CampaignPhase::Canary {
                 index,
                 passed_windows,
             };
-            return Ok(self.phase);
+            return Ok(None);
         }
-        self.promote(registry, index)
+        Ok(self.last_evidence.clone())
     }
 
-    fn promote(
+    /// What the promotion answered to the evidence of a passed canary, and what
+    /// serves since.
+    pub(crate) fn decided(
         &mut self,
-        registry: &GenerationRegistry,
-        index: usize,
-    ) -> Result<CampaignPhase, TuningCampaignError> {
-        let candidate = self.candidates[index].generation;
-        let evidence = self
-            .last_evidence
-            .clone()
-            .ok_or(TuningCampaignError::InvalidPhase {
-                phase: "canary",
-                step: "promotion",
-            })?;
-        let reference = GenerationRef::new(self.kernel.clone(), candidate);
-        if registry.phase(&reference) != Some(GenerationLifecycle::Prepared) {
-            return Err(TuningCampaignError::RegistryMismatch {
-                reason: "the candidate is no longer prepared",
-            });
-        }
-        let active = self.controller.active();
-
-        // The controller decision is staged on a copy. A promotion commits it
-        // only after the registry accepted the same promotion, so a registry
-        // refusal (a revoked or retired candidate, a counter overflow) leaves
-        // the controller and the registry agreeing about the active generation.
-        let mut staged = self.controller.clone();
-        let decision = staged.submit(evidence, self.config.operator_approves_manual());
-        if staged.active() == candidate {
-            // The registry applies the promotion only while `active` is still
-            // its active generation, so evidence measured against `active`
-            // cannot replace a generation promoted by another holder.
-            registry.promote_over(&reference, Some(active))?;
-            self.controller = staged;
-            self.last_promotion_tick = Some(self.controller.now_tick());
-            self.last_evidence = None;
-            self.phase = self.next_candidate(index)?;
-            return Ok(self.phase);
-        }
-        self.controller = staged;
-        self.phase = match decision {
-            PromotionDecision::OfferManual => CampaignPhase::AwaitingOperator {
-                generation: candidate,
-            },
-            PromotionDecision::Reject(reason) => {
-                CampaignPhase::Stopped(StopReason::ControllerRefused { reason })
-            }
-            PromotionDecision::AutoPromote => {
-                return Err(TuningCampaignError::RegistryMismatch {
-                    reason: "the controller accepted a promotion it did not apply",
-                });
-            }
+        now: u64,
+        record: &PromotionRecord,
+        serving: PreparedKernelGeneration,
+    ) {
+        let CampaignPhase::Canary { index, .. } = self.phase else {
+            return;
         };
-        Ok(self.phase)
+        if record.promoted {
+            self.incumbent = serving;
+            self.last_promotion_tick = Some(now);
+            self.last_evidence = None;
+            self.phase = self.after(index);
+        } else if let PromotionDecision::Reject(reason) = record.decision {
+            self.stop(StopReason::ControllerRefused { reason });
+        } else {
+            self.finish(CampaignPhase::AwaitingOperator { index });
+        }
     }
 
-    /// The phase after candidate `index` is done: the next candidate, or
-    /// completion when none is left.
-    fn next_candidate(&self, index: usize) -> Result<CampaignPhase, TuningCampaignError> {
-        let next = index
-            .checked_add(1)
-            .ok_or(TuningCampaignError::ArithmeticOverflow)?;
-        Ok(if next < self.candidates.len() {
+    /// The phase once candidate `index` is done.
+    fn after(&self, index: usize) -> CampaignPhase {
+        if index + 1 < self.candidates.len() {
             CampaignPhase::Evaluating {
-                index: next,
+                index: index + 1,
                 qualifying: 0,
             }
         } else {
             CampaignPhase::Completed
-        })
-    }
-
-    /// Moves a running campaign to `Exhausted` when a budget is over. Checked in
-    /// the order candidate evaluations, compute, memory, wall.
-    fn refresh_budget(&mut self) -> Result<(), TuningCampaignError> {
-        if !self.phase.is_running() {
-            return Ok(());
         }
-        let wall = self
-            .controller
-            .now_tick()
-            .checked_sub(self.start_tick)
-            .ok_or(TuningCampaignError::ArithmeticOverflow)?;
-        self.usage.wall_ticks = wall;
-        let exhausted =
-            if self.usage.candidate_evaluations > self.budget.max_candidate_evaluations() {
-                Some(BudgetDimension::CandidateEvaluations)
-            } else if self.usage.compute_ticks > self.budget.max_compute_ticks() {
-                Some(BudgetDimension::ComputeTicks)
-            } else if self.usage.memory_bytes > self.budget.max_memory_bytes() {
-                Some(BudgetDimension::MemoryBytes)
-            } else if wall > self.budget.max_wall_ticks() {
-                Some(BudgetDimension::WallTicks)
-            } else {
-                None
-            };
-        if let Some(dimension) = exhausted {
-            self.last_evidence = None;
-            self.phase = CampaignPhase::Exhausted(dimension);
-        }
-        Ok(())
     }
 
     fn ensure_running(&self) -> Result<(), TuningCampaignError> {

@@ -92,6 +92,8 @@ mod kernel_promotion_tests;
 ))]
 mod kernel_release_tests;
 #[cfg(test)]
+mod kernel_tuning_tests;
+#[cfg(test)]
 mod kv_store_allocation_tests;
 #[cfg(test)]
 mod prefill_admission_tests;

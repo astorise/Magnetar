@@ -1,6 +1,7 @@
 //! Delivery tests. The Provider is scripted: it prepares nothing real and
 //! says what each test tells it to, so these tests decide nothing about CUDA.
 
+use crate::tuning_campaign::{CampaignBudget, CampaignConfig, TuningCampaignError};
 use std::sync::{
     Arc, Mutex,
     mpsc::{Receiver, Sender},
@@ -1133,6 +1134,17 @@ fn a_bundle_of_another_provider_is_not_promoted_on_the_target() {
     assert!(!runtime.kernel_registry().is_pinned(&kernel.kernel));
     let report = runtime.kernel_promotion_report(operator).expect("started");
     assert!(report.bundle.is_none() && report.decisions.is_empty());
+    let budget = CampaignBudget::new(1, 1, 1, 1).expect("budget");
+    let config = CampaignConfig::new(1, 0, 1, false).expect("config");
+    let bundle = kernel.record.identity().clone();
+    assert_eq!(
+        runtime.start_tuning_campaign(operator, vec![bundle.clone()], budget, config),
+        Err(TuningCampaignError::OtherProviderCandidate {
+            bundle: Box::new(bundle),
+            provider: REFERENCE_CPU_PROVIDER_NAME.into()
+        })
+    );
+    assert_eq!(runtime.tuning_campaign_report(operator), None);
 }
 
 #[test]

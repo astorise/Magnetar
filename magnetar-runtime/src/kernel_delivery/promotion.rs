@@ -16,6 +16,7 @@
 use std::{error::Error, fmt};
 
 use super::*;
+use crate::tuning_campaign::{StopReason, TuningCampaign};
 use crate::tuning_policy::{
     DisabledOptimizationError, Optimization, select_path_under, validate_disabled_optimizations,
 };
@@ -36,16 +37,25 @@ pub(super) struct OperatorPromotion {
     release: Option<(u64, KernelBundleIdentity)>,
     /// In order; only the last can be open.
     holds: Vec<KernelPromotionHold>,
+    /// The last tuning campaign, running or over.
+    pub(super) campaign: Option<TuningCampaign>,
 }
 
 impl OperatorPromotion {
+    /// Stops the campaign: what serves was changed by something else.
+    pub(super) fn serving_changed(&mut self) {
+        if let Some(campaign) = &mut self.campaign {
+            campaign.stop(StopReason::ServingChanged);
+        }
+    }
+
     /// The reason of the hold in force.
     fn held(&self) -> Option<&str> {
         let last = self.holds.last().filter(|hold| hold.resumed.is_none())?;
         Some(&last.reason)
     }
 
-    fn refuse_if_held(&self) -> Result<(), KernelPromotionError> {
+    pub(super) fn refuse_if_held(&self) -> Result<(), KernelPromotionError> {
         match self.held() {
             Some(reason) => Err(KernelPromotionError::Held {
                 reason: reason.to_owned(),
@@ -289,6 +299,7 @@ impl Runtime {
             windows,
             release: None,
             holds: Vec::new(),
+            campaign: None,
         };
         if let Some(reason) = self.policy_hold() {
             promotion.hold(reason);
@@ -355,7 +366,7 @@ impl Runtime {
     }
 
     /// Runs `run` on the operator's promotion, brought up to what serves now.
-    fn with_promotion<T>(
+    pub(super) fn with_promotion<T>(
         &mut self,
         operator: &OperatorId,
         run: impl FnOnce(&mut Self, &mut OperatorPromotion) -> Result<T, KernelPromotionError>,
@@ -367,6 +378,7 @@ impl Runtime {
             .remove(operator)
             .ok_or(KernelPromotionError::NotStarted)?;
         promotion.continue_from(in_force);
+        self.check_campaign(operator, &mut promotion);
         let result = run(self, &mut promotion);
         self.kernel_delivery
             .promotions
@@ -387,40 +399,67 @@ impl Runtime {
     ) -> Result<PromotionRecord, KernelPromotionError> {
         self.with_promotion(operator, |runtime, promotion| {
             promotion.refuse_if_held()?;
-            let mut controller = promotion.controller.clone();
-            let previous = controller.active();
-            let candidate = evidence.candidate;
-            let decision = controller.submit(evidence.clone(), operator_approves_manual);
-            let promoted = controller.active() != previous;
-            if promoted {
-                let bundle = runtime
-                    .generation_bundle(operator, candidate)
-                    .ok_or(KernelPromotionError::UnknownGeneration(candidate))?;
-                // The target says what was measured: not another Provider.
-                if let Some(elsewhere) = runtime.delivered_kernels().find(|kernel| {
-                    kernel.operator == *operator
-                        && Some(kernel.record.identity()) == bundle.as_ref()
-                        && kernel.provider.as_str() != controller.target().provider()
-                }) {
-                    return Err(KernelPromotionError::OtherProvider {
-                        provider: elsewhere.provider.as_str().to_owned(),
-                    });
-                }
-                let replaced = runtime
-                    .swap_kernel_pin(operator, bundle.as_ref())
-                    .map_err(KernelPromotionError::Pin)?;
-                let deadline = controller
-                    .now_tick()
-                    .saturating_add(promotion.windows.rollback_window_ticks());
-                promotion.release = replaced.map(|replaced| (deadline, replaced));
-            }
-            promotion.controller = controller;
-            Ok(PromotionRecord {
-                evidence,
-                decision,
-                promoted,
-            })
+            runtime.decide_and_pin(operator, promotion, evidence, operator_approves_manual)
         })
+    }
+
+    /// [`Self::submit_kernel_evidence`] on a promotion that is not held.
+    pub(super) fn decide_and_pin(
+        &mut self,
+        operator: &OperatorId,
+        promotion: &mut OperatorPromotion,
+        evidence: AbEvidence,
+        operator_approves_manual: bool,
+    ) -> Result<PromotionRecord, KernelPromotionError> {
+        let mut controller = promotion.controller.clone();
+        let previous = controller.active();
+        let candidate = evidence.candidate;
+        let decision = controller.submit(evidence.clone(), operator_approves_manual);
+        let promoted = controller.active() != previous;
+        if promoted {
+            let bundle = self
+                .generation_bundle(operator, candidate)
+                .ok_or(KernelPromotionError::UnknownGeneration(candidate))?;
+            // The target says what was measured: not another Provider.
+            let target = controller.target().provider();
+            if let Some(provider) = bundle
+                .as_ref()
+                .and_then(|bundle| self.delivered_elsewhere(operator, bundle, target))
+            {
+                return Err(KernelPromotionError::OtherProvider {
+                    provider: provider.to_owned(),
+                });
+            }
+            let replaced = self
+                .swap_kernel_pin(operator, bundle.as_ref())
+                .map_err(KernelPromotionError::Pin)?;
+            let deadline = controller
+                .now_tick()
+                .saturating_add(promotion.windows.rollback_window_ticks());
+            promotion.release = replaced.map(|replaced| (deadline, replaced));
+        }
+        promotion.controller = controller;
+        Ok(PromotionRecord {
+            evidence,
+            decision,
+            promoted,
+        })
+    }
+
+    /// A Provider other than `provider` that the bundle was delivered to.
+    pub(super) fn delivered_elsewhere(
+        &self,
+        operator: &OperatorId,
+        bundle: &KernelBundleIdentity,
+        provider: &str,
+    ) -> Option<&str> {
+        self.delivered_kernels()
+            .find(|kernel| {
+                kernel.operator == *operator
+                    && kernel.record.identity() == bundle
+                    && kernel.provider.as_str() != provider
+            })
+            .map(|kernel| kernel.provider.as_str())
     }
 
     /// Feeds one observation of the promoted kernel. A regression inside the
@@ -494,6 +533,9 @@ impl Runtime {
                 .controller
                 .advance(ticks)
                 .map_err(KernelPromotionError::Controller)?;
+            if let Some(campaign) = &mut promotion.campaign {
+                campaign.refresh_budget(now);
+            }
             if let Some((_, replaced)) = promotion.release.take_if(|(deadline, _)| now > *deadline)
                 // An explicit swap may have kept another bundle since.
                 && runtime.kernel_delivery.rollback.get(operator) == Some(&replaced)

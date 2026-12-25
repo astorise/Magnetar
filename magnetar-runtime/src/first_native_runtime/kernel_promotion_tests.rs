@@ -49,7 +49,7 @@ fn runs(script: impl Fn(usize, &mut RunSample)) -> Vec<RunSample> {
         .collect()
 }
 
-fn latency(us: f64) -> impl Fn(usize, &mut RunSample) {
+pub(super) fn latency(us: f64) -> impl Fn(usize, &mut RunSample) {
     move |_, run| run.primary_latency_us = us
 }
 
@@ -107,7 +107,7 @@ fn start_on(mut model: Model) -> Campaign {
 
 impl Campaign {
     /// The comparison of `candidate` against what serves.
-    fn measure(
+    pub(super) fn measure(
         &mut self,
         id: &str,
         candidate: &DeliveredKernel,
@@ -136,7 +136,7 @@ impl Campaign {
             .evidence
     }
 
-    fn submit(&mut self, evidence: AbEvidence, approved: bool) -> PromotionRecord {
+    pub(super) fn submit(&mut self, evidence: AbEvidence, approved: bool) -> PromotionRecord {
         self.model
             .model
             .submit_kernel_evidence(&self.operator, evidence, approved)
@@ -144,7 +144,7 @@ impl Campaign {
     }
 
     /// Promotes `n+1` on an 11% gain.
-    fn promote(&mut self) {
+    pub(super) fn promote(&mut self) {
         let next = self.next.clone();
         let evidence = self.measure("gain", &next, latency(890.0));
         assert!(self.submit(evidence, false).promoted);
@@ -177,7 +177,7 @@ impl Campaign {
             .expect("started")
     }
 
-    fn advance(&mut self, ticks: u64) {
+    pub(super) fn advance(&mut self, ticks: u64) {
         self.model
             .model
             .advance_kernel_promotions(&self.operator, ticks)
@@ -211,7 +211,7 @@ impl Campaign {
     }
 }
 
-fn replayed_kernels(executor: &super::tests::ReplayingExecutor) -> BTreeSet<String> {
+pub(super) fn replayed_kernels(executor: &super::tests::ReplayingExecutor) -> BTreeSet<String> {
     let replays = std::mem::take(&mut executor.state.lock().unwrap().replays);
     let captures = captured(executor);
     assert!(!replays.is_empty());
@@ -593,19 +593,19 @@ fn a_refused_swap_leaves_the_controller_on_what_serves() {
 }
 
 impl Campaign {
-    fn hold(&mut self, reason: &str) -> Result<(), KernelPromotionError> {
+    pub(super) fn hold(&mut self, reason: &str) -> Result<(), KernelPromotionError> {
         self.model
             .model
             .hold_kernel_promotions(&self.operator, reason)
     }
 
-    fn resume(&mut self, reason: &str) -> Result<(), KernelPromotionError> {
+    pub(super) fn resume(&mut self, reason: &str) -> Result<(), KernelPromotionError> {
         self.model
             .model
             .resume_kernel_promotions(&self.operator, reason)
     }
 
-    fn rollback(
+    pub(super) fn rollback(
         &mut self,
     ) -> Result<crate::tuning_promotion::RollbackRecord, KernelPromotionError> {
         self.model
@@ -614,7 +614,7 @@ impl Campaign {
     }
 
     /// Revokes the bundle delivered under `seed`.
-    fn revoke(&mut self, seed: &str) {
+    pub(super) fn revoke(&mut self, seed: &str) {
         let delivery = self.model.bundle(seed);
         let revoked = delivery
             .trust
@@ -624,7 +624,7 @@ impl Campaign {
     }
 }
 
-fn held(reason: &str) -> KernelPromotionError {
+pub(super) fn held(reason: &str) -> KernelPromotionError {
     KernelPromotionError::Held {
         reason: reason.into(),
     }

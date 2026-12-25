@@ -355,6 +355,50 @@ with an unknown name or a blank reason. `kernel_promotion_report` says whether
 the operator is held and why, and keeps each hold: its tick, the generation then
 in force, its reason, and the tick and reason of the resume.
 
+### Tuning campaign
+
+A tuning campaign is a gate the caller runs in front of one operator's
+promotion. It is not the [campaign result](#campaign-results) below, which is
+one signed document measured elsewhere and decided at once. A tuning campaign
+is unsigned, lives in the Runtime, takes the caller's own measurements step by
+step, and submits to the promotion only what passed it.
+
+`start_tuning_campaign` takes an ordered list of delivered bundles, a
+`CampaignBudget` and a `CampaignConfig`. It is refused when promotions are not
+started or are held, when a campaign is running, when the list is empty, longer
+than the evaluation budget or has a duplicate, and for a candidate that was not
+delivered for the operator, is revoked, released or barred, was delivered to
+another Provider than the target's, or is what serves. One campaign at most per
+operator.
+
+For each candidate in turn:
+
+1. `submit_tuning_evidence` needs `hysteresis_rounds` consecutive rounds that
+   qualify for automatic or manual promotion. A round that does not qualify
+   drops the candidate.
+2. `observe_tuning_canary` needs `canary_windows` windows whose tail latency
+   stays within the policy's tolerance of the incumbent's. A regression stops
+   the campaign. After a promotion by the campaign, windows inside
+   `cooldown_ticks` are not counted. Give the cool-down at least the length of
+   the observation window: a second promotion ends the observation of the first,
+   and with it the automatic rollback to what served before.
+3. The last window submits the last evidence as `submit_kernel_evidence` does:
+   same decision, pin, rollback window and record. A manual offer that the
+   configuration does not approve ends the campaign awaiting an operator.
+
+The budgets are evidence rounds, the compute ticks and memory bytes the caller
+reports with `charge_tuning_campaign`, and the ticks of
+`advance_kernel_promotions` since the start. Exceeding one exhausts the
+campaign. The campaign also stops if what serves changes without it (swap,
+revocation, rollback, promotion on other evidence) or if the candidate whose
+turn it is was revoked or released. An exhausted, stopped or ended campaign
+never changes what serves, and a new one can start.
+
+While the operator is held, only `end_tuning_campaign` and
+`tuning_campaign_report` act: the other steps are refused as `Held` and spend no
+budget, though ticks still count. Nothing here measures, spawns a thread, reads
+a clock or runs on a token step.
+
 ## Campaign results
 
 A campaign run outside the Runtime proposes its result as a JSON document. It
