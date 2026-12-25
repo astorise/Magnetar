@@ -151,8 +151,9 @@ Memory, fuel and deadline limits are all required. The Component may have one
 core instance, with one linear memory and one table. The memory limit bounds the
 memory, the table and the bytes the host copies out of the Component in one
 call, each separately. Instantiation and each call get their own fuel and
-deadline. A trap or an exhausted limit fails that call, and the next one uses a
-new instance. See [Kernel Artifact Sources](kernel-artifact-sources.md).
+deadline. The instance and its memory are kept from one call to the next. A trap
+or an exhausted limit fails that call, and the next one uses a new instance. See
+[Kernel Artifact Sources](kernel-artifact-sources.md).
 
 ## Resource Limits and Concurrency
 

@@ -3,7 +3,7 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.3 and 3.3 are done. Requires
 ## 1. WIT and host
 
 - [x] 1.1 `magnetar-runtime/wit/kernel-source.wit` (design D1). WIT validation; old/new linking tests showing every existing Component still links.
-  - `quality / wit` validates the file, and no other package changed. The existing tests of `magnetar-engine` and `magnetar-runtime` link and run every other checked-in Component, except `olmo-real.component.wasm`, which `integration-tests/production-loading` runs (`tests_olmo3_logits.rs`).
+  - `quality / wit` validates the file and checks that the checked-in fixture conforms to its world, and `magnetar-engine` loads and calls that fixture. No other package changed. The existing tests of `magnetar-engine` and `magnetar-runtime` link and run every other checked-in Component, except `olmo-real.component.wasm`, which `integration-tests/production-loading` runs (`tests_olmo3_logits.rs`).
 - [x] 1.2 `magnetar-engine`: instantiate a kernel-package Component with an empty linker, `StoreLimits`, per-call fuel and epoch deadline, after Component trust verification.
 - [x] 1.3 A `ComponentServedSource` implementing the lot 0 `KernelArtifactSource` over `list-bundles` and `read-chunk`.
 - [ ] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources through `ArtifactSourceAuthority`. With no configured source, no request is made.
