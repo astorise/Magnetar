@@ -2,7 +2,8 @@
 //!
 //! Running requests hold the set of pins their plans were prepared under
 //! (`KernelRegistry::drop_unheld_pin_sets`). A kernel replaced, and no longer
-//! kept to swap back to, or revoked, is released once no such set holds it.
+//! kept to swap back to, is released once no such set holds it. A revocation
+//! asks for the release at once; one the Provider refused waits the same way.
 //! Whoever keeps recordings drops those of the dropped sets first
 //! (`ProductionLoadedModel::release_unused_kernels`).
 

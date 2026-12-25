@@ -11,12 +11,22 @@ A prepared plan of a running request SHALL hold every prepared kernel it can lau
 
 ### Requirement: Drain Before Release
 
-The Runtime of a loaded model SHALL release a replaced or revoked kernel, letting the Provider release its native module, once no running request holds it. A replaced kernel SHALL NOT be released while it is kept for rollback: each operator keeps the one its last swap replaced, until its next swap or until the host ends the window. A revocation SHALL also ask for the release at once.
+The Runtime of a loaded model SHALL release a replaced kernel, letting the Provider release its native module, once no running request holds it. A replaced kernel SHALL NOT be released while it is kept for rollback: each operator keeps the one its last swap replaced, until its next swap or until the host ends the window. A revoked kernel SHALL NOT wait for the requests that hold it, since none dispatches it again: the Runtime SHALL ask the Provider to release it at once. The Provider SHALL refuse while a capture or a launch still needs the kernel, and the Runtime SHALL then ask again once no request holds it.
 
 #### Scenario: A swap while requests run
 
 - **WHEN** kernel N is replaced and its rollback window ended while a request still decodes on it
 - **THEN** N stays loaded until that request completes, and is released afterwards
+
+#### Scenario: A revocation while a request runs
+
+- **WHEN** kernel N is revoked between two steps of a request that runs on it, and no capture launches N
+- **THEN** N is released at once, and the request, if it goes on, runs its next step on another eligible kernel
+
+#### Scenario: A revocation while a capture launches the kernel
+
+- **WHEN** kernel N is revoked while a capture of a running request launches it
+- **THEN** the Provider refuses the release, and N is released once that request no longer holds it
 
 ### Requirement: Promotion At Plan Boundaries
 
@@ -48,7 +58,7 @@ The Runtime SHALL roll back by pinning again the bundle kept for rollback, and S
 
 ### Requirement: No Leaked Native Handles
 
-A replaced or revoked kernel SHALL have its Provider module released once no request holds it. A refused release SHALL be tried again. A draining kernel whose holders never reach zero SHALL be observable.
+A replaced or revoked kernel SHALL have its Provider module released, at the latest once no request holds it. A refused release SHALL be tried again. A draining kernel whose holders never reach zero SHALL be observable.
 
 #### Scenario: Cancellation releases a kernel
 
