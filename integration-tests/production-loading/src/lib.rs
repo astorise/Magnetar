@@ -21,6 +21,8 @@
 //! of its own.
 
 #[cfg(test)]
+mod kernel_qualification_bench;
+#[cfg(test)]
 mod logit_comparison;
 #[cfg(test)]
 mod mapped_tables;
@@ -40,6 +42,8 @@ mod tests_deepseek_v2_real_checkpoint;
 mod tests_early_prefill_refusal;
 #[cfg(test)]
 mod tests_expert_ranking;
+#[cfg(test)]
+mod tests_external_kernel;
 #[cfg(test)]
 mod tests_fp8_logits;
 #[cfg(test)]

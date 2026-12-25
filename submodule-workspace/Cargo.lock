@@ -1244,6 +1244,7 @@ dependencies = [
 name = "magnetar-integration-production-loading"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "magnetar-component-kev",
  "magnetar-component-laya",
  "magnetar-component-modernbert",
@@ -1254,6 +1255,7 @@ dependencies = [
  "magnetar-inference-component",
  "magnetar-inference-qualification",
  "magnetar-integration-resident-provider",
+ "magnetar-kernel-bundle-fixture",
  "magnetar-loader-gguf",
  "magnetar-loader-huggingface",
  "magnetar-provider-api",
