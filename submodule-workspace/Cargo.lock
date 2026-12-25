@@ -1313,6 +1313,7 @@ dependencies = [
  "magnetar-provider-api",
  "serde_json",
  "tar",
+ "wat",
 ]
 
 [[package]]

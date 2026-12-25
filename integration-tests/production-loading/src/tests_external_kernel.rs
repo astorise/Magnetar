@@ -3,6 +3,10 @@
 //! `silu-mul` for the Device, the bench qualifies it, and the Runtime of one
 //! loaded Qwen2.5-0.5B serves it pinned, beside the built-in kernels.
 //!
+//! The Runtime gets `silu-mul` from a `kernel-package` Component that embeds
+//! it, and `rmsnorm` from a configured directory, which the same Component
+//! only names.
+//!
 //! Needs a CUDA Device, NVRTC and `MAGNETAR_QWEN_REAL_CHECKPOINT_DIR` (see
 //! `tests_real_checkpoint_smoke.rs`):
 //! `cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
@@ -11,13 +15,15 @@
 //! `rmsnorm` runs in the bench only: the model's `rmsnorm` nodes bind a
 //! weight, which the CUDA Provider does not prepare.
 
+use crate::tests_kernel_package_component::load;
 use crate::tests_real_checkpoint_qualification::{REAL_PROMPT, load_real_checkpoint};
 use ed25519_dalek::SigningKey;
 use magnetar_inference_qualification::statistics::summarize;
 use magnetar_kernel_bundle_fixture::bench::{
     SUITE_VERSION, compare, evidence, launch_once, qualify, shapes, tolerance,
 };
-use magnetar_kernel_bundle_fixture::{BundleSource, Fixture, KernelBundle, compile_cubin};
+use magnetar_kernel_bundle_fixture::component::kernel_package;
+use magnetar_kernel_bundle_fixture::{Fixture, KernelBundle, compile_cubin};
 use magnetar_provider_cuda::CudaProvider;
 use magnetar_runtime::OperatorAttributeValue;
 use magnetar_runtime::affinity::{DeviceBinding, ProviderBinding};
@@ -27,7 +33,10 @@ use magnetar_runtime::kernel::KernelAdvertisement;
 use magnetar_runtime::kernel_artifact::{
     CompiledKernelArtifactId, KernelArtifactBinding, PreparedKernelId, PreparedKernelIdAllocator,
 };
-use magnetar_runtime::kernel_artifact_source::{SourceReadLimits, signed_digest_string};
+use magnetar_runtime::kernel_artifact_source::{
+    KernelArtifactSource, SourceBundleDescriptor, SourceReadLimits, read_bounded_bundle,
+    signed_digest_string,
+};
 use magnetar_runtime::kernel_execution_trust::{KernelExecutionPermission, KernelTrustStore};
 use magnetar_runtime::kernel_preparation::{
     KernelPreparationCapability, KernelPreparationError, KernelPreparationRequest,
@@ -39,7 +48,7 @@ use magnetar_runtime::kernel_qualification::{
 };
 use magnetar_runtime::provider::ProviderExecutionApi;
 use magnetar_runtime::{
-    GenerationParameters, GenerationStreamEvent, KernelDeliveryRequest,
+    ComponentServedSource, GenerationParameters, GenerationStreamEvent, KernelDeliveryRequest,
     ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider, ProviderError,
     ProviderHealth, ProviderMetadata, ProviderRegistry, ReferenceCpuProvider, Runtime,
     RuntimeConfig, StopConditions, production_model_fixture, set_production_runtime_config,
@@ -48,12 +57,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
     ops::ControlFlow,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 const PUBLISHER: &str = "kernel-bundle-fixture";
-const SOURCE_PREFIX: &str = "/kernel-bundle-fixture/";
 const NEW_TOKENS: usize = 32;
 const MEASURED_RUNS: usize = 5;
 
@@ -72,9 +81,17 @@ fn trust(bundle: &KernelBundle) -> KernelTrustStore {
 }
 
 /// Allows exactly this bundle's publisher on `provider`, and pins it.
-fn configuration(provider: &str, fixture: Fixture, bundle: &KernelBundle) -> RuntimeConfig {
+fn configuration(
+    provider: &str,
+    fixture: Fixture,
+    bundle: &KernelBundle,
+    directory: Option<&Path>,
+) -> RuntimeConfig {
     let mut config = RuntimeConfig {
-        kernel_sources: BTreeSet::from([SOURCE_PREFIX.to_owned()]),
+        kernel_sources: directory
+            .map(|path| path.to_str().expect("a UTF-8 path").to_owned())
+            .into_iter()
+            .collect(),
         kernel_qualification: Some(KernelQualificationRequirement {
             suite_version: SUITE_VERSION.into(),
             profile: QualificationProfile::baseline_correctness(),
@@ -91,6 +108,12 @@ fn configuration(provider: &str, fixture: Fixture, bundle: &KernelBundle) -> Run
             publisher: PUBLISHER.into(),
         });
     config
+}
+
+/// Writes `bundle` where the Runtime looks a digest up.
+fn publish(directory: &Path, bundle: &KernelBundle) {
+    let name = format!("{}.tar", bundle.manifest.digest().value);
+    std::fs::write(directory.join(name), &bundle.archive).expect("writes the bundle");
 }
 
 /// The CUDA Provider without the built-in `gated-matmul`, so that graph
@@ -420,6 +443,54 @@ fn external_kernel_serves_a_real_checkpoint() {
         qualified.push((bundle, record));
     }
     let (bundle, record) = qualified.swap_remove(0);
+    let (named, _) = qualified.swap_remove(0);
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    publish(directory.path(), &named);
+    let component = kernel_package(&[&bundle], &[named.descriptor()]).expect("the Component");
+    let config = configuration(
+        &provider_name,
+        Fixture::SiluMul,
+        &bundle,
+        Some(directory.path()),
+    );
+
+    let started = Instant::now();
+    let source = ComponentServedSource::new(load(&component)).expect("the listing");
+    let loaded = millis(started.elapsed());
+    let descriptor = source.descriptors().expect("lists").remove(0);
+    let started = Instant::now();
+    let read = read_bounded_bundle(
+        &source,
+        &descriptor,
+        &SourceReadLimits::default(),
+        &mut || 0,
+    )
+    .expect("the Component serves silu-mul");
+    println!(
+        "[cuda] kernel-package Component: {} bytes, silu-mul archive {} bytes; loaded in \
+         {loaded:.2} ms, bundle read in {:.3} ms",
+        component.len(),
+        read.bytes.len(),
+        millis(started.elapsed()),
+    );
+    assert_eq!(read.bytes, bundle.archive);
+
+    let runtime = Runtime::builder()
+        .config(config.clone())
+        .build()
+        .expect("the Runtime builds");
+    let claimed = &source.resolvable()[0];
+    let (found, resolved) = runtime
+        .resolve_kernel_bundle(&claimed.manifest_digest)
+        .expect("rmsnorm is in the configured directory");
+    let read = read_bounded_bundle(&found, &resolved, &SourceReadLimits::default(), &mut || 0)
+        .expect("the directory serves rmsnorm");
+    assert_eq!(read.bytes, named.archive);
+    println!(
+        "[cuda] rmsnorm: named by the Component, {} bytes resolved from the configured \
+         directory; not delivered to the model",
+        read.bytes.len()
+    );
 
     let mut memory = LowWater {
         provider: cuda.clone(),
@@ -427,11 +498,7 @@ fn external_kernel_serves_a_real_checkpoint() {
         least: u64::MAX,
     };
     let free_before_load = memory.free();
-    set_production_runtime_config(Some(configuration(
-        &provider_name,
-        Fixture::SiluMul,
-        &bundle,
-    )));
+    set_production_runtime_config(Some(config));
     let model = ProductionLoadedModel::load_with_component(
         fixture,
         checkpoint.ingested.payload_source.as_ref(),
@@ -460,12 +527,7 @@ fn external_kernel_serves_a_real_checkpoint() {
         assert!(run.pinned.is_empty(), "{:?}", run.pinned);
     }
 
-    let source = BundleSource {
-        locator: format!("{SOURCE_PREFIX}silu-mul.tar"),
-        bundle: &bundle,
-    };
     let trusted = trust(&bundle);
-    let descriptor = bundle.descriptor();
     let records = [record];
     let started = Instant::now();
     let delivered = model
@@ -629,9 +691,21 @@ impl ProviderKernelPreparationApi for PreparesOnly {
     }
 }
 
+/// How the bundle reaches the Runtime.
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    Embedded,
+    /// Named by a Component, resolved from a configured directory.
+    Named,
+}
+
 #[test]
 fn the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence() {
-    for fixture in Fixture::ALL {
+    for (fixture, route) in Fixture::ALL
+        .into_iter()
+        .flat_map(|fixture| [(fixture, Route::Embedded), (fixture, Route::Named)])
+    {
+        let case = format!("{fixture:?} {route:?}");
         let bundle = KernelBundle::sign(fixture, 1, 8, "sm_86", b"cubin", &ephemeral_key())
             .expect("bundles");
         let provider = PreparesOnly {
@@ -641,21 +715,44 @@ fn the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence() {
         let name = provider.metadata().name;
         let version = provider.metadata().version;
         let device = reference_target(&provider.inner).device;
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let component = match route {
+            Route::Embedded => kernel_package(&[&bundle], &[]),
+            Route::Named => {
+                publish(directory.path(), &bundle);
+                kernel_package(&[], &[bundle.descriptor()])
+            }
+        }
+        .expect("the Component");
+        let served = ComponentServedSource::new(load(&component)).expect("the listing");
         let mut runtime = Runtime::builder()
             .register_provider(Arc::new(provider))
-            .config(configuration(&name, fixture, &bundle))
+            .config(configuration(
+                &name,
+                fixture,
+                &bundle,
+                matches!(route, Route::Named).then(|| directory.path()),
+            ))
             .build()
             .expect("the Runtime builds");
-        let source = BundleSource {
-            locator: format!("{SOURCE_PREFIX}bundle.tar"),
-            bundle: &bundle,
+        let found;
+        let (source, descriptor): (&dyn KernelArtifactSource, SourceBundleDescriptor) = match route
+        {
+            Route::Embedded => (&served, served.descriptors().expect("lists").remove(0)),
+            Route::Named => {
+                assert!(served.descriptors().expect("lists").is_empty(), "{case}");
+                let (directory, descriptor) = runtime
+                    .resolve_kernel_bundle(&served.resolvable()[0].manifest_digest)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                found = directory;
+                (&found, descriptor)
+            }
         };
-        let descriptor = bundle.descriptor();
         let trusted = trust(&bundle);
         let mut deliver = |records: &[KernelQualificationEvidence]| {
             runtime.deliver_kernel(
                 &KernelDeliveryRequest {
-                    source: &source,
+                    source,
                     descriptor: &descriptor,
                     limits: SourceReadLimits::default(),
                     trust: &trusted,
@@ -685,10 +782,11 @@ fn the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence() {
             evidence.record.oracle.provider = ProviderBinding::new("stand-in-oracle");
             [evidence]
         };
-        assert!(deliver(&record(&rejected)).is_err(), "{fixture:?}");
-        deliver(&record(&DifferentialOutcome::matching()))
-            .unwrap_or_else(|error| panic!("{fixture:?}: {error}"));
-        assert_eq!(runtime.kernel_pin_refusals().count(), 0, "{fixture:?}");
+        assert!(deliver(&record(&rejected)).is_err(), "{case}");
+        let delivered = deliver(&record(&DifferentialOutcome::matching()))
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(delivered.record.identity(), &bundle.identity, "{case}");
+        assert_eq!(runtime.kernel_pin_refusals().count(), 0, "{case}");
     }
 }
 

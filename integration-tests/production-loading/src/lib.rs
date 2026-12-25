@@ -57,6 +57,8 @@ mod tests_glm_logits;
 #[cfg(test)]
 mod tests_gptq_real_checkpoint;
 #[cfg(test)]
+mod tests_kernel_package_component;
+#[cfg(test)]
 mod tests_kev_real_head;
 #[cfg(test)]
 mod tests_kimi_logits;

@@ -1,4 +1,4 @@
-Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.3 and 3.3 are done. Requires lots 0 and 1.
+Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done. Requires lots 0 and 1.
 
 ## 1. WIT and host
 
@@ -6,10 +6,10 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.3 and 3.3 are done. Requires
   - `quality / wit` validates the file and checks that the checked-in fixture conforms to its world, and `magnetar-engine` loads and calls that fixture. No other package changed. The existing tests of `magnetar-engine` and `magnetar-runtime` link and run every other checked-in Component, except `olmo-real.component.wasm`, which `integration-tests/production-loading` runs (`tests_olmo3_logits.rs`).
 - [x] 1.2 `magnetar-engine`: instantiate a kernel-package Component with an empty linker, `StoreLimits`, per-call fuel and epoch deadline, after Component trust verification.
 - [x] 1.3 A `ComponentServedSource` implementing the lot 0 `KernelArtifactSource` over `list-bundles` and `read-chunk`.
-- [ ] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources through `ArtifactSourceAuthority`. With no configured source, no request is made.
-  - Note: a `resolvable` descriptor is listed (`ComponentServedSource::resolvable`) and never read or requested. Missing: there is no OCI or local `KernelArtifactSource`, no lookup by manifest digest, and `kernel_sources` holds locator prefixes only, not a source to query.
+- [x] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources through `ArtifactSourceAuthority`. With no configured source, no request is made.
+  - Note: `Runtime::resolve_kernel_bundle`, tested in `magnetar-runtime/src/kernel_bundle_directory/tests.rs` and `tests_external_kernel.rs` (`the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence`). The only sources are local directories: there is no OCI client.
 - [ ] 1.5 `components/kernel-package-fixture` (test-only): embeds the lot 1 bundles and lists one resolvable bundle.
-  - Note: `tools/component-fixtures/kernel-package` (built into `magnetar-runtime/fixtures/components/kernel-package.component.wasm`) lists one resolvable bundle but embeds a small signed test bundle, not the lot 1 bundles.
+  - Note: there is no checked-in Component of the lot 1 bundles. `tools/kernel-bundle-fixture` writes one at run time (`component::kernel_package`) from bundles compiled on the machine; the Device test embeds `silu-mul` and names `rmsnorm`. The checked-in fixture (`tools/component-fixtures/kernel-package`) embeds a small signed test bundle.
 
 ## 2. Generation leases and swap
 
