@@ -416,10 +416,10 @@ explicit option.
   in `IQ4_XS` (the last int8 figure is from run 51557147530). `Q4_0`, `Q4Zp`, `IQ4_NL` and
   `IQ4_XS` got their `f32` Kernels after J1, so their cost was not among its figures.
 - *Exception to A3*, taken under the owner's delegation: `Q2_K`, `Q3_K`, IQ2, IQ3 and the expert
-  arena keep int8 activations by default. The Provider has no other Kernel that reads them packed, and dequantizing them takes
-  the memory that principle 1 protects. What int8 costs them in quality is not measured (task 7.5
-  of `qualify-real-checkpoint-performance`). `MAGNETAR_CUDA_INT8_ACTIVATIONS=0` turns it off for
-  them too.
+  arena keep int8 activations by default. The Provider has no other Kernel that reads them
+  packed, and dequantizing them takes the memory that principle 1 protects. What int8 costs them
+  in quality is not measured (task 7.5 of `qualify-real-checkpoint-performance`).
+  `MAGNETAR_CUDA_INT8_ACTIVATIONS=0` turns it off for them too.
 - *Not covered:* the optimized CPU Provider, which has its own switch
   (`MAGNETAR_CPU_INT8_ACTIVATIONS`), still rounds by default and has not been measured against A3.
 
