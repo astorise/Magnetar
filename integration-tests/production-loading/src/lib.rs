@@ -41,6 +41,8 @@ mod tests_early_prefill_refusal;
 #[cfg(test)]
 mod tests_expert_ranking;
 #[cfg(test)]
+mod tests_external_kernel;
+#[cfg(test)]
 mod tests_fp8_logits;
 #[cfg(test)]
 mod tests_gemma4_logits;

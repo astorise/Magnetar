@@ -1,5 +1,6 @@
-Status: **In progress (RFC lot 1).** The cold-path contracts are additive.
-Runtime activation requires lot 0. No Provider enables external loading.
+Status: **In progress (RFC lot 1).** The CUDA Provider prepares external CUBINs
+and the Runtime serves them when pinned. The default configuration prepares
+none.
 
 ## 1. Contracts
 
@@ -20,35 +21,70 @@ Runtime activation requires lot 0. No Provider enables external loading.
 
 ## 3. CUDA Provider
 
-- [ ] 3.1 `nvidia:cubin` preparation: architecture check against the compute capability, in-memory module load, entry resolution, launch-descriptor checks against Device limits.
-- [ ] 3.2 Generic launch from a descriptor on the Provider stream, with device-resident inputs and outputs.
-- [ ] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
-- [ ] 3.4 Built-in advertisements unchanged; a revoked or failed prepared kernel leaves the built-in one selected.
+- [x] 3.1 `nvidia:cubin` preparation: architecture check against the compute capability, in-memory module load, entry resolution, launch-descriptor checks against Device limits.
+- [x] 3.2 Generic launch from a descriptor on the Provider stream, with device-resident inputs and outputs.
+- [x] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
+- [x] 3.4 Built-in advertisements unchanged; a revoked or failed prepared kernel leaves the built-in one selected.
+
+Evidence for 3.1 to 3.4: `src/executor/prepared/tests.rs` of [CUDA Provider PR 130](https://github.com/astorise/Magnetar-provider-CUDA/pull/130), whose Device tests passed on an RTX 3060 (run 51744914489, 295 passed):
+  - 3.1: `refused_preparations_leave_the_built_in_serving_on_real_hardware`;
+  - 3.2: `prepared_kernels_match_the_reference_cpu_on_real_hardware`;
+  - 3.3: `a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware`;
+  - 3.4: the test of 3.1 for a refusal; for a revocation, `external_kernel_serves_a_real_checkpoint`, which revokes the kernel in the middle of a request and gets the same tokens.
 
 ## 4. Fixture and CI
 
-- [ ] 4.1 `tools/kernel-bundle-fixture`: compile checked-in `silu_mul.cu` and `rmsnorm.cu` with NVRTC to an `sm_86` CUBIN; write a Kernel Exchange Bundle with the launch extension; sign the manifest digest with an ephemeral job key.
-- [ ] 4.2 A GPU job (`gpu-runner-smoke.yml`):
+- [x] 4.1 `tools/kernel-bundle-fixture`: compile checked-in `silu_mul.cu` and `rmsnorm.cu` with NVRTC to an `sm_86` CUBIN; write a Kernel Exchange Bundle with the launch extension; sign the manifest digest with an ephemeral job key.
+  Test: `nvrtc_compiles_each_fixture_into_a_bundle`. It skips on a machine without NVRTC.
+- [x] 4.2 A GPU job (`gpu-runner-smoke.yml`):
   - build the fixtures;
   - configure a test trust store and permission set limited to the job key and `nvidia:cubin` on the CUDA Provider;
   - ingest, qualify, prepare, pin, run.
+  The `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Run 51735359432 (2026-12-25, one RTX 3060, `sm_86`): passed.
 
 ## 5. Tests and qualification
 
-- [ ] 5.1 Contract tests: no capability; ineligible artifact; missing symbol; an unknown parameter kind; an index past the binding; a block over the limit; a mismatched architecture; release while captured.
-  Open. The Runtime side is tested in magnetar-runtime/src/kernel_delivery/tests.rs with a scripted Provider. The CUDA Provider's own refusals, release while captured among them, are not covered here.
-- [ ] 5.2 Differential qualification on the GPU against the Reference CPU kernel, over the specialization's shapes with tails, before preparation is offered to selection.
+- [x] 5.1 Contract tests: no capability; ineligible artifact; missing symbol; an unknown parameter kind; an index past the binding; a block over the limit; a mismatched architecture; release while captured.
+  In this repository:
+  - no capability: `a_provider_without_the_capability_prepares_nothing`;
+  - ineligible artifact: `an_untrusted_bundle_is_refused`, `a_revoked_manifest_key_or_blob_is_refused`, `a_publisher_without_permission_is_refused`, `missing_and_stale_evidence_are_refused`;
+  - unknown parameter kind: `rejects_unknown_parameter_kinds_and_extra_keys`;
+  - index past the binding: `rejects_input_output_and_dimension_indices_outside_contract`;
+  - block over the limit: `rejects_block_grid_shared_memory_and_arithmetic_overflow`;
+  - mismatched architecture: `a_bundle_for_another_architecture_is_refused`, `target_check_binds_device_format_architecture_and_staged_bytes`;
+  - release while captured, Runtime side: `a_refused_release_is_reported_and_tried_again`, `a_selection_change_drops_every_captured_step`.
+
+  In the CUDA Provider (`src/executor/prepared/tests.rs`):
+  - missing symbol, block over the limit, mismatched architecture: `refused_preparations_leave_the_built_in_serving_on_real_hardware` (Device), `driver_refusals_map_to_preparation_errors`;
+  - index past the binding: `a_hand_built_descriptor_is_checked_again`;
+  - release while captured: `a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware` (Device), `a_referenced_or_unknown_kernel_is_not_released`.
+- [x] 5.2 Differential qualification on the GPU against the Reference CPU kernel, over the specialization's shapes with tails, before preparation is offered to selection.
+  The bench in `tools/kernel-bundle-fixture/src/bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Run 51735359432, each kernel over eight shapes from `[1, 1]` to the served one:
+  - `silu-mul`: 4.8e-7 absolute and 1.8e-7 relative at most;
+  - `rmsnorm`: 6.0e-7 absolute and 3.5e-7 relative at most.
 - [ ] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
   - built-in versus pinned external `silu-mul`, then `rmsnorm`, on the same job;
   - identical tokens;
   - TTFT, TPOT, p50/p95, peak device memory, preparation time and the first launch recorded in this file.
-- [ ] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's.
+  `external_kernel_serves_a_real_checkpoint` covers `silu-mul`, with the `gated-matmul` fusion off in both arms so that the operator is dispatched. Run 51735359432, a 5-token prompt, 32 tokens, five requests an arm after warm-up:
+
+  | | built-in | external |
+  |---|---|---|
+  | TTFT p50 / p95 | 11.2 / 11.9 ms | 11.4 / 11.7 ms |
+  | TPOT p50 / p95 | 4.24 / 4.27 ms | 4.27 / 4.32 ms |
+  | between tokens p50 / p95 | 4.22 / 4.42 ms | 4.24 / 4.46 ms |
+  | peak Device memory | 1239.1 MiB | 1239.1 MiB |
+
+  The tokens are the same, in the request revoked mid-generation too. Delivery takes 0.61 ms, preparation included; preparation alone 0.11 ms and the first launch 0.023 ms for `silu-mul` (0.15 and 0.023 ms for `rmsnorm`). The external kernel computes what the built-in one does, so the same speed is the expected result: the run shows that the delivery path costs nothing per token.
+
+  Open: `rmsnorm` on the checkpoint. Its nodes bind a weight that the CUDA Provider refuses (`bound_inputs`, two inputs).
+- [x] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's. In the `quality` checks a merge requires, and in the CUDA Provider's CI.
 
 ## 6. Documentation
 
-- [ ] 6.1 `docs/architecture/kernel-artifact-sources.md`: preparation, the launch descriptor, the experiment's evidence.
+- [x] 6.1 `docs/architecture/kernel-artifact-sources.md`: preparation, the launch descriptor, the experiment's evidence.
 - [x] 6.2 The CUDA Provider README: precompiled kernel preparation, its limits (CUBIN only, declarative launches) and the execution permission it requires. See [CUDA Provider PR 93](https://github.com/astorise/Magnetar-provider-CUDA/pull/93).
-- [ ] 6.3 RFC acceptance criteria 4, 5 and 9 (section 13), checked against the recorded evidence.
+- [x] 6.3 RFC acceptance criteria 4, 5 and 9 (section 13), checked against the recorded evidence. Met for `silu-mul`; the RFC's follow-up of lot 1 cites the runs.
 
 ## 7. Inherited items
 

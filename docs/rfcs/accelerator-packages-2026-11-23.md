@@ -341,12 +341,12 @@ Comparer **prefill et decode séparément** ; inclure plusieurs tailles de conte
 - [ ] Un `Component WASM` fournit un bundle depuis ses octets embarqués, sans permission GPU ni système.
 - [ ] Le même bundle peut être importé via le chemin OCI ou local autorisé, avec identité logique vérifiée.
 - [ ] Un bundle corrompu, mal ciblé, non qualifié ou non autorisé est rejeté/quarantainé et n'atteint jamais le dispatch.
-- [ ] Un Provider CUDA prépare un CUBIN externe et annonce le kernel selon les règles du registre existant.
-- [ ] Le kernel qualifié est exécuté sur GPU réel avec résultats comparés au CPU de référence.
+- [x] Un Provider CUDA prépare un CUBIN externe et annonce le kernel selon les règles du registre existant.
+- [x] Le kernel qualifié est exécuté sur GPU réel avec résultats comparés au CPU de référence.
 - [ ] Une génération N+1 devient active sans redémarrer Magnetar ; les invocations déjà associées à N se terminent correctement.
 - [ ] Les captures CUDA Graphs, caches et plans obsolètes sont gérés sans libération anticipée.
 - [ ] Rollback et révocation sont démontrés ; aucune compilation n'intervient dans la boucle de décodage.
-- [ ] TTFT, TPOT, tokens/s, p50/p95 et mémoire sont mesurés avant/après sur un modèle et un matériel explicitement documentés.
+- [x] TTFT, TPOT, tokens/s, p50/p95 et mémoire sont mesurés avant/après sur un modèle et un matériel explicitement documentés.
 
 ## 14. Questions ouvertes à arbitrer avec l'équipe
 
@@ -365,6 +365,14 @@ Comparer **prefill et decode séparément** ; inclure plusieurs tailles de conte
 - **Q1 (granularité) :** un bundle par liaison sémantique logique, avec plusieurs variantes compilées. Des sémantiques distinctes donnent des bundles distincts. Voir `docs/architecture/kernel-artifact-sources.md`.
 - **Q3 (association aux Components de modèle) :** aucune association dans le WIT du modèle. Le Runtime résout les bundles depuis un catalogue indépendant, par politique.
 - **Q4 (politique de confiance) :** signature décentralisée, autorisation centralisée des clés publiques par l'opérateur, aucune clé privée dans le Runtime ni dans un Component, aucune confiance conférée par le Component qui sert les bundles, révocation locale partagée avec le fichier de confiance des Components et des Modèles, permission d'exécution par Provider et par format, refusée par défaut.
+
+### Suivi lot 1 : critères 4, 5 et 9
+
+Mesuré sur une RTX 3060 (`sm_86`), run 51735359432. Le détail est dans les tâches de `prepare-prebuilt-cuda-kernels`.
+
+- **Critère 4 :** le Provider CUDA prépare et annonce les CUBIN `silu-mul` et `rmsnorm` de `tools/kernel-bundle-fixture`.
+- **Critère 5 :** sur huit formes, écart maximal au CPU de référence de 4,8e-7 (`silu-mul`) et 6,0e-7 (`rmsnorm`).
+- **Critère 9 :** sur Qwen2.5-0.5B, `silu-mul` externe contre intégré donne les mêmes tokens, 4,27 contre 4,24 ms par token (234 contre 236 tokens/s), un TTFT de 11,4 contre 11,2 ms et la même mémoire de pointe. `rmsnorm` n'a pas été servi sur ce modèle.
 
 ## 15. Décision recommandée
 

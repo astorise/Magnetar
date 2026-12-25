@@ -2158,6 +2158,24 @@ impl ProductionLoadedModel {
         self.graph_cache.tensor_parallel()
     }
 
+    /// [`Runtime::deliver_kernel`] on this instance's Runtime. Delivery is
+    /// allowed by its `RuntimeConfig` alone (`set_production_runtime_config`).
+    pub fn deliver_kernel(
+        &mut self,
+        request: &crate::KernelDeliveryRequest<'_>,
+        clock: &mut dyn FnMut() -> u64,
+    ) -> Result<crate::DeliveredKernel, crate::KernelDeliveryError> {
+        self.runtime.deliver_kernel(request, clock)
+    }
+
+    /// [`Runtime::revoke_delivered_kernels`] on this instance's Runtime.
+    pub fn revoke_delivered_kernels(
+        &mut self,
+        trust: &crate::kernel_execution_trust::KernelTrustStore,
+    ) -> Vec<crate::KernelRevocation> {
+        self.runtime.revoke_delivered_kernels(trust)
+    }
+
     /// Turns graph fusion (`graph_fusion`) on or off for later requests. On
     /// by default; it only fuses what this instance's Provider advertises. A
     /// tuning-policy disable of `fusion` (task 4.1, C09), validated when the

@@ -169,10 +169,11 @@ by a positive integer. For example, a flat grid can use
 
 Derived sizes use exact specialization dimensions. Matmul binds its two
 inputs to `[m,k]` and `[k,n]`, silu-mul to two `[rows,width]` tensors and
-rmsnorm to `[rows,width]` and a weight of length `width` when required.
-Other derived shapes, optional inputs and unbounded i32 attributes are
-rejected. The Provider still needs to enforce invocation shapes and the
-actual Device limits before use.
+rmsnorm to `[rows,width]` and a weight of length `width`. An optional input,
+such as that weight, is accepted only when the specialization lists it in
+`bound_inputs` and the kernel is passed it. Other derived shapes and
+unbounded i32 attributes are rejected. The Provider still needs to enforce
+invocation shapes and the actual Device limits before use.
 
 The `magnetar:cpu-elf@1` metadata models the feature mask of the CPU
 Provider's C table. Target and host architecture must match. Only a subset
@@ -180,9 +181,20 @@ of the host's usable, policy-capped features is eligible. Unknown bits and
 bits for another architecture fail closed. Native code would run in process
 without isolation.
 
-These are contract checks. The Runtime's tests use a scripted Provider, so no
-external image has been launched or benchmarked through this path. Hardware
-qualification and capture lifetime tests remain pending.
+These are contract checks. The Runtime's tests use a scripted Provider. The
+CUDA Provider prepares CUBINs; no other Provider prepares anything.
+
+`tools/kernel-bundle-fixture` compiles checked-in `silu-mul` and `rmsnorm`
+sources with NVRTC and signs them with the caller's key. The Device test
+`external_kernel_serves_a_real_checkpoint` of
+`integration-tests/production-loading` qualifies them against the Reference CPU
+and serves `silu-mul` pinned on Qwen2.5-0.5B (the `external-kernel` group of the
+GPU smoke test). On an RTX 3060 (run 51735359432) both kernels stayed within
+1e-6 of the Reference CPU, and `silu-mul` gave the built-in kernel's tokens at
+the same speed: 4.27 ms a token against 4.24. The other figures are in the
+tasks of `prepare-prebuilt-cuda-kernels`.
+`rmsnorm` is not served there: the model binds its weight, and the CUDA
+Provider prepares only the form without one.
 
 ## Runtime delivery
 

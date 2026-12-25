@@ -72,7 +72,7 @@ use magnetar_runtime::{
 };
 use std::{collections::BTreeMap, fs, ops::ControlFlow, path::PathBuf, sync::Arc, time::Instant};
 
-const REAL_PROMPT: &str = "The capital of France is";
+pub(crate) const REAL_PROMPT: &str = "The capital of France is";
 const HARNESS: &str = "integration-tests/production-loading::tests_real_checkpoint_qualification";
 
 /// One executed request before it is attached to a campaign.
@@ -687,18 +687,18 @@ fn selected_real_providers() -> Vec<(&'static str, Arc<dyn Provider>)> {
 }
 
 /// The pinned real checkpoint, digest-verified, ingested and trusted.
-struct RealCheckpoint {
-    ingested: magnetar_runtime::production_model_ingestion::ProductionIngestionResult,
-    tokenizer_metadata: magnetar_runtime::tokenizer::TokenizerMetadata,
-    tokenizer: Arc<dyn Tokenizer + Send + Sync>,
-    trust_store: ModelTrustStore,
+pub(crate) struct RealCheckpoint {
+    pub(crate) ingested: magnetar_runtime::production_model_ingestion::ProductionIngestionResult,
+    pub(crate) tokenizer_metadata: magnetar_runtime::tokenizer::TokenizerMetadata,
+    pub(crate) tokenizer: Arc<dyn Tokenizer + Send + Sync>,
+    pub(crate) trust_store: ModelTrustStore,
     checkpoint: CheckpointIdentity,
     /// The real Model Component whose manifest declares the checkpoint's
     /// architecture family.
-    component: magnetar_runtime::ComponentDigest,
+    pub(crate) component: magnetar_runtime::ComponentDigest,
 }
 
-fn load_real_checkpoint(max_new_tokens: usize) -> RealCheckpoint {
+pub(crate) fn load_real_checkpoint(max_new_tokens: usize) -> RealCheckpoint {
     let dir = require_checkpoint_dir();
     let source = verified_checkpoint_source(&dir);
     register_real_qwen_component();
