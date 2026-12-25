@@ -52,7 +52,7 @@ They showed where long contexts spend their time (run 41845390146, RTX 3060, Qwe
 
 ### Evidence: GGUF weights read packed (A08)
 
-Run 51680853135, green, one RTX 3060, the CUDA Provider of `repositories.lock` at commit `a98bba8e`. Each checkpoint is loaded three times: dequantized to `f32`, which is the reference; packed, multiplied with `f32` activations; packed, with the activations of the decode-step matmuls rounded to int8, which is the Provider's default. 48 texts of 512 tokens from `magnetar-quality-corpus` v1, 128 tokens each, as above (`packed_weights_quality_on_cuda`, the `packed_weights` input of `turboquant-kv-gains.yml`).
+Run 51680853135, green, one RTX 3060, Magnetar at commit `a98bba8e`, whose `repositories.lock` pins the CUDA Provider at `03325f24`. Each checkpoint is loaded three times: dequantized to `f32`, which is the reference; packed, multiplied with `f32` activations; packed, with the activations of the decode-step matmuls rounded to int8, which is the Provider's default. 48 texts of 512 tokens from `magnetar-quality-corpus` v1, 128 tokens each, as above; the times are medians over the texts (`packed_weights_quality_on_cuda`, the `packed_weights` input of `turboquant-kv-gains.yml`).
 
 | Checkpoint | Weights | On the Device | Texts with the same 128 greedy tokens | Perplexity change | Mean abs logit error | Time per token | To the first token |
 |---|---|---|---|---|---|---|---|
@@ -67,7 +67,7 @@ Run 51680853135, green, one RTX 3060, the CUDA Provider of `repositories.lock` a
 | | packed, int8 activations | 1,220 MiB | 20 of 48 | +0.16 % | 0.050 | 7.38 ms | 699 ms |
 
 - **Packed with `f32` activations passes A3's rule for a default** on the three checkpoints: the same tokens on every text, for 3.8 to 6.4 times fewer bytes and 1.6 to 2.5 times the decode speed of the dequantized weights.
-- **Int8 activations are the Provider's default and do not pass it.** They change the tokens of 18 to 28 texts of 48, so by A3 they are an option: their perplexity stays within its 2 %. They became the default on three prompts of 64 tokens whose text had not changed (run 43030585200, in the design of the archived `execute-direct-quantized-weights`).
+- **Int8 activations are the Provider's default and do not pass it.** They change the tokens of 18 to 28 texts of 48, so by A3 they are an option: their perplexity stays within its 2 %. They became the default after run 43030585200, which had them off and compared 64 tokens of one prompt on each of three checkpoints: the tokens had not changed (design of the archived `execute-direct-quantized-weights`).
 - **What they buy depends on the format**: against `f32` activations, 4 % less time a token on `Q8_0`, 24 % on `Q4_K_M`, 41 % on `Q5_K_M`. The Provider reads `Q2_K`, `Q3_K` and the IQ formats packed with int8 activations only, and its expert cache needs them too: a change of default cannot cover these, which are not measured here.
 - **Not covered**: other architectures and lengths. The weights of Mistral 7B do not fit this card dequantized.
 

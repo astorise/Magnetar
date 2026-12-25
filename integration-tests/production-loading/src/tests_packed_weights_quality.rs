@@ -4,15 +4,17 @@
 //!
 //! One checkpoint, loaded three times on one GPU: its weights dequantized to
 //! `f32`, which is the reference; packed, multiplied with `f32` activations;
-//! packed, multiplied with int8 activations, which is what the CUDA Provider
-//! does by default. Each runs the texts of the pinned corpus as
+//! packed, multiplied with int8 activations. Each path asks for what it
+//! measures, whatever the CUDA Provider does by default, and runs the texts of
+//! the pinned corpus as
 //! [`crate::tests_kv_precision_quality`] does: 128 greedy tokens, then the
 //! logits and the loss over the tokens that follow each text. A3 of
 //! `docs/owner-decisions.md` judges two paths of one checkpoint, so its verdict
 //! is printed for each.
 //!
-//! Measured, not gated: the test fails when a path did not read the weights as
-//! it says, never on a verdict. The checkpoint has to fit the card dequantized.
+//! Measured, not gated: the test fails when a path did not read the weights or
+//! round the activations as it says, never on a verdict. The checkpoint has to
+//! fit the card dequantized.
 
 use crate::tests_gguf_real_checkpoint_smoke::{cuda_provider, load_ingested};
 use crate::tests_kv_precision_quality::{
@@ -32,40 +34,40 @@ use magnetar_runtime::weight_storage::WeightStorageForm;
 use magnetar_runtime::{KvPrecisions, ModelArtifactSource};
 use std::{path::PathBuf, sync::Arc};
 
-/// A way of reading the weights: the variable that turns off what the Provider
-/// does by default, if any.
+/// A way of reading the weights, and the variable that asks for it.
 struct Path {
     name: &'static str,
-    turned_off: Option<&'static str>,
+    asked: (&'static str, &'static str),
 }
 
 /// The reference first.
 const PATHS: [Path; 3] = [
     Path {
         name: "dequantized",
-        turned_off: Some(PACKED_WEIGHTS_ENV),
+        asked: (PACKED_WEIGHTS_ENV, "0"),
     },
     Path {
         name: "packed, f32 activations",
-        turned_off: Some(INT8_ACTIVATIONS_ENV),
+        asked: (INT8_ACTIVATIONS_ENV, "0"),
     },
     Path {
         name: "packed, int8 activations",
-        turned_off: None,
+        asked: (INT8_ACTIVATIONS_ENV, "1"),
     },
 ];
 
 impl Path {
-    /// Sets the variables of this path alone, for the Provider created next.
+    /// Sets this path's variable alone, for the Provider created next.
     fn select(&self) {
+        let (asked, value) = self.asked;
         for variable in [PACKED_WEIGHTS_ENV, INT8_ACTIVATIONS_ENV] {
             // SAFETY: the test runs alone in its process
             // (`--test-threads=1`, one test selected) and holds no model or
             // Provider here, so no thread of ours reads the environment. The
             // CUDA driver reads its own when it starts, before the second path.
             unsafe {
-                if self.turned_off == Some(variable) {
-                    std::env::set_var(variable, "0");
+                if variable == asked {
+                    std::env::set_var(variable, value);
                 } else {
                     std::env::remove_var(variable);
                 }
@@ -159,7 +161,7 @@ fn measure(
             .filter(|(_, weight)| matches!(weight.form, WeightStorageForm::Packed(_)))
             .count();
         let dequantized = weights.dequantized().count();
-        let read_as_named = if path.turned_off == Some(PACKED_WEIGHTS_ENV) {
+        let read_as_named = if path.asked.0 == PACKED_WEIGHTS_ENV {
             packed == 0 && dequantized > 0
         } else {
             packed > 0 && dequantized == 0
@@ -197,5 +199,16 @@ fn measure(
         &rows,
     );
     eprintln!("{table}");
+    // The weights' form says nothing of the activations. Rounding them to int8
+    // moves the logits; in `f32` they stay within float rounding of the
+    // reference (0.05 against 1e-5 on average, run 51680853135). A path that
+    // ignored its variable would give the other one's logits.
+    let [exact, rounded] = [1, 2].map(|path: usize| rows[path].logits.mean_abs());
+    assert!(
+        exact * 10.0 < rounded,
+        "{}: {exact:e} from the reference, {}: {rounded:e}",
+        PATHS[1].name,
+        PATHS[2].name
+    );
     (table, comparisons)
 }
