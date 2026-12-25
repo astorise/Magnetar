@@ -714,7 +714,7 @@ jobs:
         # MAGNETAR_CUDA_INT8_ACTIVATIONS=1: the packed decode matmuls round
         # their activations to 8 bits per 32-value block and multiply with
         # __dp4a. An option, not the default, because it changes tokens
-        # (docs/owner-decisions.md, I9): token ids are compared as a report (a
+        # (docs/owner-decisions.md, J2): token ids are compared as a report (a
         # warning), but the answer must still start with "Paris".
         # Also the one-GPU reference of the tensor-parallel step with int8
         # activations.
@@ -1225,7 +1225,7 @@ jobs:
         # MAGNETAR_CUDA_INT8_ACTIVATIONS=1: the packed decode matmuls round
         # their activations to 8 bits per 32-value block and multiply with
         # __dp4a. An option, not the default, because it changes tokens
-        # (docs/owner-decisions.md, I9): token ids are compared as a report (a
+        # (docs/owner-decisions.md, J2): token ids are compared as a report (a
         # warning), but the answer must still start with "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_Q8_0_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
@@ -1315,7 +1315,7 @@ jobs:
         # MAGNETAR_CUDA_INT8_ACTIVATIONS=1: the packed decode matmuls round
         # their activations to 8 bits per 32-value block and multiply with
         # __dp4a. An option, not the default, because it changes tokens
-        # (docs/owner-decisions.md, I9): token ids are compared as a report (a
+        # (docs/owner-decisions.md, J2): token ids are compared as a report (a
         # warning), but the answer must still start with "Paris".
         if: ${{ !cancelled() && env.SUITE_GGUF == 'true' && env.MAGNETAR_MISTRAL_7B_GGUF_Q4_K_M_REAL_CHECKPOINT_DIR != '' }}
         timeout-minutes: 30
