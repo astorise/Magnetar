@@ -55,6 +55,7 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done. Requires
   - roll back; revoke under each in-flight policy;
   - cancel requests mid-drain;
   - check modules are released at zero leases and nothing leaks after 100 promote and rollback cycles.
+  - Note: `a_real_kernel_is_swapped_while_requests_run` (`integration-tests/production-loading/src/tests_external_kernel/swap.rs`, the `external-kernel` group of the GPU smoke test) is this scenario. It has not run on a GPU. `a_kernel_is_swapped_while_requests_run_without_a_device` runs it on the Reference CPU, without captures, module release or Device memory.
 - [ ] 4.4 The same swap tests on the optimized CPU Provider's captures (lot 3 kernels, or a test-only prepared kernel).
 - [ ] 4.5 `cargo fmt`, `clippy -D warnings`, tests of both workspaces, and the Providers' tests.
 

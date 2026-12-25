@@ -14,6 +14,8 @@
 //!
 //! `rmsnorm` runs in the bench only: the model's `rmsnorm` nodes bind a
 //! weight, which the CUDA Provider does not prepare.
+//!
+//! `swap` replaces generations of `silu-mul` under running requests.
 
 use crate::tests_kernel_package_component::load;
 use crate::tests_real_checkpoint_qualification::{REAL_PROMPT, load_real_checkpoint};
@@ -48,10 +50,11 @@ use magnetar_runtime::kernel_qualification::{
 };
 use magnetar_runtime::provider::ProviderExecutionApi;
 use magnetar_runtime::{
-    ComponentServedSource, GenerationParameters, GenerationStreamEvent, KernelDeliveryRequest,
-    ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider, ProviderError,
-    ProviderHealth, ProviderMetadata, ProviderRegistry, ReferenceCpuProvider, Runtime,
-    RuntimeConfig, StopConditions, production_model_fixture, set_production_runtime_config,
+    ComponentServedSource, GenerationParameters, GenerationStreamEvent, InferenceApiObservation,
+    KernelDeliveryRequest, ProductionGenerationRequest, ProductionLoadedModel, PromptInput,
+    Provider, ProviderError, ProviderHealth, ProviderMetadata, ProviderRegistry,
+    ReferenceCpuProvider, Runtime, RuntimeConfig, StopConditions, production_model_fixture,
+    set_production_runtime_config,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,6 +64,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+mod swap;
 
 const PUBLISHER: &str = "kernel-bundle-fixture";
 const NEW_TOKENS: usize = 32;
@@ -119,9 +124,9 @@ fn publish(directory: &Path, bundle: &KernelBundle) {
 /// The CUDA Provider without the built-in `gated-matmul`, so that graph
 /// fusion leaves a `silu-mul` node. No Runtime switch turns off that fusion
 /// alone.
-struct WithoutGatedMatmul(Arc<CudaProvider>);
+struct WithoutGatedMatmul<P>(Arc<P>);
 
-impl Provider for WithoutGatedMatmul {
+impl<P: Provider> Provider for WithoutGatedMatmul<P> {
     fn metadata(&self) -> ProviderMetadata {
         self.0.metadata()
     }
@@ -231,6 +236,18 @@ fn request() -> ProductionGenerationRequest {
     }
 }
 
+/// Dispatches observed of each pinned kernel, by name.
+fn pinned_dispatches(observations: &[InferenceApiObservation]) -> BTreeMap<String, usize> {
+    let mut pinned = BTreeMap::new();
+    for observation in observations {
+        if let Some((_, rest)) = observation.message.split_once("pinned-kernel=") {
+            let name = rest.split_whitespace().next().unwrap_or_default();
+            *pinned.entry(name.to_owned()).or_insert(0) += 1;
+        }
+    }
+    pinned
+}
+
 fn run(model: &mut ProductionLoadedModel, memory: &mut LowWater) -> Run {
     let started = Instant::now();
     let mut tokens = Vec::new();
@@ -251,13 +268,7 @@ fn run(model: &mut ProductionLoadedModel, memory: &mut LowWater) -> Run {
         .windows(2)
         .map(|pair| millis(pair[1] - pair[0]))
         .collect();
-    let mut pinned = BTreeMap::new();
-    for observation in generation.observer.observations() {
-        if let Some((_, rest)) = observation.message.split_once("pinned-kernel=") {
-            let name = rest.split_whitespace().next().unwrap_or_default();
-            *pinned.entry(name.to_owned()).or_insert(0) += 1;
-        }
-    }
+    let pinned = pinned_dispatches(generation.observer.observations());
     Run {
         prompt_tokens: generation.result.output.usage.prompt_tokens,
         ttft_ms: millis(arrivals[0] - started),
@@ -672,7 +683,7 @@ impl ProviderKernelPreparationApi for PreparesOnly {
             .find(|advertisement| &advertisement.id.operator == operator)
             .expect("the Reference CPU implements the operator");
         let blob = signed_digest_string(&request.blob);
-        advertisement.id.name = format!("test.prepared/{blob}");
+        advertisement.id.name = format!("test.prepared/{}", request.bundle.key());
         advertisement.id.build_fingerprint = Some(blob.clone());
         advertisement.id.conformance_profile = None;
         advertisement.fusion = None;
