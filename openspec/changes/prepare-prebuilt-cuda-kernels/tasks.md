@@ -52,7 +52,7 @@ Evidence for 3.1 to 3.4: `src/executor/prepared/tests.rs` of [CUDA Provider PR 1
   - index past the binding: `rejects_input_output_and_dimension_indices_outside_contract`;
   - block over the limit: `rejects_block_grid_shared_memory_and_arithmetic_overflow`;
   - mismatched architecture: `a_bundle_for_another_architecture_is_refused`, `target_check_binds_device_format_architecture_and_staged_bytes`;
-  - release while captured, Runtime side: `a_refused_release_is_reported_and_tried_again`, `a_selection_change_drops_every_captured_step`.
+  - release while captured, Runtime side: `a_refused_release_is_reported_and_tried_again`, `a_revocation_drops_every_captured_step`, `a_pin_swap_drops_the_captured_steps_of_the_old_pins` (both in `magnetar-runtime/src/first_native_runtime/engine/tests/step_tests.rs`).
 
   In the CUDA Provider (`src/executor/prepared/tests.rs`):
   - missing symbol, block over the limit, mismatched architecture: `refused_preparations_leave_the_built_in_serving_on_real_hardware` (Device), `driver_refusals_map_to_preparation_errors`;
