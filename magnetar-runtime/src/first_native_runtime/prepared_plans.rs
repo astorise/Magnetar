@@ -122,12 +122,14 @@ pub(super) fn prepare_first_native_plan_for_graph(
         token_count,
         generation,
         provider,
+        runtime.kernel_registry().pins(),
     )
 }
 
 /// [`prepare_first_native_plan_for_graph`] for a graph of `token_count`
 /// rows serving workloads of up to `max_sequence` tokens: the chunk's
 /// prefill graph serves longer prompts in passes (`chunk-long-prefills`).
+/// Kernels are selected under `pins`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_first_native_plan_serving(
     runtime: &Runtime,
@@ -138,6 +140,7 @@ pub(super) fn prepare_first_native_plan_serving(
     max_sequence: u64,
     generation: PreparedExecutionPlanGeneration,
     provider: &ProviderBinding,
+    pins: &KernelPinSet,
 ) -> Result<PreparedExecutionPlan, E2eConformanceError> {
     // Recurrent state edges need no Kernel: the executor binds them to the
     // session's state (`support-qwen38-flash-next`).
@@ -153,7 +156,8 @@ pub(super) fn prepare_first_native_plan_serving(
         semantic_graph_fingerprint(graph),
         scope,
     )?;
-    plan.selection_epoch = runtime.kernel_registry().selection_epoch();
+    plan.pin_set = pins.clone();
+    plan.revocation_epoch = runtime.kernel_registry().revocation_epoch();
     let affinity = ResourceAffinity::new(FallbackClass::Transparent)
         .with_provider(provider.clone())
         .with_execution_context(runtime.context().id());
@@ -202,7 +206,7 @@ pub(super) fn prepare_first_native_plan_serving(
         }
         let selection = runtime
             .kernel_registry()
-            .select(&selection_request)
+            .select_under(&selection_request, pins)
             .map_err(|error| E2eConformanceError::KernelCoverageMissing {
                 reason: format!(
                     "Kernel Registry selection failed for node {node_id} ({operator}): {error}",
@@ -469,6 +473,7 @@ pub fn prepare_first_native_execution_plans_for_provider(
         prompt_token_count,
         prompt_token_count,
         provider,
+        runtime.kernel_registry().pins(),
     )
 }
 
@@ -482,6 +487,7 @@ pub(super) fn prepare_first_native_execution_plans_serving(
     prompt_token_count: u64,
     max_prompt_tokens: u64,
     provider: &ProviderBinding,
+    pins: &KernelPinSet,
 ) -> Result<FirstNativePreparedPlans, E2eConformanceError> {
     let status = require_ready_first_native_instance(runtime, instance)?;
     let mutation_version = status.status().mutation_version;
@@ -495,16 +501,19 @@ pub(super) fn prepare_first_native_execution_plans_serving(
             max_prompt_tokens,
             PreparedExecutionPlanGeneration::new(1),
             provider,
+            pins,
         )?,
         prefill_node_count: graphs.prefill_node_count,
-        decode: prepare_first_native_plan_for_graph(
+        decode: prepare_first_native_plan_serving(
             runtime,
             &graphs.decode,
             instance,
             mutation_version,
             1,
+            1,
             PreparedExecutionPlanGeneration::new(1),
             provider,
+            pins,
         )?,
         decode_node_count: graphs.decode_node_count,
     })

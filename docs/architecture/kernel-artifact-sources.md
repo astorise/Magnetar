@@ -272,34 +272,77 @@ need benchmark evidence, which is lot 2.
 ## Pins
 
 A prepared external kernel changes nothing that runs. It is selected only when
-`kernel_pins` names its operator and bundle identity, and only for a request
-already bound to its Provider and Device. A kernel is built for one set of
-shapes: a decode step and a prompt need one each. The built-in kernel serves
+`kernel_pins` or a swap names its operator and bundle identity, and only for a
+request already bound to its Provider and Device. A kernel is built for one set
+of shapes: a decode step and a prompt need one each. The built-in kernel serves
 every other node.
 
+`Runtime::swap_kernel_pin` changes a pin while the Runtime runs. It pins a
+delivered, unrevoked kernel for the operator, or none with `None`, in one change,
+and returns the bundle that was pinned: swapping back to it is the rollback. A
+refused swap changes nothing. `kernel_pins` is only the initial choice.
+
 A pin that is not in force is listed by `Runtime::kernel_pin_refusals`: no such
-kernel, a refused delivery, or a revoked kernel. Selection goes on without it.
+kernel, a refused delivery, a revoked kernel or a released one. Selection goes
+on without it.
 A pinned dispatch carries `pinned-kernel=<name>` in the per-node event and
 `selection: pinned` in the selection observation.
+
+## Release
+
+`ProductionLoadedModel` releases a kernel nothing uses any more. A host that
+drives a `Runtime` alone releases only revoked kernels, as below.
+
+A kernel is to be released once it has been pinned, is not pinned now and is not
+kept for rollback, or once it is revoked. A kernel delivered and never pinned
+stays. Each operator keeps one bundle for rollback: the one its last swap
+replaced. The operator's next swap ends that window, and
+`end_kernel_rollback` ends it at once.
+
+A request's plans hold the set of pins they were prepared under, so a set is in
+use while a plan still refers to it. Cached plans are dropped first and do not
+count. A closed step session and a registered prefix hold no set. A kernel to
+release waits until no set in use contains it. Then, in this order:
+
+1. every recording and decode program made under a set nobody holds is dropped;
+2. the Provider releases the kernel;
+3. the registry forgets it, unless it is revoked. Pinning the bundle is refused
+   as `Released` until it is delivered again.
+
+A release the Provider refuses is asked again by the next drain. The model
+drains when a request ends, after a delivery, a swap or a revocation, and when a
+host calls `release_unused_kernels`. While nothing is replaced or revoked, a
+drain costs one comparison, and no token step does any of this.
+
+`kernel_swap_report` gives each delivered kernel's bundle, operator and state
+(prepared, pinned, kept for rollback, draining or released, and whether it is
+revoked), and counts swaps, rollbacks, revocations and releases. A draining
+kernel counts the plans that hold it, so one that is never let go shows there.
 
 ## Revocation
 
 `Runtime::revoke_delivered_kernels` evaluates every delivered kernel again. One
 whose bundle, blob or publisher key is revoked, or which is no longer trusted or
-permitted, is revoked in the registry and released. A delivery that meets a
-revocation does the same for what it revokes. The Runtime does not watch the
-trust store: the deployment must call this when the store changes. A release
-the Provider refuses (`InUse`) is reported, and retried on the next call.
+permitted, is revoked in the registry and released at once. A delivery that
+meets a revocation does the same for what it revokes. The Runtime does not watch
+the trust store: the deployment must call this when the store changes. A release
+the Provider refuses (`InUse`) is reported, and retried by the next call or by a
+model's drain once no request holds the kernel.
 
-A pin or a revocation also reaches a request that is already running. At its next
-step the request selects its kernels again, and every captured step and decode
-program is dropped, since a replay reads no registry. That gives up what a
-capture held, so the next call can release it.
+A request keeps the pins it started with: its plans record them, and whatever
+prepares a plan for it again selects under them. A pin change reaches only the
+requests that start after it. Recordings are keyed by the pin set, so none is
+replayed for a plan of other pins.
+
+A revocation reaches a running request too. At its next step the request selects
+its kernels again, under the same pins and without the revoked kernel. Every
+captured step and decode program is dropped, since a replay reads no registry.
+That gives up what a capture held, so a later attempt can release it.
 
 ## Non-goals
 
-- Generation hot swap (lot 2), a CPU native ABI (lot 3), compiled graphs
-  (lot 4), publication (lot 5).
+- Automatic promotion and rollback, and in-flight revocation policies (lot 2);
+  a CPU native ABI (lot 3), compiled graphs (lot 4), publication (lot 5).
 - Online revocation checks, key distribution, or a Tachyon dependency.
 - Treating a digest, a signature or a passing test as proof that native code is
   harmless. The execution permission is a deployment decision.

@@ -614,3 +614,81 @@ fn windowed_history_plans_require_stable_windows_and_absolute_lengths() {
     assert!(history_schema(&zero, ExecutionGraphPhase::Decode, 9, 1).is_ok());
     assert!(history_schema(&zero, ExecutionGraphPhase::Decode, u64::MAX, 1).is_err());
 }
+
+/// Copy-based history prepares a plan for each length, under the pins of the
+/// plan it replaces.
+#[test]
+fn advancing_a_history_plan_keeps_its_pins() {
+    use super::super::kernel_delivery_tests::delivered_in;
+
+    let fixture = e2e_fixture().unwrap();
+    let provider = ProviderBinding::new(crate::REFERENCE_CPU_PROVIDER_NAME);
+    for phase in [ExecutionGraphPhase::Decode, ExecutionGraphPhase::Prefill] {
+        let mut runtime = build_runtime_trusting_fixture(&fixture);
+        let (instance, _) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+        let revision = require_ready_first_native_instance(&runtime, &instance)
+            .unwrap()
+            .status()
+            .mutation_version;
+        // Two external copies of the Kernel the test graphs run.
+        let mut ids = crate::PreparedKernelIdAllocator::default();
+        let [first, second] = ["test.prepared/n", "test.prepared/n+1"].map(|name| {
+            let mut copy = crate::reference_cpu::reference_cpu_kernel_advertisements()
+                .into_iter()
+                .find(|advertisement| advertisement.id.operator.name() == "embedding")
+                .unwrap();
+            copy.id.name = name.into();
+            copy.id.conformance_profile = None;
+            let kernel = copy.id.clone();
+            let registry = runtime.kernel_registry_mut();
+            registry.register_external_advertisement(copy).unwrap();
+            let id = ids.allocate();
+            let mut prepared = crate::PreparedKernel::new(
+                id,
+                kernel.clone(),
+                crate::CompiledKernelArtifactId::from_digest(name),
+                provider.clone(),
+                DeviceBinding::new(DeviceId::new(crate::REFERENCE_CPU_DEVICE_ID)),
+                crate::PreparedKernelGeneration::new(1),
+            );
+            prepared.mark_ready().unwrap();
+            registry.register_prepared_kernel(prepared);
+            registry.promote_generation(&kernel, id).unwrap();
+            kernel
+        });
+        runtime.kernel_registry_mut().pin_kernel(&first).unwrap();
+        let [mut previous, mut next] = [graph(2), graph(3)];
+        previous.phase = phase;
+        next.phase = phase;
+        let mut plan = prepare_first_native_plan_for_graph(
+            &runtime,
+            &previous,
+            &instance,
+            revision,
+            1,
+            PreparedExecutionPlanGeneration::new(1),
+            &provider,
+        )
+        .unwrap();
+        runtime
+            .kernel_registry_mut()
+            .swap_pins(std::slice::from_ref(&first), std::slice::from_ref(&second))
+            .unwrap();
+        if phase == ExecutionGraphPhase::Decode {
+            advance_first_native_history_decode_plan(
+                &runtime, &instance, &previous, &next, 3, &mut plan,
+            )
+            .unwrap();
+        } else {
+            advance_first_native_history_prefill_plan(
+                &runtime, &instance, &previous, 2, 1, &next, 3, 1, &mut plan,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            delivered_in(&plan),
+            BTreeSet::from([first.name.clone()]),
+            "{phase:?}"
+        );
+    }
+}

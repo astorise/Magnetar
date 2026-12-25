@@ -6907,6 +6907,8 @@ pub(super) struct ReplayingState {
     pub(super) replayed: u64,
     /// Each replay's offset, in order.
     pub(super) offsets: Vec<u64>,
+    /// Each replayed capture, in order.
+    pub(super) replays: Vec<StepCaptureId>,
 }
 
 #[derive(Clone, Default)]
@@ -7285,7 +7287,11 @@ impl ProviderExecutionApi for ReplayingExecutor {
             .ok_or_else(|| StepReplayError::Invalidated {
                 reason: "unknown capture".into(),
             })?;
-        self.state.lock().unwrap().offsets.push(offset);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.offsets.push(offset);
+            state.replays.push(id.clone());
+        }
         for (id, tensor) in inputs {
             self.inner.write_tensor(id, tensor);
         }

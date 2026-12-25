@@ -73,6 +73,12 @@ use std::{
 };
 #[cfg(test)]
 mod kernel_delivery_tests;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine"
+))]
+mod kernel_release_tests;
 #[cfg(test)]
 mod kv_store_allocation_tests;
 #[cfg(test)]
@@ -102,6 +108,8 @@ mod expert_ranking;
 mod fixture;
 mod graph_execution;
 mod history_decode_planning;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod kernel_release;
 mod kv_history_inputs;
 mod kv_pool;
 // The KV qualification bench (`quantize-kv-history` task group 4) drives the

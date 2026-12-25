@@ -298,6 +298,7 @@ impl ProductionLoadedModel {
             let mut evicted = self.prefix_store.entries.remove(0);
             self.step_cancel(&mut evicted.session)?;
         }
+        session.release_pins();
         self.prefix_store.entries.push(RegisteredPrefix {
             key,
             scope: scope.to_owned(),
@@ -305,6 +306,7 @@ impl ProductionLoadedModel {
             tokens: tokens.to_vec(),
             session,
         });
+        self.release_unused_kernels();
         Ok(())
     }
 

@@ -1926,6 +1926,35 @@ fn an_archive_with_a_tampered_missing_or_repeated_entry_is_refused() {
     assert!(read(&unsafe_path, 1 << 20).is_err());
 }
 
+/// A cut archive is refused, or it lost only padding and gives the whole
+/// verified contents: never a part of them.
+#[test]
+fn a_cut_archive_never_gives_partial_contents() {
+    let (manifest, path, bytes) = launch_bundle();
+    let archive = archive_of(&[
+        ("kernel.manifest.json", &manifest.canonical_bytes()),
+        (&path, &bytes),
+    ]);
+    let header = 512;
+    let last_blob_byte =
+        header + manifest.canonical_bytes().len().next_multiple_of(512) + header + bytes.len();
+    for cut in 0..last_blob_byte {
+        assert!(read(&archive[..cut], 1 << 20).is_err(), "cut at {cut}");
+    }
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &archive).unwrap();
+    let gzipped = encoder.finish().unwrap();
+    let in_the_padding = (last_blob_byte..archive.len()).map(|cut| &archive[..cut]);
+    let compressed = (0..gzipped.len()).map(|cut| &gzipped[..cut]);
+    for cut in in_the_padding.chain(compressed) {
+        if let Ok(contents) = read(cut, 1 << 20) {
+            assert_eq!(contents.validated.digest, manifest.digest());
+            assert_eq!(&*contents.blobs[&KernelBlobDigest::of_bytes(&bytes)], bytes);
+        }
+    }
+}
+
 #[test]
 fn a_required_extension_nothing_here_reads_is_still_refused() {
     let (mut manifest, path, bytes) = launch_bundle();

@@ -195,6 +195,13 @@ impl FirstNativeStepSession {
             .map_err(InferenceApiError::from)
     }
 
+    /// For a session that runs no further step, closed or only lending its
+    /// rows as a registered prefix: it holds no kernel any more.
+    pub(super) fn release_pins(&mut self) {
+        self.plans.prefill.pin_set = KernelPinSet::default();
+        self.plans.decode.pin_set = KernelPinSet::default();
+    }
+
     pub fn prompt_token_count(&self) -> u64 {
         self.request.input_token_ids.len() as u64
     }
