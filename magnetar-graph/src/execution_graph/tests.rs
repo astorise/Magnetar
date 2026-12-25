@@ -249,6 +249,46 @@ fn graph_validation_rejects_unknown_operator_and_shape_errors() {
     ));
 }
 
+/// A tensor past Q, K and V that no attribute names, such as a mask, would be
+/// ignored by a Kernel.
+#[test]
+fn graph_validation_rejects_an_attention_input_no_attribute_names() {
+    for (extra, attribute) in [(1, "token_selection"), (2, "latent_kv_width")] {
+        let node_id = ExecutionNodeId::new("attention");
+        let mut graph =
+            ExecutionGraph::new(ExecutionGraphId::new("decode"), ExecutionGraphPhase::Decode);
+        let mut node = ExecutionNode::new(
+            node_id.clone(),
+            OperatorId::magnetar("attention", 1, OperatorFamily::Attention),
+        )
+        .with_attribute("head_count", OperatorAttributeValue::Integer(1))
+        .with_attribute("head_dimension", OperatorAttributeValue::Integer(4));
+        for index in 0..3 + extra {
+            let input = TensorEdgeId::new(format!("input.{index}"));
+            graph = graph.with_edge(TensorEdge::new(input.clone(), tensor([2, 4])));
+            node = node.with_input(input);
+        }
+        let output = TensorEdgeId::new("output");
+        let graph = graph
+            .with_edge(TensorEdge::new(output.clone(), tensor([2, 4])))
+            .with_node(node.with_output(output));
+
+        assert_eq!(
+            graph.validate(&default_graph_catalog()),
+            Err(GraphError::Validation(
+                OperatorError::OperatorAttributeInvalid {
+                    attribute: attribute.into(),
+                    reason: format!(
+                        "attention without token_selection or latent_kv_width takes 3 inputs, \
+                         got {}",
+                        3 + extra
+                    ),
+                }
+            ))
+        );
+    }
+}
+
 #[test]
 fn graph_planning_rejects_silent_movement() {
     let catalog = default_graph_catalog();
