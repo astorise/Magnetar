@@ -80,7 +80,7 @@ Each delivered bundle gets its own `KernelId`, at generation 1, so a generation 
 - A lease is not counted per generation. A plan holds the `KernelPinSet` it was prepared under, and the set is in use while a plan refers to it (the count of its shared reference, less the registry's own). There is no bookkeeping per token.
 - A cached plan is not a holder: the drain drops the cached plans of every set not in force before it counts. A running request owns a copy of its plan. A closed step session and a registered prefix give their set up.
 - A recording or decode program is not a holder. It is keyed on the set's id, and is dropped once the set has no holder, before the kernel is released. Set ids are never reused.
-- A kernel is to be released once it was pinned, is not pinned now and is not kept for rollback, or is revoked. It is released when no set in use contains it. A refused release is tried again.
+- A kernel is to be released once it was pinned, is not pinned now and is not kept for rollback, or is revoked. A replaced kernel is released when no set in use contains it. A revoked one is released at once (D5). A refused release is tried again when no set in use contains the kernel.
 - The registry then forgets a released, unrevoked kernel, so that the bundle can be delivered again.
 - `ProductionLoadedModel` does this; a host driving a `Runtime` alone releases only on revocation.
 - A leak shows up in the report as a draining kernel whose holders never reach zero.
@@ -97,7 +97,7 @@ Each delivered bundle gets its own `KernelId`, at generation 1, so a generation 
 ### D5. Rollback and revocation
 
 - **Rollback** swaps back to the bundle the operator's last swap replaced. The window holds that one bundle, until the operator's next swap or until the host ends it. A released bundle is refused (`Released`) and must be delivered again.
-- **Revocation** removes the kernel from selection immediately and asks the Provider to release it at once; a running request selects again at its next step. A refused release is retried once no request holds the kernel.
+- **Revocation** removes the kernel from selection immediately and asks the Provider to release it at once, whatever requests hold it: a running request selects again at its next step, so none dispatches the kernel again. The Provider refuses (`InUse`) while a capture or a launch needs the kernel, and the release is retried once no request holds it.
 - `RevocationInFlightPolicy` is not enforced yet. The intent is:
   - `AllowToComplete`: they finish on it;
   - `CancelIfSafe`: they are cancelled at the next step boundary;
