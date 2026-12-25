@@ -565,9 +565,15 @@ impl StepReplay {
         if let Ok(mut declined) = self.0.declined.lock() {
             declined.clear();
         }
+        let mut ended = 0;
         if let Ok(mut programs) = self.0.programs.lock() {
+            ended = programs
+                .values()
+                .filter(|slot| matches!(slot, super::decode_program::ProgramSlot::Ready(_)))
+                .count() as u64;
             programs.clear();
         }
+        self.count_program(|stats| stats.invalidated += ended);
         for step in released {
             step.executor.release_step_capture(&step.capture);
         }
