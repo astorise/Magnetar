@@ -440,8 +440,8 @@ replaced. The operator's next swap ends that window, and
 A request's plans hold the set of pins they were prepared under, so a set is in
 use while a plan still refers to it. Cached plans are dropped first and do not
 count. A closed step session and a registered prefix hold no set. The empty set,
-under which only built-in kernels serve, counts like any other. A kernel to
-release waits until no set in use contains it. Then, in this order:
+under which only built-in kernels serve, counts like any other. A replaced
+kernel waits until no set in use contains it. Then, in this order:
 
 1. every recording and decode program made under a set nobody holds is dropped;
 2. the Provider releases the kernel;
@@ -466,11 +466,12 @@ kernel counts the plans that hold it, so one that is never let go shows there.
 
 `Runtime::revoke_delivered_kernels` evaluates every delivered kernel again. One
 whose bundle, blob or publisher key is revoked, or which is no longer trusted or
-permitted, is revoked in the registry and released at once. A delivery that
-meets a revocation does the same for what it revokes. The Runtime does not watch
-the trust store: the deployment must call this when the store changes. A release
-the Provider refuses (`InUse`) is reported, and retried by the next call or by a
-model's drain once no request holds the kernel.
+permitted, is revoked in the registry and released at once, whatever requests
+hold it: none dispatches it again. A delivery that meets a revocation does the
+same for what it revokes. The Runtime does not watch the trust store: the
+deployment must call this when the store changes. A release the Provider refuses
+(`InUse`) is reported, and retried by the next call or by a model's drain once
+no request holds the kernel.
 
 A request keeps the pins it started with: its plans record them, and whatever
 prepares a plan for it again selects under them. A pin change reaches only the
