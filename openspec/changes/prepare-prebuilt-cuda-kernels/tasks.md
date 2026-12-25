@@ -41,7 +41,7 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
   - build the fixtures;
   - configure a test trust store and permission set limited to the job key and `nvidia:cubin` on the CUDA Provider;
   - ingest, qualify, prepare, pin, run.
-  The `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Run 51735359432 (2026-12-25, one RTX 3060, `sm_86`): passed, with the CUDA Provider at `6147ba52`.
+  The `external-kernel` group runs `external_kernel_serves_a_real_checkpoint`. Run 51735359432 (2026-12-25, one RTX 3060, `sm_86`): passed, with the CUDA Provider at `6147ba52`. Run 51790115513 (same day and Device): passed again with the Provider at `d4d393d8`, the kernel read from a `kernel-package` Component. Same errors, tokens and peak memory; TPOT p50 4.24 ms built-in, 4.28 ms external.
 
 ## 5. Tests and qualification
 

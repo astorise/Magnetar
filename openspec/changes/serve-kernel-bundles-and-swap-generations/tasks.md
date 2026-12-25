@@ -9,7 +9,7 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done. Requires
 - [x] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources through `ArtifactSourceAuthority`. With no configured source, no request is made.
   - Note: `Runtime::resolve_kernel_bundle`, tested in `magnetar-runtime/src/kernel_bundle_directory/tests.rs` and `tests_external_kernel.rs` (`the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence`). The only sources are local directories: there is no OCI client.
 - [ ] 1.5 `components/kernel-package-fixture` (test-only): embeds the lot 1 bundles and lists one resolvable bundle.
-  - Note: there is no checked-in Component of the lot 1 bundles. `tools/kernel-bundle-fixture` writes one at run time (`component::kernel_package`) from bundles compiled on the machine; the Device test embeds `silu-mul` and names `rmsnorm`. The checked-in fixture (`tools/component-fixtures/kernel-package`) embeds a small signed test bundle.
+  - Note: there is no checked-in Component of the lot 1 bundles. `tools/kernel-bundle-fixture` writes one at run time (`component::kernel_package`) from bundles compiled on the machine; the Device test embeds `silu-mul` and names `rmsnorm` (run 51790115513: a Component of 10,392 bytes, loaded in 6.0 ms, its bundle read in 0.05 ms). The checked-in fixture (`tools/component-fixtures/kernel-package`) embeds a small signed test bundle.
 
 ## 2. Generation leases and swap
 
