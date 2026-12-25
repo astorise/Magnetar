@@ -316,6 +316,44 @@ fn locators_outside_the_source_authority_are_refused() {
 }
 
 #[test]
+fn a_locator_cannot_leave_its_authorized_prefix() {
+    let authorized = |prefix: &str, locator: &str| {
+        let authority = ArtifactSourceAuthority {
+            authorized_prefixes: BTreeSet::from([prefix.to_owned()]),
+            ..ArtifactSourceAuthority::default()
+        };
+        authorize_source_locator(KernelArtifactSourceKind::LocalPath, locator, &authority).is_ok()
+    };
+    for prefix in ["/srv/kernels", "/srv/kernels/"] {
+        assert!(authorized(prefix, "/srv/kernels/a.tar"));
+        assert!(authorized(prefix, "/srv/kernels/v1..2/a.tar"));
+        for escape in [
+            "/srv/kernels-other/a.tar",
+            "/srv/kernels/../other/a.tar",
+            "/srv/kernels/x/..",
+            "/srv/kernels/%2e%2E/other/a.tar",
+            "/srv/kernels/..%2Fother/a.tar",
+            "/srv/kernels/..\\other\\a.tar",
+        ] {
+            assert!(!authorized(prefix, escape), "{prefix} let {escape} through");
+        }
+    }
+    assert!(authorized(
+        "oci://registry.internal/k",
+        "oci://registry.internal/k"
+    ));
+    assert!(authorized(
+        "oci://registry.internal/k:",
+        "oci://registry.internal/k:v1"
+    ));
+    assert!(!authorized(
+        "oci://registry.internal",
+        "oci://registry.internal@evil.example/k"
+    ));
+    assert!(!authorized("", "/srv/kernels/a.tar"));
+}
+
+#[test]
 fn transport_digest_does_not_change_the_bundle_identity() {
     let manifest = KernelManifestV1::default();
     let identity = KernelBundleIdentity::from_manifest(&manifest);

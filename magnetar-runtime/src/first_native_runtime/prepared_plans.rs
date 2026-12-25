@@ -153,6 +153,7 @@ pub(super) fn prepare_first_native_plan_serving(
         semantic_graph_fingerprint(graph),
         scope,
     )?;
+    plan.selection_epoch = runtime.kernel_registry().selection_epoch();
     let affinity = ResourceAffinity::new(FallbackClass::Transparent)
         .with_provider(provider.clone())
         .with_execution_context(runtime.context().id());

@@ -7565,7 +7565,7 @@ pub(super) struct ReplayingLifecycle {
 /// One request of a [`ReplayingLifecycle`]: its decode steps so far.
 pub(super) struct ReplayingRequest {
     pub(super) request: GenerationRequest,
-    plans: FirstNativePreparedPlans,
+    pub(super) plans: FirstNativePreparedPlans,
     generated: Vec<TokenId>,
     /// Each step's logits bits, the prefill's first.
     pub(super) steps: Vec<Vec<u32>>,

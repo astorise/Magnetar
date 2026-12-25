@@ -1477,6 +1477,8 @@ pub struct PreparedExecutionPlan {
     pub kv_requirements: Option<PlanKvCacheRequirements>,
     pub guards: Vec<PlanGuard>,
     pub observations: Vec<PreparedExecutionPlanObservation>,
+    /// The registry's selection epoch the bindings were selected at.
+    pub selection_epoch: u64,
     active_leases: u64,
     /// Set by [`Self::mark_stale`] to the urgency of the rebuild that made
     /// this plan stale. A [`PlanRebuildUrgency::RequiredBeforeNewWork`] plan
@@ -1570,6 +1572,7 @@ impl PreparedExecutionPlan {
                 id.clone(),
                 generation,
             )],
+            selection_epoch: 0,
             active_leases: 0,
             stale_urgency: None,
             node_index: PlanNodeIndex::default(),

@@ -1779,11 +1779,12 @@ fn generator_to_canonical_value(generator: &KernelGeneratorMetadata) -> serde_js
     serde_json::Value::Object(entry)
 }
 
-fn is_known_required_extension(_namespace: &str) -> bool {
-    // This change defines the extension *model* only; it recognizes no
-    // specific required extension namespace. "Unknown required extension
-    // SHALL make the manifest unsupported" (spec, "Extensions").
-    false
+fn is_known_required_extension(namespace: &str) -> bool {
+    // "Unknown required extension SHALL make the manifest unsupported"
+    // (spec, "Extensions"). The CUDA launch descriptor is the one known: a
+    // compiled CUDA artifact must carry it. Its data is checked at
+    // preparation, by `artifact_launch_descriptor`.
+    crate::kernel_preparation::is_launch_namespace(namespace)
 }
 
 /// Detects a dependency cycle among artifact digests, implementing "Cycles
@@ -3177,6 +3178,59 @@ fn read_tar_entry_bounded(
     Ok(buffer)
 }
 
+/// Walks an archive's entries under `limits`, checking each path and type
+/// before its bytes reach `entry`. A directory comes with no bytes.
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_archive_entries(
+    mut archive: tar::Archive<impl std::io::Read>,
+    limits: &KernelExchangeArchiveLimits,
+    mut entry_sink: impl FnMut(&str, Option<Vec<u8>>) -> Result<(), KernelManifestError>,
+) -> Result<(), KernelManifestError> {
+    let entries = archive
+        .entries()
+        .map_err(|error| KernelManifestError::InternalError {
+            reason: error.to_string(),
+        })?;
+    let mut entry_count = 0usize;
+    let mut total_bytes: u64 = 0;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| KernelManifestError::InternalError {
+            reason: error.to_string(),
+        })?;
+        entry_count += 1;
+        if entry_count > limits.max_entries {
+            return Err(KernelManifestError::LimitExceeded {
+                limit: "archive-entry-count".into(),
+            });
+        }
+        let entry_type = entry.header().entry_type();
+        let path_buf = entry
+            .path()
+            .map_err(|error| KernelManifestError::InternalError {
+                reason: error.to_string(),
+            })?
+            .into_owned();
+        let path_text = path_buf.to_string_lossy().replace('\\', "/");
+        reject_unsafe_tar_entry_type(entry_type, &path_text)?;
+        validate_bundle_relative_path(&path_text)?;
+
+        if entry_type == tar::EntryType::Directory {
+            entry_sink(&path_text, None)?;
+            continue;
+        }
+
+        let bytes = read_tar_entry_bounded(&mut entry, limits.max_entry_decompressed_bytes)?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > limits.max_total_decompressed_bytes {
+            return Err(KernelManifestError::LimitExceeded {
+                limit: "archive-total-decompressed-bytes".into(),
+            });
+        }
+        entry_sink(&path_text, Some(bytes))?;
+    }
+    Ok(())
+}
+
 /// Extracts a tar (optionally gzip-compressed) Kernel Exchange Bundle
 /// archive into `destination`, implementing "Support archive
 /// representation" and "Allow transport compression" (tasks). Every entry's
@@ -3197,68 +3251,23 @@ pub fn extract_kernel_exchange_archive(
     limits: &KernelExchangeArchiveLimits,
 ) -> Result<KernelExchangeBundle, KernelManifestError> {
     fn extract_entries(
-        mut archive: tar::Archive<impl std::io::Read>,
+        archive: tar::Archive<impl std::io::Read>,
         destination: &Path,
         limits: &KernelExchangeArchiveLimits,
     ) -> Result<(), KernelManifestError> {
-        let entries = archive
-            .entries()
-            .map_err(|error| KernelManifestError::InternalError {
-                reason: error.to_string(),
-            })?;
-        let mut entry_count = 0usize;
-        let mut total_bytes: u64 = 0;
-        for entry in entries {
-            let mut entry = entry.map_err(|error| KernelManifestError::InternalError {
-                reason: error.to_string(),
-            })?;
-            entry_count += 1;
-            if entry_count > limits.max_entries {
-                return Err(KernelManifestError::LimitExceeded {
-                    limit: "archive-entry-count".into(),
-                });
-            }
-            let entry_type = entry.header().entry_type();
-            let path_buf = entry
-                .path()
-                .map_err(|error| KernelManifestError::InternalError {
-                    reason: error.to_string(),
-                })?
-                .into_owned();
-            let path_text = path_buf.to_string_lossy().replace('\\', "/");
-            reject_unsafe_tar_entry_type(entry_type, &path_text)?;
-            validate_bundle_relative_path(&path_text)?;
-
-            if entry_type == tar::EntryType::Directory {
-                fs::create_dir_all(destination.join(&path_text)).map_err(|error| {
-                    KernelManifestError::InternalError {
-                        reason: error.to_string(),
-                    }
-                })?;
-                continue;
-            }
-
-            let bytes = read_tar_entry_bounded(&mut entry, limits.max_entry_decompressed_bytes)?;
-            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-            if total_bytes > limits.max_total_decompressed_bytes {
-                return Err(KernelManifestError::LimitExceeded {
-                    limit: "archive-total-decompressed-bytes".into(),
-                });
-            }
-
-            let target_path = destination.join(&path_text);
+        let io_error = |error: std::io::Error| KernelManifestError::InternalError {
+            reason: error.to_string(),
+        };
+        extract_archive_entries(archive, limits, |path_text, bytes| {
+            let target_path = destination.join(path_text);
+            let Some(bytes) = bytes else {
+                return fs::create_dir_all(target_path).map_err(io_error);
+            };
             if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent).map_err(|error| KernelManifestError::InternalError {
-                    reason: error.to_string(),
-                })?;
+                fs::create_dir_all(parent).map_err(io_error)?;
             }
-            fs::write(&target_path, &bytes).map_err(|error| {
-                KernelManifestError::InternalError {
-                    reason: error.to_string(),
-                }
-            })?;
-        }
-        Ok(())
+            fs::write(&target_path, &bytes).map_err(io_error)
+        })
     }
 
     fs::create_dir_all(destination).map_err(|error| KernelManifestError::InternalError {
@@ -3379,12 +3388,28 @@ pub fn validate_kernel_exchange_bundle(
 
     scan_bundle_for_unsafe_entries(&bundle.root)?;
 
+    validate_bundle_blobs(manifest, limits, |artifact| {
+        if !bundle.blob_path(&artifact.blob.digest).is_file() {
+            return Ok(false);
+        }
+        bundle.verify_embedded_blob(&artifact.blob.digest, artifact.blob.size)?;
+        Ok(true)
+    })
+}
+
+/// The blob and completeness checks every transport runs on a parsed
+/// manifest. `verify` checks one embedded blob and returns whether the
+/// bundle holds it.
+fn validate_bundle_blobs(
+    manifest: KernelManifestV1,
+    limits: &KernelManifestLimits,
+    mut verify: impl FnMut(&KernelManifestArtifact) -> Result<bool, KernelManifestError>,
+) -> Result<ValidatedKernelManifest, KernelManifestError> {
     let mut total_embedded_bytes: u64 = 0;
     for artifact in &manifest.artifacts {
         match artifact.blob.storage_mode {
             KernelArtifactStorageMode::Embedded => {
-                if bundle.blob_path(&artifact.blob.digest).is_file() {
-                    bundle.verify_embedded_blob(&artifact.blob.digest, artifact.blob.size)?;
+                if verify(artifact)? {
                     total_embedded_bytes = total_embedded_bytes.saturating_add(artifact.blob.size);
                 } else if artifact.blob.required {
                     return Err(KernelManifestError::BundleRequiredArtifactMissing {
@@ -3418,6 +3443,80 @@ pub fn validate_kernel_exchange_bundle(
 
     let digest = manifest.digest();
     Ok(ValidatedKernelManifest { manifest, digest })
+}
+
+/// A bundle archive validated in memory: the manifest and the verified bytes
+/// of its embedded blobs, by digest.
+#[derive(Clone, Debug)]
+pub struct KernelExchangeArchiveContents {
+    pub validated: ValidatedKernelManifest,
+    pub blobs: BTreeMap<KernelBlobDigest, std::sync::Arc<[u8]>>,
+}
+
+/// [`validate_kernel_exchange_bundle`] for an archive (tar, or tar.gz) held
+/// in memory, so staged bytes are never written to disk and the bytes that
+/// were checked are the bytes handed on. Entry paths and types are checked
+/// as extraction checks them, and a repeated entry is refused. The
+/// decompressed stream is cut at `limits.max_total_decompressed_bytes`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_kernel_exchange_archive(
+    archive_bytes: &[u8],
+    limits: &KernelManifestLimits,
+    archive_limits: &KernelExchangeArchiveLimits,
+) -> Result<KernelExchangeArchiveContents, KernelManifestError> {
+    use std::io::Read as _;
+    let reader: Box<dyn std::io::Read + '_> = if archive_bytes.starts_with(&[0x1f, 0x8b]) {
+        Box::new(flate2::read::GzDecoder::new(archive_bytes))
+    } else {
+        Box::new(archive_bytes)
+    };
+    // Headers and padding count here too, so this also bounds what the tar
+    // reader itself may buffer.
+    let reader = reader.take(archive_limits.max_total_decompressed_bytes);
+    let mut entries = BTreeMap::new();
+    extract_archive_entries(tar::Archive::new(reader), archive_limits, |path, bytes| {
+        if let Some(bytes) = bytes
+            && entries.insert(path.to_owned(), bytes).is_some()
+        {
+            return Err(KernelManifestError::BundleDuplicateEntry { path: path.into() });
+        }
+        Ok(())
+    })?;
+    let manifest = entries
+        .remove(KERNEL_MANIFEST_FILE_NAME)
+        .ok_or(KernelManifestError::BundleManifestMissing)?;
+    let text = String::from_utf8(manifest).map_err(|error| KernelManifestError::InvalidJson {
+        reason: error.to_string(),
+    })?;
+    let manifest = parse_manifest_json(&text, limits)?;
+    let mut blobs = BTreeMap::new();
+    let validated = validate_bundle_blobs(manifest, limits, |artifact| {
+        let digest = &artifact.blob.digest;
+        if blobs.contains_key(digest) {
+            return Ok(true);
+        }
+        let Some(bytes) = entries.remove(&format!("blobs/{}/{}", digest.algorithm, digest.value))
+        else {
+            return Ok(false);
+        };
+        if bytes.len() as u64 != artifact.blob.size {
+            return Err(KernelManifestError::BundleBlobSizeMismatch {
+                digest: digest.value.clone(),
+                expected: artifact.blob.size,
+                actual: bytes.len() as u64,
+            });
+        }
+        let actual = sha256_hex(&bytes);
+        if actual != digest.value {
+            return Err(KernelManifestError::BundleBlobDigestMismatch {
+                expected: digest.value.clone(),
+                actual,
+            });
+        }
+        blobs.insert(digest.clone(), std::sync::Arc::from(bytes));
+        Ok(true)
+    })?;
+    Ok(KernelExchangeArchiveContents { validated, blobs })
 }
 
 // ---------------------------------------------------------------------
