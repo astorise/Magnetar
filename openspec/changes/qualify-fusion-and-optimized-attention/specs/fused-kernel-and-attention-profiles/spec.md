@@ -30,6 +30,15 @@ Providers SHALL implement explicitly qualified FlashAttention-style or SDPA atte
 - **WHEN** a mask, context length or head arrangement is unsupported
 - **THEN** planning rejects that optimized candidate and retains a valid reference attention path
 
+### Requirement: Attention inputs are named by attributes
+
+Graph validation SHALL refuse an `attention` node's inputs beyond Q, K and V unless an attribute names them. It SHALL require exactly three inputs without `token_selection` true or `latent_kv_width`, four with `token_selection` true, and five with `latent_kv_width`, and SHALL refuse both attributes together.
+
+#### Scenario: A tensor no attribute names
+
+- **WHEN** an `attention` node carries a fourth tensor, such as a mask, and sets neither `token_selection` nor `latent_kv_width`
+- **THEN** graph validation refuses the graph before any node is dispatched
+
 ### Requirement: fused-kernel-and-attention-profiles promotion gate
 
 This profile SHALL remain proposed, contract-only or experimental until all covered action gates pass on an appropriate real checkpoint and real target hardware. Runtime SHALL preserve trust, authoritative ResourceAffinity and MemoryManager admission before optimization ranking. Components SHALL NOT select native implementations or receive native handles. New paths SHALL have a disable control and a qualified fallback or explicit Unsupported outcome, and SHALL NOT grant ambient external authority.
