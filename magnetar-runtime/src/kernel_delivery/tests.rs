@@ -765,6 +765,20 @@ fn a_tampered_blob_is_refused() {
 }
 
 #[test]
+fn an_archive_cut_in_its_blob_is_refused() {
+    let mut delivery = delivery("cut");
+    let blob = delivery
+        .source
+        .bytes
+        .windows(6)
+        .position(|window| window == b"cubin ")
+        .expect("the blob is stored plainly");
+    delivery.source.bytes.truncate(blob + 3);
+    delivery.descriptor.declared_size = delivery.source.bytes.len() as u64;
+    refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Ingestion);
+}
+
+#[test]
 fn a_manifest_other_than_the_one_described_is_refused() {
     let mut described = delivery("described");
     let other = delivery("another");
