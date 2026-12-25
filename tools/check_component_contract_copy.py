@@ -18,6 +18,7 @@ file is updated to match, in one pull request.
 
 import argparse
 import hashlib
+import http.client
 import pathlib
 import re
 import sys
@@ -31,15 +32,24 @@ RAW = "https://raw.githubusercontent.com/astorise/magnetar-component-api/{rev}/w
 
 
 def fetch(url: str) -> bytes:
-    """The file at `url`. Only a 404 says that it does not exist: any other
-    failure is the network's or the server's, and is tried again."""
+    """The file at `url`. Only a 404, 401 or 403 says that it does not exist
+    or may not be seen: any other failure is the network's or the server's,
+    and is tried again."""
     pauses = [2, 5, 15]
     while True:
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
                 return response.read()
+        except (http.client.IncompleteRead, http.client.BadStatusLine) as error:
+            # Not OSError subclasses: a truncated or garbled answer is the
+            # network's, and is tried again like any other transient failure.
+            if not pauses:
+                raise
+            pause = pauses.pop(0)
+            print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
+            time.sleep(pause)
         except OSError as error:
-            if not pauses or getattr(error, "code", None) == 404:
+            if not pauses or getattr(error, "code", None) in (401, 403, 404):
                 raise
             pause = pauses.pop(0)
             print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
@@ -69,7 +79,7 @@ def main() -> int:
         source = RAW.format(rev=API_REV, version=version)
         try:
             api = fetch(source)
-        except OSError as error:
+        except (OSError, http.client.IncompleteRead, http.client.BadStatusLine) as error:
             if getattr(error, "code", None) == 404:
                 print(
                     f"magnetar-component-api has no wit/{version}/ at {API_REV}.\n"

@@ -4,6 +4,7 @@ Run from the repository root:
     PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tools/tests -p "test_*.py" -v
 """
 import contextlib
+import http.client
 import io
 import os
 import sys
@@ -62,6 +63,32 @@ class DownloadTest(unittest.TestCase):
         code, output, tries = self.run_check([http_error(404)])
         self.assertEqual((code, tries), (1, 1), output)
         self.assertIn("Release the version", output)
+
+    def test_an_unauthorized_server_fails_at_once(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                code, output, tries = self.run_check([http_error(status)])
+                self.assertEqual((code, tries), (1, 1), output)
+                self.assertIn("Nothing was compared", output)
+                self.assertNotIn("Release the version", output)
+
+    def test_a_truncated_answer_is_tried_again(self):
+        code, output, tries = self.run_check(
+            [http.client.IncompleteRead(b"partial"), self.contract()]
+        )
+        self.assertEqual((code, tries), (0, 2), output)
+
+    def test_a_garbled_status_line_is_tried_again(self):
+        code, output, tries = self.run_check(
+            [http.client.BadStatusLine("garbage"), self.contract()]
+        )
+        self.assertEqual((code, tries), (0, 2), output)
+
+    def test_a_server_that_stays_truncated_fails_without_blaming_the_version(self):
+        code, output, tries = self.run_check([http.client.IncompleteRead(b"")] * 9)
+        self.assertEqual((code, tries), (1, 4), output)
+        self.assertIn("Nothing was compared", output)
+        self.assertNotIn("Release the version", output)
 
     def test_another_file_fails(self):
         code, output, tries = self.run_check([io.BytesIO(b"package other;")])
