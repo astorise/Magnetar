@@ -6,7 +6,7 @@
 
 ## 2. B01 End to end native half precision
 
-- [ ] 2.1 Implement B01: Validated profiles SHALL preserve F16/BF16 weights, activations, intermediates and KV across ingestion, graph descriptors, preparation and execution, with explicitly declared F32 accumulation or conversion points.
+- [ ] 2.1 Implement B01: Validated profiles SHALL preserve F16/BF16 weights and the KV history (F32 or BF16, as the profile declares) across ingestion, graph descriptors, preparation and execution, with activations and intermediates kept F32 and explicitly declared F32 accumulation or conversion points.
 - [ ] 2.2 Add the positive conformance case: when a qualified half-precision checkpoint generates multiple tokens, verify residency and copy traces demonstrate no mandatory global F32 weight expansion.
 - [x] 2.3 Add the failure/isolation case: when a required operator lacks the selected dtype, verify planning returns Unsupported or selects an explicitly authorized conversion/fallback before execution. Refused, in the two places that plan:
   - where generation plans, when it prepares a Component's graphs: `preparing_a_half_precision_matmul_is_refused_before_any_execution`. An F16 or BF16 matmul is refused with the Kernel registry's `DTypeUnsupported` when the Provider advertises Float32 only, with no invocation, allocation or tensor written, and the same graph in Float32 runs. The test fails when the registry's dtype check is removed.

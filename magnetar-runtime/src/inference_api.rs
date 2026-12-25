@@ -2012,6 +2012,10 @@ fn run_generation_loop_inner(
                     request.request_id, event.node
                 ),
             };
+            let message = match &event.pinned_kernel {
+                Some(kernel) => format!("{message} pinned-kernel={kernel}"),
+                None => message,
+            };
             observer.observe(event.kind, message, correlation_id.clone());
         }
         if let Err(error) = runtime_step.evidence.clone().validate() {

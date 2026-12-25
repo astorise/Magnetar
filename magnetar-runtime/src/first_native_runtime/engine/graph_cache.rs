@@ -100,7 +100,10 @@ pub(crate) fn publish_or_keep(
             (published, fused)
         }
         Err(refusal) => {
-            count_rewrite(stats, Some(&refusal));
+            // Without a fusion, what the gate refuses is `graph` itself.
+            if fused > 0 {
+                count_rewrite(stats, Some(&refusal));
+            }
             (graph.clone(), 0)
         }
     }
@@ -544,6 +547,35 @@ impl CachedGraphs {
         Ok(plans)
     }
 
+    /// Selects `plan`'s Kernels again if a pin or a revocation came after it
+    /// was prepared: a request already running follows both at its next step.
+    pub(crate) fn follow_selection(
+        &self,
+        runtime: &Runtime,
+        instance: &ModelInstanceId,
+        prompt_token_count: u64,
+        plan: &mut PreparedExecutionPlan,
+    ) -> Result<(), InferenceApiError> {
+        if plan.selection_epoch == runtime.kernel_registry().selection_epoch() {
+            return Ok(());
+        }
+        let failed = |reason: String| InferenceApiError::GraphPlanningFailed { reason };
+        let provider = plan
+            .scope
+            .provider
+            .clone()
+            .ok_or_else(|| failed("the prepared plan names no Provider".into()))?;
+        let plans = self
+            .prepared_plans(runtime, instance, prompt_token_count, &provider)
+            .map_err(|error| failed(error.to_string()))?;
+        *plan = if plan.scope.phase == PreparedExecutionPhase::Prefill {
+            plans.prefill
+        } else {
+            plans.decode
+        };
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn preparations(&self) -> u64 {
         self.preparations.load(std::sync::atomic::Ordering::Relaxed)
@@ -659,9 +691,8 @@ pub(in crate::first_native_runtime) fn provider_advertises_operator(
     operator: &str,
 ) -> bool {
     let registry = runtime.kernel_registry();
-    registry.entries().any(|entry| {
-        entry.active
-            && &entry.advertisement.id.provider == provider
+    registry.selectable_entries().any(|entry| {
+        &entry.advertisement.id.provider == provider
             && entry.advertisement.implemented_operator.name() == operator
             && registry
                 .active_prepared_kernel(&entry.advertisement.id)

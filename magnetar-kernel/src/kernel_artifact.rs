@@ -541,6 +541,12 @@ impl fmt::Display for PreparedKernelId {
 pub struct PreparedKernelIdAllocator(u64);
 
 impl PreparedKernelIdAllocator {
+    /// An allocator whose ids follow `base`, for an owner that must not
+    /// collide with allocators that count from the start.
+    pub const fn starting_after(base: u64) -> Self {
+        Self(base)
+    }
+
     pub fn allocate(&mut self) -> PreparedKernelId {
         self.0 += 1;
         PreparedKernelId(self.0)

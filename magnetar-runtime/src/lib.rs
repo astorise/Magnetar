@@ -53,12 +53,21 @@ pub use magnetar_kernel::kernel;
 pub use magnetar_kernel::kernel_artifact;
 pub use magnetar_kernel::kernel_artifact_ingestion;
 pub use magnetar_kernel::kernel_artifact_manifest;
+pub use magnetar_kernel::kernel_artifact_source;
 pub use magnetar_kernel::kernel_autotuning;
 pub use magnetar_kernel::kernel_benchmark;
 pub use magnetar_kernel::kernel_cache;
 pub use magnetar_kernel::kernel_compilation;
+pub use magnetar_kernel::kernel_delivery_lifecycle;
 pub use magnetar_kernel::kernel_dispatch;
 pub use magnetar_kernel::kernel_execution_plan;
+pub use magnetar_kernel::kernel_execution_trust;
+pub mod kernel_delivery;
+pub use kernel_delivery::{
+    DeliveredKernel, KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest,
+    KernelDeliveryStep, KernelPinRefusal, KernelPinRefusalReason, KernelPreparationTicket,
+    KernelRevocation, PreparedKernelDelivery,
+};
 pub mod kernel_execution_config;
 pub mod kernel_generation_leases;
 pub use magnetar_kernel::kernel_measured_selection;

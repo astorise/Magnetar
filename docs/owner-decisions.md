@@ -381,29 +381,47 @@ Reasons:
 Reopen when a profile shows activations bounding a phase, or a Device whose Kernels only take
 half-precision operands.
 
-**I9 Packed weights are multiplied with `f32` activations by default on CUDA (2026-12-25).**
-Taken by the owner. The decode-step matmuls over packed weights rounded their activations to
-int8 by default; now they do so only on request (`MAGNETAR_CUDA_INT8_ACTIVATIONS=1`).
-Reason: A3 and principle 2. On three GGUF checkpoints (run 51680853135, 48 texts, 128 greedy
-tokens each) int8 activations changed the tokens of 18 to 28 texts, and `f32` activations of
-none. Cost, on the same run and one RTX 3060: the time per token goes from 3.28 to 3.41 ms for
-`Q8_0`, from 6.18 to 8.08 ms for `Q4_K_M` and from 7.38 to 12.47 ms for `Q5_K_M`; the bytes on
-the Device do not change. Int8 stays within A3's limit for an option (perplexity +0.16 % at
-most).
-The new default was then run on more checkpoints (run 51728366714, 64 tokens). It gives the
-tokens of the dequantized weights on Qwen2.5-0.5B in `Q8_0`, GPTQ and AWQ. On Mistral-7B the
-time per token goes from 25.9 to 28.1 ms in `Q8_0`, from 17.2 to 24.3 ms in `Q4_K_M` and from
-18.2 to 34.8 ms in `IQ4_XS` (int8 figure of the scheduled run 51557147530 for the last). `IQ4` had no `f32` Kernel when the decision was taken, so its cost
-was not among the figures above.
-Three cases keep int8 activations by default, because the Provider has no other Kernel that
-reads them packed: `Q2_K` and `Q3_K`, the IQ2 and IQ3 formats, and the expert arena, whatever
-its formats. This is an exception to A3, not a pass: dequantizing them takes the memory that
-principle 1 protects, and what int8 costs them in quality is not measured (task 7.5 of
-`qualify-real-checkpoint-performance`). `MAGNETAR_CUDA_INT8_ACTIVATIONS=0` turns it off for them
-too.
-Not covered: the optimized CPU Provider, which has its own switch
-(`MAGNETAR_CPU_INT8_ACTIVATIONS`) and still rounds by default. It has not been measured
-against A3.
+## J. Packed GGUF weights on CUDA (2026-12-25)
+
+**J1 `f32` activations by default for packed weights on CUDA (2026-12-25).** Taken by the tech
+lead under the owner's delegation, 2026-12-25. **Not yet ratified by the owner**; it is
+reversible like the others and stays open until the owner ratifies it. Today the decode-step
+matmuls over packed weights round their activations to int8 by default. Run 51680853135
+(`openspec/changes/qualify-real-checkpoint-performance/design.md`, "Evidence: GGUF weights
+read packed"; one RTX 3060; Qwen2.5 0.5B `Q8_0`, 1.5B `Q4_K_M` and 1.5B `Q5_K_M`; 48 texts of
+512 tokens, 128 greedy tokens each) gives:
+- Texts with the same 128 greedy tokens: 48 of 48 with `f32` activations, against 30, 26 and 20
+  of 48 with int8.
+- Perplexity change against the dequantized weights: 0.0000 % with `f32` activations, against
+  +0.05 to +0.16 % with int8.
+- Time per token: 3.41 to 12.47 ms with `f32` activations, against 3.28 to 7.38 ms with int8.
+
+Decision: `f32` is the default for the formats that have an `f32`-activation Kernel, and int8
+stays an explicit option (`MAGNETAR_CUDA_INT8_ACTIVATIONS=1`).
+
+*Exception, once CUDA#131 is pinned:* `Q2_K`, `Q3_K`, IQ2, IQ3 and the expert arena have no
+`f32`-activation Kernel and keep int8 activations, the default included. They are not measured
+in run 51680853135, so this record does not qualify them. They need their own measurement,
+or a separate exception to A3 with its reason, before they change.
+
+*Why:* principle 2 (quality is a hard gate, not a trade). Int8 changes greedy output on 18 to
+28 texts of 48, so it is an option, not the default; the speed it buys is kept for those who
+set it.
+
+**J2 J1 is ratified (2026-12-25).** Taken by the owner: `f32` activations by default, int8 as an
+explicit option.
+- *More checkpoints* (run 51728366714, 64 tokens). The default gives the tokens of the
+  dequantized weights on Qwen2.5-0.5B in `Q8_0`, GPTQ and AWQ. On Mistral-7B the time per token
+  goes from 25.9 to 28.1 ms in `Q8_0`, from 17.2 to 24.3 ms in `Q4_K_M` and from 18.2 to 34.8 ms
+  in `IQ4_XS` (the last int8 figure is from run 51557147530). `Q4_0`, `Q4Zp`, `IQ4_NL` and
+  `IQ4_XS` got their `f32` Kernels after J1, so their cost was not among its figures.
+- *Exception to A3*, taken under the owner's delegation: `Q2_K`, `Q3_K`, IQ2, IQ3 and the expert
+  arena keep int8 activations by default. The Provider has no other Kernel that reads them packed, and dequantizing them takes
+  the memory that principle 1 protects. What int8 costs them in quality is not measured (task 7.5
+  of `qualify-real-checkpoint-performance`). `MAGNETAR_CUDA_INT8_ACTIVATIONS=0` turns it off for
+  them too.
+- *Not covered:* the optimized CPU Provider, which has its own switch
+  (`MAGNETAR_CPU_INT8_ACTIVATIONS`), still rounds by default and has not been measured against A3.
 
 ## What this unblocks
 

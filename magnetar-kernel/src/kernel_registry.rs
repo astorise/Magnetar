@@ -531,6 +531,12 @@ pub struct KernelRegistry {
     /// "Revocation Of Active Kernel": "Runtime SHALL stop new dispatches to
     /// it."
     revoked_kernels: BTreeSet<String>,
+    /// Kernels backed by an external artifact: none is selectable without a
+    /// pin, so preparing one changes nothing that runs.
+    pin_only_kernels: BTreeSet<String>,
+    /// The pin-only kernels an operator's configuration pinned.
+    pinned_kernels: BTreeSet<String>,
+    selection_epoch: u64,
     /// Replaced, by every method that changes what a selection can return,
     /// with a value no registry has had (`next_registry_revision`), so a caller holding selections made earlier (a cached
     /// Prepared Execution Plan) can tell whether they still stand.
@@ -917,6 +923,8 @@ impl KernelRegistry {
         self.revision = next_registry_revision();
         let key = kernel.stable_key();
         self.revoked_kernels.insert(key.clone());
+        self.pinned_kernels.remove(&key);
+        self.selection_epoch += 1;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.active = false;
             entry.invalidation_reason = Some(reason.into());
@@ -1015,6 +1023,69 @@ impl KernelRegistry {
             advertisement,
             KernelRegistrationAuthority::RuntimeTestFixture,
         )
+    }
+
+    /// Registers a Provider-prepared external kernel under Provider
+    /// authority. It is held back from selection until [`Self::pin_kernel`].
+    /// A key already registered is refused rather than replaced.
+    pub fn register_external_advertisement(
+        &mut self,
+        advertisement: KernelAdvertisement,
+    ) -> Result<(), KernelRegistryError> {
+        self.revision = next_registry_revision();
+        let key = advertisement.id.stable_key();
+        if self.entries.contains_key(&key) || self.revoked_kernels.contains(&key) {
+            return Err(KernelRegistryError::AdvertisementInvalid(format!(
+                "kernel {key} is already known to the registry"
+            )));
+        }
+        self.pin_only_kernels.insert(key.clone());
+        self.register_advertisement(advertisement, KernelRegistrationAuthority::Provider)
+            .inspect_err(|_| {
+                self.pin_only_kernels.remove(&key);
+            })
+    }
+
+    /// Pins an external kernel: it ranks first where it is compatible, for a
+    /// request bound to its own Provider and Device.
+    pub fn pin_kernel(&mut self, kernel: &KernelId) -> Result<(), KernelRegistryError> {
+        self.revision = next_registry_revision();
+        let key = kernel.stable_key();
+        if self.revoked_kernels.contains(&key) {
+            return Err(KernelRegistryError::KernelRevoked { kernel: key });
+        }
+        if !self.pin_only_kernels.contains(&key)
+            || !self.entries.get(&key).is_some_and(|entry| entry.active)
+        {
+            return Err(KernelRegistryError::PromotionNotEligible { kernel: key });
+        }
+        self.pinned_kernels.insert(key);
+        self.selection_epoch += 1;
+        Ok(())
+    }
+
+    /// Changes with every pin and revocation. A plan or a captured step made
+    /// before it may name a kernel that selection no longer gives.
+    pub fn selection_epoch(&self) -> u64 {
+        self.selection_epoch
+    }
+
+    pub fn is_pinned(&self, kernel: &KernelId) -> bool {
+        !self.pinned_kernels.is_empty()
+            && kernel.with_stable_key(|key| self.pinned_kernels.contains(key))
+    }
+
+    /// The entries that can take part in execution: active, and not an
+    /// external kernel awaiting a pin. Whatever reads advertisements to shape
+    /// what runs (features, memory classes) reads these.
+    pub fn selectable_entries(&self) -> impl Iterator<Item = &KernelRegistryEntry> {
+        self.entries
+            .iter()
+            .filter(|(key, entry)| {
+                entry.active
+                    && (!self.pin_only_kernels.contains(*key) || self.pinned_kernels.contains(*key))
+            })
+            .map(|(_, entry)| entry)
     }
 
     pub fn register_advertisement(
@@ -1138,8 +1209,19 @@ impl KernelRegistry {
             });
         }
         candidates.sort_by_key(|candidate| {
+            // A pinned kernel leads the compatible ones; a held-back one
+            // trails, so that it never names why a selection failed.
+            let external = !self.pin_only_kernels.is_empty()
+                && candidate
+                    .kernel
+                    .with_stable_key(|key| self.pin_only_kernels.contains(key));
             (
                 !candidate.compatible,
+                if candidate.compatible {
+                    !external
+                } else {
+                    external
+                },
                 candidate.fallback_rank,
                 candidate.pressure_score,
                 candidate.estimated_cost,
@@ -1185,11 +1267,15 @@ impl KernelRegistry {
                         .with_redacted_metadata("rank", candidate.fallback_rank.to_string())
                 }),
         );
-        observations.push(
+        let mut selected_observation =
             KernelObservation::new(KernelObservationKind::KernelSelected)
                 .with_kernel(&selected_candidate.kernel)
-                .with_redacted_metadata("request_id", request.request_id.clone()),
-        );
+                .with_redacted_metadata("request_id", request.request_id.clone());
+        if self.is_pinned(&selected_candidate.kernel) {
+            selected_observation =
+                selected_observation.with_redacted_metadata("selection", "pinned");
+        }
+        observations.push(selected_observation);
         Ok(KernelSelectionResult {
             request_id: request.request_id.clone(),
             selected,
@@ -1218,6 +1304,30 @@ impl KernelRegistry {
                 advertisement,
                 KernelCandidateRejection::StaleRegistryEntry,
             );
+        }
+        if !self.pin_only_kernels.is_empty() {
+            let key = advertisement.id.stable_key();
+            if self.pin_only_kernels.contains(&key) {
+                if !self.pinned_kernels.contains(&key) {
+                    return KernelCandidate::rejected(
+                        advertisement,
+                        KernelCandidateRejection::PolicyDenied,
+                    );
+                }
+                // A pin moves no work: the request must already be bound to
+                // this Provider, and to the Device the kernel is loaded on.
+                if request.affinity.provider() != Some(&advertisement.id.provider)
+                    || request
+                        .affinity
+                        .device()
+                        .is_some_and(|device| !advertisement.devices.contains(device))
+                {
+                    return KernelCandidate::rejected(
+                        advertisement,
+                        KernelCandidateRejection::ResourceAffinityConflict,
+                    );
+                }
+            }
         }
         if !advertisement
             .id
@@ -1571,6 +1681,11 @@ fn pressure_score(pressure: ProviderPressureLevel) -> u32 {
 }
 
 fn shape_compatible(advertisement: &KernelAdvertisement, request: &KernelSelectionRequest) -> bool {
+    if let Some(operands) = &advertisement.shape.operands
+        && !operands.matches(&request.inputs, &request.outputs)
+    {
+        return false;
+    }
     request
         .inputs
         .iter()
