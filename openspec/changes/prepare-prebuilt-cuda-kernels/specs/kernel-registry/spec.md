@@ -2,12 +2,17 @@
 
 ### Requirement: Candidates From Provider-Prepared Artifacts
 
-The Runtime SHALL register the advertisement of a prepared external kernel under Provider authority, bound to its bundle identity and blob digest as a prepared generation, beside the Provider's built-in kernels for the same operator. It SHALL rank such candidates by the normal selection policy after eligibility filtering.
+The Runtime SHALL register the advertisement of a prepared external kernel under Provider authority, bound to its bundle identity and blob digest as a prepared generation, beside the Provider's built-in kernels for the same operator. Preparing a kernel SHALL NOT change what runs: such a candidate SHALL stay out of selection until the configuration pins it, since nothing has measured it against the built-in kernel yet.
 
 #### Scenario: Two candidates for one operator
 
-- **WHEN** a prepared `silu-mul` and the built-in `silu-mul` are both eligible
-- **THEN** selection ranks them by policy, and the selection explanation names the bundle identity of the external one
+- **WHEN** a prepared `silu-mul` and the built-in `silu-mul` are both registered and no pin names the prepared one
+- **THEN** the built-in one is selected, whatever their names and registration order
+
+#### Scenario: A pinned candidate
+
+- **WHEN** the configuration pins the prepared `silu-mul` and it is compatible with the request, which is bound to its Provider and Device
+- **THEN** it is selected before the built-in one, and the selection observation names it as pinned
 
 ### Requirement: Explicit Pin For Experiments
 
