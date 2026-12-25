@@ -18,6 +18,7 @@ file is updated to match, in one pull request.
 
 import argparse
 import hashlib
+import http.client
 import pathlib
 import re
 import sys
@@ -30,16 +31,20 @@ RUNTIME_FILE = pathlib.Path("magnetar-runtime/wit/model-component-graph.wit")
 RAW = "https://raw.githubusercontent.com/astorise/magnetar-component-api/{rev}/wit/{version}/model-component-graph.wit"
 
 
+NOT_TRANSIENT = {401, 403, 404}
+
+
 def fetch(url: str) -> bytes:
-    """The file at `url`. Only a 404 says that it does not exist: any other
-    failure is the network's or the server's, and is tried again."""
+    """The file at `url`. A 401, 403 or 404 answer is raised at once: the
+    request is refused or the file does not exist. Any other failure (network,
+    busy or failing server, a body cut short) is tried again."""
     pauses = [2, 5, 15]
     while True:
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
                 return response.read()
-        except OSError as error:
-            if not pauses or getattr(error, "code", None) == 404:
+        except (OSError, http.client.HTTPException) as error:
+            if not pauses or getattr(error, "code", None) in NOT_TRANSIENT:
                 raise
             pause = pauses.pop(0)
             print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
@@ -69,7 +74,7 @@ def main() -> int:
         source = RAW.format(rev=API_REV, version=version)
         try:
             api = fetch(source)
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             if getattr(error, "code", None) == 404:
                 print(
                     f"magnetar-component-api has no wit/{version}/ at {API_REV}.\n"

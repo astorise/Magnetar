@@ -27,3 +27,13 @@ The Runtime SHALL accept, from its policy configuration only, an explicit pin of
 
 - **WHEN** a pinned kernel is revoked while a request that uses it is decoding
 - **THEN** the request's next step selects the built-in kernel, and no captured step runs the revoked one
+
+### Requirement: Pinned Manifest Digest Trust
+
+The Runtime SHALL treat a bundle whose manifest digest the operator pins (`pinned_manifest_digests`) as trusted without a publisher. This is by design: a pinned digest names no publisher and grants no execution permission. A bundle trusted only by such a pin SHALL be refused at the permission step, even when it also carries a signature.
+
+#### Scenario: A pinned digest permits nothing
+
+- **WHEN** a bundle whose manifest digest is pinned is delivered without a publisher permission, with or without a signature
+- **THEN** the delivery is refused at the permission step, before the Provider is asked to prepare it (test `a_pinned_manifest_digest_is_trusted_and_permits_nothing`)
+
