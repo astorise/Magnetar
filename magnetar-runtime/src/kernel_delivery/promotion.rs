@@ -1,0 +1,353 @@
+//! Promotion of delivered kernels: one [`TargetPromotionController`] per
+//! operator drives the pin in force.
+//!
+//! A generation is what serves an operator: 0 is no pin, the built-in
+//! kernels, and each delivered bundle has its own number. The caller measures
+//! (`ab_comparison`) and observes; nothing here measures, reads a clock or
+//! runs on a token step. A swap reaches the next plan, never a running one.
+//!
+//! A swap or a revocation made outside can change what serves. Every method
+//! looks first, and the controller continues from what it finds.
+
+use std::{error::Error, fmt};
+
+use super::*;
+use crate::tuning_promotion::{
+    AbEvidence, DeviceTarget, GuardObservation, HardwareTarget, ObservationOutcome,
+    ObservationWindows, PromotionPolicy, PromotionRecord, RollbackRecord,
+    TargetPromotionController, TuningPromotionError,
+};
+
+const BUILT_IN: PreparedKernelGeneration = PreparedKernelGeneration::new(0);
+
+/// The promotion of one operator.
+pub(super) struct OperatorPromotion {
+    controller: TargetPromotionController,
+    windows: ObservationWindows,
+    /// The last tick of the rollback window of the promotion in force, and the
+    /// bundle it replaced.
+    release: Option<(u64, KernelBundleIdentity)>,
+}
+
+impl OperatorPromotion {
+    fn continue_from(&mut self, generation: PreparedKernelGeneration) {
+        if generation != self.controller.active() {
+            self.release = None;
+        }
+        self.controller.continue_from(generation);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum KernelPromotionError {
+    /// [`Runtime::start_kernel_promotions`] was not called for the operator.
+    NotStarted,
+    /// The operator has its promotions: starting again would forget its bars.
+    AlreadyStarted,
+    UnknownProvider {
+        provider: String,
+    },
+    /// The Provider prepares no kernel for the architecture, or CPU model.
+    UndeclaredArchitecture {
+        architecture: String,
+    },
+    /// No bundle of the operator has this number.
+    UnknownGeneration(PreparedKernelGeneration),
+    /// The candidate cannot be pinned, and is not promoted.
+    Pin(KernelPinRefusal),
+    Controller(TuningPromotionError),
+}
+
+impl fmt::Display for KernelPromotionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotStarted => f.write_str("kernel promotions are not started for the operator"),
+            Self::AlreadyStarted => {
+                f.write_str("kernel promotions are already started for the operator")
+            }
+            Self::UnknownProvider { provider } => write!(f, "no Provider '{provider}'"),
+            Self::UndeclaredArchitecture { architecture } => {
+                write!(f, "the Provider prepares no kernel for '{architecture}'")
+            }
+            Self::UnknownGeneration(generation) => {
+                write!(f, "no bundle is generation {}", generation.value())
+            }
+            Self::Pin(refusal) => write!(f, "{refusal}"),
+            Self::Controller(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl Error for KernelPromotionError {}
+
+/// The promotions of one operator. It names bundles and holds measured
+/// summaries, never a payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelPromotionReport {
+    pub target: HardwareTarget,
+    /// What serves now.
+    pub generation: PreparedKernelGeneration,
+    /// Its bundle; `None` for the built-in kernels.
+    pub bundle: Option<KernelBundleIdentity>,
+    pub decisions: Vec<PromotionRecord>,
+    pub rollbacks: Vec<RollbackRecord>,
+    /// The bundles that only new evidence can promote again.
+    pub barred: Vec<KernelBundleIdentity>,
+}
+
+impl Runtime {
+    /// The number of `bundle` among the generations of `operator`, 0 for no
+    /// bundle: what `ab_comparison::AbSpec` names. It stays for the life of
+    /// the Runtime. `None` if the bundle was never delivered for the operator.
+    pub fn kernel_generation(
+        &mut self,
+        operator: &OperatorId,
+        bundle: Option<&KernelBundleIdentity>,
+    ) -> Option<PreparedKernelGeneration> {
+        let Some(bundle) = bundle else {
+            return Some(BUILT_IN);
+        };
+        let state = &mut self.kernel_delivery;
+        let numbered = state.generations.entry(operator.clone()).or_default();
+        let index = match numbered.iter().position(|known| known == bundle) {
+            Some(index) => index,
+            None => {
+                state.delivered.values().find(|kernel| {
+                    kernel.operator == *operator && kernel.record.identity() == bundle
+                })?;
+                numbered.push(bundle.clone());
+                numbered.len() - 1
+            }
+        };
+        Some(PreparedKernelGeneration::new(index as u64 + 1))
+    }
+
+    /// The bundle of a generation: `Some(None)` for the built-in kernels.
+    fn generation_bundle(
+        &self,
+        operator: &OperatorId,
+        generation: PreparedKernelGeneration,
+    ) -> Option<Option<KernelBundleIdentity>> {
+        if generation == BUILT_IN {
+            return Some(None);
+        }
+        let index = usize::try_from(generation.value() - 1).ok()?;
+        let bundle = self.kernel_delivery.generations.get(operator)?.get(index)?;
+        Some(Some(bundle.clone()))
+    }
+
+    fn generation_in_force(&mut self, operator: &OperatorId) -> PreparedKernelGeneration {
+        let bundle = self.pinned_bundle(operator).cloned();
+        // A pinned bundle was delivered, so it has a number.
+        self.kernel_generation(operator, bundle.as_ref())
+            .unwrap_or(BUILT_IN)
+    }
+
+    /// Starts deciding the promotions of `operator` on `target`, from what
+    /// serves it now. The target's driver or runtime major version is the
+    /// caller's word: no Provider reports it.
+    pub fn start_kernel_promotions(
+        &mut self,
+        operator: &OperatorId,
+        target: HardwareTarget,
+        policy: PromotionPolicy,
+        windows: ObservationWindows,
+    ) -> Result<(), KernelPromotionError> {
+        if self.kernel_delivery.promotions.contains_key(operator) {
+            return Err(KernelPromotionError::AlreadyStarted);
+        }
+        let provider = self
+            .providers()
+            .provider_arc(target.provider())
+            .ok_or_else(|| KernelPromotionError::UnknownProvider {
+                provider: target.provider().to_owned(),
+            })?;
+        let architecture = match target.device() {
+            DeviceTarget::Accelerator { architecture } => architecture,
+            DeviceTarget::Cpu { model, .. } => model,
+        };
+        if !provider.kernel_preparation_api().is_some_and(|api| {
+            api.capability()
+                .targets
+                .iter()
+                .any(|declared| &declared.architecture == architecture)
+        }) {
+            return Err(KernelPromotionError::UndeclaredArchitecture {
+                architecture: architecture.clone(),
+            });
+        }
+        let active = self.generation_in_force(operator);
+        self.kernel_delivery.promotions.insert(
+            operator.clone(),
+            OperatorPromotion {
+                controller: TargetPromotionController::new(target, active, policy, windows),
+                windows,
+                release: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Runs `run` on the operator's promotion, brought up to what serves now.
+    fn with_promotion<T>(
+        &mut self,
+        operator: &OperatorId,
+        run: impl FnOnce(&mut Self, &mut OperatorPromotion) -> Result<T, KernelPromotionError>,
+    ) -> Result<T, KernelPromotionError> {
+        let in_force = self.generation_in_force(operator);
+        let mut promotion = self
+            .kernel_delivery
+            .promotions
+            .remove(operator)
+            .ok_or(KernelPromotionError::NotStarted)?;
+        promotion.continue_from(in_force);
+        let result = run(self, &mut promotion);
+        self.kernel_delivery
+            .promotions
+            .insert(operator.clone(), promotion);
+        result
+    }
+
+    /// Decides `evidence` and, if it promotes, pins its candidate. An offer
+    /// for manual promotion applies only with `operator_approves_manual`. A
+    /// candidate that cannot be pinned leaves the controller as it was.
+    pub fn submit_kernel_evidence(
+        &mut self,
+        operator: &OperatorId,
+        evidence: AbEvidence,
+        operator_approves_manual: bool,
+    ) -> Result<PromotionRecord, KernelPromotionError> {
+        self.with_promotion(operator, |runtime, promotion| {
+            let mut controller = promotion.controller.clone();
+            let previous = controller.active();
+            let candidate = evidence.candidate;
+            let decision = controller.submit(evidence.clone(), operator_approves_manual);
+            let promoted = controller.active() != previous;
+            if promoted {
+                let bundle = runtime
+                    .generation_bundle(operator, candidate)
+                    .ok_or(KernelPromotionError::UnknownGeneration(candidate))?;
+                let replaced = runtime
+                    .swap_kernel_pin(operator, bundle.as_ref())
+                    .map_err(KernelPromotionError::Pin)?;
+                let deadline = controller
+                    .now_tick()
+                    .saturating_add(promotion.windows.rollback_window_ticks());
+                promotion.release = replaced.map(|replaced| (deadline, replaced));
+            }
+            promotion.controller = controller;
+            Ok(PromotionRecord {
+                evidence,
+                decision,
+                promoted,
+            })
+        })
+    }
+
+    /// Feeds one observation of the promoted kernel. A regression inside the
+    /// observation window pins what it replaced, or nothing if that can no
+    /// longer be pinned, and releases the regressed kernel.
+    pub fn observe_promoted_kernel(
+        &mut self,
+        operator: &OperatorId,
+        observation: &GuardObservation,
+    ) -> Result<ObservationOutcome, KernelPromotionError> {
+        self.with_promotion(operator, |runtime, promotion| {
+            let outcome = promotion
+                .controller
+                .observe(observation)
+                .map_err(KernelPromotionError::Controller)?;
+            if let ObservationOutcome::RolledBack(record) = &outcome {
+                runtime.pin_rolled_back(operator, promotion, record.to);
+            }
+            Ok(outcome)
+        })
+    }
+
+    /// An operator's rollback of the promotion in force, while its rollback
+    /// window is open.
+    pub fn request_kernel_rollback(
+        &mut self,
+        operator: &OperatorId,
+    ) -> Result<RollbackRecord, KernelPromotionError> {
+        self.with_promotion(operator, |runtime, promotion| {
+            let record = promotion
+                .controller
+                .request_rollback()
+                .map_err(KernelPromotionError::Controller)?;
+            runtime.pin_rolled_back(operator, promotion, record.to);
+            Ok(record)
+        })
+    }
+
+    fn pin_rolled_back(
+        &mut self,
+        operator: &OperatorId,
+        promotion: &mut OperatorPromotion,
+        to: PreparedKernelGeneration,
+    ) {
+        let pinned = self
+            .generation_bundle(operator, to)
+            .is_some_and(|bundle| self.swap_kernel_pin(operator, bundle.as_ref()).is_ok());
+        if !pinned {
+            // Unpinning is never refused.
+            let _ = self.swap_kernel_pin(operator, None);
+            promotion.controller.continue_from(BUILT_IN);
+        }
+        // The regressed kernel is not one to swap back to.
+        self.end_kernel_rollback(operator);
+        promotion.release = None;
+    }
+
+    /// Advances the operator's ticks. Once the rollback window of the
+    /// promotion in force has ended, the kernel it replaced is no longer kept.
+    pub fn advance_kernel_promotions(
+        &mut self,
+        operator: &OperatorId,
+        ticks: u64,
+    ) -> Result<u64, KernelPromotionError> {
+        self.with_promotion(operator, |runtime, promotion| {
+            let now = promotion
+                .controller
+                .advance(ticks)
+                .map_err(KernelPromotionError::Controller)?;
+            if let Some((_, replaced)) = promotion.release.take_if(|(deadline, _)| now > *deadline)
+                // An explicit swap may have kept another bundle since.
+                && runtime.kernel_delivery.rollback.get(operator) == Some(&replaced)
+            {
+                runtime.end_kernel_rollback(operator);
+            }
+            Ok(now)
+        })
+    }
+
+    /// What serves `operator` and what was decided for it. `None` if its
+    /// promotions were not started.
+    pub fn kernel_promotion_report(
+        &mut self,
+        operator: &OperatorId,
+    ) -> Option<KernelPromotionReport> {
+        self.with_promotion(operator, |runtime, promotion| {
+            let controller = &promotion.controller;
+            let numbered = runtime.kernel_delivery.generations.get(operator);
+            let barred = numbered
+                .into_iter()
+                .flatten()
+                .zip(1..)
+                .filter(|(_, number)| controller.is_barred(PreparedKernelGeneration::new(*number)))
+                .map(|(bundle, _)| bundle.clone())
+                .collect();
+            Ok(KernelPromotionReport {
+                target: controller.target().clone(),
+                generation: controller.active(),
+                bundle: runtime
+                    .generation_bundle(operator, controller.active())
+                    .flatten(),
+                decisions: controller.decisions().to_vec(),
+                rollbacks: controller.rollbacks().to_vec(),
+                barred,
+            })
+        })
+        .ok()
+    }
+}

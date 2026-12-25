@@ -26,10 +26,10 @@
 //!   execution privilege. Any violation is a named rejection and the current
 //!   generation continues.
 //!
-//! Not wired here: the bootstrap that produces the gain interval, the swap of
-//! a generation in a Provider or the registry, the drain of a retired module,
-//! and the cryptographic check of a signature. The signature check is an
-//! injected trait, so this module has no crypto dependency.
+//! The bootstrap that produces the gain interval is `ab_comparison`, and the
+//! swap of the pinned kernel is `kernel_delivery::promotion`, which drives a
+//! controller per operator. Not wired: the cryptographic check of a signature.
+//! It is an injected trait, so this module has no crypto dependency.
 
 use crate::binding::ProviderBinding;
 use crate::kernel_artifact::PreparedKernelGeneration;
@@ -123,6 +123,9 @@ fn validate_identifier(field: &'static str, value: &str) -> Result<(), TuningPro
     }
 }
 
+/// How Providers are named: `magnetar:provider/cuda`.
+const PROVIDER_NAMESPACE: &str = "magnetar:provider/";
+
 // ---------------------------------------------------------------------
 // Hardware target identity (serve task 3.1)
 // ---------------------------------------------------------------------
@@ -151,13 +154,23 @@ pub struct HardwareTarget {
 
 impl HardwareTarget {
     /// Builds a target, rejecting identifiers outside the identifier alphabet
-    /// and a driver major version of zero.
+    /// and a driver major version of zero. A Provider may be given by its full
+    /// name, `magnetar:provider/<identifier>`.
     pub fn new(
         provider: &str,
         device: DeviceTarget,
         driver_major: u32,
     ) -> Result<Self, TuningPromotionError> {
-        validate_identifier("provider", provider)?;
+        // The only `/` accepted: the key stays unambiguous.
+        let short = provider
+            .strip_prefix(PROVIDER_NAMESPACE)
+            .unwrap_or(provider);
+        if !is_identifier(short) {
+            return Err(TuningPromotionError::InvalidIdentifier {
+                field: "provider",
+                value: provider.to_owned(),
+            });
+        }
         match &device {
             DeviceTarget::Accelerator { architecture } => {
                 validate_identifier("device architecture", architecture)?;
@@ -826,6 +839,17 @@ impl TargetPromotionController {
             tick: self.now_tick,
             evidence_id,
         });
+    }
+
+    /// Continues from `generation`, put in force by something else than this
+    /// controller: the promotion in progress ends, and with it its rollback.
+    /// Bars, decisions and rollbacks stay. Does nothing if it is active.
+    pub fn continue_from(&mut self, generation: PreparedKernelGeneration) {
+        if generation != self.active {
+            self.active = generation;
+            self.promoted = None;
+            self.retained = None;
+        }
     }
 
     /// Feeds one observation of the promoted generation. A correctness failure or

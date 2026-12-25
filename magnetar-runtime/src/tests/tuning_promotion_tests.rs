@@ -1183,3 +1183,43 @@ fn the_canonical_encoding_is_unambiguous_across_adjacent_privileges() {
     right.requested_privileges = BTreeSet::from(["ab".to_owned(), "c".to_owned()]);
     assert_ne!(left.canonical_digest(), right.canonical_digest());
 }
+
+#[test]
+fn a_target_takes_a_provider_by_its_full_name() {
+    let named = |name| HardwareTarget::new(name, accelerator("sm_86"), 12);
+    assert_eq!(
+        named("magnetar:provider/cuda:1")
+            .expect("target")
+            .provider(),
+        "magnetar:provider/cuda:1"
+    );
+    assert!(named("magnetar:provider/cu/da").is_err());
+    assert!(named("magnetar:provider/").is_err());
+}
+
+#[test]
+fn a_generation_put_in_force_elsewhere_ends_the_promotion() {
+    let mut controller = controller();
+    controller.submit(evidence(110, 80), false);
+    assert_eq!(controller.active(), generation(2));
+
+    // The one already active changes nothing.
+    controller.continue_from(generation(2));
+    assert!(controller.clone().request_rollback().is_ok());
+
+    controller.continue_from(generation(3));
+    assert_eq!(controller.active(), generation(3));
+    let observation = GuardObservation {
+        correctness_passed: false,
+        guards: clean_guards(),
+    };
+    assert_eq!(
+        controller.observe(&observation),
+        Ok(ObservationOutcome::NotObserving)
+    );
+    assert_eq!(
+        controller.request_rollback(),
+        Err(TuningPromotionError::NothingToRollBack)
+    );
+    assert_eq!(controller.decisions().len(), 1);
+}

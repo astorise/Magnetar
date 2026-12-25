@@ -17,8 +17,10 @@
 //! configuration ([`crate::RuntimeConfig::kernel_pins`]) or by
 //! [`Runtime::swap_kernel_pin`].
 
+mod promotion;
 mod release;
 
+pub use promotion::{KernelPromotionError, KernelPromotionReport};
 pub use release::{KernelSwapReport, KernelSwapState, KernelSwapStatus};
 
 use std::{
@@ -264,6 +266,10 @@ pub(crate) struct KernelDeliveryState {
     revoked_manifests: BTreeSet<KernelBlobDigest>,
     /// The bundle each operator's last swap replaced, kept to swap back to.
     rollback: BTreeMap<OperatorId, KernelBundleIdentity>,
+    /// The bundles of each operator numbered as generations, from 1, in the
+    /// order first asked for. A number outlives its kernel.
+    generations: BTreeMap<OperatorId, Vec<KernelBundleIdentity>>,
+    promotions: BTreeMap<OperatorId, promotion::OperatorPromotion>,
     /// Whether a kernel or an old set of pins may be waiting for release.
     release_pending: bool,
     counters: release::Counters,
@@ -1175,12 +1181,7 @@ impl Runtime {
                 return Err(refusal(bundle, reason));
             }
         }
-        let registry = self.kernel_registry();
-        let previous = delivered
-            .values()
-            .filter(serves)
-            .find(|kernel| registry.is_pinned(&kernel.kernel))
-            .map(|kernel| kernel.record.identity().clone());
+        let previous = self.pinned_bundle(operator).cloned();
         let unpin: Vec<KernelId> = delivered
             .values()
             .filter(serves)
@@ -1207,6 +1208,16 @@ impl Runtime {
         };
         self.kernel_delivery.pin_refusals.remove(operator);
         Ok(previous)
+    }
+
+    /// The delivered bundle that serves `operator`, if one does.
+    fn pinned_bundle(&self, operator: &OperatorId) -> Option<&KernelBundleIdentity> {
+        let registry = self.kernel_registry();
+        self.kernel_delivery
+            .delivered
+            .values()
+            .find(|kernel| kernel.operator == *operator && registry.is_pinned(&kernel.kernel))
+            .map(|kernel| kernel.record.identity())
     }
 
     /// The pins asked for, by the configuration or a swap, that are not in

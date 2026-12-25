@@ -291,6 +291,52 @@ on without it.
 A pinned dispatch carries `pinned-kernel=<name>` in the per-node event and
 `selection: pinned` in the selection observation.
 
+## Promotion
+
+A promotion is a swap of the pin decided from measurements
+(`serve-kernel-bundles-and-swap-generations` design D6). `swap_kernel_pin` stays
+an experiment control.
+
+`start_kernel_promotions` gives one operator a `TargetPromotionController` on a
+`HardwareTarget`: a registered Provider, an architecture (or CPU model) it
+prepares kernels for, and a driver or runtime major version. No Provider reports
+that version, so it is the caller's word. A generation is what serves the
+operator: 0 is the built-in kernels, and `kernel_generation` numbers each
+delivered bundle. A bundle keeps its number once released and delivered again.
+
+The caller measures. Nothing runs a workload by itself: `compare_interleaved`
+turns the caller's interleaved runs into the evidence that
+`submit_kernel_evidence` takes. Evidence for another target never promotes.
+
+| Significant gain | Outcome |
+| --- | --- |
+| 10% or more | promoted |
+| from 5% to below 10% | promoted with an operator's approval |
+| below 5%, or a 95% interval that includes zero | refused |
+
+A significant regression of TTFT, TPOT, p95 latency, peak memory or error rate
+beyond the tolerance refuses any gain, as does a failed correctness check. The
+policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm (5,
+or more) and optional budgets for peak memory and p95 latency. The candidate
+must also fit in 90% of the free device memory. A candidate that cannot be
+pinned is not promoted, and the controller does not change.
+
+Windows are in ticks, which the caller advances with
+`advance_kernel_promotions`: there is no clock. `observe_promoted_kernel` takes
+the guarded metrics against the baseline. A regression or a correctness failure
+inside the observation window pins the previous generation back, releases the
+regressed kernel and bars it until evidence with a new id. If the previous
+bundle can no longer be pinned (revoked or released), the built-in kernels
+serve. `request_kernel_rollback` does the same for an operator within the
+rollback window. When that window ends, the replaced kernel is released.
+
+A swap or a revocation made elsewhere that changes what serves ends the
+promotion in progress: the controller continues from what serves and keeps its
+decisions, rollbacks and bars. `kernel_promotion_report` gives these, the target
+and the bundle in force. All of it lives as long as the Runtime. A pin is per
+operator, not per target: a Runtime with several Providers or Devices has one
+pin for all, and the target only scopes the evidence.
+
 ## Release
 
 `ProductionLoadedModel` releases a kernel nothing uses any more. A host that
@@ -368,8 +414,8 @@ an exported state that the revoked kernel computed stay.
 
 ## Non-goals
 
-- Automatic promotion and rollback (lot 2), a CPU native ABI (lot 3), compiled
-  graphs (lot 4), publication (lot 5).
+- Measuring workloads to promote or roll back on its own (lot 2), a CPU native
+  ABI (lot 3), compiled graphs (lot 4), publication (lot 5).
 - Online revocation checks, key distribution, or a Tachyon dependency.
 - Treating a digest, a signature or a passing test as proof that native code is
   harmless. The execution permission is a deployment decision.
