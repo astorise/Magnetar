@@ -6,7 +6,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use magnetar_core::artifact_signature::{PublisherIdentity, SignatureRecord, key_id_for};
 use serde_json::{Value, json};
 
-use super::kernel_promotion_tests::{Campaign, P95_REGRESSION, start, target_of, windows};
+use super::kernel_promotion_tests::{
+    Campaign, P95_REGRESSION, start, start_under_policy, target_of, windows,
+};
 use super::kernel_release_tests::load;
 use super::*;
 use crate::kernel_artifact::PreparedKernelGeneration;
@@ -702,6 +704,32 @@ fn a_result_for_an_operator_without_promotions_is_refused() {
     started.model = model;
     let serving = started.serving();
     assert_eq!(serving, BTreeSet::from([n.kernel.name.clone()]));
+}
+
+#[test]
+fn a_held_operator_refuses_a_signed_result_that_would_promote() {
+    let mut by_operator = start();
+    let operator = by_operator.operator.clone();
+    by_operator
+        .model
+        .model
+        .hold_kernel_promotions(&operator, "frozen")
+        .expect("held");
+    for mut campaign in [by_operator, start_under_policy("frozen")] {
+        let n = campaign.n.clone();
+        let document = result(&campaign).to_string();
+        let before = campaign.report();
+        assert_eq!(
+            submit_signed(&mut campaign, &document),
+            Err(KernelCampaignRefusal::Promotion(
+                KernelPromotionError::Held {
+                    reason: "frozen".into()
+                }
+            ))
+        );
+        assert_eq!(campaign.report(), before);
+        campaign.assert_serves(Some(&n));
+    }
 }
 
 #[test]

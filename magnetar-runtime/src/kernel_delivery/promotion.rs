@@ -8,10 +8,15 @@
 //!
 //! A swap or a revocation made outside can change what serves. Every method
 //! looks first, and the controller continues from what it finds.
+//!
+//! While an operator's promotions are held, evidence and observations are
+//! refused: what serves then changes only by a swap, a rollback asked for or a
+//! revocation.
 
 use std::{error::Error, fmt};
 
 use super::*;
+use crate::tuning_policy::{Optimization, select_path_under};
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardObservation, HardwareTarget, ObservationOutcome,
     ObservationWindows, PromotionPolicy, PromotionRecord, RollbackRecord,
@@ -27,9 +32,35 @@ pub(super) struct OperatorPromotion {
     /// The last tick of the rollback window of the promotion in force, and the
     /// bundle it replaced.
     release: Option<(u64, KernelBundleIdentity)>,
+    /// In order; only the last can be open.
+    holds: Vec<KernelPromotionHold>,
 }
 
 impl OperatorPromotion {
+    /// The reason of the hold in force.
+    fn held(&self) -> Option<&str> {
+        let last = self.holds.last().filter(|hold| hold.resumed.is_none())?;
+        Some(&last.reason)
+    }
+
+    fn refuse_if_held(&self) -> Result<(), KernelPromotionError> {
+        match self.held() {
+            Some(reason) => Err(KernelPromotionError::Held {
+                reason: reason.to_owned(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    fn hold(&mut self, reason: &str) {
+        self.holds.push(KernelPromotionHold {
+            tick: self.controller.now_tick(),
+            generation: self.controller.active(),
+            reason: reason.to_owned(),
+            resumed: None,
+        });
+    }
+
     fn continue_from(&mut self, generation: PreparedKernelGeneration) {
         if generation != self.controller.active() {
             self.release = None;
@@ -60,6 +91,20 @@ pub enum KernelPromotionError {
     /// The candidate cannot be pinned, and is not promoted.
     Pin(KernelPinRefusal),
     Controller(TuningPromotionError),
+    /// A hold, resume or rollback gave a blank reason.
+    EmptyReason,
+    /// The operator's promotions are held: nothing was decided or observed.
+    Held {
+        reason: String,
+    },
+    AlreadyHeld {
+        reason: String,
+    },
+    NotHeld,
+    /// The tuning policy disables `adaptive_retuning`: no resume lifts it.
+    HeldByPolicy {
+        reason: String,
+    },
 }
 
 impl fmt::Display for KernelPromotionError {
@@ -81,11 +126,44 @@ impl fmt::Display for KernelPromotionError {
             }
             Self::Pin(refusal) => write!(f, "{refusal}"),
             Self::Controller(error) => write!(f, "{error}"),
+            Self::EmptyReason => f.write_str("the reason is blank"),
+            Self::Held { reason } => write!(f, "kernel promotions are held: {reason}"),
+            Self::AlreadyHeld { reason } => {
+                write!(f, "kernel promotions are already held: {reason}")
+            }
+            Self::NotHeld => f.write_str("kernel promotions are not held"),
+            Self::HeldByPolicy { reason } => {
+                write!(f, "the tuning policy holds kernel promotions: {reason}")
+            }
         }
     }
 }
 
 impl Error for KernelPromotionError {}
+
+/// One hold of an operator's promotions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelPromotionHold {
+    pub tick: u64,
+    /// What served when the hold began.
+    pub generation: PreparedKernelGeneration,
+    pub reason: String,
+    /// `None` while the hold is in force.
+    pub resumed: Option<KernelPromotionResume>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelPromotionResume {
+    pub tick: u64,
+    pub reason: String,
+}
+
+fn require_reason(reason: &str) -> Result<(), KernelPromotionError> {
+    if reason.trim().is_empty() {
+        return Err(KernelPromotionError::EmptyReason);
+    }
+    Ok(())
+}
 
 /// The promotions of one operator. It names bundles and holds measured
 /// summaries, never a payload.
@@ -100,6 +178,9 @@ pub struct KernelPromotionReport {
     pub rollbacks: Vec<RollbackRecord>,
     /// The bundles that only new evidence can promote again.
     pub barred: Vec<KernelBundleIdentity>,
+    /// Why the promotions are held now, if they are.
+    pub held: Option<String>,
+    pub holds: Vec<KernelPromotionHold>,
 }
 
 impl Runtime {
@@ -187,15 +268,74 @@ impl Runtime {
             });
         }
         let active = self.generation_in_force(operator);
-        self.kernel_delivery.promotions.insert(
-            operator.clone(),
-            OperatorPromotion {
-                controller: TargetPromotionController::new(target, active, policy, windows),
-                windows,
-                release: None,
-            },
-        );
+        let mut promotion = OperatorPromotion {
+            controller: TargetPromotionController::new(target, active, policy, windows),
+            windows,
+            release: None,
+            holds: Vec::new(),
+        };
+        if let Some(reason) = self.policy_hold() {
+            promotion.hold(reason);
+        }
+        self.kernel_delivery
+            .promotions
+            .insert(operator.clone(), promotion);
         Ok(())
+    }
+
+    /// The reason the tuning policy holds every operator, if it does.
+    fn policy_hold(&self) -> Option<&str> {
+        let disabled = &self.runtime_config().tuning.disabled_optimizations;
+        select_path_under(Optimization::AdaptiveRetuning, disabled).1
+    }
+
+    /// Holds the operator's promotions: until resumed, no evidence promotes and
+    /// no observation rolls back. [`Self::swap_kernel_pin`],
+    /// [`Self::request_kernel_rollback`] and
+    /// [`Self::advance_kernel_promotions`] still act, and ticks still count
+    /// against the windows.
+    pub fn hold_kernel_promotions(
+        &mut self,
+        operator: &OperatorId,
+        reason: &str,
+    ) -> Result<(), KernelPromotionError> {
+        require_reason(reason)?;
+        self.with_promotion(operator, |_, promotion| {
+            if let Some(reason) = promotion.held() {
+                return Err(KernelPromotionError::AlreadyHeld {
+                    reason: reason.to_owned(),
+                });
+            }
+            promotion.hold(reason);
+            Ok(())
+        })
+    }
+
+    /// Ends the hold in force. A hold of the tuning policy stays.
+    pub fn resume_kernel_promotions(
+        &mut self,
+        operator: &OperatorId,
+        reason: &str,
+    ) -> Result<(), KernelPromotionError> {
+        require_reason(reason)?;
+        self.with_promotion(operator, |runtime, promotion| {
+            if let Some(reason) = runtime.policy_hold() {
+                return Err(KernelPromotionError::HeldByPolicy {
+                    reason: reason.to_owned(),
+                });
+            }
+            let tick = promotion.controller.now_tick();
+            let hold = promotion
+                .holds
+                .last_mut()
+                .filter(|hold| hold.resumed.is_none())
+                .ok_or(KernelPromotionError::NotHeld)?;
+            hold.resumed = Some(KernelPromotionResume {
+                tick,
+                reason: reason.to_owned(),
+            });
+            Ok(())
+        })
     }
 
     /// Runs `run` on the operator's promotion, brought up to what serves now.
@@ -221,7 +361,8 @@ impl Runtime {
     /// Decides `evidence` and, if it promotes, pins its candidate. An offer
     /// for manual promotion applies only with `operator_approves_manual`. A
     /// candidate that cannot be pinned, or that another Provider than the
-    /// target's prepared, leaves the controller as it was.
+    /// target's prepared, leaves the controller as it was. Refused while the
+    /// promotions are held.
     pub fn submit_kernel_evidence(
         &mut self,
         operator: &OperatorId,
@@ -229,6 +370,7 @@ impl Runtime {
         operator_approves_manual: bool,
     ) -> Result<PromotionRecord, KernelPromotionError> {
         self.with_promotion(operator, |runtime, promotion| {
+            promotion.refuse_if_held()?;
             let mut controller = promotion.controller.clone();
             let previous = controller.active();
             let candidate = evidence.candidate;
@@ -267,13 +409,15 @@ impl Runtime {
 
     /// Feeds one observation of the promoted kernel. A regression inside the
     /// observation window pins what it replaced, or nothing if that can no
-    /// longer be pinned, and releases the regressed kernel.
+    /// longer be pinned, and releases the regressed kernel. Refused while the
+    /// promotions are held.
     pub fn observe_promoted_kernel(
         &mut self,
         operator: &OperatorId,
         observation: &GuardObservation,
     ) -> Result<ObservationOutcome, KernelPromotionError> {
         self.with_promotion(operator, |runtime, promotion| {
+            promotion.refuse_if_held()?;
             let outcome = promotion
                 .controller
                 .observe(observation)
@@ -286,15 +430,17 @@ impl Runtime {
     }
 
     /// An operator's rollback of the promotion in force, while its rollback
-    /// window is open.
+    /// window is open. The record keeps `reason`.
     pub fn request_kernel_rollback(
         &mut self,
         operator: &OperatorId,
+        reason: &str,
     ) -> Result<RollbackRecord, KernelPromotionError> {
+        require_reason(reason)?;
         self.with_promotion(operator, |runtime, promotion| {
             let record = promotion
                 .controller
-                .request_rollback()
+                .request_rollback_because(reason)
                 .map_err(KernelPromotionError::Controller)?;
             runtime.pin_rolled_back(operator, promotion, record.to);
             Ok(record)
@@ -367,6 +513,8 @@ impl Runtime {
                 decisions: controller.decisions().to_vec(),
                 rollbacks: controller.rollbacks().to_vec(),
                 barred,
+                held: promotion.held().map(str::to_owned),
+                holds: promotion.holds.clone(),
             })
         })
         .ok()

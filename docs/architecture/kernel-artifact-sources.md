@@ -329,7 +329,8 @@ inside the observation window pins the previous generation back, releases the
 regressed kernel and bars it until evidence with a new id. If the previous
 bundle can no longer be pinned (revoked or released), the built-in kernels
 serve. `request_kernel_rollback` does the same for an operator within the
-rollback window. When that window ends, the replaced kernel is released.
+rollback window, and its record keeps the operator's reason. When that window
+ends, the replaced kernel is released.
 
 A swap or a revocation made elsewhere that changes what serves ends the
 promotion in progress: the controller continues from what serves and keeps its
@@ -337,6 +338,21 @@ decisions, rollbacks and bars. `kernel_promotion_report` gives these, the target
 and the bundle in force. All of it lives as long as the Runtime. A pin is per
 operator, not per target: a Runtime with several Providers or Devices has one
 pin for all, and the target only scopes the evidence.
+
+### Hold
+
+`hold_kernel_promotions` holds one operator until `resume_kernel_promotions`;
+both take a reason. While held, what serves changes only by an operator's act or
+a revocation: `submit_kernel_evidence`, and so a campaign result, and
+`observe_promoted_kernel` are refused as `Held` with nothing recorded, so no
+rollback is automatic. `swap_kernel_pin`, `request_kernel_rollback` and
+`advance_kernel_promotions` still act. Ticks count against the windows as usual.
+
+A tuning policy that disables `adaptive_retuning`
+(`TuningPolicy::disabled_optimizations`) holds every operator from the start,
+with its reason, and no resume lifts it. `kernel_promotion_report` says whether
+the operator is held and why, and keeps each hold: its tick, the generation then
+in force, its reason, and the tick and reason of the resume.
 
 ## Campaign results
 

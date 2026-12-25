@@ -378,3 +378,42 @@ fn a_reported_pinned_figure_counts_in_the_limit_and_refreshes_without_double_cou
     assert_eq!(runtime.memory().pinned_host_bytes(), PAGE);
     let _ = kept;
 }
+
+#[test]
+fn a_disable_takes_the_reference_path_with_its_reason_and_no_other() {
+    let disabled = Map::from([("fusion".to_owned(), "numeric drift".to_owned())]);
+    assert_eq!(
+        select_path_under(Optimization::Fusion, &disabled),
+        (OptimizationPath::Reference, Some("numeric drift"))
+    );
+    assert_eq!(
+        select_path_under(Optimization::AdaptiveRetuning, &disabled),
+        (OptimizationPath::Optimized, None)
+    );
+}
+
+#[test]
+fn validation_refuses_unknown_names_and_empty_reasons() {
+    let validate = |name: &str, reason: &str| {
+        validate_disabled_optimizations(&Map::from([(name.to_owned(), reason.to_owned())]))
+    };
+    for optimization in Optimization::ALL {
+        assert_eq!(validate(optimization.name(), "reason"), Ok(()));
+        assert_eq!(
+            validate(optimization.name(), "  "),
+            Err(DisabledOptimizationError::EmptyReason)
+        );
+    }
+    // A typo, and names that would disable nothing in the engine.
+    for name in [
+        "fusian",
+        "optimized_attention",
+        "measured_selection",
+        "context_specialization",
+    ] {
+        assert_eq!(
+            validate(name, "reason"),
+            Err(DisabledOptimizationError::UnknownOptimization(name.into()))
+        );
+    }
+}

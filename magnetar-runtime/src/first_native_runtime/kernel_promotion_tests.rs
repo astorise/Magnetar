@@ -66,7 +66,22 @@ pub(super) fn windows() -> ObservationWindows {
 }
 
 pub(super) fn start() -> Campaign {
+    start_on(load())
+}
+
+/// [`start`] on a tuning policy that disables adaptive retuning.
+pub(super) fn start_under_policy(reason: &str) -> Campaign {
     let mut model = load();
+    let mut config = model.model.runtime.runtime_config().clone();
+    config
+        .tuning
+        .disabled_optimizations
+        .insert("adaptive_retuning".into(), reason.into());
+    model.model.runtime.set_config_for_test(config);
+    start_on(model)
+}
+
+fn start_on(mut model: Model) -> Campaign {
     let first = model.bundle("n");
     let second = model.bundle("n+1");
     let n = model.deliver(&first);
@@ -417,9 +432,14 @@ fn an_operator_can_roll_back_within_the_rollback_window() {
     let record = campaign
         .model
         .model
-        .request_kernel_rollback(&campaign.operator)
+        .request_kernel_rollback(&campaign.operator, "slower in production")
         .expect("rolls back");
     assert_eq!(record.reason, RollbackReason::OperatorRequest);
+    assert_eq!(
+        record.operator_reason.as_deref(),
+        Some("slower in production")
+    );
+    assert_eq!(campaign.report().rollbacks, [record]);
     campaign.assert_serves(Some(&n));
     assert_eq!(campaign.model.state(&next), KernelSwapState::Released);
 }
@@ -472,7 +492,7 @@ fn an_explicit_swap_ends_the_promotion() {
         campaign
             .model
             .model
-            .request_kernel_rollback(&campaign.operator),
+            .request_kernel_rollback(&campaign.operator, "back"),
         Err(KernelPromotionError::Controller(
             TuningPromotionError::NothingToRollBack
         ))
@@ -525,7 +545,7 @@ fn the_end_of_the_rollback_window_releases_the_replaced_kernel() {
         campaign
             .model
             .model
-            .request_kernel_rollback(&campaign.operator),
+            .request_kernel_rollback(&campaign.operator, "back"),
         Err(KernelPromotionError::Controller(
             TuningPromotionError::RollbackWindowExpired {
                 tick: 21,
@@ -565,9 +585,245 @@ fn a_refused_swap_leaves_the_controller_on_what_serves() {
         campaign
             .model
             .model
-            .request_kernel_rollback(&campaign.operator),
+            .request_kernel_rollback(&campaign.operator, "back"),
         Err(KernelPromotionError::Controller(
             TuningPromotionError::NothingToRollBack
         ))
     );
+}
+
+impl Campaign {
+    fn hold(&mut self, reason: &str) -> Result<(), KernelPromotionError> {
+        self.model
+            .model
+            .hold_kernel_promotions(&self.operator, reason)
+    }
+
+    fn resume(&mut self, reason: &str) -> Result<(), KernelPromotionError> {
+        self.model
+            .model
+            .resume_kernel_promotions(&self.operator, reason)
+    }
+
+    fn rollback(
+        &mut self,
+    ) -> Result<crate::tuning_promotion::RollbackRecord, KernelPromotionError> {
+        self.model
+            .model
+            .request_kernel_rollback(&self.operator, "asked")
+    }
+
+    /// Revokes the bundle delivered under `seed`.
+    fn revoke(&mut self, seed: &str) {
+        let delivery = self.model.bundle(seed);
+        let revoked = delivery
+            .trust
+            .clone()
+            .revoke_manifest_digest(delivery.identity.manifest_digest());
+        self.model.model.revoke_delivered_kernels(&revoked);
+    }
+}
+
+fn held(reason: &str) -> KernelPromotionError {
+    KernelPromotionError::Held {
+        reason: reason.into(),
+    }
+}
+
+#[test]
+fn held_promotions_refuse_evidence_that_would_promote() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    let evidence = campaign.measure("gain", &next, latency(890.0));
+    campaign.advance(3);
+    campaign.hold("qualified profile").expect("held");
+
+    for approved in [false, true] {
+        assert_eq!(
+            campaign.model.model.submit_kernel_evidence(
+                &campaign.operator,
+                evidence.clone(),
+                approved
+            ),
+            Err(held("qualified profile"))
+        );
+    }
+    campaign.assert_serves(Some(&n));
+    let report = campaign.report();
+    assert_eq!(report.held.as_deref(), Some("qualified profile"));
+    let mut hold = crate::KernelPromotionHold {
+        tick: 3,
+        generation: evidence.incumbent,
+        reason: "qualified profile".into(),
+        resumed: None,
+    };
+    assert_eq!(report.holds, [hold.clone()]);
+    assert!(report.decisions.is_empty());
+
+    campaign.advance(4);
+    campaign.resume("profile left").expect("resumed");
+    hold.resumed = Some(crate::KernelPromotionResume {
+        tick: 7,
+        reason: "profile left".into(),
+    });
+    let report = campaign.report();
+    assert_eq!(report.held, None);
+    assert_eq!(report.holds, [hold]);
+    // The refusal recorded nothing: the same evidence promotes.
+    assert!(campaign.submit(evidence, false).promoted);
+    campaign.assert_serves(Some(&next));
+}
+
+#[test]
+fn a_held_promotion_is_not_rolled_back_without_an_operator() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    campaign.promote();
+    let guards = campaign.measure("observed", &n, P95_REGRESSION).guards;
+    campaign.hold("incident").expect("held");
+    let observation = GuardObservation {
+        correctness_passed: false,
+        guards,
+    };
+    assert_eq!(
+        campaign
+            .model
+            .model
+            .observe_promoted_kernel(&campaign.operator, &observation),
+        Err(held("incident"))
+    );
+    campaign.assert_serves(Some(&next));
+    assert!(campaign.report().rollbacks.is_empty());
+
+    let record = campaign.rollback().expect("an operator's rollback acts");
+    assert_eq!(record.operator_reason.as_deref(), Some("asked"));
+    campaign.assert_serves(Some(&n));
+    assert_eq!(campaign.report().held.as_deref(), Some("incident"));
+}
+
+#[test]
+fn a_swap_and_the_ticks_act_under_a_hold() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    campaign.promote();
+    campaign.hold("incident").expect("held");
+    campaign.advance(21);
+    assert_eq!(campaign.model.state(&n), KernelSwapState::Released);
+    campaign.model.pin(&next);
+    let again = campaign.model.bundle("n");
+    let again = campaign.model.deliver(&again);
+    campaign.model.pin(&again);
+    campaign.assert_serves(Some(&again));
+    assert_eq!(campaign.report().held.as_deref(), Some("incident"));
+}
+
+#[test]
+fn a_hold_resume_or_rollback_out_of_turn_is_refused() {
+    let mut fresh = load();
+    let operator = fresh.bundle("n").operator.clone();
+    assert_eq!(
+        fresh.model.hold_kernel_promotions(&operator, "why"),
+        Err(KernelPromotionError::NotStarted)
+    );
+    assert_eq!(
+        fresh.model.resume_kernel_promotions(&operator, "why"),
+        Err(KernelPromotionError::NotStarted)
+    );
+
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    campaign.promote();
+    let blank = Err(KernelPromotionError::EmptyReason);
+    assert_eq!(campaign.hold(" "), blank);
+    assert_eq!(campaign.resume("why"), Err(KernelPromotionError::NotHeld));
+    assert_eq!(
+        campaign
+            .model
+            .model
+            .request_kernel_rollback(&campaign.operator, "\t"),
+        Err(KernelPromotionError::EmptyReason)
+    );
+    campaign.assert_serves(Some(&next));
+    campaign.hold("first").expect("held");
+    assert_eq!(
+        campaign.hold("second"),
+        Err(KernelPromotionError::AlreadyHeld {
+            reason: "first".into()
+        })
+    );
+    assert_eq!(campaign.resume(""), blank);
+    let report = campaign.report();
+    assert_eq!(report.held.as_deref(), Some("first"));
+    assert_eq!(report.holds.len(), 1);
+}
+
+#[test]
+fn a_held_kernel_that_is_revoked_stops_serving_new_work() {
+    let mut campaign = start();
+    campaign.promote();
+    campaign.hold("incident").expect("held");
+    campaign.revoke("n+1");
+    campaign.assert_serves(None);
+    assert_eq!(campaign.report().held.as_deref(), Some("incident"));
+    // The revocation ended the promotion: there is nothing to roll back.
+    assert_eq!(
+        campaign.rollback(),
+        Err(KernelPromotionError::Controller(
+            TuningPromotionError::NothingToRollBack
+        ))
+    );
+    campaign.assert_serves(None);
+}
+
+#[test]
+fn a_rollback_under_a_hold_never_revives_a_revoked_kernel() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    campaign.promote();
+    campaign.hold("incident").expect("held");
+    campaign.revoke("n");
+    campaign.assert_serves(Some(&next));
+    campaign.rollback().expect("rolls back");
+    campaign.assert_serves(None);
+    let refusal = campaign
+        .model
+        .model
+        .swap_kernel_pin(&campaign.operator, Some(n.record.identity()))
+        .expect_err("revoked");
+    assert_eq!(refusal.reason, KernelPinRefusalReason::Revoked);
+    campaign.assert_serves(None);
+}
+
+#[test]
+fn the_tuning_policy_holds_every_operator_and_no_resume_lifts_it() {
+    let mut campaign = start_under_policy("frozen for an audit");
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    let evidence = campaign.measure("gain", &next, latency(890.0));
+    assert_eq!(
+        campaign
+            .model
+            .model
+            .submit_kernel_evidence(&campaign.operator, evidence, true),
+        Err(held("frozen for an audit"))
+    );
+    assert_eq!(
+        campaign.resume("audit over"),
+        Err(KernelPromotionError::HeldByPolicy {
+            reason: "frozen for an audit".into()
+        })
+    );
+    assert_eq!(
+        campaign.hold("mine"),
+        Err(KernelPromotionError::AlreadyHeld {
+            reason: "frozen for an audit".into()
+        })
+    );
+    campaign.assert_serves(Some(&n));
+    let report = campaign.report();
+    assert_eq!(report.held.as_deref(), Some("frozen for an audit"));
+    assert_eq!(report.holds.len(), 1);
+    assert_eq!(report.holds[0].resumed, None);
+    // An operator's swap still acts.
+    campaign.model.pin(&next);
+    campaign.assert_serves(Some(&next));
 }
