@@ -1111,3 +1111,39 @@ fn a_refused_swap_changes_nothing() {
     assert!(runtime.kernel_registry().is_pinned(&n.kernel));
     assert!(runtime.kernel_pin_refusals().next().is_none());
 }
+
+/// Source guard: the delivery path holds no file write. It covers
+/// `kernel_delivery.rs` and the validation it calls, the body of
+/// `validate_kernel_exchange_archive`. `extract_kernel_exchange_archive`
+/// writes entries as it reads them and is outside this guard.
+#[test]
+fn a_delivered_archive_is_never_written_to_disk() {
+    const FILE_APIS: [&str; 7] = [
+        "std::fs",
+        "fs::",
+        "File::create",
+        "File::options",
+        "OpenOptions",
+        "tempfile",
+        "tempdir",
+    ];
+    let delivery = include_str!("../kernel_delivery.rs");
+    let manifest = include_str!("../../../magnetar-kernel/src/kernel_artifact_manifest.rs");
+    let start = manifest
+        .find("pub fn validate_kernel_exchange_archive(")
+        .expect("the validation is in the manifest module");
+    let body = &manifest[start..];
+    // The function's closing brace is the first one at column 0.
+    let validate = &body[..body.find("\n}\n").expect("the function ends") + 2];
+    for (name, source) in [
+        ("kernel_delivery.rs", delivery),
+        ("validate_kernel_exchange_archive", validate),
+    ] {
+        for api in FILE_APIS {
+            assert!(
+                !source.contains(api),
+                "{name} must not touch the disk: found `{api}`"
+            );
+        }
+    }
+}
