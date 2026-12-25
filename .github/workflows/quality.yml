@@ -211,6 +211,9 @@ jobs:
             wasm-tools parse "$wat" -o /tmp/component-fixture.wasm
             wasm-tools validate /tmp/component-fixture.wasm --features component-model
           done
+          wasm-tools component targets magnetar-runtime/wit/kernel-source.wit \
+            --world kernel-package \
+            magnetar-runtime/fixtures/components/kernel-package.component.wasm
       - name: The Runtime's contract is the API repository's
         # `magnetar-runtime/wit/model-component-graph.wit` is a copy of one
         # released version of the contract, which lives in
