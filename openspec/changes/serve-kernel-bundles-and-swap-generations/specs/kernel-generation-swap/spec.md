@@ -34,7 +34,7 @@ Promoting a generation SHALL publish a new registry revision without mutating an
 
 ### Requirement: Rollback And Revocation Without Restart
 
-The Runtime SHALL roll back by pinning again the bundle kept for rollback, and SHALL refuse a released bundle with a structured reason until it is delivered again. Revocation SHALL remove a generation from selection at once. In-flight work SHALL follow the configured `RevocationInFlightPolicy` (allow to complete, cancel if safe, fail closed). A revoked generation the Provider still holds SHALL be released by a later attempt.
+The Runtime SHALL roll back by pinning again the bundle kept for rollback, and SHALL refuse a released bundle with a structured reason until it is delivered again. Revocation SHALL remove a generation from selection at once. In-flight work SHALL follow the configured `RevocationInFlightPolicy` (allow to complete, cancel if safe, fail closed). A request allowed to complete SHALL NOT dispatch the revoked generation again. A revoked generation the Provider still holds SHALL be released by a later attempt.
 
 #### Scenario: Rollback after a regression
 
