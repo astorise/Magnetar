@@ -2241,6 +2241,13 @@ impl ProductionLoadedModel {
         Some(instance.weight_storage())
     }
 
+    /// How many rewrites of this model's graphs the graph gate has checked
+    /// and refused. Graphs are built at generation, so both are `0` before
+    /// the first request.
+    pub fn graph_rewrite_stats(&self) -> super::engine::GraphRewriteStats {
+        self.graph_cache.rewrite_stats()
+    }
+
     /// What the Provider holds of every weight now, beside the bytes accounted
     /// for it. Asked at each call: the form can change after the load.
     pub fn held_weights(
