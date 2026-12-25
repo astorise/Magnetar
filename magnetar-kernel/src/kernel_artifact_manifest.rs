@@ -3269,13 +3269,17 @@ fn extract_archive_entries(
 /// representation" and "Allow transport compression" (tasks). Every entry's
 /// path is checked with [`validate_bundle_relative_path`] and every entry's
 /// type is checked with `reject_unsafe_tar_entry_type` *before* any bytes
-/// are written to disk -- path traversal and unsafe entry types fail closed
-/// rather than partially extracting. Returns a [`KernelExchangeBundle`]
+/// are written to disk. Returns a [`KernelExchangeBundle`]
 /// rooted at `destination`; callers run it through
 /// [`validate_kernel_exchange_bundle`] exactly as they would a
 /// directory-transport bundle -- "Digest logical uncompressed blob bytes"
 /// (tasks) falls out naturally, since digest computation only ever sees the
 /// fully-extracted plain bytes on disk, never archive/compression framing.
+///
+/// For tools that want the files. The Runtime does not use it: it validates a
+/// delivered archive in memory with [`validate_kernel_exchange_archive`].
+/// Entries are written as they are read, so after an error `destination` may
+/// hold some of them: give it an empty directory, and delete it on error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn extract_kernel_exchange_archive(
     reader: impl std::io::Read,
