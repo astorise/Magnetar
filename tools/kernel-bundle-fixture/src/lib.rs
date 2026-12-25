@@ -5,7 +5,7 @@
 pub mod bench;
 pub mod component;
 
-use std::{error::Error, ffi::CString, fmt};
+use std::{collections::BTreeMap, error::Error, ffi::CString, fmt};
 
 use ed25519_dalek::{Signer, SigningKey};
 use magnetar_core::artifact_signature::{SignatureRecord, key_id_for};
@@ -174,6 +174,42 @@ impl KernelBundle {
         image: &[u8],
         key: &SigningKey,
     ) -> std::io::Result<Self> {
+        Self::build(
+            fixture,
+            rows,
+            width,
+            architecture,
+            image,
+            BTreeMap::new(),
+            key,
+        )
+    }
+
+    /// [`Self::sign`] marked with `revision`: the same kernel under another
+    /// bundle identity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_revision(
+        fixture: Fixture,
+        rows: u64,
+        width: u64,
+        architecture: &str,
+        image: &[u8],
+        revision: &str,
+        key: &SigningKey,
+    ) -> std::io::Result<Self> {
+        let annotations = [("magnetar:fixture-revision".to_owned(), revision.to_owned())].into();
+        Self::build(fixture, rows, width, architecture, image, annotations, key)
+    }
+
+    fn build(
+        fixture: Fixture,
+        rows: u64,
+        width: u64,
+        architecture: &str,
+        image: &[u8],
+        annotations: BTreeMap<String, String>,
+        key: &SigningKey,
+    ) -> std::io::Result<Self> {
         let blob = KernelBlobDigest::of_bytes(image);
         let mut artifact = KernelManifestArtifact::new(KernelBlobDescriptor::new(
             KernelBlobRole::new(KernelBlobRole::COMPILED_KERNEL),
@@ -188,6 +224,7 @@ impl KernelBundle {
         artifact.specialization.layout = Some("contiguous".into());
         artifact.target.architecture = Some(architecture.to_owned());
         let manifest = KernelManifestV1 {
+            annotations,
             artifacts: vec![artifact],
             extensions: vec![KernelManifestExtension {
                 namespace: CUDA_LAUNCH_NAMESPACE.into(),

@@ -59,6 +59,28 @@ fn a_signed_bundle_passes_the_checks_a_delivery_runs() {
 }
 
 #[test]
+fn a_revision_is_the_same_kernel_under_another_identity() {
+    let key = ephemeral_key();
+    let image: &[u8] = b"stands in for a CUBIN";
+    let first = KernelBundle::sign(Fixture::SiluMul, 1, 8, "sm_86", image, &key).unwrap();
+    let revision = |name| {
+        KernelBundle::sign_revision(Fixture::SiluMul, 1, 8, "sm_86", image, name, &key).unwrap()
+    };
+    let next = revision("n+1");
+    assert_ne!(next.identity, first.identity);
+    assert_ne!(next.identity, revision("n+2").identity);
+    assert_eq!(next.identity, revision("n+1").identity);
+    assert_eq!(next.blob, first.blob);
+    let contents = validate_kernel_exchange_archive(
+        &next.archive,
+        &KernelManifestLimits::default(),
+        &KernelExchangeArchiveLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(contents.validated.digest, next.descriptor().manifest_digest);
+}
+
+#[test]
 fn nvrtc_compiles_each_fixture_into_a_bundle() {
     for fixture in Fixture::ALL {
         let image = match compile_cubin(fixture.source(), "sm_86") {
