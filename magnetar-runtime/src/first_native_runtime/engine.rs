@@ -205,6 +205,14 @@ impl E2eRuntimeModelExecutionEngine {
                 .phase_ledger_mut()
                 .record(instance_clock, StepPhase::InstanceCheck);
             model_instance_ready = true;
+            self.step_replay
+                .selection_changed(runtime.kernel_registry().selection_epoch());
+            component_graphs.follow_selection(
+                runtime,
+                model_instance,
+                graph_length,
+                execution_plan,
+            )?;
             // The graph, not a hand-written Rust sequence, is the
             // authoritative recipe for prefill/decode execution (see
             // `execute_first_native_graph`'s doc comment). Its output edge

@@ -155,6 +155,7 @@ impl E2eRuntimeModelExecutionEngine {
             prompt_tokens,
             position,
         )?;
+        next.follow_selection(runtime, instance, graph_length, plan)?;
         if plan.graph_fingerprint == semantic_graph_fingerprint(&next.decode) {
             return Ok(());
         }
