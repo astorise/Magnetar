@@ -382,6 +382,24 @@ fn real_public_checkpoint_renders_chat_messages_through_its_own_real_template() 
     );
 }
 
+/// What a CUDA-gated test does when no CUDA-capable Device is available:
+/// skip quietly, or fail because `MAGNETAR_REQUIRE_CUDA=1` asked for CUDA.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WithoutCuda {
+    Skip,
+    Fail,
+}
+
+/// Decides [`WithoutCuda`] from the raw value of `MAGNETAR_REQUIRE_CUDA`;
+/// only the exact value `1` makes the absence of CUDA a failure.
+pub(crate) fn without_cuda(require_cuda: Option<&str>) -> WithoutCuda {
+    if require_cuda == Some("1") {
+        WithoutCuda::Fail
+    } else {
+        WithoutCuda::Skip
+    }
+}
+
 /// Task 12.5, generalized by `implement-device-resident-multi-step-cuda-
 /// decode`: compares real Reference CPU and real CUDA deterministic
 /// output on the same real checkpoint, same real ingested manifest, and
@@ -399,12 +417,17 @@ fn real_public_checkpoint_renders_chat_messages_through_its_own_real_template() 
 /// and text" is used rather than a numeric logit tolerance because neither
 /// Provider's generation output exposes raw logits at this public
 /// boundary. Skips (does not fail) when no CUDA-capable device is
-/// available, matching this crate's other CUDA test.
+/// available, unless `MAGNETAR_REQUIRE_CUDA=1`, which fails instead, as in
+/// this crate's other CUDA tests.
 #[test]
 #[ignore = "downloads/holds a ~1GB real checkpoint; manual/nightly hardware profile only (task 12.5)"]
 fn real_public_checkpoint_multi_token_decode_matches_between_cpu_and_cuda() {
     let provider = magnetar_provider_cuda::CudaProvider::new();
     if !provider.is_available() {
+        let require_cuda = std::env::var("MAGNETAR_REQUIRE_CUDA").ok();
+        if without_cuda(require_cuda.as_deref()) == WithoutCuda::Fail {
+            panic!("MAGNETAR_REQUIRE_CUDA=1 but no CUDA-capable Device is available");
+        }
         return;
     }
     let dir = require_checkpoint_dir();
