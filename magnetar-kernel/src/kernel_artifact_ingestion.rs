@@ -1571,6 +1571,18 @@ pub fn run_ingestion_pipeline(
             }
         };
 
+    evaluate_validated_manifest(transaction, validated, pipeline, policy)
+}
+
+/// The stages of [`run_ingestion_pipeline`] after bundle validation, for a
+/// transaction in `Validating` whose bundle another transport validated (an
+/// archive held in memory).
+pub fn evaluate_validated_manifest(
+    transaction: &mut KernelIngestionTransaction,
+    validated: ValidatedKernelManifest,
+    pipeline: &IngestionPipelineContext,
+    policy: &KernelIngestionPolicy,
+) -> Result<IngestionPipelineOutcome, IngestionError> {
     transaction.manifest_source_claim = validated.manifest.trust.source_claim.clone();
     let source_claim = evaluate_source_claim(
         &transaction.source,
