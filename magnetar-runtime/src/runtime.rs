@@ -143,6 +143,9 @@ pub struct RuntimeConfig {
         crate::operator::OperatorId,
         magnetar_kernel::kernel_artifact_source::KernelBundleIdentity,
     >,
+    /// What a step session does when a kernel of the pins it holds is
+    /// revoked. By default it completes, without that kernel.
+    pub kernel_revocation_in_flight: crate::kernel_registry::RevocationInFlightPolicy,
     /// Maximum session observations retained before the oldest are evicted.
     ///
     /// Zero retains nothing. Every eviction is counted by
@@ -161,6 +164,7 @@ impl Default for RuntimeConfig {
             kernel_sources: BTreeSet::new(),
             kernel_qualification: None,
             kernel_pins: BTreeMap::new(),
+            kernel_revocation_in_flight: Default::default(),
             session_observation_capacity: DEFAULT_SESSION_OBSERVATION_CAPACITY,
         }
     }

@@ -119,6 +119,7 @@ impl ProductionLoadedModel {
             &[FirstNativeStepPhase::Open],
             "prefill from prefix",
         )?;
+        self.refuse_revoked(session)?;
         if let Some(reason) = prefix_miss_reason(session, prefix, boundary) {
             return Ok(Some(reason));
         }

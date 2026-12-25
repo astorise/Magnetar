@@ -7,7 +7,7 @@ use crate::kernel_delivery::tests::{Delivery, ScriptedProvider, config, delivery
 
 /// [`loaded_model`] over a scripted Provider, with `first` pinned and
 /// `second` prepared beside it.
-fn model_with_generations(
+pub(super) fn model_with_generations(
     first: &Delivery,
     second: &Delivery,
 ) -> (ProductionLoadedModel, DeliveredKernel, DeliveredKernel) {
@@ -46,7 +46,7 @@ fn model_with_generations(
 }
 
 /// The width of the fixture's prompt projections.
-fn projection(model: &ProductionLoadedModel, rows: u64, seed: &str) -> Delivery {
+pub(super) fn projection(model: &ProductionLoadedModel, rows: u64, seed: &str) -> Delivery {
     let architecture = &model.fixture.config.architecture;
     let width = architecture.hidden_size;
     delivery_for(seed, rows, width, width)

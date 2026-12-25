@@ -368,7 +368,7 @@ impl<'a> StepServingExecutor<'a> {
             Ok(Some(_)) => Some(StepOutcome::Failed(
                 "the prefill completed before its planned last chunk".into(),
             )),
-            Err(error) => Some(StepOutcome::Failed(error.to_string())),
+            Err(error) => Some(self.step_refused(chunk.session, error)),
         }
     }
 
@@ -378,8 +378,24 @@ impl<'a> StepServingExecutor<'a> {
         };
         match self.model.step_decode(&mut session.step) {
             Ok(logits) => self.emit(id, &logits),
-            Err(error) => StepOutcome::Failed(error.to_string()),
+            Err(error) => self.step_refused(id, error),
         }
+    }
+
+    /// The outcome of a step the model did not run.
+    fn step_refused(&mut self, id: ServingSessionId, error: InferenceApiError) -> StepOutcome {
+        // The model cancelled the session itself, under its revocation policy.
+        if error == InferenceApiError::GenerationCancelled {
+            self.active.remove(&id);
+            return StepOutcome::Cancel(CancelReason::Requested);
+        }
+        StepOutcome::Failed(error.to_string())
+    }
+
+    /// The model, for a test that changes it between two steps.
+    #[cfg(test)]
+    pub(crate) fn model_for_tests(&mut self) -> &mut ProductionLoadedModel {
+        self.model
     }
 
     /// Cancels every session the loop did not finish, releasing its KV.

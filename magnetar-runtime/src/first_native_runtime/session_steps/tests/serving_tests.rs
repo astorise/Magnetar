@@ -1034,3 +1034,69 @@ fn verify_rejects_execution_reported_kv_row_count_mismatch() {
         .expect_err("an omitted layer must fail closed");
     assert!(error.to_string().contains("set of KV layers"), "{error}");
 }
+
+#[test]
+fn a_revocation_cancels_or_fails_a_served_step() {
+    use super::held_pins_tests::{model_with_generations, projection};
+    use crate::kernel_delivery::tests::config;
+    use crate::kernel_registry::RevocationInFlightPolicy;
+
+    for policy in [
+        RevocationInFlightPolicy::CancelIfSafe,
+        RevocationInFlightPolicy::FailClosed,
+    ] {
+        let shapes = loaded_model();
+        let first = projection(&shapes, 1, "n");
+        let second = projection(&shapes, 1, "n+1");
+        let (mut model, n, _) = model_with_generations(&first, &second);
+        let mut configuration = config();
+        configuration.kernel_revocation_in_flight = policy;
+        model.runtime.set_config_for_test(configuration);
+        let prompt = prompt_tokens(&mut model, "abcdefgh");
+        let id = ServingSessionId::new(1);
+        let chunk = |start_position: usize, len: usize| PrefillChunk {
+            session: id,
+            start_position,
+            len,
+            completes_prefill: start_position + len == prompt.len(),
+        };
+        let spec = ServingSessionSpec {
+            request: ServingRequest {
+                id,
+                prompt_tokens: prompt.len(),
+                max_new_tokens: 8,
+                priority: 0,
+                deadline_step: None,
+                supports_chunked_prefill: true,
+            },
+            prompt: prompt.clone(),
+            parameters: GenerationParameters::greedy(),
+            stop: StopConditions::default(),
+            max_generation_millis: None,
+            qos: None,
+        };
+        let clock = SystemServingClock::new();
+        let mut executor = StepServingExecutor::new(&mut model, 4, [(spec, None)], &clock);
+        // One session in its prefill, then the same one in its decode.
+        assert_eq!(executor.prefill(&chunk(0, 4)), None);
+        executor
+            .model_for_tests()
+            .runtime
+            .kernel_registry_mut()
+            .revoke_kernel(&n.kernel, "test");
+        let outcome = executor.prefill(&chunk(4, prompt.len() - 4));
+        match policy {
+            RevocationInFlightPolicy::CancelIfSafe => {
+                assert_eq!(outcome, Some(StepOutcome::Cancel(CancelReason::Requested)));
+                // The session is gone, not left to be cancelled again.
+                assert!(matches!(executor.decode(id), StepOutcome::Failed(reason)
+                    if reason.contains("no open step session")));
+            }
+            _ => assert!(
+                matches!(&outcome, Some(StepOutcome::Failed(reason))
+                    if reason.starts_with("kernel revoked: ")),
+                "{outcome:?}"
+            ),
+        }
+    }
+}

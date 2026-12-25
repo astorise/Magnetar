@@ -12,14 +12,14 @@ use crate::kernel_delivery::{DeliveredKernel, KernelPinRefusalReason};
 use crate::kernel_preparation::KernelPreparationError;
 use crate::{KernelSwapState, KernelSwapStatus};
 
-struct Model {
-    model: ProductionLoadedModel,
-    executor: Arc<ReplayingExecutor>,
+pub(super) struct Model {
+    pub(super) model: ProductionLoadedModel,
+    pub(super) executor: Arc<ReplayingExecutor>,
     script: ScriptedProvider,
     width: u64,
 }
 
-fn load() -> Model {
+pub(super) fn load() -> Model {
     let (fixture, payloads): (E2eFixture, ProductionIntegrationPayloadSource) =
         production_shaped_canonical_fixture();
     let width = fixture.config.architecture.hidden_size;
@@ -63,17 +63,17 @@ fn load() -> Model {
 
 impl Model {
     /// A decode step's projection, under `seed`'s bundle.
-    fn bundle(&self, seed: &str) -> Delivery {
+    pub(super) fn bundle(&self, seed: &str) -> Delivery {
         delivery_for(seed, 1, self.width, self.width)
     }
 
-    fn deliver(&mut self, delivery: &Delivery) -> DeliveredKernel {
+    pub(super) fn deliver(&mut self, delivery: &Delivery) -> DeliveredKernel {
         self.model
             .deliver_kernel(&delivery.request(), &mut || 0)
             .expect("delivered")
     }
 
-    fn pin(&mut self, kernel: &DeliveredKernel) {
+    pub(super) fn pin(&mut self, kernel: &DeliveredKernel) {
         self.model
             .swap_kernel_pin(&kernel.operator, Some(kernel.record.identity()))
             .expect("pins");
@@ -104,15 +104,15 @@ impl Model {
             .expect("reported")
     }
 
-    fn state(&self, kernel: &DeliveredKernel) -> KernelSwapState {
+    pub(super) fn state(&self, kernel: &DeliveredKernel) -> KernelSwapState {
         self.status(kernel).state
     }
 
-    fn released(&self) -> usize {
+    pub(super) fn released(&self) -> usize {
         self.script.script.released.lock().unwrap().len()
     }
 
-    fn generate(&mut self) -> Vec<TokenId> {
+    pub(super) fn generate(&mut self) -> Vec<TokenId> {
         self.model
             .generate(request(), None)
             .expect("generates")
@@ -122,7 +122,7 @@ impl Model {
     }
 
     /// A step session that has prefilled and decoded `steps` tokens.
-    fn session(&mut self, steps: usize) -> FirstNativeStepSession {
+    pub(super) fn session(&mut self, steps: usize) -> FirstNativeStepSession {
         let mut session = self
             .model
             .begin_step_session(PromptInput::PlainText("hi".into()), 16)
@@ -135,17 +135,17 @@ impl Model {
         session
     }
 
-    fn commit(&mut self, session: &mut FirstNativeStepSession, logits: Vec<f32>) {
+    pub(super) fn commit(&mut self, session: &mut FirstNativeStepSession, logits: Vec<f32>) {
         let token = greedy_token_from_logits(&logits).expect("a token");
         self.model.step_commit(session, token).expect("commit");
     }
 
-    fn decode(&mut self, session: &mut FirstNativeStepSession) {
+    pub(super) fn decode(&mut self, session: &mut FirstNativeStepSession) {
         let logits = self.model.step_decode(session).expect("decode");
         self.commit(session, logits);
     }
 
-    fn launched_by_captures(&self, kernel: &DeliveredKernel) -> bool {
+    pub(super) fn launched_by_captures(&self, kernel: &DeliveredKernel) -> bool {
         captured(&self.executor)
             .values()
             .any(|kernels| kernels.contains(&kernel.kernel.name))

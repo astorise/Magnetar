@@ -1090,8 +1090,12 @@ impl Runtime {
                 self.kernel_delivery.counters.revocations += 1;
                 self.kernel_delivery.release_pending = true;
                 let was_pinned = self.kernel_registry().is_pinned(&kernel);
-                self.kernel_registry_mut()
-                    .revoke_kernel(&kernel, "no longer trusted or permitted");
+                let in_flight = self.runtime_config().kernel_revocation_in_flight;
+                self.kernel_registry_mut().revoke_kernel_with_policy(
+                    &kernel,
+                    "no longer trusted or permitted",
+                    in_flight,
+                );
                 self.kernel_delivery
                     .revoked_manifests
                     .insert(identity.manifest_digest().clone());

@@ -2999,6 +2999,11 @@ pub enum InferenceApiError {
     KernelUnavailable {
         reason: String,
     },
+    /// A kernel the request holds was revoked, under a policy that does not
+    /// let it complete. The tokens already committed stay valid.
+    KernelRevoked {
+        kernel: String,
+    },
     OperatorUnsupported {
         reason: String,
     },
@@ -3103,6 +3108,7 @@ impl fmt::Display for InferenceApiError {
             Self::ProviderUnavailable { reason } => write!(f, "provider unavailable: {reason}"),
             Self::DeviceUnavailable { reason } => write!(f, "device unavailable: {reason}"),
             Self::KernelUnavailable { reason } => write!(f, "kernel unavailable: {reason}"),
+            Self::KernelRevoked { kernel } => write!(f, "kernel revoked: {kernel}"),
             Self::OperatorUnsupported { reason } => write!(f, "operator unsupported: {reason}"),
             Self::GraphPlanningFailed { reason } => write!(f, "graph planning failed: {reason}"),
             Self::PolicyDenied { reason } => write!(f, "policy denied: {reason}"),
