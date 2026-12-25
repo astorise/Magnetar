@@ -408,8 +408,11 @@ or a separate exception to A3 with its reason, before they change.
 28 texts of 48, so it is an option, not the default; the speed it buys is kept for those who
 set it.
 
-**J2 J1 is ratified (2026-12-25).** Taken by the owner: `f32` activations by default, int8 as an
-explicit option.
+**J2 `f32` by default is confirmed, int8 stays an option (2026-12-25).** Taken by the tech lead
+under the owner's delegation: the owner did not ratify J1 and left the decision to the tech lead.
+**Not ratified by the owner as a decision of their own**; it is reversible like the others and stays
+open until they ratify or change it. The rule is A3's: the default gives the same greedy tokens as
+the dequantized weights, and int8 activations are an explicit option.
 - *More checkpoints* (run 51728366714, 64 tokens). The default gives the tokens of the
   dequantized weights on Qwen2.5-0.5B in `Q8_0`, GPTQ and AWQ. On Mistral-7B the time per token
   goes from 25.9 to 28.1 ms in `Q8_0`, from 17.2 to 24.3 ms in `Q4_K_M` and from 18.2 to 34.8 ms
