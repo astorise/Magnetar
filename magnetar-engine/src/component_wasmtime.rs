@@ -1,10 +1,10 @@
 use crate::{
     ComponentContract, ComponentDefinition, ComponentDefinitionId, ComponentEngine,
     ComponentEngineCapabilities, ComponentEngineInstance, ComponentError,
-    ComponentExportDescription, ComponentImportRequirement, ComponentInterfaceShape,
-    ComponentInterruptionReason, ComponentInvocation, ComponentInvocationResult, ComponentLinkPlan,
-    ComponentResourceLimits, ComponentTrapKind, ComponentValue, HostCapability, PreparedComponent,
-    WitInterface,
+    ComponentExportDescription, ComponentImportRequirement, ComponentInstanceId,
+    ComponentInterfaceShape, ComponentInterruptionReason, ComponentInvocation,
+    ComponentInvocationResult, ComponentLinkPlan, ComponentResourceLimits, ComponentTrapKind,
+    ComponentValue, HostCapability, PreparedComponent, WitInterface,
 };
 use std::{
     collections::BTreeMap,
@@ -96,7 +96,7 @@ pub struct WasmtimeComponentEngine {
     engine: Engine,
     // Declared after `engine` only for clarity; the ticker holds a weak
     // reference, so drop order between them does not matter.
-    _epoch_ticker: EpochTicker,
+    epoch_ticker: Arc<EpochTicker>,
     prepared: BTreeMap<String, WasmtimePreparedComponent>,
     instances: BTreeMap<String, WasmtimeInstanceState>,
     next_prepared_id: u64,
@@ -142,7 +142,7 @@ impl WasmtimeComponentEngine {
         let epoch_ticker = EpochTicker::start(&engine)?;
         Ok(Self {
             engine,
-            _epoch_ticker: epoch_ticker,
+            epoch_ticker: Arc::new(epoch_ticker),
             prepared: BTreeMap::new(),
             instances: BTreeMap::new(),
             next_prepared_id: 1,
@@ -438,7 +438,8 @@ impl ComponentEngine for WasmtimeComponentEngine {
             invoke_with_arguments(&mut state._store, &state._instance, invocation)
         };
         let host_failure = state._store.data().host_calls > host_calls_before;
-        let result = result.map_err(|source| map_call_error(source, invocation, host_failure));
+        let result =
+            result.map_err(|source| map_call_error(source, invocation.instance_id, host_failure));
         if matches!(result, Err(ComponentError::Interrupted { .. })) {
             state._store.data_mut().pending_interruption = None;
             state._store.set_epoch_deadline(DISABLED_EPOCH_DEADLINE);
@@ -523,12 +524,12 @@ fn is_host_adapter_failure(source: &wasmtime::Error) -> bool {
 
 fn map_call_error(
     source: wasmtime::Error,
-    invocation: &ComponentInvocation,
+    instance: ComponentInstanceId,
     host_failure: bool,
 ) -> ComponentError {
     if is_epoch_interruption(&source) {
         ComponentError::Interrupted {
-            instance: invocation.instance_id,
+            instance,
             reason: ComponentInterruptionReason::Deadline,
         }
     } else if is_fuel_exhaustion(&source) {
@@ -536,17 +537,17 @@ fn map_call_error(
         // the Component, so it is reported as an interruption rather than a
         // trap.
         ComponentError::Interrupted {
-            instance: invocation.instance_id,
+            instance,
             reason: ComponentInterruptionReason::ResourcePolicy,
         }
     } else if host_failure || is_host_adapter_failure(&source) {
         ComponentError::InvocationFailed {
-            instance: invocation.instance_id,
+            instance,
             message: "[redacted host adapter error]".into(),
         }
     } else {
         ComponentError::Trap {
-            instance: invocation.instance_id,
+            instance,
             kind: ComponentTrapKind::Trap,
             diagnostic: Some(redact_trap_message(source)),
         }
@@ -973,6 +974,9 @@ fn shape_from_component_extern(item: &ComponentExtern<'_>) -> ComponentInterface
         ComponentItem::Resource(_) => ComponentInterfaceShape::Resource,
     }
 }
+
+mod kernel_package;
+pub use kernel_package::*;
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,292 @@
+//! Kept in its own file so coverage tooling classifies it as test source. The
+//! Provider is the scripted one of `kernel_delivery`: nothing here runs CUDA.
+
+use std::sync::Arc;
+
+use super::*;
+use crate::component_wasmtime::WasmtimeComponentEngine;
+use crate::kernel_delivery::tests::{Delivery, Script, ScriptedProvider, config, delivery};
+use crate::kernel_delivery::{
+    DeliveredKernel, KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest,
+    KernelDeliveryStep,
+};
+use crate::kernel_delivery_lifecycle::KernelDeliveryStage;
+use crate::runtime::{Runtime, RuntimeConfig};
+use crate::{
+    ComponentDescriptor, ComponentDigest, ComponentMetadata, ComponentResourceLimits,
+    ComponentTrustStore,
+};
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/fixtures/components/kernel-package.component.wasm"
+);
+
+fn component_digest() -> String {
+    ComponentDigest::sha256(&std::fs::read(FIXTURE).unwrap()).value
+}
+
+fn source(fuel: u64) -> ComponentServedSource {
+    let package = WasmtimeComponentEngine::new()
+        .unwrap()
+        .load_kernel_package(
+            ComponentDescriptor::new(
+                ComponentMetadata::new("magnetar.test.kernel-package", "0.1.0", ""),
+                FIXTURE,
+            ),
+            &ComponentTrustStore::default().trust_digest(component_digest()),
+            &ComponentResourceLimits {
+                max_memory_bytes: Some(16 * 1024 * 1024),
+                engine_execution_budget: Some(fuel),
+                execution_deadline_millis: Some(60_000),
+                ..ComponentResourceLimits::default()
+            },
+        )
+        .expect("the fixture loads");
+    ComponentServedSource::new(package).expect("the listing is within bounds")
+}
+
+fn runtime(config: RuntimeConfig) -> (Runtime, Arc<Script>) {
+    let provider = ScriptedProvider::new();
+    let script = provider.script.clone();
+    let runtime = Runtime::builder()
+        .register_provider(Arc::new(provider))
+        .config(config)
+        .build()
+        .expect("runtime builds");
+    (runtime, script)
+}
+
+fn descriptor(source: &ComponentServedSource, mode: char) -> SourceBundleDescriptor {
+    let digest = KernelBlobDigest::sha256(mode.to_string().repeat(64));
+    source
+        .descriptors()
+        .unwrap()
+        .into_iter()
+        .find(|descriptor| descriptor.manifest_digest == digest)
+        .expect("the fixture lists this mode")
+}
+
+/// Delivers `served`, a bundle of the fixture, with what `delivery` holds
+/// about the signed one.
+fn deliver(
+    runtime: &mut Runtime,
+    delivery: &Delivery,
+    source: &ComponentServedSource,
+    served: &SourceBundleDescriptor,
+) -> Result<DeliveredKernel, KernelDeliveryError> {
+    runtime.deliver_kernel(
+        &KernelDeliveryRequest {
+            source,
+            descriptor: served,
+            ..delivery.request()
+        },
+        &mut || 0,
+    )
+}
+
+/// The descriptor of the signed bundle, which the fixture lists first.
+fn signed(source: &ComponentServedSource) -> SourceBundleDescriptor {
+    source.descriptors().unwrap().remove(0)
+}
+
+fn refused_before_the_provider(
+    config: RuntimeConfig,
+    delivery: &Delivery,
+    source: &ComponentServedSource,
+    served: &SourceBundleDescriptor,
+) -> KernelDeliveryError {
+    let (mut runtime, script) = runtime(config);
+    let before = runtime.kernel_registry().entries().count();
+    let error = deliver(&mut runtime, delivery, source, served).expect_err("refused");
+    assert!(script.requests.lock().unwrap().is_empty(), "{error}");
+    assert_eq!(runtime.kernel_registry().entries().count(), before);
+    assert!(runtime.delivered_kernels().next().is_none());
+    error
+}
+
+fn reason(error: &KernelDeliveryError) -> &str {
+    match &error.cause {
+        KernelDeliveryCause::Source(SourceError::Unavailable { reason }) => reason,
+        cause => panic!("not a source failure: {cause:?}"),
+    }
+}
+
+#[test]
+fn a_bundle_a_component_serves_is_prepared_and_registered() {
+    let source = source(1_000_000_000);
+    let delivery = delivery("kernel-package");
+    let served = signed(&source);
+    assert_eq!(served.manifest_digest, *delivery.identity.manifest_digest());
+    assert_eq!(source.kind(), KernelArtifactSourceKind::ComponentServed);
+    assert_eq!(source.locator(), component_digest());
+
+    let (mut runtime, script) = runtime(config());
+    let delivered = deliver(&mut runtime, &delivery, &source, &served).expect("delivered");
+    assert_eq!(delivered.record.stage(), KernelDeliveryStage::Prepared);
+    assert_eq!(runtime.delivered_kernels().count(), 1);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(&*requests[0].bytes, b"cubin kernel-package");
+}
+
+#[test]
+fn the_same_bundle_from_a_component_and_a_path_has_one_identity() {
+    let source = source(1_000_000_000);
+    let delivery = delivery("kernel-package");
+    let (mut from_component, _) = runtime(config());
+    let component = deliver(&mut from_component, &delivery, &source, &signed(&source))
+        .expect("delivered from the Component");
+    let request = delivery.request();
+    assert_eq!(request.source.kind(), KernelArtifactSourceKind::LocalPath);
+    assert_ne!(request.source.locator(), source.locator());
+    let (mut from_path, _) = runtime(config());
+    let path = from_path
+        .deliver_kernel(&request, &mut || 0)
+        .expect("delivered from the path");
+    assert_eq!(component.record.identity(), path.record.identity());
+}
+
+#[test]
+fn a_component_grants_neither_trust_nor_permission() {
+    let source = source(1_000_000_000);
+    let served = signed(&source);
+
+    let mut unsigned = delivery("kernel-package");
+    unsigned.signature = None;
+    let error = refused_before_the_provider(config(), &unsigned, &source, &served);
+    assert_eq!(error.step, KernelDeliveryStep::Trust, "{error}");
+
+    let mut config = config();
+    config.kernel_execution = Default::default();
+    let error = refused_before_the_provider(config, &delivery("kernel-package"), &source, &served);
+    assert_eq!(error.step, KernelDeliveryStep::Permission, "{error}");
+}
+
+#[test]
+fn a_corrupt_archive_never_reaches_a_provider() {
+    let source = source(1_000_000_000);
+    let served = descriptor(&source, 'c');
+    let error =
+        refused_before_the_provider(config(), &delivery("kernel-package"), &source, &served);
+    assert_eq!(error.step, KernelDeliveryStep::Ingestion, "{error}");
+    assert!(
+        matches!(error.cause, KernelDeliveryCause::Manifest(_)),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_component_that_loops_or_traps_fails_its_delivery_only() {
+    let source = source(10_000_000);
+    let delivery = delivery("kernel-package");
+    for (mode, failure) in [('1', "was interrupted"), ('2', "trapped")] {
+        let served = descriptor(&source, mode);
+        let error = refused_before_the_provider(config(), &delivery, &source, &served);
+        assert_eq!(error.step, KernelDeliveryStep::Staging, "{error}");
+        assert!(reason(&error).contains(failure), "{error}");
+    }
+    let (mut runtime, _) = runtime(config());
+    deliver(&mut runtime, &delivery, &source, &signed(&source)).expect("delivered");
+}
+
+#[test]
+fn the_gateway_refuses_an_oversized_chunk_and_a_size_lie() {
+    let source = source(1_000_000_000);
+    let delivery = delivery("kernel-package");
+    let served = descriptor(&source, '3');
+    let error = refused_before_the_provider(config(), &delivery, &source, &served);
+    assert!(
+        matches!(
+            error.cause,
+            KernelDeliveryCause::Source(SourceError::OversizedChunk { .. })
+        ),
+        "{error}"
+    );
+
+    let served = SourceBundleDescriptor {
+        declared_size: u64::MAX,
+        ..signed(&source)
+    };
+    let error = refused_before_the_provider(config(), &delivery, &source, &served);
+    assert!(
+        matches!(
+            error.cause,
+            KernelDeliveryCause::Source(SourceError::DeclaredSizeMismatch { .. })
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_resolvable_bundle_is_listed_and_not_read() {
+    let source = source(1_000_000_000);
+    let resolvable = source.resolvable().to_vec();
+    assert_eq!(resolvable.len(), 1);
+    assert!(
+        !source
+            .descriptors()
+            .unwrap()
+            .iter()
+            .any(|descriptor| descriptor.manifest_digest == resolvable[0].manifest_digest)
+    );
+    let error = refused_before_the_provider(
+        config(),
+        &delivery("kernel-package"),
+        &source,
+        &resolvable[0],
+    );
+    assert_eq!(error.step, KernelDeliveryStep::Staging, "{error}");
+    assert!(reason(&error).contains("does not embed"), "{error}");
+}
+
+fn bundle(label: &str, manifest_digest: &str) -> KernelPackageBundle {
+    KernelPackageBundle {
+        label: label.to_owned(),
+        manifest_digest: manifest_digest.to_owned(),
+        size: u64::MAX,
+        availability: KernelPackageAvailability::Embedded,
+    }
+}
+
+fn digest(number: usize) -> String {
+    format!("sha256:{number:064x}")
+}
+
+fn refusal(listing: Vec<KernelPackageBundle>) -> String {
+    match bounded_listing(listing) {
+        Err(SourceError::Unavailable { reason }) => reason,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[test]
+fn a_listing_out_of_bounds_is_refused_whole() {
+    let full = |count| {
+        (0..count)
+            .map(|number| bundle(&"x".repeat(MAX_LABEL_BYTES), &digest(number)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bounded_listing(full(MAX_BUNDLES)).unwrap().0.len(),
+        MAX_BUNDLES
+    );
+    assert!(refusal(full(MAX_BUNDLES + 1)).contains("too many"));
+    let long = "x".repeat(MAX_LABEL_BYTES + 1);
+    assert!(refusal(vec![bundle(&long, &digest(1))]).contains("label"));
+    assert!(refusal(vec![bundle("a", &digest(1)), bundle("b", &digest(1))]).contains("twice"));
+    for malformed in [
+        "",
+        "sha256:",
+        "sha256:12",
+        &"0".repeat(64),
+        &format!("sha512:{}", "0".repeat(64)),
+        &format!("sha256:{}", "A".repeat(64)),
+        &format!("sha256:{}", "g".repeat(64)),
+    ] {
+        assert!(
+            refusal(vec![bundle("a", malformed)]).contains("malformed"),
+            "{malformed}"
+        );
+    }
+}
