@@ -7,12 +7,13 @@
 ## 2. B01 End to end native half precision
 
 - [ ] 2.1 Implement B01: Validated profiles SHALL preserve F16/BF16 weights and the KV history (F32 or BF16, as the profile declares) across ingestion, graph descriptors, preparation and execution, with activations and intermediates kept F32 and explicitly declared F32 accumulation or conversion points.
-- [x] 2.2 Add the positive conformance case: when a qualified half-precision checkpoint generates multiple tokens, verify residency and copy traces demonstrate no mandatory global F32 weight expansion. `real_public_checkpoint_keeps_its_half_precision_weights_on_cuda`, in the dense GPU suite; figures in [design.md](design.md#residency-and-copy-trace-task-22). Qwen2.5-0.5B, stored in BF16; no F16 checkpoint was run.
+- [x] 2.2 BF16: add the positive conformance case: when a qualified BF16 checkpoint generates multiple tokens, verify residency and copy traces demonstrate no mandatory global F32 weight expansion. `real_public_checkpoint_keeps_its_half_precision_weights_on_cuda`, in the dense GPU suite; figures in [design.md](design.md#residency-and-copy-trace-task-22). Qwen2.5-0.5B, stored in BF16 (run 51750784736).
 - [x] 2.3 Add the failure/isolation case: when a required operator lacks the selected dtype, verify planning returns Unsupported or selects an explicitly authorized conversion/fallback before execution. Refused, in the two places that plan:
   - where generation plans, when it prepares a Component's graphs: `preparing_a_half_precision_matmul_is_refused_before_any_execution`. An F16 or BF16 matmul is refused with the Kernel registry's `DTypeUnsupported` when the Provider advertises Float32 only, with no invocation, allocation or tensor written, and the same graph in Float32 runs. The test fails when the registry's dtype check is removed.
   - in the general planning API: `planning_refuses_an_unadvertised_half_dtype_before_any_execution`, which gives the structured `UnsupportedDType`.
 
   No conversion is offered, so none needs authorizing. Limits: a Component cannot ask for a half-precision tensor today (its graph builder makes every tensor Float32), which is why the test builds its graph in Rust; the registry accepts a dtype a Kernel advertises in any role, so one that only wrote F16 would be offered F16 operands (neither the CUDA nor the CPU Provider has one); the refusal reaches the caller of a load as text inside `KernelCoverageMissing`; and `magnetar-runtime::dtype_planning`, which could choose a conversion, still has no production caller.
+- [ ] 2.4 F16: the positive conformance case of 2.2 for a qualified F16 checkpoint. No F16 checkpoint has been run, so this box stays open.
 
 ## 3. B02 CUDA Tensor Core matrix execution
 
