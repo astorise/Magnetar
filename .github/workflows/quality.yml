@@ -146,6 +146,11 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check wasm32 Component Runtime
         run: cargo check --locked -p magnetar-runtime --target wasm32-unknown-unknown --all-features
+      - name: Check wasm32 kernel source and trust types
+        # The source and trust types of `magnetar-kernel` build for wasm32 on their
+        # own (the OCI and file sources are native only); the Runtime check above
+        # reaches them only through its own feature set.
+        run: cargo check --locked -p magnetar-kernel --target wasm32-unknown-unknown
 
   provider-conformance:
     name: quality / provider conformance
