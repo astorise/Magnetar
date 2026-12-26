@@ -21,6 +21,8 @@ What the change qualifies, by owner decision I8 ([`docs/owner-decisions.md`](../
 
 Tensor Core matmuls read `bf16` weights. An F16 weight takes the CUDA-core Kernels: the matrices it was added for are an embedding table and an output head, and a prefill computes the head for its last row only.
 
+Evidence for the Tensor Core paths: the CUDA Provider's Tensor Core tests return early without a Device, so a run without a GPU proves nothing about them; only the GPU runs prove them.
+
 F16 storage is in astorise/Magnetar-provider-CUDA#128 and astorise/Magnetar-provider-CPU#55, pinned by astorise/Magnetar#594 (`providers/cuda` f4226e3f, `providers/cpu` d104e15a in `repositories.lock`). Both Providers store a matrix of at least 65,536 values as F16 bits only when every value is exactly representable in F16 (exact-only); a bfloat16-exact matrix is stored as bfloat16 bits first. Smaller weights, and any weight not exact in either encoding, stay `f32`.
 
 `ProductionLoadedModel::held_weights` gives, for each weight, the bytes the Memory Manager accounts beside those the Provider says it holds at the moment of the call (`ProviderExecutionApi::stored_weight_bytes`). A weight expanded for good after some tokens shows there. It is the Provider's own word, so task 2.2 checks it beside residency and copy traces, not instead of them. A Provider that does not implement the query is reported as silent, not as holding nothing.
