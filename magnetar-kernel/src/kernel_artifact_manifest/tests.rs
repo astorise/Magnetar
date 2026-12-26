@@ -72,6 +72,24 @@ fn temp_kernel_bundle_dir(label: &str) -> std::path::PathBuf {
     directory
 }
 
+/// A destination for `extract_kernel_exchange_archive` that does not exist yet,
+/// inside a fresh per-label parent directory. Extraction creates the parent, so
+/// tests can assert what a failed extraction left in it.
+fn fresh_extract_dir(label: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "magnetar-kernel-extract-{label}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    root.join("bundle")
+}
+
+/// Removes the parent of a `fresh_extract_dir` destination, whether or not the
+/// extraction created anything.
+fn remove_extract_dir(destination: &std::path::Path) {
+    let _ = fs::remove_dir_all(destination.parent().unwrap());
+}
+
 fn build_tar_with_raw_path_entry(path: &str, data: &[u8]) -> Vec<u8> {
     // `tar::Header::set_path` (used by `append_data`) refuses `..` itself,
     // which is correct behavior for a well-behaved writer but means it
@@ -378,7 +396,7 @@ fn kernel_exchange_tar_archive_validates_to_identical_digest_as_directory_bundle
     let entry_refs: Vec<(&str, &[u8])> = entries.iter().map(|(p, d)| (*p, d.as_slice())).collect();
     let tar_bytes = build_kernel_bundle_tar(&entry_refs);
 
-    let extract_dir = temp_kernel_bundle_dir("archive-directory-parity-extracted");
+    let extract_dir = fresh_extract_dir("archive-directory-parity-extracted");
     let archive_bundle = extract_kernel_exchange_archive(
         std::io::Cursor::new(&tar_bytes),
         false,
@@ -398,7 +416,7 @@ fn kernel_exchange_tar_archive_validates_to_identical_digest_as_directory_bundle
     assert_ne!(archive_checksum, directory_validated.digest.value);
 
     fs::remove_dir_all(&directory).unwrap();
-    fs::remove_dir_all(&extract_dir).unwrap();
+    remove_extract_dir(&extract_dir);
 }
 
 #[test]
@@ -408,7 +426,7 @@ fn kernel_exchange_tar_gz_archive_produces_the_same_manifest_digest_as_plain_tar
     let tar_bytes = build_kernel_bundle_tar(&entry_refs);
     let gz_bytes = gzip_compress(&tar_bytes);
 
-    let plain_dir = temp_kernel_bundle_dir("gzip-parity-plain");
+    let plain_dir = fresh_extract_dir("gzip-parity-plain");
     let plain_bundle = extract_kernel_exchange_archive(
         std::io::Cursor::new(&tar_bytes),
         false,
@@ -420,7 +438,7 @@ fn kernel_exchange_tar_gz_archive_produces_the_same_manifest_digest_as_plain_tar
         validate_kernel_exchange_bundle(&plain_bundle, &KernelManifestLimits::default())
             .expect("plain tar bundle validates");
 
-    let gz_dir = temp_kernel_bundle_dir("gzip-parity-compressed");
+    let gz_dir = fresh_extract_dir("gzip-parity-compressed");
     let gz_bundle = extract_kernel_exchange_archive(
         std::io::Cursor::new(&gz_bytes),
         true,
@@ -441,8 +459,8 @@ fn kernel_exchange_tar_gz_archive_produces_the_same_manifest_digest_as_plain_tar
         archive_diagnostic_checksum(&gz_bytes)
     );
 
-    fs::remove_dir_all(&plain_dir).unwrap();
-    fs::remove_dir_all(&gz_dir).unwrap();
+    remove_extract_dir(&plain_dir);
+    remove_extract_dir(&gz_dir);
 }
 
 #[test]
@@ -482,8 +500,8 @@ fn kernel_exchange_archive_ignores_ownership_timestamp_and_mode_for_identity() {
         "sanity check: the two archives really do differ at the byte level"
     );
 
-    let dir_a = temp_kernel_bundle_dir("archive-metadata-a");
-    let dir_b = temp_kernel_bundle_dir("archive-metadata-b");
+    let dir_a = fresh_extract_dir("archive-metadata-a");
+    let dir_b = fresh_extract_dir("archive-metadata-b");
     let bundle_a = extract_kernel_exchange_archive(
         std::io::Cursor::new(&tar_a),
         false,
@@ -507,14 +525,14 @@ fn kernel_exchange_archive_ignores_ownership_timestamp_and_mode_for_identity() {
         "ownership/timestamp/mode differences must not affect logical bundle identity"
     );
 
-    fs::remove_dir_all(&dir_a).unwrap();
-    fs::remove_dir_all(&dir_b).unwrap();
+    remove_extract_dir(&dir_a);
+    remove_extract_dir(&dir_b);
 }
 
 #[test]
 fn kernel_exchange_archive_rejects_path_traversal_entry() {
     let tar_bytes = build_tar_with_raw_path_entry("../escape.txt", b"malicious");
-    let dir = temp_kernel_bundle_dir("archive-traversal");
+    let dir = fresh_extract_dir("archive-traversal");
     let outcome = extract_kernel_exchange_archive(
         std::io::Cursor::new(&tar_bytes),
         false,
@@ -525,7 +543,7 @@ fn kernel_exchange_archive_rejects_path_traversal_entry() {
         outcome,
         Err(KernelManifestError::BundlePathInvalid { .. })
     ));
-    fs::remove_dir_all(&dir).unwrap();
+    remove_extract_dir(&dir);
 }
 
 #[test]
@@ -837,7 +855,7 @@ fn kernel_exchange_bundle_total_size_limit_is_enforced() {
 fn kernel_exchange_archive_enforces_per_entry_decompressed_size_limit() {
     let oversized = vec![0u8; 1024];
     let tar_bytes = build_kernel_bundle_tar(&[("blobs/sha256/oversized", &oversized)]);
-    let dir = temp_kernel_bundle_dir("archive-entry-limit");
+    let dir = fresh_extract_dir("archive-entry-limit");
     let limits = KernelExchangeArchiveLimits {
         max_entry_decompressed_bytes: 100,
         ..KernelExchangeArchiveLimits::default()
@@ -848,14 +866,14 @@ fn kernel_exchange_archive_enforces_per_entry_decompressed_size_limit() {
         outcome,
         Err(KernelManifestError::LimitExceeded { .. })
     ));
-    fs::remove_dir_all(&dir).unwrap();
+    remove_extract_dir(&dir);
 }
 
 #[test]
 fn kernel_exchange_archive_enforces_entry_count_limit() {
     let entries: Vec<(&str, &[u8])> = vec![("a", b"1"), ("b", b"2"), ("c", b"3")];
     let tar_bytes = build_kernel_bundle_tar(&entries);
-    let dir = temp_kernel_bundle_dir("archive-entry-count-limit");
+    let dir = fresh_extract_dir("archive-entry-count-limit");
     let limits = KernelExchangeArchiveLimits {
         max_entries: 2,
         ..KernelExchangeArchiveLimits::default()
@@ -866,12 +884,180 @@ fn kernel_exchange_archive_enforces_entry_count_limit() {
         outcome,
         Err(KernelManifestError::LimitExceeded { .. })
     ));
-    fs::remove_dir_all(&dir).unwrap();
+    remove_extract_dir(&dir);
 }
 
 #[test]
-fn kernel_exchange_archive_corrupt_tar_truncated_mid_entry_leaves_partial_extraction() {
-    let (entries, digest) = kernel_bundle_tar_entries(b"corrupt-archive-truncated-blob");
+fn kernel_exchange_archive_refuses_a_duplicate_entry_without_overwriting() {
+    let tar_bytes = archive_of(&[
+        ("blobs/sha256/dup", b"first copy"),
+        ("blobs/sha256/dup", b"second copy"),
+    ]);
+    let dir = fresh_extract_dir("archive-duplicate-entry");
+    let outcome = extract_kernel_exchange_archive(
+        std::io::Cursor::new(&tar_bytes),
+        false,
+        &dir,
+        &KernelExchangeArchiveLimits::default(),
+    );
+    assert!(matches!(
+        outcome,
+        Err(KernelManifestError::BundleDuplicateEntry { ref path }) if path == "blobs/sha256/dup"
+    ));
+    assert!(!dir.exists());
+    remove_extract_dir(&dir);
+}
+
+#[test]
+fn kernel_exchange_archive_refuses_a_destination_that_is_not_empty() {
+    let dir = fresh_extract_dir("archive-destination-not-empty");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("keep.txt"), b"existing").unwrap();
+    let tar_bytes = build_kernel_bundle_tar(&[("a", b"1")]);
+    let outcome = extract_kernel_exchange_archive(
+        std::io::Cursor::new(&tar_bytes),
+        false,
+        &dir,
+        &KernelExchangeArchiveLimits::default(),
+    );
+    assert!(matches!(
+        outcome,
+        Err(KernelManifestError::BundlePathInvalid { .. })
+    ));
+    assert_eq!(fs::read(dir.join("keep.txt")).unwrap(), b"existing");
+    assert!(!dir.join("a").exists());
+    remove_extract_dir(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn kernel_exchange_archive_refuses_a_destination_that_is_a_symlink() {
+    let dir = fresh_extract_dir("archive-destination-symlink");
+    let parent = dir.parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    let outside = parent.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &dir).unwrap();
+    let tar_bytes = build_kernel_bundle_tar(&[("a", b"1")]);
+    let outcome = extract_kernel_exchange_archive(
+        std::io::Cursor::new(&tar_bytes),
+        false,
+        &dir,
+        &KernelExchangeArchiveLimits::default(),
+    );
+    assert!(matches!(
+        outcome,
+        Err(KernelManifestError::BundleSymlinkDenied { .. })
+    ));
+    // Nothing was written through the link into the directory it names.
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    remove_extract_dir(&dir);
+}
+
+#[test]
+fn kernel_exchange_archive_publishes_the_destination_only_on_success() {
+    let tar_bytes = build_kernel_bundle_tar(&[("a", b"1")]);
+    let dir = fresh_extract_dir("archive-publish-success");
+    extract_kernel_exchange_archive(
+        std::io::Cursor::new(&tar_bytes),
+        false,
+        &dir,
+        &KernelExchangeArchiveLimits::default(),
+    )
+    .expect("a valid archive extracts");
+    let names: Vec<String> = fs::read_dir(dir.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["bundle".to_string()]);
+    assert_eq!(fs::read(dir.join("a")).unwrap(), b"1");
+    remove_extract_dir(&dir);
+}
+
+#[test]
+fn kernel_exchange_archive_enforces_total_decompressed_size_limit() {
+    // Two entries of 600 bytes each, under the per-entry limit, over a total
+    // of 1000 bytes.
+    let tar_bytes = build_kernel_bundle_tar(&[("a", &[7u8; 600]), ("b", &[8u8; 600])]);
+    let dir = fresh_extract_dir("archive-total-limit");
+    let limits = KernelExchangeArchiveLimits {
+        max_total_decompressed_bytes: 1000,
+        ..KernelExchangeArchiveLimits::default()
+    };
+    let outcome =
+        extract_kernel_exchange_archive(std::io::Cursor::new(&tar_bytes), false, &dir, &limits);
+    assert!(matches!(
+        outcome,
+        Err(KernelManifestError::LimitExceeded { ref limit }) if limit == "archive-total-decompressed-bytes"
+    ));
+    remove_extract_dir(&dir);
+}
+
+#[test]
+fn kernel_exchange_archive_total_cap_refuses_a_stream_past_the_cap() {
+    // A long name is stored by the tar reader itself, not by the per-entry
+    // read, so only the stream cap bounds it: a name over the 4096-byte total
+    // cap must be refused as LimitExceeded.
+    let long_name = vec!["a".repeat(200); 50].join("/");
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(1);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, &long_name, &b"x"[..])
+        .unwrap();
+    let tar_bytes = builder.into_inner().unwrap();
+    let dir = fresh_extract_dir("archive-total-cap-stream");
+    let limits = KernelExchangeArchiveLimits {
+        max_total_decompressed_bytes: 4096,
+        ..KernelExchangeArchiveLimits::default()
+    };
+    let outcome =
+        extract_kernel_exchange_archive(std::io::Cursor::new(&tar_bytes), false, &dir, &limits);
+    assert!(matches!(
+        outcome,
+        Err(KernelManifestError::LimitExceeded { ref limit }) if limit == "archive-total-decompressed-bytes"
+    ));
+    assert!(!dir.exists());
+    remove_extract_dir(&dir);
+}
+
+#[test]
+fn kernel_exchange_archive_entry_walk_refuses_a_total_over_the_limit_by_itself() {
+    // Without the stream cap, the walk's own running total is the only check.
+    let tar_bytes = build_kernel_bundle_tar(&[("a", &[7u8; 600]), ("b", &[8u8; 600])]);
+    let limits = KernelExchangeArchiveLimits {
+        max_total_decompressed_bytes: 1000,
+        ..KernelExchangeArchiveLimits::default()
+    };
+    let outcome = extract_archive_entries(
+        tar::Archive::new(std::io::Cursor::new(&tar_bytes)),
+        &limits,
+        |_: &str, _: Option<Vec<u8>>| Ok(()),
+    );
+    assert!(matches!(
+        outcome,
+        Err(KernelManifestError::LimitExceeded { ref limit }) if limit == "archive-total-decompressed-bytes"
+    ));
+}
+
+#[test]
+fn kernel_bundle_path_refuses_a_colon_in_any_component() {
+    // `x/y:z` is an alternate data stream on Windows; only a colon in a
+    // component that is not the first one was once let through.
+    for bad in ["x/y:z", "blobs/sha256/a:b", "a/b/c:d:e"] {
+        assert!(
+            validate_bundle_relative_path(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+    assert!(validate_bundle_relative_path("x/yz").is_ok());
+}
+
+#[test]
+fn kernel_exchange_archive_corrupt_tar_truncated_mid_entry_leaves_no_partial_extraction() {
+    let (entries, _digest) = kernel_bundle_tar_entries(b"corrupt-archive-truncated-blob");
     let entry_refs: Vec<(&str, &[u8])> = entries.iter().map(|(p, d)| (*p, d.as_slice())).collect();
     let tar_bytes = build_kernel_bundle_tar(&entry_refs);
     // Cut the archive in the middle of the second entry's data: the manifest
@@ -881,7 +1067,7 @@ fn kernel_exchange_archive_corrupt_tar_truncated_mid_entry_leaves_partial_extrac
     let cut = second_entry_data + entries[1].1.len() / 2;
     let truncated = &tar_bytes[..cut];
 
-    let dir = temp_kernel_bundle_dir("archive-corrupt-truncated");
+    let dir = fresh_extract_dir("archive-corrupt-truncated");
     let outcome = extract_kernel_exchange_archive(
         std::io::Cursor::new(truncated),
         false,
@@ -892,30 +1078,13 @@ fn kernel_exchange_archive_corrupt_tar_truncated_mid_entry_leaves_partial_extrac
         outcome,
         Err(KernelManifestError::InternalError { .. })
     ));
-    // Behavior pin (task 3.1, corrupt archive): extraction streams entries to
-    // disk as they are read, so an archive corrupted mid-stream fails with a
-    // PARTIAL extraction left on disk. Every entry completed before the
-    // corruption point is present in full, and the cut entry is present with
-    // only the bytes read before the cut -- the tar reader reports the short
-    // read as end-of-entry, and the failure only surfaces on the next header.
-    // The destination must never be treated as a valid bundle after an Err.
-    assert!(dir.join(KERNEL_MANIFEST_FILE_NAME).is_file());
-    let blob_path = dir.join("blobs").join("sha256").join(&digest);
-    assert!(blob_path.is_file());
-    assert_eq!(
-        fs::metadata(&blob_path).unwrap().len(),
-        (entries[1].1.len() / 2) as u64
-    );
-    // The partial state is not silent downstream: bundle validation rejects
-    // the truncated blob against the size and digest the manifest declares.
-    let bundle = KernelExchangeBundle::open(&dir);
-    let validation = validate_kernel_exchange_bundle(&bundle, &KernelManifestLimits::default());
-    assert!(matches!(
-        validation,
-        Err(KernelManifestError::BundleBlobSizeMismatch { .. })
-            | Err(KernelManifestError::BundleBlobDigestMismatch { .. })
-    ));
-    fs::remove_dir_all(&dir).unwrap();
+    // Extraction stages into a sibling directory and removes it on error, so
+    // the destination was never created and the parent holds nothing: not the
+    // manifest that was read before the cut, nor the truncated blob.
+    assert!(!dir.exists());
+    let parent = dir.parent().unwrap();
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+    remove_extract_dir(&dir);
 }
 
 #[test]
@@ -924,7 +1093,7 @@ fn kernel_exchange_archive_corrupt_non_tar_bytes_are_rejected() {
     // checksum cannot validate, so extraction fails before any entry is
     // written.
     let garbage = b"these bytes are not a tar archive at all".repeat(32);
-    let dir = temp_kernel_bundle_dir("archive-corrupt-not-a-tar");
+    let dir = fresh_extract_dir("archive-corrupt-not-a-tar");
     let outcome = extract_kernel_exchange_archive(
         std::io::Cursor::new(&garbage),
         false,
@@ -935,16 +1104,10 @@ fn kernel_exchange_archive_corrupt_non_tar_bytes_are_rejected() {
         outcome,
         Err(KernelManifestError::InternalError { .. })
     ));
-    // Behavior pin: nothing was extracted -- the destination holds no bundle
-    // file, only the directories the test helper pre-created.
-    assert!(!dir.join(KERNEL_MANIFEST_FILE_NAME).exists());
-    assert_eq!(
-        fs::read_dir(dir.join("blobs").join("sha256"))
-            .unwrap()
-            .count(),
-        0
-    );
-    fs::remove_dir_all(&dir).unwrap();
+    // Nothing was published and the staging directory was removed.
+    assert!(!dir.exists());
+    assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 0);
+    remove_extract_dir(&dir);
 }
 
 #[test]
@@ -958,7 +1121,7 @@ fn kernel_exchange_archive_corrupt_invalid_gzip_stream_is_rejected() {
     // fails on the first read.
     gz_bytes[0] = 0x00;
 
-    let dir = temp_kernel_bundle_dir("archive-corrupt-gzip");
+    let dir = fresh_extract_dir("archive-corrupt-gzip");
     let outcome = extract_kernel_exchange_archive(
         std::io::Cursor::new(&gz_bytes),
         true,
@@ -969,16 +1132,11 @@ fn kernel_exchange_archive_corrupt_invalid_gzip_stream_is_rejected() {
         outcome,
         Err(KernelManifestError::InternalError { .. })
     ));
-    // Behavior pin: the decoder fails before any entry is read, so nothing
-    // was extracted to the destination.
-    assert!(!dir.join(KERNEL_MANIFEST_FILE_NAME).exists());
-    assert_eq!(
-        fs::read_dir(dir.join("blobs").join("sha256"))
-            .unwrap()
-            .count(),
-        0
-    );
-    fs::remove_dir_all(&dir).unwrap();
+    // The decoder fails before any entry is read: nothing was published and
+    // the staging directory was removed.
+    assert!(!dir.exists());
+    assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 0);
+    remove_extract_dir(&dir);
 }
 
 #[test]
@@ -1672,7 +1830,7 @@ fn kernel_exchange_archive_rejects_symlink_entry() {
         .unwrap();
     let tar_bytes = builder.into_inner().unwrap();
 
-    let dir = temp_kernel_bundle_dir("archive-symlink");
+    let dir = fresh_extract_dir("archive-symlink");
     let outcome = extract_kernel_exchange_archive(
         std::io::Cursor::new(&tar_bytes),
         false,
@@ -1683,7 +1841,7 @@ fn kernel_exchange_archive_rejects_symlink_entry() {
         outcome,
         Err(KernelManifestError::BundleSymlinkDenied { .. })
     ));
-    fs::remove_dir_all(&dir).unwrap();
+    remove_extract_dir(&dir);
 }
 
 #[test]
@@ -1718,7 +1876,7 @@ fn kernel_exchange_archive_rejects_hardlink_and_device_entries() {
         }
         let tar_bytes = builder.into_inner().unwrap();
 
-        let dir = temp_kernel_bundle_dir(&format!("archive-special-{entry_type:?}"));
+        let dir = fresh_extract_dir(&format!("archive-special-{entry_type:?}"));
         let outcome = extract_kernel_exchange_archive(
             std::io::Cursor::new(&tar_bytes),
             false,
@@ -1729,7 +1887,7 @@ fn kernel_exchange_archive_rejects_hardlink_and_device_entries() {
             matches!(outcome, Err(KernelManifestError::BundlePathInvalid { .. })),
             "expected {entry_type:?} to be rejected, got {outcome:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
+        remove_extract_dir(&dir);
     }
 }
 
@@ -1748,7 +1906,7 @@ fn published_cpu_reference_matmul_kernel_bundle_fixture_validates() {
     const BUNDLE_TAR_GZ: &[u8] =
         include_bytes!("../../fixtures/kernels/cpu-reference-matmul.kernel-bundle.tar.gz");
 
-    let extract_dir = temp_kernel_bundle_dir("published-cpu-reference-matmul");
+    let extract_dir = fresh_extract_dir("published-cpu-reference-matmul");
     let bundle = extract_kernel_exchange_archive(
         std::io::Cursor::new(BUNDLE_TAR_GZ),
         true,
@@ -1770,7 +1928,7 @@ fn published_cpu_reference_matmul_kernel_bundle_fixture_validates() {
         "gcc:elf-shared-object"
     );
 
-    fs::remove_dir_all(&extract_dir).unwrap();
+    remove_extract_dir(&extract_dir);
 }
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
@@ -1808,7 +1966,7 @@ fn published_kernel_bundle_validates_identically_from_an_archive_or_a_plain_dire
     const BUNDLE_TAR_GZ: &[u8] =
         include_bytes!("../../fixtures/kernels/cpu-reference-matmul.kernel-bundle.tar.gz");
 
-    let archive_extract_dir = temp_kernel_bundle_dir("transport-neutral-archive");
+    let archive_extract_dir = fresh_extract_dir("transport-neutral-archive");
     let archive_bundle = extract_kernel_exchange_archive(
         std::io::Cursor::new(BUNDLE_TAR_GZ),
         true,
@@ -1833,7 +1991,7 @@ fn published_kernel_bundle_validates_identically_from_an_archive_or_a_plain_dire
 
     assert_eq!(archive_validated.digest, local_validated.digest);
 
-    fs::remove_dir_all(&archive_extract_dir).unwrap();
+    remove_extract_dir(&archive_extract_dir);
     fs::remove_dir_all(&local_copy_dir).unwrap();
 }
 
