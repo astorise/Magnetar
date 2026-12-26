@@ -376,7 +376,8 @@ at load, is the caller's word.
 A failed request counts as an error of its run. A greedy token that differs from
 the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
 trial is refused at the start if a request is not greedy, takes the step path or
-asks for fewer than two new tokens, or if the Provider reports no free memory.
+asks for fewer than two new tokens, if the workload's id is not a valid
+identifier, or if the Provider reports no free memory.
 It ends with a named error if the pins changed between two steps, the candidate
 was revoked or released, an arm did not dispatch its kernel (or the built-in arm
 dispatched a delivered one), an incumbent warm-up request failed, or a run had
