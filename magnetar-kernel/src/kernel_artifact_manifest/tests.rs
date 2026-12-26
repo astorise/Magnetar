@@ -2146,3 +2146,57 @@ fn bound_inputs_survive_the_canonical_form() {
     let parsed = parse_manifest_json(&text, &KernelManifestLimits::default()).unwrap();
     assert_eq!(parsed.artifacts[0].specialization.bound_inputs, [1].into());
 }
+
+#[test]
+fn kernel_exchange_archive_extracts_into_a_dot_destination() {
+    // `dir/.` names the existing directory itself: the staging directory must
+    // not be created beside it by taking its parent, nor the directory removed.
+    let tar_bytes = archive_of(&[("blobs/sha256/one", b"payload")]);
+    let dir = fresh_extract_dir("archive-dot-destination");
+    fs::create_dir_all(&dir).unwrap();
+    let dot = dir.join(".");
+    extract_kernel_exchange_archive(
+        std::io::Cursor::new(&tar_bytes),
+        false,
+        &dot,
+        &KernelExchangeArchiveLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(dir.join("blobs/sha256/one")).unwrap(), b"payload");
+    let leftovers: Vec<_> = fs::read_dir(dir.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        leftovers.len(),
+        1,
+        "no staging directory is left: {leftovers:?}"
+    );
+    remove_extract_dir(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn kernel_exchange_archive_keeps_the_permissions_of_an_existing_destination() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tar_bytes = archive_of(&[("blobs/sha256/one", b"payload")]);
+    let dir = fresh_extract_dir("archive-private-destination");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let identity = fs::metadata(&dir).unwrap().ino();
+    extract_kernel_exchange_archive(
+        std::io::Cursor::new(&tar_bytes),
+        false,
+        &dir,
+        &KernelExchangeArchiveLimits::default(),
+    )
+    .unwrap();
+    let after = fs::metadata(&dir).unwrap();
+    assert_eq!(after.permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        after.ino(),
+        identity,
+        "the destination directory is not replaced"
+    );
+    remove_extract_dir(&dir);
+}

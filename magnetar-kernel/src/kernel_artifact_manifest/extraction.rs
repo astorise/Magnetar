@@ -33,13 +33,14 @@ use super::{
 ///   is refused (`BundleSymlinkDenied`), and any other existing path, or a
 ///   non-empty directory, is refused (`BundlePathInvalid`). Nothing is
 ///   written when the destination is refused.
-/// - Entries are written into a staging directory created next to
-///   `destination` (its parent is created when missing). A duplicate file
-///   entry is refused as `validate_kernel_exchange_archive` refuses it.
-/// - On success the staging directory is renamed to `destination`, so the
-///   destination appears complete or not at all. On any error the staging
-///   directory is removed here, so no partial bundle is left behind; the
-///   destination itself is only created by the final rename.
+/// - An absent destination is staged in a directory created next to it (its
+///   parent is created when missing), renamed into place on success: it
+///   appears complete or not at all. An existing empty directory is kept as
+///   it is, with its permissions: the bundle is staged inside it, then moved
+///   up. A duplicate file entry is refused as
+///   `validate_kernel_exchange_archive` refuses it.
+/// - On any error the staging directory is removed here, so no partial bundle
+///   is left behind.
 ///
 /// The cleanup is done inside this function, not by the caller, so a caller
 /// that ignores the error still leaves nothing on disk.
@@ -50,15 +51,29 @@ pub fn extract_kernel_exchange_archive(
     limits: &KernelExchangeArchiveLimits,
 ) -> Result<KernelExchangeBundle, KernelManifestError> {
     refuse_unusable_destination(destination)?;
-    let parent = parent_of(destination);
-    fs::create_dir_all(parent).map_err(io_error)?;
-    let staging = create_staging_directory(parent, destination)?;
+    // An existing empty destination is kept as it is (its permissions and its
+    // identity, `.` included): the bundle is staged inside it and moved up. An
+    // absent one is staged beside itself and renamed into place.
+    let into_existing = fs::symlink_metadata(destination).is_ok();
+    let staging = if into_existing {
+        create_staging_directory(destination, "bundle")?
+    } else {
+        let parent = parent_of(destination);
+        fs::create_dir_all(parent).map_err(io_error)?;
+        create_staging_directory(parent, &destination_name(destination))?
+    };
 
-    let result = extract_into(reader, gzip_compressed, &staging, limits)
-        .and_then(|()| publish(&staging, destination).map_err(io_error));
+    let result = extract_into(reader, gzip_compressed, &staging, limits).and_then(|()| {
+        if into_existing {
+            publish_into_existing(&staging, destination)
+        } else {
+            fs::rename(&staging, destination)
+        }
+        .map_err(io_error)
+    });
     if result.is_err() {
         // A failed publish leaves the staging directory in place; a successful
-        // one has already renamed it away, so this only runs on error.
+        // one has already moved it away, so this only runs on error.
         let _ = fs::remove_dir_all(&staging);
     }
     result?;
@@ -101,34 +116,33 @@ fn refuse_unusable_destination(destination: &Path) -> Result<(), KernelManifestE
     }
 }
 
-/// Creates a fresh, uniquely named directory beside `destination`. `create_dir`
-/// fails when the name already exists, so a staging directory is never reused.
-fn create_staging_directory(
-    parent: &Path,
-    destination: &Path,
-) -> Result<PathBuf, KernelManifestError> {
-    let name = destination.file_name().map_or_else(
+fn destination_name(destination: &Path) -> String {
+    destination.file_name().map_or_else(
         || "bundle".into(),
         |name| name.to_string_lossy().into_owned(),
-    );
+    )
+}
+
+/// Creates a fresh, uniquely named directory under `base`. `create_dir` fails
+/// when the name already exists, so a staging directory is never reused.
+fn create_staging_directory(base: &Path, name: &str) -> Result<PathBuf, KernelManifestError> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let staging: PathBuf =
-        parent.join(format!(".{name}.extracting-{}-{nanos}", std::process::id()));
+    let staging: PathBuf = base.join(format!(".{name}.extracting-{}-{nanos}", std::process::id()));
     fs::create_dir(&staging).map_err(io_error)?;
     Ok(staging)
 }
 
-/// Replaces an empty or absent destination with the staging directory. The
-/// destination was checked to be empty before extraction started.
-fn publish(staging: &Path, destination: &Path) -> std::io::Result<()> {
-    match fs::remove_dir(destination) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+/// Moves what was staged inside an existing, empty `destination` up into it,
+/// then removes the staging directory. The destination directory itself is not
+/// replaced, so its permissions stay what the caller gave it.
+fn publish_into_existing(staging: &Path, destination: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        fs::rename(entry.path(), destination.join(entry.file_name()))?;
     }
-    fs::rename(staging, destination)
+    fs::remove_dir(staging)
 }
 
 fn extract_into(
