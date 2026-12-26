@@ -447,6 +447,20 @@ While the operator is held, only `end_tuning_campaign` and
 budget, though ticks still count. Nothing here measures, spawns a thread, reads
 a clock or runs on a token step.
 
+A host with a loaded model can leave the measuring to a `KernelTuner`. It starts
+the campaign, advances the ticks, and calls
+`ProductionLoadedModel::step_kernel_tuning` while it is idle. One call does at
+most one run of one arm of a [kernel trial](#kernel-trial), or gives the campaign
+a finished one: evidence, or a canary window. A canary window is a whole trial.
+Its sample is the mean p95 of each arm, the candidate rounded up and the
+incumbent down. After every run the tuner charges the campaign the microseconds
+the step took and the rise of the Device memory peak, in bytes. Nothing is
+measured while the operator is held or once the campaign is over. A candidate
+that gives other tokens than what serves, or that the workload never runs, is
+given up: the next one takes its turn, or the campaign stops if it was in its
+canary. Another error of a trial is returned and the trial starts again, within
+the compute budget.
+
 ## Campaign results
 
 A campaign run outside the Runtime proposes its result as a JSON document. It

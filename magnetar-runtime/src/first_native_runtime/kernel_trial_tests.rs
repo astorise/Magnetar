@@ -19,7 +19,7 @@ use crate::{KernelPromotionError, OperatorId};
 const PAIRS: u32 = 5;
 const TOKENS: usize = 5;
 
-fn request(prompt: &str) -> ProductionGenerationRequest {
+pub(super) fn request(prompt: &str) -> ProductionGenerationRequest {
     ProductionGenerationRequest {
         prompt: PromptInput::PlainText(prompt.into()),
         parameters: GenerationParameters::greedy(),
@@ -29,7 +29,7 @@ fn request(prompt: &str) -> ProductionGenerationRequest {
     }
 }
 
-fn workload(requests: usize) -> KernelTrialWorkload {
+pub(super) fn workload(requests: usize) -> KernelTrialWorkload {
     KernelTrialWorkload {
         id: "qwen-decode".into(),
         requests: (0..requests).map(|_| request("hi")).collect(),
@@ -37,14 +37,14 @@ fn workload(requests: usize) -> KernelTrialWorkload {
     }
 }
 
-fn config() -> KernelTrialConfig {
+pub(super) fn config() -> KernelTrialConfig {
     KernelTrialConfig {
         measured_pairs: PAIRS,
         device_memory_bytes: Some(1000),
     }
 }
 
-fn identity(kernel: &DeliveredKernel) -> KernelBundleIdentity {
+pub(super) fn identity(kernel: &DeliveredKernel) -> KernelBundleIdentity {
     kernel.record.identity().clone()
 }
 
@@ -55,7 +55,7 @@ type Change = fn(&mut ProductionGenerationRequest);
 type Pace = Arc<AtomicU64>;
 
 impl Campaign {
-    fn free_memory(&self, readings: &[u64]) {
+    pub(super) fn free_memory(&self, readings: &[u64]) {
         let script = &self.model.script.script;
         *script.free_memory.lock().unwrap() = readings.iter().copied().collect();
     }

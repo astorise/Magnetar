@@ -199,6 +199,40 @@ impl Runtime {
         })
     }
 
+    /// The campaign's phase, its budget checked now, and the candidate whose
+    /// turn it is. A running campaign of a held operator is refused.
+    pub(crate) fn tuning_turn(
+        &mut self,
+        operator: &OperatorId,
+    ) -> Result<(CampaignPhase, Option<KernelBundleIdentity>), TuningCampaignError> {
+        self.with_promotion(operator, |_, promotion| {
+            let now = promotion.controller.now_tick();
+            let Some(campaign) = promotion.campaign.as_mut() else {
+                return Ok(Err(TuningCampaignError::NoCampaign));
+            };
+            campaign.refresh_budget(now);
+            let phase = campaign.phase();
+            let candidate = campaign.current().map(|(_, bundle)| bundle.clone());
+            if phase.is_running() {
+                promotion.refuse_if_held()?;
+            }
+            Ok(Ok((phase, candidate)))
+        })?
+    }
+
+    /// Gives up the candidate whose turn it is: it is not comparable. A
+    /// campaign that is over stays as it is.
+    pub(crate) fn drop_tuning_candidate(
+        &mut self,
+        operator: &OperatorId,
+    ) -> Result<CampaignPhase, TuningCampaignError> {
+        self.campaign_step(operator, |_, promotion, campaign| {
+            campaign.refresh_budget(promotion.controller.now_tick());
+            campaign.drop_candidate();
+            Ok(campaign.phase())
+        })
+    }
+
     /// Records the compute and memory the caller spent on the campaign,
     /// enforced at its next step.
     pub fn charge_tuning_campaign(
