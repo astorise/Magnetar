@@ -8,8 +8,8 @@ use crate::graph_fusion::fuse_matmul_bias;
 use crate::{
     ComputeDType, DTypeDescriptor, ExecutionGraphId, ExecutionGraphPhase, GraphKvCacheBehavior,
     GraphKvCacheMetadata, GraphRecurrentStateBehavior, GraphRecurrentStateMetadata,
-    OperatorAttributeValue, OperatorFamily, OperatorId, ShapeDescriptor, TensorDescriptor,
-    initial_operator_catalog,
+    LayoutDescriptor, OperatorAttributeValue, OperatorFamily, OperatorId, ShapeDescriptor,
+    TensorDescriptor, initial_operator_catalog,
 };
 
 fn tensor(shape: &[u64]) -> TensorDescriptor {
@@ -649,4 +649,133 @@ fn an_operator_without_a_propagation_rule_is_counted_as_unchecked() {
     )
     .unwrap();
     assert_eq!(optimized.unchecked_nodes, 1);
+}
+
+fn typed_edge(id: &str, shape: &[u64], dtype: ComputeDType) -> TensorEdge {
+    let mut edge = edge(id, shape);
+    edge.descriptor.dtype = DTypeDescriptor::portable(dtype);
+    edge
+}
+
+/// `operator` over `input_count` inputs, the first `[2, 3]` in float16 and
+/// the others `[3, 4]` in float32, producing `out` of `output_shape` and
+/// `output_dtype`.
+fn family_graph(
+    operator: &str,
+    input_count: usize,
+    output_shape: &[u64],
+    output_dtype: ComputeDType,
+) -> ExecutionGraph {
+    let names: Vec<String> = (0..input_count).map(|index| format!("i{index}")).collect();
+    let inputs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut edges = vec![typed_edge("i0", &[2, 3], ComputeDType::Float16)];
+    edges.extend(
+        names[1..]
+            .iter()
+            .map(|name| typed_edge(name, &[3, 4], ComputeDType::Float32)),
+    );
+    edges.push(typed_edge("out", output_shape, output_dtype));
+    graph(vec![node("op", operator, &inputs, &["out"])], edges)
+}
+
+fn propagation_of(graph: &ExecutionGraph) -> Propagation {
+    check_propagation(graph, &graph.nodes[&ExecutionNodeId::new("op")])
+}
+
+/// The matmul family and `moe-experts` take the dtype of input 0, whatever
+/// the other inputs are: the catalog declares no output dtype, so a
+/// mixed-precision output (float32 here, float16 input 0) disagrees.
+#[test]
+fn the_matmul_family_and_moe_outputs_take_the_dtype_of_input_zero() {
+    for (operator, inputs, shape) in [
+        ("matmul", 2, [2, 4]),
+        ("matmul-bias", 3, [2, 4]),
+        ("matmul-residual", 3, [2, 4]),
+        ("gated-matmul", 3, [2, 4]),
+        ("moe-experts", 7, [2, 3]),
+    ] {
+        let same = family_graph(operator, inputs, &shape, ComputeDType::Float16);
+        assert_eq!(propagation_of(&same), Propagation::Agrees, "{operator}");
+        let mixed = family_graph(operator, inputs, &shape, ComputeDType::Float32);
+        assert!(
+            matches!(
+                propagation_of(&mixed),
+                Propagation::Disagrees(ref reason) if reason.starts_with("output dtype")
+            ),
+            "{operator} with a float32 output of a float16 input 0 must disagree: {:?}",
+            propagation_of(&mixed)
+        );
+    }
+}
+
+/// The layout follows input 0 as well: a strided output of a contiguous
+/// input 0 disagrees.
+#[test]
+fn the_matmul_output_layout_follows_input_zero() {
+    let mut strided = family_graph("matmul", 2, &[2, 4], ComputeDType::Float16);
+    strided
+        .edges
+        .get_mut(&TensorEdgeId::new("out"))
+        .unwrap()
+        .descriptor
+        .layout = LayoutDescriptor::Strided {
+        strides_elements: vec![4, 1],
+        offset_elements: 0,
+    };
+    assert!(
+        matches!(
+            propagation_of(&strided),
+            Propagation::Disagrees(ref reason) if reason.starts_with("output layout")
+        ),
+        "{:?}",
+        propagation_of(&strided)
+    );
+}
+
+/// Outside the rank-2 assumption: a rank-3 matmul states no output shape, so
+/// a declared shape is not checked (catalog validation accepts the operands
+/// and checks only the inner dimensions). Its dtype rule still applies.
+#[test]
+fn a_rank_three_matmul_states_no_output_shape() {
+    let batched = |shape: &[u64], dtype: ComputeDType| {
+        graph(
+            vec![node("op", "matmul", &["a", "b"], &["out"])],
+            vec![
+                typed_edge("a", &[2, 3, 4], ComputeDType::Float16),
+                typed_edge("b", &[2, 4, 5], ComputeDType::Float16),
+                typed_edge("out", shape, dtype),
+            ],
+        )
+    };
+    let graph = batched(&[2, 3, 5], ComputeDType::Float16);
+    graph.validate(&initial_operator_catalog()).unwrap();
+    assert_eq!(propagation_of(&graph), Propagation::Agrees);
+    assert_eq!(
+        propagation_of(&batched(&[9, 9], ComputeDType::Float16)),
+        Propagation::Agrees,
+        "no shape is stated for rank 3, so the declared one is not checked"
+    );
+    assert!(matches!(
+        propagation_of(&batched(&[2, 3, 5], ComputeDType::Float32)),
+        Propagation::Disagrees(ref reason) if reason.starts_with("output dtype")
+    ));
+}
+
+/// Graph validation accepts only the catalog's Operators, and every one of
+/// them has at least one output. Dead computation removal relies on that
+/// (see `remove_dead_computation`): an Operator with no outputs is removed
+/// unless it writes KV state, so a new one must come with a side-effect flag
+/// before it reaches the pass. This list is the reviewed set of such
+/// Operators; it is empty.
+#[test]
+fn the_catalog_has_no_operator_without_outputs() {
+    let known_without_outputs: &[&str] = &[];
+    let catalog = initial_operator_catalog();
+    let without_outputs: Vec<&str> = catalog
+        .operators
+        .values()
+        .filter(|spec| spec.outputs == 0)
+        .map(|spec| spec.id.name())
+        .collect();
+    assert_eq!(without_outputs, known_without_outputs);
 }

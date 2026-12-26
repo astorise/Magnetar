@@ -3023,8 +3023,9 @@ pub fn validate_bundle_relative_path(path: &str) -> Result<(), KernelManifestErr
     if path.starts_with('/') || path.starts_with('\\') {
         return Err(KernelManifestError::BundlePathInvalid { path: path.into() });
     }
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' {
+    // A colon in any component is refused, not only a drive designator at
+    // index 1: `x/y:z` names an alternate data stream on Windows.
+    if path.split(['/', '\\']).any(|segment| segment.contains(':')) {
         return Err(KernelManifestError::BundlePathInvalid { path: path.into() });
     }
     if path.split(['/', '\\']).any(|segment| segment == "..") {
