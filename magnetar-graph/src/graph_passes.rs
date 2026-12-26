@@ -276,6 +276,13 @@ pub fn fold_constants(
 /// needs, together with the edges it alone produced. Edges that are only
 /// read (graph inputs and weights) are kept. Returns the rewritten graph
 /// and how many nodes were removed.
+///
+/// Assumption: a node is live only as a root's producer or as side-effecting
+/// (`kv-write`, or touching KV, prefix, recurrent or aliased metadata). A node
+/// with no outputs is never a producer, so it is removed unless it is one of
+/// those. The Operator catalog has no Operator without outputs
+/// (`the_catalog_has_no_operator_without_outputs` in `graph_passes/tests.rs`).
+/// Adding one needs a side-effect flag in the catalog before this pass runs.
 pub fn remove_dead_computation(
     graph: &ExecutionGraph,
     roots: &BTreeSet<TensorEdgeId>,
