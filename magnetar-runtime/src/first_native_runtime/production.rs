@@ -2175,9 +2175,10 @@ impl ProductionLoadedModel {
         &mut self,
         operator: &crate::OperatorId,
         bundle: Option<&crate::kernel_artifact_source::KernelBundleIdentity>,
-    ) -> Result<Option<crate::kernel_artifact_source::KernelBundleIdentity>, crate::KernelPinRefusal>
+        reason: &str,
+    ) -> Result<Option<crate::kernel_artifact_source::KernelBundleIdentity>, crate::KernelSwapError>
     {
-        let previous = self.runtime.swap_kernel_pin(operator, bundle);
+        let previous = self.runtime.swap_kernel_pin(operator, bundle, reason);
         self.release_unused_kernels();
         previous
     }

@@ -3,10 +3,12 @@
 
 use super::kernel_delivery_tests::captured;
 use super::kernel_release_tests::{Model, load};
+use super::kernel_trial_tests::identity;
 use super::*;
 use crate::ab_comparison::compare_interleaved;
 use crate::ab_comparison::{AbSpec, Arm, Bootstrap, DEFAULT_RESAMPLES, RunSample};
-use crate::kernel_delivery::tests::ARCHITECTURE;
+use crate::kernel_artifact_source::KernelBundleIdentity;
+use crate::kernel_delivery::tests::{ARCHITECTURE, pin_refusal};
 use crate::kernel_delivery::{DeliveredKernel, KernelPinRefusalReason};
 use crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME;
 use crate::tuning_promotion::{
@@ -14,7 +16,7 @@ use crate::tuning_promotion::{
     ObservationWindows, PromotionDecision, PromotionPolicy, PromotionRecord, RejectReason,
     RollbackReason, TuningPromotionError,
 };
-use crate::{KernelPromotionError, KernelSwapState, OperatorId};
+use crate::{KernelPinCause, KernelPinChange, KernelPromotionError, KernelSwapState, OperatorId};
 
 pub(super) fn target_of(architecture: &str) -> HardwareTarget {
     let device = DeviceTarget::Accelerator {
@@ -175,6 +177,15 @@ impl Campaign {
             .model
             .kernel_promotion_report(&self.operator)
             .expect("started")
+    }
+
+    /// What the swap report says of the last change of the pin.
+    fn last_change(&self) -> KernelPinChange {
+        let changes = self.model.model.kernel_swap_report().last_changes;
+        let [change] = changes.as_slice() else {
+            panic!("one operator changed: {changes:?}");
+        };
+        change.clone()
     }
 
     pub(super) fn advance(&mut self, ticks: u64) {
@@ -420,6 +431,18 @@ fn an_operator_can_roll_back_within_the_rollback_window() {
     let mut campaign = start();
     let (n, next) = (campaign.n.clone(), campaign.next.clone());
     campaign.promote();
+    let decided = campaign.report().decisions[0].evidence.evidence_id.clone();
+    let (of_n, of_next) = (identity(&n), identity(&next));
+    let change = |from: &KernelBundleIdentity, to: &KernelBundleIdentity, cause| KernelPinChange {
+        operator: n.operator.clone(),
+        from: Some(from.clone()),
+        to: Some(to.clone()),
+        cause,
+    };
+    let promoted = KernelPinCause::Promotion {
+        evidence_id: decided,
+    };
+    assert_eq!(campaign.last_change(), change(&of_n, &of_next, promoted));
     // Past the observation window, inside the rollback window.
     campaign.advance(20);
     assert!(matches!(
@@ -439,7 +462,9 @@ fn an_operator_can_roll_back_within_the_rollback_window() {
         record.operator_reason.as_deref(),
         Some("slower in production")
     );
-    assert_eq!(campaign.report().rollbacks, [record]);
+    assert_eq!(campaign.report().rollbacks, std::slice::from_ref(&record));
+    let undone = KernelPinCause::Rollback(record);
+    assert_eq!(campaign.last_change(), change(&of_next, &of_n, undone));
     campaign.assert_serves(Some(&n));
     assert_eq!(campaign.model.state(&next), KernelSwapState::Released);
 }
@@ -458,11 +483,14 @@ fn a_revoked_previous_kernel_leaves_the_built_in_ones_to_serve() {
     campaign.model.model.revoke_delivered_kernels(&revoked);
     campaign.assert_serves(Some(&next));
 
-    assert!(matches!(
-        campaign.observe(P95_REGRESSION),
-        ObservationOutcome::RolledBack(_)
-    ));
+    let ObservationOutcome::RolledBack(record) = campaign.observe(P95_REGRESSION) else {
+        panic!("not rolled back");
+    };
     campaign.assert_serves(None);
+    // The change says what serves, not what the record meant to restore.
+    let change = campaign.last_change();
+    assert_eq!((change.from, change.to), (Some(identity(&next)), None));
+    assert_eq!(change.cause, KernelPinCause::Rollback(record));
     assert_eq!(campaign.report().generation.value(), 0);
     assert_eq!(campaign.model.state(&next), KernelSwapState::Released);
 }
@@ -785,11 +813,11 @@ fn a_rollback_under_a_hold_never_revives_a_revoked_kernel() {
     campaign.assert_serves(Some(&next));
     campaign.rollback().expect("rolls back");
     campaign.assert_serves(None);
-    let refusal = campaign
-        .model
-        .model
-        .swap_kernel_pin(&campaign.operator, Some(n.record.identity()))
-        .expect_err("revoked");
+    let refusal = pin_refusal(campaign.model.model.swap_kernel_pin(
+        &campaign.operator,
+        Some(n.record.identity()),
+        "test",
+    ));
     assert_eq!(refusal.reason, KernelPinRefusalReason::Revoked);
     campaign.assert_serves(None);
 }
