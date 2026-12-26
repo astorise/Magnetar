@@ -6,14 +6,14 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 5.1, 5.2
   - `quality / wit` validates the file and checks that the checked-in fixture conforms to its world, and `magnetar-engine` loads and calls that fixture. No other package changed. The existing tests of `magnetar-engine` and `magnetar-runtime` link and run every other checked-in Component, except `olmo-real.component.wasm`, which `integration-tests/production-loading` runs (`tests_olmo3_logits.rs`).
 - [x] 1.2 `magnetar-engine`: instantiate a kernel-package Component with an empty linker, `StoreLimits`, per-call fuel and epoch deadline, after Component trust verification.
 - [x] 1.3 A `ComponentServedSource` implementing the lot 0 `KernelArtifactSource` over `list-bundles` and `read-chunk`.
-- [x] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources through `ArtifactSourceAuthority`. With no configured source, no request is made.
+- [x] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources (`kernel_sources`). Delivery refuses a local directory that no configured source names, through `ArtifactSourceAuthority`. With no configured source, no request is made and no source is read.
   - Note: `Runtime::resolve_kernel_bundle`, tested in `magnetar-runtime/src/kernel_bundle_directory/tests.rs` and `tests_external_kernel.rs` (`the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence`). The only sources are local directories: there is no OCI client.
 - [ ] 1.5 `components/kernel-package-fixture` (test-only): embeds the lot 1 bundles and lists one resolvable bundle.
   - Note: there is no checked-in Component of the lot 1 bundles. `tools/kernel-bundle-fixture` writes one at run time (`component::kernel_package`) from bundles compiled on the machine; the Device test embeds `silu-mul` and names `rmsnorm` (run 51790115513: a Component of 10,392 bytes, loaded in 6.0 ms, its bundle read in 0.05 ms). The checked-in fixture (`tools/component-fixtures/kernel-package`) embeds a small signed test bundle.
 
 ## 2. Generation leases and swap
 
-- [ ] 2.1 `GenerationRef` leases held by Ready Plans, step captures and in-flight request plans; released on drop, release, completion or cancellation.
+- [ ] 2.1 `GenerationRef` leases held by Ready Plans and in-flight request plans; released on drop, release, completion or cancellation. Step captures hold no lease: a recording is dropped before the kernel it launches.
 - [ ] 2.2 Drain: a retired generation is destroyed, and its module released, only at zero leases and per its rollback window.
 - [ ] 2.3 Capture keys (CUDA pooled decode and prefill captures, CPU captures) include the generation set. A step resolved to another generation records a new capture.
 - [ ] 2.4 Promotion publishes a revision without mutating plans. Rollback re-promotes within the window. Revocation follows `RevocationInFlightPolicy`.
