@@ -1,7 +1,8 @@
 //! A loaded model measures delivered kernels itself
 //! (`serve-kernel-bundles-and-swap-generations` 3.2): `silu-mul` against the
 //! built-in kernels, then against the same image under another identity, which
-//! shows what the measurement makes of no difference.
+//! shows what the measurement makes of no difference. A tuning campaign then
+//! runs by itself on that pair (`run-bounded-external-autotuning` 2.1).
 //!
 //! `cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
 //!    a_loaded_model_measures_real_kernels -- --include-ignored --test-threads=1 --nocapture`
@@ -9,13 +10,45 @@
 use super::swap::{Bench, generate, on_a_device, without_a_device};
 use super::*;
 use magnetar_runtime::ab_comparison::{AbComparison, Arm, Bootstrap, DEFAULT_RESAMPLES};
+use magnetar_runtime::tuning_campaign::{CampaignBudget, CampaignConfig, CampaignPhase};
 use magnetar_runtime::tuning_promotion::{
     DeviceTarget, HardwareTarget, ObservationWindows, PromotionDecision, PromotionPolicy,
     RejectReason,
 };
-use magnetar_runtime::{DeliveredKernel, KernelTrialConfig, KernelTrialWorkload, PrimaryLatency};
+use magnetar_runtime::{
+    DeliveredKernel, KernelTrialConfig, KernelTrialWorkload, KernelTuner, KernelTunerConfig,
+    PrimaryLatency,
+};
 
 const PAIRS: u32 = 10;
+
+const BOOTSTRAP: Bootstrap = Bootstrap {
+    resamples: DEFAULT_RESAMPLES,
+    seed: 1,
+};
+
+fn workload(bench: &Bench<'_>) -> KernelTrialWorkload {
+    let request = |prompt: &PromptInput| ProductionGenerationRequest {
+        prompt: prompt.clone(),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(bench.tokens),
+        max_generation_millis: None,
+    };
+    KernelTrialWorkload {
+        id: "two-short-prompts".into(),
+        requests: bench.prompts[..2].iter().map(request).collect(),
+        primary: PrimaryLatency::Tpot,
+    }
+}
+
+fn trial_config() -> KernelTrialConfig {
+    KernelTrialConfig {
+        measured_pairs: PAIRS,
+        // The Reference CPU declares no total memory.
+        device_memory_bytes: Some(STAND_IN_MEMORY + STAND_IN_MEMORY / 2),
+    }
+}
 
 /// Compares `candidate` with what serves. The host serves a request between
 /// every two steps, on the kernel in force.
@@ -27,29 +60,12 @@ fn measure(
     expected: &[u32],
     free_at_load: u64,
 ) -> AbComparison {
-    let request = |prompt: &PromptInput| ProductionGenerationRequest {
-        prompt: prompt.clone(),
-        parameters: GenerationParameters::greedy(),
-        stop_conditions: StopConditions::default(),
-        max_new_tokens: Some(bench.tokens),
-        max_generation_millis: None,
-    };
-    let workload = KernelTrialWorkload {
-        id: "two-short-prompts".into(),
-        requests: bench.prompts[..2].iter().map(request).collect(),
-        primary: PrimaryLatency::Tpot,
-    };
-    let config = KernelTrialConfig {
-        measured_pairs: PAIRS,
-        // The Reference CPU declares no total memory.
-        device_memory_bytes: Some(STAND_IN_MEMORY + STAND_IN_MEMORY / 2),
-    };
     let mut trial = model
         .begin_kernel_trial(
             &candidate.operator,
             Some(candidate.record.identity()),
-            workload,
-            config,
+            workload(bench),
+            trial_config(),
         )
         .expect("the trial begins");
     let counters = |model: &ProductionLoadedModel| {
@@ -84,14 +100,7 @@ fn measure(
         );
     }
     let comparison = trial
-        .comparison(
-            label,
-            free_at_load,
-            Bootstrap {
-                resamples: DEFAULT_RESAMPLES,
-                seed: 1,
-            },
-        )
+        .comparison(label, free_at_load, BOOTSTRAP)
         .expect("both arms gave the same tokens");
     println!(
         "[trial] {label}: TPOT gain {:.1} %, 95 % interval {:.1} to {:.1} %; {} steps in {:.1} s",
@@ -104,8 +113,64 @@ fn measure(
     comparison
 }
 
-/// Returns the decision on two identities of one image.
-fn measure_kernels(bench: &Bench<'_>) -> PromotionDecision {
+/// A campaign on `candidate` that steps itself to its end, with a request of
+/// the host between every two steps. Returns the phase it ended in.
+fn tune(
+    bench: &Bench<'_>,
+    model: &mut ProductionLoadedModel,
+    candidate: &DeliveredKernel,
+    expected: &[u32],
+    free_at_load: u64,
+) -> CampaignPhase {
+    let operator = &candidate.operator;
+    // At most 10 minutes of runs, and 1 GiB more than when the campaign began.
+    let budget = CampaignBudget::new(4, 600_000_000, 1 << 30, 1_000).expect("a budget");
+    model
+        .start_tuning_campaign(
+            operator,
+            vec![candidate.record.identity().clone()],
+            budget,
+            CampaignConfig::new(1, 0, 1, false).expect("a configuration"),
+        )
+        .expect("the campaign starts");
+    let config = KernelTunerConfig {
+        trial: trial_config(),
+        evidence_prefix: "device-test".into(),
+        free_device_memory_bytes: free_at_load,
+        bootstrap: BOOTSTRAP,
+    };
+    let mut tuner =
+        KernelTuner::new(operator.clone(), workload(bench), config).expect("a valid tuner");
+    let (mut runs, mut submissions) = (0, 0);
+    // An evidence trial and a canary one take 2 warm-ups and the pairs each.
+    for _ in 0..2 * (2 + 2 * PAIRS + 1) {
+        let step = model.step_kernel_tuning(&mut tuner).expect("a step");
+        assert_eq!(step.dropped, None, "both images give the same tokens");
+        runs += u32::from(step.ran.is_some());
+        submissions += u32::from(step.submitted);
+        let (tokens, _) = generate(model, bench, expected.len());
+        assert_eq!(tokens, expected, "a request between two tuning steps");
+        if !step.phase.is_running() {
+            break;
+        }
+    }
+    let report = model
+        .tuning_campaign_report(operator)
+        .expect("the campaign is there");
+    println!(
+        "[trial] campaign: {:?} after {runs} runs and {submissions} finished trials; charged \
+         {:.1} s and {:.1} MiB",
+        report.phase,
+        report.usage.compute_ticks as f64 / 1_000_000.0,
+        report.usage.memory_bytes as f64 / 1_048_576.0,
+    );
+    assert!(submissions > 0 && report.usage.compute_ticks > 0);
+    report.phase
+}
+
+/// Returns the decision on two identities of one image, and the phase in which
+/// a campaign on them ended.
+fn measure_kernels(bench: &Bench<'_>) -> (PromotionDecision, CampaignPhase) {
     let n = bench.candidate("n");
     let free_at_load = (bench.free_memory)().unwrap_or(STAND_IN_MEMORY);
     let mut model = bench.model(&n, None);
@@ -142,15 +207,17 @@ fn measure_kernels(bench: &Bench<'_>) -> PromotionDecision {
     };
     decide("external-against-built-in", &first);
     let decision = decide("one-image-two-identities", &twin);
+    // The second identity serves: the first one is its candidate.
+    let phase = tune(bench, &mut model, &first, &expected, free_at_load);
     model.unload().expect("unloads");
-    decision
+    (decision, phase)
 }
 
 #[test]
 #[ignore = "needs a CUDA Device, NVRTC and the real checkpoint"]
 fn a_loaded_model_measures_real_kernels() {
     on_a_device(|bench| {
-        let decision = measure_kernels(bench);
+        let (decision, phase) = measure_kernels(bench);
         assert!(
             matches!(
                 decision,
@@ -160,6 +227,7 @@ fn a_loaded_model_measures_real_kernels() {
             ),
             "an image against itself: {decision:?}"
         );
+        assert_eq!(phase, CampaignPhase::Completed, "nothing to promote");
     });
 }
 
@@ -167,6 +235,7 @@ fn a_loaded_model_measures_real_kernels() {
 #[test]
 fn a_loaded_model_measures_kernels_without_a_device() {
     without_a_device(|bench| {
-        measure_kernels(bench);
+        let (_, phase) = measure_kernels(bench);
+        assert!(!phase.is_running(), "{phase:?}");
     });
 }
