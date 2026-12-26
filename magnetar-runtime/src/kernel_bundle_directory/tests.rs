@@ -1,7 +1,13 @@
 //! Kept in its own file so coverage tooling classifies it as test source. The
 //! Provider is the scripted one of `kernel_delivery`: nothing here runs CUDA.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
 use super::*;
 use crate::kernel_delivery::tests::{Delivery, Script, ScriptedProvider, delivery, pinning};
@@ -82,7 +88,7 @@ fn configured(delivery: &Delivery, sources: &[&str]) -> RuntimeConfig {
 fn deliver(
     runtime: &mut Runtime,
     delivery: &Delivery,
-    source: &KernelBundleDirectory,
+    source: &dyn KernelArtifactSource,
     descriptor: &SourceBundleDescriptor,
 ) -> Result<DeliveredKernel, KernelDeliveryError> {
     runtime.deliver_kernel(
@@ -138,6 +144,37 @@ fn a_bundle_in_a_configured_directory_is_delivered_and_pinned() {
     );
 }
 
+/// Counts every call a Runtime makes to the source it delivers from.
+struct Counted<'a> {
+    inner: &'a KernelBundleDirectory,
+    calls: Cell<usize>,
+}
+
+impl KernelArtifactSource for Counted<'_> {
+    fn kind(&self) -> KernelArtifactSourceKind {
+        self.inner.kind()
+    }
+
+    fn locator(&self) -> &str {
+        self.inner.locator()
+    }
+
+    fn descriptors(&self) -> Result<Vec<SourceBundleDescriptor>, SourceError> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.descriptors()
+    }
+
+    fn read_chunk(
+        &self,
+        manifest_digest: &KernelBlobDigest,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, SourceError> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.read_chunk(manifest_digest, offset, max_bytes)
+    }
+}
+
 #[test]
 fn without_a_configured_source_nothing_is_read() {
     let scratch = Scratch::new("unconfigured");
@@ -149,11 +186,17 @@ fn without_a_configured_source_nothing_is_read() {
         let (runtime, _) = runtime(configured(&delivery, sources));
         not_found(&runtime, digest);
     }
-    // A directory the caller opens by itself gains nothing.
+    // A directory the caller opens by itself gains nothing: the Runtime
+    // refuses it before any read of it.
     let (mut runtime, script) = runtime(configured(&delivery, &[]));
     let source = directory(&holding);
     let descriptor = source.descriptors().unwrap().remove(0);
-    let error = deliver(&mut runtime, &delivery, &source, &descriptor).expect_err("refused");
+    let counted = Counted {
+        inner: &source,
+        calls: Cell::new(0),
+    };
+    let error = deliver(&mut runtime, &delivery, &counted, &descriptor).expect_err("refused");
+    assert_eq!(counted.calls.get(), 0, "the source was read");
     assert_eq!(error.step, KernelDeliveryStep::Source, "{error}");
     assert!(script.requests.lock().unwrap().is_empty());
 }
@@ -230,6 +273,59 @@ fn only_a_regular_file_named_by_its_digest_is_a_bundle() {
         not_found(&runtime, &ignored);
         assert!(source.read_chunk(&ignored, 0, 8).is_err(), "{ignored}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_swapped_for_a_link_after_its_check_is_read_as_checked() {
+    let scratch = Scratch::new("swapped");
+    let holding = scratch.dir("bundles");
+    let digest = KernelBlobDigest::of_bytes(b"swapped");
+    let bundle = Path::new(&holding).join(file_name(&digest));
+    fs::write(&bundle, b"bundle bytes").unwrap();
+    let outside = scratch.0.join("outside.tar");
+    fs::write(&outside, b"outside bytes").unwrap();
+    let source = directory(&holding);
+
+    let swap = bundle.clone();
+    AFTER_CHECK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            fs::remove_file(&swap).unwrap();
+            std::os::unix::fs::symlink(&outside, &swap).unwrap();
+        }));
+    });
+    // The read is of the file that was checked, not of what the path names
+    // once the link is in place.
+    assert_eq!(source.read_chunk(&digest, 0, 64).unwrap(), b"bundle bytes");
+    // A later read sees the link and refuses it.
+    assert!(source.read_chunk(&digest, 0, 64).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_named_by_a_digest_is_refused_without_blocking() {
+    let scratch = Scratch::new("fifo");
+    let holding = scratch.dir("bundles");
+    let digest = KernelBlobDigest::of_bytes(b"fifo");
+    let fifo = Path::new(&holding).join(file_name(&digest));
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let source = directory(&holding);
+    // Run off this thread: a read that waited for a writer would hang here.
+    let (sent, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        let refused = source.read_chunk(&digest, 0, 8).is_err();
+        let listed = source.descriptors().unwrap().is_empty();
+        let _ = sent.send((refused, listed));
+    });
+    let (refused, listed) = received
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the FIFO was waited for");
+    assert!(refused, "a FIFO was read");
+    assert!(listed, "a FIFO was listed as a bundle");
 }
 
 #[test]
