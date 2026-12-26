@@ -650,6 +650,7 @@ fn a_pooled_recording_is_replayed_only_under_its_pins() {
     for index in 0..2 {
         generate(&mut served, &format!("n-{index}"));
     }
+    // Discards the replays of the warm-up requests, which are not checked.
     replayed(&executor);
     generate(&mut served, "n-2");
     assert_eq!(recordings(&served), (1, 1));
@@ -662,6 +663,7 @@ fn a_pooled_recording_is_replayed_only_under_its_pins() {
     for index in 0..2 {
         generate(&mut served, &format!("next-{index}"));
     }
+    // As above, for the warm-up requests of the second generation.
     replayed(&executor);
     generate(&mut served, "next-2");
     assert_eq!(recordings(&served), (2, 2));
@@ -687,9 +689,11 @@ fn a_pooled_recording_is_replayed_only_under_its_pins() {
     assert!(captured(&executor).is_empty());
 }
 
-/// Two requests decode side by side, each replaying its own generation.
+/// Two requests decode interleaved on one Runtime, each replaying its own
+/// generation. The requests take turns: `Served` holds the Runtime by `&mut`,
+/// so they cannot decode at the same time.
 #[test]
-fn concurrent_requests_replay_their_own_generation() {
+fn interleaved_requests_replay_their_own_generation() {
     let first = delivery_for("n", 1, 4, 4);
     let second = delivery_for("n+1", 1, 4, 4);
     let (mut served, executor) = capturing(pinning(&first), true);
