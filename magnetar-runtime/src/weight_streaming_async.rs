@@ -854,8 +854,9 @@ pub struct AsyncStreamRun<'a> {
 impl<'a> AsyncStreamRun<'a> {
     /// Creates a run over `schedule`. `execution` must be the execution API
     /// of the Provider the schedule was planned against, and `source` the
-    /// validated payload source for the schedule's manifest: the digest
-    /// checks are what actually bind the bytes to that manifest.
+    /// payload source for the schedule's manifest. The source is not checked
+    /// against the manifest (the trait exposes no identity); the per-layer
+    /// digests, declared by the caller, are the only check on the bytes.
     ///
     /// Refused before any read when the execution API has not explicitly
     /// declared [`ProviderExecutionApi::supports_host_tensor_weight_streaming`]
