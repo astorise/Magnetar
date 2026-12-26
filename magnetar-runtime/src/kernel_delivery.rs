@@ -811,6 +811,9 @@ impl Runtime {
                 signed: request.signature.is_some(),
                 // The verdict names a publisher only for a signature it verified.
                 signature_verified: trust.publisher.is_some(),
+                // Not computed here: `preparation_eligibility` above returns
+                // `NotQualified` for an unqualified candidate, so reaching this
+                // gate means the qualification is current.
                 qualification_current: true,
                 ..Default::default()
             },
