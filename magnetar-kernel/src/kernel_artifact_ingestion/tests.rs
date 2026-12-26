@@ -354,3 +354,105 @@ fn ingestion_pipeline_failure_leaves_cache_and_registry_untouched() {
 
     let _ = fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn a_component_served_source_and_its_claim_are_recorded_apart() {
+    let directory = temp_kernel_bundle_dir("component-served-claim");
+    let blob = b"component-served-claim-bytes";
+    let digest = KernelBlobDigest::of_bytes(blob);
+    fs::write(
+        directory.join("blobs").join("sha256").join(&digest.value),
+        blob,
+    )
+    .unwrap();
+    // The manifest claims a vendor source that is not the one that served it.
+    fs::write(
+        directory.join(KERNEL_MANIFEST_FILE_NAME),
+        format!(
+            r#"{{
+  "schema": "magnetar:kernel-manifest@1.0",
+  "trust": {{ "source": "vendor-registry" }},
+  "artifacts": [
+    {{
+      "role": "compiled-kernel",
+      "format": "nvidia:cubin",
+      "digest": "sha256:{}",
+      "size": {},
+      "storage_mode": "embedded",
+      "required": true,
+      "operators": [
+        {{ "namespace": "magnetar:operator", "name": "matmul", "version": 1, "family": "linear-algebra" }}
+      ]
+    }}
+  ]
+}}"#,
+            digest.value,
+            blob.len()
+        ),
+    )
+    .unwrap();
+    let bundle = KernelExchangeBundle::open(&directory);
+    let served_by = ObservedIngestionSource::ComponentServed {
+        component_digest: "sha256:componentdigest".into(),
+    };
+    let policy = KernelIngestionPolicy::production_default("policy-v1");
+    let context = IngestionPipelineContext {
+        trust_policy_approved: true,
+        trust_explicitly_denied: false,
+        signed: true,
+        signature_verified: true,
+        qualification_current: true,
+        required_qualification_suite_version: None,
+        qualification_target_context: None,
+        development_mode_allowed: false,
+        revoked: false,
+    };
+
+    let mut transaction = KernelIngestionTransaction::new(
+        IngestionTransactionIdAllocator::default().allocate(),
+        served_by.clone(),
+        "policy-v1",
+        IngestionQuotas::default(),
+    );
+    run_ingestion_pipeline(&mut transaction, &bundle, &context, &policy)
+        .expect("the pipeline runs");
+    // The observation stays the Component; the claim is kept beside it.
+    assert_eq!(transaction.source, served_by);
+    assert_eq!(
+        transaction.manifest_source_claim.as_deref(),
+        Some("vendor-registry")
+    );
+    let audit = KernelIngestionAuditRecord::from_transaction(&transaction);
+    assert_eq!(
+        audit.observed_source,
+        "component-served:sha256:componentdigest"
+    );
+    assert!(!audit.observed_source.contains("vendor-registry"));
+    let comparison = evaluate_source_claim(
+        &transaction.source,
+        transaction.manifest_source_claim.as_deref(),
+    );
+    assert!(comparison.conflicting);
+    assert_eq!(comparison.observed, served_by);
+
+    // Served by a Component grants no trust: without policy approval the
+    // same bundle is not accepted.
+    let mut untrusted = KernelIngestionTransaction::new(
+        IngestionTransactionIdAllocator::default().allocate(),
+        served_by,
+        "policy-v1",
+        IngestionQuotas::default(),
+    );
+    let outcome = run_ingestion_pipeline(
+        &mut untrusted,
+        &bundle,
+        &IngestionPipelineContext {
+            trust_policy_approved: false,
+            ..context
+        },
+        &policy,
+    )
+    .expect("the pipeline runs");
+    assert_ne!(outcome.decision, IngestionDecisionKind::Accept);
+    let _ = fs::remove_dir_all(&directory);
+}
