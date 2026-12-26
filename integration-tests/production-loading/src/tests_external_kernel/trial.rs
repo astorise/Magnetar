@@ -201,7 +201,11 @@ fn measure_kernels(bench: &Bench<'_>) -> (PromotionDecision, CampaignPhase) {
         println!("[trial] {label}: {:?}", record.decision);
         // The next comparison is against this one, promoted or not.
         model
-            .swap_kernel_pin(&operator, Some(candidate.record.identity()))
+            .swap_kernel_pin(
+                &operator,
+                Some(candidate.record.identity()),
+                "next incumbent",
+            )
             .expect("pins");
         record.decision
     };
