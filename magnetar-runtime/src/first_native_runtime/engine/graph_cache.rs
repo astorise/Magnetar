@@ -1086,16 +1086,6 @@ impl ComponentGraphCache {
         *self.rewrite_stats.lock().unwrap()
     }
 
-    /// How many candidate rewrites the graph gate has rejected. Available in
-    /// production builds, not only in tests: a refused rewrite is otherwise
-    /// only a graph left unoptimized. No production caller reads this
-    /// convenience accessor yet (the production report is `rewrite_stats`,
-    /// exposed publicly as `graph_rewrite_stats`), hence the allow.
-    #[allow(dead_code)]
-    pub(crate) fn rejected_rewrites(&self) -> u64 {
-        self.rewrite_stats().refused
-    }
-
     /// The reason the tuning policy disabled graph fusion, when it did.
     #[cfg(test)]
     pub(crate) fn fusion_disabled_reason(&self) -> Option<String> {
