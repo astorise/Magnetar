@@ -1338,6 +1338,12 @@ pub struct KernelIngestionTransaction {
     pub id: IngestionTransactionId,
     pub source: ObservedIngestionSource,
     pub manifest_source_claim: Option<String>,
+    /// Implements "Component-served observed source" (spec, scenario
+    /// "Observed and claimed sources differ"): true when the manifest's
+    /// source claim differs from the observed source. Diagnostic only: the
+    /// observed `source` is never replaced by the claim, and the flag grants
+    /// no trust.
+    pub source_claim_conflicts: bool,
     pub policy_version: String,
     pub quotas: IngestionQuotas,
     pub state: IngestionState,
@@ -1357,6 +1363,7 @@ impl KernelIngestionTransaction {
             id,
             source,
             manifest_source_claim: None,
+            source_claim_conflicts: false,
             policy_version: policy_version.into(),
             quotas,
             state: IngestionState::Created,
@@ -1607,6 +1614,7 @@ pub fn evaluate_validated_manifest(
         &transaction.source,
         validated.manifest.trust.source_claim.as_deref(),
     );
+    transaction.source_claim_conflicts = source_claim.conflicting;
 
     let trust = evaluate_ingestion_trust(
         pipeline.trust_policy_approved,
@@ -1856,6 +1864,9 @@ pub struct KernelIngestionAuditRecord {
     pub policy_version: String,
     pub decision: Option<IngestionDecisionKind>,
     pub committed_digests: Vec<String>,
+    /// Copied from [`KernelIngestionTransaction::source_claim_conflicts`]:
+    /// whether the manifest's source claim differed from the observed source.
+    pub source_claim_conflicts: bool,
     /// Implements "Record integrity result" (tasks): whether blob/digest
     /// integrity validation passed, independent of the final decision (a
     /// structurally/integrity-valid artifact MAY still be quarantined on
@@ -1881,6 +1892,7 @@ impl KernelIngestionAuditRecord {
             policy_version: transaction.policy_version.clone(),
             decision: transaction.decision.clone(),
             committed_digests: transaction.committed_digests.clone(),
+            source_claim_conflicts: transaction.source_claim_conflicts,
             integrity_result: None,
             trust_result: None,
             qualification_summary: None,

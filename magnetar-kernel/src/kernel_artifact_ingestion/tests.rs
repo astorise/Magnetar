@@ -355,9 +355,9 @@ fn ingestion_pipeline_failure_leaves_cache_and_registry_untouched() {
     let _ = fs::remove_dir_all(&directory);
 }
 
-#[test]
-fn a_component_served_source_and_its_claim_are_recorded_apart() {
-    let directory = temp_kernel_bundle_dir("component-served-claim");
+/// Writes a one-blob bundle whose manifest declares `source_claim` as its
+/// `trust.source` claim.
+fn write_component_served_bundle(directory: &std::path::Path, source_claim: &str) {
     let blob = b"component-served-claim-bytes";
     let digest = KernelBlobDigest::of_bytes(blob);
     fs::write(
@@ -365,13 +365,12 @@ fn a_component_served_source_and_its_claim_are_recorded_apart() {
         blob,
     )
     .unwrap();
-    // The manifest claims a vendor source that is not the one that served it.
     fs::write(
         directory.join(KERNEL_MANIFEST_FILE_NAME),
         format!(
             r#"{{
   "schema": "magnetar:kernel-manifest@1.0",
-  "trust": {{ "source": "vendor-registry" }},
+  "trust": {{ "source": "{}" }},
   "artifacts": [
     {{
       "role": "compiled-kernel",
@@ -386,11 +385,19 @@ fn a_component_served_source_and_its_claim_are_recorded_apart() {
     }}
   ]
 }}"#,
+            source_claim,
             digest.value,
             blob.len()
         ),
     )
     .unwrap();
+}
+
+#[test]
+fn a_component_served_source_and_its_claim_are_recorded_apart() {
+    let directory = temp_kernel_bundle_dir("component-served-claim");
+    // The manifest claims a vendor source that is not the one that served it.
+    write_component_served_bundle(&directory, "vendor-registry");
     let bundle = KernelExchangeBundle::open(&directory);
     let served_by = ObservedIngestionSource::ComponentServed {
         component_digest: "sha256:componentdigest".into(),
@@ -434,6 +441,9 @@ fn a_component_served_source_and_its_claim_are_recorded_apart() {
     );
     assert!(comparison.conflicting);
     assert_eq!(comparison.observed, served_by);
+    // The conflict is reported on the transaction and on the audit record.
+    assert!(transaction.source_claim_conflicts);
+    assert!(audit.source_claim_conflicts);
 
     // Served by a Component grants no trust: without policy approval the
     // same bundle is not accepted.
@@ -454,5 +464,49 @@ fn a_component_served_source_and_its_claim_are_recorded_apart() {
     )
     .expect("the pipeline runs");
     assert_ne!(outcome.decision, IngestionDecisionKind::Accept);
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_component_served_source_whose_claim_agrees_is_not_reported_as_conflicting() {
+    let directory = temp_kernel_bundle_dir("component-served-agree");
+    // The manifest claims exactly the source that served it.
+    let served_id = "component-served:sha256:componentdigest";
+    write_component_served_bundle(&directory, served_id);
+    let bundle = KernelExchangeBundle::open(&directory);
+    let served_by = ObservedIngestionSource::ComponentServed {
+        component_digest: "sha256:componentdigest".into(),
+    };
+    let policy = KernelIngestionPolicy::production_default("policy-v1");
+    let context = IngestionPipelineContext {
+        trust_policy_approved: true,
+        trust_explicitly_denied: false,
+        signed: true,
+        signature_verified: true,
+        qualification_current: true,
+        required_qualification_suite_version: None,
+        qualification_target_context: None,
+        development_mode_allowed: false,
+        revoked: false,
+    };
+
+    let mut transaction = KernelIngestionTransaction::new(
+        IngestionTransactionIdAllocator::default().allocate(),
+        served_by.clone(),
+        "policy-v1",
+        IngestionQuotas::default(),
+    );
+    run_ingestion_pipeline(&mut transaction, &bundle, &context, &policy)
+        .expect("the pipeline runs");
+    assert_eq!(transaction.source, served_by);
+    assert_eq!(
+        transaction.manifest_source_claim.as_deref(),
+        Some(served_id)
+    );
+    // Claim and observation agree, so no conflict is reported.
+    assert!(!transaction.source_claim_conflicts);
+    let audit = KernelIngestionAuditRecord::from_transaction(&transaction);
+    assert!(!audit.source_claim_conflicts);
+
     let _ = fs::remove_dir_all(&directory);
 }
