@@ -12,7 +12,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Add a logical WeightResidencyPlan over existing pools and replicas. Use measured cost and a conservative policy when predictions fail. Model buffers as EMPTY/INFLIGHT/READY/LEASED/RECLAIM and commit a generation only after I/O, integrity and Device fences. Quotas include captures and prefetch as well as weights/KV/workspace.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Experimental, opt-in implementation on the Reference CPU f32 profile; production status and promotion require the qualification gates below.** The residency planner and the bounded asynchronous Provider-backed streaming path have Runtime code and tests in this change. This is a correctness and accounting increment, not a performance, CUDA or production-qualification claim. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
@@ -26,7 +26,7 @@ None by default; profile-specific replacements, where required, are enumerated i
 
 ## Impact
 
-Owning layer: Runtime MemoryManager; Provider movement; authorized local loaders. Implementation may span Magnetar and the appropriate pinned Component, Provider, Format or Loader repositories; submodule revisions are updated only after their own validation. No runtime code, dependencies, WIT or canonical specifications are changed by this proposal.
+Owning layer: Runtime MemoryManager; Provider movement; authorized local loaders. This increment changes Runtime and Provider API code and adds conformance tests in Magnetar. Any further Component, Provider, Format or Loader repository work requires its own validation and pinned revision update. No WIT or canonical specification is changed by this increment.
 
 Existing contracts to reuse:
 - [`memory`](../../specs/memory/spec.md)

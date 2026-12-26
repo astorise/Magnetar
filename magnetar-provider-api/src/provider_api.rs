@@ -547,6 +547,33 @@ pub trait ProviderExecutionApi: Send + Sync {
         Ok(())
     }
 
+    /// Whether this Provider genuinely implements the host-tensor
+    /// weight-streaming path: [`Self::write_tensor_value`] storing a
+    /// [`TensorValue::Host`] under a caller-chosen [`TensorResourceId`],
+    /// read back through [`Self::read_tensor_value`] and dropped through
+    /// [`Self::release_tensor`] (`operate-budgeted-weight-residency` D04
+    /// task 4.1).
+    ///
+    /// Defaults to `false` and SHALL stay `false` until a Provider opts in
+    /// explicitly: the default [`Self::write_tensor_value`] above is a no-op
+    /// that reports success, so a Provider that has not declared this
+    /// capability would otherwise accept a weight upload, silently drop the
+    /// bytes and fail only at read-back -- after the I/O has already happened.
+    /// Callers (the Runtime's bounded weight streaming) must refuse a
+    /// `false` capability before any read. A Provider overrides this to
+    /// `true` only when all three operations are real for it.
+    ///
+    /// Note for bounded callers: the read-back half of this path
+    /// ([`Self::read_tensor_value`]) may materialize host copies of the
+    /// stored tensor (a `HostTensor` clone plus its content bytes, up to
+    /// twice the tensor's byte length for a host-visible Provider), so a
+    /// caller bounding host memory must admit host staging for the
+    /// read-back BEFORE calling it, exactly like it admits staging for the
+    /// upload. Reference CPU is currently the only Provider that opts in.
+    fn supports_host_tensor_weight_streaming(&self) -> bool {
+        false
+    }
+
     /// Writes `id` as an f32 tensor of `shape` whose values are all zero,
     /// exactly as [`Self::write_tensor_value`] would write a host tensor of
     /// zeros, but without the caller building or transferring one. Returns
