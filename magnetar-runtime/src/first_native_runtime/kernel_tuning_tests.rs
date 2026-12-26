@@ -33,11 +33,11 @@ const CANARY: CampaignPhase = CampaignPhase::Canary {
 
 const SERVING_CHANGED: CampaignPhase = CampaignPhase::Stopped(StopReason::ServingChanged);
 
-fn budget() -> CampaignBudget {
+pub(super) fn budget() -> CampaignBudget {
     CampaignBudget::new(10, 100, 1 << 40, 100).expect("budget")
 }
 
-fn config(rounds: u32, cooldown: u64, windows: u32) -> CampaignConfig {
+pub(super) fn config(rounds: u32, cooldown: u64, windows: u32) -> CampaignConfig {
     CampaignConfig::new(rounds, cooldown, windows, false).expect("config")
 }
 
@@ -51,12 +51,12 @@ fn finished(phase: &'static str) -> TuningCampaignError {
 
 impl Campaign {
     /// A third delivered kernel.
-    fn third(&mut self) -> DeliveredKernel {
+    pub(super) fn third(&mut self) -> DeliveredKernel {
         let delivery = self.model.bundle("n+2");
         self.model.deliver(&delivery)
     }
 
-    fn start_tuning(
+    pub(super) fn start_tuning(
         &mut self,
         candidates: &[&DeliveredKernel],
         budget: CampaignBudget,
@@ -69,11 +69,14 @@ impl Campaign {
     }
 
     /// An 11% gain of `candidate` over what serves.
-    fn gain(&mut self, id: &str, candidate: &DeliveredKernel) -> AbEvidence {
+    pub(super) fn gain(&mut self, id: &str, candidate: &DeliveredKernel) -> AbEvidence {
         self.measure(id, candidate, latency(890.0))
     }
 
-    fn tune(&mut self, evidence: AbEvidence) -> Result<CampaignPhase, TuningCampaignError> {
+    pub(super) fn tune(
+        &mut self,
+        evidence: AbEvidence,
+    ) -> Result<CampaignPhase, TuningCampaignError> {
         self.model
             .model
             .submit_tuning_evidence(&self.operator, evidence)
@@ -91,11 +94,11 @@ impl Campaign {
             .charge_tuning_campaign(&self.operator, compute, memory)
     }
 
-    fn end(&mut self) -> Result<(), TuningCampaignError> {
+    pub(super) fn end(&mut self) -> Result<(), TuningCampaignError> {
         self.model.model.end_tuning_campaign(&self.operator)
     }
 
-    fn tuning(&mut self) -> TuningCampaignReport {
+    pub(super) fn tuning(&mut self) -> TuningCampaignReport {
         self.model
             .model
             .tuning_campaign_report(&self.operator)

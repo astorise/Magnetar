@@ -166,7 +166,12 @@ impl fmt::Display for KernelTrialError {
 impl Error for KernelTrialError {}
 
 /// Time since some fixed point.
-type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
+pub(super) type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+pub(super) fn monotonic_clock() -> Clock {
+    let origin = std::time::Instant::now();
+    Arc::new(move || origin.elapsed())
+}
 
 struct TrialArm {
     bundle: Option<KernelBundleIdentity>,
@@ -189,6 +194,9 @@ pub struct KernelTrial {
     arms: [TrialArm; 2],
     device: DeviceId,
     total_memory: u64,
+    /// The most Device memory seen in use: at the start, then in any run.
+    used_at_start: u64,
+    most_used: u64,
     /// The incumbent's warm-up tokens, one list per request.
     reference: Vec<Vec<TokenId>>,
     steps: u32,
@@ -250,9 +258,32 @@ impl KernelTrial {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn set_clock(&mut self, clock: Clock) {
         self.clock = clock;
+    }
+
+    pub(super) fn incumbent(&self) -> Option<&KernelBundleIdentity> {
+        self.arms[0].bundle.as_ref()
+    }
+
+    pub(super) fn candidate(&self) -> Option<&KernelBundleIdentity> {
+        self.arms[1].bundle.as_ref()
+    }
+
+    /// The Device memory in use when the trial began.
+    pub(super) fn used_at_start(&self) -> u64 {
+        self.used_at_start
+    }
+
+    /// The most Device memory in use seen so far, warm-ups included.
+    pub(super) fn most_used(&self) -> u64 {
+        self.most_used
+    }
+
+    fn note_free_memory(&mut self, free: Option<u64>) {
+        if let Some(free) = free {
+            self.most_used = self.most_used.max(self.total_memory.saturating_sub(free));
+        }
     }
 }
 
@@ -434,7 +465,8 @@ impl ProductionLoadedModel {
             })
             .map(|kernel| kernel.device.id().clone())
             .ok_or(Refusal::CandidateReleased)?;
-        self.free_device_memory(&device)
+        let free = self
+            .free_device_memory(&device)
             .ok_or(Refusal::NoFreeMemory)?;
         let declared = self
             .runtime
@@ -463,7 +495,7 @@ impl ProductionLoadedModel {
             arm(incumbent, incumbent_pins)?,
             arm(candidate.cloned(), candidate_pins)?,
         ];
-        let origin = std::time::Instant::now();
+        let used = total_memory.saturating_sub(free);
         Ok(KernelTrial {
             operator: operator.clone(),
             target: terms.target,
@@ -473,11 +505,13 @@ impl ProductionLoadedModel {
             arms,
             device,
             total_memory,
+            used_at_start: used,
+            most_used: used,
             reference: Vec::new(),
             steps: 0,
             runs: Vec::new(),
             over: false,
-            clock: Arc::new(move || origin.elapsed()),
+            clock: monotonic_clock(),
         })
     }
 
@@ -568,6 +602,7 @@ impl ProductionLoadedModel {
             let pass = self.run_workload(trial);
             self.step_replay.set_enabled(replay);
             let pass = pass?;
+            trial.note_free_memory(pass.least_free);
             if arm == Arm::Incumbent {
                 if let Some((index, error)) = pass.first_error {
                     return Err(KernelTrialError::WarmupFailed {
@@ -599,11 +634,12 @@ impl ProductionLoadedModel {
 
     fn measure(
         &mut self,
-        trial: &KernelTrial,
+        trial: &mut KernelTrial,
         arm: Arm,
         index: usize,
     ) -> Result<RunSample, KernelTrialError> {
         let pass = self.run_workload(trial)?;
+        trial.note_free_memory(pass.least_free);
         let no_latency = KernelTrialError::NoLatency { arm };
         let [primary, ttft, tpot, p95] =
             latencies(&pass.timings, trial.workload.primary).ok_or(no_latency.clone())?;
