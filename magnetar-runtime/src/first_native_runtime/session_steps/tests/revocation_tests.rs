@@ -288,3 +288,52 @@ fn a_prefix_binding_is_a_step() {
     assert_refusal(RevocationInFlightPolicy::FailClosed, &kernel, error);
     assert_eq!(session.phase(), FirstNativeStepPhase::Closed);
 }
+
+/// A revocation between a step and its commit is checked before the token
+/// is committed: under a refusing policy the token is not committed.
+#[test]
+fn a_revocation_between_a_step_and_its_commit_is_checked() {
+    for policy in POLICIES {
+        for state in [At::Begun, At::Decoding] {
+            let case = format!("{policy:?} {state:?}");
+            let mut model = load_under(policy);
+            let (delivery, kernel) = pinned(&mut model);
+            let mut session = at(&mut model, state);
+            let logits = match state {
+                At::Decoding => model.model.step_decode(&mut session),
+                _ => model.model.step_prefill(&mut session),
+            }
+            .expect(&case);
+            let token = greedy_token_from_logits(&logits).unwrap();
+            let before = session.committed_tokens().to_vec();
+            revoke(&mut model, &delivery);
+
+            let committed = model.model.step_commit(&mut session, token);
+            if policy == RevocationInFlightPolicy::AllowToComplete {
+                committed.expect(&case);
+                assert_eq!(session.committed_tokens().len(), before.len() + 1, "{case}");
+                continue;
+            }
+            assert_refusal(policy, &kernel, committed.expect_err(&case));
+            // Closing clears the committed tokens, so the token is not kept either way.
+            assert!(session.committed_tokens().len() <= before.len(), "{case}");
+            assert_eq!(session.phase(), FirstNativeStepPhase::Closed, "{case}");
+            assert_eq!(kv_states(&model), 0, "{case}");
+            assert_eq!(model.released(), 1, "{case}");
+        }
+    }
+}
+
+/// A kernel pinned by the decode plan alone is refused: the check reads
+/// both plans' pin sets, not only the prefill one.
+#[test]
+fn a_kernel_pinned_only_by_the_decode_plan_is_refused() {
+    let mut model = load_under(RevocationInFlightPolicy::FailClosed);
+    let (delivery, kernel) = pinned(&mut model);
+    let mut session = at(&mut model, At::Decoding);
+    session.plans.prefill.pin_set = crate::kernel_registry::KernelPinSet::default();
+    revoke(&mut model, &delivery);
+    let error = step(&mut model, &mut session, At::Decoding).expect_err("refused");
+    assert_refusal(RevocationInFlightPolicy::FailClosed, &kernel, error);
+    assert_eq!(session.phase(), FirstNativeStepPhase::Closed);
+}

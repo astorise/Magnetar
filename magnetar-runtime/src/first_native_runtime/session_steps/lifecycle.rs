@@ -98,6 +98,9 @@ impl ProductionLoadedModel {
             ],
             "commit",
         )?;
+        // A revocation between the step and its commit refuses the token under
+        // the policy, as it refuses the step before it runs.
+        self.refuse_revoked(session)?;
         let step = session
             .pending
             .take()
@@ -219,7 +222,12 @@ impl ProductionLoadedModel {
         if plans.prefill.revocation_epoch == epoch && plans.decode.revocation_epoch == epoch {
             return Ok(());
         }
-        let Some(kernel) = registry.revoked_kernel_in(&plans.prefill.pin_set) else {
+        // Both plans are checked: each carries its own pin set, and a step
+        // runs against the plan it names, so a kernel pinned by either counts.
+        let Some(kernel) = registry
+            .revoked_kernel_in(&plans.prefill.pin_set)
+            .or_else(|| registry.revoked_kernel_in(&plans.decode.pin_set))
+        else {
             return Ok(());
         };
         let refusal = match self.runtime.runtime_config().kernel_revocation_in_flight {

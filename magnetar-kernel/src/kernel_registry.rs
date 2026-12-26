@@ -328,7 +328,10 @@ pub enum RevocationInFlightPolicy {
     /// The request completes, without the revoked kernel.
     #[default]
     AllowToComplete,
-    /// The request is cancelled before its next step.
+    /// The request is cancelled before its next step. "Safe" means a step
+    /// boundary: the Runtime never interrupts a step that is running, and has no
+    /// other case in which it keeps the request, so the policy always cancels
+    /// at the next boundary.
     CancelIfSafe,
     /// The request fails at its next step.
     FailClosed,
