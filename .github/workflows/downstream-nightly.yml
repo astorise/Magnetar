@@ -61,7 +61,7 @@ jobs:
             echo "::endgroup::"
           done
       - name: Install wasm-tools
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: wasm-tools
       - name: Build the SmolLM2 graph component
@@ -283,7 +283,7 @@ jobs:
       - name: Build and test the WGPU Provider
         run: cargo test --locked --manifest-path providers/wgpu/Cargo.toml
       - name: Install cargo-deny
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny
       # The root `deny` job above never sees this submodule (it checks out
