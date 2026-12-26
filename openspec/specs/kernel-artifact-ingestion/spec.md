@@ -326,6 +326,7 @@ The ingestion gateway SHALL record a bundle served by a Component as observed fr
 
 - **WHEN** a Component serves a bundle whose manifest claims a vendor source
 - **THEN** the transaction records the Component-served source and the claim separately, and reports them as conflicting
+- **NOTE** The comparison is made by the ingestion gateway (`evaluate_validated_manifest`) from the observed source it is handed, whichever path delivered the bundle, so this scenario is proved at the ingestion level (`a_component_served_source_and_its_claim_are_recorded_apart`) and not again through a Runtime delivery
 
 ### Requirement: Delivered Archives Stay In Memory
 
