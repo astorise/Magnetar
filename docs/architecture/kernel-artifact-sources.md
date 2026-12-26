@@ -453,9 +453,11 @@ a finished one: evidence, or a canary window. A canary window is a whole trial.
 Its sample is the mean p95 of each arm, the candidate rounded up and the
 incumbent down. After every run the tuner charges the campaign the microseconds
 the step took and the rise of the Device memory peak, in bytes. Nothing is
-measured while the operator is held or once the campaign is over. A trial that
-cannot give evidence, for wrong tokens for example, is measured again until the
-compute budget is spent: the tuner drops no candidate itself.
+measured while the operator is held or once the campaign is over. A candidate
+that gives other tokens than what serves, or that the workload never runs, is
+given up: the next one takes its turn, or the campaign stops if it was in its
+canary. Another error of a trial is returned and the trial starts again, within
+the compute budget.
 
 ## Campaign results
 

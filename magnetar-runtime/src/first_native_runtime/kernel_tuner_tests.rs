@@ -11,7 +11,7 @@ use super::kernel_trial_tests::{config as trial_config, identity, workload};
 use super::kernel_tuner::canary_sample;
 use super::kernel_tuning_tests::config;
 use super::*;
-use crate::ab_comparison::{Arm, Bootstrap, DEFAULT_RESAMPLES, RunSample};
+use crate::ab_comparison::{AbRefusal, Arm, Bootstrap, DEFAULT_RESAMPLES, RunSample};
 use crate::kernel_artifact_source::signed_digest_string;
 use crate::kernel_delivery::DeliveredKernel;
 use crate::kernel_delivery::tests::{delivery_for, matmul};
@@ -169,6 +169,12 @@ impl Host {
         for _ in 0..runs {
             assert!(self.step().ran.is_some());
         }
+    }
+
+    /// From now on the candidate `n+1` computes something else.
+    fn skew_next(&mut self) {
+        let name = self.campaign.next.kernel.name.clone();
+        *self.campaign.model.executor.skew_kernel.lock().unwrap() = Some(name);
     }
 
     fn pin_sets_forgotten(&self) -> bool {
@@ -437,31 +443,48 @@ fn a_tuner_is_refused_a_prefix_or_resamples_that_give_no_evidence() {
 }
 
 #[test]
-fn a_candidate_that_never_dispatches_spends_the_budget_and_no_more() {
+fn a_candidate_that_never_dispatches_gives_the_next_one_its_turn() {
     let mut campaign = start();
     let wide = campaign.model.width + 1;
     let delivery = delivery_for("wide", 1, wide, wide);
     let other = campaign.model.deliver(&delivery);
-    let n = campaign.n.clone();
-    let budget = budget_of(20_000, 1 << 40);
-    let mut host = Host::over(campaign, &[other], budget, config(1, 0, 1));
-    let exhausted = CampaignPhase::Exhausted(BudgetDimension::ComputeTicks);
-    let refused = KernelTuningError::Trial(KernelTrialError::NotDispatched {
-        arm: Arm::Candidate,
-    });
-    let mut errors = 0;
-    let done = (0..100).any(|_| match host.call() {
-        Ok(step) => step.phase == exhausted,
-        Err(error) => {
-            assert_eq!(error, refused);
-            errors += 1;
-            false
-        }
-    });
-    assert!(done, "{errors} errors and no end");
-    assert!(errors > 1);
+    let next = campaign.next.clone();
+    let kernels = [other, next.clone()];
+    let mut host = Host::over(campaign, &kernels, ample(), config(1, 0, 1));
+    assert!(host.step().ran.is_some(), "the incumbent's warm-up");
+    let step = host.step();
+    assert_eq!(
+        step.dropped,
+        Some(KernelTrialError::NotDispatched {
+            arm: Arm::Candidate
+        })
+    );
+    let second = CampaignPhase::Evaluating {
+        index: 1,
+        qualifying: 0,
+    };
+    assert_eq!((step.phase, step.ran), (second, None));
     assert!(host.pin_sets_forgotten());
-    host.campaign.assert_serves(Some(&n));
+    assert_eq!(host.finish(), CampaignPhase::Completed);
+    host.campaign.assert_serves(Some(&next));
+}
+
+#[test]
+fn a_budget_spent_by_the_trial_of_a_dropped_candidate_ends_the_campaign() {
+    let mut campaign = start();
+    let wide = campaign.model.width + 1;
+    let delivery = delivery_for("wide", 1, wide, wide);
+    let other = campaign.model.deliver(&delivery);
+    // The incumbent's warm-up spends 2200 of it, the candidate's 1958.
+    let budget = budget_of(3000, 1 << 40);
+    let mut host = Host::over(campaign, &[other], budget, config(1, 0, 1));
+    host.run_some(1);
+    let step = host.step();
+    assert!(step.dropped.is_some());
+    assert_eq!(
+        step.phase,
+        CampaignPhase::Exhausted(BudgetDimension::ComputeTicks)
+    );
 }
 
 #[test]
@@ -480,22 +503,40 @@ fn a_trial_that_cannot_begin_is_charged_too() {
 }
 
 #[test]
-fn wrong_tokens_give_no_canary_window() {
-    let mut host = Host::new(&["n+1"], ample(), config(1, 0, 1));
+fn a_candidate_with_wrong_tokens_gives_the_next_one_its_turn() {
+    let mut host = Host::new(&["n+1", "n+2"], ample(), config(1, 0, 1));
+    host.skew_next();
+    let step = host.until(|step| step.dropped.is_some());
+    assert!(matches!(
+        step.dropped,
+        Some(KernelTrialError::Comparison(
+            AbRefusal::CorrectnessFailed { .. }
+        ))
+    ));
+    let second = CampaignPhase::Evaluating {
+        index: 1,
+        qualifying: 0,
+    };
+    assert_eq!((step.phase, step.submitted), (second, false));
+    assert_eq!(host.report().usage.candidate_evaluations, 0);
+    assert_eq!(host.finish(), CampaignPhase::Completed);
+    let third = host.report().candidates[1].clone();
+    assert_eq!(host.campaign.report().bundle, Some(third));
+}
+
+#[test]
+fn wrong_tokens_in_the_canary_stop_the_campaign() {
+    let mut host = Host::new(&["n+1", "n+2"], ample(), config(1, 0, 1));
+    let n = host.campaign.n.clone();
     host.until(|step| step.submitted);
     assert_eq!(host.report().phase, CANARY);
-    let skewed = host.campaign.next.kernel.name.clone();
-    *host.campaign.model.executor.skew_kernel.lock().unwrap() = Some(skewed);
-    let error = (0..13).find_map(|_| host.call().err()).expect("refused");
-    assert!(
-        matches!(
-            error,
-            KernelTuningError::Trial(KernelTrialError::Comparison(_))
-        ),
-        "{error:?}"
+    host.skew_next();
+    assert_eq!(
+        host.finish(),
+        CampaignPhase::Stopped(StopReason::CanaryNotComparable { index: 0 })
     );
-    assert_eq!(host.report().phase, CANARY);
     assert!(host.campaign.report().decisions.is_empty());
+    host.campaign.assert_serves(Some(&n));
 }
 
 #[test]

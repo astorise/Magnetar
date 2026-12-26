@@ -220,6 +220,19 @@ impl Runtime {
         })?
     }
 
+    /// Gives up the candidate whose turn it is: it is not comparable. A
+    /// campaign that is over stays as it is.
+    pub(crate) fn drop_tuning_candidate(
+        &mut self,
+        operator: &OperatorId,
+    ) -> Result<CampaignPhase, TuningCampaignError> {
+        self.campaign_step(operator, |_, promotion, campaign| {
+            campaign.refresh_budget(promotion.controller.now_tick());
+            campaign.drop_candidate();
+            Ok(campaign.phase())
+        })
+    }
+
     /// Records the compute and memory the caller spent on the campaign,
     /// enforced at its next step.
     pub fn charge_tuning_campaign(

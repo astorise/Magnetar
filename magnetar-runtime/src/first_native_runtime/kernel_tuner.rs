@@ -18,7 +18,9 @@ use std::{error::Error, fmt};
 use super::kernel_trial::{Clock, monotonic_clock};
 use super::*;
 use crate::OperatorId;
-use crate::ab_comparison::{Arm, Bootstrap, MAX_RESAMPLES, MIN_RESAMPLES, RunSample, mean_p95_us};
+use crate::ab_comparison::{
+    AbRefusal, Arm, Bootstrap, MAX_RESAMPLES, MIN_RESAMPLES, RunSample, mean_p95_us,
+};
 use crate::kernel_artifact_source::{KernelBundleIdentity, signed_digest_string};
 use crate::tuning_campaign::{CampaignPhase, CanarySample, TuningCampaignError};
 use crate::tuning_promotion::is_identifier;
@@ -41,7 +43,7 @@ pub struct KernelTunerConfig {
 }
 
 /// What one call did.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct KernelTuningStep {
     /// The campaign's phase after the call.
     pub phase: CampaignPhase,
@@ -49,6 +51,20 @@ pub struct KernelTuningStep {
     pub ran: Option<KernelTrialProgress>,
     /// Whether the call gave the campaign a finished trial.
     pub submitted: bool,
+    /// Why the call gave up the candidate: it gives other tokens than what
+    /// serves, or the workload never runs it.
+    pub dropped: Option<KernelTrialError>,
+}
+
+impl KernelTuningStep {
+    fn at(phase: CampaignPhase) -> Self {
+        Self {
+            phase,
+            ran: None,
+            submitted: false,
+            dropped: None,
+        }
+    }
 }
 
 /// Why a call did nothing, or what ended its trial.
@@ -134,6 +150,16 @@ impl KernelTuner {
     }
 }
 
+/// Whether `error` is the candidate's own: another trial would give it again.
+fn is_not_comparable(error: &KernelTrialError) -> bool {
+    matches!(
+        error,
+        KernelTrialError::NotDispatched {
+            arm: Arm::Candidate
+        } | KernelTrialError::Comparison(AbRefusal::CorrectnessFailed { .. })
+    )
+}
+
 /// The tail latencies of a canary trial. The candidate rounds up and the
 /// incumbent down, so that rounding never hides a regression.
 pub(super) fn canary_sample(runs: &[RunSample]) -> CanarySample {
@@ -148,8 +174,9 @@ impl ProductionLoadedModel {
     /// of one arm, or the submission of a finished trial.
     ///
     /// A campaign that is over runs nothing. A running one of a held operator
-    /// is refused, and goes on once the hold is lifted. An error of a trial
-    /// ends the trial: a later call begins another while the campaign runs.
+    /// is refused, and goes on once the hold is lifted. A candidate that gives
+    /// other tokens or never runs is given up. Another error of a trial ends
+    /// the trial: a later call begins another while the campaign runs.
     pub fn step_kernel_tuning(
         &mut self,
         tuner: &mut KernelTuner,
@@ -162,11 +189,7 @@ impl ProductionLoadedModel {
             .map_err(Campaign)?;
         let Some(candidate) = candidate else {
             self.drop_tuning_turn(tuner);
-            return Ok(KernelTuningStep {
-                phase,
-                ran: None,
-                submitted: false,
-            });
+            return Ok(KernelTuningStep::at(phase));
         };
         let canary = matches!(phase, CampaignPhase::Canary { .. });
         let serving = self
@@ -247,6 +270,9 @@ impl ProductionLoadedModel {
             }
             Err(error) => {
                 self.release_unused_kernels();
+                if is_not_comparable(&error) {
+                    return self.give_up_candidate(tuner, error);
+                }
                 // What served changed: the campaign stops itself if it was the
                 // operator's kernels, and measures again otherwise.
                 if error != KernelTrialError::ServingChanged {
@@ -264,9 +290,23 @@ impl ProductionLoadedModel {
             self.drop_tuning_turn(tuner);
         }
         Ok(KernelTuningStep {
-            phase,
             ran,
-            submitted: false,
+            ..KernelTuningStep::at(phase)
+        })
+    }
+
+    fn give_up_candidate(
+        &mut self,
+        tuner: &KernelTuner,
+        error: KernelTrialError,
+    ) -> Result<KernelTuningStep, KernelTuningError> {
+        let phase = self
+            .runtime
+            .drop_tuning_candidate(&tuner.operator)
+            .map_err(KernelTuningError::Campaign)?;
+        Ok(KernelTuningStep {
+            dropped: Some(error),
+            ..KernelTuningStep::at(phase)
         })
     }
 
@@ -288,7 +328,13 @@ impl ProductionLoadedModel {
         // The trial's pins are forgotten before the campaign swaps any.
         drop(turn.trial);
         self.release_unused_kernels();
-        let evidence = comparison.map_err(KernelTuningError::Trial)?.evidence;
+        let evidence = match comparison {
+            Ok(comparison) => comparison.evidence,
+            Err(error) if is_not_comparable(&error) => {
+                return self.give_up_candidate(tuner, error);
+            }
+            Err(error) => return Err(KernelTuningError::Trial(error)),
+        };
         let phase = if turn.canary {
             self.observe_tuning_canary(&tuner.operator, sample)
         } else {
@@ -296,9 +342,8 @@ impl ProductionLoadedModel {
         }
         .map_err(KernelTuningError::Campaign)?;
         Ok(KernelTuningStep {
-            phase,
-            ran: None,
             submitted: true,
+            ..KernelTuningStep::at(phase)
         })
     }
 }
