@@ -348,14 +348,26 @@ fn a_trap_fails_its_call_only() {
 
 #[test]
 fn each_call_has_its_own_fuel_and_deadline() {
+    use std::time::{Duration, Instant};
+
+    const DEADLINE: Duration = Duration::from_millis(100);
+    // Waiting longer than the deadline must not count against the next call.
+    // The wait is polled against the wall clock, with a bound, not slept.
+    const WAIT: Duration = Duration::from_millis(150);
+    const GIVE_UP: Duration = Duration::from_secs(10);
+
     let mut package = fixture(&ComponentResourceLimits {
         engine_execution_budget: Some(2_000_000),
-        execution_deadline_millis: Some(1_000),
+        execution_deadline_millis: Some(DEADLINE.as_millis() as u64),
         ..limits()
     });
     for _ in 0..200 {
         package.list_bundles().unwrap();
     }
-    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let started = Instant::now();
+    while started.elapsed() < WAIT {
+        assert!(started.elapsed() < GIVE_UP, "the clock did not advance");
+        std::thread::yield_now();
+    }
     package.list_bundles().unwrap();
 }

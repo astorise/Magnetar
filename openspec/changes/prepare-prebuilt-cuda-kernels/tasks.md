@@ -36,7 +36,7 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
 ## 4. Fixture and CI
 
 - [x] 4.1 `tools/kernel-bundle-fixture`: compile checked-in `silu_mul.cu` and `rmsnorm.cu` with NVRTC to an `sm_86` CUBIN; write a Kernel Exchange Bundle with the launch extension; sign the manifest digest with an ephemeral job key.
-  Test: `nvrtc_compiles_each_fixture_into_a_bundle`. It skips on a machine without NVRTC.
+  Test: `nvrtc_compiles_each_fixture_into_a_bundle`. It skips on a machine without NVRTC, and fails there when `MAGNETAR_REQUIRE_CUDA=1`.
 - [x] 4.2 A GPU job (`gpu-runner-smoke.yml`):
   - build the fixtures;
   - configure a test trust store and permission set limited to the job key and `nvidia:cubin` on the CUDA Provider;
@@ -76,7 +76,7 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
   | between tokens p50 / p95 | 4.22 / 4.42 ms | 4.24 / 4.46 ms |
   | peak Device memory | 1239.1 MiB | 1239.1 MiB |
 
-  The tokens are the same, in the request revoked mid-generation too. Delivery takes 0.61 ms, preparation included; preparation alone 0.11 ms and the first launch 0.023 ms for `silu-mul` (0.15 and 0.023 ms for `rmsnorm`). The external kernel computes what the built-in one does, so the same speed is the expected result: the run shows that the delivery path costs nothing per token.
+  The tokens are the same, in the request revoked mid-generation too. Delivery takes 0.61 ms, preparation included; preparation alone 0.11 ms and the first launch 0.023 ms for `silu-mul` (0.15 and 0.023 ms for `rmsnorm`). The external kernel computes what the built-in one does, so the same speed is the expected result: the run shows that the delivery path costs nothing per token within the noise of 5 requests (TPOT p50 4.24 against 4.27 ms, inside the p95 spread of 4.27 to 4.32 ms).
 
   Open: `rmsnorm` on the checkpoint. Its nodes bind a weight. The fixture's `rmsnorm` now binds it (`bound_inputs`), the test serves it after `silu-mul`, and `a_delivered_norm_serves_a_model_without_a_device` shows that the Runtime gives it every norm of a decode step. The Device run needs a CUDA Provider that prepares this form.
 - [x] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's. In the `quality` checks a merge requires, and in the CUDA Provider's CI.

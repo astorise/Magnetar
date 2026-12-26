@@ -25,6 +25,14 @@ impl ProductionLoadedModel {
         let in_force = self.runtime.kernel_registry().pins().id();
         self.graph_cache.retain_plans(in_force);
         // A recording goes before the kernel it launches.
+        //
+        // Recordings need no cap like the plan cache's 4 pin sets: each one is
+        // kept only while its pin set is held, by the pins in force or by a
+        // running request, and a drop runs after every swap, revocation and
+        // pin change. A request's own recording goes when it ends
+        // (`release_request_state`). `repeated_swaps_leave_nothing_behind`
+        // (kernel_release_tests.rs) swaps 200 times, 100 of them to new
+        // kernels, and checks that the recording counts do not grow.
         let dropped = self.runtime.drop_unheld_kernel_pin_sets();
         self.step_replay.drop_pin_sets(&dropped);
         self.runtime.release_unheld_kernels();

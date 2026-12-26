@@ -352,7 +352,8 @@ fn greedy(logits: &[f32]) -> u32 {
 
 /// One greedy request step by step, revoking the `kernels` delivered halfway.
 /// Returns the tokens, and how many kernels a captured step still held at the
-/// revocation.
+/// revocation. Asserts that one did, so that the captured-step branch is the
+/// one exercised, and that the request in flight kept the pins it started with.
 fn revoke_halfway(
     model: &mut ProductionLoadedModel,
     revoked: &KernelTrustStore,
@@ -378,6 +379,13 @@ fn revoke_halfway(
                     Some(error) => panic!("release failed: {error:?}"),
                 }
             }
+            // The request in flight keeps the plans it started with: their
+            // pins still hold the revoked kernels' set, so it is an old set.
+            assert_eq!(
+                model.kernel_swap_report().old_pin_sets,
+                1,
+                "the request in flight keeps the old kernels"
+            );
         }
         let token = greedy(&model.step_decode(&mut session).expect("decode"));
         model
@@ -393,6 +401,11 @@ fn revoke_halfway(
             }
         }
     }
+    assert!(
+        held > 0,
+        "no captured step held an external kernel at the revocation: the \
+         captured-step revocation branch was not exercised"
+    );
     model.step_finish(&mut session).expect("finishes");
     (tokens, held)
 }
@@ -618,8 +631,8 @@ fn external_kernel_serves_a_real_checkpoint() {
     let (tokens, held) = revoke_halfway(&mut model, &revoked, served.len(), expected.len());
     assert_eq!(tokens, expected, "the built-in kernels take over unchanged");
     println!(
-        "[cuda] revoked halfway: captured steps held {held} of {} external kernels; each \
-         released once the built-in ones took over",
+        "[cuda] revoked halfway: captured steps held {held} of {} external kernels: release \
+         refused, then accepted once the built-in ones took over",
         served.len()
     );
     let after = run(&mut model, &mut memory);
