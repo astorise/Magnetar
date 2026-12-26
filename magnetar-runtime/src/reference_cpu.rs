@@ -123,7 +123,8 @@ use crate::affinity::{
 };
 use crate::capability::{CapabilityId, CapabilityVersion};
 use crate::compute::{
-    ComputeDType, DTypeDescriptor, ShapeDescriptor, TensorDescriptor, TensorDescriptorLimits,
+    ComputeDType, ComputeDataMovementKind, ComputeDataMovementSupport, ComputeLayout,
+    DTypeDescriptor, HostBufferEncoding, ShapeDescriptor, TensorDescriptor, TensorDescriptorLimits,
     TensorResourceDescriptor, TensorResourceId,
 };
 use crate::device::{
@@ -1392,12 +1393,29 @@ pub fn evaluate_fallback(
 // ---------------------------------------------------------------------------
 
 pub fn reference_cpu_provider_metadata() -> ProviderMetadata {
-    ProviderMetadata::new(
+    let mut metadata = ProviderMetadata::new(
         REFERENCE_CPU_PROVIDER_NAME,
         REFERENCE_CPU_PROVIDER_VERSION,
         REFERENCE_CPU_PROVIDER_VENDOR,
         "Correctness-first, host-memory reference implementation of portable Operators",
-    )
+    );
+    // Declared host-to-device movement support
+    // (`operate-budgeted-weight-residency` D04 task 4.1): Reference CPU
+    // genuinely accepts f32, contiguous, raw-byte host uploads with host
+    // staging through its `ProviderExecutionApi` tensor storage
+    // (`write_tensor_value` / `read_tensor_value` / `release_tensor`), which
+    // is the movement bounded asynchronous weight streaming is derived from.
+    // This is a support declaration about the storage API, not a performance
+    // or production-qualification claim.
+    metadata.compute_data_movement_support.insert(
+        ComputeDataMovementKind::Upload,
+        ComputeDataMovementSupport::new()
+            .with_dtypes([ComputeDType::Float32])
+            .with_layouts([ComputeLayout::Dense])
+            .with_host_encodings([HostBufferEncoding::RawBytes])
+            .with_host_staging(),
+    );
+    metadata
 }
 
 /// Runtime-detected SIMD feature ids, expressed as [`CapabilityId`]s under the
@@ -4507,6 +4525,13 @@ impl ProviderExecutionApi for ReferenceCpuExecutor {
         value: TensorValue,
     ) -> Result<(), ProviderExecutionError> {
         ReferenceCpuExecutor::write_tensor_value(self, id, value)
+    }
+
+    fn supports_host_tensor_weight_streaming(&self) -> bool {
+        // Reference CPU genuinely implements the path: write_tensor_value
+        // stores the Host tensor in its opaque storage, read_tensor_value
+        // reads it back and release_tensor drops it.
+        true
     }
 
     fn write_tensor_value_admitted(

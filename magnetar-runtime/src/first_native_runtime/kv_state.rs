@@ -463,13 +463,16 @@ impl E2eRuntimeModelExecutionEngine {
         if replayable {
             // A request whose plan was replaced by one of other pins captures
             // again.
-            if let Some(recorded) = self.step_replay.recorded(&key).filter(|recorded| {
-                let same = recorded.pin_set == execution_plan.pin_set.id();
-                if !same {
-                    self.step_replay.release(&key);
-                }
-                same
-            }) {
+            // The stale test reads only; the recording of other pins is
+            // released outside any closure, then the filter drops it.
+            let recorded = self.step_replay.recorded(&key);
+            let stale = recorded
+                .as_ref()
+                .is_some_and(|recorded| recorded.pin_set != execution_plan.pin_set.id());
+            if stale {
+                self.step_replay.release(&key);
+            }
+            if let Some(recorded) = recorded.filter(|_| !stale) {
                 if let Some(output) = replay_decode_step(
                     runtime,
                     &recorded,

@@ -1,4 +1,4 @@
-Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done; 2.3 is also unticked. Requires lots 0 and 1.
+Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 are done; 2.3 is also unticked. Requires lots 0 and 1.
 
 ## 1. WIT and host
 
