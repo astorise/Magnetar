@@ -51,6 +51,15 @@ struct Implied {
 /// rule.
 fn implied(node: &ExecutionNode, inputs: &[Described]) -> Option<Implied> {
     // The input whose dtype and layout the outputs take.
+    //
+    // Assumption: the matmul family (`matmul`, `matmul-bias`,
+    // `matmul-residual`, `gated-matmul`) and `moe-experts` take input 0's dtype
+    // and layout. The catalog declares no output dtype or layout for an
+    // Operator (its Output dtype contract lists the supported dtypes only), so
+    // this is the only source of truth here. A mixed-precision or quantized
+    // output therefore disagrees with the rule and is refused by the gate
+    // unless the original graph already had it. The graph tests
+    // `the_matmul_family_and_moe_outputs_take_the_dtype_of_input_zero` pin this.
     let source = match node.operator.name() {
         // The gathered rows come from the table, not from the indices.
         "embedding" => 1,
@@ -188,6 +197,11 @@ fn catalog_shape(node: &ExecutionNode, inputs: &[Described]) -> Option<Vec<u64>>
 /// not of the ranks the rule covers.
 fn expected_shape(node: &ExecutionNode, inputs: &[Described]) -> Option<Vec<u64>> {
     let shape = |index: usize| inputs.get(index).map(|input| input.shape.as_slice());
+    // Assumption: the matmul output shape is stated for rank 2 operands only.
+    // The catalog's `ShapeRule::Matmul` accepts batched operands (rank 2 and
+    // up) and checks only the inner dimensions, so for a higher rank this rule
+    // states no shape and the declared one is not checked here
+    // (`a_rank_three_matmul_states_no_output_shape` pins it).
     // A rank-2 matmul operand as `(rows, columns)`, transposed on request.
     let matrix = |index: usize, transpose: &str| {
         let &[rows, columns] = shape(index)? else {
