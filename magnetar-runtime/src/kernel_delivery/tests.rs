@@ -751,6 +751,18 @@ fn a_refused_release_is_reported_and_tried_again() {
     assert!(runtime.revoke_delivered_kernels(&delivery.trust).is_empty());
 }
 
+/// A release that cannot reach the Provider is a refusal, not a release: the
+/// kernel stays held until a drain can ask the Provider again.
+#[test]
+fn a_missing_provider_or_api_is_a_refused_release() {
+    let id = PreparedKernelIdAllocator::default().allocate();
+    let without_api: Arc<dyn Provider> = Arc::new(ReferenceCpuProvider::new());
+    let with_api: Arc<dyn Provider> = Arc::new(ScriptedProvider::new());
+    assert!(release_handle(None, &id).is_some(), "no Provider");
+    assert!(release_handle(Some(&without_api), &id).is_some(), "no API");
+    assert_eq!(release_handle(Some(&with_api), &id), None);
+}
+
 #[test]
 fn a_tampered_blob_is_refused() {
     let mut delivery = delivery("tampered");

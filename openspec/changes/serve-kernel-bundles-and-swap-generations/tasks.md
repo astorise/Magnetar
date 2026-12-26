@@ -1,4 +1,4 @@
-Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done. Requires lots 0 and 1.
+Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done; 2.3 is also unticked. Requires lots 0 and 1.
 
 ## 1. WIT and host
 
@@ -13,7 +13,7 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done. Requires
 
 ## 2. Generation leases and swap
 
-- [ ] 2.1 `GenerationRef` leases held by Ready Plans, step captures and in-flight request plans; released on drop, release, completion or cancellation.
+- [ ] 2.1 `GenerationRef` leases held by Ready Plans and in-flight request plans; released on drop, release, completion or cancellation. Step captures hold no lease: a recording is dropped before the kernel it launches.
 - [ ] 2.2 Drain: a retired generation is destroyed, and its module released, only at zero leases and per its rollback window.
 - [ ] 2.3 Capture keys (CUDA pooled decode and prefill captures, CPU captures) include the generation set. A step resolved to another generation records a new capture.
 - [ ] 2.4 Promotion publishes a revision without mutating plans. Rollback re-promotes within the window. Revocation follows `RevocationInFlightPolicy`.
