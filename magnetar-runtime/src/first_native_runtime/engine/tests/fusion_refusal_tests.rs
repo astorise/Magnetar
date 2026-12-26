@@ -707,8 +707,9 @@ fn a_refused_candidate_is_left_as_it_was_beside_a_legal_one() {
 /// A refused rewrite is reported outside tests: on the production path
 /// (`ComponentGraphCache::optimize` with fusion on), the graph gate refuses
 /// the legal candidate's rewrite because the graph is invalid, and the
-/// refusal is counted in the production `GraphRewriteStats` and read back
-/// through `rejected_rewrites`, which is not `#[cfg(test)]`.
+/// refusal is counted in the production `GraphRewriteStats` (read back through
+/// `rewrite_stats`, which is not `#[cfg(test)]`) and traced on stderr by
+/// `count_rewrite`, which [`a_refusal_prints_its_trace`] checks.
 ///
 /// Where #596 box 3's "every rewrite refused" relation (`refused == checked`)
 /// lives now: an accepted rewrite raises `checked` alone, so the relation is
@@ -734,7 +735,6 @@ fn a_production_run_reports_a_refused_rewrite() {
     // refused count is exact, and `checked` keeps its floor.
     assert!(stats.checked >= 2);
     assert_eq!(stats.refused, 2);
-    assert_eq!(harness.cache.rejected_rewrites(), stats.refused);
 }
 
 /// Triggers one graph-gate refusal per graph on the production path

@@ -240,3 +240,4 @@ mod tests;
 pub mod weight_residency;
 pub mod weight_storage;
 pub mod weight_streaming;
+pub mod weight_streaming_async;
