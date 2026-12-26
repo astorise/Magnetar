@@ -78,7 +78,7 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
 
   The tokens are the same, in the request revoked mid-generation too. Delivery takes 0.61 ms, preparation included; preparation alone 0.11 ms and the first launch 0.023 ms for `silu-mul` (0.15 and 0.023 ms for `rmsnorm`). The external kernel computes what the built-in one does, so the same speed is the expected result: the run shows that the delivery path costs nothing per token.
 
-  Open: `rmsnorm` on the checkpoint. Its nodes bind a weight that the CUDA Provider refuses (`bound_inputs`, two inputs).
+  Open: `rmsnorm` on the checkpoint. Its nodes bind a weight. The fixture's `rmsnorm` now binds it (`bound_inputs`), the test serves it after `silu-mul`, and `a_delivered_norm_serves_a_model_without_a_device` shows that the Runtime gives it every norm of a decode step. The Device run needs a CUDA Provider that prepares this form.
 - [x] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's. In the `quality` checks a merge requires, and in the CUDA Provider's CI.
 
 ## 6. Documentation

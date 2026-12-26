@@ -1,7 +1,8 @@
 //! A real precompiled kernel on a real checkpoint
 //! (`prepare-prebuilt-cuda-kernels` 4.2 and 5.3). The fixture compiles
-//! `silu-mul` for the Device, the bench qualifies it, and the Runtime of one
-//! loaded Qwen2.5-0.5B serves it pinned, beside the built-in kernels.
+//! `silu-mul` and `rmsnorm` for the Device, the bench qualifies them, and the
+//! Runtime of one loaded Qwen2.5-0.5B serves them pinned, first the one, then
+//! both, beside the built-in kernels.
 //!
 //! The Runtime gets `silu-mul` from a `kernel-package` Component that embeds
 //! it, and `rmsnorm` from a configured directory, which the same Component
@@ -12,20 +13,22 @@
 //! `cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
 //!    external_kernel_serves_a_real_checkpoint -- --include-ignored --test-threads=1 --nocapture`
 //!
-//! `rmsnorm` runs in the bench only: the model's `rmsnorm` nodes bind a
-//! weight, which the CUDA Provider does not prepare.
-//!
 //! `swap` replaces generations of `silu-mul` under running requests.
 
+use crate::test_support::{
+    HIDDEN_SIZE, VOCAB_SIZE, register_real_qwen_component, write_tiny_production_bundle,
+};
 use crate::tests_kernel_package_component::load;
 use crate::tests_real_checkpoint_qualification::{REAL_PROMPT, load_real_checkpoint};
 use ed25519_dalek::SigningKey;
 use magnetar_inference_qualification::statistics::summarize;
+use magnetar_integration_resident_provider::prepared_kernels::RunsPreparedKernels;
 use magnetar_kernel_bundle_fixture::bench::{
     SUITE_VERSION, compare, evidence, launch_once, qualify, shapes, tolerance,
 };
 use magnetar_kernel_bundle_fixture::component::kernel_package;
 use magnetar_kernel_bundle_fixture::{Fixture, KernelBundle, compile_cubin};
+use magnetar_loader_huggingface::{HuggingFaceIngestor, HuggingFaceTokenizer};
 use magnetar_provider_cuda::CudaProvider;
 use magnetar_runtime::OperatorAttributeValue;
 use magnetar_runtime::affinity::{DeviceBinding, ProviderBinding};
@@ -48,13 +51,19 @@ use magnetar_runtime::kernel_qualification::{
     DifferentialOutcome, KernelQualificationEvidence, KernelQualificationRequirement,
     QualificationProfile, QualificationStatus, evaluate_differential,
 };
+use magnetar_runtime::model::ModelTrustStore;
+use magnetar_runtime::production_model_ingestion::{
+    ProductionModelArtifactIngestor, ProductionModelSource,
+};
 use magnetar_runtime::provider::ProviderExecutionApi;
+use magnetar_runtime::tensor::HostTensor;
+use magnetar_runtime::tokenizer::Tokenizer;
 use magnetar_runtime::{
-    ComponentServedSource, GenerationParameters, GenerationStreamEvent, InferenceApiObservation,
-    KernelDeliveryRequest, ProductionGenerationRequest, ProductionLoadedModel, PromptInput,
-    Provider, ProviderError, ProviderHealth, ProviderMetadata, ProviderRegistry,
-    ReferenceCpuProvider, Runtime, RuntimeConfig, StopConditions, production_model_fixture,
-    set_production_runtime_config,
+    ComponentServedSource, GenerationParameters, GenerationStreamEvent, InferenceApiError,
+    InferenceApiObservation, KernelDeliveryRequest, ModelArtifactSource,
+    ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider, ProviderError,
+    ProviderHealth, ProviderMetadata, ProviderRegistry, ReferenceCpuProvider, Runtime,
+    RuntimeConfig, StopConditions, production_model_fixture, set_production_runtime_config,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -68,6 +77,8 @@ use std::{
 mod swap;
 
 const PUBLISHER: &str = "kernel-bundle-fixture";
+/// Starts the names [`PreparesOnly`] gives its kernels.
+const PREPARED_PREFIX: &str = "test.prepared/";
 const NEW_TOKENS: usize = 32;
 const MEASURED_RUNS: usize = 5;
 
@@ -79,17 +90,16 @@ fn ephemeral_key() -> SigningKey {
     SigningKey::from_bytes(&seed)
 }
 
-/// Trusts this bundle's key and nothing else.
+/// Trusts the key `bundle` is signed with and nothing else.
 fn trust(bundle: &KernelBundle) -> KernelTrustStore {
     KernelTrustStore::default()
         .trust_publisher_key(bundle.public_key, PublisherIdentity::new(PUBLISHER))
 }
 
-/// Allows exactly this bundle's publisher on `provider`, and pins it.
+/// Allows exactly the fixture's publisher on `provider`, and pins `kernels`.
 fn configuration(
     provider: &str,
-    fixture: Fixture,
-    bundle: &KernelBundle,
+    kernels: &[(Fixture, &KernelBundle)],
     directory: Option<&Path>,
 ) -> RuntimeConfig {
     let mut config = RuntimeConfig {
@@ -101,7 +111,10 @@ fn configuration(
             suite_version: SUITE_VERSION.into(),
             profile: QualificationProfile::baseline_correctness(),
         }),
-        kernel_pins: BTreeMap::from([(fixture.operator(), bundle.identity.clone())]),
+        kernel_pins: kernels
+            .iter()
+            .map(|(fixture, bundle)| (fixture.operator(), bundle.identity.clone()))
+            .collect(),
         ..RuntimeConfig::default()
     };
     config
@@ -337,14 +350,15 @@ fn greedy(logits: &[f32]) -> u32 {
     u32::try_from(best).expect("a token id")
 }
 
-/// One greedy request step by step, revoking the kernel halfway. Returns the
-/// tokens, and whether a captured step still held the kernel at the
+/// One greedy request step by step, revoking the `kernels` delivered halfway.
+/// Returns the tokens, and how many kernels a captured step still held at the
 /// revocation.
 fn revoke_halfway(
     model: &mut ProductionLoadedModel,
     revoked: &KernelTrustStore,
+    kernels: usize,
     steps: usize,
-) -> (Vec<u32>, bool) {
+) -> (Vec<u32>, usize) {
     let mut session = model
         .begin_step_session(PromptInput::PlainText(REAL_PROMPT.into()), steps)
         .expect("a step session opens");
@@ -352,15 +366,17 @@ fn revoke_halfway(
     model
         .step_commit(&mut session, tokens[0])
         .expect("prefill commits");
-    let mut held = false;
+    let mut held = 0;
     for step in 1..steps {
         if step == steps / 2 {
             let revocations = model.revoke_delivered_kernels(revoked);
-            assert_eq!(revocations.len(), 1, "one delivered kernel");
-            match &revocations[0].release_error {
-                Some(KernelPreparationError::InUse) => held = true,
-                None => {}
-                Some(error) => panic!("release failed: {error:?}"),
+            assert_eq!(revocations.len(), kernels, "every delivered kernel");
+            for revocation in &revocations {
+                match &revocation.release_error {
+                    Some(KernelPreparationError::InUse) => held += 1,
+                    None => {}
+                    Some(error) => panic!("release failed: {error:?}"),
+                }
             }
         }
         let token = greedy(&model.step_decode(&mut session).expect("decode"));
@@ -368,11 +384,13 @@ fn revoke_halfway(
             .step_commit(&mut session, token)
             .expect("decode commits");
         tokens.push(token);
-        if held && step == steps / 2 {
+        if held > 0 && step == steps / 2 {
             // The step after the revocation dropped the captured steps.
             let again = model.revoke_delivered_kernels(revoked);
-            assert_eq!(again.len(), 1);
-            assert_eq!(again[0].release_error, None, "released once dropped");
+            assert_eq!(again.len(), held);
+            for revocation in &again {
+                assert_eq!(revocation.release_error, None, "released once dropped");
+            }
         }
     }
     model.step_finish(&mut session).expect("finishes");
@@ -405,11 +423,11 @@ fn external_kernel_serves_a_real_checkpoint() {
     let hidden = fixture.config.architecture.hidden_size;
     let key = ephemeral_key();
 
-    let mut qualified = Vec::new();
-    for (kernel, delivered) in [
+    let [(bundle, record), (named, named_record)] = [
         (Fixture::SiluMul, [1, width]),
         (Fixture::RmsNorm, [1, hidden]),
-    ] {
+    ]
+    .map(|(kernel, delivered)| {
         let image = compile_cubin(kernel.source(), &target.architecture)
             .unwrap_or_else(|error| panic!("{error}"));
         let measured = qualify(
@@ -451,17 +469,14 @@ fn external_kernel_serves_a_real_checkpoint() {
             millis(measured.first_launch),
         );
         assert_eq!(record.record.status(), QualificationStatus::Qualified);
-        qualified.push((bundle, record));
-    }
-    let (bundle, record) = qualified.swap_remove(0);
-    let (named, _) = qualified.swap_remove(0);
+        (bundle, record)
+    });
     let directory = tempfile::tempdir().expect("a temporary directory");
     publish(directory.path(), &named);
     let component = kernel_package(&[&bundle], &[named.descriptor()]).expect("the Component");
     let config = configuration(
         &provider_name,
-        Fixture::SiluMul,
-        &bundle,
+        &[(Fixture::SiluMul, &bundle), (Fixture::RmsNorm, &named)],
         Some(directory.path()),
     );
 
@@ -499,7 +514,7 @@ fn external_kernel_serves_a_real_checkpoint() {
     assert_eq!(read.bytes, named.archive);
     println!(
         "[cuda] rmsnorm: named by the Component, {} bytes resolved from the configured \
-         directory; not delivered to the model",
+         directory",
         read.bytes.len()
     );
 
@@ -509,22 +524,21 @@ fn external_kernel_serves_a_real_checkpoint() {
         least: u64::MAX,
     };
     let free_before_load = memory.free();
-    set_production_runtime_config(Some(config));
-    let model = ProductionLoadedModel::load_with_component(
-        fixture,
-        checkpoint.ingested.payload_source.as_ref(),
-        checkpoint.trust_store,
-        Arc::new(WithoutGatedMatmul(cuda.clone())),
-        Some(checkpoint.component),
-    );
-    set_production_runtime_config(None);
-    let mut model = model.expect("the model loads on CUDA");
+    let mut model = load_configured(config, || {
+        ProductionLoadedModel::load_with_component(
+            fixture,
+            checkpoint.ingested.payload_source.as_ref(),
+            checkpoint.trust_store,
+            Arc::new(WithoutGatedMatmul(cuda.clone())),
+            Some(checkpoint.component),
+        )
+    });
     let peak = |memory: &LowWater| {
         free_before_load.saturating_sub(memory.least) as f64 / (1024.0 * 1024.0)
     };
     println!(
-        "[cuda] gated-matmul fusion off in both arms; silu-mul [1, {width}] pinned in the \
-         external arm; rmsnorm stays built-in"
+        "[cuda] gated-matmul fusion off in every arm; silu-mul [1, {width}] pinned in the \
+         external arm, rmsnorm [1, {hidden}] beside it in the last one"
     );
 
     let built_in = arm("built-in", &mut model, &mut memory);
@@ -538,57 +552,76 @@ fn external_kernel_serves_a_real_checkpoint() {
         assert!(run.pinned.is_empty(), "{:?}", run.pinned);
     }
 
+    // Both are signed with the same key.
     let trusted = trust(&bundle);
-    let records = [record];
-    let started = Instant::now();
-    let delivered = model
-        .deliver_kernel(
-            &KernelDeliveryRequest {
-                source: &source,
-                descriptor: &descriptor,
-                limits: SourceReadLimits::default(),
-                trust: &trusted,
-                signature: Some(&bundle.signature),
-                evidence: &records,
-                operator: Fixture::SiluMul.operator(),
-                provider: ProviderBinding::new(provider_name.clone()),
-                device: DeviceBinding::new(device.clone()),
-            },
-            &mut || 0,
-        )
-        .expect("the bundle is delivered");
-    println!(
-        "[cuda] delivery, preparation included: {:.2} ms",
-        millis(started.elapsed())
-    );
+    let deliveries: [(_, Fixture, &dyn KernelArtifactSource, _, _, _); 2] = [
+        (
+            "external silu-mul",
+            Fixture::SiluMul,
+            &source,
+            &descriptor,
+            &bundle,
+            [record],
+        ),
+        (
+            "external silu-mul and rmsnorm",
+            Fixture::RmsNorm,
+            &found,
+            &resolved,
+            &named,
+            [named_record],
+        ),
+    ];
+    let mut served = BTreeSet::new();
+    for (name, kernel, source, descriptor, bundle, evidence) in deliveries {
+        let started = Instant::now();
+        let delivered = model
+            .deliver_kernel(
+                &KernelDeliveryRequest {
+                    source,
+                    descriptor,
+                    limits: SourceReadLimits::default(),
+                    trust: &trusted,
+                    signature: Some(&bundle.signature),
+                    evidence: &evidence,
+                    operator: kernel.operator(),
+                    provider: ProviderBinding::new(provider_name.clone()),
+                    device: DeviceBinding::new(device.clone()),
+                },
+                &mut || 0,
+            )
+            .unwrap_or_else(|error| panic!("{kernel:?} is not delivered: {error}"));
+        println!(
+            "[cuda] {kernel:?} delivery, preparation included: {:.2} ms",
+            millis(started.elapsed())
+        );
+        served.insert(delivered.kernel.name);
 
-    let external = arm("external", &mut model, &mut memory);
-    println!(
-        "[cuda] external: peak Device memory {:.1} MiB",
-        peak(&memory)
-    );
-    let mut dispatches = 0;
-    for run in &external {
-        assert_eq!(run.tokens, expected, "the external kernel changes no token");
-        for (name, count) in &run.pinned {
-            assert_eq!(name, &delivered.kernel.name);
-            dispatches += count;
+        let external = arm(name, &mut model, &mut memory);
+        println!("[cuda] {name}: peak Device memory {:.1} MiB", peak(&memory));
+        let mut dispatches = BTreeMap::new();
+        for run in &external {
+            assert_eq!(run.tokens, expected, "{name} changes no token");
+            for (kernel, count) in &run.pinned {
+                *dispatches.entry(kernel.clone()).or_insert(0) += count;
+            }
         }
+        println!("[cuda] {name}: dispatches observed (replayed steps add none): {dispatches:?}");
+        assert_eq!(
+            dispatches.into_keys().collect::<BTreeSet<_>>(),
+            served,
+            "{name}: every kernel delivered runs, and no other pinned one"
+        );
     }
-    println!("[cuda] external kernel dispatches observed: {dispatches} (replayed steps add none)");
-    assert!(dispatches > 0, "the external kernel never ran");
 
     let revoked = trusted.clone().revoke_key(bundle.signature.key_id.clone());
-    let (tokens, held) = revoke_halfway(&mut model, &revoked, expected.len());
-    assert_eq!(tokens, expected, "the built-in takes over unchanged");
-    if held {
-        println!(
-            "[cuda] a captured step held the external kernel: release refused, then \
-             accepted once the built-in took over"
-        );
-    } else {
-        println!("[cuda] the external kernel did NOT run inside a captured step");
-    }
+    let (tokens, held) = revoke_halfway(&mut model, &revoked, served.len(), expected.len());
+    assert_eq!(tokens, expected, "the built-in kernels take over unchanged");
+    println!(
+        "[cuda] revoked halfway: captured steps held {held} of {} external kernels; each \
+         released once the built-in ones took over",
+        served.len()
+    );
     let after = run(&mut model, &mut memory);
     report("revoked", "request", &after);
     assert_eq!(after.tokens, expected);
@@ -597,6 +630,144 @@ fn external_kernel_serves_a_real_checkpoint() {
 }
 
 // Without a Device: what the bench concludes, and what the Runtime accepts.
+
+/// Builds a model under `config`. The configuration is the process's: one load
+/// at a time.
+fn load_configured(
+    config: RuntimeConfig,
+    load: impl FnOnce() -> Result<ProductionLoadedModel, InferenceApiError>,
+) -> ProductionLoadedModel {
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _loading = LOADING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_production_runtime_config(Some(config));
+    let model = load();
+    set_production_runtime_config(None);
+    model.expect("the model loads")
+}
+
+/// Loads the tiny production bundle on a Reference CPU that prepares kernels,
+/// under the configuration each load gives.
+fn tiny_model() -> impl Fn(RuntimeConfig) -> ProductionLoadedModel {
+    register_real_qwen_component();
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    write_tiny_production_bundle(directory.path());
+    let ingested = HuggingFaceIngestor::new()
+        .ingest(&ProductionModelSource::authorized_local_bundle(
+            ModelArtifactSource::LocalPath(directory.path().to_path_buf()),
+            directory.path().to_path_buf(),
+        ))
+        .expect("the tiny bundle ingests");
+    let tokenizer = HuggingFaceTokenizer::from_bytes(
+        &std::fs::read(directory.path().join("tokenizer.json")).expect("the tokenizer file"),
+        None,
+        "external-kernel-test",
+        Some(VOCAB_SIZE),
+    )
+    .expect("the tokenizer loads");
+    let metadata = tokenizer.metadata().clone();
+    let trust_store =
+        ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone());
+    let fixture =
+        production_model_fixture(ingested.manifest.clone(), metadata, Arc::new(tokenizer))
+            .expect("the fixture");
+    let preparer = PreparesOnly {
+        inner: ReferenceCpuProvider::new(),
+        ids: Mutex::new(PreparedKernelIdAllocator::default()),
+        prepared: Mutex::default(),
+    };
+    let provider = Arc::new(RunsPreparedKernels::new(preparer, PREPARED_PREFIX));
+    move |config| {
+        // The weights are read from it.
+        let _ = &directory;
+        load_configured(config, || {
+            ProductionLoadedModel::load_with_component(
+                fixture.clone(),
+                ingested.payload_source.as_ref(),
+                trust_store.clone(),
+                Arc::new(WithoutGatedMatmul(provider.clone())),
+                None,
+            )
+        })
+    }
+}
+
+/// Every norm of the model binds its weight. The kernel delivered for one row
+/// runs them all in a decode step, and the built-in one keeps the prompt's.
+#[test]
+fn a_delivered_norm_serves_a_model_without_a_device() {
+    let tiny = tiny_model();
+    let reference = ReferenceCpuProvider::new();
+    let provider = reference.metadata().name;
+    let bundle = KernelBundle::sign(
+        Fixture::RmsNorm,
+        1,
+        HIDDEN_SIZE,
+        "sm_86",
+        b"stands in for a CUBIN",
+        &ephemeral_key(),
+    )
+    .expect("bundles");
+    let component = kernel_package(&[&bundle], &[]).expect("the Component");
+    let source = ComponentServedSource::new(load(&component)).expect("the listing");
+    let descriptor = source.descriptors().expect("lists").remove(0);
+    let mut record = evidence(
+        Fixture::RmsNorm,
+        &bundle,
+        "sm_86",
+        &reference.metadata().version,
+        &reference,
+        &DifferentialOutcome::matching(),
+    );
+    // The stand-in is the Reference CPU: evidence must name another oracle.
+    record.record.oracle.provider = ProviderBinding::new("stand-in-oracle");
+    let mut model = tiny(configuration(
+        &provider,
+        &[(Fixture::RmsNorm, &bundle)],
+        None,
+    ));
+    let generate = |model: &mut ProductionLoadedModel| {
+        let generation = model
+            .generate_streaming(
+                ProductionGenerationRequest {
+                    prompt: PromptInput::TokenIds(vec![2, 9, 4, 7]),
+                    max_new_tokens: Some(4),
+                    ..request()
+                },
+                None,
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .expect("the request generates");
+        (
+            generation.result.output.generated_token_ids,
+            pinned_dispatches(generation.observer.observations()),
+        )
+    };
+    let (expected, pinned) = generate(&mut model);
+    assert!(pinned.is_empty(), "{pinned:?}");
+    let delivered = model
+        .deliver_kernel(
+            &KernelDeliveryRequest {
+                source: &source,
+                descriptor: &descriptor,
+                limits: SourceReadLimits::default(),
+                trust: &trust(&bundle),
+                signature: Some(&bundle.signature),
+                evidence: &[record],
+                operator: Fixture::RmsNorm.operator(),
+                provider: ProviderBinding::new(provider.clone()),
+                device: DeviceBinding::new(reference.devices()[0].id().clone()),
+            },
+            &mut || 0,
+        )
+        .expect("the bundle is delivered");
+    let (tokens, pinned) = generate(&mut model);
+    assert_eq!(tokens, expected);
+    // The three norms of a one-layer model, in the three steps after the prompt.
+    assert_eq!(pinned, BTreeMap::from([(delivered.kernel.name, 9)]));
+    model.unload().expect("unloads");
+}
 
 #[test]
 fn a_comparison_beyond_tolerance_gives_rejected_evidence() {
@@ -684,7 +855,7 @@ impl ProviderKernelPreparationApi for PreparesOnly {
             .find(|advertisement| &advertisement.id.operator == operator)
             .expect("the Reference CPU implements the operator");
         let blob = signed_digest_string(&request.blob);
-        advertisement.id.name = format!("test.prepared/{}", request.bundle.key());
+        advertisement.id.name = format!("{PREPARED_PREFIX}{}", request.bundle.key());
         advertisement.id.build_fingerprint = Some(blob.clone());
         advertisement.id.conformance_profile = None;
         advertisement.fusion = None;
@@ -752,8 +923,7 @@ fn the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence() {
             .register_provider(Arc::new(provider))
             .config(configuration(
                 &name,
-                fixture,
-                &bundle,
+                &[(fixture, &bundle)],
                 matches!(route, Route::Named).then(|| directory.path()),
             ))
             .build()
@@ -823,19 +993,27 @@ fn the_bench_launches_each_operator_on_the_reference_cpu() {
             .into_iter()
             .find(|advertisement| advertisement.id.operator == fixture.operator())
             .expect("the Reference CPU implements the operator");
-        let inputs = vec![vec![1.0; 21]; if fixture == Fixture::SiluMul { 2 } else { 1 }];
-        let attributes = if fixture == Fixture::SiluMul {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([("epsilon".into(), OperatorAttributeValue::Float(1e-12))])
+        let filled = |value: f32, shape: &[u64]| {
+            let count = shape.iter().product::<u64>() as usize;
+            HostTensor::new(shape, vec![value; count]).expect("a tensor")
+        };
+        let (inputs, attributes) = match fixture {
+            Fixture::SiluMul => (
+                [filled(1.0, &[3, 7]), filled(1.0, &[3, 7])],
+                BTreeMap::new(),
+            ),
+            Fixture::RmsNorm => (
+                [filled(1.0, &[3, 7]), filled(3.0, &[7])],
+                BTreeMap::from([("epsilon".into(), OperatorAttributeValue::Float(1e-12))]),
+            ),
         };
         let output = launch_once(&reference, &advertisement, &inputs, [3, 7], &attributes)
             .unwrap_or_else(|error| panic!("{fixture:?}: {error}"))
             .output;
-        // silu(1) * 1, and a row of ones normalized.
+        // silu(1) * 1, and a row of ones normalized, then scaled by its weight.
         let expected = match fixture {
             Fixture::SiluMul => 1.0 / (1.0 + (-1.0_f32).exp()),
-            Fixture::RmsNorm => 1.0,
+            Fixture::RmsNorm => 3.0,
         };
         assert!(
             evaluate_differential(&compare(&output, &[expected; 21]), &tolerance(fixture)).is_ok(),

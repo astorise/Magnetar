@@ -18,6 +18,7 @@ use magnetar_kernel::kernel_qualification::{
     evaluate_differential,
 };
 use magnetar_provider_api::provider_api::Provider;
+use magnetar_provider_api::tensor::HostTensor;
 
 use crate::{Fixture, KernelBundle};
 
@@ -175,15 +176,15 @@ pub fn qualify(
             .unwrap_or_else(|error| panic!("{fixture:?} [{rows}, {width}]: {error:?}"));
         result.preparation = started.elapsed();
 
-        let count = (rows * width) as usize;
-        let values = |seed: usize| -> Vec<f32> {
-            (0..count)
-                .map(|i| ((i * 37 + seed * 11) % 101) as f32 / 13.0 - 3.5)
-                .collect()
+        let values = |seed: u64, shape: &[u64]| {
+            let values: Vec<f32> = (0..shape.iter().product())
+                .map(|i: u64| ((i * 37 + seed * 11) % 101) as f32 / 13.0 - 3.5)
+                .collect();
+            HostTensor::new(shape, values).expect("as many values as the shape has")
         };
         let inputs = match fixture {
-            Fixture::SiluMul => vec![values(1), values(2)],
-            Fixture::RmsNorm => vec![values(1)],
+            Fixture::SiluMul => [values(1, &[rows, width]), values(2, &[rows, width])],
+            Fixture::RmsNorm => [values(1, &[rows, width]), values(2, &[width])],
         };
         let attributes = match fixture {
             Fixture::SiluMul => BTreeMap::new(),

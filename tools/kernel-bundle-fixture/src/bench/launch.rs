@@ -28,11 +28,11 @@ pub(super) fn epsilon(value: f64) -> BTreeMap<String, OperatorAttributeValue> {
     BTreeMap::from([("epsilon".into(), OperatorAttributeValue::Float(value))])
 }
 
-/// Runs `advertisement` over `inputs`, each of `shape`, and reads its output.
+/// Runs `advertisement` over `inputs` and reads its output, of `shape`.
 pub fn launch_once(
     provider: &dyn Provider,
     advertisement: &KernelAdvertisement,
-    inputs: &[Vec<f32>],
+    inputs: &[HostTensor],
     shape: [u64; 2],
     attributes: &BTreeMap<String, OperatorAttributeValue>,
 ) -> Result<Launched, String> {
@@ -50,7 +50,7 @@ pub fn launch_once(
     } else {
         KernelMemoryClass::Host
     };
-    let resource = |id: &TensorResourceId| {
+    let resource = |id: &TensorResourceId, shape: &[u64]| {
         KernelResource::new(
             TensorResourceDescriptor::new(
                 id.clone(),
@@ -73,17 +73,16 @@ pub fn launch_once(
     )
     .with_attributes(attributes.clone());
     let mut ids = Vec::new();
-    for (index, data) in inputs.iter().enumerate() {
+    for (index, input) in inputs.iter().enumerate() {
         let id = TensorResourceId::new(format!("bench-{launch}-input-{index}"));
-        let tensor = HostTensor::new(shape, data.clone()).map_err(|error| error.to_string())?;
         executor
-            .write_tensor(id.clone(), tensor)
+            .write_tensor(id.clone(), input.clone())
             .map_err(|error| format!("{error:?}"))?;
-        invocation = invocation.with_input(resource(&id));
+        invocation = invocation.with_input(resource(&id, &input.shape));
         ids.push(id);
     }
     let output = TensorResourceId::new(format!("bench-{launch}-output"));
-    invocation = invocation.with_output(resource(&output));
+    invocation = invocation.with_output(resource(&output, &shape));
     ids.push(output.clone());
     let spec = shared_initial_operator_catalog()
         .get(&advertisement.id.operator)
