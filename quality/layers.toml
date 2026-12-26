@@ -177,6 +177,7 @@ tuning_promotion = "runtime"
 weight_residency = "runtime"
 weight_storage = "runtime"
 weight_streaming = "runtime"
+weight_streaming_async = "runtime"
 
 # Modules kept in a higher layer than the one first planned for them, with
 # the dependency that keeps them there.
