@@ -20,25 +20,25 @@ const NEW_IDENTITIES: usize = 20;
 const MEMORY_BOUND: u64 = 32 * 1024 * 1024;
 
 /// One Provider on which a `silu-mul` image is delivered and swapped.
-struct Bench<'a> {
-    provider: String,
+pub(super) struct Bench<'a> {
+    pub(super) provider: String,
     version: String,
     device: DeviceId,
-    architecture: &'a str,
+    pub(super) architecture: &'a str,
     image: &'a [u8],
     outcome: DifferentialOutcome,
     key: SigningKey,
     width: u64,
-    prompts: [PromptInput; 4],
+    pub(super) prompts: [PromptInput; 4],
     /// Tokens of a full and of a short request.
-    tokens: usize,
+    pub(super) tokens: usize,
     short: usize,
     load: &'a dyn Fn(RuntimeConfig) -> ProductionLoadedModel,
-    free_memory: &'a dyn Fn() -> Option<u64>,
+    pub(super) free_memory: &'a dyn Fn() -> Option<u64>,
 }
 
 /// One bundle ready to be delivered.
-struct Candidate {
+pub(super) struct Candidate {
     bundle: KernelBundle,
     source: ComponentServedSource,
     descriptor: SourceBundleDescriptor,
@@ -106,7 +106,7 @@ fn sessions(model: &mut ProductionLoadedModel, bench: &Bench<'_>) -> Vec<Vec<u32
 /// One whole request on the first prompt: its tokens and pinned dispatches.
 /// The first one under a set of pins records its steps, so its dispatches are
 /// observed; a replayed step reports none.
-fn generate(
+pub(super) fn generate(
     model: &mut ProductionLoadedModel,
     bench: &Bench<'_>,
     tokens: usize,
@@ -166,7 +166,7 @@ fn counters(model: &ProductionLoadedModel) -> (u64, u64, u64) {
 }
 
 impl Bench<'_> {
-    fn candidate(&self, revision: &str) -> Candidate {
+    pub(super) fn candidate(&self, revision: &str) -> Candidate {
         let bundle = KernelBundle::sign_revision(
             Fixture::SiluMul,
             1,
@@ -200,7 +200,11 @@ impl Bench<'_> {
         }
     }
 
-    fn deliver(&self, model: &mut ProductionLoadedModel, candidate: &Candidate) -> DeliveredKernel {
+    pub(super) fn deliver(
+        &self,
+        model: &mut ProductionLoadedModel,
+        candidate: &Candidate,
+    ) -> DeliveredKernel {
         model
             .deliver_kernel(
                 &KernelDeliveryRequest {
@@ -220,7 +224,7 @@ impl Bench<'_> {
     }
 
     /// A model that permits the fixture's kernels and pins `pinned`.
-    fn model(
+    pub(super) fn model(
         &self,
         pinned: &Candidate,
         policy: Option<RevocationInFlightPolicy>,
@@ -507,9 +511,8 @@ fn revoke_in_flight(
     model.unload().expect("unloads");
 }
 
-#[test]
-#[ignore = "needs a CUDA Device, NVRTC and the real checkpoint"]
-fn a_real_kernel_is_swapped_while_requests_run() {
+/// Runs `scenario` on the first CUDA Device with the real checkpoint.
+pub(super) fn on_a_device(scenario: impl FnOnce(&Bench<'_>)) {
     let cuda = Arc::new(CudaProvider::new());
     assert!(cuda.is_available(), "no CUDA Device");
     let device = cuda.devices()[0].id().clone();
@@ -560,7 +563,7 @@ fn a_real_kernel_is_swapped_while_requests_run() {
         )
     };
     let text = |prompt: &str| PromptInput::PlainText(prompt.into());
-    swap_under_load(&Bench {
+    scenario(&Bench {
         provider: cuda.metadata().name,
         version: cuda.metadata().version,
         device: device.clone(),
@@ -582,12 +585,13 @@ fn a_real_kernel_is_swapped_while_requests_run() {
     });
 }
 
-#[test]
-fn a_kernel_is_swapped_while_requests_run_without_a_device() {
+/// Runs `scenario` on a tiny model whose prepared kernels the Reference CPU
+/// executes.
+pub(super) fn without_a_device(scenario: impl FnOnce(&Bench<'_>)) {
     let load = tiny_model();
     let reference = ReferenceCpuProvider::new();
     let ids = |ids: &[u32]| PromptInput::TokenIds(ids.to_vec());
-    swap_under_load(&Bench {
+    scenario(&Bench {
         provider: reference.metadata().name,
         version: reference.metadata().version,
         device: reference.devices()[0].id().clone(),
@@ -607,4 +611,15 @@ fn a_kernel_is_swapped_while_requests_run_without_a_device() {
         load: &load,
         free_memory: &|| None,
     });
+}
+
+#[test]
+#[ignore = "needs a CUDA Device, NVRTC and the real checkpoint"]
+fn a_real_kernel_is_swapped_while_requests_run() {
+    on_a_device(swap_under_load);
+}
+
+#[test]
+fn a_kernel_is_swapped_while_requests_run_without_a_device() {
+    without_a_device(swap_under_load);
 }

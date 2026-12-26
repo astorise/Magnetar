@@ -16,9 +16,9 @@ use magnetar_runtime::memory::{
 use magnetar_runtime::operator::OperatorSpec;
 use magnetar_runtime::tensor::HostTensor;
 use magnetar_runtime::{
-    Device, KernelObservation, KvStorePrecision, Provider, ProviderError, ProviderExecutionApi,
-    ProviderExecutionError, ProviderHealth, ProviderHealthReport, ProviderMetadata,
-    ProviderRegistry, ProviderStatusSnapshot, ReferenceCpuProvider, TensorValue,
+    Device, DeviceId, KernelObservation, KvStorePrecision, Provider, ProviderError,
+    ProviderExecutionApi, ProviderExecutionError, ProviderHealth, ProviderHealthReport,
+    ProviderMetadata, ProviderRegistry, ProviderStatusSnapshot, ReferenceCpuProvider, TensorValue,
     TensorValueAdmissionError,
 };
 use std::sync::Arc;
@@ -80,6 +80,9 @@ impl<P: Provider> Provider for RunsPreparedKernels<P> {
     }
     fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
         self.preparer.kernel_preparation_api()
+    }
+    fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
+        self.preparer.free_memory_bytes(device)
     }
     fn supports_multi_step_decode(&self) -> bool {
         self.cpu.supports_multi_step_decode()

@@ -75,10 +75,13 @@ use std::{
 };
 
 mod swap;
+mod trial;
 
 const PUBLISHER: &str = "kernel-bundle-fixture";
 /// Starts the names [`PreparesOnly`] gives its kernels.
 const PREPARED_PREFIX: &str = "test.prepared/";
+/// The free memory [`PreparesOnly`] reports: the Reference CPU reports none.
+const STAND_IN_MEMORY: u64 = 1 << 30;
 const NEW_TOKENS: usize = 32;
 const MEASURED_RUNS: usize = 5;
 
@@ -833,6 +836,9 @@ impl Provider for PreparesOnly {
     }
     fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
         Some(self)
+    }
+    fn free_memory_bytes(&self, _: &DeviceId) -> Option<u64> {
+        Some(STAND_IN_MEMORY)
     }
 }
 

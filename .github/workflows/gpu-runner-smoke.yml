@@ -250,9 +250,9 @@ jobs:
           fi
           dir="$RUNNER_TEMP/qualification-reports/external-kernel"
           mkdir -p "$dir"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml -- external_kernel_serves_a_real_checkpoint a_real_kernel_is_swapped_while_requests_run --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
-          grep -h '^\[qualification\]\|^\[cuda\]\|^\[device\]\|^\[swap\]' "$dir/run.log" || true
-          grep -q 'test result: ok\. 2 passed' "$dir/run.log" || {
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml -- external_kernel_serves_a_real_checkpoint a_real_kernel_is_swapped_while_requests_run a_loaded_model_measures_real_kernels --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
+          grep -h '^\[qualification\]\|^\[cuda\]\|^\[device\]\|^\[swap\]\|^\[trial\]' "$dir/run.log" || true
+          grep -q 'test result: ok\. 3 passed' "$dir/run.log" || {
             echo "::error::the external kernel Device tests did not run"
             exit 1
           }
