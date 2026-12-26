@@ -1651,6 +1651,13 @@ pub struct ComponentResourceLimits {
     pub require_memory_limit: bool,
 }
 
+// Not a production bound. Production sets its own limits: the first-native
+// runtime calls `ComponentManager::set_resource_limits` with
+// `inference_component_runtime_limits()` (64 MiB memory, 5 s deadline, one
+// concurrent invocation, one instance, 20,000,000 fuel) on both managers it
+// builds, magnetar-runtime/src/first_native_runtime/component_graphs.rs:41 and
+// :374. This default is what `ComponentManager::new()` starts with, and it is
+// what the tests use; `require_memory_limit` stays false here.
 impl Default for ComponentResourceLimits {
     fn default() -> Self {
         Self {

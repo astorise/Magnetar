@@ -305,12 +305,24 @@ impl KernelDeliveryState {
     }
 }
 
-/// Why the Provider still holds `id`, if it does.
+/// Why the Provider still holds `id`, or why it cannot be asked: a missing
+/// Provider or a Provider without the preparation API is a refusal, so the
+/// kernel is not counted as released and the next drain asks again.
 fn release_handle(
     provider: Option<&Arc<dyn Provider>>,
     id: &PreparedKernelId,
 ) -> Option<KernelPreparationError> {
-    provider?.kernel_preparation_api()?.release(id).err()
+    let Some(provider) = provider else {
+        return Some(KernelPreparationError::ProviderFailure(format!(
+            "no Provider to release {id}"
+        )));
+    };
+    let Some(api) = provider.kernel_preparation_api() else {
+        return Some(KernelPreparationError::ProviderFailure(format!(
+            "the Provider cannot release {id}"
+        )));
+    };
+    api.release(id).err()
 }
 
 /// The Provider's preparation, released unless the Runtime keeps it.
