@@ -4,11 +4,19 @@ use super::*;
 use crate::memory::{
     MemoryAllocationId, MemoryAllocationOwner, MemoryError, MemoryPlacement, MemoryPressureLevel,
 };
+use crate::production_model_ingestion::ProductionArtifactPayloadSource;
 use crate::weight_residency::{
-    ClassQuotas, ConsumerAffinity, EvictOutcome, PlacementOutlook, ResidencyError, ResidencyTier,
-    ShardLease, WeightResidencyOptions, WeightResidencyPlan, WeightResidencyPlanner, WeightShardId,
+    ClassQuotas, ConsumerAffinity, EvictOutcome, PlacementOutlook, RangeAuthorization,
+    ResidencyError, ResidencyTier, ShardLease, WeightResidencyOptions, WeightResidencyPlan,
+    WeightResidencyPlanner, WeightShardId,
+};
+use crate::weight_streaming::{ArtifactManifest, StreamBudget};
+use crate::weight_streaming_async::{
+    AsyncLayerRange, AsyncStreamError, AsyncStreamRun, AsyncStreamSchedule, derive_stream_support,
+    plan_async_stream,
 };
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Opt-in weight residency for one Runtime. Without one, the Runtime keeps
 /// no residency state and changes nothing.
@@ -148,6 +156,80 @@ impl Runtime {
         self.weight_residency
             .as_ref()
             .map(|binding| &binding.planner)
+    }
+
+    /// Plans an asynchronous bounded weight stream against the named Provider
+    /// (`operate-budgeted-weight-residency` D04 task 4.1).
+    ///
+    /// Support is derived from the Provider's own [`ProviderMetadata`] data
+    /// movement declaration -- an `Upload` movement supporting f32, contiguous
+    /// layouts, raw-byte host encoding and host staging -- never from a
+    /// caller-supplied flag, and any gap is refused by name before any read.
+    /// Each layer carries the exact payload identity and declared
+    /// offset/length a real [`ProductionArtifactPayloadSource`] looks up; the
+    /// ranges themselves are validated against the authorized manifest and
+    /// [`RangeAuthorization`] exactly like the simulated planner in
+    /// [`crate::weight_streaming`].
+    pub fn plan_provider_weight_stream(
+        &self,
+        provider: &str,
+        manifest: &ArtifactManifest,
+        authorization: &RangeAuthorization,
+        budget: StreamBudget,
+        layers: &[AsyncLayerRange],
+    ) -> Result<AsyncStreamSchedule, AsyncStreamError> {
+        let metadata = self
+            .providers
+            .provider(provider)
+            .map(Provider::metadata)
+            .ok_or_else(|| AsyncStreamError::UnknownProvider {
+                provider: provider.to_string(),
+            })?;
+        let support = derive_stream_support(&metadata)?;
+        plan_async_stream(&support, manifest, authorization, budget, layers)
+    }
+
+    /// Begins executing a planned stream on this Runtime: real MemoryManager
+    /// host-staging (`TransferStaging`) and device (`ModelArtifact`) allocations,
+    /// real worker-thread prefetch overlap, and explicit host-to-device movement
+    /// through the Provider's own [`ProviderExecutionApi`] storage
+    /// (write / read-back / release).
+    ///
+    /// `source` must be the validated payload source for the schedule's
+    /// manifest; the digest checks on read and on Provider readback are what
+    /// actually bind the consumed bytes to that manifest. Support is re-derived
+    /// from the live Provider metadata before any read, so a schedule cannot
+    /// outlive the support it was planned against, and the execution API must
+    /// explicitly declare
+    /// [`ProviderExecutionApi::supports_host_tensor_weight_streaming`]: a
+    /// Provider that has not opted in is refused here, before any read, because
+    /// its default write is a no-op that reports success. The returned run
+    /// borrows this Runtime's MemoryManager until it finishes, is cancelled or
+    /// is dropped (dropping a running run aborts it safely).
+    pub fn begin_provider_weight_stream(
+        &mut self,
+        schedule: AsyncStreamSchedule,
+        source: Arc<dyn ProductionArtifactPayloadSource>,
+    ) -> Result<AsyncStreamRun<'_>, AsyncStreamError> {
+        let provider_name = schedule.provider().to_string();
+        let provider = self.providers.provider(&provider_name).ok_or_else(|| {
+            AsyncStreamError::UnknownProvider {
+                provider: provider_name.clone(),
+            }
+        })?;
+        derive_stream_support(&provider.metadata())?;
+        let execution =
+            provider
+                .execution_api()
+                .ok_or_else(|| AsyncStreamError::NoExecutionApi {
+                    provider: provider_name.clone(),
+                })?;
+        if !execution.supports_host_tensor_weight_streaming() {
+            return Err(AsyncStreamError::ExecutionUnsupported {
+                provider: provider_name.clone(),
+            });
+        }
+        AsyncStreamRun::new(&mut self.memory, execution, schedule, source)
     }
 
     /// Registers a weight shard. Its size is the descriptor's byte size, so the
