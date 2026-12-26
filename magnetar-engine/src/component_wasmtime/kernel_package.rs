@@ -42,6 +42,12 @@ pub enum KernelPackageReadError {
 }
 
 /// A trusted `kernel-package` Component.
+///
+/// One Component instance serves every call: its store and linear memory are
+/// reused across calls, so memory a call writes persists to the next call.
+/// Each call is granted its own fuel and deadline, but nothing else is reset.
+/// A call that fails discards the instance, and the next call instantiates
+/// the Component afresh, so no memory survives a failed call.
 pub struct KernelPackage {
     engine: Engine,
     component: WasmtimeComponent,
