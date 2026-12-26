@@ -12,7 +12,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Add a logical WeightResidencyPlan over existing pools and replicas. Use measured cost and a conservative policy when predictions fail. Model buffers as EMPTY/INFLIGHT/READY/LEASED/RECLAIM and commit a generation only after I/O, integrity and Device fences. Quotas include captures and prefetch as well as weights/KV/workspace.
 
-Status: **Experimental, opt-in implementation on the Reference CPU f32 profile; production status and promotion require the qualification gates below.** The residency planner and the bounded asynchronous Provider-backed streaming path have Runtime code and tests in this change. This is a correctness and accounting increment, not a performance, CUDA or production-qualification claim. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Experimental, opt-in implementation on the Reference CPU f32 profile; production status and promotion require the qualification gates below.** The bounded asynchronous Provider-backed streaming path has Runtime code and tests in this change; the residency planner was already on `main` (see tasks.md 1.1(b)). This is a correctness and accounting increment, not a performance, CUDA or production-qualification claim. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 

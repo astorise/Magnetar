@@ -428,9 +428,11 @@ the dequantized weights, and int8 activations are an explicit option.
 
 ## K. Bounded weight streaming (2026-12-25)
 
-**K1 Reference CPU is the first explicit asynchronous streaming profile (2026-12-25).** The
-owner authorized either the Reference CPU provider or a CUDA CI run for this increment;
-Reference CPU was selected. The opt-in path uses exact authorized payload identities and
+**K1 Reference CPU is the first explicit asynchronous streaming profile (2026-12-25).** Taken
+by the tech lead under the owner's delegation, 2026-12-25. **Not ratified by the owner**; it is
+reversible like the others and stays open until the owner ratifies or changes it. Nothing in the
+PR shows an owner authorization for this increment: the choice was between the Reference CPU
+provider and a CUDA CI run, and Reference CPU was selected under the delegation. The opt-in path uses exact authorized payload identities and
 ranges, bounded MemoryManager admissions, asynchronous prefetch and explicit Provider
 write/read-back/release movement. It is a correctness and accounting baseline only: no CUDA,
 performance or production-qualification claim follows. CUDA remains skipped until its own
