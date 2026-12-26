@@ -1,7 +1,8 @@
-// Scale-less RMSNorm, one block per row. The partial sums are in dynamic
-// shared memory, one float per thread; the block size is a power of two.
-extern "C" __global__ void rmsnorm_f32(const float* input, float* out, int width,
-                                       float epsilon) {
+// RMSNorm scaled by its weight, one block per row, the partial sums in dynamic
+// shared memory of one float a thread. The block of 256, the order of the sums
+// and the expression are the built-in `rmsnorm_kernel`'s, for the same bits.
+extern "C" __global__ void rmsnorm_f32(const float* input, const float* weight, float* out,
+                                       int width, float epsilon) {
     extern __shared__ float sums[];
     const float* row = input + (long)blockIdx.x * width;
     float sum = 0.0f;
@@ -12,8 +13,8 @@ extern "C" __global__ void rmsnorm_f32(const float* input, float* out, int width
         if (threadIdx.x < half) sums[threadIdx.x] += sums[threadIdx.x + half];
         __syncthreads();
     }
-    float scale = rsqrtf(sums[0] / width + epsilon);
+    float scale = 1.0f / sqrtf(sums[0] / (float)width + epsilon);
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        out[(long)blockIdx.x * width + i] = row[i] * scale;
+        out[(long)blockIdx.x * width + i] = row[i] * scale * weight[i];
     }
 }

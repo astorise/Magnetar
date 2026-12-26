@@ -7,23 +7,12 @@
 //!    a_real_kernel_is_swapped_while_requests_run -- --include-ignored --test-threads=1 --nocapture`
 
 use super::*;
-use crate::test_support::{
-    INTERMEDIATE_SIZE, VOCAB_SIZE, register_real_qwen_component, write_tiny_production_bundle,
-};
-use magnetar_integration_resident_provider::prepared_kernels::RunsPreparedKernels;
-use magnetar_loader_huggingface::{HuggingFaceIngestor, HuggingFaceTokenizer};
+use crate::test_support::INTERMEDIATE_SIZE;
 use magnetar_runtime::kernel_registry::RevocationInFlightPolicy;
-use magnetar_runtime::model::ModelTrustStore;
-use magnetar_runtime::production_model_ingestion::{
-    ProductionModelArtifactIngestor, ProductionModelSource,
-};
-use magnetar_runtime::tokenizer::Tokenizer;
 use magnetar_runtime::{
-    DeliveredKernel, FirstNativeStepSession, InferenceApiError, KernelSwapReport, KernelSwapState,
-    ModelArtifactSource,
+    DeliveredKernel, FirstNativeStepSession, KernelSwapReport, KernelSwapState,
 };
 
-const PREPARED_PREFIX: &str = "test.prepared/";
 const CYCLES: usize = 100;
 const NEW_IDENTITIES: usize = 20;
 // A KV store leaked by each cycle of the real model (24 KiB a row, at least 16
@@ -236,7 +225,8 @@ impl Bench<'_> {
         pinned: &Candidate,
         policy: Option<RevocationInFlightPolicy>,
     ) -> ProductionLoadedModel {
-        let mut config = configuration(&self.provider, Fixture::SiluMul, &pinned.bundle, None);
+        let kernels = [(Fixture::SiluMul, &pinned.bundle)];
+        let mut config = configuration(&self.provider, &kernels, None);
         match policy {
             Some(policy) => config.kernel_revocation_in_flight = policy,
             // Every pin then comes from a swap.
@@ -517,17 +507,6 @@ fn revoke_in_flight(
     model.unload().expect("unloads");
 }
 
-/// Builds a model under `config`, which only this load sees.
-fn load_configured(
-    config: RuntimeConfig,
-    load: impl FnOnce() -> Result<ProductionLoadedModel, InferenceApiError>,
-) -> ProductionLoadedModel {
-    set_production_runtime_config(Some(config));
-    let model = load();
-    set_production_runtime_config(None);
-    model.expect("the model loads")
-}
-
 #[test]
 #[ignore = "needs a CUDA Device, NVRTC and the real checkpoint"]
 fn a_real_kernel_is_swapped_while_requests_run() {
@@ -605,46 +584,8 @@ fn a_real_kernel_is_swapped_while_requests_run() {
 
 #[test]
 fn a_kernel_is_swapped_while_requests_run_without_a_device() {
-    register_real_qwen_component();
-    let directory = tempfile::tempdir().expect("a temporary directory");
-    write_tiny_production_bundle(directory.path());
-    let ingested = HuggingFaceIngestor::new()
-        .ingest(&ProductionModelSource::authorized_local_bundle(
-            ModelArtifactSource::LocalPath(directory.path().to_path_buf()),
-            directory.path().to_path_buf(),
-        ))
-        .expect("the tiny bundle ingests");
-    let tokenizer = HuggingFaceTokenizer::from_bytes(
-        &std::fs::read(directory.path().join("tokenizer.json")).expect("the tokenizer file"),
-        None,
-        "kernel-swap-test",
-        Some(VOCAB_SIZE),
-    )
-    .expect("the tokenizer loads");
-    let metadata = tokenizer.metadata().clone();
-    let trust_store =
-        ModelTrustStore::default().trust_digest(ingested.manifest.id.digest.value.clone());
-    let fixture =
-        production_model_fixture(ingested.manifest.clone(), metadata, Arc::new(tokenizer))
-            .expect("the fixture");
+    let load = tiny_model();
     let reference = ReferenceCpuProvider::new();
-    let preparer = PreparesOnly {
-        inner: ReferenceCpuProvider::new(),
-        ids: Mutex::new(PreparedKernelIdAllocator::default()),
-        prepared: Mutex::default(),
-    };
-    let provider = Arc::new(RunsPreparedKernels::new(preparer, PREPARED_PREFIX));
-    let load = |config| {
-        load_configured(config, || {
-            ProductionLoadedModel::load_with_component(
-                fixture.clone(),
-                ingested.payload_source.as_ref(),
-                trust_store.clone(),
-                Arc::new(WithoutGatedMatmul(provider.clone())),
-                None,
-            )
-        })
-    };
     let ids = |ids: &[u32]| PromptInput::TokenIds(ids.to_vec());
     swap_under_load(&Bench {
         provider: reference.metadata().name,

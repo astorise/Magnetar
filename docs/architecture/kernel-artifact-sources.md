@@ -201,19 +201,21 @@ These are contract checks. The Runtime's tests use a scripted Provider. The
 CUDA Provider prepares CUBINs; no other Provider prepares anything.
 
 `tools/kernel-bundle-fixture` compiles checked-in `silu-mul` and `rmsnorm`
-sources with NVRTC and signs them with the caller's key. The Device test
+sources with NVRTC and signs them with the caller's key; its `rmsnorm` binds the
+weight, as most models do. The Device test
 `external_kernel_serves_a_real_checkpoint` of
 `integration-tests/production-loading` qualifies them against the Reference CPU
-and serves `silu-mul` pinned on Qwen2.5-0.5B (the `external-kernel` group of the
-GPU smoke test). The fixture also writes a `kernel-package` Component at run time
-(`component::kernel_package`): the test gets `silu-mul` from one that embeds it,
-and only resolves `rmsnorm`, which the same Component names. On an RTX 3060 (run
-51790115513, CUDA Provider at `d4d393d8`) both kernels stayed within 1e-6 of the
-Reference CPU, and `silu-mul` gave the built-in kernel's tokens at the same
-speed: 4.28 ms a token against 4.24. The other figures are in the tasks of
+and serves them pinned on Qwen2.5-0.5B, `silu-mul` alone and then both (the
+`external-kernel` group of the GPU smoke test). The fixture also writes a
+`kernel-package` Component at run time (`component::kernel_package`): the test
+gets `silu-mul` from one that embeds it, and `rmsnorm` from a configured
+directory, by the digest the same Component names. On an RTX 3060 (run
+51790115513, CUDA Provider at `d4d393d8`) `silu-mul` stayed within 1e-6 of the
+Reference CPU and gave the built-in kernel's tokens at the same speed: 4.28 ms a
+token against 4.24. The other figures are in the tasks of
 `prepare-prebuilt-cuda-kernels`.
-`rmsnorm` is not served there: the model binds its weight, and the CUDA
-Provider prepares only the form without one.
+That run did not serve `rmsnorm`: the CUDA Provider then prepared only the form
+without a weight. No run has served it yet.
 
 ## Runtime delivery
 

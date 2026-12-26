@@ -5,7 +5,12 @@
 pub mod bench;
 pub mod component;
 
-use std::{collections::BTreeMap, error::Error, ffi::CString, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    ffi::CString,
+    fmt,
+};
 
 use ed25519_dalek::{Signer, SigningKey};
 use magnetar_core::artifact_signature::{SignatureRecord, key_id_for};
@@ -23,7 +28,7 @@ use magnetar_kernel::kernel_artifact_source::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fixture {
     SiluMul,
-    /// Without its optional weight.
+    /// With its optional weight, as most models use it.
     RmsNorm,
 }
 
@@ -60,14 +65,22 @@ impl Fixture {
             Self::RmsNorm => serde_json::json!({
                 "entry": "rmsnorm_f32",
                 "parameters": [
-                    {"input": 0}, {"output": 0},
+                    {"input": 0}, {"input": 1}, {"output": 0},
                     {"dimension": {"input": 0, "axis": 1}},
                     {"attribute": {"name": "epsilon", "type": "f32"}},
                 ],
-                "block": [64, 1, 1],
+                "block": [256, 1, 1],
                 "grid": {"ceil_div": {"dimension": {"input": 0, "axis": 0}}, "by": 1},
-                "dynamic_shared_bytes": 256,
+                "dynamic_shared_bytes": 1024,
             }),
+        }
+    }
+
+    /// The optional inputs this kernel reads.
+    fn bound_inputs(self) -> BTreeSet<u64> {
+        match self {
+            Self::SiluMul => [].into(),
+            Self::RmsNorm => [1].into(),
         }
     }
 }
@@ -222,6 +235,7 @@ impl KernelBundle {
             [("rows".to_owned(), rows), ("width".to_owned(), width)].into();
         artifact.specialization.dtype = Some("f32".into());
         artifact.specialization.layout = Some("contiguous".into());
+        artifact.specialization.bound_inputs = fixture.bound_inputs();
         artifact.target.architecture = Some(architecture.to_owned());
         let manifest = KernelManifestV1 {
             annotations,
