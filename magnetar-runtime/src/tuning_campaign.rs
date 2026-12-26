@@ -234,7 +234,8 @@ impl CampaignPhase {
         }
     }
 
-    pub(crate) fn is_running(&self) -> bool {
+    /// Whether the campaign still has something to measure.
+    pub fn is_running(&self) -> bool {
         matches!(self, Self::Evaluating { .. } | Self::Canary { .. })
     }
 }
