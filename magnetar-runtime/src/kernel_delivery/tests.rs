@@ -1159,3 +1159,23 @@ fn a_delivered_archive_is_never_written_to_disk() {
         }
     }
 }
+
+#[test]
+fn a_served_manifest_with_another_digest_than_the_declared_one_is_refused() {
+    // The source serves another bundle whole, and that bundle is signed,
+    // evidenced and trusted: only the declared digest is wrong, so the refusal
+    // is the digest check's and nothing else.
+    let served = delivery("served");
+    let mut declared = delivery("declared");
+    declared.source.bytes = served.source.bytes.clone();
+    declared.descriptor.declared_size = served.source.bytes.len() as u64;
+    declared.signature = served.signature.clone();
+    declared.evidence = served.evidence.clone();
+    declared.identity = served.identity.clone();
+    let error = refused_before_the_provider(config(), &declared, KernelDeliveryStep::Ingestion);
+    assert_eq!(
+        error.cause,
+        KernelDeliveryCause::Refused("the manifest is not the one the source described".into()),
+        "{error}"
+    );
+}

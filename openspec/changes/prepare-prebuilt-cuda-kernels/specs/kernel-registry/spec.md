@@ -35,7 +35,7 @@ The Runtime SHALL accept an explicit pin of an operator to an eligible prepared 
 
 ### Requirement: Pinned Manifest Digest Trust
 
-The Runtime SHALL treat a bundle whose manifest digest the operator pins (`pinned_manifest_digests`) as trusted without a publisher. This is by design: a pinned digest names no publisher and grants no execution permission. A bundle trusted only by such a pin SHALL be refused at the permission step, even when it also carries a signature.
+The Runtime SHALL treat a bundle whose manifest digest the operator pins (`pinned_manifest_digests`) as trusted without a publisher. This is by design: a pinned digest names no publisher and grants no execution permission. A bundle trusted only by such a pin SHALL be refused at the permission step, even when it also carries a signature. Trust does not select: a prepared candidate that passes trust and permission stays out of selection until the configuration pins it, as the Candidates requirement above states.
 
 #### Scenario: A pinned digest permits nothing
 
