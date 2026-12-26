@@ -56,8 +56,13 @@ signature by a trusted, unrevoked publisher key, and when the deployment permits
 that publisher and format on that Provider. A pinned digest alone is not enough.
 The Component or file that delivers a kernel grants neither. The Runtime does
 not watch the trust store: after a revocation, the deployment calls
-`Runtime::revoke_delivered_kernels`, which stops and releases the kernels it
-covers. See
+`Runtime::revoke_delivered_kernels`, which stops the kernels it covers and asks
+the Provider to release them. A kernel that a capture or a live launch still
+holds is reported as in use: it is not released while that holds, and the
+release is retried once nothing holds it. A revoked kernel that nothing holds is
+released at once. See
+[D5 of the kernel bundle design](openspec/changes/serve-kernel-bundles-and-swap-generations/design.md)
+and
 [Kernel Artifact Sources](docs/architecture/kernel-artifact-sources.md).
 
 ## Known gaps
