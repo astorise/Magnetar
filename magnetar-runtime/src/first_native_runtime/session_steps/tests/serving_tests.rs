@@ -1042,6 +1042,7 @@ fn a_revocation_cancels_or_fails_a_served_step() {
     use crate::kernel_registry::RevocationInFlightPolicy;
 
     for policy in [
+        RevocationInFlightPolicy::AllowToComplete,
         RevocationInFlightPolicy::CancelIfSafe,
         RevocationInFlightPolicy::FailClosed,
         RevocationInFlightPolicy::ProviderSpecific,
@@ -1077,7 +1078,9 @@ fn a_revocation_cancels_or_fails_a_served_step() {
             qos: None,
         };
         let clock = SystemServingClock::new();
-        let mut executor = StepServingExecutor::new(&mut model, 4, [(spec, None)], &clock);
+        // The span length covers the whole prompt: the second chunk is longer than 4 rows.
+        let span = prompt.len() as u64;
+        let mut executor = StepServingExecutor::new(&mut model, span, [(spec, None)], &clock);
         // Revoked between two chunks of the prefill.
         assert_eq!(executor.prefill(&chunk(0, 4)), None);
         executor
@@ -1087,17 +1090,35 @@ fn a_revocation_cancels_or_fails_a_served_step() {
             .revoke_kernel(&n.kernel, "test");
         let outcome = executor.prefill(&chunk(4, prompt.len() - 4));
         match policy {
+            // The prefill completes without the revoked kernel: the session stays open.
+            RevocationInFlightPolicy::AllowToComplete => assert!(
+                !matches!(
+                    &outcome,
+                    Some(StepOutcome::Failed(_)) | Some(StepOutcome::Cancel(_))
+                ),
+                "{outcome:?}"
+            ),
             RevocationInFlightPolicy::CancelIfSafe => {
                 assert_eq!(outcome, Some(StepOutcome::Cancel(CancelReason::Requested)));
             }
-            _ => assert!(
-                matches!(&outcome, Some(StepOutcome::Failed(reason))
-                    if reason.starts_with("kernel revoked: ")),
-                "{outcome:?}"
-            ),
+            RevocationInFlightPolicy::FailClosed | RevocationInFlightPolicy::ProviderSpecific => {
+                assert!(
+                    matches!(&outcome, Some(StepOutcome::Failed(reason))
+                        if reason.starts_with("kernel revoked: ")),
+                    "{policy:?}: {outcome:?}"
+                );
+            }
+        }
+        let after = executor.decode(id);
+        if policy == RevocationInFlightPolicy::AllowToComplete {
+            assert!(
+                !matches!(&after, StepOutcome::Failed(reason)
+                    if reason.contains("no open step session")),
+                "{after:?}"
+            );
+            continue;
         }
         // The session is gone, not left until the executor closes.
-        let after = executor.decode(id);
         assert!(
             matches!(&after, StepOutcome::Failed(reason)
                 if reason.contains("no open step session")),
