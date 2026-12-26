@@ -1045,7 +1045,7 @@ fn the_graph_passes_publish_the_fixture_graphs_unchanged() {
         (enabled.prefill_node_count, enabled.decode_node_count),
         (graphs.prefill_node_count, graphs.decode_node_count)
     );
-    assert_eq!(cache.rejected_rewrites(), 0);
+    assert_eq!(cache.rewrite_stats().refused, 0);
     // The other pinned Components whose checked-in Wasm fixtures build graphs
     // from this Qwen-shaped configuration (Gemma and OLMo need their own
     // architecture configuration, so they are not covered here): their graphs
@@ -1111,7 +1111,7 @@ fn the_graph_passes_publish_the_fixture_graphs_unchanged() {
                 (built.prefill_node_count, built.decode_node_count),
                 "the passes removed nodes of {digest:?}"
             );
-            assert_eq!(cache.rejected_rewrites(), 0);
+            assert_eq!(cache.rewrite_stats().refused, 0);
         }
     }
 }
@@ -1158,7 +1158,7 @@ fn greedy_tokens_are_the_same_with_the_graph_passes_on_and_off() {
         .generated_token_ids;
     assert!(!off_tokens.is_empty());
     assert_eq!(on_tokens, off_tokens);
-    assert_eq!(on.graph_cache.rejected_rewrites(), 0);
+    assert_eq!(on.graph_cache.rewrite_stats().refused, 0);
 }
 
 /// `graph` with a branch nothing reads: two `silu`s over the LM head's
@@ -1219,7 +1219,7 @@ fn the_graph_passes_remove_an_unread_branch_from_cached_graphs() {
     let original = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&graphs), 2);
     cache.set_graph_passes(true);
     let pruned = cache.prepare(&runtime, FirstNativeComponentGraphs::clone(&branched), 2);
-    assert_eq!(cache.rejected_rewrites(), 0);
+    assert_eq!(cache.rewrite_stats().refused, 0);
     // With the passes on, the cached graphs are the original graphs, so they
     // carry the original fingerprint. The branched content is fingerprinted
     // directly: with `MAGNETAR_GRAPH_PASSES=1` every prepare prunes, so no
@@ -1290,7 +1290,7 @@ fn the_graph_passes_keep_a_kv_append_nobody_reads() {
     let branched = with_unread_kv_append(&graph);
     let cache = ComponentGraphCache::default();
     let (published, removed) = cache.run_graph_passes(&branched);
-    assert_eq!(cache.rejected_rewrites(), 0);
+    assert_eq!(cache.rewrite_stats().refused, 0);
     assert_eq!(removed, 0);
     assert!(published == branched);
     assert!(
@@ -1323,7 +1323,7 @@ fn a_graph_whose_outputs_cannot_be_named_keeps_every_unread_edge() {
     let cache = ComponentGraphCache::default();
     let (published, removed) = cache.run_graph_passes(&graph);
     assert!(published == graph && removed == 0);
-    assert_eq!(cache.rejected_rewrites(), 0);
+    assert_eq!(cache.rewrite_stats().refused, 0);
 }
 
 /// C03 (3.1): an extend graph keeps every row of its logits.
@@ -1351,7 +1351,7 @@ fn the_graph_passes_remove_an_unread_branch_from_an_extend_graph() {
             .dimensions[0],
         3
     );
-    assert_eq!(cache.rejected_rewrites(), 0);
+    assert_eq!(cache.rewrite_stats().refused, 0);
 }
 
 /// C03 (3.1): generation from pruned cached graphs, KV writes included,
@@ -1412,7 +1412,7 @@ fn generation_from_pruned_graphs_gives_the_same_tokens() {
     assert!(!expected.is_empty());
     assert_eq!(tokens, expected);
     assert!(cached.preparations() > 0, "the pruned graphs were run");
-    assert_eq!(pruned.graph_cache.rejected_rewrites(), 0);
+    assert_eq!(pruned.graph_cache.rewrite_stats().refused, 0);
 }
 
 /// C02 (2.2): a cached binding to a revoked Kernel is not reused. The
