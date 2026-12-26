@@ -162,6 +162,8 @@ Run 51541869853, green, one RTX 3060, the CUDA Provider of astorise/Magnetar-pro
 
 ## Evidence: bf16 K beside q4_0 V, and Qwen2.5 on its own tokens
 
+Commits of the runs below, as GitHub records them: runs 51600952404 and 51656629202 ran the Magnetar branch `claude/measure-q4-0-decode` at `24a873a5`; run 51674657269 ran `claude/record-q4-0-kv` at `ed9ba8ce` (a merge of `main`, itself an ancestor of today's `main`). None was made on the head of `main` as it is today; a re-run on it is still open (issue #580, box 1).
+
 Three runs on one RTX 3060. The first two use a CUDA Provider that reads a `q4_0` V in place beside a `bf16` K (`013e4d27`; its KV Kernels compile to the same code as those of `19ecf2cd`, the merge of astorise/Magnetar-provider-CUDA#124), the third `19ecf2cd` itself:
 
 - Run 51600952404, green, Qwen2.5 0.5B `Q8_0`. The loader of that run splits text as the checkpoint asks (astorise/Magnetar-loader-GGUF#40). It is commit `dbeca0c1`, and the pinned `7009a5f0` is that pull request's merge: both have the same tree, `bb272cc8ec9c7bc8ad313ffd116814a75c939cb6`. These numbers replace the earlier ones of this checkpoint, whose texts were cut wrong.
