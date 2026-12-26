@@ -2917,7 +2917,11 @@ impl InferenceApiObserver {
 
 /// Structured Runtime Inference API error, unifying the underlying
 /// contract-level error types behind a stable, caller-facing category.
+///
+/// The set of errors grows (for example `KernelRevoked`), so a caller outside
+/// this crate matches it with a catch-all arm.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InferenceApiError {
     InferenceApiUnavailable {
         reason: String,

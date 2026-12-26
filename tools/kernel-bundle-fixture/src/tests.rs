@@ -58,6 +58,32 @@ fn a_signed_bundle_passes_the_checks_a_delivery_runs() {
     }
 }
 
+/// What the NVRTC test does when NVRTC is absent: skip quietly, or fail
+/// because `MAGNETAR_REQUIRE_CUDA=1` asked for CUDA, as the hardware tests do.
+#[derive(Debug, PartialEq, Eq)]
+enum WithoutNvrtc {
+    Skip,
+    Fail,
+}
+
+/// Decides [`WithoutNvrtc`] from the raw value of `MAGNETAR_REQUIRE_CUDA`;
+/// only the exact value `1` makes the absence of NVRTC a failure.
+fn without_nvrtc(require_cuda: Option<&str>) -> WithoutNvrtc {
+    if require_cuda == Some("1") {
+        WithoutNvrtc::Fail
+    } else {
+        WithoutNvrtc::Skip
+    }
+}
+
+#[test]
+fn absent_nvrtc_skips_unless_cuda_is_required() {
+    assert_eq!(without_nvrtc(None), WithoutNvrtc::Skip);
+    assert_eq!(without_nvrtc(Some("0")), WithoutNvrtc::Skip);
+    assert_eq!(without_nvrtc(Some("")), WithoutNvrtc::Skip);
+    assert_eq!(without_nvrtc(Some("1")), WithoutNvrtc::Fail);
+}
+
 #[test]
 fn a_revision_is_the_same_kernel_under_another_identity() {
     let key = ephemeral_key();
@@ -86,6 +112,10 @@ fn nvrtc_compiles_each_fixture_into_a_bundle() {
         let image = match compile_cubin(fixture.source(), "sm_86") {
             Ok(image) => image,
             Err(CompileError::NvrtcNotInstalled) => {
+                let require_cuda = std::env::var("MAGNETAR_REQUIRE_CUDA").ok();
+                if without_nvrtc(require_cuda.as_deref()) == WithoutNvrtc::Fail {
+                    panic!("MAGNETAR_REQUIRE_CUDA=1 but NVRTC is not installed");
+                }
                 eprintln!("skipped: {}", CompileError::NvrtcNotInstalled);
                 return;
             }
