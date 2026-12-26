@@ -102,6 +102,7 @@ Each delivered bundle gets its own `KernelId`, at generation 1, so a generation 
   - `AllowToComplete` (default): it completes, never on the revoked kernel;
   - `CancelIfSafe`: it is cancelled at the next step boundary;
   - `FailClosed` and `ProviderSpecific`: it fails there with a structured error, as no Provider has a policy of its own.
+- The check also runs between a step and its commit: a revocation that lands after a step ran refuses its token under the policy, so the token is not committed.
 - A refused session is closed by the model, so the kernel is released without waiting for the host.
 - Revocation survives re-import (`Revocation Survives Re-Import`).
 
