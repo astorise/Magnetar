@@ -7,7 +7,9 @@ use super::tests::{
     ProductionIntegrationPayloadSource, ReplayingExecutor, production_shaped_canonical_fixture,
 };
 use super::*;
-use crate::kernel_delivery::tests::{Delivery, ScriptedProvider, config, delivery_for};
+use crate::kernel_delivery::tests::{
+    Delivery, ScriptedProvider, config, delivery_for, pin_refusal,
+};
 use crate::kernel_delivery::{DeliveredKernel, KernelPinRefusalReason};
 use crate::kernel_preparation::KernelPreparationError;
 use crate::{KernelSwapState, KernelSwapStatus};
@@ -75,7 +77,7 @@ impl Model {
 
     pub(super) fn pin(&mut self, kernel: &DeliveredKernel) {
         self.model
-            .swap_kernel_pin(&kernel.operator, Some(kernel.record.identity()))
+            .swap_kernel_pin(&kernel.operator, Some(kernel.record.identity()), "test")
             .expect("pins");
     }
 
@@ -211,10 +213,8 @@ fn a_replaced_kernel_is_released_after_the_request_that_holds_it() {
         assert_eq!(model.state(&n), KernelSwapState::Released, "{ending:?}");
         assert_eq!(model.released(), 1, "{ending:?}");
         assert!(!model.launched_by_captures(&n), "{ending:?}");
-        let refusal = model
-            .model
-            .swap_kernel_pin(&n.operator, Some(n.record.identity()))
-            .expect_err("released");
+        let identity = Some(n.record.identity());
+        let refusal = pin_refusal(model.model.swap_kernel_pin(&n.operator, identity, "test"));
         assert_eq!(refusal.reason, KernelPinRefusalReason::Released);
     }
 }
@@ -258,10 +258,12 @@ fn the_replaced_kernel_is_kept_until_the_next_swap() {
     assert_eq!(model.state(&next), KernelSwapState::Released);
     assert_eq!(model.state(&n), KernelSwapState::KeptForRollback);
     assert_eq!(model.released(), 1);
-    let refusal = model
-        .model
-        .swap_kernel_pin(&next.operator, Some(next.record.identity()))
-        .expect_err("released");
+    let identity = Some(next.record.identity());
+    let refusal = pin_refusal(
+        model
+            .model
+            .swap_kernel_pin(&next.operator, identity, "test"),
+    );
     assert_eq!(refusal.reason, KernelPinRefusalReason::Released);
 
     let second = model.bundle("n+1");
@@ -511,7 +513,7 @@ fn recordings_of_the_built_in_kernels_go_with_their_last_request() {
     // And back: the external kernel's recordings go in turn.
     model
         .model
-        .swap_kernel_pin(&n.operator, None)
+        .swap_kernel_pin(&n.operator, None, "test")
         .expect("unpins");
     assert_eq!(model.recordings(), (0, 0));
     assert_eq!(model.generate(), expected);

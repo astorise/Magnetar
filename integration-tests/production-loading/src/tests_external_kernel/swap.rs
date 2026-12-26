@@ -155,7 +155,7 @@ fn state(report: &KernelSwapReport, kernel: &DeliveredKernel) -> KernelSwapState
 
 fn pin(model: &mut ProductionLoadedModel, kernel: &DeliveredKernel) {
     model
-        .swap_kernel_pin(&kernel.operator, Some(kernel.record.identity()))
+        .swap_kernel_pin(&kernel.operator, Some(kernel.record.identity()), "test")
         .expect("pins");
 }
 
@@ -305,7 +305,7 @@ fn swap_under_load(bench: &Bench<'_>) {
     // 3. Back to the previous kernel within the window.
     let first = bench.deliver(&mut model, &n);
     let previous = model
-        .swap_kernel_pin(&operator, Some(first.record.identity()))
+        .swap_kernel_pin(&operator, Some(first.record.identity()), "test")
         .expect("pins")
         .expect("N+1 was pinned");
     assert_eq!(&previous, second.record.identity());
@@ -315,7 +315,7 @@ fn swap_under_load(bench: &Bench<'_>) {
     );
     served_by(&mut model, bench, &first, &whole);
     model
-        .swap_kernel_pin(&operator, Some(&previous))
+        .swap_kernel_pin(&operator, Some(&previous), "test")
         .expect("rolls back");
     let report = model.kernel_swap_report();
     assert_eq!(state(&report, &second), KernelSwapState::Pinned);

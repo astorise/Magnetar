@@ -558,7 +558,7 @@ fn a_manual_swap_stops_the_campaign() {
     host.campaign
         .model
         .model
-        .swap_kernel_pin(&n.operator, None)
+        .swap_kernel_pin(&n.operator, None, "test")
         .expect("unpins");
     let step = host.step();
     let stopped = CampaignPhase::Stopped(StopReason::ServingChanged);
@@ -648,7 +648,7 @@ fn a_new_incumbent_drops_the_trial() {
     host.campaign
         .model
         .model
-        .swap_kernel_pin(&third.operator, Some(&identity(&third)))
+        .swap_kernel_pin(&third.operator, Some(&identity(&third)), "test")
         .expect("pins");
     host.campaign
         .start_tuning(&[&next], ample(), config(1, 0, 1))

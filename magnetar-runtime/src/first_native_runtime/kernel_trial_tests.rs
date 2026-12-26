@@ -218,7 +218,7 @@ fn the_built_in_kernels_are_a_candidate_and_an_incumbent() {
     campaign
         .model
         .model
-        .swap_kernel_pin(&n.operator, None)
+        .swap_kernel_pin(&n.operator, None, "test")
         .expect("unpins");
     let (mut trial, _) = campaign.begin(Some(&n), 1);
     campaign.finish(&mut trial);
@@ -344,7 +344,7 @@ fn a_change_of_what_serves_ends_the_trial() {
     campaign
         .model
         .model
-        .swap_kernel_pin(&next.operator, None)
+        .swap_kernel_pin(&next.operator, None, "test")
         .expect("unpins");
     assert_eq!(
         campaign.step(&mut trial),

@@ -217,7 +217,7 @@ fn a_result_measured_against_the_built_in_kernels_is_promoted_over_them() {
     campaign
         .model
         .model
-        .swap_kernel_pin(&operator, None)
+        .swap_kernel_pin(&operator, None, "test")
         .expect("unpins");
     let document = with(result(&campaign), "based_on", Value::Null);
     assert!(

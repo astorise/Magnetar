@@ -287,6 +287,11 @@ delivered, unrevoked kernel for the operator, or none with `None`, in one change
 and returns the bundle that was pinned: swapping back to it is the rollback. A
 refused swap changes nothing. `kernel_pins` is only the initial choice.
 
+A swap needs a reason. `kernel_swap_report` keeps the last change of each
+operator's pin: from which bundle, to which, and its cause. That is the reason
+of a swap, the evidence id of a promotion, or the record of a rollback. It is
+kept in memory only.
+
 A pin that is not in force is listed by `Runtime::kernel_pin_refusals`: no such
 kernel, a refused delivery, a revoked kernel or a released one. Selection goes
 on without it.

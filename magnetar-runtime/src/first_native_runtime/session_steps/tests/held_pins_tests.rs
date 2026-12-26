@@ -40,7 +40,7 @@ pub(super) fn model_with_generations(
     let n = deliver(&mut model, first);
     let next = deliver(&mut model, second);
     model
-        .swap_kernel_pin(&n.operator, Some(n.record.identity()))
+        .swap_kernel_pin(&n.operator, Some(n.record.identity()), "test")
         .expect("pins");
     (model, n, next)
 }

@@ -1043,6 +1043,14 @@ fn a_refused_revoked_delivery_revokes_what_its_key_signed() {
     assert!(runtime.delivered_kernels().all(|kernel| kernel.revoked));
 }
 
+/// Why the pin asked for was refused.
+pub(crate) fn pin_refusal<T: fmt::Debug>(result: Result<T, KernelSwapError>) -> KernelPinRefusal {
+    match result {
+        Err(KernelSwapError::Refused(refusal)) => refusal,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
 /// A swap is its own rollback, and outlasts a later delivery of the bundle
 /// the configuration pins.
 #[test]
@@ -1056,22 +1064,69 @@ fn a_swap_replaces_the_pin_and_returns_the_one_before() {
         runtime.kernel_registry().is_pinned(&kernel.kernel)
     };
 
-    let before = runtime.swap_kernel_pin(operator, Some(identity));
+    let before = runtime.swap_kernel_pin(operator, Some(identity), "test");
     assert_eq!(before, Ok(None));
     assert!(pinned(&runtime, &m));
     assert!(runtime.kernel_pin_refusals().next().is_none());
     let n = first.deliver(&mut runtime).expect("delivered");
     assert!(pinned(&runtime, &m) && !pinned(&runtime, &n));
 
-    let before = runtime.swap_kernel_pin(operator, Some(n.record.identity()));
+    let before = runtime.swap_kernel_pin(operator, Some(n.record.identity()), "test");
     assert_eq!(before.as_ref(), Ok(&Some(identity.clone())));
     assert!(pinned(&runtime, &n) && !pinned(&runtime, &m));
 
-    let before = runtime.swap_kernel_pin(operator, None);
+    let before = runtime.swap_kernel_pin(operator, None, "test");
     assert_eq!(before, Ok(Some(n.record.identity().clone())));
     assert!(!pinned(&runtime, &n) && !pinned(&runtime, &m));
-    assert_eq!(runtime.swap_kernel_pin(operator, None), Ok(None));
+    assert_eq!(runtime.swap_kernel_pin(operator, None, "test"), Ok(None));
     assert!(runtime.kernel_pin_refusals().next().is_none());
+}
+
+/// The report keeps the reason of the last change, not of a swap that is
+/// refused or changes nothing.
+#[test]
+fn a_swap_keeps_its_reason_until_the_next_change() {
+    let first = delivery("swap-first");
+    let second = delivery("swap-second");
+    let (mut runtime, _) = runtime(pinning(&first));
+    let n = first.deliver(&mut runtime).expect("delivered");
+    let m = second.deliver(&mut runtime).expect("delivered");
+    let operator = &n.operator;
+    let (of_n, of_m) = (n.record.identity(), m.record.identity());
+    let changes = |runtime: &Runtime| runtime.kernel_swap_report().last_changes;
+    let change = |from: Option<&KernelBundleIdentity>, to: Option<&KernelBundleIdentity>, why| {
+        vec![KernelPinChange {
+            operator: operator.clone(),
+            from: from.cloned(),
+            to: to.cloned(),
+            cause: KernelPinCause::Swap {
+                reason: String::from(why),
+            },
+        }]
+    };
+    assert_eq!(changes(&runtime), []);
+
+    let swapped = runtime.swap_kernel_pin(operator, Some(of_m), "slower prompts");
+    assert_eq!(swapped, Ok(Some(of_n.clone())));
+    let after = change(Some(of_n), Some(of_m), "slower prompts");
+    assert_eq!(changes(&runtime), after);
+
+    for blank in ["", " \t"] {
+        for bundle in [Some(of_n), None] {
+            let refused = runtime.swap_kernel_pin(operator, bundle, blank);
+            assert_eq!(refused, Err(KernelSwapError::BlankReason));
+        }
+    }
+    let unknown = delivery("swap-third").identity;
+    pin_refusal(runtime.swap_kernel_pin(operator, Some(&unknown), "refused"));
+    let same = runtime.swap_kernel_pin(operator, Some(of_m), "again");
+    assert_eq!(same, Ok(Some(of_m.clone())));
+    assert_eq!(changes(&runtime), after);
+
+    runtime
+        .swap_kernel_pin(operator, None, "built-in only")
+        .expect("unpins");
+    assert_eq!(changes(&runtime), change(Some(of_m), None, "built-in only"));
 }
 
 /// Another Provider for the same architecture.
@@ -1194,9 +1249,7 @@ fn a_refused_swap_changes_nothing() {
             KernelPinRefusalReason::OtherOperator,
         ),
     ] {
-        let refusal = runtime
-            .swap_kernel_pin(operator, Some(&bundle))
-            .expect_err("refused");
+        let refusal = pin_refusal(runtime.swap_kernel_pin(operator, Some(&bundle), "test"));
         assert_eq!(refusal.reason, reason);
         assert_eq!((&refusal.operator, &refusal.bundle), (operator, &bundle));
     }
@@ -1207,9 +1260,8 @@ fn a_refused_swap_changes_nothing() {
         .kernel_registry_mut()
         .invalidate_provider(&provider, "test");
     let invalidated = runtime.kernel_registry().revision();
-    let refusal = runtime
-        .swap_kernel_pin(&n.operator, Some(n.record.identity()))
-        .expect_err("refused");
+    let refusal =
+        pin_refusal(runtime.swap_kernel_pin(&n.operator, Some(n.record.identity()), "test"));
     assert!(matches!(
         refusal.reason,
         KernelPinRefusalReason::NotPrepared(KernelDeliveryError {

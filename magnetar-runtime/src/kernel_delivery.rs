@@ -29,7 +29,9 @@ pub use campaign_result::{
 pub use promotion::{
     KernelPromotionError, KernelPromotionHold, KernelPromotionReport, KernelPromotionResume,
 };
-pub use release::{KernelSwapReport, KernelSwapState, KernelSwapStatus};
+pub use release::{
+    KernelPinCause, KernelPinChange, KernelSwapReport, KernelSwapState, KernelSwapStatus,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -235,6 +237,24 @@ impl fmt::Display for KernelPinRefusal {
     }
 }
 
+/// Why [`Runtime::swap_kernel_pin`] changed nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KernelSwapError {
+    BlankReason,
+    Refused(KernelPinRefusal),
+}
+
+impl fmt::Display for KernelSwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BlankReason => f.write_str("the reason of the swap is blank"),
+            Self::Refused(refusal) => write!(f, "{refusal}"),
+        }
+    }
+}
+
+impl Error for KernelSwapError {}
+
 /// A kernel this Runtime prepared and registered.
 #[derive(Clone, Debug)]
 pub struct DeliveredKernel {
@@ -274,6 +294,7 @@ pub(crate) struct KernelDeliveryState {
     revoked_manifests: BTreeSet<KernelBlobDigest>,
     /// The bundle each operator's last swap replaced, kept to swap back to.
     rollback: BTreeMap<OperatorId, KernelBundleIdentity>,
+    last_changes: BTreeMap<OperatorId, KernelPinChange>,
     /// The bundles of each operator numbered as generations, from 1, in the
     /// order first asked for. A number outlives its kernel.
     generations: BTreeMap<OperatorId, Vec<KernelBundleIdentity>>,
@@ -1167,11 +1188,29 @@ impl Runtime {
     /// with `None`, in one change, and returns the bundle that was pinned:
     /// swapping back to it is the rollback. Only later requests see the
     /// change. The kernel replaced stays prepared until the operator's next
-    /// swap or [`Self::end_kernel_rollback`].
+    /// swap or [`Self::end_kernel_rollback`]. [`Self::kernel_swap_report`]
+    /// keeps `reason` until the next change.
     pub fn swap_kernel_pin(
         &mut self,
         operator: &OperatorId,
         bundle: Option<&KernelBundleIdentity>,
+        reason: &str,
+    ) -> Result<Option<KernelBundleIdentity>, KernelSwapError> {
+        if reason.trim().is_empty() {
+            return Err(KernelSwapError::BlankReason);
+        }
+        let cause = KernelPinCause::Swap {
+            reason: reason.to_owned(),
+        };
+        self.change_kernel_pin(operator, bundle, cause)
+            .map_err(KernelSwapError::Refused)
+    }
+
+    fn change_kernel_pin(
+        &mut self,
+        operator: &OperatorId,
+        bundle: Option<&KernelBundleIdentity>,
+        cause: KernelPinCause,
     ) -> Result<Option<KernelBundleIdentity>, KernelPinRefusal> {
         let (unpin, pin) = self.pin_change(operator, bundle)?;
         let previous = self.pinned_bundle(operator).cloned();
@@ -1190,7 +1229,7 @@ impl Runtime {
         for delivered in self.kernel_delivery.delivered.values_mut() {
             delivered.was_pinned |= pin.contains(&delivered.kernel);
         }
-        self.record_swap(operator, previous.as_ref(), bundle);
+        self.record_swap(operator, previous.as_ref(), bundle, cause);
         match bundle {
             Some(bundle) => self
                 .kernel_delivery
