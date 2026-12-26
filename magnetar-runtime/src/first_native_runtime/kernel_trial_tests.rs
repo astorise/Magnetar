@@ -165,6 +165,13 @@ fn a_faster_candidate_is_measured_and_promoted() {
     }
     assert_eq!(campaign.step(&mut trial), Err(KernelTrialError::Over));
 
+    // Refused without losing the runs: a valid id then gives the comparison.
+    assert_eq!(
+        trial.comparison("not valid", 800, bootstrap()),
+        Err(KernelTrialError::InvalidId {
+            id: "not valid".into()
+        })
+    );
     let comparison = trial
         .comparison("measured", 800, bootstrap())
         .expect("comparable");
@@ -557,6 +564,16 @@ fn a_trial_that_cannot_give_evidence_is_refused_at_the_start() {
     assert_eq!(
         refused(&mut campaign, Some(&next), workload(0), config()),
         KernelTrialError::EmptyWorkload
+    );
+    let named = KernelTrialWorkload {
+        id: "two prompts".into(),
+        ..workload(1)
+    };
+    assert_eq!(
+        refused(&mut campaign, Some(&next), named, config()),
+        KernelTrialError::InvalidId {
+            id: "two prompts".into()
+        }
     );
     let few = KernelTrialConfig {
         measured_pairs: PromotionPolicy::default().min_runs_per_generation() - 1,
