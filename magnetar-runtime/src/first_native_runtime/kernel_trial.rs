@@ -1,0 +1,687 @@
+//! A kernel trial: the loaded model measures a candidate kernel against what
+//! serves, for [`compare_interleaved`] (design D6).
+//!
+//! The caller holds the [`KernelTrial`] and chooses when each step runs, for
+//! example while idle. A step takes `&mut self`, so it never runs inside a
+//! request and nothing here is on the token path. It runs one arm under that
+//! arm's pins and puts the pins back, so a trial changes nothing that serves:
+//! between steps the host serves as before.
+//!
+//! The trial holds both arms' sets of pins, so their recordings stay until it
+//! is over or dropped. The peak memory of a run therefore includes the
+//! recordings of both arms: it compares runs, and is not the footprint of one
+//! kernel. Only the Device of the trial's kernels is measured.
+
+use std::{error::Error, fmt, ops::ControlFlow, sync::Arc, time::Duration};
+
+use super::*;
+use crate::ab_comparison::{
+    AbComparison, AbRefusal, AbSpec, Arm, Bootstrap, RunSample, compare_interleaved,
+};
+use crate::kernel_artifact::PreparedKernelGeneration;
+use crate::kernel_artifact_source::KernelBundleIdentity;
+use crate::kernel_registry::KernelPinSet;
+use crate::tuning_promotion::{HardwareTarget, PromotionPolicy};
+use crate::{KernelPinRefusal, KernelPromotionError, OperatorId};
+
+/// The latency a workload is judged on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrimaryLatency {
+    EndToEnd,
+    Ttft,
+    Tpot,
+}
+
+/// What one run does: every request once, in order.
+#[derive(Clone, Debug)]
+pub struct KernelTrialWorkload {
+    pub id: String,
+    /// Greedy, off the step path, with `max_new_tokens` of 2 or more. No chat
+    /// template formatter is applied.
+    pub requests: Vec<ProductionGenerationRequest>,
+    pub primary: PrimaryLatency,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelTrialConfig {
+    /// Measured runs per arm, at least the promotion policy's minimum.
+    pub measured_pairs: u32,
+    /// The Device's total memory, used only if the Device declares none.
+    pub device_memory_bytes: Option<u64>,
+}
+
+/// What a step ran.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelTrialProgress {
+    pub arm: Arm,
+    /// A warm-up run, not counted.
+    pub warmup: bool,
+    /// Pairs of measured runs done.
+    pub measured_pairs: u32,
+    pub finished: bool,
+}
+
+/// Why a trial is refused or stopped. An error of a step ends the trial.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KernelTrialError {
+    Promotion(KernelPromotionError),
+    Pin(KernelPinRefusal),
+    CandidateIsIncumbent,
+    /// The target or the candidate is not of the model's Provider.
+    OtherProvider {
+        provider: String,
+    },
+    EmptyWorkload,
+    Request {
+        index: usize,
+        reason: &'static str,
+    },
+    TooFewPairs {
+        required: u32,
+        found: u32,
+    },
+    /// The Provider does not report the Device's free memory.
+    NoFreeMemory,
+    /// Neither the Device nor the configuration says its total memory.
+    NoDeviceMemoryTotal,
+    /// The total is not above the free memory seen.
+    DeviceMemoryTotalTooSmall {
+        total: u64,
+        free: u64,
+    },
+    /// A swap, promotion, rollback or revocation changed the pins.
+    ServingChanged,
+    CandidateRevoked,
+    CandidateReleased,
+    /// A request of the incumbent's warm-up failed: nothing to compare with.
+    WarmupFailed {
+        index: usize,
+        error: Box<InferenceApiError>,
+    },
+    /// The arm's kernel was never dispatched: there is nothing to compare.
+    NotDispatched {
+        arm: Arm,
+    },
+    /// The arm of the built-in kernels dispatched a delivered one.
+    BuiltInDispatchedDelivered {
+        arm: Arm,
+    },
+    /// No request of a run succeeded with two tokens or more.
+    NoLatency {
+        arm: Arm,
+    },
+    /// The trial is finished or stopped: it takes no more steps.
+    Over,
+    NotFinished,
+    Comparison(AbRefusal),
+}
+
+impl fmt::Display for KernelTrialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Promotion(error) => write!(f, "{error}"),
+            Self::Pin(refusal) => write!(f, "{refusal}"),
+            Self::CandidateIsIncumbent => f.write_str("the candidate is what already serves"),
+            Self::OtherProvider { provider } => {
+                write!(f, "the model does not run on Provider '{provider}'")
+            }
+            Self::EmptyWorkload => f.write_str("the workload has no request"),
+            Self::Request { index, reason } => write!(f, "request {index} {reason}"),
+            Self::TooFewPairs { required, found } => {
+                write!(f, "{found} measured pairs, {required} required")
+            }
+            Self::NoFreeMemory => f.write_str("the Provider does not report free Device memory"),
+            Self::NoDeviceMemoryTotal => {
+                f.write_str("the Device declares no total memory and the configuration gives none")
+            }
+            Self::DeviceMemoryTotalTooSmall { total, free } => {
+                write!(
+                    f,
+                    "total Device memory {total} is not above the free {free}"
+                )
+            }
+            Self::ServingChanged => f.write_str("what serves changed during the trial"),
+            Self::CandidateRevoked => f.write_str("the candidate is revoked"),
+            Self::CandidateReleased => f.write_str("the candidate is released"),
+            Self::WarmupFailed { index, error } => {
+                write!(
+                    f,
+                    "request {index} failed in the incumbent's warm-up: {error}"
+                )
+            }
+            Self::NotDispatched { arm } => {
+                write!(f, "the {arm:?} arm never dispatched its kernel")
+            }
+            Self::BuiltInDispatchedDelivered { arm } => {
+                write!(f, "the built-in {arm:?} arm dispatched a delivered kernel")
+            }
+            Self::NoLatency { arm } => write!(f, "a {arm:?} run has no latency to measure"),
+            Self::Over => f.write_str("the trial is over"),
+            Self::NotFinished => f.write_str("the trial is not finished"),
+            Self::Comparison(refusal) => write!(f, "{refusal}"),
+        }
+    }
+}
+
+impl Error for KernelTrialError {}
+
+/// Time since some fixed point.
+type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+struct TrialArm {
+    bundle: Option<KernelBundleIdentity>,
+    generation: PreparedKernelGeneration,
+    /// `None` once the trial is over.
+    pins: Option<KernelPinSet>,
+    /// A warm-up token differed from the reference.
+    diverged: bool,
+}
+
+/// A comparison in progress, advanced by
+/// [`ProductionLoadedModel::step_kernel_trial`].
+pub struct KernelTrial {
+    operator: OperatorId,
+    target: HardwareTarget,
+    policy: PromotionPolicy,
+    workload: KernelTrialWorkload,
+    pairs: u32,
+    /// The incumbent, then the candidate.
+    arms: [TrialArm; 2],
+    device: DeviceId,
+    total_memory: u64,
+    /// The incumbent's warm-up tokens, one list per request.
+    reference: Vec<Vec<TokenId>>,
+    steps: u32,
+    runs: Vec<RunSample>,
+    over: bool,
+    clock: Clock,
+}
+
+impl fmt::Debug for KernelTrial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KernelTrial")
+            .field("operator", &self.operator)
+            .field("workload", &self.workload.id)
+            .field("steps", &self.steps)
+            .field("over", &self.over)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KernelTrial {
+    /// The measured runs so far, in execution order.
+    pub fn runs(&self) -> &[RunSample] {
+        &self.runs
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.runs.len() == 2 * self.pairs as usize
+    }
+
+    /// The evidence of a finished trial, for
+    /// [`ProductionLoadedModel::submit_kernel_evidence`] or
+    /// [`ProductionLoadedModel::submit_tuning_evidence`].
+    /// `free_device_memory_bytes` is what was free at load.
+    pub fn comparison(
+        &self,
+        evidence_id: &str,
+        free_device_memory_bytes: u64,
+        bootstrap: Bootstrap,
+    ) -> Result<AbComparison, KernelTrialError> {
+        if !self.is_finished() {
+            return Err(KernelTrialError::NotFinished);
+        }
+        let spec = AbSpec {
+            evidence_id: evidence_id.to_owned(),
+            workload_id: self.workload.id.clone(),
+            target: self.target.clone(),
+            candidate: self.arms[1].generation,
+            incumbent: self.arms[0].generation,
+            free_device_memory_bytes,
+        };
+        compare_interleaved(&spec, &self.runs, &self.policy, bootstrap)
+            .map_err(KernelTrialError::Comparison)
+    }
+
+    fn end(&mut self) {
+        self.over = true;
+        for arm in &mut self.arms {
+            arm.pins = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+}
+
+/// One successful request of a run.
+pub(super) struct Timing {
+    /// Time to the first token, if there was one, in microseconds.
+    pub(super) ttft_us: Option<f64>,
+    /// Mean time between tokens, if there were two.
+    pub(super) tpot_us: Option<f64>,
+    pub(super) end_to_end_us: f64,
+}
+
+/// Every request of the workload once.
+#[derive(Default)]
+struct Pass {
+    timings: Vec<Timing>,
+    /// `None` for a request that failed.
+    tokens: Vec<Option<Vec<TokenId>>>,
+    first_error: Option<(usize, InferenceApiError)>,
+    errors: u64,
+    least_free: Option<u64>,
+}
+
+impl Pass {
+    fn matches(&self, reference: &[Vec<TokenId>]) -> bool {
+        self.tokens
+            .iter()
+            .zip(reference)
+            .all(|(tokens, expected)| tokens.as_ref().is_none_or(|tokens| tokens == expected))
+    }
+}
+
+fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let (sum, count) = values.fold((0.0, 0_u32), |(sum, count), value| (sum + value, count + 1));
+    (count > 0).then(|| sum / f64::from(count))
+}
+
+/// The latencies of one run: mean TTFT and TPOT, the nearest-rank p95 of the
+/// end-to-end latencies, and the primary one.
+pub(super) fn latencies(timings: &[Timing], primary: PrimaryLatency) -> Option<[f64; 4]> {
+    let ttft = mean(timings.iter().filter_map(|timing| timing.ttft_us))?;
+    let tpot = mean(timings.iter().filter_map(|timing| timing.tpot_us))?;
+    let mut ends: Vec<f64> = timings.iter().map(|timing| timing.end_to_end_us).collect();
+    ends.sort_by(f64::total_cmp);
+    let p95 = *ends.get((ends.len() * 95).div_ceil(100).checked_sub(1)?)?;
+    let primary = match primary {
+        PrimaryLatency::EndToEnd => mean(ends.into_iter())?,
+        PrimaryLatency::Ttft => ttft,
+        PrimaryLatency::Tpot => tpot,
+    };
+    Some([primary, ttft, tpot, p95])
+}
+
+/// The Device's declared total, else the configured one. 0 declares none.
+pub(super) fn device_total(declared: u64, configured: Option<u64>) -> Option<u64> {
+    Some(declared)
+        .filter(|total| *total > 0)
+        .or(configured)
+        .filter(|total| *total > 0)
+}
+
+/// Why the pinned kernels `dispatched` do not show the arm of `bundle`.
+/// `kernels` are the operator's, so another operator's pins do not count.
+pub(super) fn dispatch_fault(
+    arm: Arm,
+    bundle: Option<&KernelBundleIdentity>,
+    kernels: &[(String, KernelBundleIdentity)],
+    dispatched: &BTreeSet<String>,
+) -> Option<KernelTrialError> {
+    let ran = |of: Option<&KernelBundleIdentity>| {
+        kernels
+            .iter()
+            .any(|(name, identity)| of.is_none_or(|of| identity == of) && dispatched.contains(name))
+    };
+    match bundle {
+        Some(bundle) if !ran(Some(bundle)) => Some(KernelTrialError::NotDispatched { arm }),
+        None if ran(None) => Some(KernelTrialError::BuiltInDispatchedDelivered { arm }),
+        _ => None,
+    }
+}
+
+fn check_request(request: &ProductionGenerationRequest) -> Result<(), &'static str> {
+    if !crate::sampling::is_greedy(&request.parameters) {
+        return Err("is not greedy");
+    }
+    if request.parameters.uses_step_path() {
+        return Err("takes the step path");
+    }
+    if request.max_new_tokens.is_none_or(|tokens| tokens < 2) {
+        return Err("does not ask for two new tokens or more");
+    }
+    Ok(())
+}
+
+/// One arm's pins in force. Dropped, on every path out of a step, it puts
+/// back what served.
+struct ArmInForce<'a> {
+    model: &'a mut ProductionLoadedModel,
+    operator: OperatorId,
+    previous: Vec<KernelId>,
+}
+
+impl Drop for ArmInForce<'_> {
+    fn drop(&mut self) {
+        self.model.runtime.take_pinned_dispatches();
+        self.model
+            .runtime
+            .leave_trial_arm(&self.operator, &self.previous);
+        self.model.runtime.set_trial_step(false);
+    }
+}
+
+impl ProductionLoadedModel {
+    /// Prepares a comparison of `candidate` against what serves `operator`;
+    /// `None` is the built-in kernels. The operator's promotions are started:
+    /// its target and policy are theirs. A hold does not prevent measuring.
+    /// Nothing runs yet.
+    pub fn begin_kernel_trial(
+        &mut self,
+        operator: &OperatorId,
+        candidate: Option<&KernelBundleIdentity>,
+        workload: KernelTrialWorkload,
+        config: KernelTrialConfig,
+    ) -> Result<KernelTrial, KernelTrialError> {
+        use KernelTrialError as Refusal;
+
+        let terms = self
+            .runtime
+            .kernel_trial_terms(operator)
+            .map_err(Refusal::Promotion)?;
+        let incumbent = terms.incumbent;
+        if candidate == incumbent.as_ref() {
+            return Err(Refusal::CandidateIsIncumbent);
+        }
+        if workload.requests.is_empty() {
+            return Err(Refusal::EmptyWorkload);
+        }
+        for (index, request) in workload.requests.iter().enumerate() {
+            check_request(request).map_err(|reason| Refusal::Request { index, reason })?;
+        }
+        let required = terms.policy.min_runs_per_generation();
+        if config.measured_pairs < required {
+            return Err(Refusal::TooFewPairs {
+                required,
+                found: config.measured_pairs,
+            });
+        }
+        let provider = self.provider_binding.as_str().to_owned();
+        if terms.target.provider() != provider {
+            return Err(Refusal::OtherProvider {
+                provider: terms.target.provider().to_owned(),
+            });
+        }
+        if let Some(candidate) = candidate
+            && let Some(other) = self
+                .runtime
+                .delivered_elsewhere(operator, candidate, &provider)
+        {
+            return Err(Refusal::OtherProvider {
+                provider: other.to_owned(),
+            });
+        }
+        let incumbent_pins = self.runtime.kernel_registry().pins().clone();
+        let candidate_pins = self
+            .runtime
+            .trial_pin_set(operator, candidate)
+            .map_err(Refusal::Pin)?;
+        // A refusal below leaves a set the next drain forgets.
+        self.runtime.set_trial_step(false);
+
+        // The two differ, so one of them is a delivered bundle.
+        let device = self
+            .runtime
+            .delivered_kernels()
+            .find(|kernel| {
+                let identity = Some(kernel.record.identity());
+                kernel.operator == *operator
+                    && (identity == candidate || identity == incumbent.as_ref())
+            })
+            .map(|kernel| kernel.device.id().clone())
+            .ok_or(Refusal::CandidateReleased)?;
+        self.free_device_memory(&device)
+            .ok_or(Refusal::NoFreeMemory)?;
+        let declared = self
+            .runtime
+            .providers()
+            .registry()
+            .devices_for_provider(&provider)
+            .find(|known| known.id() == &device)
+            .map_or(0, |known| known.metadata().memory_capacity);
+        let total_memory = device_total(declared, config.device_memory_bytes)
+            .ok_or(Refusal::NoDeviceMemoryTotal)?;
+
+        let mut arm = |bundle: Option<KernelBundleIdentity>, pins| {
+            // What serves or was just pinned was delivered: it has a number.
+            let generation = self
+                .runtime
+                .kernel_generation(operator, bundle.as_ref())
+                .ok_or(Refusal::CandidateReleased)?;
+            Ok::<_, KernelTrialError>(TrialArm {
+                bundle,
+                generation,
+                pins: Some(pins),
+                diverged: false,
+            })
+        };
+        let arms = [
+            arm(incumbent, incumbent_pins)?,
+            arm(candidate.cloned(), candidate_pins)?,
+        ];
+        let origin = std::time::Instant::now();
+        Ok(KernelTrial {
+            operator: operator.clone(),
+            target: terms.target,
+            policy: terms.policy,
+            workload,
+            pairs: config.measured_pairs,
+            arms,
+            device,
+            total_memory,
+            reference: Vec::new(),
+            steps: 0,
+            runs: Vec::new(),
+            over: false,
+            clock: Arc::new(move || origin.elapsed()),
+        })
+    }
+
+    /// Runs one arm once: first a warm-up of each, then measured runs that
+    /// alternate, the incumbent first. A warm-up is not counted and runs the
+    /// workload three times.
+    pub fn step_kernel_trial(
+        &mut self,
+        trial: &mut KernelTrial,
+    ) -> Result<KernelTrialProgress, KernelTrialError> {
+        if trial.over {
+            return Err(KernelTrialError::Over);
+        }
+        let progress = self.run_trial_step(trial);
+        if progress.as_ref().map_or(true, |progress| progress.finished) {
+            trial.end();
+        }
+        progress
+    }
+
+    fn run_trial_step(
+        &mut self,
+        trial: &mut KernelTrial,
+    ) -> Result<KernelTrialProgress, KernelTrialError> {
+        use KernelTrialError as Stop;
+
+        let [incumbent, candidate] = &trial.arms;
+        if let Some(bundle) = &candidate.bundle
+            && let Some(revoked) = self.runtime.trial_candidate_gone(&trial.operator, bundle)
+        {
+            return Err(if revoked {
+                Stop::CandidateRevoked
+            } else {
+                Stop::CandidateReleased
+            });
+        }
+        let serving = incumbent.pins.as_ref().ok_or(Stop::Over)?;
+        if !self
+            .runtime
+            .trial_serving_is(&trial.operator, serving, incumbent.bundle.as_ref())
+        {
+            return Err(Stop::ServingChanged);
+        }
+
+        let index = (trial.steps % 2) as usize;
+        let arm = [Arm::Incumbent, Arm::Candidate][index];
+        let warmup = trial.steps < 2;
+        let bundle = trial.arms[index].bundle.clone();
+        let previous = self
+            .runtime
+            .enter_trial_arm(&trial.operator, bundle.as_ref())
+            .map_err(Stop::Pin)?;
+        self.runtime.set_trial_step(true);
+        let in_force = ArmInForce {
+            model: self,
+            operator: trial.operator.clone(),
+            previous,
+        };
+        if warmup {
+            in_force.model.warm_up(trial, index, arm)?;
+        } else {
+            let run = in_force.model.measure(trial, arm, index)?;
+            trial.runs.push(run);
+        }
+        drop(in_force);
+        trial.steps += 1;
+        Ok(KernelTrialProgress {
+            arm,
+            warmup,
+            measured_pairs: trial.runs.len() as u32 / 2,
+            finished: trial.is_finished(),
+        })
+    }
+
+    /// The first pass runs with step replay off: a replayed step reports no
+    /// dispatch. The other two let the arm's steps warm and then record, so
+    /// that measured runs replay them.
+    fn warm_up(
+        &mut self,
+        trial: &mut KernelTrial,
+        index: usize,
+        arm: Arm,
+    ) -> Result<(), KernelTrialError> {
+        self.runtime.count_pinned_dispatches();
+        let replay = self.step_replay.is_enabled();
+        for pass in 0..3 {
+            self.step_replay.set_enabled(replay && pass > 0);
+            let pass = self.run_workload(trial);
+            self.step_replay.set_enabled(replay);
+            let pass = pass?;
+            if arm == Arm::Incumbent {
+                if let Some((index, error)) = pass.first_error {
+                    return Err(KernelTrialError::WarmupFailed {
+                        index,
+                        error: Box::new(error),
+                    });
+                }
+                if trial.reference.is_empty() {
+                    trial.reference = pass.tokens.into_iter().flatten().collect();
+                    continue;
+                }
+            } else if pass.timings.is_empty() {
+                return Err(KernelTrialError::NoLatency { arm });
+            }
+            trial.arms[index].diverged |= !pass.matches(&trial.reference);
+        }
+        let dispatched = self.runtime.take_pinned_dispatches();
+        let kernels = self.runtime.trial_kernel_names(&trial.operator);
+        match dispatch_fault(
+            arm,
+            trial.arms[index].bundle.as_ref(),
+            &kernels,
+            &dispatched,
+        ) {
+            Some(fault) => Err(fault),
+            None => Ok(()),
+        }
+    }
+
+    fn measure(
+        &mut self,
+        trial: &KernelTrial,
+        arm: Arm,
+        index: usize,
+    ) -> Result<RunSample, KernelTrialError> {
+        let pass = self.run_workload(trial)?;
+        let no_latency = KernelTrialError::NoLatency { arm };
+        let [primary, ttft, tpot, p95] =
+            latencies(&pass.timings, trial.workload.primary).ok_or(no_latency.clone())?;
+        let free = pass.least_free.ok_or(no_latency)?;
+        let peak = trial
+            .total_memory
+            .checked_sub(free)
+            .filter(|peak| *peak > 0)
+            .ok_or(KernelTrialError::DeviceMemoryTotalTooSmall {
+                total: trial.total_memory,
+                free,
+            })?;
+        Ok(RunSample {
+            arm,
+            primary_latency_us: primary,
+            ttft_us: ttft,
+            tpot_us: tpot,
+            p95_latency_us: p95,
+            peak_memory_bytes: peak,
+            errors: pass.errors,
+            requests: trial.workload.requests.len() as u64,
+            correct: !trial.arms[index].diverged && pass.matches(&trial.reference),
+        })
+    }
+
+    fn free_device_memory(&self, device: &DeviceId) -> Option<u64> {
+        self.runtime
+            .providers()
+            .provider_arc(self.provider_binding.as_str())?
+            .free_memory_bytes(device)
+    }
+
+    fn run_workload(&mut self, trial: &KernelTrial) -> Result<Pass, KernelTrialError> {
+        let provider = self
+            .runtime
+            .providers()
+            .provider_arc(self.provider_binding.as_str())
+            .ok_or(KernelTrialError::NoFreeMemory)?;
+        let micros = |from: Duration, to: Duration| to.saturating_sub(from).as_secs_f64() * 1e6;
+        let mut pass = Pass::default();
+        for (index, request) in trial.workload.requests.iter().enumerate() {
+            let mut tokens = Vec::new();
+            let mut arrivals = Vec::new();
+            let mut unreported = false;
+            let started = (trial.clock)();
+            let generation = self.generate_streaming(request.clone(), None, &mut |event| {
+                if let GenerationStreamEvent::Token { token_id, .. } = event {
+                    arrivals.push((trial.clock)());
+                    tokens.push(token_id);
+                    match provider.free_memory_bytes(&trial.device) {
+                        Some(free) => {
+                            pass.least_free = Some(pass.least_free.map_or(free, |l| l.min(free)));
+                        }
+                        None => unreported = true,
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            let ended = (trial.clock)();
+            if unreported {
+                return Err(KernelTrialError::NoFreeMemory);
+            }
+            if let Err(error) = generation {
+                pass.errors += 1;
+                pass.first_error.get_or_insert((index, error));
+                pass.tokens.push(None);
+                continue;
+            }
+            pass.timings.push(Timing {
+                ttft_us: arrivals.first().map(|first| micros(started, *first)),
+                tpot_us: match arrivals.as_slice() {
+                    [first, .., last] => Some(micros(*first, *last) / (arrivals.len() - 1) as f64),
+                    _ => None,
+                },
+                end_to_end_us: micros(started, ended),
+            });
+            pass.tokens.push(Some(tokens));
+        }
+        Ok(pass)
+    }
+}

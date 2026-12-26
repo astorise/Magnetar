@@ -447,7 +447,7 @@ impl Runtime {
     }
 
     /// A Provider other than `provider` that the bundle was delivered to.
-    pub(super) fn delivered_elsewhere(
+    pub(crate) fn delivered_elsewhere(
         &self,
         operator: &OperatorId,
         bundle: &KernelBundleIdentity,

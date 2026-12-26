@@ -1,0 +1,630 @@
+//! Kernel trials on a production model over the scripted Provider of
+//! `kernel_delivery::tests`, with a scripted clock and scripted free memory
+//! (`serve-kernel-bundles-and-swap-generations` task 3.2).
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use super::kernel_promotion_tests::{Campaign, replayed_kernels, start, target_of, windows};
+use super::kernel_release_tests::load;
+use super::kernel_trial::{Timing, device_total, dispatch_fault, latencies};
+use super::*;
+use crate::ab_comparison::{AbRefusal, Arm, Bootstrap, DEFAULT_RESAMPLES};
+use crate::kernel_artifact_source::KernelBundleIdentity;
+use crate::kernel_delivery::tests::{ARCHITECTURE, delivery_for};
+use crate::kernel_delivery::{DeliveredKernel, KernelSwapReport};
+use crate::tuning_promotion::{PromotionDecision, PromotionPolicy};
+use crate::{KernelPromotionError, OperatorId};
+
+const PAIRS: u32 = 5;
+const TOKENS: usize = 5;
+
+fn request(prompt: &str) -> ProductionGenerationRequest {
+    ProductionGenerationRequest {
+        prompt: PromptInput::PlainText(prompt.into()),
+        parameters: GenerationParameters::greedy(),
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(TOKENS),
+        max_generation_millis: None,
+    }
+}
+
+fn workload(requests: usize) -> KernelTrialWorkload {
+    KernelTrialWorkload {
+        id: "qwen-decode".into(),
+        requests: (0..requests).map(|_| request("hi")).collect(),
+        primary: PrimaryLatency::EndToEnd,
+    }
+}
+
+fn config() -> KernelTrialConfig {
+    KernelTrialConfig {
+        measured_pairs: PAIRS,
+        device_memory_bytes: Some(1000),
+    }
+}
+
+fn identity(kernel: &DeliveredKernel) -> KernelBundleIdentity {
+    kernel.record.identity().clone()
+}
+
+/// What makes a request one a trial refuses.
+type Change = fn(&mut ProductionGenerationRequest);
+
+/// The microseconds each clock reading adds.
+type Pace = Arc<AtomicU64>;
+
+impl Campaign {
+    fn free_memory(&self, readings: &[u64]) {
+        let script = &self.model.script.script;
+        *script.free_memory.lock().unwrap() = readings.iter().copied().collect();
+    }
+
+    fn try_begin(
+        &mut self,
+        candidate: Option<&KernelBundleIdentity>,
+        workload: KernelTrialWorkload,
+        config: KernelTrialConfig,
+    ) -> Result<KernelTrial, KernelTrialError> {
+        self.model
+            .model
+            .begin_kernel_trial(&self.operator, candidate, workload, config)
+    }
+
+    /// A trial on a scripted clock, with 500 bytes of the 1000 free.
+    fn begin(
+        &mut self,
+        candidate: Option<&DeliveredKernel>,
+        requests: usize,
+    ) -> (KernelTrial, Pace) {
+        self.free_memory(&[500]);
+        let candidate = candidate.map(identity);
+        let mut trial = self
+            .try_begin(candidate.as_ref(), workload(requests), config())
+            .expect("begins");
+        let pace = Pace::new(AtomicU64::new(100));
+        let (step, now) = (pace.clone(), AtomicU64::new(0));
+        trial.set_clock(Arc::new(move || {
+            let step = step.load(Ordering::SeqCst);
+            Duration::from_micros(now.fetch_add(step, Ordering::SeqCst) + step)
+        }));
+        (trial, pace)
+    }
+
+    fn step(&mut self, trial: &mut KernelTrial) -> Result<KernelTrialProgress, KernelTrialError> {
+        self.model.model.step_kernel_trial(trial)
+    }
+
+    fn steps(&mut self, trial: &mut KernelTrial, count: usize) {
+        for _ in 0..count {
+            self.step(trial).expect("a step");
+        }
+    }
+
+    fn finish(&mut self, trial: &mut KernelTrial) {
+        while !trial.is_finished() {
+            self.step(trial).expect("a step");
+        }
+    }
+
+    fn swaps(&self) -> KernelSwapReport {
+        self.model.model.kernel_swap_report()
+    }
+
+    /// Captures made since the model was loaded.
+    fn captured(&self) -> u64 {
+        self.model.executor.counts().0
+    }
+}
+
+fn bootstrap() -> Bootstrap {
+    Bootstrap {
+        resamples: DEFAULT_RESAMPLES,
+        seed: 7,
+    }
+}
+
+#[test]
+fn a_faster_candidate_is_measured_and_promoted() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    let (mut trial, pace) = campaign.begin(Some(&next), 1);
+    assert_eq!(
+        trial.comparison("early", 800, bootstrap()),
+        Err(KernelTrialError::NotFinished)
+    );
+
+    let mut progress = Vec::new();
+    while !trial.is_finished() {
+        // The candidate's clock runs 11% faster.
+        let candidate = progress.len() % 2 == 1;
+        pace.store(if candidate { 89 } else { 100 }, Ordering::SeqCst);
+        progress.push(campaign.step(&mut trial).expect("a step"));
+    }
+    assert_eq!(progress.len(), 2 + 2 * PAIRS as usize);
+    for (index, step) in progress.iter().enumerate() {
+        let arm = [Arm::Incumbent, Arm::Candidate][index % 2];
+        assert_eq!((step.arm, step.warmup), (arm, index < 2));
+        assert_eq!(step.measured_pairs, (index as u32).saturating_sub(1) / 2);
+        assert_eq!(step.finished, index == progress.len() - 1);
+    }
+    for (index, run) in trial.runs().iter().enumerate() {
+        let (arm, pace) = [(Arm::Incumbent, 100.0), (Arm::Candidate, 89.0)][index % 2];
+        assert_eq!(run.arm, arm);
+        // The clock is read at the start, at each token and at the end.
+        let end_to_end = pace * (TOKENS + 1) as f64;
+        assert!(
+            (run.primary_latency_us - end_to_end).abs() < 1e-6,
+            "{run:?}"
+        );
+        assert!((run.p95_latency_us - end_to_end).abs() < 1e-6);
+        assert!((run.ttft_us - pace).abs() < 1e-6);
+        assert!((run.tpot_us - pace).abs() < 1e-6);
+        assert_eq!(run.peak_memory_bytes, 500);
+        assert_eq!((run.errors, run.requests, run.correct), (0, 1, true));
+    }
+    assert_eq!(campaign.step(&mut trial), Err(KernelTrialError::Over));
+
+    let comparison = trial
+        .comparison("measured", 800, bootstrap())
+        .expect("comparable");
+    assert_eq!(comparison.evidence.gain_permille, 110);
+    assert_eq!(comparison.evidence.workload_id, "qwen-decode");
+    campaign.assert_serves(Some(&n));
+    let record = campaign.submit(comparison.evidence, false);
+    assert_eq!(record.decision, PromotionDecision::AutoPromote);
+    campaign.assert_serves(Some(&next));
+}
+
+#[test]
+fn a_trial_changes_nothing_that_serves() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    campaign.assert_serves(Some(&n));
+    campaign.model.model.release_unused_kernels();
+    let (swaps, promotions) = (campaign.swaps(), campaign.report());
+
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    for _ in 0..3 {
+        campaign.step(&mut trial).expect("a step");
+    }
+    // The candidate ran last but one: the host is served by `n` in between.
+    campaign.assert_serves(Some(&n));
+    campaign.finish(&mut trial);
+
+    campaign.model.model.release_unused_kernels();
+    let mut after = campaign.swaps();
+    after.drains = swaps.drains;
+    assert_eq!(after, swaps);
+    assert_eq!(campaign.report(), promotions);
+    campaign.assert_serves(Some(&n));
+}
+
+#[test]
+fn the_built_in_kernels_are_a_candidate_and_an_incumbent() {
+    let mut campaign = start();
+    let n = campaign.n.clone();
+    let (mut trial, _) = campaign.begin(None, 1);
+    campaign.finish(&mut trial);
+    campaign.assert_serves(Some(&n));
+
+    campaign
+        .model
+        .model
+        .swap_kernel_pin(&n.operator, None)
+        .expect("unpins");
+    let (mut trial, _) = campaign.begin(Some(&n), 1);
+    campaign.finish(&mut trial);
+    assert!(trial.comparison("back", 800, bootstrap()).is_ok());
+    campaign.assert_serves(None);
+}
+
+#[test]
+fn a_kernel_the_workload_never_dispatches_stops_the_trial() {
+    let mut campaign = start();
+    let n = campaign.n.clone();
+    let wide = campaign.model.width + 1;
+    let delivery = delivery_for("wide", 1, wide, wide);
+    let other = campaign.model.deliver(&delivery);
+    let (mut trial, _) = campaign.begin(Some(&other), 1);
+    campaign.step(&mut trial).expect("the incumbent's warm-up");
+    assert_eq!(
+        campaign.step(&mut trial),
+        Err(KernelTrialError::NotDispatched {
+            arm: Arm::Candidate
+        })
+    );
+    assert_eq!(campaign.step(&mut trial), Err(KernelTrialError::Over));
+    // The error left the pins as they were.
+    campaign.assert_serves(Some(&n));
+}
+
+#[test]
+fn only_the_operators_kernels_show_an_arm() {
+    let mut campaign = start();
+    let n = identity(&campaign.n);
+    let kernels = vec![(campaign.n.kernel.name.clone(), n.clone())];
+    let other = BTreeSet::from(["another operator's".to_owned()]);
+    let own = BTreeSet::from([campaign.n.kernel.name.clone()]);
+    let arm = Arm::Candidate;
+    assert_eq!(dispatch_fault(arm, None, &kernels, &other), None);
+    assert_eq!(
+        dispatch_fault(arm, None, &kernels, &own),
+        Some(KernelTrialError::BuiltInDispatchedDelivered { arm })
+    );
+    assert_eq!(dispatch_fault(arm, Some(&n), &kernels, &own), None);
+    assert_eq!(
+        dispatch_fault(arm, Some(&n), &kernels, &other),
+        Some(KernelTrialError::NotDispatched { arm })
+    );
+    let next = identity(&campaign.next);
+    assert!(dispatch_fault(arm, Some(&next), &kernels, &own).is_some());
+    campaign.assert_serves(Some(&campaign.n.clone()));
+}
+
+#[test]
+fn a_step_releases_nothing() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 2);
+    let before = campaign.swaps();
+    while !trial.is_finished() {
+        campaign.step(&mut trial).expect("a step");
+        let now = campaign.swaps();
+        // Every request of a step ends, and none of them drains.
+        assert_eq!((now.drains, now.releases), (before.drains, before.releases));
+    }
+}
+
+#[test]
+fn recordings_of_both_arms_survive_requests_between_steps() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 2);
+    while !trial.is_finished() {
+        campaign.model.generate();
+        let before = campaign.captured();
+        campaign.step(&mut trial).expect("a step");
+        assert_eq!(campaign.captured(), before, "a measured run recorded");
+    }
+    // The trial is over: the next drain forgets the candidate's recordings.
+    campaign.model.generate();
+    assert_eq!(campaign.swaps().old_pin_sets, 0);
+    let kernels = super::kernel_delivery_tests::captured(&campaign.model.executor);
+    assert!(kernels.values().all(|of| !of.contains(&next.kernel.name)));
+    assert!(kernels.values().any(|of| of.contains(&n.kernel.name)));
+}
+
+#[test]
+fn a_dropped_trial_is_forgotten_by_the_next_drain() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 2);
+    campaign.model.generate();
+    assert!(campaign.swaps().old_pin_sets > 0);
+    drop(trial);
+    campaign.model.generate();
+    assert_eq!(campaign.swaps().old_pin_sets, 0);
+}
+
+#[test]
+fn an_open_session_keeps_its_plans_across_a_trial() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    let expected = campaign.model.session(3).committed_tokens().to_vec();
+    let mut running = campaign.model.session(1);
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 4);
+    let executor = campaign.model.executor.clone();
+    executor.state.lock().unwrap().replays.clear();
+    campaign.model.decode(&mut running);
+    campaign.model.decode(&mut running);
+    assert_eq!(
+        replayed_kernels(&executor),
+        BTreeSet::from([n.kernel.name.clone()])
+    );
+    assert_eq!(running.committed_tokens(), expected);
+}
+
+#[test]
+fn a_change_of_what_serves_ends_the_trial() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 3);
+    campaign
+        .model
+        .model
+        .swap_kernel_pin(&next.operator, None)
+        .expect("unpins");
+    assert_eq!(
+        campaign.step(&mut trial),
+        Err(KernelTrialError::ServingChanged)
+    );
+    assert_eq!(campaign.step(&mut trial), Err(KernelTrialError::Over));
+    campaign.assert_serves(None);
+}
+
+#[test]
+fn a_revoked_candidate_ends_the_trial() {
+    let mut campaign = start();
+    let n = campaign.n.clone();
+    let delivery = campaign.model.bundle("n+2");
+    let third = campaign.model.deliver(&delivery);
+    let (mut trial, _) = campaign.begin(Some(&third), 1);
+    campaign.steps(&mut trial, 3);
+    let mut revoking = delivery.trust.clone();
+    revoking
+        .revoked_manifest_digests
+        .insert(crate::kernel_artifact_source::signed_digest_string(
+            identity(&third).manifest_digest(),
+        ));
+    campaign
+        .model
+        .model
+        .runtime
+        .revoke_delivered_kernels(&revoking);
+    assert_eq!(
+        campaign.step(&mut trial),
+        Err(KernelTrialError::CandidateRevoked)
+    );
+    campaign.assert_serves(Some(&n));
+}
+
+#[test]
+fn a_candidate_with_other_tokens_is_not_comparable() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    *campaign.model.executor.skew_kernel.lock().unwrap() = Some(next.kernel.name.clone());
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.finish(&mut trial);
+    for run in trial.runs() {
+        assert_eq!(run.correct, run.arm == Arm::Incumbent, "{run:?}");
+    }
+    assert_eq!(
+        trial.comparison("wrong", 800, bootstrap()),
+        Err(KernelTrialError::Comparison(AbRefusal::CorrectnessFailed {
+            run: 1
+        }))
+    );
+}
+
+#[test]
+fn a_failed_request_counts_as_an_error_and_a_run_of_failures_stops() {
+    let mut campaign = start();
+    let n = campaign.n.clone();
+    let next = campaign.next.clone();
+    // Every step runs per node, so that a submission can be made to fail.
+    campaign.model.model.set_step_replay(false);
+    let (mut trial, _) = campaign.begin(Some(&next), 2);
+    campaign.steps(&mut trial, 2);
+    let executor = campaign.model.executor.clone();
+    executor.fail_submission_in.store(1, Ordering::SeqCst);
+    campaign.step(&mut trial).expect("one request failed");
+    let run = trial.runs()[0];
+    assert_eq!((run.errors, run.requests, run.correct), (1, 2, true));
+
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 2);
+    executor.fail_submission_in.store(1, Ordering::SeqCst);
+    assert_eq!(
+        campaign.step(&mut trial),
+        Err(KernelTrialError::NoLatency {
+            arm: Arm::Incumbent
+        })
+    );
+    campaign.model.model.set_step_replay(true);
+    campaign.assert_serves(Some(&n));
+}
+
+#[test]
+fn a_failing_incumbent_warm_up_stops_the_trial() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    campaign.model.model.set_step_replay(false);
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    let executor = campaign.model.executor.clone();
+    executor.fail_submission_in.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        campaign.step(&mut trial),
+        Err(KernelTrialError::WarmupFailed { index: 0, .. })
+    ));
+}
+
+#[test]
+fn peak_memory_is_the_total_less_the_least_free_seen() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 2);
+    // One reading a token.
+    campaign.free_memory(&[700, 400, 100, 600, 900]);
+    campaign.step(&mut trial).expect("a run");
+    assert_eq!(trial.runs()[0].peak_memory_bytes, 900);
+
+    campaign.free_memory(&[1000]);
+    assert_eq!(
+        campaign.step(&mut trial),
+        Err(KernelTrialError::DeviceMemoryTotalTooSmall {
+            total: 1000,
+            free: 1000
+        })
+    );
+}
+
+#[test]
+fn memory_that_is_not_reported_is_never_invented() {
+    let mut campaign = start();
+    let next = identity(&campaign.next);
+    assert_eq!(
+        campaign
+            .try_begin(Some(&next), workload(1), config())
+            .expect_err("no free memory"),
+        KernelTrialError::NoFreeMemory
+    );
+    campaign.free_memory(&[500]);
+    let no_total = KernelTrialConfig {
+        device_memory_bytes: None,
+        ..config()
+    };
+    assert_eq!(
+        campaign
+            .try_begin(Some(&next), workload(1), no_total)
+            .expect_err("no total"),
+        KernelTrialError::NoDeviceMemoryTotal
+    );
+    let mut trial = campaign
+        .try_begin(Some(&next), workload(1), config())
+        .expect("begins");
+    campaign.free_memory(&[]);
+    assert_eq!(
+        campaign.step(&mut trial),
+        Err(KernelTrialError::NoFreeMemory)
+    );
+
+    assert_eq!(device_total(16, Some(8)), Some(16));
+    assert_eq!(device_total(0, Some(8)), Some(8));
+    assert_eq!(device_total(0, Some(0)), None);
+}
+
+#[test]
+fn a_run_averages_its_requests_and_takes_the_p95_of_their_latencies() {
+    let timing = |ttft: f64, tpot: Option<f64>, end: f64| Timing {
+        ttft_us: Some(ttft),
+        tpot_us: tpot,
+        end_to_end_us: end,
+    };
+    let timings = [
+        timing(10.0, Some(1.0), 300.0),
+        timing(20.0, Some(3.0), 100.0),
+        timing(60.0, None, 200.0),
+    ];
+    let of = |primary| latencies(&timings, primary).expect("latencies");
+    assert_eq!(of(PrimaryLatency::EndToEnd), [200.0, 30.0, 2.0, 300.0]);
+    assert_eq!(of(PrimaryLatency::Ttft)[0], 30.0);
+    assert_eq!(of(PrimaryLatency::Tpot)[0], 2.0);
+    let many: Vec<Timing> = (1..=20)
+        .map(|end| timing(1.0, Some(1.0), f64::from(end)))
+        .collect();
+    assert_eq!(latencies(&many, PrimaryLatency::EndToEnd).unwrap()[3], 19.0);
+    assert!(latencies(&[timing(1.0, None, 2.0)], PrimaryLatency::EndToEnd).is_none());
+    assert!(latencies(&[], PrimaryLatency::EndToEnd).is_none());
+}
+
+#[test]
+fn a_hold_stops_promoting_and_not_measuring() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let operator = campaign.operator.clone();
+    campaign
+        .model
+        .model
+        .hold_kernel_promotions(&operator, "maintenance")
+        .expect("holds");
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.finish(&mut trial);
+    let evidence = trial
+        .comparison("held", 800, bootstrap())
+        .expect("comparable")
+        .evidence;
+    assert_eq!(
+        campaign
+            .model
+            .model
+            .submit_kernel_evidence(&operator, evidence, false),
+        Err(KernelPromotionError::Held {
+            reason: "maintenance".into()
+        })
+    );
+}
+
+#[test]
+fn a_trial_that_cannot_give_evidence_is_refused_at_the_start() {
+    let mut campaign = start();
+    let (n, next) = (identity(&campaign.n), identity(&campaign.next));
+    campaign.free_memory(&[500]);
+    let refused = |campaign: &mut Campaign, candidate, workload, config| {
+        campaign
+            .try_begin(candidate, workload, config)
+            .expect_err("refused")
+    };
+    assert_eq!(
+        refused(&mut campaign, Some(&n), workload(1), config()),
+        KernelTrialError::CandidateIsIncumbent
+    );
+    assert_eq!(
+        refused(&mut campaign, Some(&next), workload(0), config()),
+        KernelTrialError::EmptyWorkload
+    );
+    let few = KernelTrialConfig {
+        measured_pairs: PromotionPolicy::default().min_runs_per_generation() - 1,
+        ..config()
+    };
+    assert_eq!(
+        refused(&mut campaign, Some(&next), workload(1), few),
+        KernelTrialError::TooFewPairs {
+            required: 5,
+            found: 4
+        }
+    );
+    let bad: [(Change, &str); 4] = [
+        (
+            |request| {
+                request.parameters = GenerationParameters {
+                    temperature: 1.0,
+                    sampling_enabled: true,
+                    greedy: false,
+                    ..GenerationParameters::default()
+                }
+            },
+            "is not greedy",
+        ),
+        (
+            |request| request.parameters.prefix_scope = Some("shared".into()),
+            "takes the step path",
+        ),
+        (
+            |request| request.max_new_tokens = None,
+            "does not ask for two new tokens or more",
+        ),
+        (
+            |request| request.max_new_tokens = Some(1),
+            "does not ask for two new tokens or more",
+        ),
+    ];
+    for (change, reason) in bad {
+        let mut workload = workload(2);
+        change(&mut workload.requests[1]);
+        assert_eq!(
+            refused(&mut campaign, Some(&next), workload, config()),
+            KernelTrialError::Request { index: 1, reason }
+        );
+    }
+
+    let mut unstarted = load();
+    let delivery = unstarted.bundle("n");
+    let kernel = unstarted.deliver(&delivery);
+    let operator: OperatorId = kernel.operator.clone();
+    let begin = |model: &mut ProductionLoadedModel| {
+        model.begin_kernel_trial(&operator, Some(&identity(&kernel)), workload(1), config())
+    };
+    assert_eq!(
+        begin(&mut unstarted.model).expect_err("not started"),
+        KernelTrialError::Promotion(KernelPromotionError::NotStarted)
+    );
+    unstarted
+        .model
+        .start_kernel_promotions(
+            &operator,
+            target_of(ARCHITECTURE),
+            PromotionPolicy::default(),
+            windows(),
+        )
+        .expect("starts");
+    assert_eq!(
+        begin(&mut unstarted.model).expect_err("no free memory"),
+        KernelTrialError::NoFreeMemory
+    );
+}

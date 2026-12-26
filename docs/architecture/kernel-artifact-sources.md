@@ -304,9 +304,10 @@ that version, so it is the caller's word. A generation is what serves the
 operator: 0 is the built-in kernels, and `kernel_generation` numbers each
 delivered bundle. A bundle keeps its number once released and delivered again.
 
-The caller measures. Nothing runs a workload by itself: `compare_interleaved`
-turns the caller's interleaved runs into the evidence that
-`submit_kernel_evidence` takes. Evidence for another target never promotes.
+Nothing runs a workload by itself. `compare_interleaved` turns interleaved runs
+into the evidence that `submit_kernel_evidence` takes: the runs of a
+[kernel trial](#kernel-trial), or the caller's own. Evidence for another target
+never promotes.
 
 | Significant gain | Outcome |
 | --- | --- |
@@ -338,6 +339,50 @@ decisions, rollbacks and bars. `kernel_promotion_report` gives these, the target
 and the bundle in force. All of it lives as long as the Runtime. A pin is per
 operator, not per target: a Runtime with several Providers or Devices has one
 pin for all, and the target only scopes the evidence.
+
+### Kernel trial
+
+A kernel trial has a loaded model (`ProductionLoadedModel`) measure a candidate
+against what serves the operator. Either may be the built-in kernels.
+`begin_kernel_trial` takes the candidate, a workload and a `KernelTrialConfig`,
+and returns a `KernelTrial` that the caller holds. Each `step_kernel_trial` runs
+every request of the workload once on one arm. The caller chooses when, for
+example while idle: a step takes the model mutably, so no request runs beside
+it, and nothing is on the token path. A hold does not prevent a trial.
+
+The first two steps warm the incumbent and the candidate up and are not counted.
+A warm-up runs the workload three times: once with step replay off, to see what
+each arm dispatches, then twice so that the steps to replay are recorded.
+Measured runs then alternate, the incumbent first, for `measured_pairs` pairs,
+at least the policy's minimum. `comparison` then gives the `AbComparison` for
+`submit_kernel_evidence` or `submit_tuning_evidence`.
+
+A trial changes nothing that serves. An arm's pins are in force for one step
+only and are no swap: no report, campaign or rollback slot changes, and no
+kernel is released during a step. The trial holds both arms' pin sets, so their
+recordings stay between steps; once it is over or dropped, the next drain
+forgets them.
+
+A run records the mean TTFT and TPOT of its requests, the p95 of their
+end-to-end latencies and the primary latency the workload names. A step changes
+the pins, so its first request prepares its plans again and that time is in its
+TTFT, in both arms alike: prefer TPOT to judge a decode kernel. Its peak memory
+is the Device's total memory (declared, else configured) less the lowest free
+memory the Provider reports at a token. It includes the recordings of both arms,
+so it compares runs and is not the footprint of one kernel, and it only covers
+the Device of the trial's kernels. `free_device_memory_bytes`, the free memory
+at load, is the caller's word.
+
+A failed request counts as an error of its run. A greedy token that differs from
+the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
+trial is refused at the start if a request is not greedy, takes the step path or
+asks for fewer than two new tokens, or if the Provider reports no free memory.
+It ends with a named error if the pins changed between two steps, the candidate
+was revoked or released, an arm did not dispatch its kernel (or the built-in arm
+dispatched a delivered one), an incumbent warm-up request failed, or a run had
+no latency to measure. Another operator's change of pins ends it too.
+
+A trial has not run on CUDA.
 
 ### Hold
 

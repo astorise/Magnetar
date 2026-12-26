@@ -128,7 +128,7 @@ impl Runtime {
     }
 
     pub(crate) fn kernel_release_pending(&self) -> bool {
-        self.kernel_delivery.release_pending
+        self.kernel_delivery.release_pending && !self.kernel_delivery.trial_step
     }
 
     /// The first half of a drain: the sets of pins nobody holds any more.

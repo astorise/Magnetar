@@ -548,7 +548,7 @@ pub fn select_next_token(request: &SamplingRequest) -> Result<SamplingResult, Sa
     select_among(request, &candidates)
 }
 
-fn is_greedy(parameters: &GenerationParameters) -> bool {
+pub(crate) fn is_greedy(parameters: &GenerationParameters) -> bool {
     parameters.greedy || !parameters.sampling_enabled || parameters.temperature == 0.0
 }
 

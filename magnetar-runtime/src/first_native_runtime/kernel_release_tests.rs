@@ -15,8 +15,8 @@ use crate::{KernelSwapState, KernelSwapStatus};
 pub(super) struct Model {
     pub(super) model: ProductionLoadedModel,
     pub(super) executor: Arc<ReplayingExecutor>,
-    script: ScriptedProvider,
-    width: u64,
+    pub(super) script: ScriptedProvider,
+    pub(super) width: u64,
 }
 
 pub(super) fn load() -> Model {

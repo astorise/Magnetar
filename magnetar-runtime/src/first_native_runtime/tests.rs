@@ -6892,6 +6892,9 @@ pub(super) struct ReplayingExecutor {
     /// `ProviderExecutionApi` trait defaults did before this fixture
     /// existed.
     pub(super) divergent_kv_stored_bytes_report: AtomicBool,
+    /// Negates what the named Kernel writes, so that it computes other
+    /// tokens.
+    pub(super) skew_kernel: Mutex<Option<String>>,
     /// The `a` row count of each invocation writing the logits edge.
     pub(super) logits_rows: Mutex<Vec<u64>>,
     /// Weights reported held in two bytes a value.
@@ -6934,8 +6937,22 @@ impl ReplayingExecutor {
             zero_on_provider: AtomicBool::new(false),
             zeroed_tensors: AtomicU64::new(0),
             divergent_kv_stored_bytes_report: AtomicBool::new(false),
+            skew_kernel: Mutex::default(),
             logits_rows: Mutex::default(),
             compact_weights: Mutex::default(),
+        }
+    }
+
+    fn skew(&self, advertisement: &KernelAdvertisement, invocation: &KernelInvocation) {
+        if self.skew_kernel.lock().unwrap().as_ref() != Some(&advertisement.id.name) {
+            return;
+        }
+        for output in &invocation.outputs {
+            let id = output.resource.id.clone();
+            if let Some(mut tensor) = self.inner.read_tensor(&id) {
+                tensor.data = tensor.data.iter().map(|value| -value).collect();
+                self.inner.write_tensor(id, tensor);
+            }
         }
     }
 
@@ -7035,8 +7052,11 @@ impl ProviderExecutionApi for ReplayingExecutor {
                 invocation.clone(),
             ));
         }
-        self.inner
-            .submit_kernel(advertisement, operator, invocation, memory)
+        let handle = self
+            .inner
+            .submit_kernel(advertisement, operator, invocation, memory)?;
+        self.skew(advertisement, invocation);
+        Ok(handle)
     }
     fn complete_kernel(
         &self,
@@ -7312,6 +7332,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
                     "a replayed invocation failed",
                 )));
             }
+            self.skew(advertisement, &invocation);
         }
         self.state.lock().unwrap().replayed += 1;
         Ok(())
