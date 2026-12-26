@@ -21,7 +21,7 @@ use crate::ab_comparison::{
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::kernel_artifact_source::KernelBundleIdentity;
 use crate::kernel_registry::KernelPinSet;
-use crate::tuning_promotion::{HardwareTarget, PromotionPolicy};
+use crate::tuning_promotion::{HardwareTarget, PromotionPolicy, is_identifier};
 use crate::{KernelPinRefusal, KernelPromotionError, OperatorId};
 
 /// The latency a workload is judged on.
@@ -72,6 +72,10 @@ pub enum KernelTrialError {
         provider: String,
     },
     EmptyWorkload,
+    /// The workload or evidence id is not one a decision accepts.
+    InvalidId {
+        id: String,
+    },
     Request {
         index: usize,
         reason: &'static str,
@@ -126,6 +130,7 @@ impl fmt::Display for KernelTrialError {
                 write!(f, "the model does not run on Provider '{provider}'")
             }
             Self::EmptyWorkload => f.write_str("the workload has no request"),
+            Self::InvalidId { id } => write!(f, "'{id}' is not a valid identifier"),
             Self::Request { index, reason } => write!(f, "request {index} {reason}"),
             Self::TooFewPairs { required, found } => {
                 write!(f, "{found} measured pairs, {required} required")
@@ -231,6 +236,7 @@ impl KernelTrial {
         if !self.is_finished() {
             return Err(KernelTrialError::NotFinished);
         }
+        check_id(evidence_id)?;
         let spec = AbSpec {
             evidence_id: evidence_id.to_owned(),
             workload_id: self.workload.id.clone(),
@@ -334,6 +340,15 @@ pub(super) fn dispatch_fault(
     }
 }
 
+/// Refused before measuring: a decision would call the evidence malformed.
+fn check_id(id: &str) -> Result<(), KernelTrialError> {
+    if is_identifier(id) {
+        Ok(())
+    } else {
+        Err(KernelTrialError::InvalidId { id: id.to_owned() })
+    }
+}
+
 fn check_request(request: &ProductionGenerationRequest) -> Result<(), &'static str> {
     if !crate::sampling::is_greedy(&request.parameters) {
         return Err("is not greedy");
@@ -387,6 +402,7 @@ impl ProductionLoadedModel {
         if candidate == incumbent.as_ref() {
             return Err(Refusal::CandidateIsIncumbent);
         }
+        check_id(&workload.id)?;
         if workload.requests.is_empty() {
             return Err(Refusal::EmptyWorkload);
         }
