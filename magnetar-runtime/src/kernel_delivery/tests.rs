@@ -751,6 +751,18 @@ fn a_refused_release_is_reported_and_tried_again() {
     assert!(runtime.revoke_delivered_kernels(&delivery.trust).is_empty());
 }
 
+/// A release that cannot reach the Provider is a refusal, not a release: the
+/// kernel stays held until a drain can ask the Provider again.
+#[test]
+fn a_missing_provider_or_api_is_a_refused_release() {
+    let id = PreparedKernelIdAllocator::default().allocate();
+    let without_api: Arc<dyn Provider> = Arc::new(ReferenceCpuProvider::new());
+    let with_api: Arc<dyn Provider> = Arc::new(ScriptedProvider::new());
+    assert!(release_handle(None, &id).is_some(), "no Provider");
+    assert!(release_handle(Some(&without_api), &id).is_some(), "no API");
+    assert_eq!(release_handle(Some(&with_api), &id), None);
+}
+
 #[test]
 fn a_tampered_blob_is_refused() {
     let mut delivery = delivery("tampered");
@@ -1145,5 +1157,103 @@ fn a_delivered_archive_is_never_written_to_disk() {
                 "{name} must not touch the disk: found `{api}`"
             );
         }
+    }
+}
+
+#[test]
+fn a_served_manifest_with_another_digest_than_the_declared_one_is_refused() {
+    // The source serves another bundle whole, and that bundle is signed,
+    // evidenced and trusted: only the declared digest is wrong, so the refusal
+    // is the digest check's and nothing else.
+    let served = delivery("served");
+    let mut declared = delivery("declared");
+    declared.source.bytes = served.source.bytes.clone();
+    declared.descriptor.declared_size = served.source.bytes.len() as u64;
+    declared.signature = served.signature.clone();
+    declared.evidence = served.evidence.clone();
+    declared.identity = served.identity.clone();
+    let error = refused_before_the_provider(config(), &declared, KernelDeliveryStep::Ingestion);
+    assert_eq!(
+        error.cause,
+        KernelDeliveryCause::Refused("the manifest is not the one the source described".into()),
+        "{error}"
+    );
+}
+
+/// Permission is per format: a publisher's `nvidia:cubin` permission does not
+/// let the same publisher run another format.
+#[test]
+fn a_permission_for_one_format_does_not_cover_another() {
+    let delivery = delivery_with("shared-object", |manifest| {
+        manifest.artifacts[0].blob.format = KernelArtifactFormat::new("cpu", "shared-object");
+    });
+    refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Permission);
+}
+
+#[test]
+fn a_trusted_bundle_without_permission_names_the_missing_permission() {
+    let mut config = config();
+    config.kernel_execution = Default::default();
+    let error = refused_before_the_provider(
+        config,
+        &delivery("named-permission"),
+        KernelDeliveryStep::Permission,
+    );
+    let text = error.to_string();
+    assert!(text.contains("no execution permission"), "{text}");
+    for name in [REFERENCE_CPU_PROVIDER_NAME, "nvidia:cubin", PUBLISHER] {
+        assert!(text.contains(name), "{text}");
+    }
+}
+
+/// A revoked key, manifest digest or blob stays revoked when the same bundle
+/// is delivered again, even though the store it is delivered with no longer
+/// lists the revocation. The kernel is not selected again.
+#[test]
+fn a_revocation_survives_re_import_through_delivery() {
+    type Revoke = fn(&Delivery) -> KernelTrustStore;
+    let cases: [(&str, Revoke); 3] = [
+        ("key", |delivery| {
+            let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+            delivery.trust.clone().revoke_key(key_id)
+        }),
+        ("manifest", |delivery| {
+            delivery
+                .trust
+                .clone()
+                .revoke_manifest_digest(&delivery.descriptor.manifest_digest)
+        }),
+        ("blob", |delivery| {
+            delivery
+                .trust
+                .clone()
+                .revoke_manifest_digest(&delivery.blob())
+        }),
+    ];
+    for (case, revoke) in cases {
+        let delivery = delivery(case);
+        let (mut runtime, script) = runtime(config());
+        let kernel = delivery.deliver(&mut runtime).expect("delivered").kernel;
+        let revocations = runtime.revoke_delivered_kernels(&revoke(&delivery));
+        assert_eq!(revocations.len(), 1, "{case}");
+
+        let error = delivery.deliver(&mut runtime).expect_err(case);
+        assert_eq!(
+            script.requests.lock().unwrap().len(),
+            1,
+            "{case}: the Provider prepared the revoked bundle again"
+        );
+        assert_eq!(error.step, KernelDeliveryStep::Trust, "{case}: {error}");
+        assert!(
+            runtime.kernel_registry().is_kernel_revoked(&kernel),
+            "{case}"
+        );
+        assert!(
+            runtime
+                .kernel_registry()
+                .selectable_entries()
+                .all(|entry| entry.advertisement.id != kernel),
+            "{case}: a revoked kernel is selectable again"
+        );
     }
 }

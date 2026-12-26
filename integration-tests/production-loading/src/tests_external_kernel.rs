@@ -327,13 +327,14 @@ fn greedy(logits: &[f32]) -> u32 {
 }
 
 /// One greedy request step by step, revoking the kernel halfway. Returns the
-/// tokens, and whether a captured step still held the kernel at the
-/// revocation.
+/// tokens. Asserts that a captured step still held the kernel at the
+/// revocation, so that the captured-step branch is the one exercised, and that
+/// the request in flight kept the pins it started with.
 fn revoke_halfway(
     model: &mut ProductionLoadedModel,
     revoked: &KernelTrustStore,
     steps: usize,
-) -> (Vec<u32>, bool) {
+) -> Vec<u32> {
     let mut session = model
         .begin_step_session(PromptInput::PlainText(REAL_PROMPT.into()), steps)
         .expect("a step session opens");
@@ -351,6 +352,13 @@ fn revoke_halfway(
                 None => {}
                 Some(error) => panic!("release failed: {error:?}"),
             }
+            // The request in flight keeps the plans it started with: their
+            // pins still hold the revoked kernel's set, so it is an old set.
+            assert_eq!(
+                model.kernel_swap_report().old_pin_sets,
+                1,
+                "the request in flight keeps the old kernel"
+            );
         }
         let token = greedy(&model.step_decode(&mut session).expect("decode"));
         model
@@ -364,8 +372,13 @@ fn revoke_halfway(
             assert_eq!(again[0].release_error, None, "released once dropped");
         }
     }
+    assert!(
+        held,
+        "no captured step held the external kernel at the revocation: the \
+         captured-step revocation branch was not exercised"
+    );
     model.step_finish(&mut session).expect("finishes");
-    (tokens, held)
+    tokens
 }
 
 #[test]
@@ -568,16 +581,12 @@ fn external_kernel_serves_a_real_checkpoint() {
     assert!(dispatches > 0, "the external kernel never ran");
 
     let revoked = trusted.clone().revoke_key(bundle.signature.key_id.clone());
-    let (tokens, held) = revoke_halfway(&mut model, &revoked, expected.len());
+    let tokens = revoke_halfway(&mut model, &revoked, expected.len());
     assert_eq!(tokens, expected, "the built-in takes over unchanged");
-    if held {
-        println!(
-            "[cuda] a captured step held the external kernel: release refused, then \
-             accepted once the built-in took over"
-        );
-    } else {
-        println!("[cuda] the external kernel did NOT run inside a captured step");
-    }
+    println!(
+        "[cuda] a captured step held the external kernel: release refused, then \
+         accepted once the built-in took over"
+    );
     let after = run(&mut model, &mut memory);
     report("revoked", "request", &after);
     assert_eq!(after.tokens, expected);

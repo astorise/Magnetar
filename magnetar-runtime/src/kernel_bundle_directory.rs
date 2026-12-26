@@ -5,7 +5,7 @@
 use std::{
     fs,
     io::{self, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use crate::kernel_artifact_manifest::KernelBlobDigest;
@@ -24,15 +24,19 @@ pub struct KernelBundleDirectory {
 }
 
 impl KernelBundleDirectory {
-    /// The archive of `digest` and its length. The digest names a file only if
-    /// it is well formed, and a link is not followed.
-    fn archive(&self, digest: &KernelBlobDigest) -> Option<(PathBuf, u64)> {
+    /// The archive of `digest`, open, and its length as the open handle
+    /// reports it. The digest names a file only if it is well formed. The
+    /// path is opened once, without following a link, and only the handle is
+    /// trusted after that: a regular file that is swapped for a link once it
+    /// is open is still read as it was opened.
+    fn archive(&self, digest: &KernelBlobDigest) -> Option<(fs::File, u64)> {
         if !digest.is_well_formed() {
             return None;
         }
         let path = Path::new(&self.locator).join(format!("{}.tar", digest.value));
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        metadata.is_file().then_some((path, metadata.len()))
+        let file = open_without_following(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        metadata.is_file().then_some((file, metadata.len()))
     }
 
     fn descriptor(&self, digest: &KernelBlobDigest) -> Option<SourceBundleDescriptor> {
@@ -81,10 +85,11 @@ impl KernelArtifactSource for KernelBundleDirectory {
         offset: u64,
         max_bytes: usize,
     ) -> Result<Vec<u8>, SourceError> {
-        let (path, _) = self
+        let (mut file, _) = self
             .archive(manifest_digest)
             .ok_or_else(|| unavailable("the directory does not hold this bundle"))?;
-        let mut file = fs::File::open(path).map_err(io_error)?;
+        #[cfg(test)]
+        run_after_check();
         file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
         let mut chunk = Vec::new();
         file.take(max_bytes as u64)
@@ -120,6 +125,43 @@ impl Runtime {
                 Some((directory, descriptor))
             })
             .ok_or_else(|| unavailable("no configured kernel source holds this bundle"))
+    }
+}
+
+/// Opens `path` for reading, only if it is a regular file and not a link. A
+/// link or a FIFO is refused before the open, so a FIFO is never waited on.
+/// On Unix the opened handle must also be the file that was checked, by device
+/// and inode: a path swapped for a link between the check and the open names
+/// another file and is refused. No platform constant is used.
+fn open_without_following(path: &Path) -> io::Result<fs::File> {
+    let before = fs::symlink_metadata(path)?;
+    if !before.file_type().is_file() {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    let file = fs::File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = file.metadata()?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+thread_local! {
+    // Test seam: runs once, after a bundle is checked and before it is read.
+    static AFTER_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_check() {
+    let hook = AFTER_CHECK.with(|hook| hook.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

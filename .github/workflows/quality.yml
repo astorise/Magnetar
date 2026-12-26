@@ -532,8 +532,14 @@ jobs:
           set -euo pipefail
           sources=(--include='*.rs' --exclude='*tests.rs' --exclude-dir=tests)
           writes='fs::(write|create_dir|rename|copy|hard_link|remove)|File::(create|options)|OpenOptions|tempfile::'
+          # The Runtime's delivery path: the `kernel_*` modules and the
+          # first-native production wrapper, which reads the Component and
+          # manifest and hands them to `deliver_kernel`. `*tests.rs` files
+          # are excluded by `sources`, so test fixtures may write temp files.
           if grep -rnE "$writes" "${sources[@]}" --exclude=extraction.rs magnetar-kernel/src/ \
-              || grep -rnE "$writes" "${sources[@]}" magnetar-runtime/src/kernel_*; then
+              || grep -rnE "$writes" "${sources[@]}" magnetar-runtime/src/kernel_* \
+                  magnetar-runtime/src/first_native_runtime/production.rs \
+                  magnetar-runtime/src/first_native_runtime/kernel_*; then
             echo "::error::a kernel delivery module writes a file: delivered archives stay in memory"
             exit 1
           fi

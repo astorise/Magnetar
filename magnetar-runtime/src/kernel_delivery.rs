@@ -292,12 +292,24 @@ impl KernelDeliveryState {
     }
 }
 
-/// Why the Provider still holds `id`, if it does.
+/// Why the Provider still holds `id`, or why it cannot be asked: a missing
+/// Provider or a Provider without the preparation API is a refusal, so the
+/// kernel is not counted as released and the next drain asks again.
 fn release_handle(
     provider: Option<&Arc<dyn Provider>>,
     id: &PreparedKernelId,
 ) -> Option<KernelPreparationError> {
-    provider?.kernel_preparation_api()?.release(id).err()
+    let Some(provider) = provider else {
+        return Some(KernelPreparationError::ProviderFailure(format!(
+            "no Provider to release {id}"
+        )));
+    };
+    let Some(api) = provider.kernel_preparation_api() else {
+        return Some(KernelPreparationError::ProviderFailure(format!(
+            "the Provider cannot release {id}"
+        )));
+    };
+    api.release(id).err()
 }
 
 /// The Provider's preparation, released unless the Runtime keeps it.
@@ -799,6 +811,9 @@ impl Runtime {
                 signed: request.signature.is_some(),
                 // The verdict names a publisher only for a signature it verified.
                 signature_verified: trust.publisher.is_some(),
+                // Not computed here: `preparation_eligibility` above returns
+                // `NotQualified` for an unqualified candidate, so reaching this
+                // gate means the qualification is current.
                 qualification_current: true,
                 ..Default::default()
             },
@@ -1269,6 +1284,13 @@ struct ArchiveContents {
     blobs: BTreeMap<KernelBlobDigest, Arc<[u8]>>,
 }
 
+/// Entry cap for a delivered archive: the manifest plus its blobs and any
+/// directory entries. It equals `KernelManifestLimits::default().max_artifacts`
+/// (256). A bundle with 256 distinct embedded blobs also carries its manifest,
+/// so it needs 257 entries and this cap refuses it; the cap is kept as is.
+#[cfg(not(target_arch = "wasm32"))]
+const KERNEL_ARCHIVE_MAX_ENTRIES: usize = 256;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn validate_archive(
     bytes: &[u8],
@@ -1282,7 +1304,7 @@ fn validate_archive(
         bytes,
         &transaction.quotas.manifest_limits,
         &KernelExchangeArchiveLimits {
-            max_entries: 256,
+            max_entries: KERNEL_ARCHIVE_MAX_ENTRIES,
             max_entry_decompressed_bytes: limits.max_total_bytes,
             max_total_decompressed_bytes: limits.max_total_bytes,
         },

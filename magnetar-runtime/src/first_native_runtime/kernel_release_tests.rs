@@ -401,6 +401,9 @@ fn a_revocation_releases_under_a_running_request() {
     assert_eq!((report.revocations, report.releases), (1, 1));
 }
 
+/// Dropping a step session without `close()` drains nothing: its holds go
+/// with it, and the kernel is released by the next drain, here an explicit
+/// one.
 #[test]
 fn an_abandoned_session_holds_no_kernel() {
     let mut model = load();
@@ -409,9 +412,15 @@ fn an_abandoned_session_holds_no_kernel() {
     let (n, next) = model.two_generations();
     let session = model.session(3);
     assert!(model.launched_by_captures(&n));
+    model.pin(&next);
+    model.model.end_kernel_rollback(&next.operator);
+    assert_eq!(model.state(&n), ONE_REQUEST);
     drop(session);
-    model.replace(&next);
+    assert_eq!(model.state(&n), KernelSwapState::Draining { holders: 0 });
+    assert_eq!(model.released(), 0);
+    model.model.release_unused_kernels();
     assert_eq!(model.state(&n), KernelSwapState::Released);
+    assert_eq!(model.released(), 1);
     assert!(!model.launched_by_captures(&n));
 }
 
@@ -514,6 +523,20 @@ fn repeated_swaps_leave_nothing_behind() {
             marked = model.model.step_replay.marked_keys();
         }
     }
+    // Only two kernels alternate: the plans, recordings and captures made by
+    // round 3 serve every later round, so nothing grows.
+    let report = model.model.kernel_swap_report();
+    assert_eq!(report.old_pin_sets, 0);
+    assert_eq!(model.model.graph_cache.cached_plan_count(), plans);
+    assert_eq!(model.recordings(), recordings);
+    assert_eq!(captured(&model.executor).len(), captures);
+    assert_eq!(model.model.step_replay.marked_keys(), marked);
+    // The first pin, then 100 changes, each but the first of them back.
+    assert_eq!(
+        (report.swaps, report.rollbacks, report.releases),
+        (101, 99, 0)
+    );
+
     let bounded = |model: &Model| {
         let report = model.model.kernel_swap_report();
         assert_eq!(report.old_pin_sets, 0);
@@ -524,12 +547,6 @@ fn repeated_swaps_leave_nothing_behind() {
         assert!(model.model.step_replay.marked_keys() <= marked);
         report
     };
-    let report = bounded(&model);
-    // The first pin, then 100 changes, each but the first of them back.
-    assert_eq!(
-        (report.swaps, report.rollbacks, report.releases),
-        (101, 99, 0)
-    );
 
     for round in 0..100 {
         let delivery = model.bundle(&format!("new-{round}"));

@@ -306,3 +306,69 @@ fn a_listing_out_of_bounds_is_refused_whole() {
         );
     }
 }
+
+// Kernel Package Component Role (kernel-artifact-source spec): what the
+// `kernel-package` world exports, and where a served bundle is registered.
+
+const WIT: &str = include_str!("../../wit/kernel-source.wit");
+
+/// The statements of the `kernel-package` world body, and the names of the
+/// functions the WIT declares.
+fn wit_surface() -> (Vec<String>, BTreeSet<String>) {
+    let world = WIT
+        .split("world kernel-package {")
+        .nth(1)
+        .expect("the world is declared");
+    let body = world.split('}').next().expect("the world body");
+    let statements = body
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let functions = WIT
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .filter_map(|line| {
+            let (name, rest) = line.split_once(':')?;
+            rest.trim_start()
+                .starts_with("func")
+                .then(|| name.trim().to_owned())
+        })
+        .collect();
+    (statements, functions)
+}
+
+#[test]
+fn the_package_role_exports_only_the_listing_and_the_read() {
+    let (statements, functions) = wit_surface();
+    // No import: the Component cannot call the host, so it cannot select a
+    // Provider or a Device, register, or run anything.
+    assert_eq!(statements, ["export source"]);
+    // Only the listing and the read: no select and no handle function.
+    assert_eq!(
+        functions,
+        BTreeSet::from(["list-bundles".to_owned(), "read-chunk".to_owned()])
+    );
+    // A WIT resource or an owned or borrowed handle would let a handle cross.
+    assert!(!WIT.contains("resource"));
+    assert!(!WIT.contains("own<") && !WIT.contains("borrow<"));
+}
+
+#[test]
+fn a_bundle_a_package_serves_is_registered_under_provider_authority() {
+    use crate::kernel_registry::KernelRegistrationAuthority;
+
+    let source = source(1_000_000_000);
+    let delivery = delivery("kernel-package");
+    let (mut runtime, _) = runtime(config());
+    let delivered = deliver(&mut runtime, &delivery, &source, &signed(&source)).expect("delivered");
+    let entry = runtime
+        .kernel_registry()
+        .entries()
+        .find(|entry| entry.advertisement.id == delivered.kernel)
+        .expect("the delivered kernel is registered");
+    assert_eq!(entry.authority, KernelRegistrationAuthority::Provider);
+    assert!(!KernelRegistrationAuthority::Component.may_register_kernel());
+}
