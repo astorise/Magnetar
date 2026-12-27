@@ -58,7 +58,6 @@ fn measure(
     label: &str,
     candidate: &DeliveredKernel,
     expected: &[u32],
-    free_at_load: u64,
 ) -> AbComparison {
     let mut trial = model
         .begin_kernel_trial(
@@ -100,7 +99,7 @@ fn measure(
         );
     }
     let comparison = trial
-        .comparison(label, free_at_load, BOOTSTRAP)
+        .comparison(label, BOOTSTRAP)
         .expect("both arms gave the same tokens");
     println!(
         "[trial] {label}: TPOT gain {:.1} %, 95 % interval {:.1} to {:.1} %; {} steps in {:.1} s",
@@ -120,7 +119,6 @@ fn tune(
     model: &mut ProductionLoadedModel,
     candidate: &DeliveredKernel,
     expected: &[u32],
-    free_at_load: u64,
 ) -> CampaignPhase {
     let operator = &candidate.operator;
     // At most 10 minutes of runs, and 1 GiB more than when the campaign began.
@@ -136,7 +134,6 @@ fn tune(
     let config = KernelTunerConfig {
         trial: trial_config(),
         evidence_prefix: "device-test".into(),
-        free_device_memory_bytes: free_at_load,
         bootstrap: BOOTSTRAP,
     };
     let mut tuner =
@@ -172,7 +169,6 @@ fn tune(
 /// a campaign on them ended.
 fn measure_kernels(bench: &Bench<'_>) -> (PromotionDecision, CampaignPhase) {
     let n = bench.candidate("n");
-    let free_at_load = (bench.free_memory)().unwrap_or(STAND_IN_MEMORY);
     let mut model = bench.model(&n, None);
     let (expected, _) = generate(&mut model, bench, bench.tokens);
     let first = bench.deliver(&mut model, &n);
@@ -194,7 +190,7 @@ fn measure_kernels(bench: &Bench<'_>) -> (PromotionDecision, CampaignPhase) {
         .expect("promotions start");
 
     let mut decide = |label: &str, candidate: &DeliveredKernel| {
-        let comparison = measure(bench, &mut model, label, candidate, &expected, free_at_load);
+        let comparison = measure(bench, &mut model, label, candidate, &expected);
         let record = model
             .submit_kernel_evidence(&operator, comparison.evidence, false)
             .expect("the evidence is of what serves");
@@ -212,7 +208,7 @@ fn measure_kernels(bench: &Bench<'_>) -> (PromotionDecision, CampaignPhase) {
     decide("external-against-built-in", &first);
     let decision = decide("one-image-two-identities", &twin);
     // The second identity serves: the first one is its candidate.
-    let phase = tune(bench, &mut model, &first, &expected, free_at_load);
+    let phase = tune(bench, &mut model, &first, &expected);
     model.unload().expect("unloads");
     (decision, phase)
 }
