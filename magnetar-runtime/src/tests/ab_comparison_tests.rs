@@ -25,6 +25,7 @@ fn spec() -> AbSpec {
         candidate: PreparedKernelGeneration::new(2),
         incumbent: PreparedKernelGeneration::new(1),
         free_device_memory_bytes: 10 << 30,
+        loaded_memory_bytes: 0,
     }
 }
 

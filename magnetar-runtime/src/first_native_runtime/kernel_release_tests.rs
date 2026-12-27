@@ -10,9 +10,11 @@ use super::*;
 use crate::kernel_delivery::tests::{
     Delivery, ScriptedProvider, config, delivery_for, pin_refusal,
 };
-use crate::kernel_delivery::{DeliveredKernel, KernelPinRefusalReason};
+use crate::kernel_delivery::{
+    DeliveredKernel, KERNEL_SWAP_REASON_MAX_BYTES, KernelPinRefusalReason,
+};
 use crate::kernel_preparation::KernelPreparationError;
-use crate::{KernelSwapState, KernelSwapStatus};
+use crate::{KernelPinCause, KernelPinChange, KernelSwapState, KernelSwapStatus};
 
 pub(super) struct Model {
     pub(super) model: ProductionLoadedModel,
@@ -589,12 +591,98 @@ fn repeated_swaps_leave_nothing_behind() {
     let report = bounded(&model);
     assert_eq!((report.swaps, report.releases), (201, 100));
     assert_eq!(model.released(), 100);
-    let prepared = report
+    let held = report
         .kernels
         .iter()
-        .filter(|status| status.state != KernelSwapState::Released);
+        .filter(|status| status.state != KernelSwapState::Released)
+        .count();
     // The kernel pinned and the one kept.
-    assert_eq!(prepared.count(), 2);
+    assert_eq!(held, 2);
+    // The Provider's own count: the modules it prepared and has not released
+    // are the kernels the report still holds, and no more.
+    let prepared = model.script.script.requests.lock().unwrap().len();
+    assert_eq!(prepared - model.released(), held);
+}
+
+/// The Provider refuses to release a kernel while it is in use. The Runtime
+/// is dropped with the refusal, and it is reported rather than lost: the
+/// next attempt releases the kernel.
+#[test]
+fn a_refused_release_is_reported_when_the_runtime_is_dropped() {
+    let mut model = load();
+    let delivery = model.bundle("n");
+    let n = model.deliver(&delivery);
+    *model.script.script.in_use.lock().unwrap() = true;
+    let refused = model.model.runtime.refused_releases();
+    assert_eq!(refused, [(n.kernel.clone(), KernelPreparationError::InUse)]);
+    assert_eq!(model.released(), 0);
+
+    *model.script.script.in_use.lock().unwrap() = false;
+    assert_eq!(model.model.runtime.refused_releases(), []);
+    assert_eq!(model.released(), 1);
+}
+
+/// A revoked kernel that was in force is a pin change: the built-in kernels
+/// serve its operator from then on.
+#[test]
+fn a_revoked_pinned_kernel_is_the_last_change_of_its_operator() {
+    let mut model = load();
+    let delivery = model.bundle("n");
+    let n = model.deliver(&delivery);
+    model.pin(&n);
+    let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+    let revoked = delivery.trust.clone().revoke_key(key_id);
+    model.model.revoke_delivered_kernels(&revoked);
+    let report = model.model.kernel_swap_report();
+    assert_eq!(report.revocations, 1);
+    assert_eq!(
+        report.last_changes,
+        [KernelPinChange {
+            operator: n.operator.clone(),
+            from: Some(n.record.identity().clone()),
+            to: None,
+            cause: KernelPinCause::Revocation,
+        }]
+    );
+}
+
+/// A reason longer than the cap is kept cut to it, at a character boundary.
+#[test]
+fn a_swap_reason_is_kept_up_to_its_cap() {
+    let mut model = load();
+    let delivery = model.bundle("n");
+    let n = model.deliver(&delivery);
+    let long = "é".repeat(200);
+    model
+        .model
+        .swap_kernel_pin(&n.operator, Some(n.record.identity()), &long)
+        .expect("pins");
+    let kept = |model: &Model| match &model.model.kernel_swap_report().last_changes[0].cause {
+        KernelPinCause::Swap { reason } => reason.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(kept(&model), "é".repeat(KERNEL_SWAP_REASON_MAX_BYTES / 2));
+
+    model
+        .model
+        .swap_kernel_pin(&n.operator, None, &"a".repeat(1000))
+        .expect("unpins");
+    assert_eq!(kept(&model).len(), KERNEL_SWAP_REASON_MAX_BYTES);
+}
+
+/// A refused swap changes nothing in the last changes.
+#[test]
+fn a_refused_swap_leaves_the_last_changes_untouched() {
+    let mut model = load();
+    let (n, _) = model.two_generations();
+    let before = model.model.kernel_swap_report().last_changes;
+    assert_eq!(before.len(), 1);
+    let unknown = model.bundle("never-delivered").identity;
+    let refused = model
+        .model
+        .swap_kernel_pin(&n.operator, Some(&unknown), "refused");
+    assert!(refused.is_err());
+    assert_eq!(model.model.kernel_swap_report().last_changes, before);
 }
 
 #[test]

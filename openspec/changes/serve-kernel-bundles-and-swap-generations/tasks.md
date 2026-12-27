@@ -71,7 +71,7 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 4.3 and 
 
 - [x] 5.1 `docs/architecture/kernel-artifact-sources.md`: the kernel-package world, embedded and resolvable bundles, leases, promotion boundary, drain, rollback.
 - [x] 5.2 `docs/architecture/component-runtime.md`: the kernel-package role and its empty import set.
-- [x] 5.3 RFC acceptance criteria 1, 2, 3, 6, 7 and 8 (section 13), checked against the tests.
-  - Note (2026-12-25): 1, 2 and 3 are met and ticked in the RFC, with the tests that show them. 6, 7 and 8 are shown by task 4.3 on a real GPU, for kernels changed by a pin and delivered as compiled code, so nothing is compiled between two decode steps.
+- [x] 5.3 RFC acceptance criteria 1, 2 and 3 (section 13), checked against the tests.
+  - Note (2026-12-25): 1, 2 and 3 are met and ticked in the RFC, with the tests that show them. Criteria 6, 7 and 8 are not ticked: they are open on a GPU (RFC section 13 unticks them, and its follow-up of lot 2 says why). Task 4.3's GPU run is cited for the swap, but its job was marked failed, and its note covers neither CUDA Graphs captures, nor rollback, nor revocation.
 - [x] 5.4 `docs/architecture/kernel-artifact-sources.md`: the promotion policy (bands, significance, guarded metrics, per-target scope, automatic rollback) and its parameters.
   - Note (2026-12-25): the "Promotion" section covers them for the live path.

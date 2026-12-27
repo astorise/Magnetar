@@ -54,6 +54,7 @@ fn evidence(gain: i32, ci: i32) -> AbEvidence {
         candidate_peak_memory_bytes: 1 << 30,
         candidate_p95_latency_us: 100,
         free_device_memory_bytes: 10 << 30,
+        loaded_memory_bytes: 0,
     }
 }
 
@@ -480,6 +481,43 @@ fn free_memory_rule_is_exactly_ninety_percent() {
         PromotionDecision::Reject(RejectReason::FreeMemoryBudgetExceeded {
             bytes: 901,
             free_bytes: 1000,
+        })
+    );
+}
+
+#[test]
+fn free_memory_rule_counts_only_what_the_candidate_adds_over_the_loaded_memory() {
+    // Device of 100 units. The model occupies 55 at load, so 45 is free.
+    // The candidate's peak is 60: it adds 5, well within 90 percent of 45.
+    let mut adds_little = evidence(120, 40);
+    adds_little.candidate_peak_memory_bytes = 60;
+    adds_little.loaded_memory_bytes = 55;
+    adds_little.free_device_memory_bytes = 45;
+    assert_eq!(decide(&adds_little), PromotionDecision::AutoPromote);
+
+    // A peak of 96 adds 41, above 90 percent of 45 (40.5): refused on the
+    // added figure, not on the full peak.
+    let mut adds_too_much = adds_little.clone();
+    adds_too_much.candidate_peak_memory_bytes = 96;
+    assert_eq!(
+        decide(&adds_too_much),
+        PromotionDecision::Reject(RejectReason::FreeMemoryBudgetExceeded {
+            bytes: 41,
+            free_bytes: 45,
+        })
+    );
+
+    // The absolute peak budget still compares the full peak: 81 is over 80
+    // even though it adds only 2.
+    let policy = PromotionPolicy::new(5, 20, Some(80), None).unwrap();
+    let mut over_budget = adds_little.clone();
+    over_budget.candidate_peak_memory_bytes = 81;
+    over_budget.loaded_memory_bytes = 79;
+    assert_eq!(
+        decide_promotion(&over_budget, &target(), &policy).decision,
+        PromotionDecision::Reject(RejectReason::PeakMemoryOverBudget {
+            bytes: 81,
+            budget_bytes: 80,
         })
     );
 }

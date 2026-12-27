@@ -1195,6 +1195,7 @@ fn assert_not_promoted_from(
         candidate_peak_memory_bytes: 1,
         candidate_p95_latency_us: 1,
         free_device_memory_bytes: 1 << 30,
+        loaded_memory_bytes: 0,
     };
 
     assert_eq!(

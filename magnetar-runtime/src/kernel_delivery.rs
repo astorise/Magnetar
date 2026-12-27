@@ -23,6 +23,9 @@ mod release;
 mod trial;
 mod tuning;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(crate) use trial::TrialPinError;
+
 pub use campaign_result::{
     KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
 };
@@ -331,6 +334,17 @@ impl KernelDeliveryState {
             ..Self::default()
         }
     }
+}
+
+/// The longest swap reason kept; a longer one is cut at a character boundary.
+pub const KERNEL_SWAP_REASON_MAX_BYTES: usize = 256;
+
+fn kept_reason(reason: &str) -> String {
+    let mut end = reason.len().min(KERNEL_SWAP_REASON_MAX_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_owned()
 }
 
 /// Why the Provider still holds `id`, or why it cannot be asked: a missing
@@ -1164,6 +1178,16 @@ impl Runtime {
                     .revoked_manifests
                     .insert(identity.manifest_digest().clone());
                 if was_pinned {
+                    // The built-in kernels serve from here: a pin change.
+                    let change = KernelPinChange {
+                        operator: operator.clone(),
+                        from: Some(identity.clone()),
+                        to: None,
+                        cause: KernelPinCause::Revocation,
+                    };
+                    self.kernel_delivery
+                        .last_changes
+                        .insert(operator.clone(), change);
                     let refusal = KernelPinRefusal {
                         operator: operator.clone(),
                         bundle: identity,
@@ -1197,7 +1221,8 @@ impl Runtime {
     /// swapping back to it is the rollback. Only later requests see the
     /// change. The kernel replaced stays prepared until the operator's next
     /// swap or [`Self::end_kernel_rollback`]. [`Self::kernel_swap_report`]
-    /// keeps `reason` until the next change.
+    /// keeps `reason` until the next change, cut to
+    /// [`KERNEL_SWAP_REASON_MAX_BYTES`].
     pub fn swap_kernel_pin(
         &mut self,
         operator: &OperatorId,
@@ -1208,7 +1233,7 @@ impl Runtime {
             return Err(KernelSwapError::BlankReason);
         }
         let cause = KernelPinCause::Swap {
-            reason: reason.to_owned(),
+            reason: kept_reason(reason),
         };
         self.change_kernel_pin(operator, bundle, cause)
             .map_err(KernelSwapError::Refused)
