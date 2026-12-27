@@ -3,8 +3,11 @@
 //! and the campaign in the Runtime decides.
 //!
 //! The host starts the campaign, advances the ticks, and calls
-//! [`ProductionLoadedModel::step_kernel_tuning`] while it is idle. The tuner
-//! keeps no copy of the phase. A rollback after promotion stays with
+//! [`ProductionLoadedModel::step_kernel_tuning`] while it is idle. Idle is the
+//! host's contract, and the types enforce it on one loaded model: a request and
+//! a step both take the model mutably, so they never overlap. A host that
+//! shares the model across threads holds its lock for both. The tuner keeps no
+//! copy of the phase. A rollback after promotion stays with
 //! `observe_promoted_kernel`.
 //!
 //! - **Compute** is charged in microseconds: what a step took, a failed one
@@ -13,7 +16,11 @@
 //!   above the highest already charged, starting from the memory in use when
 //!   the tuner's first trial of the campaign began.
 
-use std::{error::Error, fmt};
+use std::{
+    error::Error,
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::kernel_trial::{Clock, monotonic_clock};
 use super::*;
@@ -29,16 +36,18 @@ use crate::tuning_promotion::is_identifier;
 /// round number (20) and two separators.
 const MAX_EVIDENCE_PREFIX: usize = 128 - 71 - 20 - 2;
 
+/// The evidence rounds of every tuner in the process. A round is numbered
+/// once, so two tuners with one prefix never give two evidence ids alike.
+static EVIDENCE_ROUNDS: AtomicU64 = AtomicU64::new(0);
+
 /// How a [`KernelTuner`] measures.
 #[derive(Clone, Debug)]
 pub struct KernelTunerConfig {
     pub trial: KernelTrialConfig,
-    /// Evidence ids are `<prefix>:<manifest digest>:<n>`. At most 35
-    /// characters of `[A-Za-z0-9_.:+-]`. Another tuner of the same operator
-    /// takes another prefix.
+    /// Evidence ids are `<prefix>:<manifest digest>:<round>`, the round
+    /// numbered across the process, so tuners may share a prefix. At most 35
+    /// characters of `[A-Za-z0-9_.:+-]`.
     pub evidence_prefix: String,
-    /// What was free at load.
-    pub free_device_memory_bytes: u64,
     pub bootstrap: Bootstrap,
 }
 
@@ -103,7 +112,6 @@ pub struct KernelTuner {
     /// The campaign the turn and the charged memory are of.
     campaign: Option<u64>,
     turn: Option<Turn>,
-    pub(super) evidence: u64,
     charged_memory: Option<u64>,
     clock: Clock,
 }
@@ -132,7 +140,6 @@ impl KernelTuner {
             config,
             campaign: None,
             turn: None,
-            evidence: 0,
             charged_memory: None,
             clock: monotonic_clock(),
         })
@@ -143,12 +150,13 @@ impl KernelTuner {
         self.clock = clock;
     }
 
-    fn evidence_id(&self, candidate: &KernelBundleIdentity) -> String {
+    /// The id of the next round's evidence, `<prefix>:<digest>:<round>`.
+    pub(super) fn next_evidence_id(&self, candidate: &KernelBundleIdentity) -> String {
+        let round = EVIDENCE_ROUNDS.fetch_add(1, Ordering::Relaxed);
         format!(
-            "{}:{}:{}",
+            "{}:{}:{round}",
             self.config.evidence_prefix,
             signed_digest_string(candidate.manifest_digest()),
-            self.evidence
         )
     }
 }
@@ -173,8 +181,9 @@ pub(super) fn canary_sample(runs: &[RunSample]) -> CanarySample {
 }
 
 impl ProductionLoadedModel {
-    /// Takes the next step of the operator's tuning campaign: at most one run
-    /// of one arm, or the submission of a finished trial.
+    /// Takes the next step of the operator's tuning campaign: at most one step
+    /// of one arm of a trial, or the submission of a finished trial. A step of
+    /// a warm-up runs the workload three times; a measured run, once.
     ///
     /// A campaign that is over runs nothing. A running one of a held operator
     /// is refused, and goes on once the hold is lifted. A candidate that gives
@@ -329,14 +338,9 @@ impl ProductionLoadedModel {
         candidate: &KernelBundleIdentity,
         turn: Turn,
     ) -> Result<KernelTuningStep, KernelTuningError> {
-        let id = tuner.evidence_id(candidate);
-        tuner.evidence += 1;
+        let id = tuner.next_evidence_id(candidate);
         // Also for a canary: it refuses a candidate whose tokens differ.
-        let comparison = turn.trial.comparison(
-            &id,
-            tuner.config.free_device_memory_bytes,
-            tuner.config.bootstrap,
-        );
+        let comparison = turn.trial.comparison(&id, tuner.config.bootstrap);
         let sample = canary_sample(turn.trial.runs());
         // The trial's pins are forgotten before the campaign swaps any.
         drop(turn.trial);

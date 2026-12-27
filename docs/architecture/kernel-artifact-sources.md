@@ -354,9 +354,10 @@ A kernel trial has a loaded model (`ProductionLoadedModel`) measure a candidate
 against what serves the operator. Either may be the built-in kernels.
 `begin_kernel_trial` takes the candidate, a workload and a `KernelTrialConfig`,
 and returns a `KernelTrial` that the caller holds. Each `step_kernel_trial` runs
-every request of the workload once on one arm. The caller chooses when, for
-example while idle: a step takes the model mutably, so no request runs beside
-it, and nothing is on the token path. A hold does not prevent a trial.
+one arm once: every request of the workload once, or, for a warm-up step, three
+times (see below). The caller chooses when, for example while idle: a step takes
+the model mutably, so no request runs beside it, and nothing is on the token
+path. A hold does not prevent a trial.
 
 The first two steps warm the incumbent and the candidate up and are not counted.
 A warm-up runs the workload three times: once with the replay of steps and
@@ -380,15 +381,20 @@ is the Device's total memory (declared, else configured) less the lowest free
 memory the Provider reports at a token. It includes the recordings of both arms,
 so it compares runs and is not the footprint of one kernel, and it only covers
 the Device of the trial's kernels. Memory taken and given back between two
-tokens is not seen: a delivered kernel can declare none, but a built-in one may
-use some. `free_device_memory_bytes`, the free memory
-at load, is the caller's word.
+readings is not seen: a delivered kernel can declare none, but a built-in one may
+use some. The Provider is read at the start of each request and at every
+token. A peak inside a request's prefill, before its first token, is seen only
+through the reading at the start: the Runtime has no other reading there.
+`free_device_memory_bytes` of the evidence is the free memory the trial read when
+it began, not a figure of the caller.
 
 A failed request counts as an error of its run. A greedy token that differs from
 the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
 trial is refused at the start if a request is not greedy, takes the step path or
 asks for fewer than two new tokens, if the workload's id is not a valid
-identifier, or if the Provider reports no free memory.
+identifier, or if the Provider reports no free memory. A Provider that stops
+reporting in the middle of a step ends the trial with the same error, after the
+memory it did report is charged.
 It only runs on the loaded model that began it: a step on another is refused,
 and the trial goes on.
 It ends with a named error if the pins changed between two steps, the candidate
@@ -478,15 +484,21 @@ a clock or runs on a token step.
 
 A host with a loaded model can leave the measuring to a `KernelTuner`. It starts
 the campaign, advances the ticks, and calls
-`ProductionLoadedModel::step_kernel_tuning` while it is idle. One call does at
-most one run of one arm of a [kernel trial](#kernel-trial), or gives the campaign
-a finished one: evidence, or a canary window. A canary window is a whole trial.
+`ProductionLoadedModel::step_kernel_tuning` while it is idle. Idle is the host's
+contract, and on one loaded model the types enforce it: a request and a step both
+take the model mutably, so a step never runs during a request. A host that shares
+the model across threads holds its lock for both. One call does at most one step
+of one arm of a [kernel trial](#kernel-trial): a measured run, or a warm-up step,
+which runs the workload three times. Or it gives the campaign a finished trial:
+evidence, or a canary window. A canary window is a whole trial.
 Its sample is the mean p95 of each arm, the candidate rounded up and the
 incumbent down. After every run the tuner charges the campaign the microseconds
-the step took and the rise of the Device memory peak, in bytes. A campaign
+the step took and the rise of the Device memory peak, in bytes, the memory of a step that fails
+included. A campaign
 started again, even over the same candidates, gets a trial of its own and its own
-charges. Nothing is
-measured while the operator is held or once the campaign is over. A candidate
+charges. Evidence ids are `<prefix>:<manifest digest>:<round>`, the round numbered
+across the process, so two tuners never give one id, whatever prefix they share.
+Nothing is measured while the operator is held or once the campaign is over. A candidate
 that gives other tokens than what serves, or that the workload never runs, is
 given up: the next one takes its turn, or the campaign stops if it was in its
 canary. Another error of a trial is returned and the trial starts again, within

@@ -10,8 +10,9 @@
 //! The trial holds both arms' sets of pins, so their recordings stay until it
 //! is over or dropped. The peak memory of a run therefore includes the
 //! recordings of both arms: it compares runs, and is not the footprint of one
-//! kernel. It is read at every token, so what a step takes and gives back is
-//! not in it. Only the Device of the trial's kernels is measured.
+//! kernel. It is read at the start of each request and at every token, so
+//! what a step takes and gives back between two readings is not in it. Only
+//! the Device of the trial's kernels is measured.
 
 use std::{error::Error, fmt, ops::ControlFlow, sync::Arc, time::Duration};
 
@@ -21,7 +22,7 @@ use crate::ab_comparison::{
 };
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::kernel_artifact_source::KernelBundleIdentity;
-use crate::kernel_registry::KernelPinSet;
+use crate::kernel_registry::{KernelPinSet, KernelRegistryError};
 use crate::tuning_promotion::{HardwareTarget, PromotionPolicy, is_identifier};
 use crate::{KernelPinRefusal, KernelPromotionError, OperatorId};
 
@@ -95,6 +96,9 @@ pub enum KernelTrialError {
         total: u64,
         free: u64,
     },
+    /// The pins of an arm could not be put back after its step: what serves
+    /// is not what it was.
+    PinsNotRestored(KernelRegistryError),
     /// A swap, promotion, rollback or revocation changed the pins.
     ServingChanged,
     CandidateRevoked,
@@ -148,6 +152,9 @@ impl fmt::Display for KernelTrialError {
                     f,
                     "total Device memory {total} is not above the free {free}"
                 )
+            }
+            Self::PinsNotRestored(error) => {
+                write!(f, "the pins of an arm were not put back: {error}")
             }
             Self::ServingChanged => f.write_str("what serves changed during the trial"),
             Self::CandidateRevoked => f.write_str("the candidate is revoked"),
@@ -206,6 +213,8 @@ pub struct KernelTrial {
     arms: [TrialArm; 2],
     device: DeviceId,
     total_memory: u64,
+    /// The free Device memory the trial read when it began: the evidence's.
+    free_at_start: u64,
     /// The most Device memory seen in use: at the start, then in any run.
     used_at_start: u64,
     most_used: u64,
@@ -240,12 +249,11 @@ impl KernelTrial {
 
     /// The evidence of a finished trial, for
     /// [`ProductionLoadedModel::submit_kernel_evidence`] or
-    /// [`ProductionLoadedModel::submit_tuning_evidence`].
-    /// `free_device_memory_bytes` is what was free at load.
+    /// [`ProductionLoadedModel::submit_tuning_evidence`]. Its free memory is
+    /// the one the trial read when it began, not a figure of the caller.
     pub fn comparison(
         &self,
         evidence_id: &str,
-        free_device_memory_bytes: u64,
         bootstrap: Bootstrap,
     ) -> Result<AbComparison, KernelTrialError> {
         if !self.is_finished() {
@@ -258,7 +266,7 @@ impl KernelTrial {
             target: self.target.clone(),
             candidate: self.arms[1].generation,
             incumbent: self.arms[0].generation,
-            free_device_memory_bytes,
+            free_device_memory_bytes: self.free_at_start,
         };
         compare_interleaved(&spec, &self.runs, &self.policy, bootstrap)
             .map_err(KernelTrialError::Comparison)
@@ -318,6 +326,8 @@ struct Pass {
     first_error: Option<(usize, InferenceApiError)>,
     errors: u64,
     least_free: Option<u64>,
+    /// A reading found the Provider reporting no free memory.
+    unreported: bool,
 }
 
 impl Pass {
@@ -326,6 +336,15 @@ impl Pass {
             .iter()
             .zip(reference)
             .all(|(tokens, expected)| tokens.as_ref().is_none_or(|tokens| tokens == expected))
+    }
+
+    fn read(&mut self, free: Option<u64>) {
+        match free {
+            Some(free) => {
+                self.least_free = Some(self.least_free.map_or(free, |least| least.min(free)));
+            }
+            None => self.unreported = true,
+        }
     }
 }
 
@@ -400,21 +419,54 @@ fn check_request(request: &ProductionGenerationRequest) -> Result<(), &'static s
     Ok(())
 }
 
-/// One arm's pins in force. Dropped, on every path out of a step, it puts
-/// back what served.
+/// One arm's pins in force. [`Self::leave`] puts back what served and reports
+/// a failure. Dropped without it, on a panic, it still tries to put it back.
 struct ArmInForce<'a> {
     model: &'a mut ProductionLoadedModel,
     operator: OperatorId,
-    previous: Vec<KernelId>,
+    /// `None` once left.
+    previous: Option<Vec<KernelId>>,
+}
+
+impl ArmInForce<'_> {
+    fn leave(mut self) -> Result<(), KernelTrialError> {
+        let previous = self.previous.take().unwrap_or_default();
+        self.model.runtime.take_pinned_dispatches();
+        self.model.runtime.set_trial_step(false);
+        self.model
+            .runtime
+            .leave_trial_arm(&self.operator, &previous)
+            .map_err(KernelTrialError::PinsNotRestored)
+    }
 }
 
 impl Drop for ArmInForce<'_> {
     fn drop(&mut self) {
-        self.model.runtime.take_pinned_dispatches();
-        self.model
-            .runtime
-            .leave_trial_arm(&self.operator, &self.previous);
-        self.model.runtime.set_trial_step(false);
+        // Only a panic gets here: nothing can be returned from a drop. The next
+        // step then finds other pins than the trial began with, and stops.
+        if let Some(previous) = self.previous.take() {
+            self.model.runtime.take_pinned_dispatches();
+            let _ = self
+                .model
+                .runtime
+                .leave_trial_arm(&self.operator, &previous);
+            self.model.runtime.set_trial_step(false);
+        }
+    }
+}
+
+/// The step replay flags of a warm-up, put back when it ends on any path,
+/// a panic included.
+struct ReplayFlags {
+    replay: StepReplay,
+    enabled: bool,
+    prefill: bool,
+}
+
+impl Drop for ReplayFlags {
+    fn drop(&mut self) {
+        self.replay.set_enabled(self.enabled);
+        self.replay.set_prefill_enabled(self.prefill);
     }
 }
 
@@ -466,10 +518,7 @@ impl ProductionLoadedModel {
                 .map_err(Refusal::Promotion)?;
         }
         let incumbent_pins = self.runtime.kernel_registry().pins().clone();
-        let candidate_pins = self
-            .runtime
-            .trial_pin_set(operator, candidate)
-            .map_err(Refusal::Pin)?;
+        let candidate_pins = self.runtime.trial_pin_set(operator, candidate)?;
         // A refusal below leaves a set the next drain forgets.
         self.runtime.set_trial_step(false);
 
@@ -525,6 +574,7 @@ impl ProductionLoadedModel {
             arms,
             device,
             total_memory,
+            free_at_start: free,
             used_at_start: used,
             most_used: used,
             reference: Vec::new(),
@@ -549,7 +599,8 @@ impl ProductionLoadedModel {
             return Err(KernelTrialError::OtherModel);
         }
         let progress = self.run_trial_step(trial);
-        if progress.as_ref().map_or(true, |progress| progress.finished) {
+        // A failed step ends the trial, and so does the last one.
+        if !matches!(&progress, Ok(progress) if !progress.finished) {
             trial.end();
         }
         progress
@@ -591,15 +642,20 @@ impl ProductionLoadedModel {
         let in_force = ArmInForce {
             model: self,
             operator: trial.operator.clone(),
-            previous,
+            previous: Some(previous),
         };
-        if warmup {
-            in_force.model.warm_up(trial, index, arm)?;
+        // The arm's pins are put back whatever the step did, and a failure to
+        // put them back is an error of the step too.
+        let outcome = if warmup {
+            in_force.model.warm_up(trial, index, arm)
         } else {
-            let run = in_force.model.measure(trial, arm, index)?;
-            trial.runs.push(run);
-        }
-        drop(in_force);
+            in_force.model.measure(trial, arm, index).map(|run| {
+                trial.runs.push(run);
+            })
+        };
+        let left = in_force.leave();
+        outcome?;
+        left?;
         trial.steps += 1;
         Ok(KernelTrialProgress {
             arm,
@@ -611,7 +667,8 @@ impl ProductionLoadedModel {
 
     /// The first pass runs with the replay of steps and prefills off: a
     /// replay reports no dispatch. The other two let the arm's steps warm and
-    /// then record, so that measured runs replay them.
+    /// then record, so that measured runs replay them. The flags are put back
+    /// when the warm-up ends, on every path.
     fn warm_up(
         &mut self,
         trial: &mut KernelTrial,
@@ -619,17 +676,21 @@ impl ProductionLoadedModel {
         arm: Arm,
     ) -> Result<(), KernelTrialError> {
         self.runtime.count_pinned_dispatches();
-        let replay = self.step_replay.is_enabled();
-        let prefill_replay = self.step_replay.prefill_enabled();
+        let flags = ReplayFlags {
+            replay: self.step_replay.clone(),
+            enabled: self.step_replay.is_enabled(),
+            prefill: self.step_replay.prefill_enabled(),
+        };
         for pass in 0..3 {
-            self.step_replay.set_enabled(replay && pass > 0);
+            self.step_replay.set_enabled(flags.enabled && pass > 0);
             self.step_replay
-                .set_prefill_enabled(prefill_replay && pass > 0);
-            let pass = self.run_workload(trial);
-            self.step_replay.set_enabled(replay);
-            self.step_replay.set_prefill_enabled(prefill_replay);
-            let pass = pass?;
+                .set_prefill_enabled(flags.prefill && pass > 0);
+            let pass = self.run_workload(trial)?;
+            // The memory of a pass is charged even when the pass fails.
             trial.note_free_memory(pass.least_free);
+            if pass.unreported {
+                return Err(KernelTrialError::NoFreeMemory);
+            }
             if arm == Arm::Incumbent {
                 if let Some((index, error)) = pass.first_error {
                     return Err(KernelTrialError::WarmupFailed {
@@ -667,6 +728,9 @@ impl ProductionLoadedModel {
     ) -> Result<RunSample, KernelTrialError> {
         let pass = self.run_workload(trial)?;
         trial.note_free_memory(pass.least_free);
+        if pass.unreported {
+            return Err(KernelTrialError::NoFreeMemory);
+        }
         let no_latency = KernelTrialError::NoLatency { arm };
         let [primary, ttft, tpot, p95] =
             latencies(&pass.timings, trial.workload.primary).ok_or(no_latency.clone())?;
@@ -710,25 +774,19 @@ impl ProductionLoadedModel {
         for (index, request) in trial.workload.requests.iter().enumerate() {
             let mut tokens = Vec::new();
             let mut arrivals = Vec::new();
-            let mut unreported = false;
+            // Read at the start of the request, so that a peak before its first
+            // token is seen, and again at each token.
+            pass.read(provider.free_memory_bytes(&trial.device));
             let started = (trial.clock)();
             let generation = self.generate_streaming(request.clone(), None, &mut |event| {
                 if let GenerationStreamEvent::Token { token_id, .. } = event {
                     arrivals.push((trial.clock)());
                     tokens.push(token_id);
-                    match provider.free_memory_bytes(&trial.device) {
-                        Some(free) => {
-                            pass.least_free = Some(pass.least_free.map_or(free, |l| l.min(free)));
-                        }
-                        None => unreported = true,
-                    }
+                    pass.read(provider.free_memory_bytes(&trial.device));
                 }
                 ControlFlow::Continue(())
             });
             let ended = (trial.clock)();
-            if unreported {
-                return Err(KernelTrialError::NoFreeMemory);
-            }
             if let Err(error) = generation {
                 pass.errors += 1;
                 pass.first_error.get_or_insert((index, error));

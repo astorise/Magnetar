@@ -73,13 +73,14 @@ impl Campaign {
             .begin_kernel_trial(&self.operator, candidate, workload, config)
     }
 
-    /// A trial on a scripted clock, with 500 bytes of the 1000 free.
+    /// A trial on a scripted clock. Begin reads 800 bytes of the 1000 free,
+    /// and the steps that follow read 500.
     fn begin(
         &mut self,
         candidate: Option<&DeliveredKernel>,
         requests: usize,
     ) -> (KernelTrial, Pace) {
-        self.free_memory(&[500]);
+        self.free_memory(&[800, 500]);
         let candidate = candidate.map(identity);
         let mut trial = self
             .try_begin(candidate.as_ref(), workload(requests), config())
@@ -132,7 +133,7 @@ fn a_faster_candidate_is_measured_and_promoted() {
     let (n, next) = (campaign.n.clone(), campaign.next.clone());
     let (mut trial, pace) = campaign.begin(Some(&next), 1);
     assert_eq!(
-        trial.comparison("early", 800, bootstrap()),
+        trial.comparison("early", bootstrap()),
         Err(KernelTrialError::NotFinished)
     );
 
@@ -169,13 +170,13 @@ fn a_faster_candidate_is_measured_and_promoted() {
 
     // Refused without losing the runs: a valid id then gives the comparison.
     assert_eq!(
-        trial.comparison("not valid", 800, bootstrap()),
+        trial.comparison("not valid", bootstrap()),
         Err(KernelTrialError::InvalidId {
             id: "not valid".into()
         })
     );
     let comparison = trial
-        .comparison("measured", 800, bootstrap())
+        .comparison("measured", bootstrap())
         .expect("comparable");
     assert_eq!(comparison.evidence.gain_permille, 110);
     assert_eq!(comparison.evidence.workload_id, "qwen-decode");
@@ -224,7 +225,7 @@ fn the_built_in_kernels_are_a_candidate_and_an_incumbent() {
         .expect("unpins");
     let (mut trial, _) = campaign.begin(Some(&n), 1);
     campaign.finish(&mut trial);
-    assert!(trial.comparison("back", 800, bootstrap()).is_ok());
+    assert!(trial.comparison("back", bootstrap()).is_ok());
     campaign.assert_serves(None);
 }
 
@@ -421,7 +422,7 @@ fn a_candidate_with_other_tokens_is_not_comparable() {
         assert_eq!(run.correct, run.arm == Arm::Incumbent, "{run:?}");
     }
     assert_eq!(
-        trial.comparison("wrong", 800, bootstrap()),
+        trial.comparison("wrong", bootstrap()),
         Err(KernelTrialError::Comparison(AbRefusal::CorrectnessFailed {
             run: 1
         }))
@@ -563,7 +564,7 @@ fn a_hold_stops_promoting_and_not_measuring() {
     let (mut trial, _) = campaign.begin(Some(&next), 1);
     campaign.finish(&mut trial);
     let evidence = trial
-        .comparison("held", 800, bootstrap())
+        .comparison("held", bootstrap())
         .expect("comparable")
         .evidence;
     assert_eq!(
@@ -674,4 +675,107 @@ fn a_trial_that_cannot_give_evidence_is_refused_at_the_start() {
         begin(&mut unstarted.model).expect_err("no free memory"),
         KernelTrialError::NoFreeMemory
     );
+}
+
+#[test]
+fn the_evidence_takes_the_free_memory_the_trial_read_at_begin() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    // Begin reads 800 free; the readings of the steps are not the evidence's.
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.free_memory(&[900]);
+    campaign.finish(&mut trial);
+    let comparison = trial
+        .comparison("from-begin", bootstrap())
+        .expect("comparable");
+    assert_eq!(comparison.evidence.free_device_memory_bytes, 800);
+}
+
+#[test]
+fn a_panic_in_a_warm_up_puts_the_replay_flags_back() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let n = campaign.n.clone();
+    campaign.model.model.step_replay.set_enabled(true);
+    campaign.model.model.step_replay.set_prefill_enabled(true);
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    // The first pass of a warm-up runs with the replay off: the clock fails then.
+    trial.set_clock(Arc::new(|| -> Duration { panic!("the clock fails") }));
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| campaign.step(&mut trial)));
+    assert!(outcome.is_err());
+    let replay = &campaign.model.model.step_replay;
+    assert!(replay.is_enabled());
+    assert!(replay.prefill_enabled());
+    campaign.assert_serves(Some(&n));
+}
+
+#[test]
+fn pins_that_cannot_be_put_back_are_reported() {
+    let mut campaign = start();
+    let n = campaign.n.clone();
+    let delivery = campaign.model.bundle("n+2");
+    let third = campaign.model.deliver(&delivery);
+    let mut revoking = delivery.trust.clone();
+    revoking
+        .revoked_manifest_digests
+        .insert(crate::kernel_artifact_source::signed_digest_string(
+            identity(&third).manifest_digest(),
+        ));
+    campaign
+        .model
+        .model
+        .runtime
+        .revoke_delivered_kernels(&revoking);
+    // A revoked kernel cannot be pinned again, so putting it back is refused.
+    let operator = n.operator.clone();
+    assert!(matches!(
+        campaign
+            .model
+            .model
+            .runtime
+            .leave_trial_arm(&operator, std::slice::from_ref(&third.kernel)),
+        Err(crate::kernel_registry::KernelRegistryError::KernelRevoked { .. })
+    ));
+}
+
+#[test]
+fn the_reading_at_a_request_start_counts_towards_the_peak() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 2);
+    // Six readings for one request of five tokens. The first is taken before
+    // the first token, the last at the fifth token: a run that reads only at
+    // its tokens never sees the 100 bytes free.
+    campaign.free_memory(&[900, 900, 900, 900, 900, 100]);
+    campaign.step(&mut trial).expect("a run");
+    assert_eq!(trial.runs()[0].peak_memory_bytes, 900);
+}
+
+#[test]
+fn the_memory_of_a_pass_that_stops_reporting_is_charged() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let script = campaign.model.script.script.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 2);
+    campaign.free_memory(&[200]);
+    // The clock is read at the request's start, then at its first token: from
+    // there the Provider reports no free memory.
+    let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = calls.clone();
+    trial.set_clock(Arc::new(move || {
+        let call = counter.fetch_add(1, Ordering::SeqCst);
+        if call == 1 {
+            script.free_memory.lock().unwrap().clear();
+        }
+        Duration::from_micros(call * 100)
+    }));
+    assert_eq!(
+        campaign.step(&mut trial),
+        Err(KernelTrialError::NoFreeMemory)
+    );
+    // The reading before the first token was 200 free, and it is charged.
+    assert_eq!(trial.most_used(), 800);
 }
