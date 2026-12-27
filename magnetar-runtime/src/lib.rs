@@ -72,10 +72,11 @@ pub use magnetar_kernel::kernel_execution_plan;
 pub use magnetar_kernel::kernel_execution_trust;
 pub mod kernel_delivery;
 pub use kernel_delivery::{
-    DeliveredKernel, KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest,
-    KernelDeliveryStep, KernelPinRefusal, KernelPinRefusalReason, KernelPreparationTicket,
-    KernelPromotionError, KernelPromotionReport, KernelRevocation, KernelSwapReport,
-    KernelSwapState, KernelSwapStatus, PreparedKernelDelivery,
+    DeliveredKernel, KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
+    KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest, KernelDeliveryStep,
+    KernelPinRefusal, KernelPinRefusalReason, KernelPreparationTicket, KernelPromotionError,
+    KernelPromotionReport, KernelRevocation, KernelSwapReport, KernelSwapState, KernelSwapStatus,
+    PreparedKernelDelivery,
 };
 pub mod kernel_execution_config;
 pub mod kernel_generation_leases;

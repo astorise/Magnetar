@@ -341,6 +341,78 @@ and the bundle in force. All of it lives as long as the Runtime. A pin is per
 operator, not per target: a Runtime with several Providers or Devices has one
 pin for all, and the target only scopes the evidence.
 
+## Campaign results
+
+A campaign run outside the Runtime proposes its result as a JSON document. It
+names a delivered bundle and what was measured of it, and
+`submit_campaign_result` decides it. The document grants nothing: it loads no
+code, permits no publisher and qualifies no bundle. Nothing in this repository
+produces or signs one.
+
+```json
+{
+  "schema": "magnetar.kernel-campaign-result.v1",
+  "id": "campaign-1",
+  "operator": {"namespace": "...", "name": "...", "version": 1, "family": "..."},
+  "target": {"provider": "...", "driver_major": 12, "architecture": "sm_86"},
+  "candidate": "sha256:<64 lowercase hex>",
+  "based_on": null,
+  "workload": "qwen-decode",
+  "interleaved": true,
+  "candidate_runs": 5,
+  "incumbent_runs": 5,
+  "gain_permille": 110,
+  "gain_lower_bound_permille": 80,
+  "correctness_passed": true,
+  "guards": {
+    "ttft": {"regression_permille": 0, "significant": false},
+    "tpot": {"regression_permille": 0, "significant": false},
+    "p95_latency": {"regression_permille": 0, "significant": false},
+    "peak_memory": {"regression_permille": 0, "significant": false},
+    "error_rate": {"regression_permille": 0, "significant": false}
+  },
+  "candidate_peak_memory_bytes": 1048576000,
+  "candidate_p95_latency_us": 900,
+  "requested_privileges": []
+}
+```
+
+Every field is required and no other is accepted. A CPU target has
+`"cpu": {"model": "...", "features": []}` instead of `architecture`. `candidate`
+and `based_on` are manifest digests; `based_on` is the bundle measured against,
+`null` for the built-in kernels. The free device memory is not in the document:
+the caller passes it.
+
+The signature is an Ed25519 `SignatureRecord` over `sha256:<hex>` of the
+document's exact bytes, carried beside it. The deployment decides who may sign
+results by the `KernelTrustStore` it passes: its publisher keys, revoked keys
+and revoked digests. A revoked digest refuses the document or the candidate it
+names, as does the revocation of a blob of the candidate or of the key that
+signed its bundle. Its pinned digests are not read. A signed measurement is the signer's
+word: the Runtime does not measure again.
+
+The result is refused, and nothing changes, at the first of these:
+
+1. it is over the size or nesting limit, has a duplicate key, or a field is
+   wrong;
+2. it is unsigned;
+3. the document or key is revoked, the key is not authorized, or the signature
+   does not verify;
+4. it asks for an execution privilege;
+5. the store revokes the candidate's manifest;
+6. the operator's promotions are not started;
+7. its target is not theirs;
+8. `based_on` is not the bundle in force;
+9. the candidate was not delivered to this Runtime for the operator, or is
+   revoked there, or the store revokes one of its blobs or its signer. Delivery required trust, permission and qualification evidence, so
+   this is the qualification check.
+
+Then the measurements are decided as in [Promotion](#promotion). The record
+returned says whether the candidate was promoted: a gain of 7% waits for an
+operator's approval, and a rolled back result is barred. An explicit
+`swap_kernel_pin` back to the previous bundle bars nothing: the same document
+can promote again until its digest, or the candidate's, is revoked.
+
 ## Release
 
 `ProductionLoadedModel` releases a kernel nothing uses any more. A host that

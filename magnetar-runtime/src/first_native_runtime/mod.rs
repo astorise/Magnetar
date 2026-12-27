@@ -71,6 +71,12 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine"
+))]
+mod kernel_campaign_tests;
 #[cfg(test)]
 mod kernel_delivery_tests;
 #[cfg(all(

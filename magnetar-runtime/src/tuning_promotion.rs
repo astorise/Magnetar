@@ -1,7 +1,5 @@
-//! Promotion decisions for tuned kernel generations, automatic rollback, and
-//! admission of externally produced recommendations
-//! (`serve-kernel-bundles-and-swap-generations` tasks 3.1, 3.3 and 3.4;
-//! `run-bounded-external-autotuning` tasks 3.1 and 3.3).
+//! Promotion decisions for tuned kernel generations and automatic rollback
+//! (`serve-kernel-bundles-and-swap-generations` tasks 3.1, 3.3 and 3.4).
 //!
 //! This is pure decision logic. It does not measure a workload, compute a
 //! bootstrap interval, swap a generation in a Provider or read a wall clock.
@@ -20,21 +18,15 @@
 //! - [`TargetPromotionController`]: promotion records, automatic rollback
 //!   within an observation window and a rollback window, and the bar on
 //!   re-promotion until new evidence is presented.
-//! - [`ExternalRecommendation`] and [`admit_recommendation`]: admission of an
-//!   externally produced recommendation. It is accepted only when it is signed,
-//!   current, not revoked, compatible with the current target, and requests no
-//!   execution privilege. Any violation is a named rejection and the current
-//!   generation continues.
 //!
-//! The bootstrap that produces the gain interval is `ab_comparison`, and the
-//! swap of the pinned kernel is `kernel_delivery::promotion`, which drives a
-//! controller per operator. Not wired: the cryptographic check of a signature.
-//! It is an injected trait, so this module has no crypto dependency.
+//! The bootstrap that produces the gain interval is `ab_comparison`. The swap
+//! of the pinned kernel is `kernel_delivery::promotion`, which drives a
+//! controller per operator. A result measured outside the Runtime enters as a
+//! signed document through `Runtime::submit_campaign_result`.
 
 use crate::binding::ProviderBinding;
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::tuning_policy::PREFILL_FREE_MEMORY_BUDGET_PERCENT;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -104,7 +96,7 @@ impl std::error::Error for TuningPromotionError {}
 
 /// Whether `value` is a valid identifier: non-empty, at most 128 bytes, and
 /// made only of ASCII letters, digits and `_ . : + -`.
-fn is_identifier(value: &str) -> bool {
+pub(crate) fn is_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value.bytes().all(|byte| {
@@ -937,241 +929,4 @@ fn regression_in(
             regression_permille,
         },
     )
-}
-
-// ---------------------------------------------------------------------
-// Admission of an external recommendation (autotuning tasks 3.1 and 3.3)
-// ---------------------------------------------------------------------
-
-/// A detached signature, carried beside the payload it covers. The signature
-/// is identified by its signer key and the digest it signs. Checking the
-/// signature is the caller's job, through [`DetachedSignatureCheck`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DetachedSignature {
-    pub signer_key_id: String,
-    /// The digest that was signed, as `sha256:<hex>`. It must equal the payload digest.
-    pub signed_digest: String,
-}
-
-/// Verifies a detached signature. Injected so this module carries no crypto
-/// dependency. A production implementation checks the signature bytes against the
-/// trusted key of `signer_key_id`.
-pub trait DetachedSignatureCheck {
-    /// Whether the signature by `signer_key_id` over `signed_digest` is valid.
-    fn verifies(&self, signer_key_id: &str, signed_digest: &str) -> bool;
-}
-
-/// An externally produced recommendation: a candidate generation for one target,
-/// with the revision it was produced against. It is inert data. It names no
-/// execution authority, and a non-empty `requested_privileges` is itself a
-/// rejection.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExternalRecommendation {
-    pub recommendation_id: String,
-    pub target: HardwareTarget,
-    pub generation: PreparedKernelGeneration,
-    /// The generation the campaign was run against.
-    pub based_on_generation: PreparedKernelGeneration,
-    /// The digest of the canonical payload, as `sha256:<hex>`. Admission
-    /// recomputes it with [`ExternalRecommendation::canonical_digest`] and
-    /// refuses a recommendation whose fields do not hash to it, so a signature
-    /// over this digest covers the fields that admission acts on.
-    pub payload_digest: String,
-    pub signature: Option<DetachedSignature>,
-    /// Execution privileges the recommendation asks for. Must be empty.
-    pub requested_privileges: BTreeSet<String>,
-}
-
-impl ExternalRecommendation {
-    /// The digest of the fields admission acts on, as `sha256:<hex>`: the
-    /// recommendation id, the hardware target, the candidate and base
-    /// generations and the requested privileges. Every field is length-prefixed
-    /// under a domain tag, so two different payloads never share an encoding,
-    /// and the privileges are hashed in sorted order. The digest and the
-    /// signature are not part of the payload.
-    pub fn canonical_digest(&self) -> String {
-        fn field(hasher: &mut Sha256, bytes: &[u8]) {
-            hasher.update((bytes.len() as u64).to_be_bytes());
-            hasher.update(bytes);
-        }
-        let mut hasher = Sha256::new();
-        field(&mut hasher, b"magnetar.external-recommendation.v1");
-        field(&mut hasher, self.recommendation_id.as_bytes());
-        field(&mut hasher, self.target.key().as_bytes());
-        field(&mut hasher, &self.generation.value().to_be_bytes());
-        field(&mut hasher, &self.based_on_generation.value().to_be_bytes());
-        hasher.update((self.requested_privileges.len() as u64).to_be_bytes());
-        for privilege in &self.requested_privileges {
-            field(&mut hasher, privilege.as_bytes());
-        }
-        let digest = hasher.finalize();
-        let mut text = String::from("sha256:");
-        for byte in digest {
-            text.push_str(&format!("{byte:02x}"));
-        }
-        text
-    }
-}
-
-/// What admission checks against.
-pub struct AdmissionContext<'a> {
-    /// The hardware target of this Runtime.
-    pub current_target: &'a HardwareTarget,
-    /// The current qualified generation. It is the one that continues on rejection.
-    pub current_generation: PreparedKernelGeneration,
-    /// Signer keys the operator trusts.
-    pub trusted_signers: &'a BTreeSet<String>,
-    /// Signer keys that have been revoked.
-    pub revoked_signers: &'a BTreeSet<String>,
-    /// Recommendation ids that have been revoked.
-    pub revoked_recommendations: &'a BTreeSet<String>,
-    /// Verifies the detached signature.
-    pub signature_check: &'a dyn DetachedSignatureCheck,
-}
-
-/// A named reason an external recommendation is not admitted.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AdmissionRejection {
-    /// A field is empty or outside the identifier alphabet.
-    Malformed { field: &'static str },
-    /// The recommendation id is revoked.
-    RecommendationRevoked,
-    /// The payload digest is not the digest of the recommendation's fields, so
-    /// the signature does not cover what admission would act on.
-    PayloadDigestMismatch,
-    /// The recommendation carries no signature.
-    Unsigned,
-    /// The signer key is revoked.
-    SignerRevoked,
-    /// The signer key is not trusted.
-    SignerUntrusted,
-    /// The signature covers a digest other than the payload digest.
-    SignedDigestMismatch,
-    /// The signature does not verify.
-    SignatureNotVerified,
-    /// The recommendation asks for an execution privilege.
-    ExecutionPrivilegeRequested { privilege: String },
-    /// The recommendation was produced for another hardware target.
-    TargetMismatch,
-    /// The campaign ran against an older generation than the current one.
-    Stale {
-        based_on: PreparedKernelGeneration,
-        current: PreparedKernelGeneration,
-    },
-    /// The campaign claims a generation newer than the Runtime has.
-    BasedOnFutureGeneration {
-        based_on: PreparedKernelGeneration,
-        current: PreparedKernelGeneration,
-    },
-}
-
-/// The result of admitting a recommendation.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AdmissionOutcome {
-    /// Admitted. The candidate becomes eligible for an A/B comparison with
-    /// [`decide_promotion`]. It is not active, and admission grants no execution
-    /// privilege.
-    Accepted {
-        recommendation_id: String,
-        generation: PreparedKernelGeneration,
-    },
-    /// Not admitted. `continuing` is the current qualified generation, which
-    /// stays in use.
-    Rejected {
-        reason: AdmissionRejection,
-        continuing: PreparedKernelGeneration,
-    },
-}
-
-/// Admits or rejects an external recommendation. Checks run in this order, and
-/// the first failure is the rejection: well-formed fields, not revoked, signed by a
-/// trusted and unrevoked signer over the payload digest, verified, no execution
-/// privilege, the current target, not stale and not from the future.
-pub fn admit_recommendation(
-    recommendation: &ExternalRecommendation,
-    context: &AdmissionContext<'_>,
-) -> AdmissionOutcome {
-    match check_admission(recommendation, context) {
-        Ok(()) => AdmissionOutcome::Accepted {
-            recommendation_id: recommendation.recommendation_id.clone(),
-            generation: recommendation.generation,
-        },
-        Err(reason) => AdmissionOutcome::Rejected {
-            reason,
-            continuing: context.current_generation,
-        },
-    }
-}
-
-fn check_admission(
-    recommendation: &ExternalRecommendation,
-    context: &AdmissionContext<'_>,
-) -> Result<(), AdmissionRejection> {
-    if !is_identifier(&recommendation.recommendation_id) {
-        return Err(AdmissionRejection::Malformed {
-            field: "recommendation id",
-        });
-    }
-    if !is_identifier(&recommendation.payload_digest) {
-        return Err(AdmissionRejection::Malformed {
-            field: "payload digest",
-        });
-    }
-    if context
-        .revoked_recommendations
-        .contains(&recommendation.recommendation_id)
-    {
-        return Err(AdmissionRejection::RecommendationRevoked);
-    }
-    let signature = recommendation
-        .signature
-        .as_ref()
-        .ok_or(AdmissionRejection::Unsigned)?;
-    if context.revoked_signers.contains(&signature.signer_key_id) {
-        return Err(AdmissionRejection::SignerRevoked);
-    }
-    if !context.trusted_signers.contains(&signature.signer_key_id) {
-        return Err(AdmissionRejection::SignerUntrusted);
-    }
-    if signature.signed_digest != recommendation.payload_digest {
-        return Err(AdmissionRejection::SignedDigestMismatch);
-    }
-    if !context
-        .signature_check
-        .verifies(&signature.signer_key_id, &signature.signed_digest)
-    {
-        return Err(AdmissionRejection::SignatureNotVerified);
-    }
-    if let Some(privilege) = recommendation.requested_privileges.iter().next() {
-        return Err(AdmissionRejection::ExecutionPrivilegeRequested {
-            privilege: privilege.clone(),
-        });
-    }
-    if recommendation.target != *context.current_target {
-        return Err(AdmissionRejection::TargetMismatch);
-    }
-    if context
-        .current_generation
-        .is_newer_than(recommendation.based_on_generation)
-    {
-        return Err(AdmissionRejection::Stale {
-            based_on: recommendation.based_on_generation,
-            current: context.current_generation,
-        });
-    }
-    if recommendation
-        .based_on_generation
-        .is_newer_than(context.current_generation)
-    {
-        return Err(AdmissionRejection::BasedOnFutureGeneration {
-            based_on: recommendation.based_on_generation,
-            current: context.current_generation,
-        });
-    }
-    // Last, so a tampered field is still named by its own check when it has one.
-    // A signature is trusted only over the digest of the fields acted on.
-    if recommendation.canonical_digest() != recommendation.payload_digest {
-        return Err(AdmissionRejection::PayloadDigestMismatch);
-    }
-    Ok(())
 }
