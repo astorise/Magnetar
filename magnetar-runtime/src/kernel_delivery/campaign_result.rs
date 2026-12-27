@@ -303,7 +303,8 @@ impl Runtime {
     /// `trust`: not its manifest, a blob or the key that signed the bundle.
     /// Delivery required trust, permission and qualification evidence, so this
     /// is the qualification check. `free_device_memory_bytes` is the caller's,
-    /// a fact of this machine.
+    /// a fact of this machine. The document has no loaded-memory figure, so
+    /// the free-memory rule compares the full candidate peak (loaded memory 0).
     ///
     /// A refusal changes neither the pin nor the promotions.
     pub fn submit_campaign_result(
@@ -410,6 +411,10 @@ impl Runtime {
             candidate_peak_memory_bytes: result.candidate_peak_memory_bytes,
             candidate_p95_latency_us: result.candidate_p95_latency_us,
             free_device_memory_bytes,
+            // The signed document carries no loaded figure, so the peak is
+            // compared in full, as before the A3 reading. A caller-supplied
+            // free figure has no trial behind it.
+            loaded_memory_bytes: 0,
         };
         self.submit_kernel_evidence(operator, evidence, operator_approves_manual)
             .map_err(Refusal::Promotion)

@@ -689,6 +689,8 @@ fn the_evidence_takes_the_free_memory_the_trial_read_at_begin() {
         .comparison("from-begin", bootstrap())
         .expect("comparable");
     assert_eq!(comparison.evidence.free_device_memory_bytes, 800);
+    // Total 1000 less the 800 free that begin read: 200 was in use at load.
+    assert_eq!(comparison.evidence.loaded_memory_bytes, 200);
 }
 
 #[test]

@@ -267,6 +267,7 @@ impl KernelTrial {
             candidate: self.arms[1].generation,
             incumbent: self.arms[0].generation,
             free_device_memory_bytes: self.free_at_start,
+            loaded_memory_bytes: self.used_at_start,
         };
         compare_interleaved(&spec, &self.runs, &self.policy, bootstrap)
             .map_err(KernelTrialError::Comparison)

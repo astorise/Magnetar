@@ -128,6 +128,7 @@ impl Campaign {
             candidate,
             incumbent,
             free_device_memory_bytes: 8 << 30,
+            loaded_memory_bytes: 0,
         };
         let bootstrap = Bootstrap {
             resamples: DEFAULT_RESAMPLES,

@@ -102,6 +102,9 @@ pub struct AbSpec {
     pub incumbent: PreparedKernelGeneration,
     /// Free device memory at load, in bytes, passed through to the evidence.
     pub free_device_memory_bytes: u64,
+    /// Device memory in use when the trial began, in bytes, passed through to
+    /// the evidence. It is already counted in the candidate's peak.
+    pub loaded_memory_bytes: u64,
 }
 
 /// The bootstrap parameters: how many resamples, and the seed of the generator.
@@ -366,6 +369,7 @@ pub fn compare_interleaved(
         candidate_peak_memory_bytes,
         candidate_p95_latency_us,
         free_device_memory_bytes: spec.free_device_memory_bytes,
+        loaded_memory_bytes: spec.loaded_memory_bytes,
     };
     Ok(AbComparison {
         evidence,

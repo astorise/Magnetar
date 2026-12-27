@@ -386,7 +386,12 @@ use some. The Provider is read at the start of each request and at every
 token. A peak inside a request's prefill, before its first token, is seen only
 through the reading at the start: the Runtime has no other reading there.
 `free_device_memory_bytes` of the evidence is the free memory the trial read when
-it began, not a figure of the caller.
+it began, not a figure of the caller. `loaded_memory_bytes` is the memory in use
+at that reading (the device total less that free memory). It is already counted in
+the candidate's peak, so the free-memory rule (at most 90 percent of the free
+memory at load) compares the memory the candidate adds, the peak less the loaded
+memory, and the absolute peak budget still compares the full peak. A campaign
+result document carries no loaded figure, so its evidence compares the full peak.
 
 A failed request counts as an error of its run. A greedy token that differs from
 the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
