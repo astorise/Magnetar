@@ -375,6 +375,13 @@ pub fn compare_interleaved(
     })
 }
 
+/// The p95 latency of an arm as the tail guard compares it: the mean over its
+/// runs. NaN without a run.
+pub(crate) fn mean_p95_us(runs: &[RunSample], arm: Arm) -> f64 {
+    let rows: Vec<_> = runs.iter().filter(|run| run.arm == arm).map(row).collect();
+    sum_rows(&rows)[P95] / rows.len() as f64
+}
+
 fn count_arm(runs: &[RunSample], arm: Arm) -> Result<u32, AbRefusal> {
     let count = runs.iter().filter(|run| run.arm == arm).count();
     u32::try_from(count).map_err(|_| AbRefusal::TooManyRuns)
