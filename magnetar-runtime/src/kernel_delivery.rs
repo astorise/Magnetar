@@ -304,6 +304,10 @@ pub(crate) struct KernelDeliveryState {
     /// order first asked for. A number outlives its kernel.
     generations: BTreeMap<OperatorId, Vec<KernelBundleIdentity>>,
     promotions: BTreeMap<OperatorId, promotion::OperatorPromotion>,
+    /// Digests of the signed campaign results that promoted a candidate. A
+    /// result in the set is refused as a replay. Only promotions are kept: a
+    /// result that waits for an operator or is rejected changes nothing.
+    promoted_results: BTreeSet<KernelBlobDigest>,
     /// Whether a kernel or an old set of pins may be waiting for release.
     release_pending: bool,
     /// A kernel trial is running one of its arms: nothing is released.
