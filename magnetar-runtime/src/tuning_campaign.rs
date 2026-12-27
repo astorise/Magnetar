@@ -285,10 +285,11 @@ pub enum TuningCampaignError {
     ReleasedCandidate {
         bundle: Box<KernelBundleIdentity>,
     },
-    /// The candidate was prepared by another Provider than the target's.
-    OtherProviderCandidate {
+    /// The candidate was prepared by another Provider, or for another
+    /// architecture, than the target's: `reason` says which.
+    ElsewhereCandidate {
         bundle: Box<KernelBundleIdentity>,
-        provider: String,
+        reason: Box<KernelPromotionError>,
     },
     /// The candidate was rolled back: only new evidence can promote it.
     BarredCandidate {
@@ -350,11 +351,9 @@ impl fmt::Display for TuningCampaignError {
             Self::ReleasedCandidate { bundle } => {
                 write!(f, "candidate {} is released", named(bundle))
             }
-            Self::OtherProviderCandidate { bundle, provider } => write!(
-                f,
-                "candidate {} was delivered to Provider '{provider}'",
-                named(bundle)
-            ),
+            Self::ElsewhereCandidate { bundle, reason } => {
+                write!(f, "candidate {}: {reason}", named(bundle))
+            }
             Self::BarredCandidate { bundle } => {
                 write!(f, "candidate {} is barred", named(bundle))
             }
