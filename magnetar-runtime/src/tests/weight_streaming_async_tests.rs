@@ -2264,3 +2264,138 @@ fn reference_cpu_declared_upload_validates_and_undeclared_movements_are_refused(
         "an undeclared movement kind remains refused"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Teardown (issue #694 box 6): a refused Provider release keeps the device
+// allocation counted
+// ---------------------------------------------------------------------------
+
+mod teardown {
+    use super::*;
+
+    /// Delegates to a Reference CPU executor, except that it refuses to drop
+    /// Provider storage: `release_tensor` fails and the stored bytes stay.
+    struct RefusingReleaseApi {
+        inner: Arc<ReferenceCpuExecutor>,
+    }
+
+    impl ProviderExecutionApi for RefusingReleaseApi {
+        fn submit(
+            &self,
+            request: ProviderExecutionRequest,
+        ) -> Result<ProviderExecutionHandle, ProviderExecutionError> {
+            ProviderExecutionApi::submit(&*self.inner, request)
+        }
+
+        fn status(
+            &self,
+            handle: &ProviderExecutionHandle,
+        ) -> Result<ProviderExecutionStatus, ProviderExecutionError> {
+            ProviderExecutionApi::status(&*self.inner, handle)
+        }
+
+        fn cancel(
+            &self,
+            handle: &ProviderExecutionHandle,
+        ) -> Result<ProviderCancellationOutcome, ProviderExecutionError> {
+            ProviderExecutionApi::cancel(&*self.inner, handle)
+        }
+
+        fn complete(
+            &self,
+            handle: &ProviderExecutionHandle,
+        ) -> Result<ProviderExecutionResult, ProviderExecutionError> {
+            ProviderExecutionApi::complete(&*self.inner, handle)
+        }
+
+        fn release(&self, handle: ProviderExecutionHandle) -> Result<(), ProviderExecutionError> {
+            ProviderExecutionApi::release(&*self.inner, handle)
+        }
+
+        fn write_tensor_value(
+            &self,
+            id: TensorResourceId,
+            value: TensorValue,
+        ) -> Result<(), ProviderExecutionError> {
+            ProviderExecutionApi::write_tensor_value(&*self.inner, id, value)
+        }
+
+        fn read_tensor_value(&self, id: &TensorResourceId) -> Option<TensorValue> {
+            ProviderExecutionApi::read_tensor_value(&*self.inner, id)
+        }
+
+        fn release_tensor(&self, _id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
+            Err(ProviderExecutionError::new(
+                ProviderExecutionErrorCode::ExecutionFailed,
+                ProviderExecutionPhase::Release,
+                ProviderBinding::new("refusing-release"),
+                None,
+                "injected release refusal",
+            ))
+        }
+
+        fn supports_host_tensor_weight_streaming(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn refused_provider_release_keeps_device_allocation_counted() {
+        let executor = Arc::new(ReferenceCpuExecutor::new());
+        let provider = ApiProvider {
+            metadata: streaming_metadata("refusing-release"),
+            api: Arc::new(RefusingReleaseApi {
+                inner: executor.clone(),
+            }),
+        };
+        let mut runtime = Runtime::builder()
+            .register_provider(Arc::new(provider))
+            .build()
+            .unwrap();
+        let bytes = pattern(LAYER as usize);
+        let layers = layers_for(&bytes, &[LAYER]);
+        let source = Arc::new(strict_source_for(&bytes, &layers, false));
+        let schedule = runtime
+            .plan_provider_weight_stream(
+                "refusing-release",
+                &manifest(LAYER),
+                &auth(),
+                budget(LAYER, 2 * HOST_PER_LOAD, 1),
+                &layers,
+            )
+            .unwrap();
+        let mut run = runtime
+            .begin_provider_weight_stream(schedule, source)
+            .unwrap();
+
+        let mut consumer = |_layer: usize, _bytes: &[u8]| -> Result<(), String> { Ok(()) };
+        run.step(&mut consumer).expect("load 0 succeeds");
+        // The loaded layer is in Provider storage and holds its device
+        // allocation; cancel aborts the run.
+        assert_eq!(run.memory_used_bytes(), HOST_PER_LOAD + LAYER);
+        run.cancel();
+
+        assert_eq!(run.state(), RunState::Aborted);
+        assert_eq!(
+            executor.stored_tensor_count(),
+            1,
+            "the refused release left the Provider storage in place"
+        );
+        assert_eq!(
+            active_bytes_of_class(&run, MemoryAllocationClass::ModelArtifact),
+            LAYER,
+            "the device allocation for the bytes the Provider still holds stays active"
+        );
+        assert_eq!(
+            run.live_device_bytes(),
+            LAYER,
+            "abort reports the device bytes it could not release"
+        );
+        assert_eq!(
+            run.memory_used_bytes(),
+            LAYER,
+            "only the device bytes remain"
+        );
+        assert_eq!(run.live_host_bytes(), 0, "host staging was still released");
+    }
+}
