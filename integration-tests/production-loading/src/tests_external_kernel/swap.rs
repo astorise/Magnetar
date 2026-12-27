@@ -266,9 +266,10 @@ fn swap_under_load(bench: &Bench<'_>) {
     assert!(pinned.is_empty(), "{pinned:?}");
     let (short, _) = generate(&mut model, bench, bench.short);
     println!(
-        "[swap] reference: 4 interleaved sessions of {} tokens on the built-in kernel: \
+        "[swap] reference: {} interleaved sessions of {} tokens on the built-in kernel: \
          {reference:?}",
-        bench.tokens
+        reference.len(),
+        reference[0].len()
     );
 
     // 2. N+1 is prepared and promoted while four requests decode on N.
@@ -313,10 +314,12 @@ fn swap_under_load(bench: &Bench<'_>) {
     assert_eq!(state(&report, &first), KernelSwapState::Released);
     assert_eq!(counters(&model), (2, 0, 1));
     println!(
-        "[swap] promote: N+1 prepared in {preparation:.2} ms under {} sessions; their tokens \
+        "[swap] promote: N+1 prepared in {preparation:.2} ms under {} sessions; their {} tokens \
          unchanged; N draining with {draining_holders} holders, released by the last finish \
          (releases {}); dispatches of N {on_n}, of N+1 {on_next}",
-        open, report.releases
+        open,
+        reference[0].len(),
+        report.releases
     );
 
     // 3. Back to the previous kernel within the window.
@@ -343,7 +346,9 @@ fn swap_under_load(bench: &Bench<'_>) {
     let (swaps, rollbacks, releases) = counters(&model);
     println!(
         "[swap] rollback: swaps {swaps}, rollbacks {rollbacks}, releases {releases}; same \
-         tokens before and after"
+         tokens before and after ({} sessions of {} tokens)",
+        reference.len(),
+        reference[0].len()
     );
 
     // 4. Two requests cancelled while the replaced kernel drains.
@@ -379,10 +384,11 @@ fn swap_under_load(bench: &Bench<'_>) {
     served_by(&mut model, bench, &first, &whole);
     println!(
         "[swap] cancel mid-drain: {} of {} sessions cancelled, holders {seen:?}; released after \
-         the {} others finished with the reference tokens",
+         the {} others finished with the reference tokens ({} tokens each)",
         seen.len() - 1,
         reference.len(),
-        others
+        others,
+        reference[0].len()
     );
 
     // 6. Churn between two kernels, then a new identity each time.
@@ -470,18 +476,20 @@ fn swap_under_load(bench: &Bench<'_>) {
     // dropped, gives back the kernel it still pins.
     let candidate = candidate.expect("a candidate");
     let models = [true, false, true];
+    let mut dispatched = Vec::new();
     for unload in models {
         let mut model = bench.model(&candidate, None);
         let again = bench.deliver(&mut model, &candidate);
         pin(&mut model, &again);
-        served_by(&mut model, bench, &again, &short);
+        dispatched.push(served_by(&mut model, bench, &again, &short));
         if unload {
             model.unload().expect("unloads");
         }
     }
     println!(
-        "[swap] the pinned kernel is delivered again to the {} models loaded next",
-        models.len()
+        "[swap] the pinned kernel is delivered again to the {} models loaded next, dispatched \
+         {dispatched:?} times",
+        dispatched.len()
     );
 
     // 5. Revocation in the middle of a session, under each policy.
@@ -523,8 +531,9 @@ fn revoke_in_flight(
     let outcome = if policy == RevocationInFlightPolicy::AllowToComplete {
         advance(&mut model, std::slice::from_mut(&mut one), bench.tokens);
         assert_eq!(one.tokens, reference);
+        let outcome = format!("completed with the reference's {} tokens", one.tokens.len());
         finish(&mut model, one);
-        "completed with the reference tokens".to_owned()
+        outcome
     } else {
         let error = model
             .step_decode(&mut one.session)
