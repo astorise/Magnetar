@@ -14,7 +14,7 @@ use crate::compute::{
     HostBufferEncoding, ShapeDescriptor, TensorDescriptor, TensorResourceDescriptor,
     TensorResourceId,
 };
-use crate::memory::{MemoryAllocationClass, MemoryAllocationState};
+use crate::memory::{MemoryAllocationClass, MemoryAllocationState, MemoryManagerConfig};
 use crate::production_model_ingestion::{
     MappedPayload, ProductionArtifactPayloadSource, ProductionIngestionError,
     ProductionPayloadRange,
@@ -26,7 +26,7 @@ use crate::reference_cpu::{
     REFERENCE_CPU_PROVIDER_NAME, ReferenceCpuExecutor, ReferenceCpuProvider,
     reference_cpu_provider_metadata,
 };
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, RuntimeConfig};
 use crate::scheduler::{
     ProviderCancellationOutcome, ProviderExecutionError, ProviderExecutionErrorCode,
     ProviderExecutionHandle, ProviderExecutionPhase, ProviderExecutionRequest,
@@ -273,6 +273,12 @@ struct StrictPayloadSource {
     allow_mapping: bool,
     fail_identity: Option<String>,
     corrupt_identity: Option<String>,
+    /// Mapping only: hands out a mapping holding half the declared bytes.
+    short_mapping_identity: Option<String>,
+    /// Mapping only: hands out a mapping whose first byte is flipped.
+    corrupt_mapping_identity: Option<String>,
+    /// Read path only: the worker thread panics inside `read_payload`.
+    panic_identity: Option<String>,
     shared: Arc<StrictShared>,
 }
 
@@ -283,6 +289,9 @@ impl StrictPayloadSource {
             allow_mapping,
             fail_identity: None,
             corrupt_identity: None,
+            short_mapping_identity: None,
+            corrupt_mapping_identity: None,
+            panic_identity: None,
             shared: Arc::new(StrictShared::new()),
         }
     }
@@ -339,6 +348,9 @@ impl ProductionArtifactPayloadSource for StrictPayloadSource {
         self.shared
             .read_payload_calls
             .fetch_add(1, Ordering::SeqCst);
+        if self.panic_identity.as_deref() == Some(range.identity.as_str()) {
+            panic!("test payload source panics for '{}'", range.identity);
+        }
         self.shared.enter();
         let result = self.read_payload_inner(range);
         self.shared.exit();
@@ -359,9 +371,18 @@ impl ProductionArtifactPayloadSource for StrictPayloadSource {
                 identity: range.identity.clone(),
             });
         }
+        let mut mapped = bytes.clone();
+        if self.short_mapping_identity.as_deref() == Some(range.identity.as_str()) {
+            mapped.truncate(mapped.len() / 2);
+        }
+        if self.corrupt_mapping_identity.as_deref() == Some(range.identity.as_str())
+            && let Some(first) = mapped.first_mut()
+        {
+            *first ^= 0xff;
+        }
         Ok(Some(Arc::new(StrictMapping {
             identity: range.identity.clone(),
-            bytes: bytes.clone(),
+            bytes: mapped,
             shared: self.shared.clone(),
         })))
     }
@@ -2263,4 +2284,219 @@ fn reference_cpu_declared_upload_validates_and_undeclared_movements_are_refused(
             .is_err(),
         "an undeclared movement kind remains refused"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Mapping-path, planner-overflow, worker-panic and MemoryManager refusals
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mapping_short_read_is_refused_before_any_chunk_is_read() {
+    let (mut runtime, executor) = reference_runtime();
+    let bytes = pattern(2 * LAYER as usize);
+    let layers = layers_for(&bytes, &[LAYER, LAYER]);
+    let mut source = strict_source_for(&bytes, &layers, true);
+    source.short_mapping_identity = Some("weight.0".to_string());
+    let source = Arc::new(source);
+    let schedule = plan(
+        &runtime,
+        &bytes,
+        &[LAYER, LAYER],
+        2 * LAYER,
+        2 * HOST_PER_LOAD,
+        2,
+    );
+    let mut run = runtime
+        .begin_provider_weight_stream(schedule, source.clone())
+        .unwrap();
+
+    let mut calls = 0usize;
+    let mut consumer = |_layer: usize, _bytes: &[u8]| -> Result<(), String> {
+        calls += 1;
+        Ok(())
+    };
+    let error = run.run(&mut consumer).unwrap_err();
+    assert_eq!(
+        error,
+        AsyncStreamError::Read {
+            layer: 0,
+            error: StreamError::ReadFailed(format!(
+                "mapped payload for 'weight.0' holds {} bytes, not the declared {LAYER}",
+                LAYER / 2
+            )),
+        }
+    );
+    assert_eq!(calls, 0, "a short mapping publishes nothing");
+    assert!(
+        source
+            .chunk_offsets()
+            .iter()
+            .all(|(identity, _)| identity != "weight.0"),
+        "the short mapping is refused before any chunk read"
+    );
+    assert_eq!(run.state(), RunState::Aborted);
+    assert_eq!(run.committed_layers(), None);
+    assert_eq!(run.memory_used_bytes(), 0, "every allocation released");
+    assert_eq!(executor.stored_tensor_count(), 0);
+}
+
+#[test]
+fn mapping_digest_mismatch_publishes_nothing() {
+    let (mut runtime, executor) = reference_runtime();
+    let bytes = pattern(2 * LAYER as usize);
+    let layers = layers_for(&bytes, &[LAYER, LAYER]);
+    let mut source = strict_source_for(&bytes, &layers, true);
+    // The source verifies the declared digest against its true bytes, then
+    // hands out a mapping of corrupted bytes: only the worker's own
+    // verification of the mapped bytes can catch this.
+    source.corrupt_mapping_identity = Some("weight.0".to_string());
+    let source = Arc::new(source);
+    let schedule = plan(
+        &runtime,
+        &bytes,
+        &[LAYER, LAYER],
+        2 * LAYER,
+        2 * HOST_PER_LOAD,
+        2,
+    );
+    let mut run = runtime
+        .begin_provider_weight_stream(schedule, source)
+        .unwrap();
+
+    let mut calls = 0usize;
+    let mut consumer = |_layer: usize, _bytes: &[u8]| -> Result<(), String> {
+        calls += 1;
+        Ok(())
+    };
+    let error = run.run(&mut consumer).unwrap_err();
+    assert_eq!(
+        error,
+        AsyncStreamError::Read {
+            layer: 0,
+            error: StreamError::DigestMismatch,
+        }
+    );
+    assert_eq!(calls, 0, "unverified mapped bytes are never published");
+    assert_eq!(run.state(), RunState::Aborted);
+    assert_eq!(run.committed_layers(), None);
+    assert_eq!(run.memory_used_bytes(), 0);
+    assert_eq!(executor.stored_tensor_count(), 0);
+}
+
+#[test]
+fn planner_refuses_offset_plus_length_overflow_before_any_read() {
+    let (runtime, _) = reference_runtime();
+    let bytes = pattern(LAYER as usize);
+    let layers = vec![AsyncLayerRange {
+        identity: "weight.0".to_string(),
+        offset: u64::MAX - 8,
+        len: LAYER,
+        sha256: Some(digest(&bytes)),
+    }];
+    let error = runtime
+        .plan_provider_weight_stream(
+            REFERENCE_CPU_PROVIDER_NAME,
+            &manifest(u64::MAX),
+            &auth(),
+            budget(2 * LAYER, 2 * HOST_PER_LOAD, 2),
+            &layers,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        AsyncStreamError::Range {
+            layer: 0,
+            error: StreamError::OutOfBounds,
+        }
+    );
+}
+
+#[test]
+fn worker_panic_is_reported_and_aborts_cleanly() {
+    let (mut runtime, executor) = reference_runtime();
+    let bytes = pattern(2 * LAYER as usize);
+    let layers = layers_for(&bytes, &[LAYER, LAYER]);
+    let mut source = strict_source_for(&bytes, &layers, false);
+    source.panic_identity = Some("weight.0".to_string());
+    let source = Arc::new(source);
+    let schedule = plan(
+        &runtime,
+        &bytes,
+        &[LAYER, LAYER],
+        2 * LAYER,
+        2 * HOST_PER_LOAD,
+        2,
+    );
+    let mut run = runtime
+        .begin_provider_weight_stream(schedule, source)
+        .unwrap();
+
+    let mut calls = 0usize;
+    let mut consumer = |_layer: usize, _bytes: &[u8]| -> Result<(), String> {
+        calls += 1;
+        Ok(())
+    };
+    let error = run.run(&mut consumer).unwrap_err();
+    assert_eq!(error, AsyncStreamError::WorkerPanicked { layer: 0 });
+    assert_eq!(calls, 0, "a panicked load publishes nothing");
+    assert_eq!(run.state(), RunState::Aborted);
+    assert_eq!(run.committed_layers(), None);
+    assert_eq!(run.memory_used_bytes(), 0, "every allocation released");
+    assert_eq!(run.live_host_bytes(), 0);
+    assert_eq!(run.live_device_bytes(), 0);
+    assert_eq!(executor.stored_tensor_count(), 0);
+}
+
+/// Runs the first load of a 1-layer stream on a Runtime whose MemoryManager
+/// holds at most `max_runtime_bytes`, returning the run's error and the
+/// bytes it still holds.
+fn first_load_under_memory_limit(max_runtime_bytes: u64) -> (AsyncStreamError, u64) {
+    let provider = Arc::new(ReferenceCpuProvider::new());
+    let executor = provider.executor();
+    let mut runtime = Runtime::builder()
+        .config(RuntimeConfig {
+            memory: MemoryManagerConfig {
+                max_runtime_bytes: Some(max_runtime_bytes),
+                ..MemoryManagerConfig::default()
+            },
+            ..RuntimeConfig::default()
+        })
+        .register_provider(provider)
+        .build()
+        .unwrap();
+    let bytes = pattern(LAYER as usize);
+    let layers = layers_for(&bytes, &[LAYER]);
+    let source = Arc::new(strict_source_for(&bytes, &layers, false));
+    let schedule = plan(&runtime, &bytes, &[LAYER], LAYER, 2 * HOST_PER_LOAD, 1);
+    let mut run = runtime
+        .begin_provider_weight_stream(schedule, source)
+        .unwrap();
+    let mut consumer = |_layer: usize, _bytes: &[u8]| -> Result<(), String> { Ok(()) };
+    let error = run.run(&mut consumer).unwrap_err();
+    assert_eq!(executor.stored_tensor_count(), 0);
+    (error, run.memory_used_bytes())
+}
+
+#[test]
+fn memory_manager_refusing_host_staging_aborts_the_run() {
+    // Host staging for the first load needs HOST_PER_LOAD bytes; the limit
+    // holds less than that, so the first admission is refused.
+    let (error, held) = first_load_under_memory_limit(HOST_PER_LOAD - 1);
+    assert!(
+        matches!(error, AsyncStreamError::Memory { layer: 0, .. }),
+        "expected a MemoryManager refusal of layer 0, got {error:?}"
+    );
+    assert_eq!(held, 0, "a refused load holds no allocation");
+}
+
+#[test]
+fn memory_manager_refusing_device_allocation_releases_host_staging() {
+    // Host staging (HOST_PER_LOAD) fits, but the device allocation
+    // (LAYER more) does not: the host admission must be released again.
+    let (error, held) = first_load_under_memory_limit(HOST_PER_LOAD + LAYER - 1);
+    assert!(
+        matches!(error, AsyncStreamError::Memory { layer: 0, .. }),
+        "expected a MemoryManager refusal of layer 0, got {error:?}"
+    );
+    assert_eq!(held, 0, "the host staging admission is released");
 }
