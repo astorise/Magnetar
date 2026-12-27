@@ -77,6 +77,7 @@ Open scope and limits:
 
 - 4.1 covers the Reference CPU correctness/accounting increment only. It is not a CUDA, performance, real-checkpoint or production-qualification claim.
 - 4.2 stays open: no physical Device smaller than a real checkpoint was executed, and stalls, useful-prefetch benefit, tail latency and production memory were not qualified.
+- Teardown: the joins in `abort` (run by `cancel` and by dropping a running run) are not bounded by a timeout, so a stalled payload source blocks the owner that drops or cancels the run. A device allocation whose Provider storage release is refused stays counted after the abort; `live_device_bytes` and `memory_used_bytes` report it.
 - 7.1 to 7.7 stay open. Local tests do not close the Magnetar-server qualification, cross-platform, tenant/session, licence/SBOM, rollback, roadmap or archive gates.
 - Payload-source and Provider joins are blocking; a source that never returns also blocks abort. This is documented in the runner and is not presented as interruptible cancellation.
 - The pre-existing conformance asymmetry between raw `compute_advertisement` and `effective_compute_advertisement` is outside this diff; the new Reference CPU upload behavior has its own targeted test.
