@@ -224,7 +224,7 @@ fn a_faster_candidate_reaches_serving_through_steps_alone() {
 
 #[test]
 fn a_slower_candidate_gives_the_next_one_its_turn() {
-    let mut host = Host::new(&["n+1", "n+2"], ample(), config(1, 0, 1));
+    let mut host = Host::new(&["n+1", "n+2"], ample(), config(1, 21, 1));
     host.script = Box::new(|phase, arm| match (phase, arm) {
         (CampaignPhase::Evaluating { index: 0, .. }, Arm::Candidate) => 120,
         (_, Arm::Candidate) => 89,
@@ -450,7 +450,7 @@ fn a_candidate_that_never_dispatches_gives_the_next_one_its_turn() {
     let other = campaign.model.deliver(&delivery);
     let next = campaign.next.clone();
     let kernels = [other, next.clone()];
-    let mut host = Host::over(campaign, &kernels, ample(), config(1, 0, 1));
+    let mut host = Host::over(campaign, &kernels, ample(), config(1, 21, 1));
     assert!(host.step().ran.is_some(), "the incumbent's warm-up");
     let step = host.step();
     assert_eq!(
@@ -504,7 +504,7 @@ fn a_trial_that_cannot_begin_is_charged_too() {
 
 #[test]
 fn a_candidate_with_wrong_tokens_gives_the_next_one_its_turn() {
-    let mut host = Host::new(&["n+1", "n+2"], ample(), config(1, 0, 1));
+    let mut host = Host::new(&["n+1", "n+2"], ample(), config(1, 21, 1));
     host.skew_next();
     let step = host.until(|step| step.dropped.is_some());
     assert!(matches!(
@@ -526,7 +526,7 @@ fn a_candidate_with_wrong_tokens_gives_the_next_one_its_turn() {
 
 #[test]
 fn wrong_tokens_in_the_canary_stop_the_campaign() {
-    let mut host = Host::new(&["n+1", "n+2"], ample(), config(1, 0, 1));
+    let mut host = Host::new(&["n+1", "n+2"], ample(), config(1, 21, 1));
     let n = host.campaign.n.clone();
     host.until(|step| step.submitted);
     assert_eq!(host.report().phase, CANARY);
@@ -558,7 +558,7 @@ fn a_manual_swap_stops_the_campaign() {
     host.campaign
         .model
         .model
-        .swap_kernel_pin(&n.operator, None)
+        .swap_kernel_pin(&n.operator, None, "test")
         .expect("unpins");
     let step = host.step();
     let stopped = CampaignPhase::Stopped(StopReason::ServingChanged);
@@ -667,7 +667,7 @@ fn a_new_incumbent_drops_the_trial() {
     host.campaign
         .model
         .model
-        .swap_kernel_pin(&third.operator, Some(&identity(&third)))
+        .swap_kernel_pin(&third.operator, Some(&identity(&third)), "test")
         .expect("pins");
     host.campaign
         .start_tuning(&[&next], ample(), config(1, 0, 1))

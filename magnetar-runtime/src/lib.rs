@@ -73,9 +73,10 @@ pub mod kernel_delivery;
 pub use kernel_delivery::{
     DeliveredKernel, KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
     KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest, KernelDeliveryStep,
-    KernelPinRefusal, KernelPinRefusalReason, KernelPreparationTicket, KernelPromotionError,
-    KernelPromotionHold, KernelPromotionReport, KernelPromotionResume, KernelRevocation,
-    KernelSwapReport, KernelSwapState, KernelSwapStatus, PreparedKernelDelivery,
+    KernelPinCause, KernelPinChange, KernelPinRefusal, KernelPinRefusalReason,
+    KernelPreparationTicket, KernelPromotionError, KernelPromotionHold, KernelPromotionReport,
+    KernelPromotionResume, KernelRevocation, KernelSwapError, KernelSwapReport, KernelSwapState,
+    KernelSwapStatus, PreparedKernelDelivery,
 };
 pub mod kernel_execution_config;
 pub mod kernel_generation_leases;
