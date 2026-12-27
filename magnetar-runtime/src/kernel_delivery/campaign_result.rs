@@ -392,9 +392,13 @@ impl Runtime {
             evidence_id: result.id,
             target: result.target,
             workload_id: result.workload,
+            // The bundle was found delivered above, so it has a number; a
+            // refusal here is the same one as for an undelivered candidate.
             candidate: self
                 .kernel_generation(operator, Some(&bundle))
-                .expect("a delivered bundle has a number"),
+                .ok_or_else(|| Refusal::NotDelivered {
+                    candidate: result.candidate.clone(),
+                })?,
             incumbent: self.generation_in_force(operator),
             interleaved: result.interleaved,
             candidate_runs: result.candidate_runs,
