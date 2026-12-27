@@ -1012,8 +1012,9 @@ pub(crate) struct PerNodeCausalEvent {
     pub(crate) kind: InferenceApiObservationKind,
     pub(crate) node: ExecutionNodeId,
     pub(crate) resource: Option<TensorResourceId>,
-    /// The Kernel, when the configuration pinned it.
-    pub(crate) pinned_kernel: Option<String>,
+    /// The Kernel, when the configuration pinned it. Its whole identity, not
+    /// its name: two bundles may name a kernel alike.
+    pub(crate) pinned_kernel: Option<KernelId>,
 }
 
 impl PerNodeCausalEvent {
@@ -1029,7 +1030,7 @@ impl PerNodeCausalEvent {
     /// Names `kernel` when `pins`, the plan's, hold it.
     pub(super) fn with_pin(mut self, pins: &KernelPinSet, kernel: &KernelId) -> Self {
         if pins.contains(kernel) {
-            self.pinned_kernel = Some(kernel.name.clone());
+            self.pinned_kernel = Some(kernel.clone());
         }
         self
     }
