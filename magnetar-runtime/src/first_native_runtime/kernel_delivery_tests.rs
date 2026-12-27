@@ -174,7 +174,7 @@ fn a_turn_decodes_while_a_preparation_is_blocked() {
 /// Pins `to` in place of `from`.
 pub(super) fn repin(runtime: &mut Runtime, from: &DeliveredKernel, to: &DeliveredKernel) {
     let previous = runtime
-        .swap_kernel_pin(&to.operator, Some(to.record.identity()))
+        .swap_kernel_pin(&to.operator, Some(to.record.identity()), "test")
         .expect("swaps");
     assert_eq!(previous.as_ref(), Some(from.record.identity()));
 }
