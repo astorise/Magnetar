@@ -333,7 +333,7 @@ impl Runtime {
     /// is the qualification check. `free_device_memory_bytes` is the caller's,
     /// a fact of this machine. The loaded figure is the runtime's own reading
     /// of the memory in use on the candidate's Device at submission (see
-    /// [`Self::memory_in_use`]), so the free-memory rule compares what the
+    /// `memory_in_use`), so the free-memory rule compares what the
     /// candidate adds over it.
     ///
     /// A refusal changes neither the pin nor the promotions.
