@@ -352,7 +352,12 @@ impl Served {
         Ok(step
             .node_events
             .iter()
-            .filter_map(|event| event.pinned_kernel.clone())
+            .filter_map(|event| {
+                event
+                    .pinned_kernel
+                    .as_ref()
+                    .map(|kernel| kernel.name.clone())
+            })
             .collect())
     }
 

@@ -2015,7 +2015,7 @@ fn run_generation_loop_inner(
             let message = match &event.pinned_kernel {
                 Some(kernel) => {
                     runtime.note_pinned_dispatch(kernel);
-                    format!("{message} pinned-kernel={kernel}")
+                    format!("{message} pinned-kernel={}", kernel.name)
                 }
                 None => message,
             };
