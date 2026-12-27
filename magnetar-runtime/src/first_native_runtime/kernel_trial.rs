@@ -390,16 +390,18 @@ pub(super) fn device_total(declared: u64, configured: Option<u64>) -> Option<u64
 
 /// Why the pinned kernels `dispatched` do not show the arm of `bundle`.
 /// `kernels` are the operator's, so another operator's pins do not count.
+/// A kernel is matched by its whole identity: a name two bundles share
+/// does not let one of them pass for the other.
 pub(super) fn dispatch_fault(
     arm: Arm,
     bundle: Option<&KernelBundleIdentity>,
-    kernels: &[(String, KernelBundleIdentity)],
-    dispatched: &BTreeSet<String>,
+    kernels: &[(KernelId, KernelBundleIdentity)],
+    dispatched: &BTreeSet<KernelId>,
 ) -> Option<KernelTrialError> {
     let ran = |of: Option<&KernelBundleIdentity>| {
-        kernels
-            .iter()
-            .any(|(name, identity)| of.is_none_or(|of| identity == of) && dispatched.contains(name))
+        kernels.iter().any(|(kernel, identity)| {
+            of.is_none_or(|of| identity == of) && dispatched.contains(kernel)
+        })
     };
     match bundle {
         Some(bundle) if !ran(Some(bundle)) => Some(KernelTrialError::NotDispatched { arm }),
@@ -719,7 +721,7 @@ impl ProductionLoadedModel {
             trial.arms[index].diverged |= !pass.matches(&trial.reference);
         }
         let dispatched = self.runtime.take_pinned_dispatches();
-        let kernels = self.runtime.trial_kernel_names(&trial.operator);
+        let kernels = self.runtime.trial_kernels(&trial.operator);
         match dispatch_fault(
             arm,
             trial.arms[index].bundle.as_ref(),
