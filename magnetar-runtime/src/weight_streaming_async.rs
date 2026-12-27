@@ -1455,7 +1455,7 @@ impl<'a> AsyncStreamRun<'a> {
     }
 }
 
-/// Dropping a running run calls [`AsyncStreamRun::abort`], so a stalled
+/// Dropping a running run calls `AsyncStreamRun::abort`, so a stalled
 /// payload source blocks the drop that owns the run, the same as it blocks
 /// `cancel`. Teardown does not bound that join: a worker may still write
 /// into Provider storage, so the run never releases it early.
