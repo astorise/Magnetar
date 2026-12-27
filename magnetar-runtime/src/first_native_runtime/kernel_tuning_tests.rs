@@ -400,6 +400,8 @@ fn a_held_campaign_takes_no_step_and_spends_nothing() {
     campaign.resume("over").expect("resumed");
     assert_eq!(campaign.canary(STEADY), Ok(CampaignPhase::Completed));
     campaign.assert_serves(Some(&next));
+    // The first promotion's rollback window ends before a campaign starts.
+    campaign.advance(21);
 
     let third = campaign.third();
     campaign
@@ -485,7 +487,7 @@ fn a_rollback_of_what_the_campaign_promoted_stops_it() {
         let (n, next) = (campaign.n.clone(), campaign.next.clone());
         let third = campaign.third();
         campaign
-            .start_tuning(&[&next, &third], budget(), config(1, 0, 1))
+            .start_tuning(&[&next, &third], budget(), config(1, 21, 1))
             .expect("starts");
         let evidence = campaign.gain("gain", &next);
         campaign.tune(evidence).expect("round");
@@ -514,7 +516,7 @@ fn a_candidate_revoked_or_released_before_its_turn_stops_the_campaign() {
         campaign.model.pin(&third);
         campaign.model.pin(&n);
         campaign
-            .start_tuning(&[&next, &third], budget(), config(1, 0, 1))
+            .start_tuning(&[&next, &third], budget(), config(1, 21, 1))
             .expect("starts");
         let reason = if revoked {
             campaign.revoke("n+2");
@@ -578,12 +580,13 @@ fn a_manual_offer_needs_the_approval_of_the_campaign() {
 }
 
 #[test]
-fn a_second_promotion_waits_for_the_cool_down_and_releases_the_first() {
+fn a_second_promotion_waits_for_the_first_rollback_window_to_end() {
     let mut campaign = start();
     let (n, next) = (campaign.n.clone(), campaign.next.clone());
     let third = campaign.third();
+    // The rollback window of `windows()` is 20 ticks: the cool-down is one more.
     campaign
-        .start_tuning(&[&next, &third], budget(), config(1, 5, 1))
+        .start_tuning(&[&next, &third], budget(), config(1, 21, 1))
         .expect("starts");
     let evidence = campaign.gain("first", &next);
     campaign.tune(evidence).expect("round");
@@ -601,14 +604,73 @@ fn a_second_promotion_waits_for_the_cool_down_and_releases_the_first() {
         index: 1,
         passed_windows: 0,
     };
-    campaign.advance(4);
+    campaign.advance(20);
     assert_eq!(campaign.canary(STEADY), Ok(waiting));
     campaign.assert_serves(Some(&next));
+    // The first kernel is still kept for its rollback, to the last tick.
+    assert_eq!(campaign.model.state(&n), KernelSwapState::KeptForRollback);
 
     campaign.advance(1);
-    assert_eq!(campaign.model.state(&n), KernelSwapState::KeptForRollback);
-    assert_eq!(campaign.canary(STEADY), Ok(CampaignPhase::Completed));
-    // Released by the step itself.
+    // Its window ended before the second promotion: it is given back by the
+    // clock, not taken over by the next promotion.
     assert_eq!(campaign.model.state(&n), KernelSwapState::Released);
+    assert_eq!(campaign.canary(STEADY), Ok(CampaignPhase::Completed));
     campaign.assert_serves(Some(&third));
+}
+
+#[test]
+fn a_campaign_that_could_promote_twice_inside_one_rollback_window_is_refused() {
+    let invalid = |reason: &'static str| Err(TuningCampaignError::InvalidConfig { reason });
+    // The rollback window is 20 ticks: a cool-down of 20 still lets the second
+    // promotion take the first one's place on the last tick of its window.
+    for cooldown in [0, 5, 20] {
+        let mut campaign = start();
+        let (next, third) = (campaign.next.clone(), campaign.third());
+        assert_eq!(
+            campaign.start_tuning(&[&next, &third], budget(), config(1, cooldown, 1)),
+            invalid(
+                "the cool-down must be longer than the rollback window when a campaign can promote twice"
+            ),
+            "cool-down {cooldown}"
+        );
+        assert_eq!(campaign.report().decisions.len(), 0);
+    }
+    // One candidate can promote once, so any cool-down is fine.
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    assert_eq!(
+        campaign.start_tuning(&[&next], budget(), config(1, 0, 1)),
+        Ok(())
+    );
+}
+
+#[test]
+fn no_campaign_starts_while_a_promotion_keeps_its_replaced_kernel() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    let third = campaign.third();
+    campaign
+        .start_tuning(&[&next], budget(), config(1, 0, 1))
+        .expect("starts");
+    let evidence = campaign.gain("first", &next);
+    campaign.tune(evidence).expect("round");
+    assert_eq!(campaign.canary(STEADY), Ok(CampaignPhase::Completed));
+    assert_eq!(campaign.model.state(&n), KernelSwapState::KeptForRollback);
+
+    assert_eq!(
+        campaign.start_tuning(&[&third], budget(), config(1, 0, 1)),
+        Err(TuningCampaignError::InvalidConfig {
+            reason: "a rollback window is still open: a new promotion would take its place"
+        })
+    );
+    // The first kernel keeps its rollback and what serves is unchanged.
+    assert_eq!(campaign.model.state(&n), KernelSwapState::KeptForRollback);
+    campaign.assert_serves(Some(&next));
+
+    campaign.advance(21);
+    assert_eq!(campaign.model.state(&n), KernelSwapState::Released);
+    assert_eq!(
+        campaign.start_tuning(&[&third], budget(), config(1, 0, 1)),
+        Ok(())
+    );
 }
