@@ -19,6 +19,8 @@ pub(super) struct Model {
     pub(super) executor: Arc<ReplayingExecutor>,
     pub(super) script: ScriptedProvider,
     pub(super) width: u64,
+    /// Of the products [`Self::bundle`] is for: 1 in a decode step.
+    pub(super) rows: u64,
 }
 
 pub(super) fn load() -> Model {
@@ -60,13 +62,14 @@ pub(super) fn load() -> Model {
         executor,
         script,
         width,
+        rows: 1,
     }
 }
 
 impl Model {
     /// A decode step's projection, under `seed`'s bundle.
     pub(super) fn bundle(&self, seed: &str) -> Delivery {
-        delivery_for(seed, 1, self.width, self.width)
+        delivery_for(seed, self.rows, self.width, self.width)
     }
 
     pub(super) fn deliver(&mut self, delivery: &Delivery) -> DeliveredKernel {

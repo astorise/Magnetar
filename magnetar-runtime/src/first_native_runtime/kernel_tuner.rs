@@ -11,7 +11,7 @@
 //!   included, and at least 1 for it.
 //! - **Memory** is charged in bytes: only what the Device memory in use rose
 //!   above the highest already charged, starting from the memory in use when
-//!   the tuner's first trial began.
+//!   the tuner's first trial of the campaign began.
 
 use std::{error::Error, fmt};
 
@@ -22,7 +22,7 @@ use crate::ab_comparison::{
     AbRefusal, Arm, Bootstrap, MAX_RESAMPLES, MIN_RESAMPLES, RunSample, mean_p95_us,
 };
 use crate::kernel_artifact_source::{KernelBundleIdentity, signed_digest_string};
-use crate::tuning_campaign::{CampaignPhase, CanarySample, TuningCampaignError};
+use crate::tuning_campaign::{CampaignPhase, CanarySample, TuningCampaignError, TuningTurn};
 use crate::tuning_promotion::is_identifier;
 
 /// An evidence id has 128 characters: the prefix, the manifest digest (71), the
@@ -100,6 +100,8 @@ pub struct KernelTuner {
     operator: OperatorId,
     workload: KernelTrialWorkload,
     pub(super) config: KernelTunerConfig,
+    /// The campaign the turn and the charged memory are of.
+    campaign: Option<u64>,
     turn: Option<Turn>,
     pub(super) evidence: u64,
     charged_memory: Option<u64>,
@@ -128,6 +130,7 @@ impl KernelTuner {
             operator,
             workload,
             config,
+            campaign: None,
             turn: None,
             evidence: 0,
             charged_memory: None,
@@ -183,10 +186,20 @@ impl ProductionLoadedModel {
     ) -> Result<KernelTuningStep, KernelTuningError> {
         use KernelTuningError::Campaign;
 
-        let (phase, candidate) = self
+        let TuningTurn {
+            campaign,
+            phase,
+            candidate,
+        } = self
             .runtime
             .tuning_turn(&tuner.operator)
             .map_err(Campaign)?;
+        // Another campaign, even of the same candidates, measures and pays for
+        // itself.
+        if tuner.campaign.replace(campaign) != Some(campaign) {
+            self.drop_tuning_turn(tuner);
+            tuner.charged_memory = None;
+        }
         let Some(candidate) = candidate else {
             self.drop_tuning_turn(tuner);
             return Ok(KernelTuningStep::at(phase));
@@ -282,16 +295,16 @@ impl ProductionLoadedModel {
             }
         };
         // The charge may have ended the campaign.
-        let (phase, current) = self
+        let now = self
             .runtime
             .tuning_turn(&tuner.operator)
             .map_err(KernelTuningError::Campaign)?;
-        if current.is_none() {
+        if now.candidate.is_none() {
             self.drop_tuning_turn(tuner);
         }
         Ok(KernelTuningStep {
             ran,
-            ..KernelTuningStep::at(phase)
+            ..KernelTuningStep::at(now.phase)
         })
     }
 

@@ -327,8 +327,9 @@ beyond the tolerance refuses any gain, as does a failed correctness check. The
 policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm (5,
 or more) and optional budgets for peak memory and p95 latency. The candidate
 must also fit in 90% of the free device memory. A candidate that cannot be
-pinned, or that was delivered to another Provider than the target's, is not
-promoted, and the controller does not change.
+pinned, that was delivered to another Provider than the target's or that was
+prepared for another architecture is not promoted, and the controller does not
+change.
 
 Windows are in ticks, which the caller advances with
 `advance_kernel_promotions`: there is no clock. `observe_promoted_kernel` takes
@@ -342,7 +343,9 @@ ends, the replaced kernel is released.
 
 A swap or a revocation made elsewhere that changes what serves ends the
 promotion in progress: the controller continues from what serves and keeps its
-decisions, rollbacks and bars. `kernel_promotion_report` gives these, the target
+decisions, rollbacks and bars. After a revocation the kernel the promotion
+replaced is still released at the end of its rollback window; after a swap it
+is up to that swap. `kernel_promotion_report` gives these, the target
 and the bundle in force. All of it lives as long as the Runtime. A pin is per
 operator, not per target: a Runtime with several Providers or Devices has one
 pin for all, and the target only scopes the evidence.
@@ -358,8 +361,9 @@ example while idle: a step takes the model mutably, so no request runs beside
 it, and nothing is on the token path. A hold does not prevent a trial.
 
 The first two steps warm the incumbent and the candidate up and are not counted.
-A warm-up runs the workload three times: once with step replay off, to see what
-each arm dispatches, then twice so that the steps to replay are recorded.
+A warm-up runs the workload three times: once with the replay of steps and
+prefills off, to see what each arm dispatches, then twice so that the steps to
+replay are recorded.
 Measured runs then alternate, the incumbent first, for `measured_pairs` pairs,
 at least the policy's minimum. `comparison` then gives the `AbComparison` for
 `submit_kernel_evidence` or `submit_tuning_evidence`.
@@ -377,7 +381,9 @@ TTFT, in both arms alike: prefer TPOT to judge a decode kernel. Its peak memory
 is the Device's total memory (declared, else configured) less the lowest free
 memory the Provider reports at a token. It includes the recordings of both arms,
 so it compares runs and is not the footprint of one kernel, and it only covers
-the Device of the trial's kernels. `free_device_memory_bytes`, the free memory
+the Device of the trial's kernels. Memory taken and given back between two
+tokens is not seen: a delivered kernel can declare none, but a built-in one may
+use some. `free_device_memory_bytes`, the free memory
 at load, is the caller's word.
 
 A failed request counts as an error of its run. A greedy token that differs from
@@ -385,6 +391,8 @@ the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
 trial is refused at the start if a request is not greedy, takes the step path or
 asks for fewer than two new tokens, if the workload's id is not a valid
 identifier, or if the Provider reports no free memory.
+It only runs on the loaded model that began it: a step on another is refused,
+and the trial goes on.
 It ends with a named error if the pins changed between two steps, the candidate
 was revoked or released, an arm did not dispatch its kernel (or the built-in arm
 dispatched a delivered one), an incumbent warm-up request failed, or a run had
@@ -421,8 +429,8 @@ step, and submits to the promotion only what passed it.
 started or are held, when a campaign is running, when the list is empty, longer
 than the evaluation budget or has a duplicate, and for a candidate that was not
 delivered for the operator, is revoked, released or barred, was delivered to
-another Provider than the target's, or is what serves. One campaign at most per
-operator.
+another Provider or for another architecture than the target's, or is what
+serves. One campaign at most per operator.
 
 For each candidate in turn:
 
@@ -459,7 +467,9 @@ most one run of one arm of a [kernel trial](#kernel-trial), or gives the campaig
 a finished one: evidence, or a canary window. A canary window is a whole trial.
 Its sample is the mean p95 of each arm, the candidate rounded up and the
 incumbent down. After every run the tuner charges the campaign the microseconds
-the step took and the rise of the Device memory peak, in bytes. Nothing is
+the step took and the rise of the Device memory peak, in bytes. A campaign
+started again, even over the same candidates, gets a trial of its own and its own
+charges. Nothing is
 measured while the operator is held or once the campaign is over. A candidate
 that gives other tokens than what serves, or that the workload never runs, is
 given up: the next one takes its turn, or the campaign stops if it was in its
@@ -512,7 +522,8 @@ The signature is an Ed25519 `SignatureRecord` over `sha256:<hex>` of the
 document's exact bytes, carried beside it. The deployment decides who may sign
 results by the `KernelTrustStore` it passes: its publisher keys, revoked keys
 and revoked digests. A revoked digest refuses the document or the candidate it
-names. Its pinned digests are not read. A signed measurement is the signer's
+names, as does the revocation of a blob of the candidate or of the key that
+signed its bundle. Its pinned digests are not read. A signed measurement is the signer's
 word: the Runtime does not measure again.
 
 The result is refused, and nothing changes, at the first of these:
@@ -523,12 +534,12 @@ The result is refused, and nothing changes, at the first of these:
 3. the document or key is revoked, the key is not authorized, or the signature
    does not verify;
 4. it asks for an execution privilege;
-5. the store revokes the candidate;
+5. the store revokes the candidate's manifest;
 6. the operator's promotions are not started;
 7. its target is not theirs;
 8. `based_on` is not the bundle in force;
 9. the candidate was not delivered to this Runtime for the operator, or is
-   revoked. Delivery required trust, permission and qualification evidence, so
+   revoked there, or the store revokes one of its blobs or its signer. Delivery required trust, permission and qualification evidence, so
    this is the qualification check.
 
 Then the measurements are decided as in [Promotion](#promotion). The record
