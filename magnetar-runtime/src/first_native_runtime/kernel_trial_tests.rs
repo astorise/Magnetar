@@ -269,9 +269,11 @@ fn a_kernel_of_the_prefill_alone_is_seen_when_prefills_replay() {
 fn only_the_operators_kernels_show_an_arm() {
     let mut campaign = start();
     let n = identity(&campaign.n);
-    let kernels = vec![(campaign.n.kernel.name.clone(), n.clone())];
-    let other = BTreeSet::from(["another operator's".to_owned()]);
-    let own = BTreeSet::from([campaign.n.kernel.name.clone()]);
+    let kernels = vec![(campaign.n.kernel.clone(), n.clone())];
+    let mut foreign = campaign.n.kernel.clone();
+    foreign.name = "another operator's".to_owned();
+    let other = BTreeSet::from([foreign]);
+    let own = BTreeSet::from([campaign.n.kernel.clone()]);
     let arm = Arm::Candidate;
     assert_eq!(dispatch_fault(arm, None, &kernels, &other), None);
     assert_eq!(
@@ -286,6 +288,33 @@ fn only_the_operators_kernels_show_an_arm() {
     let next = identity(&campaign.next);
     assert!(dispatch_fault(arm, Some(&next), &kernels, &own).is_some());
     campaign.assert_serves(Some(&campaign.n.clone()));
+}
+
+/// Two bundles name their kernel alike. The incumbent dispatches; the
+/// candidate, a kernel of the same name, never does. Only the identity of
+/// the kernel tells them apart, so the candidate is refused as not dispatched.
+#[test]
+fn a_candidate_sharing_the_incumbents_kernel_name_is_not_dispatched() {
+    let campaign = start();
+    let incumbent = campaign.n.kernel.clone();
+    let mut twin = incumbent.clone();
+    twin.version.patch += 1;
+    assert_eq!(twin.name, incumbent.name);
+    assert_ne!(twin, incumbent);
+    let kernels = vec![
+        (incumbent.clone(), identity(&campaign.n)),
+        (twin, identity(&campaign.next)),
+    ];
+    let dispatched = BTreeSet::from([incumbent]);
+    let arm = Arm::Candidate;
+    assert_eq!(
+        dispatch_fault(arm, Some(&identity(&campaign.next)), &kernels, &dispatched),
+        Some(KernelTrialError::NotDispatched { arm })
+    );
+    assert_eq!(
+        dispatch_fault(arm, Some(&identity(&campaign.n)), &kernels, &dispatched),
+        None
+    );
 }
 
 #[test]

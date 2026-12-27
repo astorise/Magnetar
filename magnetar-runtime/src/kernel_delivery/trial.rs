@@ -118,14 +118,14 @@ impl Runtime {
             .map(|gone| matches!(gone, Gone::Revoked))
     }
 
-    /// The names of the operator's delivered kernels, each with its bundle.
-    pub(crate) fn trial_kernel_names(
+    /// The operator's delivered kernels, each with its bundle.
+    pub(crate) fn trial_kernels(
         &self,
         operator: &OperatorId,
-    ) -> Vec<(String, KernelBundleIdentity)> {
+    ) -> Vec<(KernelId, KernelBundleIdentity)> {
         self.delivered_kernels()
             .filter(|kernel| kernel.operator == *operator)
-            .map(|kernel| (kernel.kernel.name.clone(), kernel.record.identity().clone()))
+            .map(|kernel| (kernel.kernel.clone(), kernel.record.identity().clone()))
             .collect()
     }
 
@@ -140,18 +140,18 @@ impl Runtime {
         self.kernel_delivery.trial_dispatched = Some(BTreeSet::new());
     }
 
-    pub(crate) fn take_pinned_dispatches(&mut self) -> BTreeSet<String> {
+    pub(crate) fn take_pinned_dispatches(&mut self) -> BTreeSet<KernelId> {
         self.kernel_delivery
             .trial_dispatched
             .take()
             .unwrap_or_default()
     }
 
-    pub(crate) fn note_pinned_dispatch(&mut self, name: &str) {
+    pub(crate) fn note_pinned_dispatch(&mut self, kernel: &KernelId) {
         if let Some(dispatched) = &mut self.kernel_delivery.trial_dispatched
-            && !dispatched.contains(name)
+            && !dispatched.contains(kernel)
         {
-            dispatched.insert(name.to_owned());
+            dispatched.insert(kernel.clone());
         }
     }
 }

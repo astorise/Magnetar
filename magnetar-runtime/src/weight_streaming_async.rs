@@ -517,10 +517,8 @@ pub fn plan_async_stream(
             &request,
         )
         .map_err(|error| AsyncStreamError::Range { layer, error })?;
-        let end = range
-            .offset
-            .checked_add(range.len)
-            .ok_or(AsyncStreamError::Arithmetic)?;
+        // Cannot overflow: validate_range above already refused offset + len overflow.
+        let end = range.offset + range.len;
         if let Some((previous_offset, previous_end)) = previous {
             if range.offset < previous_offset {
                 return Err(AsyncStreamError::OutOfOrder { layer });
