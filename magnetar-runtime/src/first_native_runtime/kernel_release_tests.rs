@@ -488,6 +488,41 @@ fn an_unloaded_or_dropped_model_gives_its_kernels_back() {
     }
 }
 
+/// A model that delivered no kernel has nothing for its Runtime to give back,
+/// so dropping it drops none of its recordings and releases nothing. The step
+/// replay is kept by a handle here, so its recordings can be counted after the
+/// model is gone: they and their captures are still there.
+#[test]
+fn dropping_a_model_with_no_delivered_kernel_drops_no_recording() {
+    let mut model = load();
+    model.generate();
+    model.generate();
+    model.generate();
+    assert!(model.model.runtime.delivered_kernels().next().is_none());
+    let recorded = model.recordings();
+    assert!(recorded.0 > 0 && recorded.1 > 0, "{recorded:?}");
+    let captures = captured(&model.executor);
+    assert!(!captures.is_empty());
+    let replay = model.model.step_replay.clone();
+
+    let Model {
+        model,
+        script,
+        executor,
+        ..
+    } = model;
+    drop(model);
+    assert_eq!(
+        (
+            replay.prefill_recordings(),
+            replay.pooled_decode_recordings()
+        ),
+        recorded
+    );
+    assert_eq!(captured(&executor), captures);
+    assert_eq!(script.script.released.lock().unwrap().len(), 0);
+}
+
 /// What ran before the first pin goes like any replaced generation.
 #[test]
 fn recordings_of_the_built_in_kernels_go_with_their_last_request() {
