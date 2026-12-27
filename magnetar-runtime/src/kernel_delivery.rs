@@ -23,6 +23,9 @@ mod release;
 mod trial;
 mod tuning;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(crate) use trial::TrialPinError;
+
 pub use campaign_result::{
     KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
 };

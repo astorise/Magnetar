@@ -6,9 +6,15 @@
 
 use super::tuning::Gone;
 use super::*;
-use crate::first_native_runtime::KernelTrialError;
 use crate::kernel_registry::{KernelPinSet, KernelRegistryError};
 use crate::tuning_promotion::{HardwareTarget, PromotionPolicy};
+
+/// Why the pins of a trial arm could not be read: the arm was refused, or
+/// the pins it replaced could not be put back after the reading.
+pub(crate) enum TrialPinError {
+    Enter(KernelPinRefusal),
+    NotRestored(KernelRegistryError),
+}
 
 /// What a trial takes from an operator's promotions.
 pub(crate) struct KernelTrialTerms {
@@ -81,13 +87,13 @@ impl Runtime {
         &mut self,
         operator: &OperatorId,
         bundle: Option<&KernelBundleIdentity>,
-    ) -> Result<KernelPinSet, KernelTrialError> {
+    ) -> Result<KernelPinSet, TrialPinError> {
         let previous = self
             .enter_trial_arm(operator, bundle)
-            .map_err(KernelTrialError::Pin)?;
+            .map_err(TrialPinError::Enter)?;
         let pins = self.kernel_registry().pins().clone();
         self.leave_trial_arm(operator, &previous)
-            .map_err(KernelTrialError::PinsNotRestored)?;
+            .map_err(TrialPinError::NotRestored)?;
         Ok(pins)
     }
 

@@ -22,6 +22,7 @@ use crate::ab_comparison::{
 };
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::kernel_artifact_source::KernelBundleIdentity;
+use crate::kernel_delivery::TrialPinError;
 use crate::kernel_registry::{KernelPinSet, KernelRegistryError};
 use crate::tuning_promotion::{HardwareTarget, PromotionPolicy, is_identifier};
 use crate::{KernelPinRefusal, KernelPromotionError, OperatorId};
@@ -126,6 +127,15 @@ pub enum KernelTrialError {
     OtherModel,
     NotFinished,
     Comparison(AbRefusal),
+}
+
+impl From<TrialPinError> for KernelTrialError {
+    fn from(error: TrialPinError) -> Self {
+        match error {
+            TrialPinError::Enter(refusal) => Self::Pin(refusal),
+            TrialPinError::NotRestored(error) => Self::PinsNotRestored(error),
+        }
+    }
 }
 
 impl fmt::Display for KernelTrialError {
