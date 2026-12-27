@@ -387,7 +387,8 @@ The signature is an Ed25519 `SignatureRecord` over `sha256:<hex>` of the
 document's exact bytes, carried beside it. The deployment decides who may sign
 results by the `KernelTrustStore` it passes: its publisher keys, revoked keys
 and revoked digests. A revoked digest refuses the document or the candidate it
-names. Its pinned digests are not read. A signed measurement is the signer's
+names, as does the revocation of a blob of the candidate or of the key that
+signed its bundle. Its pinned digests are not read. A signed measurement is the signer's
 word: the Runtime does not measure again.
 
 The result is refused, and nothing changes, at the first of these:
@@ -398,12 +399,12 @@ The result is refused, and nothing changes, at the first of these:
 3. the document or key is revoked, the key is not authorized, or the signature
    does not verify;
 4. it asks for an execution privilege;
-5. the store revokes the candidate;
+5. the store revokes the candidate's manifest;
 6. the operator's promotions are not started;
 7. its target is not theirs;
 8. `based_on` is not the bundle in force;
 9. the candidate was not delivered to this Runtime for the operator, or is
-   revoked. Delivery required trust, permission and qualification evidence, so
+   revoked there, or the store revokes one of its blobs or its signer. Delivery required trust, permission and qualification evidence, so
    this is the qualification check.
 
 Then the measurements are decided as in [Promotion](#promotion). The record

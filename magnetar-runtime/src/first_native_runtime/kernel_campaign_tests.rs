@@ -529,6 +529,34 @@ const CASES: &[Case] = &[
         |refusal| matches!(refusal, KernelCampaignRefusal::CandidateRevoked { .. }),
     ),
     (
+        "candidate's blob revoked in that store",
+        |campaign| {
+            let submission = signed(result(campaign).to_string());
+            let blob = campaign.next.record.identity().blob_digests().next();
+            Submission {
+                trust: submission
+                    .trust
+                    .revoke_manifest_digest(blob.expect("the bundle holds a blob")),
+                ..submission
+            }
+        },
+        |refusal| matches!(refusal, KernelCampaignRefusal::CandidateRevoked { .. }),
+    ),
+    (
+        "candidate's signer revoked in that store",
+        |campaign| {
+            let submission = signed(result(campaign).to_string());
+            let signature = campaign.model.bundle("n+1").signature;
+            Submission {
+                trust: submission
+                    .trust
+                    .revoke_key(signature.expect("signed").key_id.clone()),
+                ..submission
+            }
+        },
+        |refusal| matches!(refusal, KernelCampaignRefusal::CandidateRevoked { .. }),
+    ),
+    (
         "wrong schema",
         |campaign| {
             signed(with(
