@@ -20,6 +20,7 @@
 mod campaign_result;
 mod promotion;
 mod release;
+mod trial;
 mod tuning;
 
 pub use campaign_result::{
@@ -28,7 +29,9 @@ pub use campaign_result::{
 pub use promotion::{
     KernelPromotionError, KernelPromotionHold, KernelPromotionReport, KernelPromotionResume,
 };
-pub use release::{KernelSwapReport, KernelSwapState, KernelSwapStatus};
+pub use release::{
+    KernelPinCause, KernelPinChange, KernelSwapReport, KernelSwapState, KernelSwapStatus,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -234,6 +237,24 @@ impl fmt::Display for KernelPinRefusal {
     }
 }
 
+/// Why [`Runtime::swap_kernel_pin`] changed nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KernelSwapError {
+    BlankReason,
+    Refused(KernelPinRefusal),
+}
+
+impl fmt::Display for KernelSwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BlankReason => f.write_str("the reason of the swap is blank"),
+            Self::Refused(refusal) => write!(f, "{refusal}"),
+        }
+    }
+}
+
+impl Error for KernelSwapError {}
+
 /// A kernel this Runtime prepared and registered.
 #[derive(Clone, Debug)]
 pub struct DeliveredKernel {
@@ -275,12 +296,17 @@ pub(crate) struct KernelDeliveryState {
     revoked_manifests: BTreeSet<KernelBlobDigest>,
     /// The bundle each operator's last swap replaced, kept to swap back to.
     rollback: BTreeMap<OperatorId, KernelBundleIdentity>,
+    last_changes: BTreeMap<OperatorId, KernelPinChange>,
     /// The bundles of each operator numbered as generations, from 1, in the
     /// order first asked for. A number outlives its kernel.
     generations: BTreeMap<OperatorId, Vec<KernelBundleIdentity>>,
     promotions: BTreeMap<OperatorId, promotion::OperatorPromotion>,
     /// Whether a kernel or an old set of pins may be waiting for release.
     release_pending: bool,
+    /// A kernel trial is running one of its arms: nothing is released.
+    trial_step: bool,
+    /// The pinned kernels dispatched, while a trial's warm-up counts them.
+    trial_dispatched: Option<BTreeSet<String>>,
     counters: release::Counters,
     prepared_ids: Option<PreparedKernelIdAllocator>,
     transactions: IngestionTransactionIdAllocator,
@@ -1170,12 +1196,66 @@ impl Runtime {
     /// with `None`, in one change, and returns the bundle that was pinned:
     /// swapping back to it is the rollback. Only later requests see the
     /// change. The kernel replaced stays prepared until the operator's next
-    /// swap or [`Self::end_kernel_rollback`].
+    /// swap or [`Self::end_kernel_rollback`]. [`Self::kernel_swap_report`]
+    /// keeps `reason` until the next change.
     pub fn swap_kernel_pin(
         &mut self,
         operator: &OperatorId,
         bundle: Option<&KernelBundleIdentity>,
+        reason: &str,
+    ) -> Result<Option<KernelBundleIdentity>, KernelSwapError> {
+        if reason.trim().is_empty() {
+            return Err(KernelSwapError::BlankReason);
+        }
+        let cause = KernelPinCause::Swap {
+            reason: reason.to_owned(),
+        };
+        self.change_kernel_pin(operator, bundle, cause)
+            .map_err(KernelSwapError::Refused)
+    }
+
+    fn change_kernel_pin(
+        &mut self,
+        operator: &OperatorId,
+        bundle: Option<&KernelBundleIdentity>,
+        cause: KernelPinCause,
     ) -> Result<Option<KernelBundleIdentity>, KernelPinRefusal> {
+        let (unpin, pin) = self.pin_change(operator, bundle)?;
+        let previous = self.pinned_bundle(operator).cloned();
+        if let Err(error) = self.kernel_registry_mut().swap_pins(&unpin, &pin) {
+            let error = refuse(
+                KernelDeliveryStep::Registration,
+                KernelDeliveryCause::Registry(error),
+            );
+            let bundle = bundle.expect("only a pin can be refused");
+            return Err(KernelPinRefusal {
+                operator: operator.clone(),
+                bundle: bundle.clone(),
+                reason: KernelPinRefusalReason::NotPrepared(error),
+            });
+        }
+        for delivered in self.kernel_delivery.delivered.values_mut() {
+            delivered.was_pinned |= pin.contains(&delivered.kernel);
+        }
+        self.record_swap(operator, previous.as_ref(), bundle, cause);
+        match bundle {
+            Some(bundle) => self
+                .kernel_delivery
+                .pins
+                .insert(operator.clone(), bundle.clone()),
+            None => self.kernel_delivery.pins.remove(operator),
+        };
+        self.kernel_delivery.pin_refusals.remove(operator);
+        Ok(previous)
+    }
+
+    /// The kernels to unpin and to pin so that `bundle` alone serves
+    /// `operator`, or why it cannot.
+    fn pin_change(
+        &self,
+        operator: &OperatorId,
+        bundle: Option<&KernelBundleIdentity>,
+    ) -> Result<(Vec<KernelId>, Vec<KernelId>), KernelPinRefusal> {
         let refusal = |bundle: &KernelBundleIdentity, reason| KernelPinRefusal {
             operator: operator.clone(),
             bundle: bundle.clone(),
@@ -1208,33 +1288,12 @@ impl Runtime {
                 return Err(refusal(bundle, reason));
             }
         }
-        let previous = self.pinned_bundle(operator).cloned();
-        let unpin: Vec<KernelId> = delivered
+        let unpin = delivered
             .values()
             .filter(serves)
             .map(|kernel| kernel.kernel.clone())
             .collect();
-        if let Err(error) = self.kernel_registry_mut().swap_pins(&unpin, &pin) {
-            let error = refuse(
-                KernelDeliveryStep::Registration,
-                KernelDeliveryCause::Registry(error),
-            );
-            let bundle = bundle.expect("only a pin can be refused");
-            return Err(refusal(bundle, KernelPinRefusalReason::NotPrepared(error)));
-        }
-        for delivered in self.kernel_delivery.delivered.values_mut() {
-            delivered.was_pinned |= pin.contains(&delivered.kernel);
-        }
-        self.record_swap(operator, previous.as_ref(), bundle);
-        match bundle {
-            Some(bundle) => self
-                .kernel_delivery
-                .pins
-                .insert(operator.clone(), bundle.clone()),
-            None => self.kernel_delivery.pins.remove(operator),
-        };
-        self.kernel_delivery.pin_refusals.remove(operator);
-        Ok(previous)
+        Ok((unpin, pin))
     }
 
     /// The delivered bundle that serves `operator`, if one does.

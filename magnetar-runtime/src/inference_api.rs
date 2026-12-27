@@ -2013,7 +2013,10 @@ fn run_generation_loop_inner(
                 ),
             };
             let message = match &event.pinned_kernel {
-                Some(kernel) => format!("{message} pinned-kernel={kernel}"),
+                Some(kernel) => {
+                    runtime.note_pinned_dispatch(kernel);
+                    format!("{message} pinned-kernel={kernel}")
+                }
                 None => message,
             };
             observer.observe(event.kind, message, correlation_id.clone());

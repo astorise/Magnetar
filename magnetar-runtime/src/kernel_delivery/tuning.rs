@@ -5,7 +5,7 @@ use super::promotion::OperatorPromotion;
 use super::*;
 use crate::tuning_campaign::{
     CampaignBudget, CampaignConfig, CampaignPhase, CanarySample, StopReason, TuningCampaign,
-    TuningCampaignError, TuningCampaignReport,
+    TuningCampaignError, TuningCampaignReport, TuningTurn,
 };
 use crate::tuning_promotion::AbEvidence;
 
@@ -33,7 +33,25 @@ impl Runtime {
             }
             Ok(runtime
                 .admit_candidates(operator, promotion, candidates, budget)
-                .map(|candidates| {
+                .and_then(|candidates| {
+                    // One promotion keeps one replaced kernel for a rollback. A
+                    // second promotion inside that window would take its place,
+                    // so a campaign that can promote twice waits past the whole
+                    // window between two promotions (the replaced kernel is
+                    // given back once the window is over), and none starts
+                    // while a window is open.
+                    if candidates.len() > 1
+                        && config.cooldown_ticks() <= promotion.rollback_window()
+                    {
+                        return Err(TuningCampaignError::InvalidConfig {
+                            reason: "the cool-down must be longer than the rollback window when a campaign can promote twice",
+                        });
+                    }
+                    if promotion.rollback_pending() {
+                        return Err(TuningCampaignError::InvalidConfig {
+                            reason: "a rollback window is still open: a new promotion would take its place",
+                        });
+                    }
                     promotion.campaign = Some(TuningCampaign::new(
                         candidates,
                         budget,
@@ -41,6 +59,7 @@ impl Runtime {
                         promotion.controller.now_tick(),
                         promotion.controller.active(),
                     ));
+                    Ok(())
                 }))
         })?
     }
@@ -97,7 +116,11 @@ impl Runtime {
     }
 
     /// Why no kernel of a delivered bundle can be pinned for the operator.
-    fn candidate_gone(&self, operator: &OperatorId, bundle: &KernelBundleIdentity) -> Option<Gone> {
+    pub(super) fn candidate_gone(
+        &self,
+        operator: &OperatorId,
+        bundle: &KernelBundleIdentity,
+    ) -> Option<Gone> {
         let mut revoked = false;
         for kernel in self
             .delivered_kernels()
@@ -193,6 +216,43 @@ impl Runtime {
         })
     }
 
+    /// The campaign's phase, its budget checked now, and the candidate whose
+    /// turn it is. A running campaign of a held operator is refused.
+    pub(crate) fn tuning_turn(
+        &mut self,
+        operator: &OperatorId,
+    ) -> Result<TuningTurn, TuningCampaignError> {
+        self.with_promotion(operator, |_, promotion| {
+            let now = promotion.controller.now_tick();
+            let Some(campaign) = promotion.campaign.as_mut() else {
+                return Ok(Err(TuningCampaignError::NoCampaign));
+            };
+            campaign.refresh_budget(now);
+            let turn = TuningTurn {
+                campaign: campaign.number(),
+                phase: campaign.phase(),
+                candidate: campaign.current().map(|(_, bundle)| bundle.clone()),
+            };
+            if turn.phase.is_running() {
+                promotion.refuse_if_held()?;
+            }
+            Ok(Ok(turn))
+        })?
+    }
+
+    /// Gives up the candidate whose turn it is: it is not comparable. A
+    /// campaign that is over stays as it is.
+    pub(crate) fn drop_tuning_candidate(
+        &mut self,
+        operator: &OperatorId,
+    ) -> Result<CampaignPhase, TuningCampaignError> {
+        self.campaign_step(operator, |_, promotion, campaign| {
+            campaign.refresh_budget(promotion.controller.now_tick());
+            campaign.drop_candidate();
+            Ok(campaign.phase())
+        })
+    }
+
     /// Records the compute and memory the caller spent on the campaign,
     /// enforced at its next step.
     pub fn charge_tuning_campaign(
@@ -232,7 +292,7 @@ impl Runtime {
     }
 }
 
-enum Gone {
+pub(super) enum Gone {
     Revoked,
     Released,
 }

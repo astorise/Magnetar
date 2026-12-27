@@ -17,12 +17,17 @@
 //!   candidate.
 //! - **Canary.** A tail latency beyond the policy's guard tolerance stops the
 //!   campaign. A sample exactly at the tolerance does not.
+//! - **Not comparable.** A candidate that gives other tokens, or that the
+//!   workload never runs, is dropped like one that does not qualify. In its
+//!   canary it stops the campaign.
 //! - **Cool-down.** After a promotion by the campaign, canary windows before
 //!   `promotion + cooldown_ticks` are not counted.
 //! - **Outside changes.** The campaign stops if what serves changes and it did
 //!   not do it, or if the candidate whose turn it is was revoked or released.
 //!   It does not skip such a candidate: the list the caller gave no longer
 //!   stands, and a new start says which one is gone.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::KernelPromotionError;
 use crate::kernel_artifact::PreparedKernelGeneration;
@@ -175,6 +180,9 @@ pub enum StopReason {
         candidate_p95_us: u64,
         incumbent_p95_us: u64,
     },
+    /// In its canary, the candidate at `index` gave other tokens than what
+    /// serves, or never ran.
+    CanaryNotComparable { index: usize },
     /// The promotion refused a candidate that the campaign had found
     /// qualifying: a fail-closed backstop.
     ControllerRefused { reason: RejectReason },
@@ -228,7 +236,8 @@ impl CampaignPhase {
         }
     }
 
-    pub(crate) fn is_running(&self) -> bool {
+    /// Whether the campaign still has something to measure.
+    pub fn is_running(&self) -> bool {
         matches!(self, Self::Evaluating { .. } | Self::Canary { .. })
     }
 }
@@ -406,6 +415,8 @@ fn tail_regressed(sample: CanarySample, tolerance_permille: u32) -> bool {
 /// promotion it gates does.
 #[derive(Clone, Debug)]
 pub(crate) struct TuningCampaign {
+    /// Of no other campaign of this process, whatever its Runtime.
+    number: u64,
     candidates: Vec<(KernelBundleIdentity, PreparedKernelGeneration)>,
     budget: CampaignBudget,
     config: CampaignConfig,
@@ -418,6 +429,15 @@ pub(crate) struct TuningCampaign {
     last_evidence: Option<AbEvidence>,
 }
 
+/// Whose turn it is, for a [`crate::KernelTuner`].
+pub(crate) struct TuningTurn {
+    /// The campaign's [`TuningCampaign::number`].
+    pub(crate) campaign: u64,
+    pub(crate) phase: CampaignPhase,
+    /// `None` once the campaign is over.
+    pub(crate) candidate: Option<KernelBundleIdentity>,
+}
+
 impl TuningCampaign {
     /// `candidates` are not empty, within the budget and distinct.
     pub(crate) fn new(
@@ -427,7 +447,9 @@ impl TuningCampaign {
         now: u64,
         incumbent: PreparedKernelGeneration,
     ) -> Self {
+        static STARTED: AtomicU64 = AtomicU64::new(0);
         Self {
+            number: STARTED.fetch_add(1, Ordering::Relaxed),
             candidates,
             budget,
             config,
@@ -441,6 +463,10 @@ impl TuningCampaign {
             last_promotion_tick: None,
             last_evidence: None,
         }
+    }
+
+    pub(crate) fn number(&self) -> u64 {
+        self.number
     }
 
     pub(crate) fn phase(&self) -> CampaignPhase {
@@ -595,6 +621,21 @@ impl TuningCampaign {
             }
         }
         Ok(self.phase)
+    }
+
+    /// The candidate under evaluation cannot be compared with what serves, and
+    /// measuring it again would not change that.
+    pub(crate) fn drop_candidate(&mut self) {
+        match self.phase {
+            CampaignPhase::Evaluating { index, .. } => {
+                self.last_evidence = None;
+                self.phase = self.after(index);
+            }
+            CampaignPhase::Canary { index, .. } => {
+                self.stop(StopReason::CanaryNotComparable { index });
+            }
+            _ => {}
+        }
     }
 
     /// One canary window. Returns the evidence to submit to the promotion once
