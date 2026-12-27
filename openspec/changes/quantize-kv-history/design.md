@@ -200,6 +200,18 @@ Milliseconds per token, 64 tokens after one prompt a length. Each row's figures 
 - **Its prefill goes through f32**, like `q8_0`'s, and takes as long as f32's: 6.6 s at 16,384 tokens on Qwen2.5 0.5B, 101.6 s on Mistral 7B.
 - **The memory error is the one of run 51425932391**: the same case, in a run of three precisions too. With f32 and `bf16` alone it had passed. The case passed again with f32 and `bf16` K beside `q4_0` V alone (run 51674657269). The log does not name the precision that failed. The Device's allocation pool then had 10.5 GiB in use, where the weights and the largest history, f32's, take about 8.1, and no KV store was kept between runs (`MAGNETAR_KV_POOL_BYTES=0`). What holds the rest is not established.
 
+## Test coverage of the q4_0 V decode (issue #580, box 6)
+
+Checked at the pin of astorise/Magnetar-provider-CUDA in `repositories.lock` (`b00dbe33`), by reading its source only; nothing was run, and no GPU is present in the checking environment.
+
+- The decode that reads a `q4_0` V is the bfloat16 K beside `q4_0` V path: `kernels.rs` dispatches `(Bf16, Q4_0)` to `bf16_q4_attention_kernel` (around line 450), with the `attention_split_*_bf16_q4_kernel` Kernels of `kernels.cu` (lines 3097 and 3367 to 3370).
+- `attention_over_compact_kv_stores_equals_f32_attention_and_matches_the_cpu` (`src/tests_conformance.rs:2857`) runs decode and prefill cases for the pair `[Bf16, Q4_0]` (`COMPACT_PAIRS`, lines 2433 to 2438). It requires bit equality with f32 attention over the rounded values, and `assert_close` with the Reference CPU attention over the values the shared codec stores (`stored_rows`). A decode that reads the `q4_0` V wrongly would differ from both, so this is the test that should fail on that breakage. The coverage gate at line 3049 requires at least 22 cases for each pair beyond bf16/bf16.
+- `other_reads_of_compact_kv_stores_equal_their_f32_values` (`src/tests_conformance.rs:3159`) compares attention over `q4_0` stores with attention over their `expand_kv` output, bit for bit. Both sides are Kernels, so it catches a disagreement between the attention decode and the expansion Kernel, not a fault they share.
+- `a_block_kv_store_holds_the_shared_codecs_blocks` (`src/tests_conformance.rs:2681`, `check_block_kv_store(Q4_0, ..)`) checks the bytes `kv-write` stores against the shared codec. It is a write check, not a decode check.
+- Magnetar: `q4_0_is_the_gguf_block_and_reads_back_within_one_step` (`magnetar-provider-api/src/kv_block_codec/tests.rs:118`) tests the shared CPU codec's decode, which the CUDA tests use as their oracle. It runs no CUDA Kernel, so it does not show that the Kernel decodes correctly.
+- Limit: the CUDA tests above return with a silent `None` when no device opens (`kernels_or_skip`, `src/tests_conformance.rs:106` to 120; `chain_fixture_or_skip`, `src/tests_hardware_hot_path.rs:56` to 60). Neither checks `MAGNETAR_REQUIRE_CUDA`, which only `a_required_device_opens_and_its_kernels_load` (`src/tests.rs:15` to 25) reads. On a CPU-only CI these tests prove nothing. Whether the GPU runner runs them at this pin was not checked.
+- Not shown: no mutation of the q4_0 V decode was run, so "fails when the decode is broken" is read from the assertions, not observed. Box 6 stays unticked.
+
 ## Migration Plan
 
 `f32` stays the default. `bf16` and `q8_0` land behind the control, are qualified, then a default may be promoted per Provider. Rollback is the control set to `f32`; persisted KV snapshots (D09) carry their precision and are re-prefilled when incompatible.
