@@ -531,10 +531,7 @@ fn revoke_in_flight(
     let outcome = if policy == RevocationInFlightPolicy::AllowToComplete {
         advance(&mut model, std::slice::from_mut(&mut one), bench.tokens);
         assert_eq!(one.tokens, reference);
-        let outcome = format!(
-            "completed with the reference's {} tokens",
-            one.tokens.len()
-        );
+        let outcome = format!("completed with the reference's {} tokens", one.tokens.len());
         finish(&mut model, one);
         outcome
     } else {
