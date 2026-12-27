@@ -31,7 +31,8 @@
 //! figures are integers.
 //!
 //! Not wired here: no workload produces these runs, and no Provider reports
-//! them. The module has no production caller.
+//! them. A caller that measures them hands the evidence to
+//! `Runtime::submit_kernel_evidence`.
 
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::tuning_promotion::{

@@ -74,7 +74,8 @@ pub mod kernel_delivery;
 pub use kernel_delivery::{
     DeliveredKernel, KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest,
     KernelDeliveryStep, KernelPinRefusal, KernelPinRefusalReason, KernelPreparationTicket,
-    KernelRevocation, KernelSwapReport, KernelSwapState, KernelSwapStatus, PreparedKernelDelivery,
+    KernelPromotionError, KernelPromotionReport, KernelRevocation, KernelSwapReport,
+    KernelSwapState, KernelSwapStatus, PreparedKernelDelivery,
 };
 pub mod kernel_execution_config;
 pub mod kernel_generation_leases;
