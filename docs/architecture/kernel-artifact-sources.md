@@ -569,20 +569,27 @@ The result is refused, and nothing changes, at the first of these:
 2. it is unsigned;
 3. the document or key is revoked, the key is not authorized, or the signature
    does not verify;
-4. it asks for an execution privilege;
-5. the store revokes the candidate's manifest;
-6. the operator's promotions are not started;
-7. its target is not theirs;
-8. `based_on` is not the bundle in force;
-9. the candidate was not delivered to this Runtime for the operator, or is
+4. the document was already promoted in this Runtime (`Replayed`);
+5. it asks for an execution privilege;
+6. the store revokes the candidate's manifest;
+7. the operator's promotions are not started;
+8. its target is not theirs;
+9. `based_on` is not the bundle in force;
+10. the candidate was not delivered to this Runtime for the operator, or is
    revoked there, or the store revokes one of its blobs or its signer. Delivery required trust, permission and qualification evidence, so
    this is the qualification check.
 
 Then the measurements are decided as in [Promotion](#promotion). The record
 returned says whether the candidate was promoted: a gain of 7% waits for an
 operator's approval, and a rolled back result is barred. An explicit
-`swap_kernel_pin` back to the previous bundle bars nothing: the same document
-can promote again until its digest, or the candidate's, is revoked.
+`swap_kernel_pin` back to the previous bundle bars nothing for the candidate's
+own kernel, but the document itself is not replayable: the Runtime keeps the
+digest of each signed document that promoted a candidate, and a later
+submission of the same bytes is refused as `Replayed`, after the signature
+check and before any other. A document that waits for an operator, is
+rejected, or is refused at any step is not kept, so it can be submitted again.
+The set lives as long as the Runtime; it is not persisted, so a restart forgets
+it.
 
 ## Release
 
