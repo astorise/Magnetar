@@ -164,6 +164,14 @@ fn state(report: &KernelSwapReport, kernel: &DeliveredKernel) -> KernelSwapState
         .state
 }
 
+/// The plans holding a replaced kernel while it drains.
+fn holders(report: &KernelSwapReport, kernel: &DeliveredKernel) -> usize {
+    match state(report, kernel) {
+        KernelSwapState::Draining { holders } => holders,
+        other => panic!("{}: {other:?}", kernel.kernel.name),
+    }
+}
+
 fn pin(model: &mut ProductionLoadedModel, kernel: &DeliveredKernel) {
     model
         .swap_kernel_pin(&kernel.operator, Some(kernel.record.identity()), "test")
@@ -284,7 +292,8 @@ fn swap_under_load(bench: &Bench<'_>) {
     );
     // A prefill and a decode plan each.
     let draining = |holders| KernelSwapState::Draining { holders };
-    assert_eq!(state(&model.kernel_swap_report(), &first), draining(8));
+    let draining_holders = holders(&model.kernel_swap_report(), &first);
+    assert_eq!(draining_holders, 8);
     advance(&mut model, &mut running, bench.tokens);
     let on_next = served_by(&mut model, bench, &second, &whole);
     assert_eq!(
@@ -292,9 +301,10 @@ fn swap_under_load(bench: &Bench<'_>) {
         reference,
         "new requests on N+1"
     );
+    let open = running.len();
     for (index, one) in running.into_iter().enumerate() {
         let report = model.kernel_swap_report();
-        assert_eq!(state(&report, &first), draining(2 * (4 - index)));
+        assert_eq!(state(&report, &first), draining(2 * (open - index)));
         assert_eq!(report.releases, 0);
         assert_eq!(one.tokens, reference[index], "session {index}");
         finish(&mut model, one);
@@ -303,9 +313,10 @@ fn swap_under_load(bench: &Bench<'_>) {
     assert_eq!(state(&report, &first), KernelSwapState::Released);
     assert_eq!(counters(&model), (2, 0, 1));
     println!(
-        "[swap] promote: N+1 prepared in {preparation:.2} ms under 4 sessions; their tokens \
-         unchanged; N draining with 8 holders, released by the last finish; dispatches of N \
-         {on_n}, of N+1 {on_next}"
+        "[swap] promote: N+1 prepared in {preparation:.2} ms under {} sessions; their tokens \
+         unchanged; N draining with {draining_holders} holders, released by the last finish \
+         (releases {}); dispatches of N {on_n}, of N+1 {on_next}",
+        open, report.releases
     );
 
     // 3. Back to the previous kernel within the window.
@@ -329,23 +340,32 @@ fn swap_under_load(bench: &Bench<'_>) {
     assert_eq!(counters(&model), (4, 1, 1));
     served_by(&mut model, bench, &second, &whole);
     assert_eq!(sessions(&mut model, bench), reference, "after the rollback");
-    println!("[swap] rollback: swaps 4, rollbacks 1, releases 1; same tokens before and after");
+    let (swaps, rollbacks, releases) = counters(&model);
+    println!(
+        "[swap] rollback: swaps {swaps}, rollbacks {rollbacks}, releases {releases}; same \
+         tokens before and after"
+    );
 
     // 4. Two requests cancelled while the replaced kernel drains.
     let mut running = start_all(&mut model, bench);
     advance(&mut model, &mut running, bench.tokens / 4);
     pin(&mut model, &first);
     model.end_kernel_rollback(&operator);
-    assert_eq!(state(&model.kernel_swap_report(), &second), draining(8));
+    let before_cancel = holders(&model.kernel_swap_report(), &second);
+    assert_eq!(before_cancel, 8);
     advance(&mut model, &mut running, bench.tokens / 2);
-    for (index, holders) in [(2, 6), (0, 4)] {
+    let mut seen = vec![before_cancel];
+    for (index, holders_asserted) in [(2, 6), (0, 4)] {
         let mut one = running.remove(index);
         model.step_cancel(&mut one.session).expect("cancels");
         let report = model.kernel_swap_report();
-        assert_eq!(state(&report, &second), draining(holders));
+        let now = holders(&report, &second);
+        assert_eq!(now, holders_asserted);
+        seen.push(now);
         assert_eq!(report.releases, 1);
     }
     advance(&mut model, &mut running, bench.tokens);
+    let others = running.len();
     for (one, index) in running.into_iter().zip([1, 3]) {
         assert_eq!(model.kernel_swap_report().releases, 1);
         assert_eq!(one.tokens, reference[index], "session {index}");
@@ -358,13 +378,17 @@ fn swap_under_load(bench: &Bench<'_>) {
     assert_eq!(counters(&model), (5, 2, 2));
     served_by(&mut model, bench, &first, &whole);
     println!(
-        "[swap] cancel mid-drain: 2 of 4 sessions cancelled, holders 8, 6, 4; released after \
-         the 2 others finished with the reference tokens"
+        "[swap] cancel mid-drain: {} of {} sessions cancelled, holders {seen:?}; released after \
+         the {} others finished with the reference tokens",
+        seen.len() - 1,
+        reference.len(),
+        others
     );
 
     // 6. Churn between two kernels, then a new identity each time.
     let second = bench.deliver(&mut model, &next);
     let mut free_early = None;
+    let (swaps0, rollbacks0, releases0) = counters(&model);
     let started = Instant::now();
     for cycle in 1..=CYCLES {
         for kernel in [&second, &first] {
@@ -379,7 +403,13 @@ fn swap_under_load(bench: &Bench<'_>) {
     let cycles_s = started.elapsed().as_secs_f64();
     let free_late = (bench.free_memory)();
     // Every swap but the first went back to the kernel kept.
-    assert_eq!(counters(&model), (205, 201, 2));
+    let (swaps, rollbacks, releases) = counters(&model);
+    assert_eq!(
+        (swaps, rollbacks, releases),
+        (205, 201, 2),
+        "after {CYCLES} cycles"
+    );
+    let old_pin_sets = model.kernel_swap_report().old_pin_sets;
     let memory = |early: Option<u64>, late: Option<u64>| {
         let (Some(early), Some(late)) = (early, late) else {
             return "free memory not reported".to_owned();
@@ -395,8 +425,11 @@ fn swap_under_load(bench: &Bench<'_>) {
         )
     };
     println!(
-        "[swap] {CYCLES} cycles in {cycles_s:.1} s: swaps +200, rollbacks +199, releases +0, \
-         no old pin set; after cycles 10 and {CYCLES}: {}",
+        "[swap] {CYCLES} cycles in {cycles_s:.1} s: swaps +{}, rollbacks +{}, releases +{}, \
+         {old_pin_sets} old pin sets; after cycles 10 and {CYCLES}: {}",
+        swaps - swaps0,
+        rollbacks - rollbacks0,
+        releases - releases0,
         memory(free_early, free_late)
     );
 
@@ -414,6 +447,7 @@ fn swap_under_load(bench: &Bench<'_>) {
     model.end_kernel_rollback(&operator);
     assert_eq!(counters(&model), (225, 201, 23));
     let report = model.kernel_swap_report();
+    let releases = report.releases;
     assert_eq!(report.kernels.len(), 2 + NEW_IDENTITIES);
     let held: Vec<_> = report
         .kernels
@@ -424,8 +458,10 @@ fn swap_under_load(bench: &Bench<'_>) {
     assert_eq!(state(&report, &last), KernelSwapState::Pinned);
     assert_eq!(report.old_pin_sets, 0);
     println!(
-        "[swap] {NEW_IDENTITIES} new identities in {:.1} s: every replaced kernel released; {}",
+        "[swap] {NEW_IDENTITIES} new identities in {:.1} s: {releases} releases, {} kernels \
+         still held; {}",
         started.elapsed().as_secs_f64(),
+        held.len(),
         memory(free_late, (bench.free_memory)())
     );
     model.unload().expect("unloads");
@@ -433,7 +469,8 @@ fn swap_under_load(bench: &Bench<'_>) {
     // 7. The Provider prepares a bundle once: a model that goes, unloaded or
     // dropped, gives back the kernel it still pins.
     let candidate = candidate.expect("a candidate");
-    for unload in [true, false, true] {
+    let models = [true, false, true];
+    for unload in models {
         let mut model = bench.model(&candidate, None);
         let again = bench.deliver(&mut model, &candidate);
         pin(&mut model, &again);
@@ -442,7 +479,10 @@ fn swap_under_load(bench: &Bench<'_>) {
             model.unload().expect("unloads");
         }
     }
-    println!("[swap] the pinned kernel is delivered again to the 3 models loaded next");
+    println!(
+        "[swap] the pinned kernel is delivered again to the {} models loaded next",
+        models.len()
+    );
 
     // 5. Revocation in the middle of a session, under each policy.
     for policy in [
@@ -512,7 +552,8 @@ fn revoke_in_flight(
     assert_eq!(tokens, whole, "{policy:?}: the built-in kernel serves");
     assert!(pinned.is_empty(), "{policy:?}: {pinned:?}");
     println!(
-        "[swap] revoke {policy:?}: {outcome}; held by a capture at revocation: {held}; released"
+        "[swap] revoke {policy:?}: {outcome}; held by a capture at revocation: {held}; {:?}",
+        state(&report, &kernel)
     );
     model.unload().expect("unloads");
 }
