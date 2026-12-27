@@ -625,6 +625,25 @@ fn a_campaign_that_moved_on_drops_the_trial() {
     assert!(kernels.values().all(|of| !of.contains(&next)));
 }
 
+/// Ended and started again between two calls, over the same candidate.
+#[test]
+fn a_campaign_started_again_measures_and_pays_for_itself() {
+    let mut host = Host::new(&["n+1"], ample(), config(1, 0, 1));
+    let next = host.campaign.next.clone();
+    host.campaign.free_memory(&[500, 400]);
+    host.run_some(3);
+    assert_eq!(host.report().usage.memory_bytes, 100);
+    host.campaign.end().expect("ends");
+    host.campaign
+        .start_tuning(&[&next], ample(), config(1, 0, 1))
+        .expect("starts");
+    host.arm = Arm::Incumbent;
+    host.campaign.free_memory(&[500, 400]);
+    let run = host.step().ran.expect("a run");
+    assert_eq!((run.arm, run.warmup), (Arm::Incumbent, true));
+    assert_eq!(host.report().usage.memory_bytes, 100);
+}
+
 #[test]
 fn a_phase_moved_by_the_caller_drops_the_trial() {
     let mut host = Host::new(&["n+1"], ample(), config(1, 0, 1));

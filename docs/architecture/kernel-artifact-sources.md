@@ -355,7 +355,8 @@ it, and nothing is on the token path. A hold does not prevent a trial.
 
 The first two steps warm the incumbent and the candidate up and are not counted.
 A warm-up runs the workload three times: once with the replay of steps and
-prefills off, to see what each arm dispatches, then twice so that the steps to replay are recorded.
+prefills off, to see what each arm dispatches, then twice so that the steps to
+replay are recorded.
 Measured runs then alternate, the incumbent first, for `measured_pairs` pairs,
 at least the policy's minimum. `comparison` then gives the `AbComparison` for
 `submit_kernel_evidence` or `submit_tuning_evidence`.
@@ -459,7 +460,9 @@ most one run of one arm of a [kernel trial](#kernel-trial), or gives the campaig
 a finished one: evidence, or a canary window. A canary window is a whole trial.
 Its sample is the mean p95 of each arm, the candidate rounded up and the
 incumbent down. After every run the tuner charges the campaign the microseconds
-the step took and the rise of the Device memory peak, in bytes. Nothing is
+the step took and the rise of the Device memory peak, in bytes. A campaign
+started again, even over the same candidates, gets a trial of its own and its own
+charges. Nothing is
 measured while the operator is held or once the campaign is over. A candidate
 that gives other tokens than what serves, or that the workload never runs, is
 given up: the next one takes its turn, or the campaign stops if it was in its
