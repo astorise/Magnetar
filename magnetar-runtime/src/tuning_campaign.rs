@@ -695,10 +695,25 @@ impl TuningCampaign {
             self.last_promotion_tick = Some(now);
             self.last_evidence = None;
             self.phase = self.after(index);
-        } else if let PromotionDecision::Reject(reason) = record.decision {
-            self.stop(StopReason::ControllerRefused { reason });
         } else {
-            self.finish(CampaignPhase::AwaitingOperator { index });
+            match record.decision {
+                PromotionDecision::Reject(reason) => {
+                    self.stop(StopReason::ControllerRefused { reason });
+                }
+                // The real path sets `promoted` for an automatic promotion, so
+                // this arm is reached only by a hand-built record that says the
+                // promotion was not applied. It must not wait for an operator.
+                PromotionDecision::AutoPromote => {
+                    self.stop(StopReason::ControllerRefused {
+                        reason: RejectReason::MalformedEvidence {
+                            reason: "an automatic promotion was not applied",
+                        },
+                    });
+                }
+                PromotionDecision::OfferManual => {
+                    self.finish(CampaignPhase::AwaitingOperator { index });
+                }
+            }
         }
     }
 
