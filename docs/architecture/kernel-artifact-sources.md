@@ -319,8 +319,9 @@ beyond the tolerance refuses any gain, as does a failed correctness check. The
 policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm (5,
 or more) and optional budgets for peak memory and p95 latency. The candidate
 must also fit in 90% of the free device memory. A candidate that cannot be
-pinned, or that was delivered to another Provider than the target's, is not
-promoted, and the controller does not change.
+pinned, that was delivered to another Provider than the target's or that was
+prepared for another architecture is not promoted, and the controller does not
+change.
 
 Windows are in ticks, which the caller advances with
 `advance_kernel_promotions`: there is no clock. `observe_promoted_kernel` takes
@@ -333,7 +334,9 @@ rollback window. When that window ends, the replaced kernel is released.
 
 A swap or a revocation made elsewhere that changes what serves ends the
 promotion in progress: the controller continues from what serves and keeps its
-decisions, rollbacks and bars. `kernel_promotion_report` gives these, the target
+decisions, rollbacks and bars. After a revocation the kernel the promotion
+replaced is still released at the end of its rollback window; after a swap it
+is up to that swap. `kernel_promotion_report` gives these, the target
 and the bundle in force. All of it lives as long as the Runtime. A pin is per
 operator, not per target: a Runtime with several Providers or Devices has one
 pin for all, and the target only scopes the evidence.

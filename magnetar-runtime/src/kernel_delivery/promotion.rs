@@ -24,17 +24,16 @@ const BUILT_IN: PreparedKernelGeneration = PreparedKernelGeneration::new(0);
 pub(super) struct OperatorPromotion {
     pub(super) controller: TargetPromotionController,
     windows: ObservationWindows,
-    /// The last tick of the rollback window of the promotion in force, and the
-    /// bundle it replaced.
+    /// The last tick of the rollback window of the last promotion, and the
+    /// bundle it replaced. A revocation of the promoted kernel leaves it: the
+    /// bundle replaced is still kept, and until then only.
     release: Option<(u64, KernelBundleIdentity)>,
 }
 
 impl OperatorPromotion {
-    fn continue_from(&mut self, generation: PreparedKernelGeneration) {
-        if generation != self.controller.active() {
-            self.release = None;
-        }
-        self.controller.continue_from(generation);
+    /// A swap made outside: what it keeps is no longer the promotion's.
+    pub(super) fn swapped(&mut self) {
+        self.release = None;
     }
 }
 
@@ -56,6 +55,11 @@ pub enum KernelPromotionError {
     /// The candidate was delivered to another Provider than the target's.
     OtherProvider {
         provider: String,
+    },
+    /// The candidate was prepared for another architecture, or CPU model, than
+    /// the target's.
+    OtherArchitecture {
+        architecture: String,
     },
     /// The candidate cannot be pinned, and is not promoted.
     Pin(KernelPinRefusal),
@@ -79,6 +83,9 @@ impl fmt::Display for KernelPromotionError {
             Self::OtherProvider { provider } => {
                 write!(f, "the bundle was delivered to Provider '{provider}'")
             }
+            Self::OtherArchitecture { architecture } => {
+                write!(f, "the bundle was prepared for '{architecture}'")
+            }
             Self::Pin(refusal) => write!(f, "{refusal}"),
             Self::Controller(error) => write!(f, "{error}"),
         }
@@ -100,6 +107,14 @@ pub struct KernelPromotionReport {
     pub rollbacks: Vec<RollbackRecord>,
     /// The bundles that only new evidence can promote again.
     pub barred: Vec<KernelBundleIdentity>,
+}
+
+/// The accelerator architecture, or CPU model, of `target`.
+fn architecture_of(target: &HardwareTarget) -> &str {
+    match target.device() {
+        DeviceTarget::Accelerator { architecture } => architecture,
+        DeviceTarget::Cpu { model, .. } => model,
+    }
 }
 
 impl Runtime {
@@ -172,18 +187,15 @@ impl Runtime {
             .ok_or_else(|| KernelPromotionError::UnknownProvider {
                 provider: target.provider().to_owned(),
             })?;
-        let architecture = match target.device() {
-            DeviceTarget::Accelerator { architecture } => architecture,
-            DeviceTarget::Cpu { model, .. } => model,
-        };
+        let architecture = architecture_of(&target);
         if !provider.kernel_preparation_api().is_some_and(|api| {
             api.capability()
                 .targets
                 .iter()
-                .any(|declared| &declared.architecture == architecture)
+                .any(|declared| declared.architecture == architecture)
         }) {
             return Err(KernelPromotionError::UndeclaredArchitecture {
-                architecture: architecture.clone(),
+                architecture: architecture.to_owned(),
             });
         }
         let active = self.generation_in_force(operator);
@@ -210,7 +222,7 @@ impl Runtime {
             .promotions
             .remove(operator)
             .ok_or(KernelPromotionError::NotStarted)?;
-        promotion.continue_from(in_force);
+        promotion.controller.continue_from(in_force);
         let result = run(self, &mut promotion);
         self.kernel_delivery
             .promotions
@@ -220,8 +232,9 @@ impl Runtime {
 
     /// Decides `evidence` and, if it promotes, pins its candidate. An offer
     /// for manual promotion applies only with `operator_approves_manual`. A
-    /// candidate that cannot be pinned, or that another Provider than the
-    /// target's prepared, leaves the controller as it was.
+    /// candidate that cannot be pinned, or that was prepared by another Provider
+    /// or for another architecture than the target's, leaves the controller as
+    /// it was.
     pub fn submit_kernel_evidence(
         &mut self,
         operator: &OperatorId,
@@ -238,15 +251,8 @@ impl Runtime {
                 let bundle = runtime
                     .generation_bundle(operator, candidate)
                     .ok_or(KernelPromotionError::UnknownGeneration(candidate))?;
-                // The target says what was measured: not another Provider.
-                if let Some(elsewhere) = runtime.delivered_kernels().find(|kernel| {
-                    kernel.operator == *operator
-                        && Some(kernel.record.identity()) == bundle.as_ref()
-                        && kernel.provider.as_str() != controller.target().provider()
-                }) {
-                    return Err(KernelPromotionError::OtherProvider {
-                        provider: elsewhere.provider.as_str().to_owned(),
-                    });
+                if let Some(bundle) = &bundle {
+                    runtime.check_delivered_on(operator, bundle, controller.target())?;
                 }
                 let replaced = runtime
                     .swap_kernel_pin(operator, bundle.as_ref())
@@ -263,6 +269,32 @@ impl Runtime {
                 promoted,
             })
         })
+    }
+
+    /// Refuses a bundle whose kernel runs on another Provider or architecture
+    /// than `target`: what was measured there says nothing of it.
+    fn check_delivered_on(
+        &self,
+        operator: &OperatorId,
+        bundle: &KernelBundleIdentity,
+        target: &HardwareTarget,
+    ) -> Result<(), KernelPromotionError> {
+        let kernels = self
+            .delivered_kernels()
+            .filter(|kernel| kernel.operator == *operator && kernel.record.identity() == bundle);
+        for kernel in kernels {
+            if kernel.provider.as_str() != target.provider() {
+                return Err(KernelPromotionError::OtherProvider {
+                    provider: kernel.provider.as_str().to_owned(),
+                });
+            }
+            if kernel.architecture != architecture_of(target) {
+                return Err(KernelPromotionError::OtherArchitecture {
+                    architecture: kernel.architecture.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Feeds one observation of the promoted kernel. A regression inside the
