@@ -370,9 +370,9 @@ fn evidence_and_promotions_keep_to_the_target() {
         architecture: ARCHITECTURE.into(),
     };
     assert_eq!(
-        start_on(HardwareTarget::new("absent", device, 1).expect("target")),
+        start_on(HardwareTarget::new("magnetar:provider/absent", device, 1).expect("target")),
         Err(KernelPromotionError::UnknownProvider {
-            provider: "absent".into()
+            provider: "magnetar:provider/absent".into()
         })
     );
     assert!(fresh.model.kernel_promotion_report(&n.operator).is_none());

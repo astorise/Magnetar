@@ -58,6 +58,9 @@ pub enum TuningPromotionError {
     /// A driver or runtime major version of zero means "unknown", so it cannot
     /// identify a target.
     ZeroDriverMajor,
+    /// A target names its Provider by the full `magnetar:provider/<identifier>`;
+    /// a bare name such as `cuda` is refused, so one Provider has one identity.
+    ProviderNotNamespaced { value: String },
     /// The policy weakens an owner floor or ceiling.
     InvalidPolicy { reason: &'static str },
     /// The observation window is longer than the rollback window, so a rollback
@@ -80,6 +83,10 @@ impl fmt::Display for TuningPromotionError {
             Self::ZeroDriverMajor => {
                 write!(f, "driver or runtime major version must be at least 1")
             }
+            Self::ProviderNotNamespaced { value } => write!(
+                f,
+                "provider '{value}' must be named magnetar:provider/<identifier>"
+            ),
             Self::InvalidPolicy { reason } => write!(f, "invalid promotion policy: {reason}"),
             Self::InvalidWindows { reason } => write!(f, "invalid observation windows: {reason}"),
             Self::ArithmeticOverflow => write!(f, "tick arithmetic overflowed"),
@@ -145,19 +152,25 @@ pub struct HardwareTarget {
 }
 
 impl HardwareTarget {
-    /// Builds a target, rejecting identifiers outside the identifier alphabet
-    /// and a driver major version of zero. A Provider may be given by its full
-    /// name, `magnetar:provider/<identifier>`.
+    /// Builds a target, rejecting identifiers outside the identifier alphabet,
+    /// a Provider not named `magnetar:provider/<identifier>`, and a driver major
+    /// version of zero.
     pub fn new(
         provider: &str,
         device: DeviceTarget,
         driver_major: u32,
     ) -> Result<Self, TuningPromotionError> {
-        // The only `/` accepted: the key stays unambiguous.
-        let short = provider
-            .strip_prefix(PROVIDER_NAMESPACE)
-            .unwrap_or(provider);
-        if !is_identifier(short) {
+        // The namespace is the only `/` accepted: the key stays unambiguous.
+        let identifier = match provider.strip_prefix(PROVIDER_NAMESPACE) {
+            Some(identifier) => identifier,
+            None if is_identifier(provider) => {
+                return Err(TuningPromotionError::ProviderNotNamespaced {
+                    value: provider.to_owned(),
+                });
+            }
+            None => "",
+        };
+        if !is_identifier(identifier) {
             return Err(TuningPromotionError::InvalidIdentifier {
                 field: "provider",
                 value: provider.to_owned(),
