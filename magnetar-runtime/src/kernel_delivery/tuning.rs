@@ -80,13 +80,11 @@ impl Runtime {
                 }
                 None => {}
             }
-            let target = promotion.controller.target().provider();
-            if let Some(provider) = self.delivered_elsewhere(operator, &bundle, target) {
-                return Err(Refusal::OtherProviderCandidate {
-                    provider: provider.to_owned(),
+            self.check_delivered_on(operator, &bundle, promotion.controller.target())
+                .map_err(|reason| Refusal::ElsewhereCandidate {
                     bundle: named(),
-                });
-            }
+                    reason: Box::new(reason),
+                })?;
             if promotion.controller.is_barred(generation) {
                 return Err(Refusal::BarredCandidate { bundle: named() });
             }

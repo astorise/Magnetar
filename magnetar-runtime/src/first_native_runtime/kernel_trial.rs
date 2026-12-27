@@ -10,7 +10,8 @@
 //! The trial holds both arms' sets of pins, so their recordings stay until it
 //! is over or dropped. The peak memory of a run therefore includes the
 //! recordings of both arms: it compares runs, and is not the footprint of one
-//! kernel. Only the Device of the trial's kernels is measured.
+//! kernel. It is read at every token, so what a step takes and gives back is
+//! not in it. Only the Device of the trial's kernels is measured.
 
 use std::{error::Error, fmt, ops::ControlFlow, sync::Arc, time::Duration};
 
@@ -61,13 +62,14 @@ pub struct KernelTrialProgress {
     pub finished: bool,
 }
 
-/// Why a trial is refused or stopped. An error of a step ends the trial.
+/// Why a trial is refused or stopped. An error of a step ends the trial, but
+/// for [`Self::OtherModel`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum KernelTrialError {
     Promotion(KernelPromotionError),
     Pin(KernelPinRefusal),
     CandidateIsIncumbent,
-    /// The target or the candidate is not of the model's Provider.
+    /// The target is not of the model's Provider.
     OtherProvider {
         provider: String,
     },
@@ -116,6 +118,8 @@ pub enum KernelTrialError {
     },
     /// The trial is finished or stopped: it takes no more steps.
     Over,
+    /// Another loaded model began the trial, which goes on there.
+    OtherModel,
     NotFinished,
     Comparison(AbRefusal),
 }
@@ -162,6 +166,7 @@ impl fmt::Display for KernelTrialError {
             }
             Self::NoLatency { arm } => write!(f, "a {arm:?} run has no latency to measure"),
             Self::Over => f.write_str("the trial is over"),
+            Self::OtherModel => f.write_str("another loaded model began the trial"),
             Self::NotFinished => f.write_str("the trial is not finished"),
             Self::Comparison(refusal) => write!(f, "{refusal}"),
         }
@@ -185,6 +190,8 @@ struct TrialArm {
 /// A comparison in progress, advanced by
 /// [`ProductionLoadedModel::step_kernel_trial`].
 pub struct KernelTrial {
+    /// The model that began it: pins and generations are numbered per Runtime.
+    runtime: ExecutionContextId,
     operator: OperatorId,
     target: HardwareTarget,
     policy: PromotionPolicy,
@@ -422,14 +429,10 @@ impl ProductionLoadedModel {
                 provider: terms.target.provider().to_owned(),
             });
         }
-        if let Some(candidate) = candidate
-            && let Some(other) = self
-                .runtime
-                .delivered_elsewhere(operator, candidate, &provider)
-        {
-            return Err(Refusal::OtherProvider {
-                provider: other.to_owned(),
-            });
+        for bundle in candidate.into_iter().chain(&incumbent) {
+            self.runtime
+                .check_delivered_on(operator, bundle, &terms.target)
+                .map_err(Refusal::Promotion)?;
         }
         let incumbent_pins = self.runtime.kernel_registry().pins().clone();
         let candidate_pins = self
@@ -481,6 +484,7 @@ impl ProductionLoadedModel {
         ];
         let origin = std::time::Instant::now();
         Ok(KernelTrial {
+            runtime: self.runtime.context().id(),
             operator: operator.clone(),
             target: terms.target,
             policy: terms.policy,
@@ -506,6 +510,9 @@ impl ProductionLoadedModel {
     ) -> Result<KernelTrialProgress, KernelTrialError> {
         if trial.over {
             return Err(KernelTrialError::Over);
+        }
+        if trial.runtime != self.runtime.context().id() {
+            return Err(KernelTrialError::OtherModel);
         }
         let progress = self.run_trial_step(trial);
         if progress.as_ref().map_or(true, |progress| progress.finished) {
@@ -568,9 +575,9 @@ impl ProductionLoadedModel {
         })
     }
 
-    /// The first pass runs with step replay off: a replayed step reports no
-    /// dispatch. The other two let the arm's steps warm and then record, so
-    /// that measured runs replay them.
+    /// The first pass runs with the replay of steps and prefills off: a
+    /// replay reports no dispatch. The other two let the arm's steps warm and
+    /// then record, so that measured runs replay them.
     fn warm_up(
         &mut self,
         trial: &mut KernelTrial,
@@ -579,10 +586,14 @@ impl ProductionLoadedModel {
     ) -> Result<(), KernelTrialError> {
         self.runtime.count_pinned_dispatches();
         let replay = self.step_replay.is_enabled();
+        let prefill_replay = self.step_replay.prefill_enabled();
         for pass in 0..3 {
             self.step_replay.set_enabled(replay && pass > 0);
+            self.step_replay
+                .set_prefill_enabled(prefill_replay && pass > 0);
             let pass = self.run_workload(trial);
             self.step_replay.set_enabled(replay);
+            self.step_replay.set_prefill_enabled(prefill_replay);
             let pass = pass?;
             if arm == Arm::Incumbent {
                 if let Some((index, error)) = pass.first_error {

@@ -242,6 +242,8 @@ pub struct DeliveredKernel {
     pub operator: OperatorId,
     pub provider: ProviderBinding,
     pub device: DeviceBinding,
+    /// The accelerator architecture, or CPU model, it was prepared for.
+    pub architecture: String,
     /// Stops at `Prepared`: `Benchmarked` and `Ready` need benchmark
     /// evidence.
     pub record: KernelDeliveryRecord,
@@ -358,6 +360,7 @@ struct Admitted {
     operator: OperatorId,
     provider_binding: ProviderBinding,
     device: DeviceBinding,
+    architecture: String,
     dtype: ComputeDType,
     shapes: KernelOperandShapes,
     signature: Option<SignatureRecord>,
@@ -877,7 +880,7 @@ impl Runtime {
             blob: blob.clone(),
             bytes,
             format: artifact.blob.format.clone(),
-            architecture,
+            architecture: architecture.clone(),
             launch,
             semantic: artifact
                 .semantic_binding
@@ -903,6 +906,7 @@ impl Runtime {
                 operator: request.operator.clone(),
                 provider_binding: request.provider.clone(),
                 device: request.device.clone(),
+                architecture,
                 dtype,
                 shapes,
                 signature: request.signature.cloned(),
@@ -1055,6 +1059,7 @@ impl Runtime {
             operator: admitted.operator.clone(),
             provider: admitted.provider_binding,
             device: admitted.device,
+            architecture: admitted.architecture,
             record,
             revoked: false,
             was_pinned,

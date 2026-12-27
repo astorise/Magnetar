@@ -90,9 +90,9 @@ impl Runtime {
             return;
         }
         state.counters.swaps += 1;
-        // A campaign's own swap runs while its promotion is taken out of here.
+        // A promotion's own swap runs while it is taken out of here.
         if let Some(promotion) = state.promotions.get_mut(operator) {
-            promotion.serving_changed();
+            promotion.swapped();
         }
         if bundle.is_some() && state.rollback.get(operator) == bundle {
             state.counters.rollbacks += 1;
