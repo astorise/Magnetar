@@ -20,6 +20,7 @@
 mod campaign_result;
 mod promotion;
 mod release;
+mod tuning;
 
 pub use campaign_result::{
     KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,

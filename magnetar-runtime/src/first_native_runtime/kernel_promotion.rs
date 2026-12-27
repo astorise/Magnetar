@@ -5,6 +5,10 @@ use super::*;
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::kernel_artifact_source::KernelBundleIdentity;
 use crate::kernel_execution_trust::KernelTrustStore;
+use crate::tuning_campaign::{
+    CampaignBudget, CampaignConfig, CampaignPhase, CanarySample, TuningCampaignError,
+    TuningCampaignReport,
+};
 use crate::tuning_promotion::{
     AbEvidence, GuardObservation, HardwareTarget, ObservationOutcome, ObservationWindows,
     PromotionPolicy, PromotionRecord, RollbackRecord,
@@ -126,5 +130,64 @@ impl ProductionLoadedModel {
         operator: &OperatorId,
     ) -> Option<KernelPromotionReport> {
         self.runtime.kernel_promotion_report(operator)
+    }
+
+    /// [`Runtime::start_tuning_campaign`] on this instance's Runtime.
+    pub fn start_tuning_campaign(
+        &mut self,
+        operator: &OperatorId,
+        candidates: Vec<KernelBundleIdentity>,
+        budget: CampaignBudget,
+        config: CampaignConfig,
+    ) -> Result<(), TuningCampaignError> {
+        self.runtime
+            .start_tuning_campaign(operator, candidates, budget, config)
+    }
+
+    /// [`Runtime::submit_tuning_evidence`] on this instance's Runtime.
+    pub fn submit_tuning_evidence(
+        &mut self,
+        operator: &OperatorId,
+        evidence: AbEvidence,
+    ) -> Result<CampaignPhase, TuningCampaignError> {
+        self.runtime.submit_tuning_evidence(operator, evidence)
+    }
+
+    /// [`Runtime::observe_tuning_canary`] on this instance's Runtime.
+    pub fn observe_tuning_canary(
+        &mut self,
+        operator: &OperatorId,
+        sample: CanarySample,
+    ) -> Result<CampaignPhase, TuningCampaignError> {
+        let phase = self.runtime.observe_tuning_canary(operator, sample);
+        self.release_unused_kernels();
+        phase
+    }
+
+    /// [`Runtime::charge_tuning_campaign`] on this instance's Runtime.
+    pub fn charge_tuning_campaign(
+        &mut self,
+        operator: &OperatorId,
+        compute_ticks: u64,
+        memory_bytes: u64,
+    ) -> Result<(), TuningCampaignError> {
+        self.runtime
+            .charge_tuning_campaign(operator, compute_ticks, memory_bytes)
+    }
+
+    /// [`Runtime::end_tuning_campaign`] on this instance's Runtime.
+    pub fn end_tuning_campaign(
+        &mut self,
+        operator: &OperatorId,
+    ) -> Result<(), TuningCampaignError> {
+        self.runtime.end_tuning_campaign(operator)
+    }
+
+    /// [`Runtime::tuning_campaign_report`] on this instance's Runtime.
+    pub fn tuning_campaign_report(
+        &mut self,
+        operator: &OperatorId,
+    ) -> Option<TuningCampaignReport> {
+        self.runtime.tuning_campaign_report(operator)
     }
 }
