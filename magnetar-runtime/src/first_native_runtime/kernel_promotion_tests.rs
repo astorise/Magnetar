@@ -536,6 +536,27 @@ fn the_end_of_the_rollback_window_releases_the_replaced_kernel() {
     campaign.assert_serves(Some(&next));
 }
 
+/// The promotion is over, but not the time its replaced kernel is kept.
+#[test]
+fn a_revoked_promotion_still_releases_what_it_replaced() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    campaign.promote();
+    let second = campaign.model.bundle("n+1");
+    assert_eq!(next.record.identity(), &second.identity);
+    let revoked = second
+        .trust
+        .clone()
+        .revoke_manifest_digest(second.identity.manifest_digest());
+    campaign.model.model.revoke_delivered_kernels(&revoked);
+    campaign.assert_serves(None);
+
+    campaign.advance(20);
+    assert_eq!(campaign.model.state(&n), KernelSwapState::KeptForRollback);
+    campaign.advance(1);
+    assert_eq!(campaign.model.state(&n), KernelSwapState::Released);
+}
+
 #[test]
 fn a_refused_swap_leaves_the_controller_on_what_serves() {
     let mut campaign = start();
