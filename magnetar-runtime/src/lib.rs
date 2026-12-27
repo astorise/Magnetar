@@ -37,7 +37,6 @@ pub use magnetar_kernel::compiled_graph;
 pub use magnetar_kernel::cuda_launch;
 pub use magnetar_kernel::execution_stream;
 pub use magnetar_provider_api::execution;
-pub mod execution_pins;
 pub mod first_native_implementation_cut;
 pub mod first_native_runtime;
 pub mod fusion_qualification;
@@ -75,8 +74,8 @@ pub use kernel_delivery::{
     DeliveredKernel, KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
     KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest, KernelDeliveryStep,
     KernelPinRefusal, KernelPinRefusalReason, KernelPreparationTicket, KernelPromotionError,
-    KernelPromotionReport, KernelRevocation, KernelSwapReport, KernelSwapState, KernelSwapStatus,
-    PreparedKernelDelivery,
+    KernelPromotionHold, KernelPromotionReport, KernelPromotionResume, KernelRevocation,
+    KernelSwapReport, KernelSwapState, KernelSwapStatus, PreparedKernelDelivery,
 };
 pub mod kernel_execution_config;
 pub mod kernel_generation_leases;

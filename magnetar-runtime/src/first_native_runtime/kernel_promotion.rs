@@ -35,6 +35,24 @@ impl ProductionLoadedModel {
             .start_kernel_promotions(operator, target, policy, windows)
     }
 
+    /// [`Runtime::hold_kernel_promotions`] on this instance's Runtime.
+    pub fn hold_kernel_promotions(
+        &mut self,
+        operator: &OperatorId,
+        reason: &str,
+    ) -> Result<(), KernelPromotionError> {
+        self.runtime.hold_kernel_promotions(operator, reason)
+    }
+
+    /// [`Runtime::resume_kernel_promotions`] on this instance's Runtime.
+    pub fn resume_kernel_promotions(
+        &mut self,
+        operator: &OperatorId,
+        reason: &str,
+    ) -> Result<(), KernelPromotionError> {
+        self.runtime.resume_kernel_promotions(operator, reason)
+    }
+
     /// [`Runtime::submit_kernel_evidence`] on this instance's Runtime.
     pub fn submit_kernel_evidence(
         &mut self,
@@ -84,8 +102,9 @@ impl ProductionLoadedModel {
     pub fn request_kernel_rollback(
         &mut self,
         operator: &OperatorId,
+        reason: &str,
     ) -> Result<RollbackRecord, KernelPromotionError> {
-        let record = self.runtime.request_kernel_rollback(operator);
+        let record = self.runtime.request_kernel_rollback(operator, reason);
         self.release_unused_kernels();
         record
     }

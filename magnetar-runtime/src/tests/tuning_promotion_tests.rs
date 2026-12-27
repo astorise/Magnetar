@@ -646,6 +646,7 @@ fn a_regression_inside_the_observation_window_rolls_back_with_its_reason() {
             metric: GuardedMetric::Tpot,
             regression_permille: 30,
         },
+        operator_reason: None,
         evidence_id: "ev-1".to_owned(),
     };
     assert_eq!(outcome, ObservationOutcome::RolledBack(expected.clone()));

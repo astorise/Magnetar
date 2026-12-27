@@ -65,13 +65,12 @@ pub struct TuningPolicy {
     /// Targeted disables of named optimizations
     /// (`select-kernels-from-measured-context`, task 4.1, C09; typed field per
     /// owner decision F9). Keys are the operator-facing names
-    /// [`crate::execution_pins::Optimization::name`] gives each optimization,
-    /// values the diagnostic reasons operators declared. Empty by default:
-    /// every path is what it was before the field existed. The names and
-    /// reasons are validated at load
-    /// ([`crate::execution_pins::validate_disabled_optimizations`]) and read
-    /// where the engine chooses between its two paths
-    /// ([`crate::execution_pins::select_path_under`]).
+    /// [`Optimization::name`] gives each optimization, values the diagnostic
+    /// reasons operators declared. Empty by default: every path is what it was
+    /// before the field existed. The names and reasons are validated at load
+    /// ([`validate_disabled_optimizations`]) and read where the optimization
+    /// acts ([`select_path_under`]): the engine's graph paths for `fusion`,
+    /// the Runtime's kernel promotions for `adaptive_retuning`.
     pub disabled_optimizations: BTreeMap<String, String>,
     /// Explicit values of the tuning values Providers declare, by Provider name then value name
     /// (design P8): resolved at load before the value's environment variable and its default,
@@ -79,6 +78,72 @@ pub struct TuningPolicy {
     /// bounds. Empty by default: every Provider reads what it read before.
     pub provider_values:
         BTreeMap<String, BTreeMap<String, magnetar_provider_api::ProviderTuningValue>>,
+}
+
+/// An optimization that an operator can disable by name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Optimization {
+    /// Graph fusion.
+    Fusion,
+    /// Kernel promotion and rollback from measurements. Disabled, every
+    /// operator's promotions are held.
+    AdaptiveRetuning,
+}
+
+impl Optimization {
+    pub const ALL: [Optimization; 2] = [Self::Fusion, Self::AdaptiveRetuning];
+
+    /// The stable operator-facing name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fusion => "fusion",
+            Self::AdaptiveRetuning => "adaptive_retuning",
+        }
+    }
+}
+
+/// Which of the two paths runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OptimizationPath {
+    Optimized,
+    /// The reference path, taken when the optimization is disabled.
+    Reference,
+}
+
+/// A targeted disable that cannot be applied.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DisabledOptimizationError {
+    /// The name does not match any [`Optimization`].
+    UnknownOptimization(String),
+    EmptyReason,
+}
+
+/// The path the targeted disables `disabled` make `optimization` take, with the
+/// declared reason when it is the reference one.
+pub fn select_path_under(
+    optimization: Optimization,
+    disabled: &BTreeMap<String, String>,
+) -> (OptimizationPath, Option<&str>) {
+    match disabled.get(optimization.name()) {
+        Some(reason) => (OptimizationPath::Reference, Some(reason.as_str())),
+        None => (OptimizationPath::Optimized, None),
+    }
+}
+
+/// Refuses a targeted disable of an unknown name or without a reason, so that a
+/// typo stops the load instead of disabling nothing.
+pub fn validate_disabled_optimizations(
+    disabled: &BTreeMap<String, String>,
+) -> Result<(), DisabledOptimizationError> {
+    for (name, reason) in disabled {
+        if !Optimization::ALL.iter().any(|known| known.name() == name) {
+            return Err(DisabledOptimizationError::UnknownOptimization(name.clone()));
+        }
+        if reason.trim().is_empty() {
+            return Err(DisabledOptimizationError::EmptyReason);
+        }
+    }
+    Ok(())
 }
 
 /// The declared host-memory budget.

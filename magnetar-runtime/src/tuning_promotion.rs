@@ -659,6 +659,8 @@ pub struct RollbackRecord {
     pub to: PreparedKernelGeneration,
     pub tick: u64,
     pub reason: RollbackReason,
+    /// What the operator gave as the reason of a rollback it asked for.
+    pub operator_reason: Option<String>,
     pub evidence_id: String,
 }
 
@@ -867,19 +869,33 @@ impl TargetPromotionController {
         }
         match regression {
             None => Ok(ObservationOutcome::Healthy),
-            Some(reason) => self.roll_back(reason).map(ObservationOutcome::RolledBack),
+            Some(reason) => self
+                .roll_back(reason, None)
+                .map(ObservationOutcome::RolledBack),
         }
     }
 
     /// Rolls the promoted generation back on an operator request, while the
     /// rollback window is open.
     pub fn request_rollback(&mut self) -> Result<RollbackRecord, TuningPromotionError> {
-        self.roll_back(RollbackReason::OperatorRequest)
+        self.roll_back(RollbackReason::OperatorRequest, None)
+    }
+
+    /// [`Self::request_rollback`], keeping the operator's reason in the record.
+    pub(crate) fn request_rollback_because(
+        &mut self,
+        operator_reason: &str,
+    ) -> Result<RollbackRecord, TuningPromotionError> {
+        self.roll_back(
+            RollbackReason::OperatorRequest,
+            Some(operator_reason.to_owned()),
+        )
     }
 
     fn roll_back(
         &mut self,
         reason: RollbackReason,
+        operator_reason: Option<String>,
     ) -> Result<RollbackRecord, TuningPromotionError> {
         let promotion = self
             .promoted
@@ -904,6 +920,7 @@ impl TargetPromotionController {
             to,
             tick: self.now_tick,
             reason,
+            operator_reason,
             evidence_id: promotion.evidence_id.clone(),
         };
         self.promoted = None;

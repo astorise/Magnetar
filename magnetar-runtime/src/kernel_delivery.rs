@@ -24,7 +24,9 @@ mod release;
 pub use campaign_result::{
     KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
 };
-pub use promotion::{KernelPromotionError, KernelPromotionReport};
+pub use promotion::{
+    KernelPromotionError, KernelPromotionHold, KernelPromotionReport, KernelPromotionResume,
+};
 pub use release::{KernelSwapReport, KernelSwapState, KernelSwapStatus};
 
 use std::{

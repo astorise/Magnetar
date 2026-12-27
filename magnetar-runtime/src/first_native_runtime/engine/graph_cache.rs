@@ -842,7 +842,7 @@ impl ComponentGraphCache {
     /// Component built it, the Reference path — when the policy disables
     /// `fusion`, retaining the operator's reason in
     /// [`Self::fusion_disabled_reason`]. The policy's entries are validated
-    /// at load ([`crate::execution_pins::validate_disabled_optimizations`]);
+    /// at load ([`crate::tuning_policy::validate_disabled_optimizations`]);
     /// this method only reads them. Under the default policy, which disables
     /// nothing, this is [`Self::set_fusion_provider`] exactly.
     pub(crate) fn set_fusion_provider_under_policy(
@@ -850,14 +850,14 @@ impl ComponentGraphCache {
         tuning: &crate::tuning_policy::TuningPolicy,
         provider: Option<ProviderBinding>,
     ) {
-        let (path, reason) = crate::execution_pins::select_path_under(
-            crate::execution_pins::Optimization::Fusion,
+        let (path, reason) = crate::tuning_policy::select_path_under(
+            crate::tuning_policy::Optimization::Fusion,
             &tuning.disabled_optimizations,
         );
         *self.fusion_disabled_reason.lock().unwrap() = reason.map(str::to_owned);
         self.set_fusion_provider(match path {
-            crate::execution_pins::OptimizationPath::Optimized => provider,
-            crate::execution_pins::OptimizationPath::Reference => None,
+            crate::tuning_policy::OptimizationPath::Optimized => provider,
+            crate::tuning_policy::OptimizationPath::Reference => None,
         });
     }
 
