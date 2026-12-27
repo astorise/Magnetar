@@ -146,6 +146,11 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check wasm32 Component Runtime
         run: cargo check --locked -p magnetar-runtime --target wasm32-unknown-unknown --all-features
+      - name: Check wasm32 kernel source and trust types
+        # The source and trust types of `magnetar-kernel` build for wasm32 on their
+        # own (the OCI and file sources are native only); the Runtime check above
+        # reaches them only through its own feature set.
+        run: cargo check --locked -p magnetar-kernel --target wasm32-unknown-unknown
 
   provider-conformance:
     name: quality / provider conformance
@@ -442,8 +447,39 @@ jobs:
   # `submodule-workspace` (`inference-components` and `integration-tests/*`),
   # source guards, and `cargo-deny`. Components, Formats, and Providers are
   # already built and tested in their dedicated tier jobs above.
-  submodule-integration:
-    name: quality / submodule integration
+  #
+  # The work is three parallel jobs (the two Loaders, the workspace tests, and
+  # the static checks), joined by `submodule-integration`, which keeps the
+  # name the `require-quality-status-checks` ruleset requires.
+  submodule-loaders:
+    name: quality / submodule loader (${{ matrix.loader }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        loader: [huggingface, gguf]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Fetch the pinned repositories
+        run: tools/repositories.sh fetch
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Cache Cargo data
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build and test the Loader crate independently
+        shell: bash
+        run: |
+          set -euo pipefail
+          # External loader lockfiles snapshot the core crates' dependency edges at
+          # their pinned revision (and are verified with `--locked` in each loader's
+          # own CI). Omit `--locked` here so PRs that add/remove core Cargo.toml
+          # dependencies do not deadlock against external lockfiles; the integrated
+          # `submodule-workspace` job remains strictly `--locked`.
+          cargo test --manifest-path "loaders/${{ matrix.loader }}/Cargo.toml"
+
+  submodule-workspace-tests:
+    name: quality / submodule workspace tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -454,23 +490,22 @@ jobs:
         run: rustup show
       - name: Cache Cargo data
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build and test each Loader crate independently
+      - name: Test the submodule workspace
         shell: bash
-        run: |
-          set -euo pipefail
-          # External loader lockfiles snapshot the core crates' dependency edges at
-          # their pinned revision (and are verified with `--locked` in each loader's
-          # own CI). Omit `--locked` here so PRs that add/remove core Cargo.toml
-          # dependencies do not deadlock against external lockfiles; the integrated
-          # `submodule-workspace` steps below remain strictly `--locked`.
-          for manifest in \
-            loaders/huggingface/Cargo.toml \
-            loaders/gguf/Cargo.toml
-          do
-            echo "::group::$manifest"
-            cargo test --manifest-path "$manifest"
-            echo "::endgroup::"
-          done
+        run: cargo test --locked --manifest-path submodule-workspace/Cargo.toml --workspace --all-targets --all-features
+
+  submodule-static:
+    name: quality / submodule static checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Fetch the pinned repositories
+        run: tools/repositories.sh fetch
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Cache Cargo data
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # `inference-components` and the `integration-tests/*` crates are
       # first-party code this repository owns directly, but each depends on
       # externalized repositories pinned in `repositories.lock` and fetched by
@@ -481,12 +516,6 @@ jobs:
       - name: Format-check the submodule workspace
         shell: bash
         run: cargo fmt --manifest-path submodule-workspace/Cargo.toml --all -- --check
-      - name: Check and test the submodule workspace
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo check --locked --manifest-path submodule-workspace/Cargo.toml --workspace --all-targets --all-features
-          cargo test --locked --manifest-path submodule-workspace/Cargo.toml --workspace --all-targets --all-features
       - name: Clippy the submodule workspace
         shell: bash
         run: cargo clippy --locked --manifest-path submodule-workspace/Cargo.toml --workspace --all-targets --all-features -- -D warnings
@@ -598,6 +627,26 @@ jobs:
         run: cargo deny --manifest-path loaders/huggingface/Cargo.toml check
       - name: Check loaders/gguf's own dependency graph (advisories, bans, licenses, sources)
         run: cargo deny --manifest-path loaders/gguf/Cargo.toml check
+
+  submodule-integration:
+    name: quality / submodule integration
+    runs-on: ubuntu-latest
+    needs: [submodule-loaders, submodule-workspace-tests, submodule-static]
+    if: ${{ always() }}
+    steps:
+      - name: Every submodule job succeeded
+        shell: bash
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::a submodule job did not succeed ($RESULTS)"
+              exit 1
+            fi
+          done
 
   # #54's own separate request: a re-baseline should record *why* in a
   # structured field, not only as prose appended to `notes` (which had grown

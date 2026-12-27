@@ -30,8 +30,9 @@
 //! counts and memory bytes are integers, and the result's memory and p95
 //! figures are integers.
 //!
-//! Not wired here: no workload produces these runs, and no Provider reports
-//! them. The module has no production caller.
+//! Nothing here runs a workload. `ProductionLoadedModel::begin_kernel_trial`
+//! produces these runs on a loaded model; a caller that measures them itself
+//! can too. The evidence goes to `Runtime::submit_kernel_evidence`.
 
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::tuning_promotion::{
@@ -101,6 +102,9 @@ pub struct AbSpec {
     pub incumbent: PreparedKernelGeneration,
     /// Free device memory at load, in bytes, passed through to the evidence.
     pub free_device_memory_bytes: u64,
+    /// Device memory in use when the trial began, in bytes, passed through to
+    /// the evidence. It is already counted in the candidate's peak.
+    pub loaded_memory_bytes: u64,
 }
 
 /// The bootstrap parameters: how many resamples, and the seed of the generator.
@@ -365,6 +369,7 @@ pub fn compare_interleaved(
         candidate_peak_memory_bytes,
         candidate_p95_latency_us,
         free_device_memory_bytes: spec.free_device_memory_bytes,
+        loaded_memory_bytes: spec.loaded_memory_bytes,
     };
     Ok(AbComparison {
         evidence,
@@ -372,6 +377,13 @@ pub fn compare_interleaved(
         resamples: bootstrap.resamples,
         seed: bootstrap.seed,
     })
+}
+
+/// The p95 latency of an arm as the tail guard compares it: the mean over its
+/// runs. NaN without a run.
+pub(crate) fn mean_p95_us(runs: &[RunSample], arm: Arm) -> f64 {
+    let rows: Vec<_> = runs.iter().filter(|run| run.arm == arm).map(row).collect();
+    sum_rows(&rows)[P95] / rows.len() as f64
 }
 
 fn count_arm(runs: &[RunSample], arm: Arm) -> Result<u32, AbRefusal> {

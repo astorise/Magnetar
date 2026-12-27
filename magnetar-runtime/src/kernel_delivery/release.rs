@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::kernel_registry::KernelPinSetId;
+use crate::tuning_promotion::RollbackRecord;
 
 /// What happened to delivered kernels since the Runtime started.
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,10 +47,36 @@ pub struct KernelSwapStatus {
     pub revoked: bool,
 }
 
+/// What changed a pin.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelPinCause {
+    /// [`Runtime::swap_kernel_pin`], with the reason given.
+    Swap { reason: String },
+    /// The evidence with this id promoted it.
+    Promotion { evidence_id: String },
+    /// A promotion was undone, by an observation or on request.
+    Rollback(RollbackRecord),
+    /// The pinned kernel was revoked: the built-in kernels serve the operator.
+    Revocation,
+}
+
+/// A change of the bundle pinned for an operator. `None` is the built-in
+/// kernels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelPinChange {
+    pub operator: OperatorId,
+    pub from: Option<KernelBundleIdentity>,
+    pub to: Option<KernelBundleIdentity>,
+    pub cause: KernelPinCause,
+}
+
 /// The delivered kernels and what was done with them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelSwapReport {
     pub kernels: Vec<KernelSwapStatus>,
+    /// The last change of each operator's pin, a revocation of the pinned
+    /// kernel included ([`KernelPinCause::Revocation`]).
+    pub last_changes: Vec<KernelPinChange>,
     /// Swaps that changed the pinned bundle.
     pub swaps: u64,
     /// Those of them that went back to the bundle kept.
@@ -66,11 +93,13 @@ pub struct KernelSwapReport {
 /// left there could not be delivered to the next Runtime.
 impl Drop for Runtime {
     fn drop(&mut self) {
-        for delivered in self.kernel_delivery.delivered.values() {
-            if let Some(handle) = &delivered.handle {
-                let provider = self.providers().provider_arc(delivered.provider.as_str());
-                let _ = release_handle(provider.as_ref(), handle);
-            }
+        // Nothing is left to retry with: each refusal is reported instead.
+        for (kernel, error) in self.refused_releases() {
+            eprintln!(
+                "[kernel release] {}: the Provider refused to release it when the Runtime \
+                 was dropped: {error:?}",
+                kernel.stable_key()
+            );
         }
     }
 }
@@ -83,6 +112,7 @@ impl Runtime {
         operator: &OperatorId,
         previous: Option<&KernelBundleIdentity>,
         bundle: Option<&KernelBundleIdentity>,
+        cause: KernelPinCause,
     ) {
         let state = &mut self.kernel_delivery;
         state.release_pending = true;
@@ -90,6 +120,17 @@ impl Runtime {
             return;
         }
         state.counters.swaps += 1;
+        let change = KernelPinChange {
+            operator: operator.clone(),
+            from: previous.cloned(),
+            to: bundle.cloned(),
+            cause,
+        };
+        state.last_changes.insert(operator.clone(), change);
+        // A promotion's own swap runs while it is taken out of here.
+        if let Some(promotion) = state.promotions.get_mut(operator) {
+            promotion.swapped();
+        }
         if bundle.is_some() && state.rollback.get(operator) == bundle {
             state.counters.rollbacks += 1;
         }
@@ -124,7 +165,22 @@ impl Runtime {
     }
 
     pub(crate) fn kernel_release_pending(&self) -> bool {
-        self.kernel_delivery.release_pending
+        self.kernel_delivery.release_pending && !self.kernel_delivery.trial_step
+    }
+
+    /// Releases every kernel the Runtime still holds, and returns those the
+    /// Provider refused. Used as the Runtime is dropped.
+    pub(crate) fn refused_releases(&self) -> Vec<(KernelId, KernelPreparationError)> {
+        self.kernel_delivery
+            .delivered
+            .values()
+            .filter_map(|delivered| {
+                let handle = delivered.handle.as_ref()?;
+                let provider = self.providers().provider_arc(delivered.provider.as_str());
+                release_handle(provider.as_ref(), handle)
+                    .map(|error| (delivered.kernel.clone(), error))
+            })
+            .collect()
     }
 
     /// The first half of a drain: the sets of pins nobody holds any more.
@@ -205,6 +261,12 @@ impl Runtime {
         let counters = self.kernel_delivery.counters;
         KernelSwapReport {
             kernels: self.delivered_kernels().map(status).collect(),
+            last_changes: self
+                .kernel_delivery
+                .last_changes
+                .values()
+                .cloned()
+                .collect(),
             swaps: counters.swaps,
             rollbacks: counters.rollbacks,
             revocations: counters.revocations,

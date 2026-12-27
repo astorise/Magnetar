@@ -174,7 +174,7 @@ fn a_turn_decodes_while_a_preparation_is_blocked() {
 /// Pins `to` in place of `from`.
 pub(super) fn repin(runtime: &mut Runtime, from: &DeliveredKernel, to: &DeliveredKernel) {
     let previous = runtime
-        .swap_kernel_pin(&to.operator, Some(to.record.identity()))
+        .swap_kernel_pin(&to.operator, Some(to.record.identity()), "test")
         .expect("swaps");
     assert_eq!(previous.as_ref(), Some(from.record.identity()));
 }
@@ -352,7 +352,12 @@ impl Served {
         Ok(step
             .node_events
             .iter()
-            .filter_map(|event| event.pinned_kernel.clone())
+            .filter_map(|event| {
+                event
+                    .pinned_kernel
+                    .as_ref()
+                    .map(|kernel| kernel.name.clone())
+            })
             .collect())
     }
 
@@ -536,6 +541,14 @@ impl ProviderKernelPreparationApi for CapturingScripted {
 }
 
 impl Provider for CapturingScripted {
+    fn free_memory_bytes(&self, _device: &crate::device::DeviceId) -> Option<u64> {
+        let mut readings = self.scripted.script.free_memory.lock().unwrap();
+        if readings.len() > 1 {
+            readings.pop_front()
+        } else {
+            readings.front().copied()
+        }
+    }
     fn metadata(&self) -> ProviderMetadata {
         self.scripted.metadata()
     }

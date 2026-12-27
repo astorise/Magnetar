@@ -17,9 +17,24 @@
 //! configuration ([`crate::RuntimeConfig::kernel_pins`]) or by
 //! [`Runtime::swap_kernel_pin`].
 
+mod campaign_result;
+mod promotion;
 mod release;
+mod trial;
+mod tuning;
 
-pub use release::{KernelSwapReport, KernelSwapState, KernelSwapStatus};
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(crate) use trial::TrialPinError;
+
+pub use campaign_result::{
+    KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
+};
+pub use promotion::{
+    KernelPromotionError, KernelPromotionHold, KernelPromotionReport, KernelPromotionResume,
+};
+pub use release::{
+    KernelPinCause, KernelPinChange, KernelSwapReport, KernelSwapState, KernelSwapStatus,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -225,6 +240,24 @@ impl fmt::Display for KernelPinRefusal {
     }
 }
 
+/// Why [`Runtime::swap_kernel_pin`] changed nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KernelSwapError {
+    BlankReason,
+    Refused(KernelPinRefusal),
+}
+
+impl fmt::Display for KernelSwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BlankReason => f.write_str("the reason of the swap is blank"),
+            Self::Refused(refusal) => write!(f, "{refusal}"),
+        }
+    }
+}
+
+impl Error for KernelSwapError {}
+
 /// A kernel this Runtime prepared and registered.
 #[derive(Clone, Debug)]
 pub struct DeliveredKernel {
@@ -232,6 +265,8 @@ pub struct DeliveredKernel {
     pub operator: OperatorId,
     pub provider: ProviderBinding,
     pub device: DeviceBinding,
+    /// The accelerator architecture, or CPU model, it was prepared for.
+    pub architecture: String,
     /// Stops at `Prepared`: `Benchmarked` and `Ready` need benchmark
     /// evidence.
     pub record: KernelDeliveryRecord,
@@ -264,8 +299,21 @@ pub(crate) struct KernelDeliveryState {
     revoked_manifests: BTreeSet<KernelBlobDigest>,
     /// The bundle each operator's last swap replaced, kept to swap back to.
     rollback: BTreeMap<OperatorId, KernelBundleIdentity>,
+    last_changes: BTreeMap<OperatorId, KernelPinChange>,
+    /// The bundles of each operator numbered as generations, from 1, in the
+    /// order first asked for. A number outlives its kernel.
+    generations: BTreeMap<OperatorId, Vec<KernelBundleIdentity>>,
+    promotions: BTreeMap<OperatorId, promotion::OperatorPromotion>,
+    /// Digests of the signed campaign results that promoted a candidate. A
+    /// result in the set is refused as a replay. Only promotions are kept: a
+    /// result that waits for an operator or is rejected changes nothing.
+    promoted_results: BTreeSet<KernelBlobDigest>,
     /// Whether a kernel or an old set of pins may be waiting for release.
     release_pending: bool,
+    /// A kernel trial is running one of its arms: nothing is released.
+    trial_step: bool,
+    /// The pinned kernels dispatched, while a trial's warm-up counts them.
+    trial_dispatched: Option<BTreeSet<KernelId>>,
     counters: release::Counters,
     prepared_ids: Option<PreparedKernelIdAllocator>,
     transactions: IngestionTransactionIdAllocator,
@@ -290,6 +338,17 @@ impl KernelDeliveryState {
             ..Self::default()
         }
     }
+}
+
+/// The longest swap reason kept; a longer one is cut at a character boundary.
+pub const KERNEL_SWAP_REASON_MAX_BYTES: usize = 256;
+
+fn kept_reason(reason: &str) -> String {
+    let mut end = reason.len().min(KERNEL_SWAP_REASON_MAX_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_owned()
 }
 
 /// Why the Provider still holds `id`, or why it cannot be asked: a missing
@@ -340,6 +399,7 @@ struct Admitted {
     operator: OperatorId,
     provider_binding: ProviderBinding,
     device: DeviceBinding,
+    architecture: String,
     dtype: ComputeDType,
     shapes: KernelOperandShapes,
     signature: Option<SignatureRecord>,
@@ -811,6 +871,9 @@ impl Runtime {
                 signed: request.signature.is_some(),
                 // The verdict names a publisher only for a signature it verified.
                 signature_verified: trust.publisher.is_some(),
+                // Not computed here: `preparation_eligibility` above returns
+                // `NotQualified` for an unqualified candidate, so reaching this
+                // gate means the qualification is current.
                 qualification_current: true,
                 ..Default::default()
             },
@@ -856,7 +919,7 @@ impl Runtime {
             blob: blob.clone(),
             bytes,
             format: artifact.blob.format.clone(),
-            architecture,
+            architecture: architecture.clone(),
             launch,
             semantic: artifact
                 .semantic_binding
@@ -882,6 +945,7 @@ impl Runtime {
                 operator: request.operator.clone(),
                 provider_binding: request.provider.clone(),
                 device: request.device.clone(),
+                architecture,
                 dtype,
                 shapes,
                 signature: request.signature.cloned(),
@@ -1034,6 +1098,7 @@ impl Runtime {
             operator: admitted.operator.clone(),
             provider: admitted.provider_binding,
             device: admitted.device,
+            architecture: admitted.architecture,
             record,
             revoked: false,
             was_pinned,
@@ -1117,6 +1182,16 @@ impl Runtime {
                     .revoked_manifests
                     .insert(identity.manifest_digest().clone());
                 if was_pinned {
+                    // The built-in kernels serve from here: a pin change.
+                    let change = KernelPinChange {
+                        operator: operator.clone(),
+                        from: Some(identity.clone()),
+                        to: None,
+                        cause: KernelPinCause::Revocation,
+                    };
+                    self.kernel_delivery
+                        .last_changes
+                        .insert(operator.clone(), change);
                     let refusal = KernelPinRefusal {
                         operator: operator.clone(),
                         bundle: identity,
@@ -1149,12 +1224,67 @@ impl Runtime {
     /// with `None`, in one change, and returns the bundle that was pinned:
     /// swapping back to it is the rollback. Only later requests see the
     /// change. The kernel replaced stays prepared until the operator's next
-    /// swap or [`Self::end_kernel_rollback`].
+    /// swap or [`Self::end_kernel_rollback`]. [`Self::kernel_swap_report`]
+    /// keeps `reason` until the next change, cut to
+    /// [`KERNEL_SWAP_REASON_MAX_BYTES`].
     pub fn swap_kernel_pin(
         &mut self,
         operator: &OperatorId,
         bundle: Option<&KernelBundleIdentity>,
+        reason: &str,
+    ) -> Result<Option<KernelBundleIdentity>, KernelSwapError> {
+        if reason.trim().is_empty() {
+            return Err(KernelSwapError::BlankReason);
+        }
+        let cause = KernelPinCause::Swap {
+            reason: kept_reason(reason),
+        };
+        self.change_kernel_pin(operator, bundle, cause)
+            .map_err(KernelSwapError::Refused)
+    }
+
+    fn change_kernel_pin(
+        &mut self,
+        operator: &OperatorId,
+        bundle: Option<&KernelBundleIdentity>,
+        cause: KernelPinCause,
     ) -> Result<Option<KernelBundleIdentity>, KernelPinRefusal> {
+        let (unpin, pin) = self.pin_change(operator, bundle)?;
+        let previous = self.pinned_bundle(operator).cloned();
+        if let Err(error) = self.kernel_registry_mut().swap_pins(&unpin, &pin) {
+            let error = refuse(
+                KernelDeliveryStep::Registration,
+                KernelDeliveryCause::Registry(error),
+            );
+            let bundle = bundle.expect("only a pin can be refused");
+            return Err(KernelPinRefusal {
+                operator: operator.clone(),
+                bundle: bundle.clone(),
+                reason: KernelPinRefusalReason::NotPrepared(error),
+            });
+        }
+        for delivered in self.kernel_delivery.delivered.values_mut() {
+            delivered.was_pinned |= pin.contains(&delivered.kernel);
+        }
+        self.record_swap(operator, previous.as_ref(), bundle, cause);
+        match bundle {
+            Some(bundle) => self
+                .kernel_delivery
+                .pins
+                .insert(operator.clone(), bundle.clone()),
+            None => self.kernel_delivery.pins.remove(operator),
+        };
+        self.kernel_delivery.pin_refusals.remove(operator);
+        Ok(previous)
+    }
+
+    /// The kernels to unpin and to pin so that `bundle` alone serves
+    /// `operator`, or why it cannot.
+    fn pin_change(
+        &self,
+        operator: &OperatorId,
+        bundle: Option<&KernelBundleIdentity>,
+    ) -> Result<(Vec<KernelId>, Vec<KernelId>), KernelPinRefusal> {
         let refusal = |bundle: &KernelBundleIdentity, reason| KernelPinRefusal {
             operator: operator.clone(),
             bundle: bundle.clone(),
@@ -1187,38 +1317,22 @@ impl Runtime {
                 return Err(refusal(bundle, reason));
             }
         }
-        let registry = self.kernel_registry();
-        let previous = delivered
-            .values()
-            .filter(serves)
-            .find(|kernel| registry.is_pinned(&kernel.kernel))
-            .map(|kernel| kernel.record.identity().clone());
-        let unpin: Vec<KernelId> = delivered
+        let unpin = delivered
             .values()
             .filter(serves)
             .map(|kernel| kernel.kernel.clone())
             .collect();
-        if let Err(error) = self.kernel_registry_mut().swap_pins(&unpin, &pin) {
-            let error = refuse(
-                KernelDeliveryStep::Registration,
-                KernelDeliveryCause::Registry(error),
-            );
-            let bundle = bundle.expect("only a pin can be refused");
-            return Err(refusal(bundle, KernelPinRefusalReason::NotPrepared(error)));
-        }
-        for delivered in self.kernel_delivery.delivered.values_mut() {
-            delivered.was_pinned |= pin.contains(&delivered.kernel);
-        }
-        self.record_swap(operator, previous.as_ref(), bundle);
-        match bundle {
-            Some(bundle) => self
-                .kernel_delivery
-                .pins
-                .insert(operator.clone(), bundle.clone()),
-            None => self.kernel_delivery.pins.remove(operator),
-        };
-        self.kernel_delivery.pin_refusals.remove(operator);
-        Ok(previous)
+        Ok((unpin, pin))
+    }
+
+    /// The delivered bundle that serves `operator`, if one does.
+    fn pinned_bundle(&self, operator: &OperatorId) -> Option<&KernelBundleIdentity> {
+        let registry = self.kernel_registry();
+        self.kernel_delivery
+            .delivered
+            .values()
+            .find(|kernel| kernel.operator == *operator && registry.is_pinned(&kernel.kernel))
+            .map(|kernel| kernel.record.identity())
     }
 
     /// The pins asked for, by the configuration or a swap, that are not in
@@ -1281,6 +1395,13 @@ struct ArchiveContents {
     blobs: BTreeMap<KernelBlobDigest, Arc<[u8]>>,
 }
 
+/// Entry cap for a delivered archive: the manifest plus its blobs and any
+/// directory entries. It equals `KernelManifestLimits::default().max_artifacts`
+/// (256). A bundle with 256 distinct embedded blobs also carries its manifest,
+/// so it needs 257 entries and this cap refuses it; the cap is kept as is.
+#[cfg(not(target_arch = "wasm32"))]
+const KERNEL_ARCHIVE_MAX_ENTRIES: usize = 256;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn validate_archive(
     bytes: &[u8],
@@ -1294,7 +1415,7 @@ fn validate_archive(
         bytes,
         &transaction.quotas.manifest_limits,
         &KernelExchangeArchiveLimits {
-            max_entries: 256,
+            max_entries: KERNEL_ARCHIVE_MAX_ENTRIES,
             max_entry_decompressed_bytes: limits.max_total_bytes,
             max_total_decompressed_bytes: limits.max_total_bytes,
         },

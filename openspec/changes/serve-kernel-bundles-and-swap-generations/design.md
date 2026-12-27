@@ -71,6 +71,7 @@ world kernel-package {
 - Apply `StoreLimits` (linear memory cap), fuel per call and an epoch deadline per call. A trap or exhaustion is a source failure for that transaction only.
 - Drive `list-bundles` and `read-chunk` through the lot 0 gateway. Each Component call is one bounded chunk.
 - A `resolvable` descriptor is resolved by the Runtime from operator-configured sources through `ArtifactSourceAuthority`, looking up the manifest digest. The Component supplies nothing else: no URL, no credentials.
+- Decision (2026-12-27, Magnetar#665 box 4, taken under the owner's delegation, not ratified): `Runtime::resolve_kernel_bundle` serves any digest held by an operator-configured absolute directory, not only the digests a Component named. The function takes no Component input, and the operator's directory is the trust boundary: a Component's list is a bounded claim with no authority, and delivery still checks the blob digest, the extractor, the manifest and the trust of the bytes. Filtering on Component-named digests is deferred: it needs per-source state and an API change, and no production caller needs it (the callers today are tests). Revisit it if a kernel directory can ever be written by a less trusted party, or if a Component becomes the only source of names.
 - The observed source is `ComponentServed { component_digest }` for embedded bytes, and the authorized OCI locator for resolved ones.
 
 ### D3. Who holds a kernel

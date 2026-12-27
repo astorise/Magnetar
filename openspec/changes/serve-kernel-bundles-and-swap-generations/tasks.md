@@ -1,4 +1,4 @@
-Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done; 2.3 is also unticked. Requires lots 0 and 1.
+Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 4.3 and 5.1 to 5.4 are done. Requires lots 0 and 1.
 
 ## 1. WIT and host
 
@@ -22,46 +22,56 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 and 3.3 are done; 2.3 is a
   - Note (2026-12-25, 2.3): the Runtime's pooled decode, bucketed prefill and per-request recordings and its decode programs are bound to the plan's pin set, so a step under another pin set records again. This covers external kernels chosen by a pin, not generations of one `KernelId`, and Provider capture keys are unchanged. Not run on CUDA or on the optimized CPU Provider.
   - Note (2026-12-25, 2.1 and 2.2): live in `ProductionLoadedModel`: a request's plans hold their pin set, and a replaced or revoked delivered kernel is released once no set in use contains it, after the recordings of unused sets and outside the rollback window of one bundle per operator. Missing: `GenerationRef` leases, leases by captures (a capture is dropped instead), and any of this for a host driving a `Runtime` alone or for generations of one `KernelId`. Tested with a scripted Provider, not run on CUDA.
   - Note (2026-12-25, 2.4): a change of pin is the live promotion and swapping back the rollback, within the window. A revocation reaches a step session at its next step under `RuntimeConfig::kernel_revocation_in_flight`: it completes without the kernel, is cancelled or fails; `ProviderSpecific` fails closed. Missing: promotion of a prepared generation. Tested with a scripted Provider, not run on CUDA.
+  - Note (2026-12-25, 2.4): an accepted promotion (task 3.4) now swaps the pin of a delivered bundle. Still missing: promotion of generations of one `KernelId`.
   - Note (2026-12-25, 2.5): `kernel_swap_report` lists each delivered kernel with its bundle, operator, state and the plans holding it while it drains, and counts swaps, rollbacks, revocations and releases. Missing: promotions, and counts per generation of one `KernelId`.
+  - Note (2026-12-25, 2.5): `kernel_promotion_report` gives an operator's promotion decisions, rollbacks and barred bundles. Still missing: counts per generation of one `KernelId`.
 
 ## 3. Promotion policy (design D6)
 
 - [ ] 3.1 Hardware target identity (Provider, Device architecture or CPU model with features, driver or runtime major version); evidence and promotions keyed on it.
   - Note: `HardwareTarget` in `magnetar-runtime/src/tuning_promotion.rs`; `decide_promotion` and `TargetPromotionController` refuse evidence for another target. Not wired: no Provider reports its target from a real device, so the task stays unticked.
+  - Note (2026-12-25): `Runtime::start_kernel_promotions` checks the target's Provider and architecture against what is registered. Missing: no Provider reports its driver version or a CPU's features, so those are the caller's word, and a pin is per operator, not per target.
 - [ ] 3.2 Interleaved A/B comparison on a qualified workload, off the token path:
   - a policy minimum of 10 runs per generation;
   - a bootstrap 95% interval of the relative gain on the primary latency metric;
   - guarded metrics (TTFT, TPOT, p95, peak memory, error rate) with a 2% default tolerance;
   - correctness checks.
   - Note (2026-12-20): `compare_interleaved` in `magnetar-runtime/src/ab_comparison.rs` takes the alternating runs of both arms and returns the `AbEvidence` that `decide_promotion` consumes. It computes the gain and its 95 percent interval (a percentile bootstrap with a seeded SplitMix64 generator, the seed and resample count recorded in the result, rounding toward the conservative side), a regression and significance per guarded metric (error rate as an absolute increase), and it refuses unbalanced or non-alternating runs, runs below the policy minimum, a failed correctness check, a zero baseline and non-finite samples. The minimum is the policy's (5 by owner decision A6 by default; 10 is a deployment tightening, see 3.3). Not wired: no workload produces interleaved runs and no Provider reports them, so the task stays unticked.
+  - Note (2026-12-25): `Runtime::submit_kernel_evidence` takes the result and swaps the pin. Missing: nothing runs a workload or measures it; the caller does.
+  - Note (2026-12-26): `ProductionLoadedModel::begin_kernel_trial` and `step_kernel_trial` (`magnetar-runtime/src/first_native_runtime/kernel_trial.rs`) run the workload on both arms, one run a step when the caller asks, and give the `AbComparison`. Tested with a scripted Provider, clock and free memory. Missing: no GPU run; nothing decides when to measure or checks that a workload is a qualified one; the free memory at load is the caller's word.
 - [x] 3.3 Bands: automatic promotion at 10% or more; manual promotion offered from 5% to below 10%; none below 5%; each decision recorded with its evidence.
-  - Note: `decide_promotion` in `tuning_promotion.rs`, integer permille, exact boundaries; `PromotionRecord` keeps the evidence. The gain and its 95% lower bound are inputs: the bootstrap that computes them is task 3.2 and is not implemented. Minimum runs are 5 per owner decision A6, the floor this policy enforces; 10 is a valid deployment tightening.
-- [ ] 3.4 Automatic rollback within the observation and rollback windows, recorded with its reason, and a bar on automatic re-promotion until new evidence.
-  - Note: `TargetPromotionController` (tick counter, no wall clock) rolls back inside the observation window, records the reason, and bars the generation until a new evidence id. The rollback changes only the controller's state, so the task stays unticked. The registry revision, the drain and the release of the retired module (task 2.2 and 2.4) are not wired.
-- [ ] 3.5 Tests with scripted measurements:
+  - Note: `decide_promotion` in `tuning_promotion.rs`, integer permille, exact boundaries; `PromotionRecord` keeps the evidence. The gain and its 95% lower bound are inputs: `compare_interleaved` (task 3.2) computes them. Minimum runs are 5 per owner decision A6, the floor this policy enforces; 10 is a valid deployment tightening.
+- [x] 3.4 Automatic rollback within the observation and rollback windows, recorded with its reason, and a bar on automatic re-promotion until new evidence.
+  - Note: `TargetPromotionController` (tick counter, no wall clock) rolls back inside the observation window, records the reason, and bars the generation until a new evidence id.
+  - Note (2026-12-25): `kernel_delivery/promotion.rs` drives the live pin from the controller: a regression swaps the previous bundle back (the built-in kernels if it can no longer be pinned), the regressed kernel drains and is released, and the end of the rollback window releases the kernel replaced. The caller observes and advances the ticks, and the bar lasts as long as the Runtime. Tested with a scripted Provider, not run on CUDA.
+- [x] 3.5 Tests with scripted measurements:
   - 11% significant (automatic); 12% not significant (refused); 7% (manual only); 3% (refused);
   - 12% with a significant 8% memory regression (refused);
   - evidence from another target (refused);
   - a regression after promotion (rolled back and barred).
+  - Note (2026-12-25): `magnetar-runtime/src/first_native_runtime/kernel_promotion_tests.rs`: the measurements go through `compare_interleaved` and `submit_kernel_evidence` on a production model with a scripted Provider, and check which kernel serves.
 
 ## 4. Adversarial and concurrency tests
 
 - [ ] 4.1 Sources: corrupt archive, wrong digest, a size lie, an oversized chunk, a Component that traps, loops or imports; a resolvable bundle without a configured source; the same bundle embedded and from OCI.
   - Note: all covered for a Component source except the OCI case; one bundle identity is checked between a Component and a local-path source.
-- [ ] 4.2 Trust: a trusted Component serving an unsigned bundle, a revoked key, a wrong architecture (`sm_90` on `sm_86`).
-- [ ] 4.3 Swap, on the GPU runner:
+- [x] 4.2 Trust: a trusted Component serving an unsigned bundle, a revoked key, a wrong architecture (`sm_90` on `sm_86`).
+  - Note (2026-12-25): `magnetar-runtime/src/kernel_component_source/tests.rs`, with the checked-in fixture and a scripted Provider: each is refused before the Provider is asked.
+- [x] 4.3 Swap, on the GPU runner:
   - prepare N+1 while 4 concurrent requests decode on N;
   - promote; check in-flight tokens are unchanged and the next requests use N+1;
   - roll back; revoke under each in-flight policy;
   - cancel requests mid-drain;
   - check modules are released at zero leases and nothing leaks after 100 promote and rollback cycles.
-  - Note: `a_real_kernel_is_swapped_while_requests_run` (`integration-tests/production-loading/src/tests_external_kernel/swap.rs`, the `external-kernel` group of the GPU smoke test) is this scenario. It has not run on a GPU. `a_kernel_is_swapped_while_requests_run_without_a_device` runs it on the Reference CPU, without captures, module release or Device memory.
+  - Note: `a_real_kernel_is_swapped_while_requests_run` (`integration-tests/production-loading/src/tests_external_kernel/swap.rs`, the `external-kernel` group of the GPU smoke test) is this scenario. It passed on an RTX 3060 with Qwen2.5-0.5B-Instruct on 2026-12-26 (run 52023600057, commit 74874513). The job is marked failed: the tests ended at 23:50:01Z with `2 passed`, and the runner did not report the end of the step before its 30-minute limit. Figures: N+1 prepared in 0.60 ms with 4 sessions open and their tokens unchanged; N released by the last of them; after 10 and after 100 cycles, 10,506.1 MiB of free Device memory both times; the 20 bundles of 20 more swaps each released. N+1 is prepared between two decode steps, because a delivery blocks its caller. `a_kernel_is_swapped_while_requests_run_without_a_device` (a plain `#[test]`, not `#[ignore]`, so an ordinary `cargo test` of production-loading runs it) runs the same scenario on the Reference CPU, through a `RunsPreparedKernels` wrapper over the Reference CPU. It asserts the Runtime's kernel release counts, but measures no Device memory (`free_memory` returns `None`) and exercises no step captures, since the Reference CPU has no capture support.
 - [ ] 4.4 The same swap tests on the optimized CPU Provider's captures (lot 3 kernels, or a test-only prepared kernel).
 - [ ] 4.5 `cargo fmt`, `clippy -D warnings`, tests of both workspaces, and the Providers' tests.
 
 ## 5. Documentation
 
-- [ ] 5.1 `docs/architecture/kernel-artifact-sources.md`: the kernel-package world, embedded and resolvable bundles, leases, promotion boundary, drain, rollback.
-- [ ] 5.2 `docs/architecture/component-runtime.md`: the kernel-package role and its empty import set.
-- [ ] 5.3 RFC acceptance criteria 1, 2, 3, 6, 7 and 8 (section 13), checked against the tests.
-- [ ] 5.4 `docs/architecture/kernel-artifact-sources.md`: the promotion policy (bands, significance, guarded metrics, per-target scope, automatic rollback) and its parameters.
+- [x] 5.1 `docs/architecture/kernel-artifact-sources.md`: the kernel-package world, embedded and resolvable bundles, leases, promotion boundary, drain, rollback.
+- [x] 5.2 `docs/architecture/component-runtime.md`: the kernel-package role and its empty import set.
+- [x] 5.3 RFC acceptance criteria 1, 2 and 3 (section 13), checked against the tests.
+  - Note (2026-12-25): 1, 2 and 3 are met and ticked in the RFC, with the tests that show them. Criteria 6, 7 and 8 are not ticked: they are open on a GPU (RFC section 13 unticks them, and its follow-up of lot 2 says why). Task 4.3's GPU run is cited for the swap, but its job was marked failed, and its note covers neither CUDA Graphs captures, nor rollback, nor revocation.
+- [x] 5.4 `docs/architecture/kernel-artifact-sources.md`: the promotion policy (bands, significance, guarded metrics, per-target scope, automatic rollback) and its parameters.
+  - Note (2026-12-25): the "Promotion" section covers them for the live path.

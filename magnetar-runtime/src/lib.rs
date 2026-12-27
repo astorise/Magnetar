@@ -37,7 +37,6 @@ pub use magnetar_kernel::compiled_graph;
 pub use magnetar_kernel::cuda_launch;
 pub use magnetar_kernel::execution_stream;
 pub use magnetar_provider_api::execution;
-pub mod execution_pins;
 pub mod first_native_implementation_cut;
 pub mod first_native_runtime;
 pub mod fusion_qualification;
@@ -72,9 +71,12 @@ pub use magnetar_kernel::kernel_execution_plan;
 pub use magnetar_kernel::kernel_execution_trust;
 pub mod kernel_delivery;
 pub use kernel_delivery::{
-    DeliveredKernel, KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest,
-    KernelDeliveryStep, KernelPinRefusal, KernelPinRefusalReason, KernelPreparationTicket,
-    KernelRevocation, KernelSwapReport, KernelSwapState, KernelSwapStatus, PreparedKernelDelivery,
+    DeliveredKernel, KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
+    KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest, KernelDeliveryStep,
+    KernelPinCause, KernelPinChange, KernelPinRefusal, KernelPinRefusalReason,
+    KernelPreparationTicket, KernelPromotionError, KernelPromotionHold, KernelPromotionReport,
+    KernelPromotionResume, KernelRevocation, KernelSwapError, KernelSwapReport, KernelSwapState,
+    KernelSwapStatus, PreparedKernelDelivery,
 };
 pub mod kernel_execution_config;
 pub mod kernel_generation_leases;
@@ -238,3 +240,4 @@ mod tests;
 pub mod weight_residency;
 pub mod weight_storage;
 pub mod weight_streaming;
+pub mod weight_streaming_async;

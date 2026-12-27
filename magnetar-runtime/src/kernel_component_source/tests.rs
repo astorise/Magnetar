@@ -48,7 +48,10 @@ fn source(fuel: u64) -> ComponentServedSource {
 }
 
 fn runtime(config: RuntimeConfig) -> (Runtime, Arc<Script>) {
-    let provider = ScriptedProvider::new();
+    runtime_with(ScriptedProvider::new(), config)
+}
+
+fn runtime_with(provider: ScriptedProvider, config: RuntimeConfig) -> (Runtime, Arc<Script>) {
     let script = provider.script.clone();
     let runtime = Runtime::builder()
         .register_provider(Arc::new(provider))
@@ -97,7 +100,17 @@ fn refused_before_the_provider(
     source: &ComponentServedSource,
     served: &SourceBundleDescriptor,
 ) -> KernelDeliveryError {
-    let (mut runtime, script) = runtime(config);
+    refused_by(ScriptedProvider::new(), config, delivery, source, served)
+}
+
+fn refused_by(
+    provider: ScriptedProvider,
+    config: RuntimeConfig,
+    delivery: &Delivery,
+    source: &ComponentServedSource,
+    served: &SourceBundleDescriptor,
+) -> KernelDeliveryError {
+    let (mut runtime, script) = runtime_with(provider, config);
     let before = runtime.kernel_registry().entries().count();
     let error = deliver(&mut runtime, delivery, source, served).expect_err("refused");
     assert!(script.requests.lock().unwrap().is_empty(), "{error}");
@@ -173,10 +186,32 @@ fn a_component_grants_neither_trust_nor_permission() {
     let error = refused_before_the_provider(config(), &unsigned, &source, &served);
     assert_eq!(error.step, KernelDeliveryStep::Trust, "{error}");
 
+    let mut revoked = delivery("kernel-package");
+    let key = revoked.signature.as_ref().unwrap().key_id.clone();
+    revoked.trust = revoked.trust.revoke_key(key);
+    let error = refused_before_the_provider(config(), &revoked, &source, &served);
+    assert_eq!(error.step, KernelDeliveryStep::Trust, "{error}");
+
     let mut config = config();
     config.kernel_execution = Default::default();
     let error = refused_before_the_provider(config, &delivery("kernel-package"), &source, &served);
     assert_eq!(error.step, KernelDeliveryStep::Permission, "{error}");
+}
+
+/// The bundle is an `sm_90` one, trusted, permitted and qualified.
+#[test]
+fn a_component_cannot_serve_a_kernel_of_another_architecture() {
+    let source = source(1_000_000_000);
+    let mut provider = ScriptedProvider::new();
+    provider.architecture = "sm_86";
+    let error = refused_by(
+        provider,
+        config(),
+        &delivery("kernel-package"),
+        &source,
+        &signed(&source),
+    );
+    assert_eq!(error.step, KernelDeliveryStep::Target, "{error}");
 }
 
 #[test]
@@ -305,4 +340,70 @@ fn a_listing_out_of_bounds_is_refused_whole() {
             "{malformed}"
         );
     }
+}
+
+// Kernel Package Component Role (kernel-artifact-source spec): what the
+// `kernel-package` world exports, and where a served bundle is registered.
+
+const WIT: &str = include_str!("../../wit/kernel-source.wit");
+
+/// The statements of the `kernel-package` world body, and the names of the
+/// functions the WIT declares.
+fn wit_surface() -> (Vec<String>, BTreeSet<String>) {
+    let world = WIT
+        .split("world kernel-package {")
+        .nth(1)
+        .expect("the world is declared");
+    let body = world.split('}').next().expect("the world body");
+    let statements = body
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let functions = WIT
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .filter_map(|line| {
+            let (name, rest) = line.split_once(':')?;
+            rest.trim_start()
+                .starts_with("func")
+                .then(|| name.trim().to_owned())
+        })
+        .collect();
+    (statements, functions)
+}
+
+#[test]
+fn the_package_role_exports_only_the_listing_and_the_read() {
+    let (statements, functions) = wit_surface();
+    // No import: the Component cannot call the host, so it cannot select a
+    // Provider or a Device, register, or run anything.
+    assert_eq!(statements, ["export source"]);
+    // Only the listing and the read: no select and no handle function.
+    assert_eq!(
+        functions,
+        BTreeSet::from(["list-bundles".to_owned(), "read-chunk".to_owned()])
+    );
+    // A WIT resource or an owned or borrowed handle would let a handle cross.
+    assert!(!WIT.contains("resource"));
+    assert!(!WIT.contains("own<") && !WIT.contains("borrow<"));
+}
+
+#[test]
+fn a_bundle_a_package_serves_is_registered_under_provider_authority() {
+    use crate::kernel_registry::KernelRegistrationAuthority;
+
+    let source = source(1_000_000_000);
+    let delivery = delivery("kernel-package");
+    let (mut runtime, _) = runtime(config());
+    let delivered = deliver(&mut runtime, &delivery, &source, &signed(&source)).expect("delivered");
+    let entry = runtime
+        .kernel_registry()
+        .entries()
+        .find(|entry| entry.advertisement.id == delivered.kernel)
+        .expect("the delivered kernel is registered");
+    assert_eq!(entry.authority, KernelRegistrationAuthority::Provider);
+    assert!(!KernelRegistrationAuthority::Component.may_register_kernel());
 }

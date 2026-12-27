@@ -39,8 +39,8 @@ use magnetar_runtime::kernel_artifact::{
     CompiledKernelArtifactId, KernelArtifactBinding, PreparedKernelId, PreparedKernelIdAllocator,
 };
 use magnetar_runtime::kernel_artifact_source::{
-    KernelArtifactSource, SourceBundleDescriptor, SourceReadLimits, read_bounded_bundle,
-    signed_digest_string,
+    KernelArtifactSource, KernelBundleIdentity, SourceBundleDescriptor, SourceReadLimits,
+    read_bounded_bundle, signed_digest_string,
 };
 use magnetar_runtime::kernel_execution_trust::{KernelExecutionPermission, KernelTrustStore};
 use magnetar_runtime::kernel_preparation::{
@@ -60,7 +60,7 @@ use magnetar_runtime::tensor::HostTensor;
 use magnetar_runtime::tokenizer::Tokenizer;
 use magnetar_runtime::{
     ComponentServedSource, GenerationParameters, GenerationStreamEvent, InferenceApiError,
-    InferenceApiObservation, KernelDeliveryRequest, ModelArtifactSource,
+    InferenceApiObservation, KernelDeliveryRequest, KernelSwapState, ModelArtifactSource,
     ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider, ProviderError,
     ProviderHealth, ProviderMetadata, ProviderRegistry, ReferenceCpuProvider, Runtime,
     RuntimeConfig, StopConditions, production_model_fixture, set_production_runtime_config,
@@ -350,14 +350,28 @@ fn greedy(logits: &[f32]) -> u32 {
     u32::try_from(best).expect("a token id")
 }
 
-/// One greedy request step by step, revoking the `kernels` delivered halfway.
-/// Returns the tokens, and how many kernels a captured step still held at the
-/// revocation. Asserts that one did, so that the captured-step branch is the
-/// one exercised, and that the request in flight kept the pins it started with.
+/// The state the Runtime reports for the delivered kernel `identity`.
+fn state_of(model: &ProductionLoadedModel, identity: &KernelBundleIdentity) -> KernelSwapState {
+    model
+        .kernel_swap_report()
+        .kernels
+        .into_iter()
+        .find(|kernel| &kernel.bundle == identity)
+        .expect("the delivered kernel is reported")
+        .state
+}
+
+/// One greedy request step by step, revoking the kernels `old`, all those
+/// delivered, halfway. Returns the tokens, and how many of them a captured step
+/// still held at the revocation. Asserts that one did, so that the
+/// captured-step branch is the one exercised, and that the request in flight
+/// kept the kernels it started with: each is pinned when the request starts,
+/// and after the revocation a set of pins that holds it is still held by a plan
+/// of the request in flight.
 fn revoke_halfway(
     model: &mut ProductionLoadedModel,
     revoked: &KernelTrustStore,
-    kernels: usize,
+    old: &[KernelBundleIdentity],
     steps: usize,
 ) -> (Vec<u32>, usize) {
     let mut session = model
@@ -367,11 +381,18 @@ fn revoke_halfway(
     model
         .step_commit(&mut session, tokens[0])
         .expect("prefill commits");
+    for old in old {
+        assert_eq!(
+            state_of(model, old),
+            KernelSwapState::Pinned,
+            "the request starts on the external kernels"
+        );
+    }
     let mut held = 0;
     for step in 1..steps {
         if step == steps / 2 {
             let revocations = model.revoke_delivered_kernels(revoked);
-            assert_eq!(revocations.len(), kernels, "every delivered kernel");
+            assert_eq!(revocations.len(), old.len(), "every delivered kernel");
             for revocation in &revocations {
                 match &revocation.release_error {
                     Some(KernelPreparationError::InUse) => held += 1,
@@ -386,6 +407,19 @@ fn revoke_halfway(
                 1,
                 "the request in flight keeps the old kernels"
             );
+            // Identity, not a count: a revoked kernel is no longer pinned,
+            // and it is draining because plans of the request in flight hold
+            // the set that pins it.
+            for old in old {
+                assert!(
+                    matches!(
+                        state_of(model, old),
+                        KernelSwapState::Draining { holders } if holders > 0
+                    ),
+                    "the request in flight does not hold the old kernel: {:?}",
+                    state_of(model, old)
+                );
+            }
         }
         let token = greedy(&model.step_decode(&mut session).expect("decode"));
         model
@@ -628,7 +662,12 @@ fn external_kernel_serves_a_real_checkpoint() {
     }
 
     let revoked = trusted.clone().revoke_key(bundle.signature.key_id.clone());
-    let (tokens, held) = revoke_halfway(&mut model, &revoked, served.len(), expected.len());
+    let (tokens, held) = revoke_halfway(
+        &mut model,
+        &revoked,
+        &[bundle.identity.clone(), named.identity.clone()],
+        expected.len(),
+    );
     assert_eq!(tokens, expected, "the built-in kernels take over unchanged");
     println!(
         "[cuda] revoked halfway: captured steps held {held} of {} external kernels: release \

@@ -93,6 +93,36 @@ source:
     result
 }
 
+/// The fuel left to the package's live instance after its last call.
+fn remaining_fuel(package: &KernelPackage) -> u64 {
+    package
+        .live
+        .as_ref()
+        .expect("a live instance")
+        .store
+        .get_fuel()
+        .unwrap()
+}
+
+/// Runs `call` on its own thread and returns what it returns. A call that does
+/// not return within the bound fails the test instead of hanging it, so a
+/// removed fuel or deadline bound is caught. A timed-out thread is leaked; it
+/// ends with the test process.
+fn returns_within<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(call());
+    });
+    match receiver.recv_timeout(WITHIN) {
+        Ok(value) => value,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the call did not return within {WITHIN:?}")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the call panicked"),
+    }
+}
+
 #[test]
 fn a_trusted_package_lists_and_serves_its_bytes() {
     let mut package = fixture(&limits());
@@ -305,8 +335,9 @@ fn instantiation_runs_under_the_fuel_budget() {
             (func $spin (loop $forever br $forever))
             (start $spin))
         (core instance (instantiate $m)))"#;
+    let outcome = returns_within(move || wat("looping-start", component, "[]").map(|_| ()));
     assert!(matches!(
-        wat("looping-start", component, "[]"),
+        outcome,
         Err(ComponentError::InstantiationFailed { .. })
     ));
 }
@@ -324,15 +355,18 @@ fn a_call_that_loops_is_stopped_by_fuel_or_by_the_deadline() {
             ComponentInterruptionReason::Deadline,
         ),
     ] {
-        let mut package = fixture(&limits);
-        let Err(ComponentError::Interrupted { reason, .. }) =
-            package.read_chunk(&digest('1'), 0, 16)
-        else {
+        let (read, listed) = returns_within(move || {
+            let mut package = fixture(&limits);
+            let read = package.read_chunk(&digest('1'), 0, 16);
+            let listed = package.list_bundles().map(|bundles| bundles.len());
+            (read, listed)
+        });
+        let Err(ComponentError::Interrupted { reason, .. }) = read else {
             panic!("expected an interruption");
         };
         assert_eq!(reason, expected);
         // The failure was of that call only.
-        assert_eq!(package.list_bundles().unwrap().len(), 6);
+        assert_eq!(listed.unwrap(), 6);
     }
 }
 
@@ -370,4 +404,29 @@ fn each_call_has_its_own_fuel_and_deadline() {
         std::thread::yield_now();
     }
     package.list_bundles().unwrap();
+}
+
+#[test]
+fn a_call_is_granted_its_own_fuel_slice() {
+    // What one listing costs, measured under a budget it cannot exhaust.
+    let budget = limits().engine_execution_budget.expect("a budget");
+    let mut probe = fixture(&limits());
+    probe.list_bundles().unwrap();
+    let cost = budget - remaining_fuel(&probe);
+    assert!(cost > 0, "a listing costs fuel");
+    // A slice of 3/2 of one listing fits one listing but not two.
+    let slice = cost + cost / 2;
+    let mut package = fixture(&ComponentResourceLimits {
+        engine_execution_budget: Some(slice),
+        ..limits()
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            package
+                .list_bundles()
+                .expect("each call fits its own slice")
+                .len(),
+            6
+        );
+    }
 }

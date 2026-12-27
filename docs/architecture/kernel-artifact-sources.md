@@ -287,11 +287,311 @@ delivered, unrevoked kernel for the operator, or none with `None`, in one change
 and returns the bundle that was pinned: swapping back to it is the rollback. A
 refused swap changes nothing. `kernel_pins` is only the initial choice.
 
+A swap needs a reason. `kernel_swap_report` keeps the last change of each
+operator's pin: from which bundle, to which, and its cause. That is the reason
+of a swap, the evidence id of a promotion, or the record of a rollback. It is
+kept in memory only.
+
 A pin that is not in force is listed by `Runtime::kernel_pin_refusals`: no such
 kernel, a refused delivery, a revoked kernel or a released one. Selection goes
 on without it.
 A pinned dispatch carries `pinned-kernel=<name>` in the per-node event and
 `selection: pinned` in the selection observation.
+
+## Promotion
+
+A promotion is a swap of the pin decided from measurements
+(`serve-kernel-bundles-and-swap-generations` design D6). `swap_kernel_pin` stays
+an experiment control.
+
+`start_kernel_promotions` gives one operator a `TargetPromotionController` on a
+`HardwareTarget`: a registered Provider, an architecture (or CPU model) it
+prepares kernels for, and a driver or runtime major version. No Provider reports
+that version, so it is the caller's word. A generation is what serves the
+operator: 0 is the built-in kernels, and `kernel_generation` numbers each
+delivered bundle. A bundle keeps its number once released and delivered again.
+
+Nothing runs a workload by itself. `compare_interleaved` turns interleaved runs
+into the evidence that `submit_kernel_evidence` takes: the runs of a
+[kernel trial](#kernel-trial), or the caller's own. Evidence for another target
+never promotes.
+
+| Significant gain | Outcome |
+| --- | --- |
+| 10% or more | promoted |
+| from 5% to below 10% | promoted with an operator's approval |
+| below 5%, or a 95% interval that includes zero | refused |
+
+A significant regression of TTFT, TPOT, p95 latency, peak memory or error rate
+beyond the tolerance refuses any gain, as does a failed correctness check. The
+policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm (5,
+or more) and optional budgets for peak memory and p95 latency. The candidate
+must also fit in 90% of the free device memory. A candidate that cannot be
+pinned, that was delivered to another Provider than the target's or that was
+prepared for another architecture is not promoted, and the controller does not
+change.
+
+Windows are in ticks, which the caller advances with
+`advance_kernel_promotions`: there is no clock. `observe_promoted_kernel` takes
+the guarded metrics against the baseline. A regression or a correctness failure
+inside the observation window pins the previous generation back, releases the
+regressed kernel and bars it until evidence with a new id. If the previous
+bundle can no longer be pinned (revoked or released), the built-in kernels
+serve. `request_kernel_rollback` does the same for an operator within the
+rollback window, and its record keeps the operator's reason. When that window
+ends, the replaced kernel is released.
+
+A swap or a revocation made elsewhere that changes what serves ends the
+promotion in progress: the controller continues from what serves and keeps its
+decisions, rollbacks and bars. After a revocation the kernel the promotion
+replaced is still released at the end of its rollback window; after a swap it
+is up to that swap. `kernel_promotion_report` gives these, the target
+and the bundle in force. All of it lives as long as the Runtime. A pin is per
+operator, not per target: a Runtime with several Providers or Devices has one
+pin for all, and the target only scopes the evidence.
+
+### Kernel trial
+
+A kernel trial has a loaded model (`ProductionLoadedModel`) measure a candidate
+against what serves the operator. Either may be the built-in kernels.
+`begin_kernel_trial` takes the candidate, a workload and a `KernelTrialConfig`,
+and returns a `KernelTrial` that the caller holds. Each `step_kernel_trial` runs
+one arm once: every request of the workload once, or, for a warm-up step, three
+times (see below). The caller chooses when, for example while idle: a step takes
+the model mutably, so no request runs beside it, and nothing is on the token
+path. A hold does not prevent a trial.
+
+The first two steps warm the incumbent and the candidate up and are not counted.
+A warm-up runs the workload three times: once with the replay of steps and
+prefills off, to see what each arm dispatches, then twice so that the steps to
+replay are recorded.
+Measured runs then alternate, the incumbent first, for `measured_pairs` pairs,
+at least the policy's minimum. `comparison` then gives the `AbComparison` for
+`submit_kernel_evidence` or `submit_tuning_evidence`.
+
+A trial changes nothing that serves. An arm's pins are in force for one step
+only and are no swap: no report, campaign or rollback slot changes, and no
+kernel is released during a step. The pins of a trial arm are not pin changes
+either: they do not appear in `kernel_swap_report().last_changes`, and they do
+not count in its `swaps`. Only `swap_kernel_pin` records a change (the arms set
+the registry's pins directly, with `enter_trial_arm` and `leave_trial_arm`).
+The trial holds both arms' pin sets, so their recordings stay between steps;
+once it is over or dropped, the next drain forgets them.
+
+A run records the mean TTFT and TPOT of its requests, the p95 of their
+end-to-end latencies and the primary latency the workload names. A step changes
+the pins, so its first request prepares its plans again and that time is in its
+TTFT, in both arms alike: prefer TPOT to judge a decode kernel. Its peak memory
+is the Device's total memory (declared, else configured) less the lowest free
+memory the Provider reports at a token. It includes the recordings of both arms,
+so it compares runs and is not the footprint of one kernel, and it only covers
+the Device of the trial's kernels. Memory taken and given back between two
+readings is not seen: a delivered kernel can declare none, but a built-in one may
+use some. The Provider is read at the start of each request and at every
+token. A peak inside a request's prefill, before its first token, is seen only
+through the reading at the start: the Runtime has no other reading there.
+`free_device_memory_bytes` of the evidence is the free memory the trial read when
+it began, not a figure of the caller. `loaded_memory_bytes` is the memory in use
+at that reading (the device total less that free memory). It is already counted in
+the candidate's peak, so the free-memory rule (at most 90 percent of the free
+memory at load) compares the memory the candidate adds, the peak less the loaded
+memory, and the absolute peak budget still compares the full peak. A campaign
+result document carries no loaded figure, so its evidence compares the full peak.
+
+A failed request counts as an error of its run. A greedy token that differs from
+the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
+trial is refused at the start if a request is not greedy, takes the step path or
+asks for fewer than two new tokens, if the workload's id is not a valid
+identifier, or if the Provider reports no free memory. A Provider that stops
+reporting in the middle of a step ends the trial with the same error, after the
+memory it did report is charged.
+It only runs on the loaded model that began it: a step on another is refused,
+and the trial goes on.
+It ends with a named error if the pins changed between two steps, the candidate
+was revoked or released, an arm did not dispatch its kernel (or the built-in arm
+dispatched a delivered one), an incumbent warm-up request failed, or a run had
+no latency to measure. Another operator's change of pins ends it too.
+
+A trial has not run on CUDA.
+
+### Hold
+
+`hold_kernel_promotions` holds one operator until `resume_kernel_promotions`;
+both take a reason. While held, what serves changes only by an operator's act or
+a revocation: `submit_kernel_evidence`, and so a campaign result, and
+`observe_promoted_kernel` are refused as `Held` with nothing recorded, so no
+rollback is automatic. `swap_kernel_pin`, `request_kernel_rollback` and
+`advance_kernel_promotions` still act. Ticks count against the windows as usual.
+
+A tuning policy that disables `adaptive_retuning`
+(`TuningPolicy::disabled_optimizations`) holds every operator from the start,
+with its reason, and no resume lifts it. Promotions do not start under a policy
+with an unknown name or a blank reason. `kernel_promotion_report` says whether
+the operator is held and why, and keeps each hold: its tick, the generation then
+in force, its reason, and the tick and reason of the resume.
+
+### Disabled optimization names
+
+`TuningPolicy::disabled_optimizations` takes only the names `fusion` and
+`adaptive_retuning`, each with a non-blank reason. The names
+`optimized_attention`, `measured_selection` and `context_specialization` are
+retired. `RuntimeBuilder::build` refuses a configuration that names one of them,
+or any other unknown name, or a blank reason, with
+`RuntimeConfigError::DisabledOptimization`. The check runs in every build.
+`Runtime::initialize` panics on the same configuration.
+
+Migration: before this change, the refusal of a retired name happened only in
+builds with the `wasmtime-component-engine` feature, at model load. Elsewhere a
+retired name loaded silently and disabled nothing. Remove the retired entries
+from the tuning configuration. Such a configuration now stops at Runtime build
+in every build, so an operator who relied on the silent load must drop the
+entry first. A disable that was meant to hold a path must use `fusion` or
+`adaptive_retuning`, which are the only names that act.
+
+### Tuning campaign
+
+A tuning campaign is a gate the caller runs in front of one operator's
+promotion. It is not the [campaign result](#campaign-results) below, which is
+one signed document measured elsewhere and decided at once. A tuning campaign
+is unsigned, lives in the Runtime, takes the caller's own measurements step by
+step, and submits to the promotion only what passed it.
+
+`start_tuning_campaign` takes an ordered list of delivered bundles, a
+`CampaignBudget` and a `CampaignConfig`. It is refused when promotions are not
+started or are held, when a campaign is running, when the list is empty, longer
+than the evaluation budget or has a duplicate, and for a candidate that was not
+delivered for the operator, is revoked, released or barred, was delivered to
+another Provider or for another architecture than the target's, or is what
+serves. One campaign at most per operator.
+
+For each candidate in turn:
+
+1. `submit_tuning_evidence` needs `hysteresis_rounds` consecutive rounds that
+   qualify for automatic or manual promotion. A round that does not qualify
+   drops the candidate.
+2. `observe_tuning_canary` needs `canary_windows` windows whose tail latency
+   stays within the policy's tolerance of the incumbent's. A regression stops
+   the campaign. After a promotion by the campaign, windows inside
+   `cooldown_ticks` are not counted. Give the cool-down at least the length of
+   the observation window: a second promotion ends the observation of the first,
+   and with it the automatic rollback to what served before.
+3. The last window submits the last evidence as `submit_kernel_evidence` does:
+   same decision, pin, rollback window and record. A manual offer that the
+   configuration does not approve ends the campaign awaiting an operator.
+
+The budgets are evidence rounds, the compute ticks and memory bytes the caller
+reports with `charge_tuning_campaign`, and the ticks of
+`advance_kernel_promotions` since the start. Exceeding one exhausts the
+campaign. The campaign also stops if what serves changes without it (swap,
+revocation, rollback, promotion on other evidence) or if the candidate whose
+turn it is was revoked or released. An exhausted, stopped or ended campaign
+never changes what serves, and a new one can start.
+
+While the operator is held, only `end_tuning_campaign` and
+`tuning_campaign_report` act: the other steps are refused as `Held` and spend no
+budget, though ticks still count. Nothing here measures, spawns a thread, reads
+a clock or runs on a token step.
+
+A host with a loaded model can leave the measuring to a `KernelTuner`. It starts
+the campaign, advances the ticks, and calls
+`ProductionLoadedModel::step_kernel_tuning` while it is idle. Idle is the host's
+contract, and on one loaded model the types enforce it: a request and a step both
+take the model mutably, so a step never runs during a request. A host that shares
+the model across threads holds its lock for both. One call does at most one step
+of one arm of a [kernel trial](#kernel-trial): a measured run, or a warm-up step,
+which runs the workload three times. Or it gives the campaign a finished trial:
+evidence, or a canary window. A canary window is a whole trial.
+Its sample is the mean p95 of each arm, the candidate rounded up and the
+incumbent down. After every run the tuner charges the campaign the microseconds
+the step took and the rise of the Device memory peak, in bytes, the memory of a step that fails
+included. A campaign
+started again, even over the same candidates, gets a trial of its own and its own
+charges. Evidence ids are `<prefix>:<manifest digest>:<round>`, the round numbered
+across the process, so two tuners never give one id, whatever prefix they share.
+Nothing is measured while the operator is held or once the campaign is over. A candidate
+that gives other tokens than what serves, or that the workload never runs, is
+given up: the next one takes its turn, or the campaign stops if it was in its
+canary. Another error of a trial is returned and the trial starts again, within
+the compute budget.
+
+## Campaign results
+
+A campaign run outside the Runtime proposes its result as a JSON document. It
+names a delivered bundle and what was measured of it, and
+`submit_campaign_result` decides it. The document grants nothing: it loads no
+code, permits no publisher and qualifies no bundle. Nothing in this repository
+produces or signs one.
+
+```json
+{
+  "schema": "magnetar.kernel-campaign-result.v1",
+  "id": "campaign-1",
+  "operator": {"namespace": "...", "name": "...", "version": 1, "family": "..."},
+  "target": {"provider": "...", "driver_major": 12, "architecture": "sm_86"},
+  "candidate": "sha256:<64 lowercase hex>",
+  "based_on": null,
+  "workload": "qwen-decode",
+  "interleaved": true,
+  "candidate_runs": 5,
+  "incumbent_runs": 5,
+  "gain_permille": 110,
+  "gain_lower_bound_permille": 80,
+  "correctness_passed": true,
+  "guards": {
+    "ttft": {"regression_permille": 0, "significant": false},
+    "tpot": {"regression_permille": 0, "significant": false},
+    "p95_latency": {"regression_permille": 0, "significant": false},
+    "peak_memory": {"regression_permille": 0, "significant": false},
+    "error_rate": {"regression_permille": 0, "significant": false}
+  },
+  "candidate_peak_memory_bytes": 1048576000,
+  "candidate_p95_latency_us": 900,
+  "requested_privileges": []
+}
+```
+
+Every field is required and no other is accepted. A CPU target has
+`"cpu": {"model": "...", "features": []}` instead of `architecture`. `candidate`
+and `based_on` are manifest digests; `based_on` is the bundle measured against,
+`null` for the built-in kernels. The free device memory is not in the document:
+the caller passes it.
+
+The signature is an Ed25519 `SignatureRecord` over `sha256:<hex>` of the
+document's exact bytes, carried beside it. The deployment decides who may sign
+results by the `KernelTrustStore` it passes: its publisher keys, revoked keys
+and revoked digests. A revoked digest refuses the document or the candidate it
+names, as does the revocation of a blob of the candidate or of the key that
+signed its bundle. Its pinned digests are not read. A signed measurement is the signer's
+word: the Runtime does not measure again.
+
+The result is refused, and nothing changes, at the first of these:
+
+1. it is over the size or nesting limit, has a duplicate key, or a field is
+   wrong;
+2. it is unsigned;
+3. the document or key is revoked, the key is not authorized, or the signature
+   does not verify;
+4. the document was already promoted in this Runtime (`Replayed`);
+5. it asks for an execution privilege;
+6. the store revokes the candidate's manifest;
+7. the operator's promotions are not started;
+8. its target is not theirs;
+9. `based_on` is not the bundle in force;
+10. the candidate was not delivered to this Runtime for the operator, or is
+   revoked there, or the store revokes one of its blobs or its signer. Delivery required trust, permission and qualification evidence, so
+   this is the qualification check.
+
+Then the measurements are decided as in [Promotion](#promotion). The record
+returned says whether the candidate was promoted: a gain of 7% waits for an
+operator's approval, and a rolled back result is barred. An explicit
+`swap_kernel_pin` back to the previous bundle bars nothing for the candidate's
+own kernel, but the document itself is not replayable: the Runtime keeps the
+digest of each signed document that promoted a candidate, and a later
+submission of the same bytes is refused as `Replayed`, after the signature
+check and before any other. A document that waits for an operator, is
+rejected, or is refused at any step is not kept, so it can be submitted again.
+The set lives as long as the Runtime; it is not persisted, so a restart forgets
+it.
 
 ## Release
 
@@ -371,8 +671,8 @@ an exported state that the revoked kernel computed stay.
 
 ## Non-goals
 
-- Automatic promotion and rollback (lot 2), a CPU native ABI (lot 3), compiled
-  graphs (lot 4), publication (lot 5).
+- Measuring workloads to promote or roll back on its own (lot 2), a CPU native
+  ABI (lot 3), compiled graphs (lot 4), publication (lot 5).
 - Online revocation checks, key distribution, or a Tachyon dependency.
 - Treating a digest, a signature or a passing test as proof that native code is
   harmless. The execution permission is a deployment decision.

@@ -84,6 +84,7 @@ use std::{
 
 mod batching;
 mod builder;
+pub use builder::RuntimeConfigError;
 mod compute_graph;
 mod compute_validation;
 mod execution_planning;
@@ -231,8 +232,18 @@ impl Runtime {
         RuntimeBuilder::new()
     }
 
+    /// Builds a Runtime from `config`.
+    ///
+    /// # Panics
+    ///
+    /// When `config` is refused by [`RuntimeBuilder::build`], such as a
+    /// targeted disable of an unknown optimization. Use the builder to get the
+    /// refusal as a value.
     pub fn initialize(config: RuntimeConfig) -> Self {
-        Self::builder().config(config).build_runtime()
+        Self::builder()
+            .config(config)
+            .build()
+            .expect("runtime configuration refused")
     }
 
     /// Diagnostics recorded while the Runtime was built.

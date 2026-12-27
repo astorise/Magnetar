@@ -1,4 +1,5 @@
 use super::*;
+use crate::RuntimeConfigError;
 use std::collections::BTreeMap as Map;
 use std::sync::Arc;
 
@@ -377,4 +378,110 @@ fn a_reported_pinned_figure_counts_in_the_limit_and_refreshes_without_double_cou
     assert_eq!(runtime.memory().reported_pinned_bytes(), 0);
     assert_eq!(runtime.memory().pinned_host_bytes(), PAGE);
     let _ = kept;
+}
+
+#[test]
+fn a_disable_takes_the_reference_path_with_its_reason_and_no_other() {
+    let disabled = Map::from([("fusion".to_owned(), "numeric drift".to_owned())]);
+    assert_eq!(
+        select_path_under(Optimization::Fusion, &disabled),
+        (OptimizationPath::Reference, Some("numeric drift"))
+    );
+    assert_eq!(
+        select_path_under(Optimization::AdaptiveRetuning, &disabled),
+        (OptimizationPath::Optimized, None)
+    );
+}
+
+#[test]
+fn validation_refuses_unknown_names_and_empty_reasons() {
+    let validate = |name: &str, reason: &str| {
+        validate_disabled_optimizations(&Map::from([(name.to_owned(), reason.to_owned())]))
+    };
+    for optimization in Optimization::ALL {
+        assert_eq!(validate(optimization.name(), "reason"), Ok(()));
+        assert_eq!(
+            validate(optimization.name(), "  "),
+            Err(DisabledOptimizationError::EmptyReason)
+        );
+    }
+    // A typo, and names that would disable nothing in the engine.
+    for name in [
+        "fusian",
+        "optimized_attention",
+        "measured_selection",
+        "context_specialization",
+    ] {
+        assert_eq!(
+            validate(name, "reason"),
+            Err(DisabledOptimizationError::UnknownOptimization(name.into()))
+        );
+    }
+}
+
+/// Builds a Runtime whose only declared tuning is a targeted disable of
+/// `name` with `reason`, and returns the refusal, if any.
+fn build_refusal(name: &str, reason: &str) -> Option<RuntimeConfigError> {
+    let mut config = crate::RuntimeConfig::default();
+    config.tuning.disabled_optimizations = Map::from([(name.to_owned(), reason.to_owned())]);
+    crate::Runtime::builder().config(config).build().err()
+}
+
+#[test]
+fn retired_optimized_attention_is_refused_when_the_runtime_is_built() {
+    assert_eq!(
+        build_refusal("optimized_attention", "suspect kernel"),
+        Some(RuntimeConfigError::DisabledOptimization(
+            DisabledOptimizationError::UnknownOptimization("optimized_attention".into())
+        ))
+    );
+}
+
+#[test]
+fn retired_measured_selection_is_refused_when_the_runtime_is_built() {
+    assert_eq!(
+        build_refusal("measured_selection", "suspect kernel"),
+        Some(RuntimeConfigError::DisabledOptimization(
+            DisabledOptimizationError::UnknownOptimization("measured_selection".into())
+        ))
+    );
+}
+
+#[test]
+fn retired_context_specialization_is_refused_when_the_runtime_is_built() {
+    assert_eq!(
+        build_refusal("context_specialization", "suspect kernel"),
+        Some(RuntimeConfigError::DisabledOptimization(
+            DisabledOptimizationError::UnknownOptimization("context_specialization".into())
+        ))
+    );
+}
+
+#[test]
+fn a_blank_reason_is_refused_when_the_runtime_is_built() {
+    assert_eq!(
+        build_refusal("fusion", "  "),
+        Some(RuntimeConfigError::DisabledOptimization(
+            DisabledOptimizationError::EmptyReason
+        ))
+    );
+}
+
+#[test]
+fn a_known_disable_builds_the_runtime() {
+    assert_eq!(build_refusal("fusion", "numeric drift"), None);
+    assert_eq!(build_refusal("adaptive_retuning", "suspect kernel"), None);
+}
+
+#[test]
+fn an_unknown_disable_is_refused_by_initialize_too() {
+    let mut config = crate::RuntimeConfig::default();
+    config.tuning.disabled_optimizations = Map::from([(
+        "optimized_attention".to_owned(),
+        "suspect kernel".to_owned(),
+    )]);
+    let refused = std::panic::catch_unwind(|| {
+        let _ = crate::Runtime::initialize(config);
+    });
+    assert!(refused.is_err());
 }

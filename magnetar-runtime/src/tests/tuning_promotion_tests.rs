@@ -6,9 +6,6 @@ use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::tuning_promotion::*;
 use std::collections::BTreeSet;
 
-const PAYLOAD_DIGEST: &str = "sha256:0a1b2c";
-const SIGNER: &str = "signer-1";
-
 fn generation(value: u64) -> PreparedKernelGeneration {
     PreparedKernelGeneration::new(value)
 }
@@ -20,7 +17,7 @@ fn accelerator(architecture: &str) -> DeviceTarget {
 }
 
 fn target() -> HardwareTarget {
-    HardwareTarget::new("cuda", accelerator("sm_86"), 12).expect("target")
+    HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 12).expect("target")
 }
 
 fn clean_guards() -> GuardSet {
@@ -57,6 +54,7 @@ fn evidence(gain: i32, ci: i32) -> AbEvidence {
         candidate_peak_memory_bytes: 1 << 30,
         candidate_p95_latency_us: 100,
         free_device_memory_bytes: 10 << 30,
+        loaded_memory_bytes: 0,
     }
 }
 
@@ -98,7 +96,7 @@ fn target_identity_rejects_empty_and_ambiguous_identifiers() {
         })
     ));
     assert!(matches!(
-        HardwareTarget::new("cuda", accelerator("sm 86"), 12),
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm 86"), 12),
         Err(TuningPromotionError::InvalidIdentifier {
             field: "device architecture",
             ..
@@ -109,7 +107,7 @@ fn target_identity_rejects_empty_and_ambiguous_identifiers() {
         features: BTreeSet::new(),
     };
     assert!(matches!(
-        HardwareTarget::new("cpu", bad_model, 1),
+        HardwareTarget::new("magnetar:provider/cpu", bad_model, 1),
         Err(TuningPromotionError::InvalidIdentifier {
             field: "cpu model",
             ..
@@ -120,7 +118,7 @@ fn target_identity_rejects_empty_and_ambiguous_identifiers() {
         features: BTreeSet::from(["avx,512".to_owned()]),
     };
     assert!(matches!(
-        HardwareTarget::new("cpu", comma_feature, 1),
+        HardwareTarget::new("magnetar:provider/cpu", comma_feature, 1),
         Err(TuningPromotionError::InvalidIdentifier {
             field: "cpu feature",
             ..
@@ -129,9 +127,22 @@ fn target_identity_rejects_empty_and_ambiguous_identifiers() {
 }
 
 #[test]
+fn a_bare_provider_name_is_refused_and_the_full_name_is_accepted() {
+    assert_eq!(
+        HardwareTarget::new("cuda", accelerator("sm_86"), 12),
+        Err(TuningPromotionError::ProviderNotNamespaced {
+            value: "cuda".to_owned()
+        })
+    );
+    let named =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 12).expect("target");
+    assert_eq!(named.provider(), "magnetar:provider/cuda");
+}
+
+#[test]
 fn zero_driver_major_is_not_a_target() {
     assert_eq!(
-        HardwareTarget::new("cuda", accelerator("sm_86"), 0),
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 0),
         Err(TuningPromotionError::ZeroDriverMajor)
     );
 }
@@ -139,12 +150,15 @@ fn zero_driver_major_is_not_a_target() {
 #[test]
 fn target_key_separates_provider_architecture_driver_and_features() {
     let base = target();
-    let other_arch = HardwareTarget::new("cuda", accelerator("sm_90"), 12).unwrap();
-    let other_driver = HardwareTarget::new("cuda", accelerator("sm_86"), 13).unwrap();
-    let other_provider = HardwareTarget::new("rocm", accelerator("sm_86"), 12).unwrap();
+    let other_arch =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_90"), 12).unwrap();
+    let other_driver =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 13).unwrap();
+    let other_provider =
+        HardwareTarget::new("magnetar:provider/rocm", accelerator("sm_86"), 12).unwrap();
     let cpu = |features: &[&str]| {
         HardwareTarget::new(
-            "cpu",
+            "magnetar:provider/cpu",
             DeviceTarget::Cpu {
                 model: "zen4".to_owned(),
                 features: features.iter().map(|f| (*f).to_owned()).collect(),
@@ -171,7 +185,7 @@ fn target_key_separates_provider_architecture_driver_and_features() {
 #[test]
 fn feature_insertion_order_does_not_change_cpu_identity() {
     let forward = HardwareTarget::new(
-        "cpu",
+        "magnetar:provider/cpu",
         DeviceTarget::Cpu {
             model: "zen4".to_owned(),
             features: BTreeSet::from(["avx2".to_owned(), "fma".to_owned()]),
@@ -180,7 +194,7 @@ fn feature_insertion_order_does_not_change_cpu_identity() {
     )
     .unwrap();
     let backward = HardwareTarget::new(
-        "cpu",
+        "magnetar:provider/cpu",
         DeviceTarget::Cpu {
             model: "zen4".to_owned(),
             features: ["fma", "avx2"].iter().map(|f| (*f).to_owned()).collect(),
@@ -190,7 +204,10 @@ fn feature_insertion_order_does_not_change_cpu_identity() {
     .unwrap();
     assert_eq!(forward, backward);
     assert_eq!(forward.key(), backward.key());
-    assert_eq!(forward.key(), "cpu/cpu:zen4[avx2,fma]/driver-1");
+    assert_eq!(
+        forward.key(),
+        "magnetar:provider/cpu/cpu:zen4[avx2,fma]/driver-1"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -409,8 +426,10 @@ fn a_tighter_policy_tolerance_blocks_what_the_default_allows() {
 
 #[test]
 fn evidence_for_another_target_never_promotes_here() {
-    let other_architecture = HardwareTarget::new("cuda", accelerator("sm_90"), 12).unwrap();
-    let other_driver = HardwareTarget::new("cuda", accelerator("sm_86"), 13).unwrap();
+    let other_architecture =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_90"), 12).unwrap();
+    let other_driver =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 13).unwrap();
     for foreign in [other_architecture, other_driver] {
         let mut e = evidence(500, 200);
         e.target = foreign;
@@ -483,6 +502,43 @@ fn free_memory_rule_is_exactly_ninety_percent() {
         PromotionDecision::Reject(RejectReason::FreeMemoryBudgetExceeded {
             bytes: 901,
             free_bytes: 1000,
+        })
+    );
+}
+
+#[test]
+fn free_memory_rule_counts_only_what_the_candidate_adds_over_the_loaded_memory() {
+    // Device of 100 units. The model occupies 55 at load, so 45 is free.
+    // The candidate's peak is 60: it adds 5, well within 90 percent of 45.
+    let mut adds_little = evidence(120, 40);
+    adds_little.candidate_peak_memory_bytes = 60;
+    adds_little.loaded_memory_bytes = 55;
+    adds_little.free_device_memory_bytes = 45;
+    assert_eq!(decide(&adds_little), PromotionDecision::AutoPromote);
+
+    // A peak of 96 adds 41, above 90 percent of 45 (40.5): refused on the
+    // added figure, not on the full peak.
+    let mut adds_too_much = adds_little.clone();
+    adds_too_much.candidate_peak_memory_bytes = 96;
+    assert_eq!(
+        decide(&adds_too_much),
+        PromotionDecision::Reject(RejectReason::FreeMemoryBudgetExceeded {
+            bytes: 41,
+            free_bytes: 45,
+        })
+    );
+
+    // The absolute peak budget still compares the full peak: 81 is over 80
+    // even though it adds only 2.
+    let policy = PromotionPolicy::new(5, 20, Some(80), None).unwrap();
+    let mut over_budget = adds_little.clone();
+    over_budget.candidate_peak_memory_bytes = 81;
+    over_budget.loaded_memory_bytes = 79;
+    assert_eq!(
+        decide_promotion(&over_budget, &target(), &policy).decision,
+        PromotionDecision::Reject(RejectReason::PeakMemoryOverBudget {
+            bytes: 81,
+            budget_bytes: 80,
         })
     );
 }
@@ -613,7 +669,8 @@ fn a_rejected_candidate_never_changes_the_active_generation() {
 fn evidence_for_another_target_never_promotes_through_the_controller() {
     let mut c = controller();
     let mut foreign = evidence(500, 200);
-    foreign.target = HardwareTarget::new("cuda", accelerator("sm_90"), 12).unwrap();
+    foreign.target =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_90"), 12).unwrap();
     assert_eq!(
         c.submit(foreign, true),
         PromotionDecision::Reject(RejectReason::TargetMismatch)
@@ -649,6 +706,7 @@ fn a_regression_inside_the_observation_window_rolls_back_with_its_reason() {
             metric: GuardedMetric::Tpot,
             regression_permille: 30,
         },
+        operator_reason: None,
         evidence_id: "ev-1".to_owned(),
     };
     assert_eq!(outcome, ObservationOutcome::RolledBack(expected.clone()));
@@ -835,251 +893,6 @@ fn an_observation_window_that_cannot_end_in_range_is_an_error() {
     );
 }
 
-// ---------------------------------------------------------------------
-// Admission of an external recommendation (autotuning tasks 3.1 and 3.3)
-// ---------------------------------------------------------------------
-
-struct Accepting(bool);
-
-impl DetachedSignatureCheck for Accepting {
-    fn verifies(&self, _signer_key_id: &str, _signed_digest: &str) -> bool {
-        self.0
-    }
-}
-
-struct Fixture {
-    target: HardwareTarget,
-    trusted: BTreeSet<String>,
-    revoked_signers: BTreeSet<String>,
-    revoked_recommendations: BTreeSet<String>,
-    current: PreparedKernelGeneration,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        Self {
-            target: target(),
-            trusted: BTreeSet::from([SIGNER.to_owned()]),
-            revoked_signers: BTreeSet::new(),
-            revoked_recommendations: BTreeSet::new(),
-            current: generation(2),
-        }
-    }
-
-    fn context<'a>(&'a self, check: &'a dyn DetachedSignatureCheck) -> AdmissionContext<'a> {
-        AdmissionContext {
-            current_target: &self.target,
-            current_generation: self.current,
-            trusted_signers: &self.trusted,
-            revoked_signers: &self.revoked_signers,
-            revoked_recommendations: &self.revoked_recommendations,
-            signature_check: check,
-        }
-    }
-
-    /// A recommendation whose payload digest is the digest of its own fields,
-    /// signed over that digest.
-    fn recommendation(&self) -> ExternalRecommendation {
-        let mut rec = ExternalRecommendation {
-            recommendation_id: "rec-1".to_owned(),
-            target: self.target.clone(),
-            generation: generation(3),
-            based_on_generation: self.current,
-            payload_digest: PAYLOAD_DIGEST.to_owned(),
-            signature: None,
-            requested_privileges: BTreeSet::new(),
-        };
-        let digest = rec.canonical_digest();
-        rec.payload_digest = digest.clone();
-        rec.signature = Some(DetachedSignature {
-            signer_key_id: SIGNER.to_owned(),
-            signed_digest: digest,
-        });
-        rec
-    }
-}
-
-fn rejection(outcome: AdmissionOutcome) -> (AdmissionRejection, PreparedKernelGeneration) {
-    match outcome {
-        AdmissionOutcome::Rejected { reason, continuing } => (reason, continuing),
-        AdmissionOutcome::Accepted { .. } => panic!("expected a rejection, got {outcome:?}"),
-    }
-}
-
-#[test]
-fn a_signed_current_compatible_recommendation_without_privileges_is_accepted() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let outcome = admit_recommendation(&f.recommendation(), &f.context(&check));
-    assert_eq!(
-        outcome,
-        AdmissionOutcome::Accepted {
-            recommendation_id: "rec-1".to_owned(),
-            generation: generation(3),
-        }
-    );
-}
-
-#[test]
-fn an_unsigned_recommendation_is_rejected_and_the_pinned_generation_continues() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let mut rec = f.recommendation();
-    rec.signature = None;
-    let (reason, continuing) = rejection(admit_recommendation(&rec, &f.context(&check)));
-    assert_eq!(reason, AdmissionRejection::Unsigned);
-    assert_eq!(continuing, generation(2));
-}
-
-#[test]
-fn a_signature_by_an_untrusted_signer_is_rejected() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let mut rec = f.recommendation();
-    rec.signature = Some(DetachedSignature {
-        signer_key_id: "stranger".to_owned(),
-        signed_digest: PAYLOAD_DIGEST.to_owned(),
-    });
-    let (reason, _) = rejection(admit_recommendation(&rec, &f.context(&check)));
-    assert_eq!(reason, AdmissionRejection::SignerUntrusted);
-}
-
-#[test]
-fn a_signature_over_another_digest_is_rejected() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let mut rec = f.recommendation();
-    rec.signature = Some(DetachedSignature {
-        signer_key_id: SIGNER.to_owned(),
-        signed_digest: "sha256:ffff".to_owned(),
-    });
-    let (reason, _) = rejection(admit_recommendation(&rec, &f.context(&check)));
-    assert_eq!(reason, AdmissionRejection::SignedDigestMismatch);
-}
-
-#[test]
-fn a_signature_that_does_not_verify_is_rejected() {
-    let f = Fixture::new();
-    let check = Accepting(false);
-    let (reason, _) = rejection(admit_recommendation(
-        &f.recommendation(),
-        &f.context(&check),
-    ));
-    assert_eq!(reason, AdmissionRejection::SignatureNotVerified);
-}
-
-#[test]
-fn a_revoked_signer_or_a_revoked_recommendation_is_rejected() {
-    let check = Accepting(true);
-
-    let mut signer_revoked = Fixture::new();
-    signer_revoked.revoked_signers.insert(SIGNER.to_owned());
-    let (reason, _) = rejection(admit_recommendation(
-        &signer_revoked.recommendation(),
-        &signer_revoked.context(&check),
-    ));
-    assert_eq!(reason, AdmissionRejection::SignerRevoked);
-
-    let mut rec_revoked = Fixture::new();
-    rec_revoked
-        .revoked_recommendations
-        .insert("rec-1".to_owned());
-    let (reason, continuing) = rejection(admit_recommendation(
-        &rec_revoked.recommendation(),
-        &rec_revoked.context(&check),
-    ));
-    assert_eq!(reason, AdmissionRejection::RecommendationRevoked);
-    assert_eq!(continuing, generation(2));
-}
-
-#[test]
-fn a_recommendation_based_on_an_older_generation_is_stale() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let mut rec = f.recommendation();
-    rec.based_on_generation = generation(1);
-    let (reason, _) = rejection(admit_recommendation(&rec, &f.context(&check)));
-    assert_eq!(
-        reason,
-        AdmissionRejection::Stale {
-            based_on: generation(1),
-            current: generation(2),
-        }
-    );
-}
-
-#[test]
-fn a_recommendation_based_on_the_current_generation_is_not_stale() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let rec = f.recommendation();
-    assert!(matches!(
-        admit_recommendation(&rec, &f.context(&check)),
-        AdmissionOutcome::Accepted { .. }
-    ));
-}
-
-#[test]
-fn a_recommendation_based_on_a_future_generation_is_rejected() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let mut rec = f.recommendation();
-    rec.based_on_generation = generation(9);
-    let (reason, _) = rejection(admit_recommendation(&rec, &f.context(&check)));
-    assert_eq!(
-        reason,
-        AdmissionRejection::BasedOnFutureGeneration {
-            based_on: generation(9),
-            current: generation(2),
-        }
-    );
-}
-
-#[test]
-fn a_recommendation_for_another_hardware_target_is_rejected() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let mut rec = f.recommendation();
-    rec.target = HardwareTarget::new("cuda", accelerator("sm_90"), 12).unwrap();
-    let (reason, _) = rejection(admit_recommendation(&rec, &f.context(&check)));
-    assert_eq!(reason, AdmissionRejection::TargetMismatch);
-}
-
-#[test]
-fn a_recommendation_that_requests_an_execution_privilege_is_rejected() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let mut rec = f.recommendation();
-    rec.requested_privileges = BTreeSet::from(["execute-kernel".to_owned()]);
-    let (reason, continuing) = rejection(admit_recommendation(&rec, &f.context(&check)));
-    assert_eq!(
-        reason,
-        AdmissionRejection::ExecutionPrivilegeRequested {
-            privilege: "execute-kernel".to_owned(),
-        }
-    );
-    assert_eq!(continuing, generation(2));
-}
-
-#[test]
-fn a_recommendation_with_a_malformed_payload_digest_is_rejected() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-    let mut rec = f.recommendation();
-    rec.payload_digest = String::new();
-    rec.signature = Some(DetachedSignature {
-        signer_key_id: SIGNER.to_owned(),
-        signed_digest: String::new(),
-    });
-    let (reason, _) = rejection(admit_recommendation(&rec, &f.context(&check)));
-    assert_eq!(
-        reason,
-        AdmissionRejection::Malformed {
-            field: "payload digest",
-        }
-    );
-}
-
 #[test]
 fn evidence_measured_against_another_generation_is_refused() {
     let mut c = controller();
@@ -1114,72 +927,42 @@ fn evidence_measured_against_another_generation_is_refused() {
     assert_eq!(c.active(), generation(3));
 }
 
-// A signature is trusted only over the digest of the fields admission acts on.
-
 #[test]
-fn a_digest_that_does_not_hash_the_fields_is_rejected_whatever_the_signature_says() {
-    let f = Fixture::new();
-    let check = Accepting(true);
-
-    // A genuine signed digest for one recommendation, reattached to another.
-    let genuine = f.recommendation();
-    let mut generation_swapped = genuine.clone();
-    generation_swapped.generation = generation(9);
-    let mut id_swapped = genuine.clone();
-    id_swapped.recommendation_id = "rec-2".to_owned();
-
-    for forged in [generation_swapped, id_swapped] {
-        let (reason, continuing) = rejection(admit_recommendation(&forged, &f.context(&check)));
-        assert_eq!(reason, AdmissionRejection::PayloadDigestMismatch);
-        assert_eq!(continuing, generation(2), "the pinned generation continues");
-    }
-}
-
-#[test]
-fn the_canonical_digest_follows_every_field_and_has_the_documented_shape() {
-    let f = Fixture::new();
-    let base = f.recommendation();
-    let digest = base.canonical_digest();
-    let hex = digest.strip_prefix("sha256:").expect("sha256 prefix");
-    assert_eq!(hex.len(), 64);
-    assert!(
-        hex.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn a_target_takes_a_provider_by_its_full_name() {
+    let named = |name| HardwareTarget::new(name, accelerator("sm_86"), 12);
+    assert_eq!(
+        named("magnetar:provider/cuda:1")
+            .expect("target")
+            .provider(),
+        "magnetar:provider/cuda:1"
     );
-    assert_eq!(digest, base.clone().canonical_digest(), "deterministic");
-
-    let mut changed = Vec::new();
-    let mut with_id = base.clone();
-    with_id.recommendation_id = "rec-2".to_owned();
-    changed.push(with_id);
-    let mut with_generation = base.clone();
-    with_generation.generation = generation(4);
-    changed.push(with_generation);
-    let mut with_base = base.clone();
-    with_base.based_on_generation = generation(7);
-    changed.push(with_base);
-    let mut with_privilege = base.clone();
-    with_privilege
-        .requested_privileges
-        .insert("exec".to_owned());
-    changed.push(with_privilege);
-    let mut with_target = base.clone();
-    with_target.target =
-        HardwareTarget::new("other-provider", accelerator("sm_90"), 550).expect("target");
-    changed.push(with_target);
-    for other in changed {
-        assert_ne!(other.canonical_digest(), digest, "{other:?}");
-    }
+    assert!(named("magnetar:provider/cu/da").is_err());
+    assert!(named("magnetar:provider/").is_err());
 }
 
 #[test]
-fn the_canonical_encoding_is_unambiguous_across_adjacent_privileges() {
-    // Two privilege sets whose sorted members concatenate to the same bytes
-    // ("abc") must not share a digest: only the length prefixes tell them apart.
-    let f = Fixture::new();
-    let mut left = f.recommendation();
-    left.requested_privileges = BTreeSet::from(["a".to_owned(), "bc".to_owned()]);
-    let mut right = f.recommendation();
-    right.requested_privileges = BTreeSet::from(["ab".to_owned(), "c".to_owned()]);
-    assert_ne!(left.canonical_digest(), right.canonical_digest());
+fn a_generation_put_in_force_elsewhere_ends_the_promotion() {
+    let mut controller = controller();
+    controller.submit(evidence(110, 80), false);
+    assert_eq!(controller.active(), generation(2));
+
+    // The one already active changes nothing.
+    controller.continue_from(generation(2));
+    assert!(controller.clone().request_rollback().is_ok());
+
+    controller.continue_from(generation(3));
+    assert_eq!(controller.active(), generation(3));
+    let observation = GuardObservation {
+        correctness_passed: false,
+        guards: clean_guards(),
+    };
+    assert_eq!(
+        controller.observe(&observation),
+        Ok(ObservationOutcome::NotObserving)
+    );
+    assert_eq!(
+        controller.request_rollback(),
+        Err(TuningPromotionError::NothingToRollBack)
+    );
+    assert_eq!(controller.decisions().len(), 1);
 }

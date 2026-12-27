@@ -1,6 +1,7 @@
 //! Delivery tests. The Provider is scripted: it prepares nothing real and
 //! says what each test tells it to, so these tests decide nothing about CUDA.
 
+use crate::tuning_campaign::{CampaignBudget, CampaignConfig, TuningCampaignError};
 use std::sync::{
     Arc, Mutex,
     mpsc::{Receiver, Sender},
@@ -33,6 +34,9 @@ use crate::reference_cpu::{
     reference_cpu_kernel_advertisements,
 };
 use crate::runtime::RuntimeConfig;
+use crate::tuning_promotion::{
+    AbEvidence, DeviceTarget, GuardSet, HardwareTarget, ObservationWindows, PromotionPolicy,
+};
 
 pub(crate) const ARCHITECTURE: &str = "sm_90";
 const PUBLISHER: &str = "kernel-publisher";
@@ -53,12 +57,18 @@ pub(crate) struct Script {
     pub(crate) requests: Mutex<Vec<KernelPreparationRequest>>,
     pub(crate) released: Mutex<Vec<PreparedKernelId>>,
     pub(crate) in_use: Mutex<bool>,
+    /// The free Device memory reported, one reading at a time; the last one
+    /// stays. Empty reports none.
+    pub(crate) free_memory: Mutex<std::collections::VecDeque<u64>>,
 }
 
 /// Reference CPU that also says it prepares `nvidia:cubin` kernels.
 pub(crate) struct ScriptedProvider {
     inner: ReferenceCpuProvider,
-    second_device: bool,
+    /// The architecture of a second Device.
+    second_device: Option<&'static str>,
+    /// The one it prepares kernels for.
+    pub(crate) architecture: &'static str,
     pub(crate) script: Arc<Script>,
 }
 
@@ -66,7 +76,8 @@ impl ScriptedProvider {
     pub(crate) fn new() -> Self {
         Self {
             inner: ReferenceCpuProvider::new(),
-            second_device: false,
+            second_device: None,
+            architecture: ARCHITECTURE,
             script: Arc::default(),
         }
     }
@@ -83,7 +94,8 @@ impl ScriptedProvider {
     pub(crate) fn sharing(&self) -> Self {
         Self {
             inner: ReferenceCpuProvider::new(),
-            second_device: false,
+            second_device: None,
+            architecture: ARCHITECTURE,
             script: self.script.clone(),
         }
     }
@@ -104,7 +116,7 @@ impl Provider for ScriptedProvider {
     }
     fn devices(&self) -> Vec<Arc<dyn Device>> {
         let mut devices = self.inner.devices();
-        if self.second_device {
+        if self.second_device.is_some() {
             devices.push(Arc::new(DeviceDescriptor::new(DeviceMetadata::new(
                 crate::device::DeviceId::new(SECOND_DEVICE),
                 "second",
@@ -151,7 +163,11 @@ impl ProviderKernelPreparationApi for ScriptedProvider {
                 .map(|device| KernelPreparationTarget {
                     device: DeviceBinding::new(device.id().clone()),
                     format: KernelArtifactFormat::new("nvidia", "cubin"),
-                    architecture: ARCHITECTURE.to_owned(),
+                    architecture: self
+                        .second_device
+                        .filter(|_| device.id().as_str() == SECOND_DEVICE)
+                        .unwrap_or(self.architecture)
+                        .to_owned(),
                     limits: CudaLaunchLimits::default(),
                 })
                 .collect(),
@@ -486,7 +502,7 @@ fn the_device_the_request_names_is_the_one_served() {
     let second = DeviceBinding::new(crate::device::DeviceId::new(SECOND_DEVICE));
     for named in [device(), second] {
         let provider = ScriptedProvider {
-            second_device: true,
+            second_device: Some(ARCHITECTURE),
             ..ScriptedProvider::new()
         };
         let (mut runtime, script) = runtime_with(provider, config());
@@ -1032,6 +1048,14 @@ fn a_refused_revoked_delivery_revokes_what_its_key_signed() {
     assert!(runtime.delivered_kernels().all(|kernel| kernel.revoked));
 }
 
+/// Why the pin asked for was refused.
+pub(crate) fn pin_refusal<T: fmt::Debug>(result: Result<T, KernelSwapError>) -> KernelPinRefusal {
+    match result {
+        Err(KernelSwapError::Refused(refusal)) => refusal,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
 /// A swap is its own rollback, and outlasts a later delivery of the bundle
 /// the configuration pins.
 #[test]
@@ -1045,22 +1069,181 @@ fn a_swap_replaces_the_pin_and_returns_the_one_before() {
         runtime.kernel_registry().is_pinned(&kernel.kernel)
     };
 
-    let before = runtime.swap_kernel_pin(operator, Some(identity));
+    let before = runtime.swap_kernel_pin(operator, Some(identity), "test");
     assert_eq!(before, Ok(None));
     assert!(pinned(&runtime, &m));
     assert!(runtime.kernel_pin_refusals().next().is_none());
     let n = first.deliver(&mut runtime).expect("delivered");
     assert!(pinned(&runtime, &m) && !pinned(&runtime, &n));
 
-    let before = runtime.swap_kernel_pin(operator, Some(n.record.identity()));
+    let before = runtime.swap_kernel_pin(operator, Some(n.record.identity()), "test");
     assert_eq!(before.as_ref(), Ok(&Some(identity.clone())));
     assert!(pinned(&runtime, &n) && !pinned(&runtime, &m));
 
-    let before = runtime.swap_kernel_pin(operator, None);
+    let before = runtime.swap_kernel_pin(operator, None, "test");
     assert_eq!(before, Ok(Some(n.record.identity().clone())));
     assert!(!pinned(&runtime, &n) && !pinned(&runtime, &m));
-    assert_eq!(runtime.swap_kernel_pin(operator, None), Ok(None));
+    assert_eq!(runtime.swap_kernel_pin(operator, None, "test"), Ok(None));
     assert!(runtime.kernel_pin_refusals().next().is_none());
+}
+
+/// The report keeps the reason of the last change, not of a swap that is
+/// refused or changes nothing.
+#[test]
+fn a_swap_keeps_its_reason_until_the_next_change() {
+    let first = delivery("swap-first");
+    let second = delivery("swap-second");
+    let (mut runtime, _) = runtime(pinning(&first));
+    let n = first.deliver(&mut runtime).expect("delivered");
+    let m = second.deliver(&mut runtime).expect("delivered");
+    let operator = &n.operator;
+    let (of_n, of_m) = (n.record.identity(), m.record.identity());
+    let changes = |runtime: &Runtime| runtime.kernel_swap_report().last_changes;
+    let change = |from: Option<&KernelBundleIdentity>, to: Option<&KernelBundleIdentity>, why| {
+        vec![KernelPinChange {
+            operator: operator.clone(),
+            from: from.cloned(),
+            to: to.cloned(),
+            cause: KernelPinCause::Swap {
+                reason: String::from(why),
+            },
+        }]
+    };
+    assert_eq!(changes(&runtime), []);
+
+    let swapped = runtime.swap_kernel_pin(operator, Some(of_m), "slower prompts");
+    assert_eq!(swapped, Ok(Some(of_n.clone())));
+    let after = change(Some(of_n), Some(of_m), "slower prompts");
+    assert_eq!(changes(&runtime), after);
+
+    for blank in ["", " \t"] {
+        for bundle in [Some(of_n), None] {
+            let refused = runtime.swap_kernel_pin(operator, bundle, blank);
+            assert_eq!(refused, Err(KernelSwapError::BlankReason));
+        }
+    }
+    let unknown = delivery("swap-third").identity;
+    pin_refusal(runtime.swap_kernel_pin(operator, Some(&unknown), "refused"));
+    let same = runtime.swap_kernel_pin(operator, Some(of_m), "again");
+    assert_eq!(same, Ok(Some(of_m.clone())));
+    assert_eq!(changes(&runtime), after);
+
+    runtime
+        .swap_kernel_pin(operator, None, "built-in only")
+        .expect("unpins");
+    assert_eq!(changes(&runtime), change(Some(of_m), None, "built-in only"));
+}
+
+/// Another Provider for the same architecture.
+struct SecondProvider(ScriptedProvider);
+
+const SECOND_PROVIDER: &str = "magnetar:provider/second";
+
+impl Provider for SecondProvider {
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata::new(SECOND_PROVIDER, "1", "test", "second")
+    }
+    fn register(&self, _: &mut ProviderRegistry) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
+        Some(&self.0)
+    }
+}
+
+/// Delivers a kernel to the Reference CPU for [`ARCHITECTURE`], and asserts
+/// that a gain measured on another target does not promote it, for `reason`.
+fn assert_not_promoted_from(
+    runtime: &mut Runtime,
+    provider: &str,
+    architecture: &str,
+    reason: KernelPromotionError,
+) {
+    let kernel = delivery("elsewhere").deliver(runtime).expect("delivered");
+    let operator = &kernel.operator;
+    let device = DeviceTarget::Accelerator {
+        architecture: architecture.into(),
+    };
+    let target = HardwareTarget::new(provider, device, 1).expect("target");
+    let windows = ObservationWindows::new(10, 20).expect("windows");
+    runtime
+        .start_kernel_promotions(
+            operator,
+            target.clone(),
+            PromotionPolicy::default(),
+            windows,
+        )
+        .expect("starts");
+    let generation = |runtime: &mut Runtime, bundle| {
+        runtime
+            .kernel_generation(operator, bundle)
+            .expect("known generation")
+    };
+    let evidence = AbEvidence {
+        evidence_id: "gain".into(),
+        target,
+        workload_id: "decode".into(),
+        candidate: generation(runtime, Some(kernel.record.identity())),
+        incumbent: generation(runtime, None),
+        interleaved: true,
+        candidate_runs: 5,
+        incumbent_runs: 5,
+        gain_permille: 110,
+        gain_lower_bound_permille: 80,
+        quality_canary_passed: true,
+        guards: GuardSet::default(),
+        candidate_peak_memory_bytes: 1,
+        candidate_p95_latency_us: 1,
+        free_device_memory_bytes: 1 << 30,
+        loaded_memory_bytes: 0,
+    };
+
+    assert_eq!(
+        runtime.submit_kernel_evidence(operator, evidence, false),
+        Err(reason.clone())
+    );
+    assert!(!runtime.kernel_registry().is_pinned(&kernel.kernel));
+    let report = runtime.kernel_promotion_report(operator).expect("started");
+    assert!(report.bundle.is_none() && report.decisions.is_empty());
+    let budget = CampaignBudget::new(1, 1, 1, 1).expect("budget");
+    let config = CampaignConfig::new(1, 0, 1, false).expect("config");
+    let bundle = kernel.record.identity().clone();
+    assert_eq!(
+        runtime.start_tuning_campaign(operator, vec![bundle.clone()], budget, config),
+        Err(TuningCampaignError::ElsewhereCandidate {
+            bundle: Box::new(bundle),
+            reason: Box::new(reason),
+        })
+    );
+    assert_eq!(runtime.tuning_campaign_report(operator), None);
+}
+
+#[test]
+fn a_bundle_of_another_provider_is_not_promoted_on_the_target() {
+    let mut runtime = Runtime::builder()
+        .register_provider(Arc::new(ScriptedProvider::new()))
+        .register_provider(Arc::new(SecondProvider(ScriptedProvider::new())))
+        .config(config())
+        .build()
+        .expect("runtime builds");
+    let reason = KernelPromotionError::OtherProvider {
+        provider: REFERENCE_CPU_PROVIDER_NAME.into(),
+    };
+    assert_not_promoted_from(&mut runtime, SECOND_PROVIDER, ARCHITECTURE, reason);
+}
+
+/// One Provider, two Devices of different architectures.
+#[test]
+fn a_bundle_for_another_architecture_is_not_promoted_on_the_target() {
+    let provider = ScriptedProvider {
+        second_device: Some("sm_80"),
+        ..ScriptedProvider::new()
+    };
+    let (mut runtime, _) = runtime_with(provider, config());
+    let reason = KernelPromotionError::OtherArchitecture {
+        architecture: ARCHITECTURE.into(),
+    };
+    assert_not_promoted_from(&mut runtime, REFERENCE_CPU_PROVIDER_NAME, "sm_80", reason);
 }
 
 #[test]
@@ -1095,9 +1278,7 @@ fn a_refused_swap_changes_nothing() {
             KernelPinRefusalReason::OtherOperator,
         ),
     ] {
-        let refusal = runtime
-            .swap_kernel_pin(operator, Some(&bundle))
-            .expect_err("refused");
+        let refusal = pin_refusal(runtime.swap_kernel_pin(operator, Some(&bundle), "test"));
         assert_eq!(refusal.reason, reason);
         assert_eq!((&refusal.operator, &refusal.bundle), (operator, &bundle));
     }
@@ -1108,9 +1289,8 @@ fn a_refused_swap_changes_nothing() {
         .kernel_registry_mut()
         .invalidate_provider(&provider, "test");
     let invalidated = runtime.kernel_registry().revision();
-    let refusal = runtime
-        .swap_kernel_pin(&n.operator, Some(n.record.identity()))
-        .expect_err("refused");
+    let refusal =
+        pin_refusal(runtime.swap_kernel_pin(&n.operator, Some(n.record.identity()), "test"));
     assert!(matches!(
         refusal.reason,
         KernelPinRefusalReason::NotPrepared(KernelDeliveryError {
@@ -1157,5 +1337,103 @@ fn a_delivered_archive_is_never_written_to_disk() {
                 "{name} must not touch the disk: found `{api}`"
             );
         }
+    }
+}
+
+#[test]
+fn a_served_manifest_with_another_digest_than_the_declared_one_is_refused() {
+    // The source serves another bundle whole, and that bundle is signed,
+    // evidenced and trusted: only the declared digest is wrong, so the refusal
+    // is the digest check's and nothing else.
+    let served = delivery("served");
+    let mut declared = delivery("declared");
+    declared.source.bytes = served.source.bytes.clone();
+    declared.descriptor.declared_size = served.source.bytes.len() as u64;
+    declared.signature = served.signature.clone();
+    declared.evidence = served.evidence.clone();
+    declared.identity = served.identity.clone();
+    let error = refused_before_the_provider(config(), &declared, KernelDeliveryStep::Ingestion);
+    assert_eq!(
+        error.cause,
+        KernelDeliveryCause::Refused("the manifest is not the one the source described".into()),
+        "{error}"
+    );
+}
+
+/// Permission is per format: a publisher's `nvidia:cubin` permission does not
+/// let the same publisher run another format.
+#[test]
+fn a_permission_for_one_format_does_not_cover_another() {
+    let delivery = delivery_with("shared-object", |manifest| {
+        manifest.artifacts[0].blob.format = KernelArtifactFormat::new("cpu", "shared-object");
+    });
+    refused_before_the_provider(config(), &delivery, KernelDeliveryStep::Permission);
+}
+
+#[test]
+fn a_trusted_bundle_without_permission_names_the_missing_permission() {
+    let mut config = config();
+    config.kernel_execution = Default::default();
+    let error = refused_before_the_provider(
+        config,
+        &delivery("named-permission"),
+        KernelDeliveryStep::Permission,
+    );
+    let text = error.to_string();
+    assert!(text.contains("no execution permission"), "{text}");
+    for name in [REFERENCE_CPU_PROVIDER_NAME, "nvidia:cubin", PUBLISHER] {
+        assert!(text.contains(name), "{text}");
+    }
+}
+
+/// A revoked key, manifest digest or blob stays revoked when the same bundle
+/// is delivered again, even though the store it is delivered with no longer
+/// lists the revocation. The kernel is not selected again.
+#[test]
+fn a_revocation_survives_re_import_through_delivery() {
+    type Revoke = fn(&Delivery) -> KernelTrustStore;
+    let cases: [(&str, Revoke); 3] = [
+        ("key", |delivery| {
+            let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+            delivery.trust.clone().revoke_key(key_id)
+        }),
+        ("manifest", |delivery| {
+            delivery
+                .trust
+                .clone()
+                .revoke_manifest_digest(&delivery.descriptor.manifest_digest)
+        }),
+        ("blob", |delivery| {
+            delivery
+                .trust
+                .clone()
+                .revoke_manifest_digest(&delivery.blob())
+        }),
+    ];
+    for (case, revoke) in cases {
+        let delivery = delivery(case);
+        let (mut runtime, script) = runtime(config());
+        let kernel = delivery.deliver(&mut runtime).expect("delivered").kernel;
+        let revocations = runtime.revoke_delivered_kernels(&revoke(&delivery));
+        assert_eq!(revocations.len(), 1, "{case}");
+
+        let error = delivery.deliver(&mut runtime).expect_err(case);
+        assert_eq!(
+            script.requests.lock().unwrap().len(),
+            1,
+            "{case}: the Provider prepared the revoked bundle again"
+        );
+        assert_eq!(error.step, KernelDeliveryStep::Trust, "{case}: {error}");
+        assert!(
+            runtime.kernel_registry().is_kernel_revoked(&kernel),
+            "{case}"
+        );
+        assert!(
+            runtime
+                .kernel_registry()
+                .selectable_entries()
+                .all(|entry| entry.advertisement.id != kernel),
+            "{case}: a revoked kernel is selectable again"
+        );
     }
 }

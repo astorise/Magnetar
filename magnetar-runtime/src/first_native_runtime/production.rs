@@ -2091,7 +2091,7 @@ impl ProductionLoadedModel {
         // disables nothing, so the fused path is what it was before. A disable
         // that names no known optimization or declares no reason stops the
         // load, as a bad tuning value does.
-        crate::execution_pins::validate_disabled_optimizations(
+        crate::tuning_policy::validate_disabled_optimizations(
             &runtime.runtime_config().tuning.disabled_optimizations,
         )
         .map_err(|error| InferenceApiError::ModelLoadingFailed {
@@ -2175,9 +2175,10 @@ impl ProductionLoadedModel {
         &mut self,
         operator: &crate::OperatorId,
         bundle: Option<&crate::kernel_artifact_source::KernelBundleIdentity>,
-    ) -> Result<Option<crate::kernel_artifact_source::KernelBundleIdentity>, crate::KernelPinRefusal>
+        reason: &str,
+    ) -> Result<Option<crate::kernel_artifact_source::KernelBundleIdentity>, crate::KernelSwapError>
     {
-        let previous = self.runtime.swap_kernel_pin(operator, bundle);
+        let previous = self.runtime.swap_kernel_pin(operator, bundle, reason);
         self.release_unused_kernels();
         previous
     }
