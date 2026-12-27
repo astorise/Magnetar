@@ -450,7 +450,7 @@ impl Runtime {
 
     /// Refuses a bundle whose kernel runs on another Provider or architecture
     /// than `target`: what was measured there says nothing of it.
-    pub(super) fn check_delivered_on(
+    pub(crate) fn check_delivered_on(
         &self,
         operator: &OperatorId,
         bundle: &KernelBundleIdentity,

@@ -97,7 +97,11 @@ impl Runtime {
     }
 
     /// Why no kernel of a delivered bundle can be pinned for the operator.
-    fn candidate_gone(&self, operator: &OperatorId, bundle: &KernelBundleIdentity) -> Option<Gone> {
+    pub(super) fn candidate_gone(
+        &self,
+        operator: &OperatorId,
+        bundle: &KernelBundleIdentity,
+    ) -> Option<Gone> {
         let mut revoked = false;
         for kernel in self
             .delivered_kernels()
@@ -232,7 +236,7 @@ impl Runtime {
     }
 }
 
-enum Gone {
+pub(super) enum Gone {
     Revoked,
     Released,
 }

@@ -30,9 +30,9 @@
 //! counts and memory bytes are integers, and the result's memory and p95
 //! figures are integers.
 //!
-//! Not wired here: no workload produces these runs, and no Provider reports
-//! them. A caller that measures them hands the evidence to
-//! `Runtime::submit_kernel_evidence`.
+//! Nothing here runs a workload. `ProductionLoadedModel::begin_kernel_trial`
+//! produces these runs on a loaded model; a caller that measures them itself
+//! can too. The evidence goes to `Runtime::submit_kernel_evidence`.
 
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::tuning_promotion::{

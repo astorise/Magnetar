@@ -536,6 +536,14 @@ impl ProviderKernelPreparationApi for CapturingScripted {
 }
 
 impl Provider for CapturingScripted {
+    fn free_memory_bytes(&self, _device: &crate::device::DeviceId) -> Option<u64> {
+        let mut readings = self.scripted.script.free_memory.lock().unwrap();
+        if readings.len() > 1 {
+            readings.pop_front()
+        } else {
+            readings.front().copied()
+        }
+    }
     fn metadata(&self) -> ProviderMetadata {
         self.scripted.metadata()
     }

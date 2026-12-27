@@ -81,7 +81,7 @@ pub(super) fn start_under_policy(reason: &str) -> Campaign {
     start_on(model)
 }
 
-fn start_on(mut model: Model) -> Campaign {
+pub(super) fn start_on(mut model: Model) -> Campaign {
     let first = model.bundle("n");
     let second = model.bundle("n+1");
     let n = model.deliver(&first);

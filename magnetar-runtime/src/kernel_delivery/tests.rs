@@ -57,6 +57,9 @@ pub(crate) struct Script {
     pub(crate) requests: Mutex<Vec<KernelPreparationRequest>>,
     pub(crate) released: Mutex<Vec<PreparedKernelId>>,
     pub(crate) in_use: Mutex<bool>,
+    /// The free Device memory reported, one reading at a time; the last one
+    /// stays. Empty reports none.
+    pub(crate) free_memory: Mutex<std::collections::VecDeque<u64>>,
 }
 
 /// Reference CPU that also says it prepares `nvidia:cubin` kernels.
