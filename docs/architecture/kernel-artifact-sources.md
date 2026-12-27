@@ -414,6 +414,24 @@ with an unknown name or a blank reason. `kernel_promotion_report` says whether
 the operator is held and why, and keeps each hold: its tick, the generation then
 in force, its reason, and the tick and reason of the resume.
 
+### Disabled optimization names
+
+`TuningPolicy::disabled_optimizations` takes only the names `fusion` and
+`adaptive_retuning`, each with a non-blank reason. The names
+`optimized_attention`, `measured_selection` and `context_specialization` are
+retired. `RuntimeBuilder::build` refuses a configuration that names one of them,
+or any other unknown name, or a blank reason, with
+`RuntimeConfigError::DisabledOptimization`. The check runs in every build.
+`Runtime::initialize` panics on the same configuration.
+
+Migration: before this change, the refusal of a retired name happened only in
+builds with the `wasmtime-component-engine` feature, at model load. Elsewhere a
+retired name loaded silently and disabled nothing. Remove the retired entries
+from the tuning configuration. Such a configuration now stops at Runtime build
+in every build, so an operator who relied on the silent load must drop the
+entry first. A disable that was meant to hold a path must use `fusion` or
+`adaptive_retuning`, which are the only names that act.
+
 ### Tuning campaign
 
 A tuning campaign is a gate the caller runs in front of one operator's

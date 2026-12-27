@@ -17,6 +17,14 @@
 
 ### Changed
 
+- Targeted tuning disables are validated when the Runtime is built, in every
+  build. `RuntimeBuilder::build` returns `RuntimeConfigError` for an unknown
+  name or a blank reason. The retired names `optimized_attention`,
+  `measured_selection` and `context_specialization` are now refused in every
+  build; before, only the `wasmtime-component-engine` build refused them, and
+  the others loaded them silently. Migration: remove those entries from the
+  tuning configuration. `Runtime::initialize` panics on such a configuration.
+
 - `magnetar-runtime` is split into layer crates: `magnetar-core`,
   `magnetar-graph`, `magnetar-model`, `magnetar-kernel`,
   `magnetar-provider-api` and `magnetar-engine`.
