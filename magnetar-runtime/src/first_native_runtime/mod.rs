@@ -103,7 +103,11 @@ mod kernel_trial_tests;
     feature = "wasmtime-component-engine"
 ))]
 mod kernel_tuner_tests;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine"
+))]
 mod kernel_tuning_tests;
 #[cfg(test)]
 mod kv_store_allocation_tests;
