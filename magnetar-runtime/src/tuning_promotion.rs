@@ -892,6 +892,16 @@ impl TargetPromotionController {
         )
     }
 
+    /// Settles the rollback just performed when the generation it restored
+    /// could not be put in force: `serving` is what really serves, and the
+    /// record of the rollback names it in `to`.
+    pub(crate) fn settle_last_rollback(&mut self, serving: PreparedKernelGeneration) {
+        if let Some(last) = self.rollbacks.last_mut() {
+            last.to = serving;
+        }
+        self.continue_from(serving);
+    }
+
     fn roll_back(
         &mut self,
         reason: RollbackReason,
