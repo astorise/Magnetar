@@ -369,9 +369,12 @@ at least the policy's minimum. `comparison` then gives the `AbComparison` for
 
 A trial changes nothing that serves. An arm's pins are in force for one step
 only and are no swap: no report, campaign or rollback slot changes, and no
-kernel is released during a step. The trial holds both arms' pin sets, so their
-recordings stay between steps; once it is over or dropped, the next drain
-forgets them.
+kernel is released during a step. The pins of a trial arm are not pin changes
+either: they do not appear in `kernel_swap_report().last_changes`, and they do
+not count in its `swaps`. Only `swap_kernel_pin` records a change (the arms set
+the registry's pins directly, with `enter_trial_arm` and `leave_trial_arm`).
+The trial holds both arms' pin sets, so their recordings stay between steps;
+once it is over or dropped, the next drain forgets them.
 
 A run records the mean TTFT and TPOT of its requests, the p95 of their
 end-to-end latencies and the primary latency the workload names. A step changes
