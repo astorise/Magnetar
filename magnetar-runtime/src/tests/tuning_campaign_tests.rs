@@ -71,6 +71,7 @@ fn auto(candidate: u64, incumbent: u64) -> AbEvidence {
         candidate_peak_memory_bytes: 1 << 30,
         candidate_p95_latency_us: 100,
         free_device_memory_bytes: 10 << 30,
+        loaded_memory_bytes: 0,
     }
 }
 
@@ -212,6 +213,25 @@ fn a_promotion_that_says_no_ends_the_campaign() {
         campaign.decided(0, &answer(decision, false), prepared(1));
         assert_eq!(campaign.phase(), phase);
     }
+}
+
+#[test]
+fn an_automatic_promotion_that_was_not_applied_does_not_wait_for_an_operator() {
+    let mut campaign = campaign(&[2, 3], budget(), config(1, 0, 1));
+    submit(&mut campaign, 0, auto(2, 1)).expect("round");
+    campaign.decided(
+        0,
+        &answer(PromotionDecision::AutoPromote, false),
+        prepared(1),
+    );
+    assert_eq!(
+        campaign.phase(),
+        CampaignPhase::Stopped(StopReason::ControllerRefused {
+            reason: RejectReason::MalformedEvidence {
+                reason: "an automatic promotion was not applied",
+            },
+        })
+    );
 }
 
 #[test]

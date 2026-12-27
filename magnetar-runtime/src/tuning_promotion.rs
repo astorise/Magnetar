@@ -427,9 +427,14 @@ pub struct AbEvidence {
     pub candidate_peak_memory_bytes: u64,
     /// p95 latency of the candidate, in microseconds.
     pub candidate_p95_latency_us: u64,
-    /// Free device memory at load, in bytes. The candidate must fit in 90
-    /// percent of it.
+    /// Free device memory at load, in bytes. What the candidate adds over
+    /// the loaded memory must fit in 90 percent of it.
     pub free_device_memory_bytes: u64,
+    /// Device memory in use when the trial began, in bytes. It is already
+    /// counted in `candidate_peak_memory_bytes`, so the free-memory rule
+    /// subtracts it. A caller that supplies its own free figure and no
+    /// loaded figure passes 0, which compares the full peak.
+    pub loaded_memory_bytes: u64,
 }
 
 impl AbEvidence {
@@ -483,7 +488,8 @@ pub enum RejectReason {
     QualityCanaryFailed,
     /// The candidate's peak memory is above the declared budget.
     PeakMemoryOverBudget { bytes: u64, budget_bytes: u64 },
-    /// The candidate does not fit in 90 percent of the free device memory.
+    /// The memory the candidate adds over the loaded memory (`bytes`) does not
+    /// fit in 90 percent of the free device memory at load (`free_bytes`).
     FreeMemoryBudgetExceeded { bytes: u64, free_bytes: u64 },
     /// The candidate's p95 latency is above the declared budget.
     TailLatencyOverBudget { p95_us: u64, budget_us: u64 },
@@ -593,12 +599,12 @@ fn decide(
             budget_bytes,
         });
     }
-    if !fits_free_memory_budget(
-        evidence.candidate_peak_memory_bytes,
-        evidence.free_device_memory_bytes,
-    ) {
+    let added_bytes = evidence
+        .candidate_peak_memory_bytes
+        .saturating_sub(evidence.loaded_memory_bytes);
+    if !fits_free_memory_budget(added_bytes, evidence.free_device_memory_bytes) {
         return PromotionDecision::Reject(RejectReason::FreeMemoryBudgetExceeded {
-            bytes: evidence.candidate_peak_memory_bytes,
+            bytes: added_bytes,
             free_bytes: evidence.free_device_memory_bytes,
         });
     }
@@ -890,6 +896,16 @@ impl TargetPromotionController {
             RollbackReason::OperatorRequest,
             Some(operator_reason.to_owned()),
         )
+    }
+
+    /// Settles the rollback just performed when the generation it restored
+    /// could not be put in force: `serving` is what really serves, and the
+    /// record of the rollback names it in `to`.
+    pub(crate) fn settle_last_rollback(&mut self, serving: PreparedKernelGeneration) {
+        if let Some(last) = self.rollbacks.last_mut() {
+            last.to = serving;
+        }
+        self.continue_from(serving);
     }
 
     fn roll_back(

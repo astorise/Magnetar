@@ -39,6 +39,18 @@ fn policy_disable_keeps_the_reference_path_with_its_reason() {
 
 #[test]
 fn disabling_another_optimization_leaves_fusion_unchanged() {
+    // `optimized_attention` is a retired name: the load refuses it, and a
+    // policy that carries it anyway must still leave fusion alone.
+    let cache = ComponentGraphCache::default();
+    let binding = ProviderBinding::new("test-provider");
+    let tuning = policy_disabling("optimized_attention", "suspect kernel");
+    cache.set_fusion_provider_under_policy(&tuning, Some(binding.clone()));
+    assert_eq!(*cache.fusion.lock().unwrap(), Some(binding));
+    assert_eq!(cache.fusion_disabled_reason(), None);
+}
+
+#[test]
+fn disabling_adaptive_retuning_leaves_fusion_unchanged() {
     let cache = ComponentGraphCache::default();
     let binding = ProviderBinding::new("test-provider");
     let tuning = policy_disabling("adaptive_retuning", "suspect kernel");

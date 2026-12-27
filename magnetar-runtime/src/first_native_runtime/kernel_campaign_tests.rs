@@ -159,6 +159,7 @@ fn a_signed_result_of_eleven_percent_is_promoted_with_what_it_measured() {
             candidate_peak_memory_bytes: 1000 << 20,
             candidate_p95_latency_us: 900,
             free_device_memory_bytes: FREE_MEMORY,
+            loaded_memory_bytes: 0,
         }
     );
     assert_eq!(campaign.report().decisions, [record]);
@@ -243,29 +244,48 @@ fn a_rolled_back_result_is_barred() {
         ObservationOutcome::RolledBack(_)
     ));
 
-    let record = submit_signed(&mut campaign, &document).expect("admitted");
-    assert_eq!(
-        record.decision,
-        PromotionDecision::Reject(RejectReason::RePromotionBarred)
-    );
+    // The same bytes are refused as a replay before the promotion's own bar.
+    let refusal = submit_signed(&mut campaign, &document).expect_err("replayed");
+    assert_eq!(refusal, KernelCampaignRefusal::Replayed);
     campaign.assert_serves(Some(&n));
 }
 
 #[test]
-fn an_explicit_swap_back_does_not_bar_a_result() {
+fn a_swapped_back_result_is_refused_as_a_replay() {
     let mut campaign = start();
     let (n, next) = (campaign.n.clone(), campaign.next.clone());
     let document = result(&campaign).to_string();
-    for _ in 0..2 {
-        assert!(
-            submit_signed(&mut campaign, &document)
-                .expect("admitted")
-                .promoted
-        );
-        campaign.assert_serves(Some(&next));
-        campaign.model.pin(&n);
-        campaign.assert_serves(Some(&n));
-    }
+    assert!(
+        submit_signed(&mut campaign, &document)
+            .expect("admitted")
+            .promoted
+    );
+    campaign.assert_serves(Some(&next));
+    campaign.model.pin(&n);
+    campaign.assert_serves(Some(&n));
+
+    let refusal = submit_signed(&mut campaign, &document).expect_err("replayed");
+    assert_eq!(refusal, KernelCampaignRefusal::Replayed);
+    campaign.assert_serves(Some(&n));
+}
+
+#[test]
+fn a_refused_result_does_not_enter_the_replay_set() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    let document = result(&campaign).to_string();
+    // Based on `n`, so refused as stale while `next` is in force.
+    campaign.model.pin(&next);
+    let refusal = submit_signed(&mut campaign, &document).expect_err("stale");
+    assert!(matches!(refusal, KernelCampaignRefusal::Stale { .. }));
+
+    campaign.model.pin(&n);
+    assert!(
+        submit_signed(&mut campaign, &document)
+            .expect("admitted once the bundle in force matches")
+            .promoted
+    );
+    campaign.assert_serves(Some(&next));
 }
 
 #[test]

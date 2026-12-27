@@ -82,6 +82,9 @@ pub enum KernelCampaignRefusal {
         candidate: KernelBlobDigest,
     },
     Promotion(KernelPromotionError),
+    /// This document already promoted a candidate in this Runtime. A swap
+    /// back to its `based_on` does not make it apply again.
+    Replayed,
 }
 
 impl fmt::Display for KernelCampaignRefusal {
@@ -112,6 +115,7 @@ impl fmt::Display for KernelCampaignRefusal {
             }
             Self::CandidateRevoked { candidate } => write!(f, "{candidate} is revoked"),
             Self::Promotion(error) => write!(f, "{error}"),
+            Self::Replayed => f.write_str("it already promoted a candidate in this Runtime"),
         }
     }
 }
@@ -303,7 +307,8 @@ impl Runtime {
     /// `trust`: not its manifest, a blob or the key that signed the bundle.
     /// Delivery required trust, permission and qualification evidence, so this
     /// is the qualification check. `free_device_memory_bytes` is the caller's,
-    /// a fact of this machine.
+    /// a fact of this machine. The document has no loaded-memory figure, so
+    /// the free-memory rule compares the full candidate peak (loaded memory 0).
     ///
     /// A refusal changes neither the pin nor the promotions.
     pub fn submit_campaign_result(
@@ -323,12 +328,18 @@ impl Runtime {
             pinned_manifest_digests: BTreeSet::new(),
             ..trust.clone()
         };
-        let decision = signers.evaluate(
-            &KernelBlobDigest::of_bytes(document.as_bytes()),
-            Some(signature),
-        );
+        let document_digest = KernelBlobDigest::of_bytes(document.as_bytes());
+        let decision = signers.evaluate(&document_digest, Some(signature));
         if !decision.is_trusted() {
             return Err(Refusal::Untrusted(decision));
+        }
+        // After the signature: only a signed result can be replayed.
+        if self
+            .kernel_delivery
+            .promoted_results
+            .contains(&document_digest)
+        {
+            return Err(Refusal::Replayed);
         }
         if let Some(privilege) = result.requested_privileges.first() {
             return Err(Refusal::Privilege {
@@ -392,9 +403,13 @@ impl Runtime {
             evidence_id: result.id,
             target: result.target,
             workload_id: result.workload,
+            // The bundle was found delivered above, so it has a number; a
+            // refusal here is the same one as for an undelivered candidate.
             candidate: self
                 .kernel_generation(operator, Some(&bundle))
-                .expect("a delivered bundle has a number"),
+                .ok_or_else(|| Refusal::NotDelivered {
+                    candidate: result.candidate.clone(),
+                })?,
             incumbent: self.generation_in_force(operator),
             interleaved: result.interleaved,
             candidate_runs: result.candidate_runs,
@@ -406,8 +421,19 @@ impl Runtime {
             candidate_peak_memory_bytes: result.candidate_peak_memory_bytes,
             candidate_p95_latency_us: result.candidate_p95_latency_us,
             free_device_memory_bytes,
+            // The signed document carries no loaded figure, so the peak is
+            // compared in full, as before the A3 reading. A caller-supplied
+            // free figure has no trial behind it.
+            loaded_memory_bytes: 0,
         };
-        self.submit_kernel_evidence(operator, evidence, operator_approves_manual)
-            .map_err(Refusal::Promotion)
+        let record = self
+            .submit_kernel_evidence(operator, evidence, operator_approves_manual)
+            .map_err(Refusal::Promotion)?;
+        if record.promoted {
+            self.kernel_delivery
+                .promoted_results
+                .insert(document_digest);
+        }
+        Ok(record)
     }
 }

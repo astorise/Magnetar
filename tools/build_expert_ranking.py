@@ -73,7 +73,12 @@ openspec/changes/build-expert-rankings-from-routing-traces):
     "representativeness": {              // @2 only, optional
       "distribution": "<nonempty string>",
       "basis": "<nonempty string>",
-      "limitations": "<nonempty string>"}
+      "limitations": "<nonempty string>"},
+    "tokenizer": {                       // @2 only, optional
+      "name": "<nonempty string>", "repository": "<nonempty string>",
+      "revision": "<40 lowercase hex>", "file": "<nonempty string>",
+      "file_sha256": "<64 lowercase hex>", "vocab_sha256": "<64 lowercase hex>",
+      "merges_sha256": "<64 lowercase hex>"}
   }
 
 @1 is the initial format and keeps loading unchanged. @2 adds the optional
@@ -87,6 +92,11 @@ the distribution its manifest declares, and no ranking may be described as
 general unless a measurement on prompts held out from its manifest shows it
 (task 4). A `representativeness` field in an @1 manifest is refused as an
 unknown field, so the version always says exactly what was declared.
+@2 also takes an optional `tokenizer` object naming the tokenizer that produced
+the questions' `length_tokens`: its name, the Hugging Face repository and the
+commit `revision` the GGUF `file` was read from, that file's SHA-256 and the
+SHA-256 of its vocabulary and merges. Every field is required when the object
+is present, and an @1 manifest refuses it as an unknown field.
 
 The shape lives in `checkpoint` because the STRP header needs it and a
 looked-up (layer, expert) outside it is refused; it is only `layers` and
@@ -126,6 +136,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import struct
@@ -170,6 +181,26 @@ def _require_nonempty_string(value, what):
         raise BuildError(f"{what} must be a nonempty string")
 
 
+TOKENIZER_FIELDS = ["name", "repository", "revision", "file", "file_sha256",
+                    "vocab_sha256", "merges_sha256"]
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _validate_tokenizer(tokenizer):
+    """The @2 `tokenizer` object: the tokenizer that produced length_tokens.
+    The revision is the Hugging Face repository commit the GGUF shard was read
+    from (40 lowercase hex); the digests are lowercase SHA-256 hex."""
+    _require_object(tokenizer, "tokenizer", TOKENIZER_FIELDS)
+    for field in ("name", "repository", "file"):
+        _require_nonempty_string(tokenizer[field], f"tokenizer.{field}")
+    for field, pattern in (("revision", _HEX40), ("file_sha256", _HEX64),
+                           ("vocab_sha256", _HEX64), ("merges_sha256", _HEX64)):
+        value = tokenizer[field]
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            raise BuildError(f"tokenizer.{field} must be lowercase hex of the right length")
+
+
 def load_manifest(path):
     """Reads and validates the prompts manifest; returns (manifest, raw bytes)."""
     with open(path, "rb") as f:
@@ -181,7 +212,7 @@ def load_manifest(path):
     if not isinstance(doc, dict):
         raise BuildError("the manifest must be an object")
     required = ["schema", "checkpoint", "template", "questions"]
-    unknown = sorted(set(doc) - set(required) - {"representativeness"})
+    unknown = sorted(set(doc) - set(required) - {"representativeness", "tokenizer"})
     if unknown:
         raise BuildError(f"the manifest has unknown field(s): {', '.join(unknown)}")
     missing = sorted(set(required) - set(doc))
@@ -199,6 +230,11 @@ def load_manifest(path):
         for field in ("distribution", "basis", "limitations"):
             _require_nonempty_string(doc["representativeness"][field],
                                      f"representativeness.{field}")
+    if "tokenizer" in doc:
+        if doc["schema"] != MANIFEST_SCHEMA_V2:
+            raise BuildError(f"the manifest has unknown field(s): tokenizer "
+                             f"(it is defined only by {MANIFEST_SCHEMA_V2!r})")
+        _validate_tokenizer(doc["tokenizer"])
     checkpoint = doc["checkpoint"]
     _require_object(checkpoint, "checkpoint",
                     ["component_digest", "model_revision", "layers", "experts_per_layer"])

@@ -128,6 +128,7 @@ impl Campaign {
             candidate,
             incumbent,
             free_device_memory_bytes: 8 << 30,
+            loaded_memory_bytes: 0,
         };
         let bootstrap = Bootstrap {
             resamples: DEFAULT_RESAMPLES,
@@ -487,10 +488,13 @@ fn a_revoked_previous_kernel_leaves_the_built_in_ones_to_serve() {
         panic!("not rolled back");
     };
     campaign.assert_serves(None);
-    // The change says what serves, not what the record meant to restore.
+    // The change says what serves, and so does the record of the rollback:
+    // `n` could not be pinned, so `to` is the built-in generation.
     let change = campaign.last_change();
     assert_eq!((change.from, change.to), (Some(identity(&next)), None));
-    assert_eq!(change.cause, KernelPinCause::Rollback(record));
+    assert_eq!(change.cause, KernelPinCause::Rollback(record.clone()));
+    assert_eq!(record.to.value(), 0);
+    assert_eq!(campaign.report().rollbacks, [record]);
     assert_eq!(campaign.report().generation.value(), 0);
     assert_eq!(campaign.model.state(&next), KernelSwapState::Released);
 }

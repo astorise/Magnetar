@@ -2351,6 +2351,22 @@ fn parse_evidence(
     })
 }
 
+/// A run count of `workload_metadata`. A value over 32 bits is refused, not
+/// truncated; a field that is not a JSON number is left unset, as before.
+fn workload_count(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<u32>, KernelManifestError> {
+    let Some(count) = object.get(key).and_then(serde_json::Value::as_u64) else {
+        return Ok(None);
+    };
+    u32::try_from(count)
+        .map(Some)
+        .map_err(|_| KernelManifestError::SemanticBindingInvalid {
+            reason: format!("evidence.workload_metadata.{key} is not a 32-bit count"),
+        })
+}
+
 fn parse_benchmark_workload_metadata(
     value: &serde_json::Value,
 ) -> Result<KernelBenchmarkWorkloadMetadata, KernelManifestError> {
@@ -2369,14 +2385,8 @@ fn parse_benchmark_workload_metadata(
         sequence_length: object
             .get("sequence_length")
             .and_then(serde_json::Value::as_u64),
-        warmup_count: object
-            .get("warmup_count")
-            .and_then(serde_json::Value::as_u64)
-            .map(|value| value as u32),
-        measurement_count: object
-            .get("measurement_count")
-            .and_then(serde_json::Value::as_u64)
-            .map(|value| value as u32),
+        warmup_count: workload_count(object, "warmup_count")?,
+        measurement_count: workload_count(object, "measurement_count")?,
         synchronization_policy: field("synchronization_policy")?,
         driver_runtime_version: field("driver_runtime_version")?,
         benchmark_version: field("benchmark_version")?,

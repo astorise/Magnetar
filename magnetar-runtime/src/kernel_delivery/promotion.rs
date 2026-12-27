@@ -58,6 +58,17 @@ impl OperatorPromotion {
         Some(&last.reason)
     }
 
+    /// The length of the rollback window of a promotion, in ticks.
+    pub(super) fn rollback_window(&self) -> u64 {
+        self.windows.rollback_window_ticks()
+    }
+
+    /// Whether a promotion's replaced kernel is still kept for a rollback. A
+    /// new promotion now would take its place and the kernel would lose it.
+    pub(super) fn rollback_pending(&self) -> bool {
+        self.release.is_some()
+    }
+
     pub(super) fn refuse_if_held(&self) -> Result<(), KernelPromotionError> {
         match self.held() {
             Some(reason) => Err(KernelPromotionError::Held {
@@ -488,12 +499,12 @@ impl Runtime {
     ) -> Result<ObservationOutcome, KernelPromotionError> {
         self.with_promotion(operator, |runtime, promotion| {
             promotion.refuse_if_held()?;
-            let outcome = promotion
+            let mut outcome = promotion
                 .controller
                 .observe(observation)
                 .map_err(KernelPromotionError::Controller)?;
-            if let ObservationOutcome::RolledBack(record) = &outcome {
-                runtime.pin_rolled_back(operator, promotion, record);
+            if let ObservationOutcome::RolledBack(record) = &mut outcome {
+                *record = runtime.pin_rolled_back(operator, promotion, record);
             }
             Ok(outcome)
         })
@@ -512,32 +523,47 @@ impl Runtime {
                 .controller
                 .request_rollback_because(reason)
                 .map_err(KernelPromotionError::Controller)?;
-            runtime.pin_rolled_back(operator, promotion, &record);
-            Ok(record)
+            Ok(runtime.pin_rolled_back(operator, promotion, &record))
         })
     }
 
+    /// Puts the generation a rollback restored in force, or the built-in
+    /// kernels when it cannot be pinned. Returns the record with `to` set to
+    /// what serves, and settles the controller's record of it the same way.
     fn pin_rolled_back(
         &mut self,
         operator: &OperatorId,
         promotion: &mut OperatorPromotion,
         record: &RollbackRecord,
-    ) {
-        let cause = || KernelPinCause::Rollback(record.clone());
+    ) -> RollbackRecord {
         let pinned = self
             .generation_bundle(operator, record.to)
             .is_some_and(|bundle| {
-                self.change_kernel_pin(operator, bundle.as_ref(), cause())
-                    .is_ok()
+                self.change_kernel_pin(
+                    operator,
+                    bundle.as_ref(),
+                    KernelPinCause::Rollback(record.clone()),
+                )
+                .is_ok()
             });
+        let record = if pinned {
+            record.clone()
+        } else {
+            RollbackRecord {
+                to: BUILT_IN,
+                ..record.clone()
+            }
+        };
         if !pinned {
             // Unpinning is never refused.
-            let _ = self.change_kernel_pin(operator, None, cause());
-            promotion.controller.continue_from(BUILT_IN);
+            let _ =
+                self.change_kernel_pin(operator, None, KernelPinCause::Rollback(record.clone()));
+            promotion.controller.settle_last_rollback(BUILT_IN);
         }
         // The regressed kernel is not one to swap back to.
         self.end_kernel_rollback(operator);
         promotion.release = None;
+        record
     }
 
     /// Advances the operator's ticks. Once the rollback window of the

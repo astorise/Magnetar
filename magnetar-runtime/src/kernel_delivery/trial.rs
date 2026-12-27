@@ -6,8 +6,15 @@
 
 use super::tuning::Gone;
 use super::*;
-use crate::kernel_registry::KernelPinSet;
+use crate::kernel_registry::{KernelPinSet, KernelRegistryError};
 use crate::tuning_promotion::{HardwareTarget, PromotionPolicy};
+
+/// Why the pins of a trial arm could not be read: the arm was refused, or
+/// the pins it replaced could not be put back after the reading.
+pub(crate) enum TrialPinError {
+    Enter(KernelPinRefusal),
+    NotRestored(KernelRegistryError),
+}
 
 /// What a trial takes from an operator's promotions.
 pub(crate) struct KernelTrialTerms {
@@ -59,15 +66,20 @@ impl Runtime {
         Ok(previous)
     }
 
-    pub(crate) fn leave_trial_arm(&mut self, operator: &OperatorId, previous: &[KernelId]) {
+    /// Puts back the pins that were in force before the arm, and returns the
+    /// registry's refusal if it cannot. Nothing revokes during a step, so a
+    /// refusal means the pins of the step are not what served.
+    pub(crate) fn leave_trial_arm(
+        &mut self,
+        operator: &OperatorId,
+        previous: &[KernelId],
+    ) -> Result<(), KernelRegistryError> {
         let unpin: Vec<KernelId> = self
             .delivered_kernels()
             .filter(|kernel| kernel.operator == *operator)
             .map(|kernel| kernel.kernel.clone())
             .collect();
-        // These were pinned when the step began, and nothing revokes during
-        // one. Were it refused, the next step would see other pins and stop.
-        let _ = self.kernel_registry_mut().swap_pins(&unpin, previous);
+        self.kernel_registry_mut().swap_pins(&unpin, previous)
     }
 
     /// The pins that stand for `bundle`, or for the built-in kernels.
@@ -75,10 +87,13 @@ impl Runtime {
         &mut self,
         operator: &OperatorId,
         bundle: Option<&KernelBundleIdentity>,
-    ) -> Result<KernelPinSet, KernelPinRefusal> {
-        let previous = self.enter_trial_arm(operator, bundle)?;
+    ) -> Result<KernelPinSet, TrialPinError> {
+        let previous = self
+            .enter_trial_arm(operator, bundle)
+            .map_err(TrialPinError::Enter)?;
         let pins = self.kernel_registry().pins().clone();
-        self.leave_trial_arm(operator, &previous);
+        self.leave_trial_arm(operator, &previous)
+            .map_err(TrialPinError::NotRestored)?;
         Ok(pins)
     }
 
@@ -103,14 +118,14 @@ impl Runtime {
             .map(|gone| matches!(gone, Gone::Revoked))
     }
 
-    /// The names of the operator's delivered kernels, each with its bundle.
-    pub(crate) fn trial_kernel_names(
+    /// The operator's delivered kernels, each with its bundle.
+    pub(crate) fn trial_kernels(
         &self,
         operator: &OperatorId,
-    ) -> Vec<(String, KernelBundleIdentity)> {
+    ) -> Vec<(KernelId, KernelBundleIdentity)> {
         self.delivered_kernels()
             .filter(|kernel| kernel.operator == *operator)
-            .map(|kernel| (kernel.kernel.name.clone(), kernel.record.identity().clone()))
+            .map(|kernel| (kernel.kernel.clone(), kernel.record.identity().clone()))
             .collect()
     }
 
@@ -125,18 +140,18 @@ impl Runtime {
         self.kernel_delivery.trial_dispatched = Some(BTreeSet::new());
     }
 
-    pub(crate) fn take_pinned_dispatches(&mut self) -> BTreeSet<String> {
+    pub(crate) fn take_pinned_dispatches(&mut self) -> BTreeSet<KernelId> {
         self.kernel_delivery
             .trial_dispatched
             .take()
             .unwrap_or_default()
     }
 
-    pub(crate) fn note_pinned_dispatch(&mut self, name: &str) {
+    pub(crate) fn note_pinned_dispatch(&mut self, kernel: &KernelId) {
         if let Some(dispatched) = &mut self.kernel_delivery.trial_dispatched
-            && !dispatched.contains(name)
+            && !dispatched.contains(kernel)
         {
-            dispatched.insert(name.to_owned());
+            dispatched.insert(kernel.clone());
         }
     }
 }

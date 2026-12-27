@@ -517,10 +517,8 @@ pub fn plan_async_stream(
             &request,
         )
         .map_err(|error| AsyncStreamError::Range { layer, error })?;
-        let end = range
-            .offset
-            .checked_add(range.len)
-            .ok_or(AsyncStreamError::Arithmetic)?;
+        // Cannot overflow: validate_range above already refused offset + len overflow.
+        let end = range.offset + range.len;
         if let Some((previous_offset, previous_end)) = previous {
             if range.offset < previous_offset {
                 return Err(AsyncStreamError::OutOfOrder { layer });
@@ -939,7 +937,9 @@ impl<'a> AsyncStreamRun<'a> {
         self.live_host_bytes
     }
 
-    /// Device bytes currently held by loaded, not yet released slots.
+    /// Device bytes currently held by loaded, not yet released slots. After
+    /// an abort this is the device bytes whose release was refused and that
+    /// therefore stay counted.
     pub const fn live_device_bytes(&self) -> u64 {
         self.live_device_bytes
     }
@@ -1387,6 +1387,13 @@ impl<'a> AsyncStreamRun<'a> {
     /// dead quarantine, every slot returns to Empty. Provider storage and
     /// the real host/device/read-back allocations are then released, and
     /// nothing is committed.
+    ///
+    /// A device allocation is released only after its Provider storage was
+    /// released. If the Provider refuses that release, or the MemoryManager
+    /// refuses the release of the allocation, the allocation stays counted:
+    /// its bytes remain in [`Self::live_device_bytes`] and in
+    /// [`Self::memory_used_bytes`]. Abort cannot return the error (it also
+    /// runs from `Drop`), so this counted state is the report.
     fn abort(&mut self) {
         for buffer in 0..self.slots.len() {
             if self.slots[buffer].worker.is_some() {
@@ -1415,21 +1422,41 @@ impl<'a> AsyncStreamRun<'a> {
             let _ = self.slots[buffer].buffer.try_reclaim(&self.completed);
             // Idempotent: drops whatever the Provider holds for this slot.
             let tensor_id = self.slots[buffer].tensor_id.clone();
-            let _ = self.execution.release_tensor(&tensor_id);
+            let provider_released = self.execution.release_tensor(&tensor_id).is_ok();
             let _ = self.release_readback_allocation(buffer);
             let _ = self.release_host_allocation(buffer);
-            if let Some(id) = self.slots[buffer].device_allocation.take() {
-                let _ = self.memory.release(id);
+            // The device allocation accounts for Provider storage, so it is
+            // released only once that storage is gone; otherwise it stays
+            // counted and the slot keeps its id.
+            if let (true, Some(id)) = (provider_released, self.slots[buffer].device_allocation)
+                && self.memory.release(id).is_ok()
+            {
+                self.slots[buffer].device_allocation = None;
             }
         }
         self.live_host_bytes = 0;
-        self.live_device_bytes = 0;
+        // Device bytes of every slot whose allocation is still counted.
+        self.live_device_bytes = self
+            .slots
+            .iter()
+            .filter(|slot| slot.device_allocation.is_some())
+            .map(|slot| {
+                self.schedule
+                    .layers
+                    .get(slot.layer)
+                    .map_or(0, |planned| planned.request.len)
+            })
+            .sum();
         self.inflight.clear();
         self.committed.clear();
         self.state = RunState::Aborted;
     }
 }
 
+/// Dropping a running run calls `AsyncStreamRun::abort`, so a stalled
+/// payload source blocks the drop that owns the run, the same as it blocks
+/// `cancel`. Teardown does not bound that join: a worker may still write
+/// into Provider storage, so the run never releases it early.
 impl Drop for AsyncStreamRun<'_> {
     fn drop(&mut self) {
         if self.state == RunState::Running {
