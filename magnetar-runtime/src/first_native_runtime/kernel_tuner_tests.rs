@@ -41,9 +41,14 @@ fn ample() -> CampaignBudget {
 
 fn tuner_config() -> KernelTunerConfig {
     KernelTunerConfig {
-        trial: trial_config(),
+        // A Device of 2000 bytes, so that what is free when a trial begins is
+        // above its peak: every reading of these tests is 1000 above the one
+        // the charges were worked out for.
+        trial: KernelTrialConfig {
+            device_memory_bytes: Some(2000),
+            ..trial_config()
+        },
         evidence_prefix: "tuner".into(),
-        free_device_memory_bytes: 800,
         bootstrap: Bootstrap {
             resamples: DEFAULT_RESAMPLES,
             seed: 7,
@@ -95,7 +100,7 @@ impl Host {
         config: CampaignConfig,
     ) -> Self {
         let reference = campaign.model.generate();
-        campaign.free_memory(&[500]);
+        campaign.free_memory(&[1500]);
         campaign
             .start_tuning(&candidates.iter().collect::<Vec<_>>(), budget, config)
             .expect("starts");
@@ -342,10 +347,10 @@ fn compute_is_the_time_the_steps_took() {
 fn memory_is_charged_for_what_rises_above_the_highest() {
     let mut host = Host::new(&["n+1"], ample(), config(1, 0, 1));
     // 500 bytes are in use when the first trial begins, then 600.
-    host.campaign.free_memory(&[500, 400]);
+    host.campaign.free_memory(&[1500, 1400]);
     host.run_some(4);
     assert_eq!(host.report().usage.memory_bytes, 100);
-    host.campaign.free_memory(&[300]);
+    host.campaign.free_memory(&[1300]);
     host.run_some(2);
     assert_eq!(host.report().usage.memory_bytes, 200);
     host.until(|step| step.submitted);
@@ -357,7 +362,7 @@ fn memory_is_charged_for_what_rises_above_the_highest() {
 #[test]
 fn a_memory_budget_below_the_rise_exhausts_the_campaign() {
     let mut host = Host::new(&["n+1"], budget_of(1 << 40, 99), config(1, 0, 1));
-    host.campaign.free_memory(&[500, 400]);
+    host.campaign.free_memory(&[1500, 1400]);
     assert_eq!(
         host.step().phase,
         CampaignPhase::Exhausted(BudgetDimension::MemoryBytes)
@@ -402,17 +407,34 @@ fn each_evidence_round_has_its_own_id() {
     // The longest prefix there is room for still gives an identifier.
     let prefix = "p".repeat(35);
     host.tuner.config.evidence_prefix.clone_from(&prefix);
-    host.tuner.evidence = u64::MAX - 8;
     assert_eq!(host.finish(), CampaignPhase::Completed);
     let digest = signed_digest_string(identity(&host.campaign.next).manifest_digest());
     let decisions = host.campaign.report().decisions;
-    // The second round's evidence is the one the promotion decided on.
-    let second = u64::MAX - 7;
-    assert_eq!(
-        decisions[0].evidence.evidence_id,
-        format!("{prefix}:{digest}:{second}")
-    );
+    let round = decisions[0]
+        .evidence
+        .evidence_id
+        .strip_prefix(&format!("{prefix}:{digest}:"))
+        .expect("the prefix, the digest and a round");
+    assert!(round.parse::<u64>().is_ok(), "{round}");
     assert!(decisions[0].promoted);
+}
+
+#[test]
+fn two_tuners_with_one_prefix_never_number_a_round_alike() {
+    let host = Host::new(&["n+1"], ample(), config(2, 0, 1));
+    let candidate = identity(&host.campaign.next);
+    let tuner = || {
+        KernelTuner::new(host.campaign.operator.clone(), workload(1), tuner_config())
+            .expect("a tuner")
+    };
+    let (first, second) = (tuner(), tuner());
+    assert_eq!(first.config.evidence_prefix, second.config.evidence_prefix);
+    let (round_a, round_b) = (
+        first.next_evidence_id(&candidate),
+        second.next_evidence_id(&candidate),
+    );
+    assert_ne!(round_a, round_b);
+    assert_ne!(round_a, first.next_evidence_id(&candidate));
 }
 
 #[test]
@@ -630,7 +652,7 @@ fn a_campaign_that_moved_on_drops_the_trial() {
 fn a_campaign_started_again_measures_and_pays_for_itself() {
     let mut host = Host::new(&["n+1"], ample(), config(1, 0, 1));
     let next = host.campaign.next.clone();
-    host.campaign.free_memory(&[500, 400]);
+    host.campaign.free_memory(&[1500, 1400]);
     host.run_some(3);
     assert_eq!(host.report().usage.memory_bytes, 100);
     host.campaign.end().expect("ends");
@@ -638,7 +660,7 @@ fn a_campaign_started_again_measures_and_pays_for_itself() {
         .start_tuning(&[&next], ample(), config(1, 0, 1))
         .expect("starts");
     host.arm = Arm::Incumbent;
-    host.campaign.free_memory(&[500, 400]);
+    host.campaign.free_memory(&[1500, 1400]);
     let run = host.step().ran.expect("a run");
     assert_eq!((run.arm, run.warmup), (Arm::Incumbent, true));
     assert_eq!(host.report().usage.memory_bytes, 100);

@@ -56,6 +56,8 @@ pub enum KernelPinCause {
     Promotion { evidence_id: String },
     /// A promotion was undone, by an observation or on request.
     Rollback(RollbackRecord),
+    /// The pinned kernel was revoked: the built-in kernels serve the operator.
+    Revocation,
 }
 
 /// A change of the bundle pinned for an operator. `None` is the built-in
@@ -72,8 +74,8 @@ pub struct KernelPinChange {
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelSwapReport {
     pub kernels: Vec<KernelSwapStatus>,
-    /// The last change of each operator's pin. A revocation is not one: it is
-    /// among [`Runtime::kernel_pin_refusals`].
+    /// The last change of each operator's pin, a revocation of the pinned
+    /// kernel included ([`KernelPinCause::Revocation`]).
     pub last_changes: Vec<KernelPinChange>,
     /// Swaps that changed the pinned bundle.
     pub swaps: u64,
@@ -91,11 +93,13 @@ pub struct KernelSwapReport {
 /// left there could not be delivered to the next Runtime.
 impl Drop for Runtime {
     fn drop(&mut self) {
-        for delivered in self.kernel_delivery.delivered.values() {
-            if let Some(handle) = &delivered.handle {
-                let provider = self.providers().provider_arc(delivered.provider.as_str());
-                let _ = release_handle(provider.as_ref(), handle);
-            }
+        // Nothing is left to retry with: each refusal is reported instead.
+        for (kernel, error) in self.refused_releases() {
+            eprintln!(
+                "[kernel release] {}: the Provider refused to release it when the Runtime \
+                 was dropped: {error:?}",
+                kernel.stable_key()
+            );
         }
     }
 }
@@ -162,6 +166,21 @@ impl Runtime {
 
     pub(crate) fn kernel_release_pending(&self) -> bool {
         self.kernel_delivery.release_pending && !self.kernel_delivery.trial_step
+    }
+
+    /// Releases every kernel the Runtime still holds, and returns those the
+    /// Provider refused. Used as the Runtime is dropped.
+    pub(crate) fn refused_releases(&self) -> Vec<(KernelId, KernelPreparationError)> {
+        self.kernel_delivery
+            .delivered
+            .values()
+            .filter_map(|delivered| {
+                let handle = delivered.handle.as_ref()?;
+                let provider = self.providers().provider_arc(delivered.provider.as_str());
+                release_handle(provider.as_ref(), handle)
+                    .map(|error| (delivered.kernel.clone(), error))
+            })
+            .collect()
     }
 
     /// The first half of a drain: the sets of pins nobody holds any more.

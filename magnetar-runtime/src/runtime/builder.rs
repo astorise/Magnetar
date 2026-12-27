@@ -1,6 +1,23 @@
 //! `RuntimeBuilder`: assembles a Runtime from config, providers, trust and engine.
 
 use super::*;
+use crate::tuning_policy::{DisabledOptimizationError, validate_disabled_optimizations};
+use std::fmt;
+
+/// A Runtime configuration refused when the Runtime is built.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuntimeConfigError {
+    /// A targeted disable names no known optimization or declares no reason.
+    DisabledOptimization(DisabledOptimizationError),
+}
+
+impl fmt::Display for RuntimeConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DisabledOptimization(error) => write!(f, "{error}"),
+        }
+    }
+}
 
 impl RuntimeBuilder {
     pub fn new() -> Self {
@@ -33,6 +50,11 @@ impl RuntimeBuilder {
     }
     /// Builds the Runtime.
     ///
+    /// The configuration is validated first, in every build: a targeted
+    /// disable of an unknown optimization (including a retired name such as
+    /// `optimized_attention`) or with a blank reason refuses the build with a
+    /// [`RuntimeConfigError`], before any Provider is registered.
+    ///
     /// A Provider that fails to register does not abort startup, but the
     /// failure is not lost either: it is recorded as a
     /// [`RuntimeDiagnosticCode::ProviderRejected`] diagnostic readable through
@@ -40,7 +62,9 @@ impl RuntimeBuilder {
     /// silently missing a Provider the caller explicitly registered, and the
     /// first symptom would be an unrelated `NoCompatibleProvider` at
     /// resolution time.
-    pub fn build(self) -> Result<Runtime, ProviderError> {
+    pub fn build(self) -> Result<Runtime, RuntimeConfigError> {
+        validate_disabled_optimizations(&self.config.tuning.disabled_optimizations)
+            .map_err(RuntimeConfigError::DisabledOptimization)?;
         Ok(self.build_runtime())
     }
 

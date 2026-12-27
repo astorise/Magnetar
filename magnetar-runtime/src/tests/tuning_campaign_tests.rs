@@ -71,6 +71,7 @@ fn auto(candidate: u64, incumbent: u64) -> AbEvidence {
         candidate_peak_memory_bytes: 1 << 30,
         candidate_p95_latency_us: 100,
         free_device_memory_bytes: 10 << 30,
+        loaded_memory_bytes: 0,
     }
 }
 

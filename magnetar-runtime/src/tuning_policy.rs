@@ -146,6 +146,22 @@ pub fn validate_disabled_optimizations(
     Ok(())
 }
 
+impl fmt::Display for DisabledOptimizationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownOptimization(name) => {
+                let known: Vec<&str> = Optimization::ALL.iter().map(|o| o.name()).collect();
+                write!(
+                    f,
+                    "targeted disable of unknown optimization '{name}' (known: {})",
+                    known.join(", ")
+                )
+            }
+            Self::EmptyReason => write!(f, "targeted disable declares no reason"),
+        }
+    }
+}
+
 /// The declared host-memory budget.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HostMemoryPolicy {

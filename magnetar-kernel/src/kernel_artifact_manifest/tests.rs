@@ -1447,6 +1447,27 @@ fn a_version_over_32_bits_is_refused_rather_than_truncated() {
 }
 
 #[test]
+fn a_workload_run_count_over_32_bits_is_refused_rather_than_truncated() {
+    // 4294967297 is 1 in 32 bits.
+    let metadata = |field: &str, count: u64| serde_json::json!({ field: count });
+    let fits = parse_benchmark_workload_metadata(&serde_json::json!({
+        "warmup_count": u32::MAX,
+        "measurement_count": u32::MAX,
+    }))
+    .expect("u32::MAX parses");
+    assert_eq!(fits.warmup_count, Some(u32::MAX));
+    assert_eq!(fits.measurement_count, Some(u32::MAX));
+    for field in ["warmup_count", "measurement_count"] {
+        match parse_benchmark_workload_metadata(&metadata(field, 4_294_967_297)) {
+            Err(KernelManifestError::SemanticBindingInvalid { reason }) => {
+                assert!(reason.contains(field), "{field}: {reason}");
+            }
+            other => panic!("{field}: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn kernel_manifest_fused_semantic_binding_preserves_operator_order() {
     let limits = KernelManifestLimits::default();
     let text = format!(

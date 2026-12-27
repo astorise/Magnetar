@@ -159,6 +159,7 @@ fn a_signed_result_of_eleven_percent_is_promoted_with_what_it_measured() {
             candidate_peak_memory_bytes: 1000 << 20,
             candidate_p95_latency_us: 900,
             free_device_memory_bytes: FREE_MEMORY,
+            loaded_memory_bytes: 0,
         }
     );
     assert_eq!(campaign.report().decisions, [record]);
