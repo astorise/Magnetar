@@ -582,7 +582,7 @@ class FirstPromptsManifestTest(unittest.TestCase):
                                 "build-expert-rankings-from-routing-traces",
                                 "first-prompts-manifest.json")
     # SHA-256 of the raw file bytes (LF), i.e. the committed git blob
-    MANIFEST_SHA256 = "bfa1fec82c1bd81b8c70486006ea60e72824de0291a6b3c5bbecfd57306db1da"
+    MANIFEST_SHA256 = "35a12ff16e6c2fc8f065c7009a89b1fc51d1d160248ec351525e284bab345198"
     QUESTIONS = [("capital-france", 5), ("harbour-compiler-venus", 60),
                  ("proof-orchestra-glaciers", 60), ("market-enzymes-notebook", 66)]
 
@@ -617,9 +617,20 @@ class FirstPromptsManifestTest(unittest.TestCase):
             self.assertIn(run, basis)
             self.assertIn(commit, basis)
             self.assertIn(digest, basis)
-        # the tokenizer identity is recorded as metadata digests, not a fabricated revision
-        self.assertIn("5ee0f927bcaa4b9fe85c244776ae9487468e427f83e053fc81f2a186f14936a3", basis)
-        self.assertIn("7e299304d9ad9dc312acdbcb1f6ccf0dce1256bf1aa986d651f13814dfd27e7b", basis)
+        # the tokenizer that produced length_tokens: the revision the runs' workflows
+        # pin (qwen4exp-cuda.yml REVISION, checked against FIRST_SHA256), and the digests
+        tokenizer = doc["tokenizer"]
+        self.assertEqual(sorted(tokenizer), sorted(builder.TOKENIZER_FIELDS))
+        self.assertEqual(tokenizer["repository"], "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
+        self.assertEqual(tokenizer["revision"], "ed59f92082b1e93c0e96d60a8b11aab089b52f09")
+        self.assertEqual(tokenizer["file"],
+                         "IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf")
+        self.assertEqual(tokenizer["file_sha256"],
+                         "92cee27ae5bbadcd732416a0f7a7f0acc092399dbbe8f5a5efa707c2ec0a49d7")
+        self.assertEqual(tokenizer["vocab_sha256"],
+                         "5ee0f927bcaa4b9fe85c244776ae9487468e427f83e053fc81f2a186f14936a3")
+        self.assertEqual(tokenizer["merges_sha256"],
+                         "7e299304d9ad9dc312acdbcb1f6ccf0dce1256bf1aa986d651f13814dfd27e7b")
         # and the manifest loads through the builder's own strict validation
         loaded, _ = builder.load_manifest(path)
         self.assertEqual([q["id"] for q in loaded["questions"]],
@@ -633,6 +644,76 @@ class FirstPromptsManifestTest(unittest.TestCase):
             rules = f.read()
         manifest_rule = self.MANIFEST_REL.replace(os.sep, "/") + " text eol=lf"
         self.assertIn(manifest_rule, rules)
+
+
+class TokenizerFieldTest(BuilderCase):
+    """Issue #578 item 2: the @2 `tokenizer` object records the tokenizer name,
+    repository and commit revision, and the digests of the GGUF file, vocabulary
+    and merges that produced `length_tokens`. It is optional in @2, required
+    whole when present, refused by @1, and each field is checked for shape."""
+
+    def manifest_v2(self):
+        return manifest_doc(schema="magnetar:expert-prompts@2")
+
+    TOKENIZER = {
+        "name": "GGUF-embedded byte-level BPE",
+        "repository": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
+        "file": "IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",
+        "file_sha256": "92cee27ae5bbadcd732416a0f7a7f0acc092399dbbe8f5a5efa707c2ec0a49d7",
+        "vocab_sha256": "5ee0f927bcaa4b9fe85c244776ae9487468e427f83e053fc81f2a186f14936a3",
+        "merges_sha256": "7e299304d9ad9dc312acdbcb1f6ccf0dce1256bf1aa986d651f13814dfd27e7b",
+    }
+
+    def test_v2_with_a_tokenizer_is_accepted_and_returned(self):
+        doc = self.manifest_v2()
+        doc["tokenizer"] = dict(self.TOKENIZER)
+        loaded, _ = builder.load_manifest(self.manifest(doc))
+        self.assertEqual(loaded["tokenizer"], self.TOKENIZER)
+
+    def test_v2_without_a_tokenizer_is_accepted(self):
+        loaded, _ = builder.load_manifest(self.manifest(self.manifest_v2()))
+        self.assertNotIn("tokenizer", loaded)
+
+    def test_v1_refuses_the_tokenizer_field(self):
+        doc = manifest_doc()
+        doc["tokenizer"] = dict(self.TOKENIZER)
+        with self.assertRaises(builder.BuildError) as raised:
+            builder.load_manifest(self.manifest(doc))
+        self.assertIn("unknown field", str(raised.exception))
+        self.assertIn("tokenizer", str(raised.exception))
+
+    def test_a_tokenizer_missing_any_field_is_refused(self):
+        for field in self.TOKENIZER:
+            doc = self.manifest_v2()
+            doc["tokenizer"] = {k: v for k, v in self.TOKENIZER.items() if k != field}
+            with self.assertRaises(builder.BuildError, msg=field) as raised:
+                builder.load_manifest(self.manifest(doc))
+            self.assertIn(field, str(raised.exception))
+
+    def test_malformed_tokenizer_fields_are_refused(self):
+        for field, bad in (
+            ("revision", "main"),
+            ("revision", "ED59F92082B1E93C0E96D60A8B11AA089B52F09"),
+            ("revision", "ed59f920"),
+            ("file_sha256", "92cee27a"),
+            ("vocab_sha256", "5" * 63 + "G"),
+            ("merges_sha256", ""),
+            ("name", ""),
+            ("file", 7),
+        ):
+            doc = self.manifest_v2()
+            doc["tokenizer"] = dict(self.TOKENIZER, **{field: bad})
+            with self.assertRaises(builder.BuildError, msg=f"{field}={bad!r}"):
+                builder.load_manifest(self.manifest(doc))
+        doc = self.manifest_v2()
+        doc["tokenizer"] = dict(self.TOKENIZER, extra="x")
+        with self.assertRaises(builder.BuildError):
+            builder.load_manifest(self.manifest(doc))
+        doc = self.manifest_v2()
+        doc["tokenizer"] = "none"
+        with self.assertRaises(builder.BuildError):
+            builder.load_manifest(self.manifest(doc))
 
 
 class FilesystemAliasTest(BuilderCase):
