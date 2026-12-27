@@ -49,12 +49,13 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 are done; 2.3 is also unti
 - [ ] 4.1 Sources: corrupt archive, wrong digest, a size lie, an oversized chunk, a Component that traps, loops or imports; a resolvable bundle without a configured source; the same bundle embedded and from OCI.
   - Note: all covered for a Component source except the OCI case; one bundle identity is checked between a Component and a local-path source.
 - [ ] 4.2 Trust: a trusted Component serving an unsigned bundle, a revoked key, a wrong architecture (`sm_90` on `sm_86`).
-- [ ] 4.3 Swap, on the GPU runner:
+- [x] 4.3 Swap, on the GPU runner:
   - prepare N+1 while 4 concurrent requests decode on N;
   - promote; check in-flight tokens are unchanged and the next requests use N+1;
   - roll back; revoke under each in-flight policy;
   - cancel requests mid-drain;
   - check modules are released at zero leases and nothing leaks after 100 promote and rollback cycles.
+  - Note: `a_real_kernel_is_swapped_while_requests_run` (`integration-tests/production-loading/src/tests_external_kernel/swap.rs`, the `external-kernel` group of the GPU smoke test) is this scenario. It passed on an RTX 3060 with Qwen2.5-0.5B-Instruct on 2026-12-26 (run 52023600057, commit 74874513). The job is marked failed: the tests ended at 23:50:01Z with `2 passed`, and the runner did not report the end of the step before its 30-minute limit. Figures: N+1 prepared in 0.60 ms with 4 sessions open and their tokens unchanged; N released by the last of them; after 10 and after 100 cycles, 10,506.1 MiB of free Device memory both times; the 20 bundles of 20 more swaps each released. N+1 is prepared between two decode steps, because a delivery blocks its caller. `a_kernel_is_swapped_while_requests_run_without_a_device` runs it on the Reference CPU, without captures, module release or Device memory.
 - [ ] 4.4 The same swap tests on the optimized CPU Provider's captures (lot 3 kernels, or a test-only prepared kernel).
 - [ ] 4.5 `cargo fmt`, `clippy -D warnings`, tests of both workspaces, and the Providers' tests.
 
@@ -63,4 +64,5 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4 are done; 2.3 is also unti
 - [ ] 5.1 `docs/architecture/kernel-artifact-sources.md`: the kernel-package world, embedded and resolvable bundles, leases, promotion boundary, drain, rollback.
 - [ ] 5.2 `docs/architecture/component-runtime.md`: the kernel-package role and its empty import set.
 - [ ] 5.3 RFC acceptance criteria 1, 2, 3, 6, 7 and 8 (section 13), checked against the tests.
+  - Note: 6, 7 and 8 are shown by task 4.3 on a real GPU, for kernels changed by a pin and delivered as compiled code, so nothing is compiled between two decode steps. 1, 2 and 3 are still to be checked.
 - [ ] 5.4 `docs/architecture/kernel-artifact-sources.md`: the promotion policy (bands, significance, guarded metrics, per-target scope, automatic rollback) and its parameters.

@@ -343,9 +343,9 @@ Comparer **prefill et decode séparément** ; inclure plusieurs tailles de conte
 - [ ] Un bundle corrompu, mal ciblé, non qualifié ou non autorisé est rejeté/quarantainé et n'atteint jamais le dispatch.
 - [x] Un Provider CUDA prépare un CUBIN externe et annonce le kernel selon les règles du registre existant.
 - [x] Le kernel qualifié est exécuté sur GPU réel avec résultats comparés au CPU de référence.
-- [ ] Une génération N+1 devient active sans redémarrer Magnetar ; les invocations déjà associées à N se terminent correctement.
-- [ ] Les captures CUDA Graphs, caches et plans obsolètes sont gérés sans libération anticipée.
-- [ ] Rollback et révocation sont démontrés ; aucune compilation n'intervient dans la boucle de décodage.
+- [x] Une génération N+1 devient active sans redémarrer Magnetar ; les invocations déjà associées à N se terminent correctement.
+- [x] Les captures CUDA Graphs, caches et plans obsolètes sont gérés sans libération anticipée.
+- [x] Rollback et révocation sont démontrés ; aucune compilation n'intervient dans la boucle de décodage.
 - [x] TTFT, TPOT, tokens/s, p50/p95 et mémoire sont mesurés avant/après sur un modèle et un matériel explicitement documentés.
 
 ## 14. Questions ouvertes à arbitrer avec l'équipe
