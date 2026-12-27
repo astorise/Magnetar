@@ -17,7 +17,7 @@ fn accelerator(architecture: &str) -> DeviceTarget {
 }
 
 fn target() -> HardwareTarget {
-    HardwareTarget::new("cuda", accelerator("sm_86"), 12).expect("target")
+    HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 12).expect("target")
 }
 
 fn clean_guards() -> GuardSet {
@@ -96,7 +96,7 @@ fn target_identity_rejects_empty_and_ambiguous_identifiers() {
         })
     ));
     assert!(matches!(
-        HardwareTarget::new("cuda", accelerator("sm 86"), 12),
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm 86"), 12),
         Err(TuningPromotionError::InvalidIdentifier {
             field: "device architecture",
             ..
@@ -107,7 +107,7 @@ fn target_identity_rejects_empty_and_ambiguous_identifiers() {
         features: BTreeSet::new(),
     };
     assert!(matches!(
-        HardwareTarget::new("cpu", bad_model, 1),
+        HardwareTarget::new("magnetar:provider/cpu", bad_model, 1),
         Err(TuningPromotionError::InvalidIdentifier {
             field: "cpu model",
             ..
@@ -118,7 +118,7 @@ fn target_identity_rejects_empty_and_ambiguous_identifiers() {
         features: BTreeSet::from(["avx,512".to_owned()]),
     };
     assert!(matches!(
-        HardwareTarget::new("cpu", comma_feature, 1),
+        HardwareTarget::new("magnetar:provider/cpu", comma_feature, 1),
         Err(TuningPromotionError::InvalidIdentifier {
             field: "cpu feature",
             ..
@@ -127,9 +127,22 @@ fn target_identity_rejects_empty_and_ambiguous_identifiers() {
 }
 
 #[test]
+fn a_bare_provider_name_is_refused_and_the_full_name_is_accepted() {
+    assert_eq!(
+        HardwareTarget::new("cuda", accelerator("sm_86"), 12),
+        Err(TuningPromotionError::ProviderNotNamespaced {
+            value: "cuda".to_owned()
+        })
+    );
+    let named =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 12).expect("target");
+    assert_eq!(named.provider(), "magnetar:provider/cuda");
+}
+
+#[test]
 fn zero_driver_major_is_not_a_target() {
     assert_eq!(
-        HardwareTarget::new("cuda", accelerator("sm_86"), 0),
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 0),
         Err(TuningPromotionError::ZeroDriverMajor)
     );
 }
@@ -137,12 +150,15 @@ fn zero_driver_major_is_not_a_target() {
 #[test]
 fn target_key_separates_provider_architecture_driver_and_features() {
     let base = target();
-    let other_arch = HardwareTarget::new("cuda", accelerator("sm_90"), 12).unwrap();
-    let other_driver = HardwareTarget::new("cuda", accelerator("sm_86"), 13).unwrap();
-    let other_provider = HardwareTarget::new("rocm", accelerator("sm_86"), 12).unwrap();
+    let other_arch =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_90"), 12).unwrap();
+    let other_driver =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 13).unwrap();
+    let other_provider =
+        HardwareTarget::new("magnetar:provider/rocm", accelerator("sm_86"), 12).unwrap();
     let cpu = |features: &[&str]| {
         HardwareTarget::new(
-            "cpu",
+            "magnetar:provider/cpu",
             DeviceTarget::Cpu {
                 model: "zen4".to_owned(),
                 features: features.iter().map(|f| (*f).to_owned()).collect(),
@@ -169,7 +185,7 @@ fn target_key_separates_provider_architecture_driver_and_features() {
 #[test]
 fn feature_insertion_order_does_not_change_cpu_identity() {
     let forward = HardwareTarget::new(
-        "cpu",
+        "magnetar:provider/cpu",
         DeviceTarget::Cpu {
             model: "zen4".to_owned(),
             features: BTreeSet::from(["avx2".to_owned(), "fma".to_owned()]),
@@ -178,7 +194,7 @@ fn feature_insertion_order_does_not_change_cpu_identity() {
     )
     .unwrap();
     let backward = HardwareTarget::new(
-        "cpu",
+        "magnetar:provider/cpu",
         DeviceTarget::Cpu {
             model: "zen4".to_owned(),
             features: ["fma", "avx2"].iter().map(|f| (*f).to_owned()).collect(),
@@ -188,7 +204,10 @@ fn feature_insertion_order_does_not_change_cpu_identity() {
     .unwrap();
     assert_eq!(forward, backward);
     assert_eq!(forward.key(), backward.key());
-    assert_eq!(forward.key(), "cpu/cpu:zen4[avx2,fma]/driver-1");
+    assert_eq!(
+        forward.key(),
+        "magnetar:provider/cpu/cpu:zen4[avx2,fma]/driver-1"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -407,8 +426,10 @@ fn a_tighter_policy_tolerance_blocks_what_the_default_allows() {
 
 #[test]
 fn evidence_for_another_target_never_promotes_here() {
-    let other_architecture = HardwareTarget::new("cuda", accelerator("sm_90"), 12).unwrap();
-    let other_driver = HardwareTarget::new("cuda", accelerator("sm_86"), 13).unwrap();
+    let other_architecture =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_90"), 12).unwrap();
+    let other_driver =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_86"), 13).unwrap();
     for foreign in [other_architecture, other_driver] {
         let mut e = evidence(500, 200);
         e.target = foreign;
@@ -648,7 +669,8 @@ fn a_rejected_candidate_never_changes_the_active_generation() {
 fn evidence_for_another_target_never_promotes_through_the_controller() {
     let mut c = controller();
     let mut foreign = evidence(500, 200);
-    foreign.target = HardwareTarget::new("cuda", accelerator("sm_90"), 12).unwrap();
+    foreign.target =
+        HardwareTarget::new("magnetar:provider/cuda", accelerator("sm_90"), 12).unwrap();
     assert_eq!(
         c.submit(foreign, true),
         PromotionDecision::Reject(RejectReason::TargetMismatch)

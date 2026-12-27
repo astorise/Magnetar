@@ -8,7 +8,7 @@ use crate::tuning_promotion::*;
 
 fn target() -> HardwareTarget {
     HardwareTarget::new(
-        "cuda",
+        "magnetar:provider/cuda",
         DeviceTarget::Accelerator {
             architecture: "sm_86".to_owned(),
         },

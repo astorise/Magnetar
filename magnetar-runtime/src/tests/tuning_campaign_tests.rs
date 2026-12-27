@@ -20,7 +20,7 @@ fn target() -> HardwareTarget {
     let device = DeviceTarget::Accelerator {
         architecture: "sm_86".to_owned(),
     };
-    HardwareTarget::new("cuda", device, 12).expect("target")
+    HardwareTarget::new("magnetar:provider/cuda", device, 12).expect("target")
 }
 
 fn budget() -> CampaignBudget {
