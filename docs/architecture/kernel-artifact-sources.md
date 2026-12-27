@@ -319,8 +319,9 @@ beyond the tolerance refuses any gain, as does a failed correctness check. The
 policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm (5,
 or more) and optional budgets for peak memory and p95 latency. The candidate
 must also fit in 90% of the free device memory. A candidate that cannot be
-pinned, or that was delivered to another Provider than the target's, is not
-promoted, and the controller does not change.
+pinned, that was delivered to another Provider than the target's or that was
+prepared for another architecture is not promoted, and the controller does not
+change.
 
 Windows are in ticks, which the caller advances with
 `advance_kernel_promotions`: there is no clock. `observe_promoted_kernel` takes
@@ -334,7 +335,9 @@ ends, the replaced kernel is released.
 
 A swap or a revocation made elsewhere that changes what serves ends the
 promotion in progress: the controller continues from what serves and keeps its
-decisions, rollbacks and bars. `kernel_promotion_report` gives these, the target
+decisions, rollbacks and bars. After a revocation the kernel the promotion
+replaced is still released at the end of its rollback window; after a swap it
+is up to that swap. `kernel_promotion_report` gives these, the target
 and the bundle in force. All of it lives as long as the Runtime. A pin is per
 operator, not per target: a Runtime with several Providers or Devices has one
 pin for all, and the target only scopes the evidence.
@@ -401,7 +404,8 @@ The signature is an Ed25519 `SignatureRecord` over `sha256:<hex>` of the
 document's exact bytes, carried beside it. The deployment decides who may sign
 results by the `KernelTrustStore` it passes: its publisher keys, revoked keys
 and revoked digests. A revoked digest refuses the document or the candidate it
-names. Its pinned digests are not read. A signed measurement is the signer's
+names, as does the revocation of a blob of the candidate or of the key that
+signed its bundle. Its pinned digests are not read. A signed measurement is the signer's
 word: the Runtime does not measure again.
 
 The result is refused, and nothing changes, at the first of these:
@@ -412,12 +416,12 @@ The result is refused, and nothing changes, at the first of these:
 3. the document or key is revoked, the key is not authorized, or the signature
    does not verify;
 4. it asks for an execution privilege;
-5. the store revokes the candidate;
+5. the store revokes the candidate's manifest;
 6. the operator's promotions are not started;
 7. its target is not theirs;
 8. `based_on` is not the bundle in force;
 9. the candidate was not delivered to this Runtime for the operator, or is
-   revoked. Delivery required trust, permission and qualification evidence, so
+   revoked there, or the store revokes one of its blobs or its signer. Delivery required trust, permission and qualification evidence, so
    this is the qualification check.
 
 Then the measurements are decided as in [Promotion](#promotion). The record
