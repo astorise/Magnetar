@@ -62,7 +62,8 @@ pub(crate) struct Script {
 /// Reference CPU that also says it prepares `nvidia:cubin` kernels.
 pub(crate) struct ScriptedProvider {
     inner: ReferenceCpuProvider,
-    second_device: bool,
+    /// The architecture of a second Device.
+    second_device: Option<&'static str>,
     /// The one it prepares kernels for.
     pub(crate) architecture: &'static str,
     pub(crate) script: Arc<Script>,
@@ -72,7 +73,7 @@ impl ScriptedProvider {
     pub(crate) fn new() -> Self {
         Self {
             inner: ReferenceCpuProvider::new(),
-            second_device: false,
+            second_device: None,
             architecture: ARCHITECTURE,
             script: Arc::default(),
         }
@@ -90,7 +91,7 @@ impl ScriptedProvider {
     pub(crate) fn sharing(&self) -> Self {
         Self {
             inner: ReferenceCpuProvider::new(),
-            second_device: false,
+            second_device: None,
             architecture: ARCHITECTURE,
             script: self.script.clone(),
         }
@@ -112,7 +113,7 @@ impl Provider for ScriptedProvider {
     }
     fn devices(&self) -> Vec<Arc<dyn Device>> {
         let mut devices = self.inner.devices();
-        if self.second_device {
+        if self.second_device.is_some() {
             devices.push(Arc::new(DeviceDescriptor::new(DeviceMetadata::new(
                 crate::device::DeviceId::new(SECOND_DEVICE),
                 "second",
@@ -159,7 +160,11 @@ impl ProviderKernelPreparationApi for ScriptedProvider {
                 .map(|device| KernelPreparationTarget {
                     device: DeviceBinding::new(device.id().clone()),
                     format: KernelArtifactFormat::new("nvidia", "cubin"),
-                    architecture: self.architecture.to_owned(),
+                    architecture: self
+                        .second_device
+                        .filter(|_| device.id().as_str() == SECOND_DEVICE)
+                        .unwrap_or(self.architecture)
+                        .to_owned(),
                     limits: CudaLaunchLimits::default(),
                 })
                 .collect(),
@@ -494,7 +499,7 @@ fn the_device_the_request_names_is_the_one_served() {
     let second = DeviceBinding::new(crate::device::DeviceId::new(SECOND_DEVICE));
     for named in [device(), second] {
         let provider = ScriptedProvider {
-            second_device: true,
+            second_device: Some(ARCHITECTURE),
             ..ScriptedProvider::new()
         };
         let (mut runtime, script) = runtime_with(provider, config());
@@ -1088,23 +1093,20 @@ impl Provider for SecondProvider {
     }
 }
 
-/// What a target measured says nothing of a kernel another Provider runs.
-#[test]
-fn a_bundle_of_another_provider_is_not_promoted_on_the_target() {
-    let mut runtime = Runtime::builder()
-        .register_provider(Arc::new(ScriptedProvider::new()))
-        .register_provider(Arc::new(SecondProvider(ScriptedProvider::new())))
-        .config(config())
-        .build()
-        .expect("runtime builds");
-    let kernel = delivery("elsewhere")
-        .deliver(&mut runtime)
-        .expect("delivered");
+/// Delivers a kernel to the Reference CPU for [`ARCHITECTURE`], and asserts
+/// that a gain measured on another target does not promote it, for `reason`.
+fn assert_not_promoted_from(
+    runtime: &mut Runtime,
+    provider: &str,
+    architecture: &str,
+    reason: KernelPromotionError,
+) {
+    let kernel = delivery("elsewhere").deliver(runtime).expect("delivered");
     let operator = &kernel.operator;
     let device = DeviceTarget::Accelerator {
-        architecture: ARCHITECTURE.into(),
+        architecture: architecture.into(),
     };
-    let target = HardwareTarget::new(SECOND_PROVIDER, device, 1).expect("target");
+    let target = HardwareTarget::new(provider, device, 1).expect("target");
     let windows = ObservationWindows::new(10, 20).expect("windows");
     runtime
         .start_kernel_promotions(
@@ -1123,8 +1125,8 @@ fn a_bundle_of_another_provider_is_not_promoted_on_the_target() {
         evidence_id: "gain".into(),
         target,
         workload_id: "decode".into(),
-        candidate: generation(&mut runtime, Some(kernel.record.identity())),
-        incumbent: generation(&mut runtime, None),
+        candidate: generation(runtime, Some(kernel.record.identity())),
+        incumbent: generation(runtime, None),
         interleaved: true,
         candidate_runs: 5,
         incumbent_runs: 5,
@@ -1139,9 +1141,7 @@ fn a_bundle_of_another_provider_is_not_promoted_on_the_target() {
 
     assert_eq!(
         runtime.submit_kernel_evidence(operator, evidence, false),
-        Err(KernelPromotionError::OtherProvider {
-            provider: REFERENCE_CPU_PROVIDER_NAME.into()
-        })
+        Err(reason.clone())
     );
     assert!(!runtime.kernel_registry().is_pinned(&kernel.kernel));
     let report = runtime.kernel_promotion_report(operator).expect("started");
@@ -1151,12 +1151,40 @@ fn a_bundle_of_another_provider_is_not_promoted_on_the_target() {
     let bundle = kernel.record.identity().clone();
     assert_eq!(
         runtime.start_tuning_campaign(operator, vec![bundle.clone()], budget, config),
-        Err(TuningCampaignError::OtherProviderCandidate {
+        Err(TuningCampaignError::ElsewhereCandidate {
             bundle: Box::new(bundle),
-            provider: REFERENCE_CPU_PROVIDER_NAME.into()
+            reason: Box::new(reason),
         })
     );
     assert_eq!(runtime.tuning_campaign_report(operator), None);
+}
+
+#[test]
+fn a_bundle_of_another_provider_is_not_promoted_on_the_target() {
+    let mut runtime = Runtime::builder()
+        .register_provider(Arc::new(ScriptedProvider::new()))
+        .register_provider(Arc::new(SecondProvider(ScriptedProvider::new())))
+        .config(config())
+        .build()
+        .expect("runtime builds");
+    let reason = KernelPromotionError::OtherProvider {
+        provider: REFERENCE_CPU_PROVIDER_NAME.into(),
+    };
+    assert_not_promoted_from(&mut runtime, SECOND_PROVIDER, ARCHITECTURE, reason);
+}
+
+/// One Provider, two Devices of different architectures.
+#[test]
+fn a_bundle_for_another_architecture_is_not_promoted_on_the_target() {
+    let provider = ScriptedProvider {
+        second_device: Some("sm_80"),
+        ..ScriptedProvider::new()
+    };
+    let (mut runtime, _) = runtime_with(provider, config());
+    let reason = KernelPromotionError::OtherArchitecture {
+        architecture: ARCHITECTURE.into(),
+    };
+    assert_not_promoted_from(&mut runtime, REFERENCE_CPU_PROVIDER_NAME, "sm_80", reason);
 }
 
 #[test]
