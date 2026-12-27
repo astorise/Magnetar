@@ -34,8 +34,8 @@ use magnetar_runtime::kernel_artifact::{
     CompiledKernelArtifactId, KernelArtifactBinding, PreparedKernelId, PreparedKernelIdAllocator,
 };
 use magnetar_runtime::kernel_artifact_source::{
-    KernelArtifactSource, SourceBundleDescriptor, SourceReadLimits, read_bounded_bundle,
-    signed_digest_string,
+    KernelArtifactSource, KernelBundleIdentity, SourceBundleDescriptor, SourceReadLimits,
+    read_bounded_bundle, signed_digest_string,
 };
 use magnetar_runtime::kernel_execution_trust::{KernelExecutionPermission, KernelTrustStore};
 use magnetar_runtime::kernel_preparation::{
@@ -49,9 +49,10 @@ use magnetar_runtime::kernel_qualification::{
 use magnetar_runtime::provider::ProviderExecutionApi;
 use magnetar_runtime::{
     ComponentServedSource, GenerationParameters, GenerationStreamEvent, KernelDeliveryRequest,
-    ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider, ProviderError,
-    ProviderHealth, ProviderMetadata, ProviderRegistry, ReferenceCpuProvider, Runtime,
-    RuntimeConfig, StopConditions, production_model_fixture, set_production_runtime_config,
+    KernelSwapState, ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider,
+    ProviderError, ProviderHealth, ProviderMetadata, ProviderRegistry, ReferenceCpuProvider,
+    Runtime, RuntimeConfig, StopConditions, production_model_fixture,
+    set_production_runtime_config,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -326,14 +327,28 @@ fn greedy(logits: &[f32]) -> u32 {
     u32::try_from(best).expect("a token id")
 }
 
-/// One greedy request step by step, revoking the kernel halfway. Returns the
-/// tokens. Asserts that a captured step still held the kernel at the
+/// The state the Runtime reports for the delivered kernel `identity`.
+fn state_of(model: &ProductionLoadedModel, identity: &KernelBundleIdentity) -> KernelSwapState {
+    model
+        .kernel_swap_report()
+        .kernels
+        .into_iter()
+        .find(|kernel| &kernel.bundle == identity)
+        .expect("the delivered kernel is reported")
+        .state
+}
+
+/// One greedy request step by step, revoking the kernel `old` halfway. Returns
+/// the tokens. Asserts that a captured step still held the kernel at the
 /// revocation, so that the captured-step branch is the one exercised, and that
-/// the request in flight kept the pins it started with.
+/// the request in flight kept the Kernel it started with: `old` is pinned when
+/// the request starts, and after the revocation a set of pins that holds `old`
+/// is still held by a plan of the request in flight.
 fn revoke_halfway(
     model: &mut ProductionLoadedModel,
     revoked: &KernelTrustStore,
     steps: usize,
+    old: &KernelBundleIdentity,
 ) -> Vec<u32> {
     let mut session = model
         .begin_step_session(PromptInput::PlainText(REAL_PROMPT.into()), steps)
@@ -342,6 +357,11 @@ fn revoke_halfway(
     model
         .step_commit(&mut session, tokens[0])
         .expect("prefill commits");
+    assert_eq!(
+        state_of(model, old),
+        KernelSwapState::Pinned,
+        "the request starts on the external kernel"
+    );
     let mut held = false;
     for step in 1..steps {
         if step == steps / 2 {
@@ -358,6 +378,17 @@ fn revoke_halfway(
                 model.kernel_swap_report().old_pin_sets,
                 1,
                 "the request in flight keeps the old kernel"
+            );
+            // Identity, not a count: the revoked kernel is no longer pinned,
+            // and it is draining because plans of the request in flight hold
+            // the set that pins it.
+            assert!(
+                matches!(
+                    state_of(model, old),
+                    KernelSwapState::Draining { holders } if holders > 0
+                ),
+                "the request in flight does not hold the old kernel: {:?}",
+                state_of(model, old)
             );
         }
         let token = greedy(&model.step_decode(&mut session).expect("decode"));
@@ -581,7 +612,7 @@ fn external_kernel_serves_a_real_checkpoint() {
     assert!(dispatches > 0, "the external kernel never ran");
 
     let revoked = trusted.clone().revoke_key(bundle.signature.key_id.clone());
-    let tokens = revoke_halfway(&mut model, &revoked, expected.len());
+    let tokens = revoke_halfway(&mut model, &revoked, expected.len(), &bundle.identity);
     assert_eq!(tokens, expected, "the built-in takes over unchanged");
     println!(
         "[cuda] a captured step held the external kernel: release refused, then \
