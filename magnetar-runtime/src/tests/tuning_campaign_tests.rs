@@ -216,6 +216,25 @@ fn a_promotion_that_says_no_ends_the_campaign() {
 }
 
 #[test]
+fn an_automatic_promotion_that_was_not_applied_does_not_wait_for_an_operator() {
+    let mut campaign = campaign(&[2, 3], budget(), config(1, 0, 1));
+    submit(&mut campaign, 0, auto(2, 1)).expect("round");
+    campaign.decided(
+        0,
+        &answer(PromotionDecision::AutoPromote, false),
+        prepared(1),
+    );
+    assert_eq!(
+        campaign.phase(),
+        CampaignPhase::Stopped(StopReason::ControllerRefused {
+            reason: RejectReason::MalformedEvidence {
+                reason: "an automatic promotion was not applied",
+            },
+        })
+    );
+}
+
+#[test]
 fn charges_are_enforced_at_the_next_step() {
     let tight = CampaignBudget::new(10, 10, 100, 100).expect("budget");
     for (compute, memory, dimension) in [
