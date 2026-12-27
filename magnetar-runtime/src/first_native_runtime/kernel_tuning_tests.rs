@@ -674,3 +674,86 @@ fn no_campaign_starts_while_a_promotion_keeps_its_replaced_kernel() {
         Ok(())
     );
 }
+
+#[test]
+fn a_refused_pin_at_the_final_canary_leaves_the_controller_and_the_pins_on_the_incumbent() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    // Two canary windows: the second one is the final one, which decides.
+    campaign
+        .start_tuning(&[&next], budget(), config(1, 0, 2))
+        .expect("starts");
+    let evidence = campaign.gain("gain", &next);
+    assert_eq!(campaign.tune(evidence), Ok(CANARY));
+    assert_eq!(
+        campaign.canary(STEADY),
+        Ok(CampaignPhase::Canary {
+            index: 0,
+            passed_windows: 1
+        })
+    );
+    // The registry forgets the candidate before the final window decides: the
+    // campaign still stands on it, but it can no longer be pinned.
+    campaign
+        .model
+        .model
+        .runtime
+        .kernel_registry_mut()
+        .forget_external_kernel(&next.kernel);
+
+    let error = campaign
+        .canary(STEADY)
+        .expect_err("the final canary's pin is refused");
+    assert!(
+        matches!(
+            error,
+            TuningCampaignError::Promotion(KernelPromotionError::Pin(_))
+        ),
+        "{error}"
+    );
+    let registry = campaign.model.model.runtime.kernel_registry();
+    assert!(registry.is_pinned(&n.kernel));
+    assert!(!registry.is_pinned(&next.kernel));
+    campaign.assert_serves(Some(&n));
+    let report = campaign.report();
+    assert!(report.decisions.is_empty() && report.rollbacks.is_empty());
+    assert_eq!(
+        campaign.tuning().phase,
+        CampaignPhase::Canary {
+            index: 0,
+            passed_windows: 1
+        }
+    );
+}
+
+#[test]
+fn after_a_canary_tail_regression_the_last_valid_generation_is_still_acquirable() {
+    let mut campaign = start();
+    let n = campaign.n.clone();
+    let incumbent = campaign
+        .model
+        .model
+        .runtime
+        .kernel_registry()
+        .active_prepared_kernel(&n.kernel)
+        .map(|prepared| prepared.id)
+        .expect("the incumbent is the active generation");
+    campaign.at_the_canary();
+    assert_eq!(
+        campaign.canary(SLOWER),
+        Ok(CampaignPhase::Stopped(StopReason::CanaryTailRegression {
+            candidate_p95_us: 1021,
+            incumbent_p95_us: 1000,
+        }))
+    );
+    // Promotion has stopped; the incumbent is still acquirable by new work.
+    let registry = campaign.model.model.runtime.kernel_registry();
+    assert_eq!(registry.admit_new_batch_work(&n.kernel), Some(incumbent));
+    assert_eq!(
+        registry
+            .active_prepared_kernel(&n.kernel)
+            .map(|prepared| prepared.id),
+        Some(incumbent)
+    );
+    campaign.assert_serves(Some(&n));
+}

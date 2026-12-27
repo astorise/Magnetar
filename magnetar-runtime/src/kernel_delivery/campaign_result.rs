@@ -82,6 +82,9 @@ pub enum KernelCampaignRefusal {
         candidate: KernelBlobDigest,
     },
     Promotion(KernelPromotionError),
+    /// This document already promoted a candidate in this Runtime. A swap
+    /// back to its `based_on` does not make it apply again.
+    Replayed,
 }
 
 impl fmt::Display for KernelCampaignRefusal {
@@ -112,6 +115,7 @@ impl fmt::Display for KernelCampaignRefusal {
             }
             Self::CandidateRevoked { candidate } => write!(f, "{candidate} is revoked"),
             Self::Promotion(error) => write!(f, "{error}"),
+            Self::Replayed => f.write_str("it already promoted a candidate in this Runtime"),
         }
     }
 }
@@ -324,12 +328,18 @@ impl Runtime {
             pinned_manifest_digests: BTreeSet::new(),
             ..trust.clone()
         };
-        let decision = signers.evaluate(
-            &KernelBlobDigest::of_bytes(document.as_bytes()),
-            Some(signature),
-        );
+        let document_digest = KernelBlobDigest::of_bytes(document.as_bytes());
+        let decision = signers.evaluate(&document_digest, Some(signature));
         if !decision.is_trusted() {
             return Err(Refusal::Untrusted(decision));
+        }
+        // After the signature: only a signed result can be replayed.
+        if self
+            .kernel_delivery
+            .promoted_results
+            .contains(&document_digest)
+        {
+            return Err(Refusal::Replayed);
         }
         if let Some(privilege) = result.requested_privileges.first() {
             return Err(Refusal::Privilege {
@@ -416,7 +426,14 @@ impl Runtime {
             // free figure has no trial behind it.
             loaded_memory_bytes: 0,
         };
-        self.submit_kernel_evidence(operator, evidence, operator_approves_manual)
-            .map_err(Refusal::Promotion)
+        let record = self
+            .submit_kernel_evidence(operator, evidence, operator_approves_manual)
+            .map_err(Refusal::Promotion)?;
+        if record.promoted {
+            self.kernel_delivery
+                .promoted_results
+                .insert(document_digest);
+        }
+        Ok(record)
     }
 }
