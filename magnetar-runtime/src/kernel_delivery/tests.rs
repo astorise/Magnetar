@@ -70,6 +70,8 @@ pub(crate) struct ScriptedProvider {
     /// The one it prepares kernels for.
     pub(crate) architecture: &'static str,
     pub(crate) script: Arc<Script>,
+    /// The total memory its first Device declares; 0 declares none.
+    device_memory: u64,
 }
 
 impl ScriptedProvider {
@@ -79,7 +81,15 @@ impl ScriptedProvider {
             second_device: None,
             architecture: ARCHITECTURE,
             script: Arc::default(),
+            device_memory: 0,
         }
+    }
+
+    /// The same Provider, whose first Device declares `bytes` of memory.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+    pub(crate) fn with_device_memory(mut self, bytes: u64) -> Self {
+        self.device_memory = bytes;
+        self
     }
 
     /// Makes a prepared kernel executable, which only a pin should reach.
@@ -97,6 +107,7 @@ impl ScriptedProvider {
             second_device: None,
             architecture: ARCHITECTURE,
             script: self.script.clone(),
+            device_memory: self.device_memory,
         }
     }
 }
@@ -116,6 +127,16 @@ impl Provider for ScriptedProvider {
     }
     fn devices(&self) -> Vec<Arc<dyn Device>> {
         let mut devices = self.inner.devices();
+        if self.device_memory > 0 {
+            devices = devices
+                .iter()
+                .map(|device| {
+                    let mut metadata = device.metadata().clone();
+                    metadata.memory_capacity = self.device_memory;
+                    Arc::new(DeviceDescriptor::new(metadata)) as Arc<dyn Device>
+                })
+                .collect();
+        }
         if self.second_device.is_some() {
             devices.push(Arc::new(DeviceDescriptor::new(DeviceMetadata::new(
                 crate::device::DeviceId::new(SECOND_DEVICE),

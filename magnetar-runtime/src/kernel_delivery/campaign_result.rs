@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::*;
+use crate::device::DeviceId;
 use crate::kernel_artifact_manifest::{
     KernelManifestLimits, parse_operator, scan_manifest_structure,
 };
@@ -297,6 +298,29 @@ impl KernelCampaignResult {
 }
 
 impl Runtime {
+    /// The device memory in use now on `device` of the Provider of `target`:
+    /// its declared total less the free memory its Provider reads. The trial
+    /// path takes the same reading at its start. 0 when the Provider reports
+    /// no free memory, or the Device declares no total, so the full peak is
+    /// compared, as before this reading existed.
+    fn memory_in_use(&self, target: &HardwareTarget, device: &DeviceId) -> u64 {
+        let provider = target.provider();
+        let Some(free) = self
+            .providers()
+            .provider_arc(provider)
+            .and_then(|provider| provider.free_memory_bytes(device))
+        else {
+            return 0;
+        };
+        let total = self
+            .providers()
+            .registry()
+            .devices_for_provider(provider)
+            .find(|known| known.id() == device)
+            .map_or(0, |known| known.metadata().memory_capacity);
+        total.saturating_sub(free)
+    }
+
     /// Decides a campaign result and, if it promotes, pins its candidate, as
     /// [`Self::submit_kernel_evidence`] does.
     ///
@@ -307,8 +331,10 @@ impl Runtime {
     /// `trust`: not its manifest, a blob or the key that signed the bundle.
     /// Delivery required trust, permission and qualification evidence, so this
     /// is the qualification check. `free_device_memory_bytes` is the caller's,
-    /// a fact of this machine. The document has no loaded-memory figure, so
-    /// the free-memory rule compares the full candidate peak (loaded memory 0).
+    /// a fact of this machine. The loaded figure is the runtime's own reading
+    /// of the memory in use on the candidate's Device at submission (see
+    /// [`Self::memory_in_use`]), so the free-memory rule compares what the
+    /// candidate adds over it.
     ///
     /// A refusal changes neither the pin nor the promotions.
     pub fn submit_campaign_result(
@@ -387,9 +413,9 @@ impl Runtime {
             );
             verdict.outcome == KernelTrustOutcome::Revoked
         });
-        let Some(bundle) = of_candidate()
+        let Some((bundle, device)) = of_candidate()
             .find(|kernel| !kernel.revoked && !revoked_in_trust)
-            .map(|kernel| kernel.record.identity().clone())
+            .map(|kernel| (kernel.record.identity().clone(), kernel.device.id().clone()))
         else {
             let delivered = of_candidate().next().is_some();
             let candidate = result.candidate;
@@ -399,6 +425,9 @@ impl Runtime {
                 Refusal::NotDelivered { candidate }
             });
         };
+        // The runtime's own reading at submission, as a trial takes it at its
+        // start. The signed document has no loaded figure.
+        let loaded_memory_bytes = self.memory_in_use(&result.target, &device);
         let evidence = AbEvidence {
             evidence_id: result.id,
             target: result.target,
@@ -421,10 +450,7 @@ impl Runtime {
             candidate_peak_memory_bytes: result.candidate_peak_memory_bytes,
             candidate_p95_latency_us: result.candidate_p95_latency_us,
             free_device_memory_bytes,
-            // The signed document carries no loaded figure, so the peak is
-            // compared in full, as before the A3 reading. A caller-supplied
-            // free figure has no trial behind it.
-            loaded_memory_bytes: 0,
+            loaded_memory_bytes,
         };
         let record = self
             .submit_kernel_evidence(operator, evidence, operator_approves_manual)

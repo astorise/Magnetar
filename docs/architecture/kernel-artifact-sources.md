@@ -394,7 +394,10 @@ at that reading (the device total less that free memory). It is already counted 
 the candidate's peak, so the free-memory rule (at most 90 percent of the free
 memory at load) compares the memory the candidate adds, the peak less the loaded
 memory, and the absolute peak budget still compares the full peak. A campaign
-result document carries no loaded figure, so its evidence compares the full peak.
+result document carries no loaded figure: its loaded figure is the runtime's own
+reading at submission, the same as a trial's, not a figure the signer states. A
+Provider that reports no free memory, or a Device that declares no total, gives 0,
+so the full peak is compared.
 
 A failed request counts as an error of its run. A greedy token that differs from
 the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
