@@ -83,7 +83,7 @@ pub(super) fn start_under_policy(reason: &str) -> Campaign {
     start_on(model)
 }
 
-fn start_on(mut model: Model) -> Campaign {
+pub(super) fn start_on(mut model: Model) -> Campaign {
     let first = model.bundle("n");
     let second = model.bundle("n+1");
     let n = model.deliver(&first);
@@ -582,6 +582,27 @@ fn the_end_of_the_rollback_window_releases_the_replaced_kernel() {
         ))
     );
     campaign.assert_serves(Some(&next));
+}
+
+/// The promotion is over, but not the time its replaced kernel is kept.
+#[test]
+fn a_revoked_promotion_still_releases_what_it_replaced() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    campaign.promote();
+    let second = campaign.model.bundle("n+1");
+    assert_eq!(next.record.identity(), &second.identity);
+    let revoked = second
+        .trust
+        .clone()
+        .revoke_manifest_digest(second.identity.manifest_digest());
+    campaign.model.model.revoke_delivered_kernels(&revoked);
+    campaign.assert_serves(None);
+
+    campaign.advance(20);
+    assert_eq!(campaign.model.state(&n), KernelSwapState::KeptForRollback);
+    campaign.advance(1);
+    assert_eq!(campaign.model.state(&n), KernelSwapState::Released);
 }
 
 #[test]

@@ -300,10 +300,10 @@ impl Runtime {
     /// The keys `trust` authorizes are those that may sign campaign results;
     /// its pinned digests are not read. The candidate must have been delivered
     /// to this Runtime for the operator, and be revoked neither there nor in
-    /// `trust`. Delivery required
-    /// trust, permission and qualification evidence, so this is the
-    /// qualification check. `free_device_memory_bytes` is the caller's, a fact
-    /// of this machine.
+    /// `trust`: not its manifest, a blob or the key that signed the bundle.
+    /// Delivery required trust, permission and qualification evidence, so this
+    /// is the qualification check. `free_device_memory_bytes` is the caller's,
+    /// a fact of this machine.
     ///
     /// A refusal changes neither the pin nor the promotions.
     pub fn submit_campaign_result(
@@ -365,8 +365,19 @@ impl Runtime {
                     && kernel.record.identity().manifest_digest() == &result.candidate
             })
         };
+        // As a delivery judges its bundle: by its blobs and its signer too.
+        let revoked_in_trust = of_candidate().any(|kernel| {
+            let bundle = kernel.record.identity();
+            let verdict = evaluate_trust(
+                &signers,
+                bundle.manifest_digest(),
+                &bundle.blob_digests().collect(),
+                kernel.signature.as_ref(),
+            );
+            verdict.outcome == KernelTrustOutcome::Revoked
+        });
         let Some(bundle) = of_candidate()
-            .find(|kernel| !kernel.revoked)
+            .find(|kernel| !kernel.revoked && !revoked_in_trust)
             .map(|kernel| kernel.record.identity().clone())
         else {
             let delivered = of_candidate().next().is_some();

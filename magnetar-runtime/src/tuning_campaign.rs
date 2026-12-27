@@ -27,6 +27,8 @@
 //!   It does not skip such a candidate: the list the caller gave no longer
 //!   stands, and a new start says which one is gone.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::KernelPromotionError;
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::kernel_artifact_source::{KernelBundleIdentity, signed_digest_string};
@@ -285,10 +287,11 @@ pub enum TuningCampaignError {
     ReleasedCandidate {
         bundle: Box<KernelBundleIdentity>,
     },
-    /// The candidate was prepared by another Provider than the target's.
-    OtherProviderCandidate {
+    /// The candidate was prepared by another Provider, or for another
+    /// architecture, than the target's: `reason` says which.
+    ElsewhereCandidate {
         bundle: Box<KernelBundleIdentity>,
-        provider: String,
+        reason: Box<KernelPromotionError>,
     },
     /// The candidate was rolled back: only new evidence can promote it.
     BarredCandidate {
@@ -350,11 +353,9 @@ impl fmt::Display for TuningCampaignError {
             Self::ReleasedCandidate { bundle } => {
                 write!(f, "candidate {} is released", named(bundle))
             }
-            Self::OtherProviderCandidate { bundle, provider } => write!(
-                f,
-                "candidate {} was delivered to Provider '{provider}'",
-                named(bundle)
-            ),
+            Self::ElsewhereCandidate { bundle, reason } => {
+                write!(f, "candidate {}: {reason}", named(bundle))
+            }
             Self::BarredCandidate { bundle } => {
                 write!(f, "candidate {} is barred", named(bundle))
             }
@@ -414,6 +415,8 @@ fn tail_regressed(sample: CanarySample, tolerance_permille: u32) -> bool {
 /// promotion it gates does.
 #[derive(Clone, Debug)]
 pub(crate) struct TuningCampaign {
+    /// Of no other campaign of this process, whatever its Runtime.
+    number: u64,
     candidates: Vec<(KernelBundleIdentity, PreparedKernelGeneration)>,
     budget: CampaignBudget,
     config: CampaignConfig,
@@ -426,6 +429,15 @@ pub(crate) struct TuningCampaign {
     last_evidence: Option<AbEvidence>,
 }
 
+/// Whose turn it is, for a [`crate::KernelTuner`].
+pub(crate) struct TuningTurn {
+    /// The campaign's [`TuningCampaign::number`].
+    pub(crate) campaign: u64,
+    pub(crate) phase: CampaignPhase,
+    /// `None` once the campaign is over.
+    pub(crate) candidate: Option<KernelBundleIdentity>,
+}
+
 impl TuningCampaign {
     /// `candidates` are not empty, within the budget and distinct.
     pub(crate) fn new(
@@ -435,7 +447,9 @@ impl TuningCampaign {
         now: u64,
         incumbent: PreparedKernelGeneration,
     ) -> Self {
+        static STARTED: AtomicU64 = AtomicU64::new(0);
         Self {
+            number: STARTED.fetch_add(1, Ordering::Relaxed),
             candidates,
             budget,
             config,
@@ -449,6 +463,10 @@ impl TuningCampaign {
             last_promotion_tick: None,
             last_evidence: None,
         }
+    }
+
+    pub(crate) fn number(&self) -> u64 {
+        self.number
     }
 
     pub(crate) fn phase(&self) -> CampaignPhase {

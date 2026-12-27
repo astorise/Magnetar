@@ -5,7 +5,7 @@ use super::promotion::OperatorPromotion;
 use super::*;
 use crate::tuning_campaign::{
     CampaignBudget, CampaignConfig, CampaignPhase, CanarySample, StopReason, TuningCampaign,
-    TuningCampaignError, TuningCampaignReport,
+    TuningCampaignError, TuningCampaignReport, TuningTurn,
 };
 use crate::tuning_promotion::AbEvidence;
 
@@ -80,13 +80,11 @@ impl Runtime {
                 }
                 None => {}
             }
-            let target = promotion.controller.target().provider();
-            if let Some(provider) = self.delivered_elsewhere(operator, &bundle, target) {
-                return Err(Refusal::OtherProviderCandidate {
-                    provider: provider.to_owned(),
+            self.check_delivered_on(operator, &bundle, promotion.controller.target())
+                .map_err(|reason| Refusal::ElsewhereCandidate {
                     bundle: named(),
-                });
-            }
+                    reason: Box::new(reason),
+                })?;
             if promotion.controller.is_barred(generation) {
                 return Err(Refusal::BarredCandidate { bundle: named() });
             }
@@ -204,19 +202,22 @@ impl Runtime {
     pub(crate) fn tuning_turn(
         &mut self,
         operator: &OperatorId,
-    ) -> Result<(CampaignPhase, Option<KernelBundleIdentity>), TuningCampaignError> {
+    ) -> Result<TuningTurn, TuningCampaignError> {
         self.with_promotion(operator, |_, promotion| {
             let now = promotion.controller.now_tick();
             let Some(campaign) = promotion.campaign.as_mut() else {
                 return Ok(Err(TuningCampaignError::NoCampaign));
             };
             campaign.refresh_budget(now);
-            let phase = campaign.phase();
-            let candidate = campaign.current().map(|(_, bundle)| bundle.clone());
-            if phase.is_running() {
+            let turn = TuningTurn {
+                campaign: campaign.number(),
+                phase: campaign.phase(),
+                candidate: campaign.current().map(|(_, bundle)| bundle.clone()),
+            };
+            if turn.phase.is_running() {
                 promotion.refuse_if_held()?;
             }
-            Ok(Ok((phase, candidate)))
+            Ok(Ok(turn))
         })?
     }
 

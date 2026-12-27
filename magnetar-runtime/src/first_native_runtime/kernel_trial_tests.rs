@@ -5,7 +5,9 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::kernel_promotion_tests::{Campaign, replayed_kernels, start, target_of, windows};
+use super::kernel_promotion_tests::{
+    Campaign, replayed_kernels, start, start_on, target_of, windows,
+};
 use super::kernel_release_tests::load;
 use super::kernel_trial::{Timing, device_total, dispatch_fault, latencies};
 use super::*;
@@ -246,6 +248,22 @@ fn a_kernel_the_workload_never_dispatches_stops_the_trial() {
     campaign.assert_serves(Some(&n));
 }
 
+/// The model has replayed the prefills of what serves before the trial.
+#[test]
+fn a_kernel_of_the_prefill_alone_is_seen_when_prefills_replay() {
+    let mut model = load();
+    model.rows = 8;
+    let mut campaign = start_on(model);
+    let next = campaign.next.clone();
+    let serving = BTreeSet::from([campaign.n.kernel.name.clone()]);
+    assert_eq!(campaign.serving(), serving);
+
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.finish(&mut trial);
+    // Prefills still replay for what serves.
+    assert_eq!(campaign.serving(), serving);
+}
+
 #[test]
 fn only_the_operators_kernels_show_an_arm() {
     let mut campaign = start();
@@ -333,6 +351,18 @@ fn an_open_session_keeps_its_plans_across_a_trial() {
         BTreeSet::from([n.kernel.name.clone()])
     );
     assert_eq!(running.committed_tokens(), expected);
+}
+
+/// Both models have the same bundles, pins and numbers.
+#[test]
+fn a_trial_only_runs_on_the_model_that_began_it() {
+    let (mut campaign, mut other) = (start(), start());
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    other.free_memory(&[500]);
+    assert_eq!(other.step(&mut trial), Err(KernelTrialError::OtherModel));
+    campaign.finish(&mut trial);
+    assert_eq!(other.step(&mut trial), Err(KernelTrialError::Over));
 }
 
 #[test]
