@@ -195,9 +195,12 @@ impl Runtime {
     /// through the Provider's own [`ProviderExecutionApi`] storage
     /// (write / read-back / release).
     ///
-    /// `source` must be the validated payload source for the schedule's
-    /// manifest; the digest checks on read and on Provider readback are what
-    /// actually bind the consumed bytes to that manifest. Support is re-derived
+    /// `source` is not checked against the schedule's manifest: the
+    /// [`ProductionArtifactPayloadSource`] trait exposes no identity to compare.
+    /// The bytes read are checked for length and SHA-256 against each layer's
+    /// digest, which the caller declares (the planner only requires that one is
+    /// present), so binding the stream to the manifest rests on the caller
+    /// supplying the source and digests for that artifact. Support is re-derived
     /// from the live Provider metadata before any read, so a schedule cannot
     /// outlive the support it was planned against, and the execution API must
     /// explicitly declare

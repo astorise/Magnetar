@@ -95,6 +95,18 @@ Qwen2.5-0.5B on an RTX 3060, dense GPU suite, run 51750784736. The CUDA Provider
 - Every matrix of at least 65 536 values is held in two bytes a value, before and after the 32 tokens.
 - Each weight crosses the bus once, in the form it is held in. Smaller matrices and vectors are held in f32.
 
+### Packed and half-held weights through a real Provider path (issue #579, box 5)
+
+Checked by reading source at the pins in `repositories.lock`: astorise/Magnetar-provider-CPU `d104e15a`, astorise/Magnetar-provider-CUDA `b00dbe33`. Nothing was run, and no GPU is present in the checking environment.
+
+- **Reference CPU declines packed weights.** The trait default `ProviderExecutionApi::write_packed_weight_tensor` returns `PackedWeightWrite::Declined` (`magnetar-provider-api/src/provider_api.rs:371` to 373). `ReferenceCpuExecutor` (`magnetar-runtime/src/reference_cpu.rs:4367`) does not override it, so Model Loading dequantizes the weight to f32 there (`magnetar-runtime/src/first_native_runtime/weights.rs:748`).
+- **Packed, through the CPU Provider.** `executor_stores_packed_weights` (CPU `src/native/tests.rs:507`) stores a packed Q4K weight on `NativeCpuExecutor`, checks that it reads back as its dequantization (line 518), and that an executor built with packed weights off declines it (lines 522 to 526). `every_weight_form_reports_the_bytes_it_holds` (line 533) writes each of the 17 packed `FORMATS` through `write_packed_weight_tensor` and asserts the bytes held (loop at lines 540 to 546).
+- **Half-held, through the CPU Provider.** The same test writes exact bfloat16 and F16 weights as compact (loop over `ENCODINGS`, lines 551 to 561) and asserts two bytes a value held after the write and after a read, and four after a write of f32 values.
+- **Packed and half-held, through the CUDA Provider.** `every_weight_form_reports_the_bytes_it_holds` (CUDA `src/tests_conformance.rs:5122`) covers dense f32 (lines 5139 to 5141), bfloat16 (5143 to 5145), F16 (5146 to 5148) and the packed formats, Q4_0 included (5173, written at 5187 to 5192). Without a device it prints `SKIPPED` and returns (5126 to 5131), so it is GPU-only.
+- **Generation with packed weights, real checkpoints.** `real_public_q8_0_gguf_checkpoint_generates_on_cuda` (`integration-tests/production-loading/src/tests_gguf_real_checkpoint_smoke.rs:744`) and the packed assertion `assert_kept_packed` (line 375) cover a real Q8_0 export on CUDA. Both are `#[ignore]`d and need a downloaded checkpoint, so they were not run here.
+- **Not a Provider path.** `held_weights_follow_what_the_provider_holds_now` (`magnetar-runtime/src/first_native_runtime/production/tests.rs:271`) halves the held bytes of the listed weights in `ReplayingExecutor::stored_weight_bytes` (`magnetar-runtime/src/first_native_runtime/tests.rs:6967` to 6972). It checks the Runtime's accounting only. The halving is by fiat, not a Provider storing a half-held weight.
+- **Not found.** No test was found that generates tokens with a model holding both half-held and packed weights through a Provider. The packed case and the half-held case are each exercised through a Provider's storage, but not together in one generation, and the packed case has no Reference CPU path at all. Task 5 of issue #579 stays open.
+
 ### Implementation boundary and data flow
 
 Propagate storage, compute and accumulation dtypes independently through tensor metadata, graph validation and Kernel Registry eligibility. Materialize native half storage; keep F32 reductions explicit. CUDA owns Tensor Core kernels and alignment handling, and Reference CPU remains the correctness oracle.
