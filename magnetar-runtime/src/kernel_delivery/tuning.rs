@@ -33,7 +33,25 @@ impl Runtime {
             }
             Ok(runtime
                 .admit_candidates(operator, promotion, candidates, budget)
-                .map(|candidates| {
+                .and_then(|candidates| {
+                    // One promotion keeps one replaced kernel for a rollback. A
+                    // second promotion inside that window would take its place,
+                    // so a campaign that can promote twice waits past the whole
+                    // window between two promotions (the replaced kernel is
+                    // given back once the window is over), and none starts
+                    // while a window is open.
+                    if candidates.len() > 1
+                        && config.cooldown_ticks() <= promotion.rollback_window()
+                    {
+                        return Err(TuningCampaignError::InvalidConfig {
+                            reason: "the cool-down must be longer than the rollback window when a campaign can promote twice",
+                        });
+                    }
+                    if promotion.rollback_pending() {
+                        return Err(TuningCampaignError::InvalidConfig {
+                            reason: "a rollback window is still open: a new promotion would take its place",
+                        });
+                    }
                     promotion.campaign = Some(TuningCampaign::new(
                         candidates,
                         budget,
@@ -41,6 +59,7 @@ impl Runtime {
                         promotion.controller.now_tick(),
                         promotion.controller.active(),
                     ));
+                    Ok(())
                 }))
         })?
     }

@@ -58,6 +58,17 @@ impl OperatorPromotion {
         Some(&last.reason)
     }
 
+    /// The length of the rollback window of a promotion, in ticks.
+    pub(super) fn rollback_window(&self) -> u64 {
+        self.windows.rollback_window_ticks()
+    }
+
+    /// Whether a promotion's replaced kernel is still kept for a rollback. A
+    /// new promotion now would take its place and the kernel would lose it.
+    pub(super) fn rollback_pending(&self) -> bool {
+        self.release.is_some()
+    }
+
     pub(super) fn refuse_if_held(&self) -> Result<(), KernelPromotionError> {
         match self.held() {
             Some(reason) => Err(KernelPromotionError::Held {
