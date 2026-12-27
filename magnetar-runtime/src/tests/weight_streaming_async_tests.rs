@@ -876,12 +876,6 @@ fn unsupported_provider_is_refused_before_any_read() {
             operation: "host-to-device upload movement",
         }
     );
-    assert_eq!(
-        source.read_payload_calls(),
-        0,
-        "no read may happen before refusal"
-    );
-    assert_eq!(source.map_calls(), 0);
 
     let error = runtime
         .plan_provider_weight_stream(
@@ -898,7 +892,30 @@ fn unsupported_provider_is_refused_before_any_read() {
             provider: "missing-provider".to_string(),
         }
     );
-    assert_eq!(source.read_payload_calls(), 0);
+
+    // The planner takes no payload source, so it cannot read anything; the
+    // "no read before refusal" claim for a passed source is covered by the
+    // begin-refusal tests. Here the same kind of source is handed to a
+    // streaming Provider, so the read counter is shown to be live.
+    let (mut reference, _) = reference_runtime();
+    let schedule = plan(
+        &reference,
+        &bytes,
+        &[LAYER, LAYER],
+        2 * LAYER,
+        2 * HOST_PER_LOAD,
+        2,
+    );
+    let mut run = reference
+        .begin_provider_weight_stream(schedule, source.clone())
+        .unwrap();
+    let mut consumer = |_layer: usize, _bytes: &[u8]| -> Result<(), String> { Ok(()) };
+    run.run(&mut consumer).expect("run succeeds");
+    assert_eq!(
+        source.read_payload_calls(),
+        2,
+        "one whole-range read per layer"
+    );
 }
 
 #[test]
@@ -1039,46 +1056,53 @@ fn planner_refuses_unvalidated_unaligned_and_unidentified_ranges() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn strict_source_rejects_unknown_identities_and_nonexact_reads() {
-    // The double itself enforces real loader semantics, so a regression to
-    // invented identities or chunked read_payload calls fails loudly.
+fn read_path_issues_one_exact_whole_range_read_per_layer() {
+    // Drives the implementation: with mapping unavailable, the loader must
+    // issue one whole-range read_payload per layer with the exact identity and
+    // declared location. The strict source refuses chunked or invented reads,
+    // so a regression fails the run here.
+    let (mut runtime, executor) = reference_runtime();
     let bytes = pattern(2 * LAYER as usize);
     let layers = layers_for(&bytes, &[LAYER, LAYER]);
-    let source = strict_source_for(&bytes, &layers, false);
+    let source = Arc::new(strict_source_for(&bytes, &layers, false));
+    let schedule = plan(
+        &runtime,
+        &bytes,
+        &[LAYER, LAYER],
+        2 * LAYER,
+        2 * HOST_PER_LOAD,
+        2,
+    );
+    let mut run = runtime
+        .begin_provider_weight_stream(schedule, source.clone())
+        .unwrap();
 
-    let unknown = ProductionPayloadRange {
-        identity: "weight.9".to_string(),
-        offset: 0,
-        length: LAYER,
-        digest: None,
+    let received = std::cell::RefCell::new(Vec::new());
+    let mut consumer = |layer: usize, bytes: &[u8]| -> Result<(), String> {
+        received.borrow_mut().push((layer, bytes.to_vec()));
+        Ok(())
     };
-    assert!(matches!(
-        source.read_payload(&unknown),
-        Err(ProductionIngestionError::PayloadUnavailable { .. })
-    ));
+    run.run(&mut consumer).expect("run succeeds");
 
-    // A chunked read of a known identity is rejected: only the full declared
-    // location is accepted.
-    let chunked = ProductionPayloadRange {
-        identity: "weight.0".to_string(),
-        offset: 0,
-        length: CHUNK as u64,
-        digest: None,
-    };
-    assert!(matches!(
-        source.read_payload(&chunked),
-        Err(ProductionIngestionError::PayloadOutOfBounds { .. })
-    ));
-    let wrong_offset = ProductionPayloadRange {
-        identity: "weight.1".to_string(),
-        offset: 0,
-        length: LAYER,
-        digest: None,
-    };
-    assert!(matches!(
-        source.read_payload(&wrong_offset),
-        Err(ProductionIngestionError::PayloadOutOfBounds { .. })
-    ));
+    assert_eq!(source.map_calls(), 2, "mapping is probed once per layer");
+    assert_eq!(
+        source.read_payload_calls(),
+        2,
+        "one whole-range read per layer"
+    );
+    assert!(source.chunk_offsets().is_empty(), "no mapping chunk reads");
+    assert_eq!(run.state(), RunState::Finished);
+    assert_eq!(run.committed_layers(), Some(&[0, 1][..]));
+    for (layer, received_bytes) in received.borrow().iter() {
+        let start = *layer * LAYER as usize;
+        assert_eq!(
+            received_bytes.as_slice(),
+            &bytes[start..start + LAYER as usize],
+            "layer {layer} bytes"
+        );
+    }
+    assert_eq!(run.memory_used_bytes(), 0);
+    assert_eq!(executor.stored_tensor_count(), 0);
 }
 
 #[test]
@@ -1830,6 +1854,13 @@ fn consume_harvests_inflight_workers_before_readback() {
         "every consumer call observed zero in-flight reads (the read-back \
          admission harvested them first): {observed:?}"
     );
+    // Without the load-side harvest, Load1 would hold worker 0's staging and
+    // its own (288 > 208); the peak is the bound the budget promises.
+    assert!(
+        run.host_peak() <= host_budget,
+        "host staging peaked at {} over the host budget {host_budget}",
+        run.host_peak()
+    );
     assert_eq!(run.memory_used_bytes(), 0, "every allocation released");
     assert_eq!(run.live_host_bytes(), 0);
     assert_eq!(executor.stored_tensor_count(), 0);
@@ -1922,6 +1953,63 @@ fn planner_refuses_out_of_bounds_out_of_order_and_overlapping_ranges() {
     assert_eq!(
         plan_with(2 * LAYER, &overlapping).unwrap_err(),
         AsyncStreamError::Overlap { layer: 1 }
+    );
+}
+
+#[test]
+fn planner_refuses_unauthorized_oversized_and_zero_chunk_ranges() {
+    let (runtime, _) = reference_runtime();
+    let bytes = pattern(2 * LAYER as usize);
+    let layers = layers_for(&bytes, &[LAYER, LAYER]);
+    let plan_with = |manifest_source: &str, authorization: &RangeAuthorization| {
+        runtime.plan_provider_weight_stream(
+            REFERENCE_CPU_PROVIDER_NAME,
+            &ArtifactManifest {
+                source_id: manifest_source.to_string(),
+                len_bytes: 2 * LAYER,
+            },
+            authorization,
+            budget(2 * LAYER, 2 * HOST_PER_LOAD, 2),
+            &layers,
+        )
+    };
+
+    // The manifest names an artifact other than the authorized one.
+    assert_eq!(
+        plan_with("other-artifact", &auth()).unwrap_err(),
+        AsyncStreamError::Range {
+            layer: 0,
+            error: StreamError::Unauthorized,
+        }
+    );
+
+    // Each layer is longer than the authorized maximum range.
+    let small = RangeAuthorization {
+        max_range_bytes: LAYER - 4,
+        ..auth()
+    };
+    assert_eq!(
+        plan_with(SOURCE, &small).unwrap_err(),
+        AsyncStreamError::Range {
+            layer: 0,
+            error: StreamError::RangeTooLarge {
+                len: LAYER,
+                max: LAYER - 4,
+            },
+        }
+    );
+
+    // A zero chunk size is refused.
+    let zero_chunk = RangeAuthorization {
+        chunk_bytes: 0,
+        ..auth()
+    };
+    assert_eq!(
+        plan_with(SOURCE, &zero_chunk).unwrap_err(),
+        AsyncStreamError::Range {
+            layer: 0,
+            error: StreamError::InvalidChunk { chunk: 0 },
+        }
     );
 }
 
