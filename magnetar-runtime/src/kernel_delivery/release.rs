@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::kernel_registry::KernelPinSetId;
+use crate::tuning_promotion::RollbackRecord;
 
 /// What happened to delivered kernels since the Runtime started.
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,10 +47,34 @@ pub struct KernelSwapStatus {
     pub revoked: bool,
 }
 
+/// What changed a pin.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelPinCause {
+    /// [`Runtime::swap_kernel_pin`], with the reason given.
+    Swap { reason: String },
+    /// The evidence with this id promoted it.
+    Promotion { evidence_id: String },
+    /// A promotion was undone, by an observation or on request.
+    Rollback(RollbackRecord),
+}
+
+/// A change of the bundle pinned for an operator. `None` is the built-in
+/// kernels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelPinChange {
+    pub operator: OperatorId,
+    pub from: Option<KernelBundleIdentity>,
+    pub to: Option<KernelBundleIdentity>,
+    pub cause: KernelPinCause,
+}
+
 /// The delivered kernels and what was done with them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelSwapReport {
     pub kernels: Vec<KernelSwapStatus>,
+    /// The last change of each operator's pin. A revocation is not one: it is
+    /// among [`Runtime::kernel_pin_refusals`].
+    pub last_changes: Vec<KernelPinChange>,
     /// Swaps that changed the pinned bundle.
     pub swaps: u64,
     /// Those of them that went back to the bundle kept.
@@ -83,6 +108,7 @@ impl Runtime {
         operator: &OperatorId,
         previous: Option<&KernelBundleIdentity>,
         bundle: Option<&KernelBundleIdentity>,
+        cause: KernelPinCause,
     ) {
         let state = &mut self.kernel_delivery;
         state.release_pending = true;
@@ -90,6 +116,13 @@ impl Runtime {
             return;
         }
         state.counters.swaps += 1;
+        let change = KernelPinChange {
+            operator: operator.clone(),
+            from: previous.cloned(),
+            to: bundle.cloned(),
+            cause,
+        };
+        state.last_changes.insert(operator.clone(), change);
         // A promotion's own swap runs while it is taken out of here.
         if let Some(promotion) = state.promotions.get_mut(operator) {
             promotion.swapped();
@@ -128,7 +161,7 @@ impl Runtime {
     }
 
     pub(crate) fn kernel_release_pending(&self) -> bool {
-        self.kernel_delivery.release_pending
+        self.kernel_delivery.release_pending && !self.kernel_delivery.trial_step
     }
 
     /// The first half of a drain: the sets of pins nobody holds any more.
@@ -209,6 +242,12 @@ impl Runtime {
         let counters = self.kernel_delivery.counters;
         KernelSwapReport {
             kernels: self.delivered_kernels().map(status).collect(),
+            last_changes: self
+                .kernel_delivery
+                .last_changes
+                .values()
+                .cloned()
+                .collect(),
             swaps: counters.swaps,
             rollbacks: counters.rollbacks,
             revocations: counters.revocations,

@@ -59,3 +59,22 @@ After any promotion, automatic or manual, the Runtime SHALL watch the guarded me
 
 - **WHEN** p95 request latency regresses by 6%, significantly, during the observation window after an automatic promotion
 - **THEN** the previous generation is promoted back, the regressed one drains, and it is not promoted again automatically on that target without a new comparison
+
+### Requirement: Comparison Runs Do Not Change What Serves
+
+The Runtime SHALL be able to measure a candidate against the active generation on a loaded model, one run at a time when the caller asks, off the token path. A measuring run SHALL NOT change what serves, record a swap or release a kernel. The Runtime SHALL refuse to go on when what serves changed or the candidate was revoked, and SHALL NOT report a figure that was not measured.
+
+#### Scenario: The host serves between two runs
+
+- **WHEN** a request arrives between two runs of a comparison
+- **THEN** it is served by the active generation, and the swap and promotion records are unchanged
+
+#### Scenario: A candidate that is never dispatched
+
+- **WHEN** the workload never dispatches the candidate's kernel
+- **THEN** the comparison stops with an error and gives no evidence
+
+#### Scenario: A Provider that reports no free memory
+
+- **WHEN** the Provider does not report the Device's free memory
+- **THEN** the comparison is refused, and no peak memory figure is made up

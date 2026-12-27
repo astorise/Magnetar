@@ -96,6 +96,18 @@ mod kernel_release_tests;
     not(target_arch = "wasm32"),
     feature = "wasmtime-component-engine"
 ))]
+mod kernel_trial_tests;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine"
+))]
+mod kernel_tuner_tests;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "wasmtime-component-engine"
+))]
 mod kernel_tuning_tests;
 #[cfg(test)]
 mod kv_store_allocation_tests;
@@ -130,6 +142,10 @@ mod history_decode_planning;
 mod kernel_promotion;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 mod kernel_release;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod kernel_trial;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod kernel_tuner;
 mod kv_history_inputs;
 mod kv_pool;
 // The KV qualification bench (`quantize-kv-history` task group 4) drives the
@@ -175,6 +191,10 @@ pub use expert_ranking::*;
 pub use fixture::*;
 pub use graph_execution::*;
 pub use history_decode_planning::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use kernel_trial::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub use kernel_tuner::*;
 use kv_pool::*;
 pub use kv_pool::{KvPrecisionResolution, KvPrecisions};
 use kv_state::*;

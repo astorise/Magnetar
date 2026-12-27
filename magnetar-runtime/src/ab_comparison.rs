@@ -30,9 +30,9 @@
 //! counts and memory bytes are integers, and the result's memory and p95
 //! figures are integers.
 //!
-//! Not wired here: no workload produces these runs, and no Provider reports
-//! them. A caller that measures them hands the evidence to
-//! `Runtime::submit_kernel_evidence`.
+//! Nothing here runs a workload. `ProductionLoadedModel::begin_kernel_trial`
+//! produces these runs on a loaded model; a caller that measures them itself
+//! can too. The evidence goes to `Runtime::submit_kernel_evidence`.
 
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::tuning_promotion::{
@@ -373,6 +373,13 @@ pub fn compare_interleaved(
         resamples: bootstrap.resamples,
         seed: bootstrap.seed,
     })
+}
+
+/// The p95 latency of an arm as the tail guard compares it: the mean over its
+/// runs. NaN without a run.
+pub(crate) fn mean_p95_us(runs: &[RunSample], arm: Arm) -> f64 {
+    let rows: Vec<_> = runs.iter().filter(|run| run.arm == arm).map(row).collect();
+    sum_rows(&rows)[P95] / rows.len() as f64
 }
 
 fn count_arm(runs: &[RunSample], arm: Arm) -> Result<u32, AbRefusal> {

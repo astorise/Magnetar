@@ -58,6 +58,17 @@ impl OperatorPromotion {
         Some(&last.reason)
     }
 
+    /// The length of the rollback window of a promotion, in ticks.
+    pub(super) fn rollback_window(&self) -> u64 {
+        self.windows.rollback_window_ticks()
+    }
+
+    /// Whether a promotion's replaced kernel is still kept for a rollback. A
+    /// new promotion now would take its place and the kernel would lose it.
+    pub(super) fn rollback_pending(&self) -> bool {
+        self.release.is_some()
+    }
+
     pub(super) fn refuse_if_held(&self) -> Result<(), KernelPromotionError> {
         match self.held() {
             Some(reason) => Err(KernelPromotionError::Held {
@@ -432,8 +443,11 @@ impl Runtime {
             if let Some(bundle) = &bundle {
                 self.check_delivered_on(operator, bundle, controller.target())?;
             }
+            let cause = KernelPinCause::Promotion {
+                evidence_id: evidence.evidence_id.clone(),
+            };
             let replaced = self
-                .swap_kernel_pin(operator, bundle.as_ref())
+                .change_kernel_pin(operator, bundle.as_ref(), cause)
                 .map_err(KernelPromotionError::Pin)?;
             let deadline = controller
                 .now_tick()
@@ -450,7 +464,7 @@ impl Runtime {
 
     /// Refuses a bundle whose kernel runs on another Provider or architecture
     /// than `target`: what was measured there says nothing of it.
-    pub(super) fn check_delivered_on(
+    pub(crate) fn check_delivered_on(
         &self,
         operator: &OperatorId,
         bundle: &KernelBundleIdentity,
@@ -490,7 +504,7 @@ impl Runtime {
                 .observe(observation)
                 .map_err(KernelPromotionError::Controller)?;
             if let ObservationOutcome::RolledBack(record) = &outcome {
-                runtime.pin_rolled_back(operator, promotion, record.to);
+                runtime.pin_rolled_back(operator, promotion, record);
             }
             Ok(outcome)
         })
@@ -509,7 +523,7 @@ impl Runtime {
                 .controller
                 .request_rollback_because(reason)
                 .map_err(KernelPromotionError::Controller)?;
-            runtime.pin_rolled_back(operator, promotion, record.to);
+            runtime.pin_rolled_back(operator, promotion, &record);
             Ok(record)
         })
     }
@@ -518,14 +532,18 @@ impl Runtime {
         &mut self,
         operator: &OperatorId,
         promotion: &mut OperatorPromotion,
-        to: PreparedKernelGeneration,
+        record: &RollbackRecord,
     ) {
+        let cause = || KernelPinCause::Rollback(record.clone());
         let pinned = self
-            .generation_bundle(operator, to)
-            .is_some_and(|bundle| self.swap_kernel_pin(operator, bundle.as_ref()).is_ok());
+            .generation_bundle(operator, record.to)
+            .is_some_and(|bundle| {
+                self.change_kernel_pin(operator, bundle.as_ref(), cause())
+                    .is_ok()
+            });
         if !pinned {
             // Unpinning is never refused.
-            let _ = self.swap_kernel_pin(operator, None);
+            let _ = self.change_kernel_pin(operator, None, cause());
             promotion.controller.continue_from(BUILT_IN);
         }
         // The regressed kernel is not one to swap back to.
