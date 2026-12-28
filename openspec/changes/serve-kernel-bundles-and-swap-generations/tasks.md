@@ -64,6 +64,7 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 4.3 and 
   - evidence from another target (refused);
   - a regression after promotion (rolled back and barred).
   - Note (2026-12-25): `magnetar-runtime/src/first_native_runtime/kernel_promotion_tests.rs`: the measurements go through `compare_interleaved` and `submit_kernel_evidence` on a production model with a scripted Provider, and check which kernel serves.
+- [ ] 3.6 Find the cause of the candidate's late first token. In the trials on the RTX 3060 (run 52244288748) the candidate's median TTFT is about 1.7 ms above the incumbent's, even when both arms run the same image (28.24 against 26.59 ms, and 29.50 against 27.82 ms). Until it is found, a GPU run cannot tell whether a TTFT regression is the kernel's, and the decision of `external-against-built-in` is not a fair comparison (task 3.2 stays unticked for it).
 
 ## 4. Adversarial and concurrency tests
 
