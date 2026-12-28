@@ -1,3 +1,5 @@
+2026-12-28: archived with 5.2 open. The export serves any mixture-of-experts Component, but no ranking exists for another one yet: `build-expert-rankings-from-routing-traces` builds them, and its section 3 serves them.
+
 ## 1. Contract
 
 - [x] 1.1 Define contract 1.20.0 in `magnetar-component-api`: the optional `expert-priors` export and its `expert-popularity` types, the checksum, the provenance row, the cargo feature and the README range. It passes the crate's fmt, clippy, tests (including the additivity check), the `wasm32-wasip2` build and the docs, on branch `claude/expert-popularity`.
@@ -34,5 +36,5 @@
 
 ## 5. Rankings of our own
 
-- [x] 5.1 Propose a change that builds a ranking from Magnetar's routing traces (the trace of `MAGNETAR_CUDA_EXPERT_TRACE`, read by `tools/expert_policy_replay.py`), with the prompts it is built from and how a ranking is declared representative. Done: the change is [`build-expert-rankings-from-routing-traces`](../build-expert-rankings-from-routing-traces/proposal.md) — a `tools/` builder emitting STRP v1 plus a provenance sidecar, a prompts manifest declaring what a ranking is representative of (design D2), the same 1.20.0 export serving the output with no WIT change, and a held-out-prompt measurement deciding whether a built ranking stays (design D4).
+- [x] 5.1 Propose a change that builds a ranking from Magnetar's routing traces (the trace of `MAGNETAR_CUDA_EXPERT_TRACE`, read by `tools/expert_policy_replay.py`), with the prompts it is built from and how a ranking is declared representative. Done: the change is [`build-expert-rankings-from-routing-traces`](../../build-expert-rankings-from-routing-traces/proposal.md) — a `tools/` builder emitting STRP v1 plus a provenance sidecar, a prompts manifest declaring what a ranking is representative of (design D2), the same 1.20.0 export serving the output with no WIT change, and a held-out-prompt measurement deciding whether a built ranking stays (design D4).
 - [ ] 5.2 Serve its rankings for other mixture-of-experts Components through the same export.

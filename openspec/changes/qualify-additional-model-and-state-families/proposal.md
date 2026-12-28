@@ -36,7 +36,7 @@ Existing contracts to reuse:
 
 - `B01`: [`execute-native-half-precision`](../execute-native-half-precision/proposal.md).
 - `B07`: [`qualify-fusion-and-optimized-attention`](../qualify-fusion-and-optimized-attention/proposal.md).
-- `C02`: [`cache-and-optimize-prepared-graphs`](../cache-and-optimize-prepared-graphs/proposal.md).
+- `C02`: [`cache-and-optimize-prepared-graphs`](../archive/2026-12-28-cache-and-optimize-prepared-graphs/proposal.md).
 - `D06`: [`operate-paged-kv-storage`](../archive/2026-12-20-operate-paged-kv-storage/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
