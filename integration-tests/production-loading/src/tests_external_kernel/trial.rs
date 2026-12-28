@@ -234,7 +234,7 @@ fn a_loaded_model_measures_real_kernels() {
 /// Its timings mean nothing, so neither do its decisions.
 #[test]
 fn a_loaded_model_measures_kernels_without_a_device() {
-    without_a_device(|bench| {
+    without_a_device(ReferenceCpuProvider::new(), |bench| {
         let (_, phase) = measure_kernels(bench);
         assert!(!phase.is_running(), "{phase:?}");
     });
