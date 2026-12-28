@@ -1077,7 +1077,7 @@ fn benchmark_record_missing_driver_spread_latency_or_context_is_refused() {
 // Registry wiring
 // ---------------------------------------------------------------------
 
-use crate::kernel::{KernelAdvertisement, KernelObservationKind};
+use crate::kernel::{KernelAdvertisement, KernelMemoryClass, KernelObservationKind};
 use crate::kernel_artifact::KernelArtifactTrust as Trust;
 use crate::kernel_benchmark::BenchmarkStalenessReason;
 use crate::kernel_registry::KernelSelectionResult;
@@ -1580,6 +1580,39 @@ fn another_providers_kernel_never_names_why_a_selection_failed() {
             KernelCandidateRejection::DTypeUnsupported
         );
     }
+}
+
+/// A memory class the Kernel does not take excludes it before ranks count.
+#[test]
+fn a_better_ranked_kernel_without_the_memory_class_is_not_selected() {
+    let mut registry = KernelRegistry::new();
+    for (name, class, rank) in [
+        ("host", KernelMemoryClass::Host, "0"),
+        ("device", KernelMemoryClass::Device, "5"),
+    ] {
+        let mut advertisement = KernelAdvertisement::new(registry_kernel(name));
+        advertisement
+            .performance_hints
+            .insert("fallback-rank".into(), rank.into());
+        advertisement.memory_classes.insert(class);
+        registry
+            .register_fixture_advertisement(advertisement)
+            .expect("registers");
+    }
+    let asking = |class: KernelMemoryClass| {
+        let mut request = registry_request();
+        request.memory_class_requirements.insert(class);
+        request
+    };
+    assert_eq!(served(&registry, &registry_request()), "host");
+    assert_eq!(
+        served(&registry, &asking(KernelMemoryClass::Device)),
+        "device"
+    );
+    assert_eq!(
+        refused(&registry, &asking(KernelMemoryClass::Unified)),
+        KernelCandidateRejection::MemoryClassUnsupported
+    );
 }
 
 #[test]
