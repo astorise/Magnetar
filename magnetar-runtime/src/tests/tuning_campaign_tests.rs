@@ -80,7 +80,10 @@ fn submit(
     now: u64,
     evidence: AbEvidence,
 ) -> Result<CampaignPhase, TuningCampaignError> {
-    campaign.submit_evidence(now, evidence, &target(), &PromotionPolicy::default())
+    let policy = PromotionPolicy::default()
+        .with_qualified_workloads(["qwen-128-token"])
+        .expect("policy");
+    campaign.submit_evidence(now, evidence, &target(), &policy)
 }
 
 fn sample(candidate_p95_us: u64, incumbent_p95_us: u64) -> CanarySample {

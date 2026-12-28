@@ -21,6 +21,7 @@ use magnetar_runtime::{
 };
 
 const PAIRS: u32 = 10;
+const WORKLOAD: &str = "two-short-prompts";
 
 const BOOTSTRAP: Bootstrap = Bootstrap {
     resamples: DEFAULT_RESAMPLES,
@@ -36,7 +37,7 @@ fn workload(bench: &Bench<'_>) -> KernelTrialWorkload {
         max_generation_millis: None,
     };
     KernelTrialWorkload {
-        id: "two-short-prompts".into(),
+        id: WORKLOAD.into(),
         requests: bench.prompts[..2].iter().map(request).collect(),
         primary: PrimaryLatency::Tpot,
     }
@@ -197,7 +198,9 @@ fn measure_kernels(bench: &Bench<'_>) -> ([PromotionDecision; 2], CampaignPhase)
         .start_kernel_promotions(
             &operator,
             target,
-            PromotionPolicy::default(),
+            PromotionPolicy::default()
+                .with_qualified_workloads([WORKLOAD])
+                .expect("a policy"),
             ObservationWindows::new(1, 1).expect("windows"),
         )
         .expect("promotions start");

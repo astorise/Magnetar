@@ -1202,7 +1202,9 @@ fn assert_not_promoted_from(
         .start_kernel_promotions(
             operator,
             target.clone(),
-            PromotionPolicy::default(),
+            PromotionPolicy::default()
+                .with_qualified_workloads(["decode"])
+                .expect("policy"),
             windows,
         )
         .expect("starts");
