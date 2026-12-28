@@ -118,7 +118,10 @@ digest (`sha256:<64 lowercase hex>`). An entry is ignored if:
 A layout of another version, an index over 1 MiB or one that names more than 256
 manifests is refused whole. If two images name one bundle, the first in the
 index is used. An entry of `kernel_sources` that cannot serve the bundle does
-not hide the next one.
+not hide the next one. A file of the layout that is a symbolic link is refused.
+A link in place of the `blobs` directory is followed: only the operator should be
+able to write in the layout, and the bytes read are checked against their digests
+either way.
 
 Three digests stay apart. The image digest is what a registry addresses. The
 layer digest is the transport digest, which the gateway checks against the bytes
