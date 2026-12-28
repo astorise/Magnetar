@@ -4,7 +4,7 @@
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
 - [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
 
-- [ ] 1.4 Concrete contract migration: reconcile `multi-device-placement` / "Kernel Registry Candidate Selection Is Provider-Ranked, Not Provider-Filtered By Affinity" with "Kernel Candidate Enumeration Is Distinct From Affinity Safe Selection" and test both old baseline and new qualified profile.
+- [x] 1.4 Concrete contract migration: reconcile `multi-device-placement` / "Kernel Registry Candidate Selection Is Provider-Ranked, Not Provider-Filtered By Affinity" with "Kernel Candidate Enumeration Is Distinct From Affinity Safe Selection" and test both old baseline and new qualified profile.
 
 ## 2. C01 Measured benchmark to selection pipeline
 
@@ -47,7 +47,7 @@ Left open, with reasons:
 
 - 1.1, 1.2: choice of the initial supported profile, hardware, checkpoint, numeric and SLO thresholds are owner decisions and need real hardware.
 - 1.3: no WIT change was made. An additive versioned extension is not needed by the pure-Rust slice and needs an owner decision.
-- 1.4: migration of the `multi-device-placement` requirement and its registry tests are outside this slice. The spec delta is applied at archive time.
+- 1.4 (2026-12-28): `KernelRegistry::select` excludes a Kernel of another Provider or Device than the request is bound to before it ranks, and lists it with `ResourceAffinityConflict`. Measured selection takes its candidates from there, so a faster foreign record promotes nothing. A request bound to no Provider still ranks every Provider, as before. The rule the main spec still states (rank every Provider, the caller filters) stopped a loaded model: with a better-ranked Provider registered beside its own, planning failed on the first node. The spec delta is applied at archive time.
 - 2.1: real `KernelBenchmark` records enter through `MeasurementRecord::from_benchmark_record`. The route through `KernelPerformanceModel` and `KernelSelectionPolicy` is not wired, and real campaign evidence needs hardware (5.4).
 - 4.1: the pin, per-axis disable and safe-boundary rollback state exists, but it is not wired to `KernelRegistry` promotion or rollback, to an operator surface, or to in-flight work leases.
 - 5.1: fmt, clippy (`-D warnings`) on `magnetar-kernel` and `magnetar-runtime`, layering check, `cargo test --workspace` (2423 passed) and the wasm32 check pass in this repository. The extension repositories were not touched or checked.
