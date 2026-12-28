@@ -8,6 +8,10 @@
 
 use std::collections::BTreeMap;
 
+use magnetar_kernel::{
+    KERNEL_MANIFEST_DIGEST_ANNOTATION, KernelExchangeArchiveLimits, KernelManifestLimits,
+    validate_kernel_exchange_archive,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -155,6 +159,22 @@ pub fn build_artifact_manifest(
         "org.magnetar.artifact-manifest-media-type".to_string(),
         kind.manifest_media_type().to_string(),
     );
+    // The Runtime looks a bundle up by the digest of its kernel manifest. A
+    // bundle whose manifest or blobs are not valid is not published.
+    if kind == ArtifactKind::KernelExchangeBundle {
+        let contents = validate_kernel_exchange_archive(
+            layer_bytes,
+            &KernelManifestLimits::default(),
+            &KernelExchangeArchiveLimits::default(),
+        )
+        .map_err(|error| {
+            ReleasePublishError::Metadata(format!("invalid Kernel Exchange Bundle: {error}"))
+        })?;
+        annotations.insert(
+            KERNEL_MANIFEST_DIGEST_ANNOTATION.to_string(),
+            contents.validated.digest.to_string(),
+        );
+    }
 
     let mut layers = vec![OciDescriptor {
         media_type: kind.layer_media_type().to_string(),
@@ -280,11 +300,10 @@ pub fn build_evidence_referrer_manifest(
 mod tests {
     use super::*;
 
-    /// A plausible gzip header (magic bytes, deflate method, no flags)
-    /// followed by arbitrary payload -- real enough to satisfy
-    /// [`looks_like_gzip`] without needing a real compressor in this
-    /// crate's own test dependencies.
-    const GZIP_MAGIC_FIXTURE: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03fake gzip payload";
+    /// The bundle this repository published to GHCR.
+    const BUNDLE: &[u8] = include_bytes!(
+        "../../../../magnetar-kernel/fixtures/kernels/cpu-reference-matmul.kernel-bundle.tar.gz"
+    );
 
     #[test]
     fn component_layer_uses_the_component_media_type() {
@@ -305,7 +324,7 @@ mod tests {
     fn kernel_bundle_layer_uses_the_kernel_bundle_media_type() {
         let built = build_artifact_manifest(
             ArtifactKind::KernelExchangeBundle,
-            GZIP_MAGIC_FIXTURE,
+            BUNDLE,
             "demo-kernel",
             None,
         )
@@ -314,6 +333,56 @@ mod tests {
             built.manifest.layers[0].media_type,
             "application/vnd.magnetar.kernel-bundle.v1+tar+gzip"
         );
+    }
+
+    #[test]
+    fn a_kernel_bundle_names_the_digest_of_its_kernel_manifest() {
+        let built = build_artifact_manifest(
+            ArtifactKind::KernelExchangeBundle,
+            BUNDLE,
+            "demo-kernel",
+            None,
+        )
+        .unwrap();
+        let contents = validate_kernel_exchange_archive(
+            BUNDLE,
+            &KernelManifestLimits::default(),
+            &KernelExchangeArchiveLimits::default(),
+        )
+        .unwrap();
+        let named = &built.manifest.annotations.unwrap()[KERNEL_MANIFEST_DIGEST_ANNOTATION];
+        assert_eq!(*named, contents.validated.digest.to_string());
+        assert!(is_sha256_digest(named));
+        // The transport digest is another one.
+        assert_ne!(*named, built.layer_digest);
+    }
+
+    #[test]
+    fn gzip_bytes_that_hold_no_valid_kernel_bundle_are_rejected() {
+        let mut truncated = BUNDLE.to_vec();
+        truncated.truncate(BUNDLE.len() / 2);
+        let fake = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03fake gzip payload";
+        for bytes in [&truncated[..], &fake[..]] {
+            let result = build_artifact_manifest(
+                ArtifactKind::KernelExchangeBundle,
+                bytes,
+                "demo-kernel",
+                None,
+            );
+            assert!(matches!(result, Err(ReleasePublishError::Metadata(_))));
+        }
+    }
+
+    #[test]
+    fn only_a_kernel_bundle_carries_the_kernel_manifest_digest() {
+        for (kind, sidecar) in [
+            (ArtifactKind::ComponentArtifact, Some(&b"component: {}"[..])),
+            (ArtifactKind::ConformanceFixture, None),
+        ] {
+            let built = build_artifact_manifest(kind, b"bytes", "demo", sidecar).unwrap();
+            let annotations = built.manifest.annotations.unwrap();
+            assert!(!annotations.contains_key(KERNEL_MANIFEST_DIGEST_ANNOTATION));
+        }
     }
 
     #[test]

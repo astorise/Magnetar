@@ -67,7 +67,7 @@ pub(crate) fn put(directory: &str, name: &Delivery, content: &Delivery) {
     .unwrap();
 }
 
-fn runtime(config: RuntimeConfig) -> (Runtime, Arc<Script>) {
+pub(crate) fn runtime(config: RuntimeConfig) -> (Runtime, Arc<Script>) {
     let provider = ScriptedProvider::new();
     let script = provider.script.clone();
     let runtime = Runtime::builder()
@@ -78,14 +78,14 @@ fn runtime(config: RuntimeConfig) -> (Runtime, Arc<Script>) {
     (runtime, script)
 }
 
-fn configured(delivery: &Delivery, sources: &[&str]) -> RuntimeConfig {
+pub(crate) fn configured(delivery: &Delivery, sources: &[&str]) -> RuntimeConfig {
     RuntimeConfig {
         kernel_sources: sources.iter().map(|source| (*source).to_owned()).collect(),
         ..pinning(delivery)
     }
 }
 
-fn deliver(
+pub(crate) fn deliver(
     runtime: &mut Runtime,
     delivery: &Delivery,
     source: &dyn KernelArtifactSource,
@@ -102,12 +102,10 @@ fn deliver(
 }
 
 fn directory(locator: &str) -> KernelBundleDirectory {
-    KernelBundleDirectory {
-        locator: locator.to_owned(),
-    }
+    KernelBundleDirectory::at(locator)
 }
 
-fn not_found(runtime: &Runtime, digest: &KernelBlobDigest) {
+pub(crate) fn not_found(runtime: &Runtime, digest: &KernelBlobDigest) {
     match runtime.resolve_kernel_bundle(digest) {
         Err(SourceError::Unavailable { reason }) => {
             assert!(reason.contains("no configured"), "{reason}")

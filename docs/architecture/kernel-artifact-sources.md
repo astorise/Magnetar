@@ -82,18 +82,50 @@ kernel-package Component: the embedding deployment loads it.
 ## Bundle directories
 
 `Runtime::resolve_kernel_bundle` takes a manifest digest and returns the first
-entry of `kernel_sources`, in sorted order, that holds the bundle, as a
-`KernelBundleDirectory` (a `LocalPath` source) with a descriptor. The bundle is
-the regular file `<64 lowercase hex of the manifest digest>.tar` directly in
-that directory. Other names, subdirectories and symbolic links are ignored. The
-size is that of the file, never the Component's claim. `deliver_kernel` then
-checks the locator and the content as for any source.
+entry of `kernel_sources`, in sorted order, that holds the bundle, with a
+descriptor. An entry that holds a file named `oci-layout` is an OCI image layout
+(next section). Any other is a `KernelBundleDirectory` (a `LocalPath` source).
+There, the bundle is the regular file
+`<64 lowercase hex of the manifest digest>.tar` directly in the directory. Other
+names, subdirectories and symbolic links are ignored. The size is that of the
+file, never the Component's claim. `deliver_kernel` then checks the locator and
+the content as for any source.
 
 Only the operator's configuration names directories, by absolute paths: any
 other entry is skipped here. Only the operator should be able to write in them.
 A process that swaps a file while it is being read cannot have another kernel
-accepted, but a FIFO put there at that moment would block the delivery. There is
-no OCI client, so an OCI registry is not read.
+accepted, but a FIFO put there at that moment would block the delivery.
+
+## OCI image layouts
+
+`KernelBundleLayout` (an `OciLocator` source) reads a directory laid out by the
+OCI Image Layout Specification, version 1.0.0: what `release-publish
+oci-manifest` writes, and what a registry client copies an image into, for
+example `oras cp --to-oci-layout`. The Runtime has no registry client: it never
+opens a connection, follows no tag, and holds no registry credential. The
+operator copies the image and configures the directory.
+
+A bundle is an image manifest that `index.json` names, with exactly one layer of
+type `application/vnd.magnetar.kernel-bundle.v1+tar+gzip` and the annotation
+`org.magnetar.kernel-manifest-digest`, whose value is the bundle's manifest
+digest (`sha256:<64 lowercase hex>`). An entry is ignored if:
+
+- it is something else, such as a Component or an evidence referrer;
+- its manifest is over 64 KiB, or is not the content its size and digest name;
+- it has no annotation. That is the case of a bundle published before
+  `release-publish` wrote one.
+
+A layout of another version, an index over 1 MiB or one that names more than 256
+manifests is refused whole. If two images name one bundle, the first in the
+index is used. An entry of `kernel_sources` that cannot serve the bundle does
+not hide the next one.
+
+Three digests stay apart. The image digest is what a registry addresses. The
+layer digest is the transport digest, which the gateway checks against the bytes
+it reads. The kernel manifest digest is the bundle's identity: the annotation
+only claims it, and the delivery refuses a bundle whose own manifest has another
+one. A bundle has the same identity whether a Component embeds it or a layout
+holds it.
 
 ## Trust versus execution permission
 

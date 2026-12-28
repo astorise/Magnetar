@@ -902,7 +902,9 @@ dependencies = [
 name = "release-publish"
 version = "0.1.0"
 dependencies = [
+ "magnetar-kernel",
  "magnetar-roadmap-contracts",
+ "magnetar-runtime",
  "serde",
  "serde_json",
  "sha2 0.11.3",

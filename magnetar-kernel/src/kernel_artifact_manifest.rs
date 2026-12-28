@@ -161,6 +161,12 @@ pub const KERNEL_MANIFEST_SCHEMA_MAJOR: u32 = 1;
 pub const KERNEL_MANIFEST_SCHEMA_MINOR: u32 = 0;
 pub const KERNEL_MANIFEST_FILE_NAME: &str = "kernel.manifest.json";
 pub const KERNEL_MANIFEST_MEDIA_TYPE: &str = "application/vnd.magnetar.kernel-manifest.v1+json";
+/// The OCI media type of a published bundle's archive.
+pub const KERNEL_BUNDLE_MEDIA_TYPE: &str = "application/vnd.magnetar.kernel-bundle.v1+tar+gzip";
+/// The annotation of a published bundle's OCI manifest that names the digest of
+/// its kernel manifest, so a reader finds a bundle without opening every one.
+/// It is a claim: only the bundle's own manifest identifies it.
+pub const KERNEL_MANIFEST_DIGEST_ANNOTATION: &str = "org.magnetar.kernel-manifest-digest";
 pub const KERNEL_BLOB_DIGEST_ALGORITHM: &str = "sha256";
 
 fn sha256_hex(bytes: &[u8]) -> String {
