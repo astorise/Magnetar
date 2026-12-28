@@ -1202,6 +1202,19 @@ impl ComponentGraphCache {
         (graph, total_fused)
     }
 
+    /// How many times plans were prepared for the graphs cached now (tests).
+    #[cfg(test)]
+    pub(in crate::first_native_runtime) fn plan_preparations(&self) -> u64 {
+        let entries = self.entries.lock().unwrap();
+        entries
+            .iter()
+            .map(|(_, graphs)| match graphs {
+                CachedComponentGraph::Pair(graphs) => graphs.preparations(),
+                CachedComponentGraph::Extend(graphs) => graphs.preparations(),
+            })
+            .sum()
+    }
+
     /// How many prepared plans, or plan pairs, are cached (tests).
     #[cfg(test)]
     pub(in crate::first_native_runtime) fn cached_plan_count(&self) -> usize {

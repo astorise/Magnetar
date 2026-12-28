@@ -16,6 +16,7 @@
 use std::{error::Error, fmt};
 
 use super::*;
+use crate::device::DeviceId;
 use crate::tuning_campaign::{StopReason, TuningCampaign};
 use crate::tuning_policy::{
     DisabledOptimizationError, Optimization, select_path_under, validate_disabled_optimizations,
@@ -101,6 +102,14 @@ pub enum KernelPromotionError {
     UndeclaredArchitecture {
         architecture: String,
     },
+    /// The Provider does not say what the Device is.
+    UnreportedHardware,
+    /// The Provider reports other hardware than the target: another driver, or
+    /// another set of CPU features.
+    OtherHardware {
+        target: String,
+        reported: Vec<String>,
+    },
     /// No bundle of the operator has this number.
     UnknownGeneration(PreparedKernelGeneration),
     /// The candidate was delivered to another Provider than the target's.
@@ -145,6 +154,14 @@ impl fmt::Display for KernelPromotionError {
             Self::UndeclaredArchitecture { architecture } => {
                 write!(f, "the Provider prepares no kernel for '{architecture}'")
             }
+            Self::UnreportedHardware => {
+                f.write_str("the Provider does not report what the Device is")
+            }
+            Self::OtherHardware { target, reported } => write!(
+                f,
+                "the target is '{target}' and the Provider reports '{}'",
+                reported.join("', '")
+            ),
             Self::UnknownGeneration(generation) => {
                 write!(f, "no bundle is generation {}", generation.value())
             }
@@ -281,9 +298,30 @@ impl Runtime {
             .unwrap_or(BUILT_IN)
     }
 
+    /// The hardware target of `device`, as its Provider reports it: what
+    /// evidence measured here is evidence for.
+    pub fn hardware_target(
+        &self,
+        provider: &str,
+        device: &DeviceId,
+    ) -> Result<HardwareTarget, KernelPromotionError> {
+        let reported = self
+            .providers()
+            .provider_arc(provider)
+            .ok_or_else(|| KernelPromotionError::UnknownProvider {
+                provider: provider.to_owned(),
+            })?
+            .hardware_identity(device)
+            .ok_or(KernelPromotionError::UnreportedHardware)?;
+        HardwareTarget::new(provider, reported.device, reported.driver_major)
+            .map_err(KernelPromotionError::Controller)
+    }
+
     /// Starts deciding the promotions of `operator` on `target`, from what
-    /// serves it now. The target's driver or runtime major version is the
-    /// caller's word: no Provider reports it.
+    /// serves it now. The target must be hardware the Provider prepares kernels
+    /// for, and what it reports of it ([`Self::hardware_target`]). Its driver or
+    /// runtime major version is the caller's word where the Provider reports
+    /// nothing.
     pub fn start_kernel_promotions(
         &mut self,
         operator: &OperatorId,
@@ -303,14 +341,29 @@ impl Runtime {
                 provider: target.provider().to_owned(),
             })?;
         let architecture = architecture_of(&target);
-        if !provider.kernel_preparation_api().is_some_and(|api| {
-            api.capability()
-                .targets
-                .iter()
-                .any(|declared| declared.architecture == architecture)
-        }) {
+        let mut declared = provider
+            .kernel_preparation_api()
+            .map(|api| api.capability().targets)
+            .unwrap_or_default();
+        declared.retain(|declared| declared.architecture == architecture);
+        if declared.is_empty() {
             return Err(KernelPromotionError::UndeclaredArchitecture {
                 architecture: architecture.to_owned(),
+            });
+        }
+        let mut reported = Vec::new();
+        for declared in &declared {
+            match self.hardware_target(target.provider(), declared.device.id()) {
+                Ok(found) if reported.contains(&found) => {}
+                Ok(found) => reported.push(found),
+                Err(KernelPromotionError::UnreportedHardware) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !reported.is_empty() && !reported.contains(&target) {
+            return Err(KernelPromotionError::OtherHardware {
+                target: target.key(),
+                reported: reported.iter().map(HardwareTarget::key).collect(),
             });
         }
         let active = self.generation_in_force(operator);

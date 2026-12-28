@@ -173,6 +173,14 @@ pub trait Provider: Send + Sync {
         let _ = device;
         None
     }
+
+    /// What one of this Provider's Devices is, read from the Device and its
+    /// driver. `None` means not reported: the Runtime then takes the caller's
+    /// word for the hardware that promotion evidence was measured on.
+    fn hardware_identity(&self, device: &DeviceId) -> Option<crate::hardware::HardwareIdentity> {
+        let _ = device;
+        None
+    }
 }
 
 /// A Provider-agnostic tensor value (`define-provider-prepared-kernel-execution-contract`):
