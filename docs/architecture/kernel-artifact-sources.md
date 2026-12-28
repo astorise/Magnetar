@@ -417,7 +417,9 @@ was revoked or released, an arm did not dispatch its kernel (or the built-in arm
 dispatched a delivered one), an incumbent warm-up request failed, or a run had
 no latency to measure. Another operator's change of pins ends it too.
 
-A trial has not run on CUDA.
+On an RTX 3060 (run 52244288748) a trial of one image under two identities found
+no significant gain, as it should, but gave the candidate a TTFT 1.7 ms longer.
+Its cause is not known: until it is, a TTFT guard can reject a sound candidate.
 
 ### Hold
 
