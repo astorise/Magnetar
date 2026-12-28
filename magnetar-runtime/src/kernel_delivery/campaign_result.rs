@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::*;
+use crate::ab_comparison::AbSpec;
 use crate::device::DeviceId;
 use crate::kernel_artifact_manifest::{
     KernelManifestLimits, parse_operator, scan_manifest_structure,
@@ -16,7 +17,7 @@ use crate::kernel_artifact_manifest::{
 use crate::kernel_artifact_source::signed_digest_string;
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardComparison, GuardSet, HardwareTarget, PromotionRecord,
-    TuningPromotionError, is_identifier,
+    TrialFigures, TuningPromotionError, is_identifier,
 };
 
 /// The schema of a campaign result. It also tells the document apart from
@@ -428,18 +429,23 @@ impl Runtime {
         // The runtime's own reading at submission, as a trial takes it at its
         // start. The signed document has no loaded figure.
         let loaded_memory_bytes = self.memory_in_use(&result.target, &device);
-        let evidence = AbEvidence {
+        // The bundle was found delivered above, so it has a number; a refusal
+        // here is the same one as for an undelivered candidate.
+        let candidate = self
+            .kernel_generation(operator, Some(&bundle))
+            .ok_or_else(|| Refusal::NotDelivered {
+                candidate: result.candidate.clone(),
+            })?;
+        let spec = AbSpec {
             evidence_id: result.id,
-            target: result.target,
             workload_id: result.workload,
-            // The bundle was found delivered above, so it has a number; a
-            // refusal here is the same one as for an undelivered candidate.
-            candidate: self
-                .kernel_generation(operator, Some(&bundle))
-                .ok_or_else(|| Refusal::NotDelivered {
-                    candidate: result.candidate.clone(),
-                })?,
+            target: result.target,
+            candidate,
             incumbent: self.generation_in_force(operator),
+            free_device_memory_bytes,
+            loaded_memory_bytes,
+        };
+        let figures = TrialFigures {
             interleaved: result.interleaved,
             candidate_runs: result.candidate_runs,
             incumbent_runs: result.incumbent_runs,
@@ -449,9 +455,8 @@ impl Runtime {
             guards: result.guards,
             candidate_peak_memory_bytes: result.candidate_peak_memory_bytes,
             candidate_p95_latency_us: result.candidate_p95_latency_us,
-            free_device_memory_bytes,
-            loaded_memory_bytes,
         };
+        let evidence = AbEvidence::from_verified_signed_result(spec, figures);
         let record = self
             .submit_kernel_evidence(operator, evidence, operator_approves_manual)
             .map_err(Refusal::Promotion)?;
