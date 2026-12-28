@@ -1,8 +1,11 @@
 ## 1. Scope and compatibility
 
-- [ ] 1.1 Reconcile C01, C05, C09 with the existing contracts linked in proposal.md and record the exact initial supported profile.
-- [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.1 Reconcile C01, C05, C09 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+  - Note (2026-12-28): in [design.md](design.md#initial-supported-profile-tasks-11-to-13). It replaces what the implementation notes below say of 1.1 to 1.3.
+- [x] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
+  - Note (2026-12-28): settled by owner decisions A1, A2, A3 and A6, not by a measurement. The same section lists them, and the exit gates that are still open.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+  - Note (2026-12-28): no WIT is needed. A Component does not see which kernel runs, and the pin, the evidence and the disables are Rust configuration of the host.
 
 - [ ] 1.4 Concrete contract migration: reconcile `multi-device-placement` / "Kernel Registry Candidate Selection Is Provider-Ranked, Not Provider-Filtered By Affinity" with "Kernel Candidate Enumeration Is Distinct From Affinity Safe Selection" and test both old baseline and new qualified profile.
 
