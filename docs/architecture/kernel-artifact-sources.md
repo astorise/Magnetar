@@ -201,19 +201,20 @@ These are contract checks. The Runtime's tests use a scripted Provider. The
 CUDA Provider prepares CUBINs; no other Provider prepares anything.
 
 `tools/kernel-bundle-fixture` compiles checked-in `silu-mul` and `rmsnorm`
-sources with NVRTC and signs them with the caller's key. The Device test
+sources with NVRTC and signs them with the caller's key; its `rmsnorm` binds the
+weight, as most models do. The Device test
 `external_kernel_serves_a_real_checkpoint` of
 `integration-tests/production-loading` qualifies them against the Reference CPU
-and serves `silu-mul` pinned on Qwen2.5-0.5B (the `external-kernel` group of the
-GPU smoke test). The fixture also writes a `kernel-package` Component at run time
-(`component::kernel_package`): the test gets `silu-mul` from one that embeds it,
-and only resolves `rmsnorm`, which the same Component names. On an RTX 3060 (run
-51790115513, CUDA Provider at `d4d393d8`) both kernels stayed within 1e-6 of the
-Reference CPU, and `silu-mul` gave the built-in kernel's tokens at the same
-speed: 4.28 ms a token against 4.24. The other figures are in the tasks of
+and serves them pinned on Qwen2.5-0.5B, `silu-mul` alone and then both (the
+`external-kernel` group of the GPU smoke test). The fixture also writes a
+`kernel-package` Component at run time (`component::kernel_package`): the test
+gets `silu-mul` from one that embeds it, and `rmsnorm` from a configured
+directory, by the digest the same Component names. On an RTX 3060 (run
+52244288748, CUDA Provider at `e445741e`) both stayed within 2e-6 of the
+Reference CPU and gave the built-in kernels' tokens. `silu-mul` ran at the
+built-in speed, 4.29 ms a token against 4.28; with the fixture's `rmsnorm` beside
+it, 4.41 ms. The other figures are in the tasks of
 `prepare-prebuilt-cuda-kernels`.
-`rmsnorm` is not served there: the model binds its weight, and the CUDA
-Provider prepares only the form without one.
 
 ## Runtime delivery
 
@@ -304,8 +305,11 @@ an experiment control.
 
 `start_kernel_promotions` gives one operator a `TargetPromotionController` on a
 `HardwareTarget`: a registered Provider, an architecture (or CPU model) it
-prepares kernels for, and a driver or runtime major version. No Provider reports
-that version, so it is the caller's word. A generation is what serves the
+prepares kernels for, and a driver or runtime major version.
+`Runtime::hardware_target` gives the one a Provider reports of a Device
+(`Provider::hardware_identity`), and promotions do not start on another. A
+Provider that reports nothing leaves the driver version, and a CPU's features,
+to the caller's word. A generation is what serves the
 operator: 0 is the built-in kernels, and `kernel_generation` numbers each
 delivered bundle. A bundle keeps its number once released and delivered again.
 
@@ -413,7 +417,9 @@ was revoked or released, an arm did not dispatch its kernel (or the built-in arm
 dispatched a delivered one), an incumbent warm-up request failed, or a run had
 no latency to measure. Another operator's change of pins ends it too.
 
-A trial has not run on CUDA.
+On an RTX 3060 (run 52244288748) a trial of one image under two identities found
+no significant gain, as it should, but gave the candidate a TTFT 1.7 ms longer.
+Its cause is not known: until it is, a TTFT guard can reject a sound candidate.
 
 ### Hold
 
