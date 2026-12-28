@@ -25,6 +25,12 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 4.3 and 
   - Note (2026-12-25, 2.4): an accepted promotion (task 3.4) now swaps the pin of a delivered bundle. Still missing: promotion of generations of one `KernelId`.
   - Note (2026-12-25, 2.5): `kernel_swap_report` lists each delivered kernel with its bundle, operator, state and the plans holding it while it drains, and counts swaps, rollbacks, revocations and releases. Missing: promotions, and counts per generation of one `KernelId`.
   - Note (2026-12-25, 2.5): `kernel_promotion_report` gives an operator's promotion decisions, rollbacks and barred bundles. Still missing: counts per generation of one `KernelId`.
+  - Note (2026-12-28): `kernel_generation_leases.rs` and its tests, cited above, are removed (design D3). Where its rules are tested on the live path, in `magnetar-runtime/src/first_native_runtime/`:
+    - a kernel is released only once nothing holds it, at a request's end, cancellation or drop: `kernel_release_tests.rs` (`a_replaced_kernel_waits_for_every_request_that_holds_it`, `an_abandoned_session_holds_no_kernel`);
+    - a cached recording does not keep a kernel, and is not replayed under other kernels: `recordings_of_a_replaced_set_stay_until_it_has_no_holder` there, `a_pooled_recording_is_replayed_only_under_its_pins` and `a_requests_capture_is_not_replayed_under_other_pins` in `kernel_delivery_tests.rs`;
+    - a promotion changes no running plan, and a rollback works within its window only: `a_swap_leaves_each_request_on_its_generation` there, `an_operator_can_roll_back_within_the_rollback_window` and `the_end_of_the_rollback_window_releases_the_replaced_kernel` in `kernel_promotion_tests.rs`;
+    - each revocation policy at a step boundary: `session_steps/tests/revocation_tests.rs`;
+    - a hundred swaps leave nothing behind: `repeated_swaps_leave_nothing_behind` in `kernel_release_tests.rs`.
 
 ## 3. Promotion policy (design D6)
 
