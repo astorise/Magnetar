@@ -31,6 +31,7 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 4.3 and 
 - [ ] 3.1 Hardware target identity (Provider, Device architecture or CPU model with features, driver or runtime major version); evidence and promotions keyed on it.
   - Note: `HardwareTarget` in `magnetar-runtime/src/tuning_promotion.rs`; `decide_promotion` and `TargetPromotionController` refuse evidence for another target. Not wired: no Provider reports its target from a real device, so the task stays unticked.
   - Note (2026-12-25): `Runtime::start_kernel_promotions` checks the target's Provider and architecture against what is registered. Missing: no Provider reports its driver version or a CPU's features, so those are the caller's word, and a pin is per operator, not per target.
+  - Note (2026-12-28): `Provider::hardware_identity` reports a Device's architecture (or CPU model with features) and its driver's major version, `Runtime::hardware_target` makes the target of it, and `start_kernel_promotions` refuses any other. A Provider that reports nothing still leaves the caller's word. Missing: a pinned Provider that reports.
 - [ ] 3.2 Interleaved A/B comparison on a qualified workload, off the token path:
   - a policy minimum of 10 runs per generation;
   - a bootstrap 95% interval of the relative gain on the primary latency metric;

@@ -16,8 +16,8 @@ use magnetar_runtime::tuning_promotion::{
     RejectReason,
 };
 use magnetar_runtime::{
-    DeliveredKernel, KernelTrialConfig, KernelTrialWorkload, KernelTuner, KernelTunerConfig,
-    PrimaryLatency,
+    DeliveredKernel, KernelPromotionError, KernelTrialConfig, KernelTrialWorkload, KernelTuner,
+    KernelTunerConfig, PrimaryLatency,
 };
 
 const PAIRS: u32 = 10;
@@ -174,12 +174,19 @@ fn measure_kernels(bench: &Bench<'_>) -> (PromotionDecision, CampaignPhase) {
     let first = bench.deliver(&mut model, &n);
     let twin = bench.deliver(&mut model, &bench.candidate("the same image"));
     let operator = first.operator.clone();
-    let device = DeviceTarget::Accelerator {
-        architecture: bench.architecture.to_owned(),
-    };
-    // No Provider reports its driver, and nothing outside this test reads the
-    // target.
-    let target = HardwareTarget::new(&bench.provider, device, 1).expect("a target");
+    let target = match model.hardware_target(&bench.provider, &bench.device) {
+        // Nothing outside this test reads the target.
+        Err(KernelPromotionError::UnreportedHardware) => {
+            let device = DeviceTarget::Accelerator {
+                architecture: bench.architecture.to_owned(),
+            };
+            HardwareTarget::new(&bench.provider, device, 1)
+                .map_err(KernelPromotionError::Controller)
+        }
+        reported => reported,
+    }
+    .expect("a target");
+    println!("[trial] target {}", target.key());
     model
         .start_kernel_promotions(
             &operator,

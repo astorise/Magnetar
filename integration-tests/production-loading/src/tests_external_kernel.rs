@@ -34,6 +34,7 @@ use magnetar_runtime::OperatorAttributeValue;
 use magnetar_runtime::affinity::{DeviceBinding, ProviderBinding};
 use magnetar_runtime::artifact_signature::PublisherIdentity;
 use magnetar_runtime::device::{Device, DeviceId};
+use magnetar_runtime::hardware::HardwareIdentity;
 use magnetar_runtime::kernel::KernelAdvertisement;
 use magnetar_runtime::kernel_artifact::{
     CompiledKernelArtifactId, KernelArtifactBinding, PreparedKernelId, PreparedKernelIdAllocator,
@@ -205,6 +206,9 @@ impl<P: Provider> Provider for WithoutGatedMatmul<P> {
     }
     fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
         self.0.free_memory_bytes(device)
+    }
+    fn hardware_identity(&self, device: &DeviceId) -> Option<HardwareIdentity> {
+        self.0.hardware_identity(device)
     }
 }
 

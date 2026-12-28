@@ -129,17 +129,7 @@ const PROVIDER_NAMESPACE: &str = "magnetar:provider/";
 // Hardware target identity (serve task 3.1)
 // ---------------------------------------------------------------------
 
-/// The device part of a hardware target.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum DeviceTarget {
-    /// An accelerator identified by its architecture, for example `sm_86`.
-    Accelerator { architecture: String },
-    /// A CPU identified by its model and the set of features it exposes.
-    Cpu {
-        model: String,
-        features: BTreeSet<String>,
-    },
-}
+pub use magnetar_provider_api::hardware::DeviceTarget;
 
 /// The hardware a generation is measured on and promoted on: the Provider, the
 /// Device (architecture, or CPU model with its feature set) and the driver or
