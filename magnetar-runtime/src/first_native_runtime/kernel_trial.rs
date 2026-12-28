@@ -600,7 +600,7 @@ impl ProductionLoadedModel {
 
     /// Runs one arm once: first a warm-up of each, then measured runs that
     /// alternate, the incumbent first. A warm-up is not counted and runs the
-    /// workload three times.
+    /// workload three times. A measured run runs it twice and times the second.
     pub fn step_kernel_trial(
         &mut self,
         trial: &mut KernelTrial,
@@ -733,17 +733,27 @@ impl ProductionLoadedModel {
         }
     }
 
+    /// Runs the workload twice and times the second pass. A change of pins
+    /// ends every cached plan, so the first pass prepares them again, and it
+    /// leaves both arms in the same state whatever ran before the step. Its
+    /// failures, its tokens and its memory count like the second's.
     fn measure(
         &mut self,
         trial: &mut KernelTrial,
         arm: Arm,
         index: usize,
     ) -> Result<RunSample, KernelTrialError> {
-        let pass = self.run_workload(trial)?;
+        let settling = self.run_workload(trial)?;
+        trial.note_free_memory(settling.least_free);
+        if settling.unreported {
+            return Err(KernelTrialError::NoFreeMemory);
+        }
+        let mut pass = self.run_workload(trial)?;
         trial.note_free_memory(pass.least_free);
         if pass.unreported {
             return Err(KernelTrialError::NoFreeMemory);
         }
+        pass.read(settling.least_free);
         let no_latency = KernelTrialError::NoLatency { arm };
         let [primary, ttft, tpot, p95] =
             latencies(&pass.timings, trial.workload.primary).ok_or(no_latency.clone())?;
@@ -763,9 +773,11 @@ impl ProductionLoadedModel {
             tpot_us: tpot,
             p95_latency_us: p95,
             peak_memory_bytes: peak,
-            errors: pass.errors,
-            requests: trial.workload.requests.len() as u64,
-            correct: !trial.arms[index].diverged && pass.matches(&trial.reference),
+            errors: settling.errors + pass.errors,
+            requests: 2 * trial.workload.requests.len() as u64,
+            correct: !trial.arms[index].diverged
+                && settling.matches(&trial.reference)
+                && pass.matches(&trial.reference),
         })
     }
 
