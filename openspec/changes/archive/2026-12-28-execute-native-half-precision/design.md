@@ -10,7 +10,7 @@ Deliver the explicitly enumerated B01, B02 outcomes through Runtime typed resour
 
 ### Supported profile
 
-What the change qualifies, by owner decision I8 ([`docs/owner-decisions.md`](../../../../docs/owner-decisions.md)):
+What the change qualifies, by decision I8, taken under the owner's delegation and not ratified by the owner ([`docs/owner-decisions.md`](../../../../docs/owner-decisions.md)):
 
 | | Stored as | Where it is `f32` |
 |---|---|---|

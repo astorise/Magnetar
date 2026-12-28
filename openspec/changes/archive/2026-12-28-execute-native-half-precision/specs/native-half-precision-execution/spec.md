@@ -32,7 +32,7 @@ A half-precision value SHALL become F32 inside the Kernel that reads it, or, whe
 
 The CUDA Provider SHALL run a dense matmul on Tensor Cores when its weight is stored as BF16, neither operand is transposed, it has 64 rows or more, and the Device has compute capability 8.0 or later. This covers `matmul`, `matmul-bias`, `matmul-residual` and `gated-matmul`. Each F32 activation SHALL enter as two BF16 terms, and the sums SHALL be F32. A product whose inner length or column count is not a multiple of 8 SHALL take the Tensor Core Kernels without a pipeline. Every other dense matmul, an F16 weight included, SHALL run on the CUDA-core Kernels.
 
-- **Status:** the Provider makes this choice itself. The Runtime's Kernel eligibility and policy take no part in it, and no Tensor Core Kernel reads an F16 weight (owner decision I8). The packed weights have Tensor Core paths of their own, which this requirement does not cover.
+- **Status:** the Provider makes this choice itself. The Runtime's Kernel eligibility and policy take no part in it, and no Tensor Core Kernel reads an F16 weight (decision I8, taken under the owner's delegation and not ratified by the owner). The first scenario is tested on an RTX 3060 (run 52304815407 of the CUDA Provider), and so is the second for the weight, the transposition and the row count. For the compute capability and the control, the test checks the choice and runs no product. The packed weights have Tensor Core paths of their own, which this requirement does not cover.
 
 #### Scenario: B02 Qualified execution
 
