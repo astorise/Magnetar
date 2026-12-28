@@ -97,6 +97,14 @@ fn measure(
             of(|run| run.p95_latency_us) / 1_000.0,
             of(|run| run.peak_memory_bytes as f64) / 1_048_576.0,
         );
+        let runs = trial.runs().iter().filter(|run| run.arm == arm);
+        let first_tokens: Vec<_> = runs
+            .map(|run| format!("{:.2}", run.ttft_us / 1_000.0))
+            .collect();
+        println!(
+            "[trial] {label}, {arm:?}, TTFT of each run: {} ms",
+            first_tokens.join(", ")
+        );
     }
     let comparison = trial
         .comparison(label, BOOTSTRAP)

@@ -85,6 +85,10 @@ jobs:
           exit 1
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Remove what an earlier job left
+        # The runner's temporary directory outlives the job: see the same
+        # step in gpu-runner-smoke.yml.
+        run: rm -rf "$RUNNER_TEMP/qwen4exp-report" "$RUNNER_TEMP/download.md"
       - name: The machine
         # What the run is measured on, and whether the 68 GB fit before any
         # of it is downloaded: the two files, the build and room for the
