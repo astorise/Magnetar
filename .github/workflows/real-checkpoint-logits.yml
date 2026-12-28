@@ -89,6 +89,10 @@ jobs:
           exit 1
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Remove what an earlier job left
+        # The runner's temporary directory outlives the job: see the same
+        # step in gpu-runner-smoke.yml.
+        run: rm -rf "$RUNNER_TEMP/qualification-reports"
       - name: Fetch the pinned repositories this job builds
         # The same set gpu-runner-smoke.yml fetches for the same test crate.
         run: |
