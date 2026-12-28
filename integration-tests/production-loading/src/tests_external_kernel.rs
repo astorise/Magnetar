@@ -34,6 +34,7 @@ use magnetar_runtime::OperatorAttributeValue;
 use magnetar_runtime::affinity::{DeviceBinding, ProviderBinding};
 use magnetar_runtime::artifact_signature::PublisherIdentity;
 use magnetar_runtime::device::{Device, DeviceId};
+use magnetar_runtime::hardware::HardwareIdentity;
 use magnetar_runtime::kernel::KernelAdvertisement;
 use magnetar_runtime::kernel_artifact::{
     CompiledKernelArtifactId, KernelArtifactBinding, PreparedKernelId, PreparedKernelIdAllocator,
@@ -75,10 +76,13 @@ use std::{
 };
 
 mod swap;
+mod trial;
 
 const PUBLISHER: &str = "kernel-bundle-fixture";
 /// Starts the names [`PreparesOnly`] gives its kernels.
 const PREPARED_PREFIX: &str = "test.prepared/";
+/// The free memory [`PreparesOnly`] reports: the Reference CPU reports none.
+const STAND_IN_MEMORY: u64 = 1 << 30;
 const NEW_TOKENS: usize = 32;
 const MEASURED_RUNS: usize = 5;
 
@@ -202,6 +206,9 @@ impl<P: Provider> Provider for WithoutGatedMatmul<P> {
     }
     fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
         self.0.free_memory_bytes(device)
+    }
+    fn hardware_identity(&self, device: &DeviceId) -> Option<HardwareIdentity> {
+        self.0.hardware_identity(device)
     }
 }
 
@@ -699,9 +706,11 @@ fn load_configured(
     model.expect("the model loads")
 }
 
-/// Loads the tiny production bundle on a Reference CPU that prepares kernels,
-/// under the configuration each load gives.
-fn tiny_model() -> impl Fn(RuntimeConfig) -> ProductionLoadedModel {
+/// Loads the tiny production bundle on `provider`, under the configuration each
+/// load gives.
+fn tiny_model(
+    provider: Arc<impl Provider + 'static>,
+) -> impl Fn(RuntimeConfig) -> ProductionLoadedModel {
     register_real_qwen_component();
     let directory = tempfile::tempdir().expect("a temporary directory");
     write_tiny_production_bundle(directory.path());
@@ -724,12 +733,6 @@ fn tiny_model() -> impl Fn(RuntimeConfig) -> ProductionLoadedModel {
     let fixture =
         production_model_fixture(ingested.manifest.clone(), metadata, Arc::new(tokenizer))
             .expect("the fixture");
-    let preparer = PreparesOnly {
-        inner: ReferenceCpuProvider::new(),
-        ids: Mutex::new(PreparedKernelIdAllocator::default()),
-        prepared: Mutex::default(),
-    };
-    let provider = Arc::new(RunsPreparedKernels::new(preparer, PREPARED_PREFIX));
     move |config| {
         // The weights are read from it.
         let _ = &directory;
@@ -745,11 +748,18 @@ fn tiny_model() -> impl Fn(RuntimeConfig) -> ProductionLoadedModel {
     }
 }
 
+/// `cpu` with kernels that it prepares, and runs as its own.
+fn prepares_kernels<P: Provider>(cpu: P) -> Arc<RunsPreparedKernels<P, PreparesOnly<P>>> {
+    let cpu = Arc::new(cpu);
+    let preparer = PreparesOnly::new(cpu.clone());
+    Arc::new(RunsPreparedKernels::new(cpu, preparer, PREPARED_PREFIX))
+}
+
 /// Every norm of the model binds its weight. The kernel delivered for one row
 /// runs them all in a decode step, and the built-in one keeps the prompt's.
 #[test]
 fn a_delivered_norm_serves_a_model_without_a_device() {
-    let tiny = tiny_model();
+    let tiny = tiny_model(prepares_kernels(ReferenceCpuProvider::new()));
     let reference = ReferenceCpuProvider::new();
     let provider = reference.metadata().name;
     let bundle = KernelBundle::sign(
@@ -855,14 +865,24 @@ fn a_comparison_beyond_tolerance_gives_rejected_evidence() {
     }
 }
 
-/// The Reference CPU saying it prepares CUBINs. Nothing is launched.
-struct PreparesOnly {
-    inner: ReferenceCpuProvider,
+/// A CPU Provider saying it prepares CUBINs. Nothing is launched.
+struct PreparesOnly<P> {
+    inner: Arc<P>,
     ids: Mutex<PreparedKernelIdAllocator>,
     prepared: Mutex<BTreeMap<PreparedKernelId, String>>,
 }
 
-fn reference_target(provider: &ReferenceCpuProvider) -> KernelPreparationTarget {
+impl<P> PreparesOnly<P> {
+    fn new(inner: Arc<P>) -> Self {
+        Self {
+            inner,
+            ids: Mutex::new(PreparedKernelIdAllocator::default()),
+            prepared: Mutex::default(),
+        }
+    }
+}
+
+fn cpu_target(provider: &impl Provider) -> KernelPreparationTarget {
     KernelPreparationTarget {
         device: DeviceBinding::new(provider.devices()[0].id().clone()),
         format: magnetar_runtime::kernel_artifact_manifest::KernelArtifactFormat::new(
@@ -873,7 +893,7 @@ fn reference_target(provider: &ReferenceCpuProvider) -> KernelPreparationTarget 
     }
 }
 
-impl Provider for PreparesOnly {
+impl<P: Provider> Provider for PreparesOnly<P> {
     fn metadata(&self) -> ProviderMetadata {
         self.inner.metadata()
     }
@@ -886,12 +906,15 @@ impl Provider for PreparesOnly {
     fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
         Some(self)
     }
+    fn free_memory_bytes(&self, _: &DeviceId) -> Option<u64> {
+        Some(STAND_IN_MEMORY)
+    }
 }
 
-impl ProviderKernelPreparationApi for PreparesOnly {
+impl<P: Provider> ProviderKernelPreparationApi for PreparesOnly<P> {
     fn capability(&self) -> KernelPreparationCapability {
         KernelPreparationCapability {
-            targets: vec![reference_target(&self.inner)],
+            targets: vec![cpu_target(self.inner.as_ref())],
         }
     }
 
@@ -905,7 +928,7 @@ impl ProviderKernelPreparationApi for PreparesOnly {
             .kernel_advertisements()
             .into_iter()
             .find(|advertisement| &advertisement.id.operator == operator)
-            .expect("the Reference CPU implements the operator");
+            .expect("the CPU Provider implements the operator");
         let blob = signed_digest_string(&request.blob);
         advertisement.id.name = format!("{PREPARED_PREFIX}{}", request.bundle.key());
         advertisement.id.build_fingerprint = Some(blob.clone());
@@ -953,14 +976,10 @@ fn the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence() {
         let case = format!("{fixture:?} {route:?}");
         let bundle = KernelBundle::sign(fixture, 1, 8, "sm_86", b"cubin", &ephemeral_key())
             .expect("bundles");
-        let provider = PreparesOnly {
-            inner: ReferenceCpuProvider::new(),
-            ids: Mutex::new(PreparedKernelIdAllocator::default()),
-            prepared: Mutex::default(),
-        };
+        let provider = PreparesOnly::new(Arc::new(ReferenceCpuProvider::new()));
         let name = provider.metadata().name;
         let version = provider.metadata().version;
-        let device = reference_target(&provider.inner).device;
+        let device = cpu_target(provider.inner.as_ref()).device;
         let directory = tempfile::tempdir().expect("a temporary directory");
         let component = match route {
             Route::Embedded => kernel_package(&[&bundle], &[]),
@@ -1078,12 +1097,8 @@ fn the_bench_launches_each_operator_on_the_reference_cpu() {
 /// shape, releases each kernel and reports the failure as a mismatch.
 #[test]
 fn a_kernel_that_does_not_launch_is_not_qualified() {
-    let provider = PreparesOnly {
-        inner: ReferenceCpuProvider::new(),
-        ids: Mutex::new(PreparedKernelIdAllocator::default()),
-        prepared: Mutex::default(),
-    };
-    let target = reference_target(&provider.inner);
+    let provider = PreparesOnly::new(Arc::new(ReferenceCpuProvider::new()));
+    let target = cpu_target(provider.inner.as_ref());
     for fixture in Fixture::ALL {
         let measured = qualify(
             &provider,

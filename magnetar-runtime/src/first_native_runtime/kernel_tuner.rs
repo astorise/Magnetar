@@ -183,7 +183,7 @@ pub(super) fn canary_sample(runs: &[RunSample]) -> CanarySample {
 impl ProductionLoadedModel {
     /// Takes the next step of the operator's tuning campaign: at most one step
     /// of one arm of a trial, or the submission of a finished trial. A step of
-    /// a warm-up runs the workload three times; a measured run, once.
+    /// a warm-up runs the workload three times; a measured run, twice.
     ///
     /// A campaign that is over runs nothing. A running one of a held operator
     /// is refused, and goes on once the hold is lifted. A candidate that gives

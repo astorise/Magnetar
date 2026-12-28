@@ -1,13 +1,15 @@
 //! Swapping generations of `silu-mul` under running requests
-//! (`serve-kernel-bundles-and-swap-generations` 4.3). The same scenario runs on
-//! a CUDA Device with the real checkpoint and, without a Device, on a tiny
-//! model whose prepared kernels the Reference CPU executes.
+//! (`serve-kernel-bundles-and-swap-generations` 4.3 and 4.4). The same scenario
+//! runs on a CUDA Device with the real checkpoint and, without a Device, on a
+//! tiny model whose prepared kernels a CPU Provider executes: the Reference CPU,
+//! which captures no step, and the optimized one, which does.
 //!
 //! `cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
 //!    a_real_kernel_is_swapped_while_requests_run -- --include-ignored --test-threads=1 --nocapture`
 
 use super::*;
 use crate::test_support::INTERMEDIATE_SIZE;
+use magnetar_provider_cpu::native::{NativeCpuExecutor, NativeCpuProvider};
 use magnetar_runtime::kernel_registry::RevocationInFlightPolicy;
 use magnetar_runtime::{
     DeliveredKernel, FirstNativeStepSession, KernelSwapReport, KernelSwapState,
@@ -20,25 +22,30 @@ const NEW_IDENTITIES: usize = 20;
 const MEMORY_BOUND: u64 = 32 * 1024 * 1024;
 
 /// One Provider on which a `silu-mul` image is delivered and swapped.
-struct Bench<'a> {
-    provider: String,
+pub(super) struct Bench<'a> {
+    pub(super) provider: String,
     version: String,
-    device: DeviceId,
-    architecture: &'a str,
+    pub(super) device: DeviceId,
+    pub(super) architecture: &'a str,
     image: &'a [u8],
     outcome: DifferentialOutcome,
     key: SigningKey,
     width: u64,
-    prompts: [PromptInput; 4],
+    pub(super) prompts: [PromptInput; 4],
     /// Tokens of a full and of a short request.
-    tokens: usize,
+    pub(super) tokens: usize,
     short: usize,
     load: &'a dyn Fn(RuntimeConfig) -> ProductionLoadedModel,
-    free_memory: &'a dyn Fn() -> Option<u64>,
+    pub(super) free_memory: &'a dyn Fn() -> Option<u64>,
+    /// Whether the Provider captures steps: a capture then holds the kernels it
+    /// launched.
+    captures: bool,
+    /// How many captures it holds, where it says.
+    held_captures: &'a dyn Fn() -> Option<usize>,
 }
 
 /// One bundle ready to be delivered.
-struct Candidate {
+pub(super) struct Candidate {
     bundle: KernelBundle,
     source: ComponentServedSource,
     descriptor: SourceBundleDescriptor,
@@ -106,7 +113,7 @@ fn sessions(model: &mut ProductionLoadedModel, bench: &Bench<'_>) -> Vec<Vec<u32
 /// One whole request on the first prompt: its tokens and pinned dispatches.
 /// The first one under a set of pins records its steps, so its dispatches are
 /// observed; a replayed step reports none.
-fn generate(
+pub(super) fn generate(
     model: &mut ProductionLoadedModel,
     bench: &Bench<'_>,
     tokens: usize,
@@ -174,7 +181,7 @@ fn counters(model: &ProductionLoadedModel) -> (u64, u64, u64) {
 }
 
 impl Bench<'_> {
-    fn candidate(&self, revision: &str) -> Candidate {
+    pub(super) fn candidate(&self, revision: &str) -> Candidate {
         let bundle = KernelBundle::sign_revision(
             Fixture::SiluMul,
             1,
@@ -208,7 +215,11 @@ impl Bench<'_> {
         }
     }
 
-    fn deliver(&self, model: &mut ProductionLoadedModel, candidate: &Candidate) -> DeliveredKernel {
+    pub(super) fn deliver(
+        &self,
+        model: &mut ProductionLoadedModel,
+        candidate: &Candidate,
+    ) -> DeliveredKernel {
         model
             .deliver_kernel(
                 &KernelDeliveryRequest {
@@ -228,7 +239,7 @@ impl Bench<'_> {
     }
 
     /// A model that permits the fixture's kernels and pins `pinned`.
-    fn model(
+    pub(super) fn model(
         &self,
         pinned: &Candidate,
         policy: Option<RevocationInFlightPolicy>,
@@ -384,6 +395,7 @@ fn swap_under_load(bench: &Bench<'_>) {
     // 6. Churn between two kernels, then a new identity each time.
     let second = bench.deliver(&mut model, &next);
     let mut free_early = None;
+    let mut captures_early = None;
     let (swaps0, rollbacks0, releases0) = counters(&model);
     let started = Instant::now();
     for cycle in 1..=CYCLES {
@@ -394,8 +406,10 @@ fn swap_under_load(bench: &Bench<'_>) {
         assert_eq!(model.kernel_swap_report().old_pin_sets, 0, "cycle {cycle}");
         if cycle == 10 {
             free_early = (bench.free_memory)();
+            captures_early = (bench.held_captures)();
         }
     }
+    assert_eq!((bench.held_captures)(), captures_early, "captures leak");
     let cycles_s = started.elapsed().as_secs_f64();
     let free_late = (bench.free_memory)();
     // Every swap but the first went back to the kernel kept.
@@ -474,7 +488,11 @@ fn swap_under_load(bench: &Bench<'_>) {
         dispatched.push(served_by(&mut model, bench, &again, &short));
         if unload {
             model.unload().expect("unloads");
+        } else {
+            drop(model);
         }
+        let left = (bench.held_captures)();
+        assert!(left.is_none_or(|left| left == 0), "{left:?} captures left");
     }
     println!(
         "[swap] the pinned kernel is delivered again to the {} models loaded next, dispatched \
@@ -517,6 +535,7 @@ fn revoke_in_flight(
         None => false,
         Some(error) => panic!("{policy:?}: release failed: {error:?}"),
     };
+    assert_eq!(held, bench.captures, "{policy:?}: held by a capture");
 
     let outcome = if policy == RevocationInFlightPolicy::AllowToComplete {
         advance(&mut model, std::slice::from_mut(&mut one), bench.tokens);
@@ -557,9 +576,8 @@ fn revoke_in_flight(
     model.unload().expect("unloads");
 }
 
-#[test]
-#[ignore = "needs a CUDA Device, NVRTC and the real checkpoint"]
-fn a_real_kernel_is_swapped_while_requests_run() {
+/// Runs `scenario` on the first CUDA Device with the real checkpoint.
+pub(super) fn on_a_device(scenario: impl FnOnce(&Bench<'_>)) {
     let cuda = Arc::new(CudaProvider::new());
     assert!(cuda.is_available(), "no CUDA Device");
     let device = cuda.devices()[0].id().clone();
@@ -610,7 +628,7 @@ fn a_real_kernel_is_swapped_while_requests_run() {
         )
     };
     let text = |prompt: &str| PromptInput::PlainText(prompt.into());
-    swap_under_load(&Bench {
+    scenario(&Bench {
         provider: cuda.metadata().name,
         version: cuda.metadata().version,
         device: device.clone(),
@@ -629,18 +647,20 @@ fn a_real_kernel_is_swapped_while_requests_run() {
         short: 8,
         load: &load,
         free_memory: &free_memory,
+        captures: true,
+        held_captures: &|| None,
     });
 }
 
-#[test]
-fn a_kernel_is_swapped_while_requests_run_without_a_device() {
-    let load = tiny_model();
-    let reference = ReferenceCpuProvider::new();
+/// Runs `scenario` on a tiny model whose prepared kernels `cpu` executes.
+pub(super) fn without_a_device(cpu: impl Provider + 'static, scenario: impl FnOnce(&Bench<'_>)) {
+    let provider = prepares_kernels(cpu);
+    let load = tiny_model(provider.clone());
     let ids = |ids: &[u32]| PromptInput::TokenIds(ids.to_vec());
-    swap_under_load(&Bench {
-        provider: reference.metadata().name,
-        version: reference.metadata().version,
-        device: reference.devices()[0].id().clone(),
+    scenario(&Bench {
+        provider: provider.metadata().name,
+        version: provider.metadata().version,
+        device: provider.devices()[0].id().clone(),
         architecture: "sm_86",
         image: b"stands in for a CUBIN",
         outcome: DifferentialOutcome::matching(),
@@ -656,5 +676,29 @@ fn a_kernel_is_swapped_while_requests_run_without_a_device() {
         short: 4,
         load: &load,
         free_memory: &|| None,
+        captures: provider
+            .execution_api()
+            .expect("the CPU Provider executes")
+            .supports_step_capture(),
+        held_captures: &|| Some(provider.step_captures()),
     });
+}
+
+#[test]
+#[ignore = "needs a CUDA Device, NVRTC and the real checkpoint"]
+fn a_real_kernel_is_swapped_while_requests_run() {
+    on_a_device(swap_under_load);
+}
+
+#[test]
+fn a_kernel_is_swapped_while_requests_run_without_a_device() {
+    without_a_device(ReferenceCpuProvider::new(), swap_under_load);
+}
+
+/// The same with steps captured and replayed, as on a Device.
+#[test]
+fn a_kernel_is_swapped_while_the_optimized_cpu_replays_its_captures() {
+    let executor = NativeCpuExecutor::with_settings(true, false, 2);
+    assert!(executor.supports_step_capture());
+    without_a_device(NativeCpuProvider::with_executor(executor), swap_under_load);
 }

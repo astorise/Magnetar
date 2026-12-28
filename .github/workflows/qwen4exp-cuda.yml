@@ -173,6 +173,10 @@ jobs:
           apt-get $opts update && apt-get $opts install -y --no-install-recommends git curl build-essential ca-certificates procps util-linux
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Remove what an earlier job left
+        # The runner's temporary directory outlives the job: see the same
+        # step in gpu-runner-smoke.yml.
+        run: rm -rf "$RUNNER_TEMP/strata"
       - name: Fetch the pinned CPU Provider
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -423,6 +427,10 @@ jobs:
           apt-get $opts update && apt-get $opts install -y --no-install-recommends git curl build-essential ca-certificates procps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Remove what an earlier job left
+        # The runner's temporary directory outlives the job: see the same
+        # step in gpu-runner-smoke.yml.
+        run: rm -rf "$RUNNER_TEMP/qwen4exp-report"
       - name: The machine
         run: |
           set -eux
