@@ -1,6 +1,6 @@
 ## Why
 
-A Provider's expert cache starts empty. The first appearance of a prompt reads its experts from files (or from the host tier) while the Device waits, and that first appearance is what a short question's first token costs: 1.35 to 1.41 s against Strata's 0.85 s on the same node, with a prompt hit rate of 39 to 55 % against 87 to 98 % for Strata (rounds 29 to 31 of [`support-qwen38-flash-next`](../support-qwen38-flash-next/design.md)).
+A Provider's expert cache starts empty. The first appearance of a prompt reads its experts from files (or from the host tier) while the Device waits, and that first appearance is what a short question's first token costs: 1.35 to 1.41 s against Strata's 0.85 s on the same node, with a prompt hit rate of 39 to 55 % against 87 to 98 % for Strata (rounds 29 to 31 of [`support-qwen38-flash-next`](../../support-qwen38-flash-next/design.md)).
 
 Strata starts its cache from a ranking of every `(layer, expert)` pair of the checkpoint, the most routed first (`expert-profile.bin`, format `STRP`). The ranking is a measured property of a checkpoint, not of an engine or a Provider, so it belongs with the Component that describes the checkpoint, and every Model Component can serve one for its own mixture of experts, now with Strata's and later with rankings computed from Magnetar's own routing traces.
 
@@ -20,7 +20,7 @@ The replay has two questions only. A list of the most used matrices taken from t
 
 - **A contract export.** `magnetar:model-component-graph@1.20.0` adds an optional world export `expert-priors: func() -> option<expert-ranking>`: the layer count, the routed experts per layer, the pairs as `layer << 16 | expert`, the most routed first, and a `source` string. It is advisory and an earlier Component, which cannot export it, means `none`. It exists in `magnetar-component-api` on a branch; the contract is added there first.
 - **The Qwen Component serves three rankings.** Strata's Qwen3.8-Flash-Next (48 layers of 512 experts), pruned Coder (48 of 256) and Qwen3.6-35B-A3B (40 of 256) files, bundled unchanged with Strata's MIT license and notice, selected by the shape `model-config` declares. To compile against 1.20.0 the Component also builds the two history-aware prefill exports of 1.19.0 as a prefill continued from committed state; that part is unverified against the Runtime and gates the landing (design D5).
-- **The Runtime asks once and validates.** After `model-config` is bound for a Model Instance the Runtime invokes `expert-priors` once, checks the ranking against `model-config` and hands a valid one to the Providers as an advisory hint, within the host-memory quota it already owns (design D9 of [`explore-component-kernel-ir-and-device-routing`](../archive/2026-12-19-explore-component-kernel-ir-and-device-routing/design.md)).
+- **The Runtime asks once and validates.** After `model-config` is bound for a Model Instance the Runtime invokes `expert-priors` once, checks the ranking against `model-config` and hands a valid one to the Providers as an advisory hint, within the host-memory quota it already owns (design D9 of [`explore-component-kernel-ir-and-device-routing`](../2026-12-19-explore-component-kernel-ir-and-device-routing/design.md)).
 - **A Provider may seed its expert cache from it.** The CUDA Provider orders its first admissions by rank, per class, within its arena. No Provider has to use the hint, and none may change a result because of it.
 - **A measurement decides whether it stays.** One GPU job compares the first appearance of each question with and without the seeding at the same capacity, with the hit rates and the first token in the same run.
 - **Our own rankings come later.** A builder of rankings from Magnetar's routing traces is a change of its own; the same export serves its output for any mixture-of-experts Component.
@@ -40,14 +40,14 @@ None.
 Owning layer: Model Component contract, then Runtime (Component Engine, Provider hint), then Providers. Code touched later, not by this change: `magnetar-component-api` (the contract), `magnetar-runtime` (its copy of the contract and the invocation), `components/qwen` (the rankings), `providers/cuda` (the seeding).
 
 Existing contracts to reuse:
-- [`model-component-graph-contract`](../../specs/model-component-graph-contract/spec.md)
-- [`provider-api-crate`](../../specs/provider-api-crate/spec.md)
+- [`model-component-graph-contract`](../../../specs/model-component-graph-contract/spec.md)
+- [`provider-api-crate`](../../../specs/provider-api-crate/spec.md)
 
 ## Dependencies
 
-- [`explore-component-kernel-ir-and-device-routing`](../archive/2026-12-19-explore-component-kernel-ir-and-device-routing/design.md), design D9: the Runtime owns the host-memory budget and hands each Provider a quota. A seeded arena is filled within that quota.
-- [`execute-and-cache-moe-experts`](../execute-and-cache-moe-experts/proposal.md) and [`operate-budgeted-weight-residency`](../operate-budgeted-weight-residency/proposal.md): Runtime policy for expert residency. This change adds a hint to that policy and no new authority.
-- [`support-qwen38-flash-next`](../support-qwen38-flash-next/proposal.md): the checkpoint, the cache measurements and the replay.
+- [`explore-component-kernel-ir-and-device-routing`](../2026-12-19-explore-component-kernel-ir-and-device-routing/design.md), design D9: the Runtime owns the host-memory budget and hands each Provider a quota. A seeded arena is filled within that quota.
+- [`execute-and-cache-moe-experts`](../../execute-and-cache-moe-experts/proposal.md) and [`operate-budgeted-weight-residency`](../../operate-budgeted-weight-residency/proposal.md): Runtime policy for expert residency. This change adds a hint to that policy and no new authority.
+- [`support-qwen38-flash-next`](../../support-qwen38-flash-next/proposal.md): the checkpoint, the cache measurements and the replay.
 
 ## Compatibility and authority
 

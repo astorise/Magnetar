@@ -9,7 +9,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Cache immutable plan generations with a complete compatibility fingerprint and bounded storage. Run typed graph passes before publication; validate side effects and KV writes as well as numerical output. Recheck lifetimes and trust on reuse.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
@@ -26,16 +26,16 @@ None by default; profile-specific replacements, where required, are enumerated i
 Owning layer: Runtime graph validation and prepared plans. Implementation may span Magnetar and the appropriate pinned Component, Provider, Format or Loader repositories; submodule revisions are updated only after their own validation. No runtime code, dependencies, WIT or canonical specifications are changed by this proposal.
 
 Existing contracts to reuse:
-- [`kernel-execution-plan`](../../specs/kernel-execution-plan/spec.md)
-- [`execution-graph`](../../specs/execution-graph/spec.md)
-- [`kernel-cache`](../../specs/kernel-cache/spec.md)
-- [`memory`](../../specs/memory/spec.md)
+- [`kernel-execution-plan`](../../../specs/kernel-execution-plan/spec.md)
+- [`execution-graph`](../../../specs/execution-graph/spec.md)
+- [`kernel-cache`](../../../specs/kernel-cache/spec.md)
+- [`memory`](../../../specs/memory/spec.md)
 
 ## Dependencies
 
-- `B01`: [`execute-native-half-precision`](../execute-native-half-precision/proposal.md).
-- `B06`: [`qualify-fusion-and-optimized-attention`](../qualify-fusion-and-optimized-attention/proposal.md).
-- `C01`: [`select-kernels-from-measured-context`](../select-kernels-from-measured-context/proposal.md), its `C01` item only. Its `C05` and `C09` items depend on this change, so the order is `C01`, then `C02` and `C03`, then `C05` and `C09`.
+- `B01`: [`execute-native-half-precision`](../../execute-native-half-precision/proposal.md).
+- `B06`: [`qualify-fusion-and-optimized-attention`](../../qualify-fusion-and-optimized-attention/proposal.md).
+- `C01`: [`select-kernels-from-measured-context`](../../select-kernels-from-measured-context/proposal.md), its `C01` item only. Its `C05` and `C09` items depend on this change, so the order is `C01`, then `C02` and `C03`, then `C05` and `C09`.
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 

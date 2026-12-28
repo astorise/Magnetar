@@ -34,7 +34,7 @@ Existing contracts to reuse:
 
 ## Dependencies
 
-- `C02`: [`cache-and-optimize-prepared-graphs`](../cache-and-optimize-prepared-graphs/proposal.md).
+- `C02`: [`cache-and-optimize-prepared-graphs`](../archive/2026-12-28-cache-and-optimize-prepared-graphs/proposal.md).
 - `D02`: [`operate-budgeted-weight-residency`](../operate-budgeted-weight-residency/proposal.md).
 - `D06`: [`operate-paged-kv-storage`](../archive/2026-12-20-operate-paged-kv-storage/proposal.md).
 - `F02`: [`execute-and-cache-moe-experts`](../execute-and-cache-moe-experts/proposal.md).

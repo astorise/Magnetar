@@ -33,7 +33,7 @@ Existing contracts to reuse:
 
 ## Dependencies
 
-- `C02`: [`cache-and-optimize-prepared-graphs`](../cache-and-optimize-prepared-graphs/proposal.md).
+- `C02`: [`cache-and-optimize-prepared-graphs`](../archive/2026-12-28-cache-and-optimize-prepared-graphs/proposal.md).
 - `C04`: [`capture-and-replay-cuda-graphs`](../archive/2026-11-25-capture-and-replay-cuda-graphs/proposal.md).
 - `E01`: [`serve-continuous-batches-with-qos`](../serve-continuous-batches-with-qos/proposal.md).
 

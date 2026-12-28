@@ -1,10 +1,10 @@
 ## Why
 
-The expert rankings a Model Component serves today are Strata's, bundled unchanged with Strata's MIT license ([`serve-expert-popularity-from-components`](../serve-expert-popularity-from-components/proposal.md), tasks 2.1 and 2.3). They cover three checkpoints Strata chose to rank. Every other mixture-of-experts checkpoint Magnetar runs has no ranking, and the three it has depend on a third party's measurement we cannot reproduce or extend.
+The expert rankings a Model Component serves today are Strata's, bundled unchanged with Strata's MIT license ([`serve-expert-popularity-from-components`](../archive/2026-12-28-serve-expert-popularity-from-components/proposal.md), tasks 2.1 and 2.3). They cover three checkpoints Strata chose to rank. Every other mixture-of-experts checkpoint Magnetar runs has no ranking, and the three it has depend on a third party's measurement we cannot reproduce or extend.
 
 Magnetar records its own routing. With `MAGNETAR_CUDA_EXPERT_TRACE` on, the CUDA Provider writes what the expert arena was asked for, group by group, with whether it held each matrix — the trace `tools/expert_policy_replay.py` parses and replays (run 48495499785's `expert-trace.txt`: 21,190 lookup groups, 549,999 lookups). A ranking is a count of those lookups per `(layer, expert)` pair, the most routed first, and the replay already shows the shape of the idea: its `usage-seeded` policy starts the arena from the most used matrices of the whole trace, and its `belady-decode` policy gives an empty-arena decode reference to compare a built ranking against — informative only, since a ranking-seeded arena starts with residents it did not earn and can exceed that reference on the same trace.
 
-What the recorded evidence also shows is the limit to design around. The one recorded trace holds two distinct questions in seven episodes, and [`serve-expert-popularity-from-components`](../serve-expert-popularity-from-components/proposal.md) reads it plainly: two questions are too few to size a general ranking, and a list taken from one question covers the other poorly in both directions. A ranking built from Magnetar's traces is only as good as the prompts it was built from, so the change is as much about declaring those prompts as about counting lookups.
+What the recorded evidence also shows is the limit to design around. The one recorded trace holds two distinct questions in seven episodes, and [`serve-expert-popularity-from-components`](../archive/2026-12-28-serve-expert-popularity-from-components/proposal.md) reads it plainly: two questions are too few to size a general ranking, and a list taken from one question covers the other poorly in both directions. A ranking built from Magnetar's traces is only as good as the prompts it was built from, so the change is as much about declaring those prompts as about counting lookups.
 
 ## What Changes
 
@@ -38,6 +38,6 @@ Explicit non-goals:
 
 ## Dependencies
 
-- [`serve-expert-popularity-from-components`](../serve-expert-popularity-from-components/proposal.md): the `expert-priors` export (contract 1.20.0), the Runtime's invocation and validation, and the seeding measurement method this change reuses. Its task 5.1 is this change.
+- [`serve-expert-popularity-from-components`](../archive/2026-12-28-serve-expert-popularity-from-components/proposal.md): the `expert-priors` export (contract 1.20.0), the Runtime's invocation and validation, and the seeding measurement method this change reuses. Its task 5.1 is this change.
 - [`support-qwen38-flash-next`](../support-qwen38-flash-next/proposal.md): the checkpoint, the trace and `tools/expert_policy_replay.py`, whose `--profile` reader defines the STRP v1 format the builder emits.
 - [`execute-and-cache-moe-experts`](../execute-and-cache-moe-experts/proposal.md) and [`operate-budgeted-weight-residency`](../operate-budgeted-weight-residency/proposal.md): expert residency policy; this change adds no authority to it.

@@ -33,7 +33,7 @@ Existing contracts to reuse:
 ## Dependencies
 
 - `B02`: [`execute-native-half-precision`](../../execute-native-half-precision/proposal.md).
-- `C02`: [`cache-and-optimize-prepared-graphs`](../../cache-and-optimize-prepared-graphs/proposal.md).
+- `C02`: [`cache-and-optimize-prepared-graphs`](../2026-12-28-cache-and-optimize-prepared-graphs/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
