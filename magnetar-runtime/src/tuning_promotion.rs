@@ -24,6 +24,7 @@
 //! controller per operator. A result measured outside the Runtime enters as a
 //! signed document through `Runtime::submit_campaign_result`.
 
+use crate::ab_comparison::AbSpec;
 use crate::binding::ProviderBinding;
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::tuning_policy::PREFILL_FREE_MEMORY_BUDGET_PERCENT;
@@ -413,44 +414,127 @@ fn guard_regression(guards: &GuardSet, tolerance_permille: u32) -> Option<(Guard
 /// on a qualified workload. All quantities are integers, and the gain is in
 /// permille (100 is 10 percent). The caller computes the gain and its 95 percent
 /// lower bound (a bootstrap over the runs, which this module does not run).
+///
+/// Its only builders are the two crate-private constructors,
+/// `AbEvidence::from_measured_trial` and `AbEvidence::from_verified_signed_result`.
+/// The fields are crate-private too, so code outside the crate cannot hand-make
+/// evidence.
+///
+/// ```compile_fail
+/// use magnetar_runtime::kernel_artifact::PreparedKernelGeneration;
+/// use magnetar_runtime::tuning_promotion::{AbEvidence, DeviceTarget, GuardSet, HardwareTarget};
+///
+/// let forged = AbEvidence {
+///     evidence_id: "forged".to_string(),
+///     target: HardwareTarget::new(
+///         "magnetar:provider/cuda",
+///         DeviceTarget::Accelerator { architecture: "sm_86".to_string() },
+///         12,
+///     )
+///     .unwrap(),
+///     workload_id: "qualified".to_string(),
+///     candidate: PreparedKernelGeneration::new(2),
+///     incumbent: PreparedKernelGeneration::new(1),
+///     interleaved: true,
+///     candidate_runs: 5,
+///     incumbent_runs: 5,
+///     gain_permille: 500,
+///     gain_lower_bound_permille: 300,
+///     quality_canary_passed: true,
+///     guards: GuardSet::default(),
+///     candidate_peak_memory_bytes: 1,
+///     candidate_p95_latency_us: 1,
+///     free_device_memory_bytes: 1,
+///     loaded_memory_bytes: 0,
+/// };
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AbEvidence {
     /// Identity of this evidence. Presenting an id again is not new evidence.
-    pub evidence_id: String,
+    pub(crate) evidence_id: String,
     /// The target the measurements were taken on. Keys the decision.
-    pub target: HardwareTarget,
+    pub(crate) target: HardwareTarget,
     /// The qualified workload the measurements were taken on.
-    pub workload_id: String,
-    pub candidate: PreparedKernelGeneration,
-    pub incumbent: PreparedKernelGeneration,
+    pub(crate) workload_id: String,
+    pub(crate) candidate: PreparedKernelGeneration,
+    pub(crate) incumbent: PreparedKernelGeneration,
     /// Whether candidate and incumbent were run interleaved on the same host.
-    pub interleaved: bool,
-    pub candidate_runs: u32,
-    pub incumbent_runs: u32,
+    pub(crate) interleaved: bool,
+    pub(crate) candidate_runs: u32,
+    pub(crate) incumbent_runs: u32,
     /// Relative gain on the primary latency metric, in permille. Positive is a gain.
-    pub gain_permille: i32,
+    pub(crate) gain_permille: i32,
     /// Lower bound of the 95 percent interval of the gain, in permille. The
     /// gain counts only when this bound is above zero.
-    pub gain_lower_bound_permille: i32,
+    pub(crate) gain_lower_bound_permille: i32,
     /// Whether the quality canary (correctness checks) passed.
-    pub quality_canary_passed: bool,
+    pub(crate) quality_canary_passed: bool,
     /// Guarded metrics against the incumbent.
-    pub guards: GuardSet,
+    pub(crate) guards: GuardSet,
     /// Peak memory the candidate needs, in bytes.
-    pub candidate_peak_memory_bytes: u64,
+    pub(crate) candidate_peak_memory_bytes: u64,
     /// p95 latency of the candidate, in microseconds.
-    pub candidate_p95_latency_us: u64,
+    pub(crate) candidate_p95_latency_us: u64,
     /// Free device memory at load, in bytes. What the candidate adds over
     /// the loaded memory must fit in 90 percent of it.
-    pub free_device_memory_bytes: u64,
+    pub(crate) free_device_memory_bytes: u64,
     /// Device memory in use when the trial began, in bytes. It is already
     /// counted in `candidate_peak_memory_bytes`, so the free-memory rule
     /// subtracts it. A caller that supplies its own free figure and no
     /// loaded figure passes 0, which compares the full peak.
-    pub loaded_memory_bytes: u64,
+    pub(crate) loaded_memory_bytes: u64,
+}
+
+/// The figures one measurement produced. The identity and the memory budget
+/// come with the [`AbSpec`] the evidence is about.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TrialFigures {
+    pub(crate) interleaved: bool,
+    pub(crate) candidate_runs: u32,
+    pub(crate) incumbent_runs: u32,
+    pub(crate) gain_permille: i32,
+    pub(crate) gain_lower_bound_permille: i32,
+    pub(crate) quality_canary_passed: bool,
+    pub(crate) guards: GuardSet,
+    pub(crate) candidate_peak_memory_bytes: u64,
+    pub(crate) candidate_p95_latency_us: u64,
 }
 
 impl AbEvidence {
+    /// Evidence from a measured A/B trial that passed its checks. Called only
+    /// by `ab_comparison::compare_interleaved`.
+    pub(crate) fn from_measured_trial(spec: AbSpec, figures: TrialFigures) -> Self {
+        Self::assemble(spec, figures)
+    }
+
+    /// Evidence from a verified signed campaign result. Called only by the
+    /// submission of a campaign result in `kernel_delivery::campaign_result`.
+    pub(crate) fn from_verified_signed_result(spec: AbSpec, figures: TrialFigures) -> Self {
+        Self::assemble(spec, figures)
+    }
+
+    /// The one place the fields are written. Both constructors pass through it.
+    fn assemble(spec: AbSpec, figures: TrialFigures) -> Self {
+        Self {
+            evidence_id: spec.evidence_id,
+            target: spec.target,
+            workload_id: spec.workload_id,
+            candidate: spec.candidate,
+            incumbent: spec.incumbent,
+            interleaved: figures.interleaved,
+            candidate_runs: figures.candidate_runs,
+            incumbent_runs: figures.incumbent_runs,
+            gain_permille: figures.gain_permille,
+            gain_lower_bound_permille: figures.gain_lower_bound_permille,
+            quality_canary_passed: figures.quality_canary_passed,
+            guards: figures.guards,
+            candidate_peak_memory_bytes: figures.candidate_peak_memory_bytes,
+            candidate_p95_latency_us: figures.candidate_p95_latency_us,
+            free_device_memory_bytes: spec.free_device_memory_bytes,
+            loaded_memory_bytes: spec.loaded_memory_bytes,
+        }
+    }
+
     /// The reason this evidence is not well formed, if it is not.
     fn malformed_reason(&self) -> Option<&'static str> {
         if !is_identifier(&self.evidence_id) {
