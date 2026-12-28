@@ -12,6 +12,7 @@
 ## 2. C01 Measured benchmark to selection pipeline
 
 - [ ] 2.1 Implement C01: Runtime selection SHALL consume qualified real KernelBenchmark evidence through KernelPerformanceModel and KernelSelectionPolicy only after compatibility, trust, affinity and memory eligibility.
+  - Note (2026-12-28): 2.1 names `KernelPerformanceModel` and `KernelSelectionPolicy`, and the evidence path that serves requests (a trial, then `submit_kernel_evidence`) uses neither. The ranking of `KernelSelectionPolicy` (`rank_candidates`, `weighted_score`, `lexicographic_compare` in `magnetar-kernel/src/kernel_selection_policy.rs`) has no caller outside that file and its tests; its hysteresis is called only by `kernel_autotuning.rs`, which the Runtime does not call. The task stays open until the registry's measured selection has a caller that feeds both, or the owner changes what the task asks. See "Two things to settle before task 2.1" in [design.md](design.md#initial-profile-tasks-11-to-13).
 - [x] 2.2 Add the positive conformance case: when two eligible kernel candidates have versioned measurements, verify selection records the evidence and selects under the declared objective.
 - [x] 2.3 Add the failure/isolation case: when a faster candidate has invalid trust, incompatible affinity or an infeasible workspace, verify it is excluded before ranking regardless of benchmark score.
 
