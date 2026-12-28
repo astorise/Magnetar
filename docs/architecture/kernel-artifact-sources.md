@@ -210,12 +210,11 @@ and serves them pinned on Qwen2.5-0.5B, `silu-mul` alone and then both (the
 `kernel-package` Component at run time (`component::kernel_package`): the test
 gets `silu-mul` from one that embeds it, and `rmsnorm` from a configured
 directory, by the digest the same Component names. On an RTX 3060 (run
-51790115513, CUDA Provider at `d4d393d8`) `silu-mul` stayed within 1e-6 of the
-Reference CPU and gave the built-in kernel's tokens at the same speed: 4.28 ms a
-token against 4.24. The other figures are in the tasks of
+52244288748, CUDA Provider at `e445741e`) both stayed within 2e-6 of the
+Reference CPU and gave the built-in kernels' tokens. `silu-mul` ran at the
+built-in speed, 4.29 ms a token against 4.28; with the fixture's `rmsnorm` beside
+it, 4.41 ms. The other figures are in the tasks of
 `prepare-prebuilt-cuda-kernels`.
-That run did not serve `rmsnorm`: the CUDA Provider then prepared only the form
-without a weight. No run has served it yet.
 
 ## Runtime delivery
 
