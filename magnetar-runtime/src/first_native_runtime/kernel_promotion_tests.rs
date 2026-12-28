@@ -601,12 +601,7 @@ fn nothing_replaces_a_pin_before_its_promotions_start() {
     // The control: once they are started, the same evidence promotes.
     model
         .model
-        .start_kernel_promotions(
-            &n.operator,
-            target_of(ARCHITECTURE),
-            PromotionPolicy::default(),
-            windows(),
-        )
+        .start_kernel_promotions(&n.operator, target_of(ARCHITECTURE), policy(), windows())
         .expect("starts");
     let candidate = model
         .model
