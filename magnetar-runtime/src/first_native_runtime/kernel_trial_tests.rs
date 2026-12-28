@@ -164,7 +164,8 @@ fn a_faster_candidate_is_measured_and_promoted() {
         assert!((run.ttft_us - pace).abs() < 1e-6);
         assert!((run.tpot_us - pace).abs() < 1e-6);
         assert_eq!(run.peak_memory_bytes, 500);
-        assert_eq!((run.errors, run.requests, run.correct), (0, 1, true));
+        // Each request ran untimed first.
+        assert_eq!((run.errors, run.requests, run.correct), (0, 2, true));
     }
     assert_eq!(campaign.step(&mut trial), Err(KernelTrialError::Over));
 
@@ -351,6 +352,30 @@ fn recordings_of_both_arms_survive_requests_between_steps() {
     assert!(kernels.values().any(|of| of.contains(&n.kernel.name)));
 }
 
+/// A change of pins ends every cached plan, and a step changes them.
+#[test]
+fn no_plan_is_prepared_in_the_time_of_a_measured_run() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 2);
+    let plans = campaign.model.model.graph_cache.clone();
+    let before = plans.plan_preparations();
+    // A preparation takes a second, and nothing else takes a millisecond.
+    let (cache, readings) = (plans.clone(), AtomicU64::new(0));
+    trial.set_clock(Arc::new(move || {
+        let reading = readings.fetch_add(1, Ordering::SeqCst) + 1;
+        Duration::from_micros(cache.plan_preparations() * 1_000_000 + reading)
+    }));
+    while !trial.is_finished() {
+        campaign.model.generate();
+        campaign.step(&mut trial).expect("a step");
+    }
+    assert!(plans.plan_preparations() > before + u64::from(PAIRS));
+    for run in trial.runs() {
+        assert!(run.p95_latency_us < 1000.0, "{run:?}");
+    }
+}
+
 #[test]
 fn a_dropped_trial_is_forgotten_by_the_next_drain() {
     let mut campaign = start();
@@ -459,6 +484,30 @@ fn a_candidate_with_other_tokens_is_not_comparable() {
 }
 
 #[test]
+fn other_tokens_in_the_untimed_pass_make_a_run_incorrect() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    let (executor, readings) = (campaign.model.executor.clone(), Arc::new(AtomicU64::new(0)));
+    let (skewed, count) = (executor.clone(), readings.clone());
+    trial.set_clock(Arc::new(move || {
+        let reading = count.fetch_add(1, Ordering::SeqCst) + 1;
+        // The start, each token, then the end of the untimed request.
+        if reading == TOKENS as u64 + 2 {
+            *skewed.skew_kernel.lock().unwrap() = None;
+        }
+        Duration::from_micros(reading)
+    }));
+    campaign.steps(&mut trial, 3);
+    *executor.skew_kernel.lock().unwrap() = Some(next.kernel.name.clone());
+    readings.store(0, Ordering::SeqCst);
+    campaign.step(&mut trial).expect("a step");
+    assert_eq!(*executor.skew_kernel.lock().unwrap(), None);
+    let correct: Vec<_> = trial.runs().iter().map(|run| run.correct).collect();
+    assert_eq!(correct, [true, false]);
+}
+
+#[test]
 fn a_failed_request_counts_as_an_error_and_a_run_of_failures_stops() {
     let mut campaign = start();
     let n = campaign.n.clone();
@@ -471,11 +520,18 @@ fn a_failed_request_counts_as_an_error_and_a_run_of_failures_stops() {
     executor.fail_submission_in.store(1, Ordering::SeqCst);
     campaign.step(&mut trial).expect("one request failed");
     let run = trial.runs()[0];
-    assert_eq!((run.errors, run.requests, run.correct), (1, 2, true));
+    assert_eq!((run.errors, run.requests, run.correct), (1, 4, true));
 
     let (mut trial, _) = campaign.begin(Some(&next), 1);
     campaign.steps(&mut trial, 2);
-    executor.fail_submission_in.store(1, Ordering::SeqCst);
+    // How many submissions a request makes, to fail the timed one's first and
+    // not the untimed one's.
+    executor.fail_submission_in.store(1000, Ordering::SeqCst);
+    campaign.model.generate();
+    let left = executor.fail_submission_in.load(Ordering::SeqCst);
+    executor
+        .fail_submission_in
+        .store(1000 - left + 1, Ordering::SeqCst);
     assert_eq!(
         campaign.step(&mut trial),
         Err(KernelTrialError::NoLatency {

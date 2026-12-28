@@ -79,7 +79,6 @@ pub use kernel_delivery::{
     KernelSwapStatus, PreparedKernelDelivery,
 };
 pub mod kernel_execution_config;
-pub mod kernel_generation_leases;
 pub use magnetar_kernel::kernel_measured_selection;
 pub use magnetar_kernel::kernel_preparation;
 pub mod kernel_optimization_orchestration;
@@ -96,6 +95,7 @@ pub use magnetar_engine::model_component;
 pub use magnetar_engine::model_config_capability;
 pub use magnetar_graph::memory;
 pub use magnetar_model::model;
+pub use magnetar_provider_api::hardware;
 pub use magnetar_provider_api::layer_placement;
 pub mod model_format_roadmap;
 pub use magnetar_model::model_identity;

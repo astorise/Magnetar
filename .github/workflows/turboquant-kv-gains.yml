@@ -113,6 +113,10 @@ jobs:
         run: apt-get update && apt-get install -y --no-install-recommends git curl build-essential ca-certificates
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Remove what an earlier job left
+        # The runner's temporary directory outlives the job: see the same
+        # step in gpu-runner-smoke.yml.
+        run: rm -rf "$RUNNER_TEMP/qualification-reports"
       - name: Checkout the submodules the test builds
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"

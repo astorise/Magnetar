@@ -1,53 +1,76 @@
-//! The Reference CPU Provider with the preparation of another Provider: an
-//! invocation of a prepared kernel runs as the built-in kernel of its operator.
-//! It gives the integration tests a swap of precompiled kernels without a
-//! Device.
+//! A CPU Provider with the preparation of another Provider: an invocation of a
+//! prepared kernel runs as the built-in kernel of its operator. It gives the
+//! integration tests a swap of precompiled kernels without a Device. Where the
+//! CPU Provider captures steps, a capture keeps the prepared kernels it
+//! launched, as the CUDA Provider's do: their release answers in use.
 
 use magnetar_runtime::compute_types::TensorResourceId;
 use magnetar_runtime::execution::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionRequest,
     ProviderExecutionResult, ProviderExecutionStatus,
 };
+use magnetar_runtime::hardware::HardwareIdentity;
 use magnetar_runtime::kernel::{KernelAdvertisement, KernelInvocation, KernelResult};
-use magnetar_runtime::kernel_preparation::ProviderKernelPreparationApi;
+use magnetar_runtime::kernel_artifact::PreparedKernelId;
+use magnetar_runtime::kernel_preparation::{
+    KernelPreparationCapability, KernelPreparationError, KernelPreparationRequest,
+    PreparedKernelHandle, ProviderKernelPreparationApi,
+};
 use magnetar_runtime::memory::{
     MemoryAllocationClass, MemoryAllocationId, MemoryAllocationOwner, MemoryError, MemoryManager,
 };
 use magnetar_runtime::operator::OperatorSpec;
 use magnetar_runtime::tensor::HostTensor;
 use magnetar_runtime::{
-    Device, KernelObservation, KvStorePrecision, Provider, ProviderError, ProviderExecutionApi,
-    ProviderExecutionError, ProviderHealth, ProviderHealthReport, ProviderMetadata,
-    ProviderRegistry, ProviderStatusSnapshot, ReferenceCpuProvider, TensorValue,
-    TensorValueAdmissionError,
+    Device, DeviceId, KernelObservation, KvStorePrecision, Provider, ProviderError,
+    ProviderExecutionApi, ProviderExecutionError, ProviderHealth, ProviderHealthReport,
+    ProviderMetadata, ProviderRegistry, ProviderStatusSnapshot, StepCaptureId, StepCaptureRequest,
+    StepReplayError, TensorValue, TensorValueAdmissionError,
 };
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
 
 /// See the module documentation.
-pub struct RunsPreparedKernels<P> {
-    cpu: ReferenceCpuProvider,
+pub struct RunsPreparedKernels<C, P> {
+    cpu: Arc<C>,
     preparer: P,
+    /// The names of the kernels prepared and not released.
+    prepared: Mutex<BTreeMap<PreparedKernelId, String>>,
     executor: Arc<RunsBuiltIn>,
 }
 
-impl<P: Provider> RunsPreparedKernels<P> {
-    /// `preparer` names its kernels with `prefix`.
-    pub fn new(preparer: P, prefix: &'static str) -> Self {
-        let cpu = ReferenceCpuProvider::new();
+impl<C: Provider, P: Provider> RunsPreparedKernels<C, P> {
+    /// `cpu` executes; `preparer` names its kernels with `prefix`.
+    pub fn new(cpu: Arc<C>, preparer: P, prefix: &'static str) -> Self {
         let executor = Arc::new(RunsBuiltIn {
-            inner: cpu.execution_api().expect("the Reference CPU executes"),
+            inner: cpu.execution_api().expect("the CPU Provider executes"),
             built_in: cpu.kernel_advertisements(),
             prefix,
+            launched: Mutex::default(),
         });
         Self {
             cpu,
             preparer,
+            prepared: Mutex::default(),
             executor,
         }
     }
+
+    /// How many step captures are held.
+    pub fn step_captures(&self) -> usize {
+        self.executor.launched.lock().unwrap().captures.len()
+    }
+
+    fn preparation(&self) -> Result<&dyn ProviderKernelPreparationApi, KernelPreparationError> {
+        self.preparer.kernel_preparation_api().ok_or_else(|| {
+            KernelPreparationError::ProviderFailure("the Provider prepares nothing".into())
+        })
+    }
 }
 
-impl<P: Provider> Provider for RunsPreparedKernels<P> {
+impl<C: Provider, P: Provider> Provider for RunsPreparedKernels<C, P> {
     fn metadata(&self) -> ProviderMetadata {
         self.cpu.metadata()
     }
@@ -79,18 +102,70 @@ impl<P: Provider> Provider for RunsPreparedKernels<P> {
         Some(self.executor.clone())
     }
     fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
-        self.preparer.kernel_preparation_api()
+        self.preparer.kernel_preparation_api().map(|_| self as _)
+    }
+    fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
+        self.preparer.free_memory_bytes(device)
+    }
+    fn hardware_identity(&self, device: &DeviceId) -> Option<HardwareIdentity> {
+        self.preparer.hardware_identity(device)
     }
     fn supports_multi_step_decode(&self) -> bool {
         self.cpu.supports_multi_step_decode()
     }
 }
 
-/// The Reference CPU executor, but for the kernel of a prepared invocation.
+impl<C: Provider, P: Provider> ProviderKernelPreparationApi for RunsPreparedKernels<C, P> {
+    fn capability(&self) -> KernelPreparationCapability {
+        self.preparation()
+            .map(|api| api.capability())
+            .unwrap_or_default()
+    }
+    fn prepare(
+        &self,
+        request: KernelPreparationRequest,
+    ) -> Result<PreparedKernelHandle, KernelPreparationError> {
+        let handle = self.preparation()?.prepare(request)?;
+        let name = handle.advertisement.id.name.clone();
+        self.prepared.lock().unwrap().insert(handle.id, name);
+        Ok(handle)
+    }
+    fn release(&self, id: &PreparedKernelId) -> Result<(), KernelPreparationError> {
+        let mut prepared = self.prepared.lock().unwrap();
+        if let Some(name) = prepared.get(id)
+            && self.executor.launched.lock().unwrap().holds(name)
+        {
+            return Err(KernelPreparationError::InUse);
+        }
+        self.preparation()?.release(id)?;
+        prepared.remove(id);
+        Ok(())
+    }
+}
+
+/// The CPU executor, but for the kernel of a prepared invocation.
 struct RunsBuiltIn {
     inner: Arc<dyn ProviderExecutionApi>,
     built_in: Vec<KernelAdvertisement>,
     prefix: &'static str,
+    launched: Mutex<LaunchedInCaptures>,
+}
+
+/// The names of the prepared kernels each step capture launched.
+#[derive(Default)]
+struct LaunchedInCaptures {
+    /// Those of the capture in progress, if any.
+    recording: Option<BTreeSet<String>>,
+    captures: BTreeMap<StepCaptureId, BTreeSet<String>>,
+}
+
+impl LaunchedInCaptures {
+    fn holds(&self, name: &str) -> bool {
+        self.captures
+            .values()
+            .chain(&self.recording)
+            .any(|launched| launched.contains(name))
+    }
 }
 
 impl ProviderExecutionApi for RunsBuiltIn {
@@ -110,7 +185,10 @@ impl ProviderExecutionApi for RunsBuiltIn {
             .built_in
             .iter()
             .find(|built_in| built_in.id.operator == invocation.operator)
-            .expect("the Reference CPU implements the operator");
+            .expect("the CPU Provider implements the operator");
+        if let Some(recording) = &mut self.launched.lock().unwrap().recording {
+            recording.insert(invocation.kernel.name.clone());
+        }
         let mut invocation = invocation.clone();
         invocation.kernel = built_in.id.clone();
         self.inner
@@ -264,5 +342,39 @@ impl ProviderExecutionApi for RunsBuiltIn {
     }
     fn observations(&self) -> Vec<KernelObservation> {
         self.inner.observations()
+    }
+    fn supports_step_capture(&self) -> bool {
+        self.inner.supports_step_capture()
+    }
+    fn begin_step_capture(
+        &self,
+        request: &StepCaptureRequest,
+    ) -> Result<(), ProviderExecutionError> {
+        self.inner.begin_step_capture(request)?;
+        self.launched.lock().unwrap().recording = Some(BTreeSet::new());
+        Ok(())
+    }
+    fn end_step_capture(&self) -> Result<StepCaptureId, ProviderExecutionError> {
+        let mut launched = self.launched.lock().unwrap();
+        let recording = launched.recording.take().unwrap_or_default();
+        let id = self.inner.end_step_capture()?;
+        launched.captures.insert(id.clone(), recording);
+        Ok(id)
+    }
+    fn abort_step_capture(&self) {
+        self.inner.abort_step_capture();
+        self.launched.lock().unwrap().recording = None;
+    }
+    fn replay_step(
+        &self,
+        id: &StepCaptureId,
+        offset: u64,
+        inputs: Vec<(TensorResourceId, HostTensor)>,
+    ) -> Result<(), StepReplayError> {
+        self.inner.replay_step(id, offset, inputs)
+    }
+    fn release_step_capture(&self, id: &StepCaptureId) {
+        self.inner.release_step_capture(id);
+        self.launched.lock().unwrap().captures.remove(id);
     }
 }
