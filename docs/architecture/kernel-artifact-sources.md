@@ -424,6 +424,14 @@ no significant gain, as it should, and the same TTFT in both arms, 11.6 and
 11.7 ms. While a run timed its only pass (run 52244288748), the candidate's was
 1.7 ms longer, and the TTFT guard rejected a kernel that was not slower.
 
+The test that runs these trials, `a_loaded_model_measures_real_kernels`, took
+about 45 s in that run (log lines 07:11:16.9 to 07:12:01.5), and the tuning
+campaign after the second trial about 14 s of it (07:11:47.9 to 07:12:01.5),
+of which 9.8 s were charged as compute. The three tests of the suite took
+176.7 s together. The GPU step's timestamps do not separate the tests, so
+these figures come from the log. The cause of the late first token is task 3.6
+of `serve-kernel-bundles-and-swap-generations`.
+
 ### Hold
 
 `hold_kernel_promotions` holds one operator until `resume_kernel_promotions`;

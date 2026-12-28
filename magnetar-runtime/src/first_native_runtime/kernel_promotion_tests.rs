@@ -1035,3 +1035,21 @@ fn the_tuning_policy_holds_every_operator_and_no_resume_lifts_it() {
     campaign.model.pin(&next);
     campaign.assert_serves(Some(&next));
 }
+
+/// Evidence for the generation already in force promotes nothing: the
+/// decision names why, and what serves does not change.
+#[test]
+fn evidence_for_the_generation_already_in_force_promotes_nothing() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let evidence = campaign.measure("gain", &next, latency(890.0));
+    assert!(campaign.submit(evidence.clone(), false).promoted);
+
+    let record = campaign.submit(evidence, false);
+    assert_eq!(
+        record.decision,
+        PromotionDecision::Reject(RejectReason::AlreadyActive)
+    );
+    assert!(!record.promoted);
+    campaign.assert_serves(Some(&next));
+}
