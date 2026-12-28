@@ -484,6 +484,30 @@ fn a_candidate_with_other_tokens_is_not_comparable() {
 }
 
 #[test]
+fn other_tokens_in_the_untimed_pass_make_a_run_incorrect() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    let (executor, readings) = (campaign.model.executor.clone(), Arc::new(AtomicU64::new(0)));
+    let (skewed, count) = (executor.clone(), readings.clone());
+    trial.set_clock(Arc::new(move || {
+        let reading = count.fetch_add(1, Ordering::SeqCst) + 1;
+        // The start, each token, then the end of the untimed request.
+        if reading == TOKENS as u64 + 2 {
+            *skewed.skew_kernel.lock().unwrap() = None;
+        }
+        Duration::from_micros(reading)
+    }));
+    campaign.steps(&mut trial, 3);
+    *executor.skew_kernel.lock().unwrap() = Some(next.kernel.name.clone());
+    readings.store(0, Ordering::SeqCst);
+    campaign.step(&mut trial).expect("a step");
+    assert_eq!(*executor.skew_kernel.lock().unwrap(), None);
+    let correct: Vec<_> = trial.runs().iter().map(|run| run.correct).collect();
+    assert_eq!(correct, [true, false]);
+}
+
+#[test]
 fn a_failed_request_counts_as_an_error_and_a_run_of_failures_stops() {
     let mut campaign = start();
     let n = campaign.n.clone();
