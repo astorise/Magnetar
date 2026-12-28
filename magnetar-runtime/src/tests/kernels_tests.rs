@@ -103,13 +103,12 @@ fn kernel_dispatcher_revalidate_rejects_prepared_plan_device_mismatch() {
         ),
     ));
     let affinity = ResourceAffinity::new(FallbackClass::Transparent)
-        .with_provider(ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME))
-        .with_device(DeviceBinding::new(DeviceId::new("gpu-0")));
+        .with_provider(ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME));
     let (_a_id, a_resource) = reference_cpu_resource("revalidate-prepared-a", [2, 2]);
     let (_b_id, b_resource) = reference_cpu_resource("revalidate-prepared-b", [2, 2]);
     let (_out_id, out_resource) = reference_cpu_resource("revalidate-prepared-out", [2, 2]);
     let matmul_operator = OperatorId::magnetar("matmul", 1, OperatorFamily::LinearAlgebra);
-    let request =
+    let mut request =
         KernelSelectionRequest::new("revalidate-prepared-matmul", matmul_operator, affinity)
             .with_input(a_resource)
             .with_input(b_resource)
@@ -122,6 +121,10 @@ fn kernel_dispatcher_revalidate_rejects_prepared_plan_device_mismatch() {
         .active_advertisement(&candidate.kernel)
         .expect("just-selected candidate's advertisement must still be active")
         .clone();
+    // Bound after the selection, which refuses a Device the Kernel is not on.
+    request.affinity = request
+        .affinity
+        .with_device(DeviceBinding::new(DeviceId::new("gpu-0")));
     let prepared = PreparedPlanNodeExecution {
         graph_node: ExecutionNodeId::new("revalidate-prepared-node"),
         kernel: candidate.kernel.clone(),
