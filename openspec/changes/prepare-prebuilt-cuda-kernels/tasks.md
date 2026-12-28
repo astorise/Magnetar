@@ -64,7 +64,7 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
   The bench in `tools/kernel-bundle-fixture/src/bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Run 51735359432, each kernel over eight shapes from `[1, 1]` to the served one:
   - `silu-mul`: 4.8e-7 absolute and 1.8e-7 relative at most;
   - `rmsnorm`: 6.0e-7 absolute and 3.5e-7 relative at most.
-- [ ] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
+- [x] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
   - built-in versus pinned external `silu-mul`, then `rmsnorm`, on the same job;
   - identical tokens;
   - TTFT, TPOT, p50/p95, peak device memory, preparation time and the first launch recorded in this file.
@@ -79,7 +79,18 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
 
   The tokens are the same, in the request revoked mid-generation too. Delivery takes 0.61 ms, preparation included; preparation alone 0.11 ms and the first launch 0.023 ms for `silu-mul` (0.15 and 0.023 ms for `rmsnorm`). The external kernel computes what the built-in one does, so the same speed is the expected result: the run shows that the delivery path costs nothing per token within the noise of 5 requests (TPOT p50 4.24 against 4.27 ms, inside the p95 spread of 4.27 to 4.32 ms).
 
-  Open: `rmsnorm` on the checkpoint. Its nodes bind a weight. The fixture's `rmsnorm` now binds it (`bound_inputs`), the test serves it after `silu-mul`, and `a_delivered_norm_serves_a_model_without_a_device` shows that the Runtime gives it every norm of a decode step. The Device run needs a CUDA Provider that prepares this form.
+  Then `rmsnorm`, whose nodes bind a weight (`bound_inputs`), with the CUDA Provider at `e445741e`, which prepares that form. Run 52244288748, the same prompt and counts, the three arms on one job:
+
+  | | built-in | external `silu-mul` | external `silu-mul` and `rmsnorm` |
+  |---|---|---|---|
+  | TTFT p50 / p95 | 11.2 / 11.3 ms | 11.4 / 11.6 ms | 11.5 / 11.8 ms |
+  | TPOT p50 / p95 | 4.28 / 4.30 ms | 4.29 / 4.32 ms | 4.41 / 4.43 ms |
+  | between tokens p50 / p95 | 4.23 / 4.45 ms | 4.25 / 4.48 ms | 4.39 / 4.53 ms |
+  | peak Device memory | 1239.1 MiB | 1239.1 MiB | 1239.1 MiB |
+
+  The tokens are the same in the three arms, and in the request whose two kernels are revoked halfway. `rmsnorm` is prepared in 0.16 ms, first launched in 0.023 ms, and delivered in 2.61 ms (`silu-mul`: 0.11, 0.024 and 2.15 ms).
+
+  The external `rmsnorm` is 0.12 ms a token slower, outside the spread of the runs: about 2.5 µs for each of the 49 norms. It sums in the built-in kernel's order and writes the same expression, but takes its block size and its shared memory at launch, where the built-in kernel has them as constants. The run does not separate the two. This is the fixture's kernel, not a cost of the delivery path: `silu-mul` goes through the same path at the built-in speed.
 - [x] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's. In the `quality` checks a merge requires, and in the CUDA Provider's CI.
 
 ## 6. Documentation
