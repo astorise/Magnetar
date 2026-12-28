@@ -102,10 +102,7 @@ fn measure(
         .comparison(label, BOOTSTRAP)
         .expect("both arms gave the same tokens");
     println!(
-        "[trial] {label}: TPOT gain {:.1} %, 95 % interval {:.1} to {:.1} %; {} steps in {:.1} s",
-        f64::from(comparison.evidence.gain_permille) / 10.0,
-        f64::from(comparison.evidence.gain_lower_bound_permille) / 10.0,
-        f64::from(comparison.gain_upper_bound_permille) / 10.0,
+        "[trial] {label}: {} steps in {:.1} s, {comparison:?}",
         2 * PAIRS + 2,
         spent.as_secs_f64(),
     );
