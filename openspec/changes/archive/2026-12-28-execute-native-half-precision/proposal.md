@@ -9,7 +9,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Propagate storage, compute and accumulation dtypes independently through tensor metadata, graph validation and Kernel Registry eligibility. Materialize native half storage; keep F32 reductions explicit. CUDA owns Tensor Core kernels and alignment handling, and Reference CPU remains the correctness oracle.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
@@ -26,17 +26,17 @@ None by default; profile-specific replacements, where required, are enumerated i
 Owning layer: Runtime typed resources; loaders; CUDA Provider. Implementation may span Magnetar and the appropriate pinned Component, Provider, Format or Loader repositories; submodule revisions are updated only after their own validation. No runtime code, dependencies, WIT or canonical specifications are changed by this proposal.
 
 Existing contracts to reuse:
-- [`tensor`](../../specs/tensor/spec.md)
-- [`model-loading`](../../specs/model-loading/spec.md)
-- [`execution-graph`](../../specs/execution-graph/spec.md)
+- [`tensor`](../../../specs/tensor/spec.md)
+- [`model-loading`](../../../specs/model-loading/spec.md)
+- [`execution-graph`](../../../specs/execution-graph/spec.md)
 - [`cuda-provider`](https://github.com/astorise/Magnetar-provider-CUDA/blob/HEAD/openspec/specs/cuda-provider/spec.md)
-- [`reference-cpu`](../../specs/reference-cpu/spec.md)
-- [`first-native-execution-profile`](../../specs/first-native-execution-profile/spec.md)
+- [`reference-cpu`](../../../specs/reference-cpu/spec.md)
+- [`first-native-execution-profile`](../../../specs/first-native-execution-profile/spec.md)
 
 ## Dependencies
 
-- `A02`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
-- `A03`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
+- `A02`: [`qualify-real-checkpoint-performance`](../../qualify-real-checkpoint-performance/proposal.md).
+- `A03`: [`qualify-real-checkpoint-performance`](../../qualify-real-checkpoint-performance/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
