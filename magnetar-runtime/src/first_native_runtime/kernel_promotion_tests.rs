@@ -83,6 +83,13 @@ pub(super) fn start_under_policy(reason: &str) -> Campaign {
     start_on(model)
 }
 
+/// The default policy, with the workload of these tests qualified.
+pub(super) fn policy() -> PromotionPolicy {
+    PromotionPolicy::default()
+        .with_qualified_workloads(["qwen-decode"])
+        .expect("policy")
+}
+
 pub(super) fn start_on(mut model: Model) -> Campaign {
     let first = model.bundle("n");
     let second = model.bundle("n+1");
@@ -92,12 +99,7 @@ pub(super) fn start_on(mut model: Model) -> Campaign {
     let operator = n.operator.clone();
     model
         .model
-        .start_kernel_promotions(
-            &operator,
-            target_of(ARCHITECTURE),
-            PromotionPolicy::default(),
-            windows(),
-        )
+        .start_kernel_promotions(&operator, target_of(ARCHITECTURE), policy(), windows())
         .expect("starts");
     Campaign {
         model,
@@ -134,7 +136,7 @@ impl Campaign {
             resamples: DEFAULT_RESAMPLES,
             seed: 7,
         };
-        compare_interleaved(&spec, &runs(script), &PromotionPolicy::default(), bootstrap)
+        compare_interleaved(&spec, &runs(script), &policy(), bootstrap)
             .expect("comparable")
             .evidence
     }
@@ -340,12 +342,10 @@ fn evidence_and_promotions_keep_to_the_target() {
 
     let operator = campaign.operator.clone();
     let mut start_on = |target| {
-        campaign.model.model.start_kernel_promotions(
-            &operator,
-            target,
-            PromotionPolicy::default(),
-            windows(),
-        )
+        campaign
+            .model
+            .model
+            .start_kernel_promotions(&operator, target, policy(), windows())
     };
     assert_eq!(
         start_on(target_of(ARCHITECTURE)),
@@ -353,12 +353,9 @@ fn evidence_and_promotions_keep_to_the_target() {
     );
     let mut fresh = load();
     let mut start_on = |target| {
-        fresh.model.start_kernel_promotions(
-            &n.operator,
-            target,
-            PromotionPolicy::default(),
-            windows(),
-        )
+        fresh
+            .model
+            .start_kernel_promotions(&n.operator, target, policy(), windows())
     };
     assert_eq!(
         start_on(target_of("sm_86")),
@@ -509,6 +506,115 @@ fn a_revoked_previous_kernel_leaves_the_built_in_ones_to_serve() {
     assert_eq!(campaign.model.state(&next), KernelSwapState::Released);
 }
 
+/// What a rollback restores must still be prepared: a released kernel is not
+/// brought back, even one that is still trusted.
+#[test]
+fn a_rollback_to_a_released_kernel_leaves_the_built_in_ones_to_serve() {
+    for asked in [true, false] {
+        let mut campaign = start();
+        let (n, next) = (campaign.n.clone(), campaign.next.clone());
+        campaign.promote();
+        campaign.model.model.end_kernel_rollback(&campaign.operator);
+        assert_eq!(campaign.model.state(&n), KernelSwapState::Released);
+        campaign.assert_serves(Some(&next));
+
+        let record = if asked {
+            campaign.rollback().expect("rolls back")
+        } else {
+            match campaign.observe(P95_REGRESSION) {
+                ObservationOutcome::RolledBack(record) => record,
+                other => panic!("not rolled back: {other:?}"),
+            }
+        };
+        assert_eq!(record.to.value(), 0, "{asked}");
+        assert_eq!(campaign.report().generation.value(), 0, "{asked}");
+        assert_eq!(campaign.report().rollbacks, [record], "{asked}");
+        campaign.assert_serves(None);
+        assert_eq!(campaign.model.state(&next), KernelSwapState::Released);
+
+        // Delivered again, it can serve again.
+        let again = campaign.model.bundle("n");
+        let again = campaign.model.deliver(&again);
+        campaign.model.pin(&again);
+        campaign.assert_serves(Some(&again));
+    }
+}
+
+/// A rollback is for the requests that start after it.
+#[test]
+fn a_running_request_keeps_its_kernel_through_a_rollback() {
+    let mut campaign = start();
+    let (n, next) = (campaign.n.clone(), campaign.next.clone());
+    campaign.promote();
+    let mut running = campaign.model.session(2);
+    campaign.rollback().expect("rolls back");
+
+    let executor = campaign.model.executor.clone();
+    executor.state.lock().unwrap().replays.clear();
+    campaign.model.decode(&mut running);
+    let of_next = BTreeSet::from([next.kernel.name.clone()]);
+    assert_eq!(replayed_kernels(&executor), of_next);
+    campaign.assert_serves(Some(&n));
+    executor.state.lock().unwrap().replays.clear();
+    campaign.model.decode(&mut running);
+    assert_eq!(replayed_kernels(&executor), of_next);
+
+    let model = &mut campaign.model.model;
+    model.step_finish(&mut running).expect("finish");
+    assert_eq!(campaign.model.state(&next), KernelSwapState::Released);
+}
+
+/// An operator's pin is only changed by the operator, unless promotions were
+/// started for it.
+#[test]
+fn nothing_replaces_a_pin_before_its_promotions_start() {
+    let mut elsewhere = start();
+    let next = elsewhere.next.clone();
+    let evidence = elsewhere.measure("gain", &next, latency(890.0));
+    let observation = GuardObservation {
+        correctness_passed: false,
+        guards: evidence.guards,
+    };
+
+    let mut model = load();
+    let (first, second) = (model.bundle("n"), model.bundle("n+1"));
+    let n = model.deliver(&first);
+    let next = model.deliver(&second);
+    model.pin(&n);
+    let not_started = KernelPromotionError::NotStarted;
+    assert_eq!(
+        model
+            .model
+            .submit_kernel_evidence(&n.operator, evidence.clone(), true),
+        Err(not_started.clone())
+    );
+    assert_eq!(
+        model
+            .model
+            .observe_promoted_kernel(&n.operator, &observation),
+        Err(not_started)
+    );
+    assert_eq!(model.state(&n), KernelSwapState::Pinned);
+    assert_eq!(model.state(&next), KernelSwapState::Prepared);
+    assert_eq!(model.model.kernel_swap_report().swaps, 1);
+
+    // The control: once they are started, the same evidence promotes.
+    model
+        .model
+        .start_kernel_promotions(&n.operator, target_of(ARCHITECTURE), policy(), windows())
+        .expect("starts");
+    let candidate = model
+        .model
+        .kernel_generation(&n.operator, Some(next.record.identity()));
+    assert_eq!(candidate, Some(evidence.candidate));
+    let record = model
+        .model
+        .submit_kernel_evidence(&n.operator, evidence, false)
+        .expect("decided");
+    assert!(record.promoted, "{record:?}");
+    assert_eq!(model.state(&next), KernelSwapState::Pinned);
+}
+
 #[test]
 fn an_explicit_swap_ends_the_promotion() {
     let mut campaign = start();
@@ -539,6 +645,10 @@ fn an_explicit_swap_ends_the_promotion() {
             TuningPromotionError::NothingToRollBack
         ))
     );
+    // A swap is not a hold: later evidence still promotes over the pin.
+    let evidence = campaign.measure("again", &next, latency(890.0));
+    assert!(campaign.submit(evidence, false).promoted);
+    campaign.assert_serves(Some(&next));
 }
 
 /// The swap back is not seen, so the promotion goes on; what the last swap
@@ -873,7 +983,7 @@ fn a_policy_that_would_hold_nothing_by_mistake_starts_no_promotion() {
                 model.model.start_kernel_promotions(
                     &operator,
                     target_of(ARCHITECTURE),
-                    PromotionPolicy::default(),
+                    policy(),
                     windows(),
                 ),
                 Err(KernelPromotionError::Policy(_))
@@ -915,5 +1025,23 @@ fn the_tuning_policy_holds_every_operator_and_no_resume_lifts_it() {
     assert_eq!(report.holds[0].resumed, None);
     // An operator's swap still acts.
     campaign.model.pin(&next);
+    campaign.assert_serves(Some(&next));
+}
+
+/// Evidence for the generation already in force promotes nothing: the
+/// decision names why, and what serves does not change.
+#[test]
+fn evidence_for_the_generation_already_in_force_promotes_nothing() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let evidence = campaign.measure("gain", &next, latency(890.0));
+    assert!(campaign.submit(evidence.clone(), false).promoted);
+
+    let record = campaign.submit(evidence, false);
+    assert_eq!(
+        record.decision,
+        PromotionDecision::Reject(RejectReason::AlreadyActive)
+    );
+    assert!(!record.promoted);
     campaign.assert_serves(Some(&next));
 }

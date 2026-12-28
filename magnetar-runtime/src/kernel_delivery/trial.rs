@@ -32,7 +32,7 @@ impl Runtime {
         self.with_promotion(operator, |runtime, promotion| {
             Ok(KernelTrialTerms {
                 target: promotion.controller.target().clone(),
-                policy: *promotion.controller.policy(),
+                policy: promotion.controller.policy().clone(),
                 incumbent: runtime.pinned_bundle(operator).cloned(),
             })
         })

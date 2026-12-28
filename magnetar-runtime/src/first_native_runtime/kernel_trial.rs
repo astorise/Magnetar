@@ -80,6 +80,10 @@ pub enum KernelTrialError {
     InvalidId {
         id: String,
     },
+    /// The operator's promotion policy does not name the workload.
+    UnqualifiedWorkload {
+        id: String,
+    },
     Request {
         index: usize,
         reason: &'static str,
@@ -149,6 +153,12 @@ impl fmt::Display for KernelTrialError {
             }
             Self::EmptyWorkload => f.write_str("the workload has no request"),
             Self::InvalidId { id } => write!(f, "'{id}' is not a valid identifier"),
+            Self::UnqualifiedWorkload { id } => {
+                write!(
+                    f,
+                    "the promotion policy does not qualify the workload '{id}'"
+                )
+            }
             Self::Request { index, reason } => write!(f, "request {index} {reason}"),
             Self::TooFewPairs { required, found } => {
                 write!(f, "{found} measured pairs, {required} required")
@@ -506,6 +516,9 @@ impl ProductionLoadedModel {
             return Err(Refusal::CandidateIsIncumbent);
         }
         check_id(&workload.id)?;
+        if !terms.policy.qualifies(&workload.id) {
+            return Err(Refusal::UnqualifiedWorkload { id: workload.id });
+        }
         if workload.requests.is_empty() {
             return Err(Refusal::EmptyWorkload);
         }

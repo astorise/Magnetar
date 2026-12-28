@@ -27,7 +27,7 @@ pub const COMPONENT_MANIFEST_MEDIA_TYPE_V1: &str =
 /// see "Withdrawal / correction" in `docs/release-publication.md`: that
 /// digest stays resolvable as published, and a corrected republish uses
 /// this constant under its own new digest.
-pub const KERNEL_BUNDLE_MEDIA_TYPE_V1: &str = "application/vnd.magnetar.kernel-bundle.v1+tar+gzip";
+pub const KERNEL_BUNDLE_MEDIA_TYPE_V1: &str = magnetar_kernel::KERNEL_BUNDLE_MEDIA_TYPE;
 pub const KERNEL_MANIFEST_MEDIA_TYPE_V1: &str = "application/vnd.magnetar.kernel-manifest.v1+json";
 pub const CONFORMANCE_FIXTURE_MEDIA_TYPE_V1: &str = "application/vnd.magnetar.conformance.v1+json";
 /// Accelerator package envelope (`magnetar:accelerator-package@1`), per

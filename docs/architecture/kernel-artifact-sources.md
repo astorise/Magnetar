@@ -82,18 +82,53 @@ kernel-package Component: the embedding deployment loads it.
 ## Bundle directories
 
 `Runtime::resolve_kernel_bundle` takes a manifest digest and returns the first
-entry of `kernel_sources`, in sorted order, that holds the bundle, as a
-`KernelBundleDirectory` (a `LocalPath` source) with a descriptor. The bundle is
-the regular file `<64 lowercase hex of the manifest digest>.tar` directly in
-that directory. Other names, subdirectories and symbolic links are ignored. The
-size is that of the file, never the Component's claim. `deliver_kernel` then
-checks the locator and the content as for any source.
+entry of `kernel_sources`, in sorted order, that holds the bundle, with a
+descriptor. An entry that holds a file named `oci-layout` is an OCI image layout
+(next section). Any other is a `KernelBundleDirectory` (a `LocalPath` source).
+There, the bundle is the regular file
+`<64 lowercase hex of the manifest digest>.tar` directly in the directory. Other
+names, subdirectories and symbolic links are ignored. The size is that of the
+file, never the Component's claim. `deliver_kernel` then checks the locator and
+the content as for any source.
 
 Only the operator's configuration names directories, by absolute paths: any
 other entry is skipped here. Only the operator should be able to write in them.
 A process that swaps a file while it is being read cannot have another kernel
-accepted, but a FIFO put there at that moment would block the delivery. There is
-no OCI client, so an OCI registry is not read.
+accepted, but a FIFO put there at that moment would block the delivery.
+
+## OCI image layouts
+
+`KernelBundleLayout` (an `OciLocator` source) reads a directory laid out by the
+OCI Image Layout Specification, version 1.0.0: what `release-publish
+oci-manifest` writes, and what a registry client copies an image into, for
+example `oras cp --to-oci-layout`. The Runtime has no registry client: it never
+opens a connection, follows no tag, and holds no registry credential. The
+operator copies the image and configures the directory.
+
+A bundle is an image manifest that `index.json` names, with exactly one layer of
+type `application/vnd.magnetar.kernel-bundle.v1+tar+gzip` and the annotation
+`org.magnetar.kernel-manifest-digest`, whose value is the bundle's manifest
+digest (`sha256:<64 lowercase hex>`). An entry is ignored if:
+
+- it is something else, such as a Component or an evidence referrer;
+- its manifest is over 64 KiB, or is not the content its size and digest name;
+- it has no annotation. That is the case of a bundle published before
+  `release-publish` wrote one.
+
+A layout of another version, an index over 1 MiB or one that names more than 256
+manifests is refused whole. If two images name one bundle, the first in the
+index is used. An entry of `kernel_sources` that cannot serve the bundle does
+not hide the next one. A file of the layout that is a symbolic link is refused.
+A link in place of the `blobs` directory is followed: only the operator should be
+able to write in the layout, and the bytes read are checked against their digests
+either way.
+
+Three digests stay apart. The image digest is what a registry addresses. The
+layer digest is the transport digest, which the gateway checks against the bytes
+it reads. The kernel manifest digest is the bundle's identity: the annotation
+only claims it, and the delivery refuses a bundle whose own manifest has another
+one. A bundle has the same identity whether a Component embeds it or a layout
+holds it.
 
 ## Trust versus execution permission
 
@@ -316,7 +351,7 @@ delivered bundle. A bundle keeps its number once released and delivered again.
 Nothing runs a workload by itself. `compare_interleaved` turns interleaved runs
 into the evidence that `submit_kernel_evidence` takes: the runs of a
 [kernel trial](#kernel-trial), or the caller's own. Evidence for another target
-never promotes.
+never promotes, nor does evidence measured on a workload the policy does not name.
 
 | Significant gain | Outcome |
 | --- | --- |
@@ -326,12 +361,14 @@ never promotes.
 
 A significant regression of TTFT, TPOT, p95 latency, peak memory or error rate
 beyond the tolerance refuses any gain, as does a failed correctness check. The
-policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm (5,
-or more) and optional budgets for peak memory and p95 latency. The candidate
-must also fit in 90% of the free device memory. A candidate that cannot be
-pinned, that was delivered to another Provider than the target's or that was
-prepared for another architecture is not promoted, and the controller does not
-change.
+policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm
+(5, or more), optional budgets for peak memory and p95 latency, and the
+qualified workloads (`with_qualified_workloads`). The default policy names none,
+so it promotes nothing. A workload is named by its id: the Runtime does not
+check what is run under it. The candidate must also fit in 90% of the free
+device memory. A candidate that cannot be pinned, that was delivered to another
+Provider than the target's or that was prepared for another architecture is not
+promoted, and the controller does not change.
 
 Windows are in ticks, which the caller advances with
 `advance_kernel_promotions`: there is no clock. `observe_promoted_kernel` takes
@@ -385,7 +422,11 @@ end-to-end latencies and the primary latency the workload names. A step changes
 the pins, which ends every cached plan. So a measured run runs the workload
 twice and times the second pass only: the first prepares the plans, and leaves
 both arms in the same state whatever the host ran before the step. The failures,
-the tokens and the memory of both passes count. Its peak memory
+the tokens and the memory of both passes count. When a run timed its only pass,
+the candidate's first token came 1.7 ms later on an RTX 3060, even with one image
+in both arms (run 52244288748). The cause is not known (task 3.6 of
+`serve-kernel-bundles-and-swap-generations`). The timed second pass does not show
+it; what the untimed pass takes in each arm was not measured. The run's peak memory
 is the Device's total memory (declared, else configured) less the lowest free
 memory the Provider reports at a token. It includes the recordings of both arms,
 so it compares runs and is not the footprint of one kernel, and it only covers
@@ -409,15 +450,15 @@ A failed request counts as an error of its run. A greedy token that differs from
 the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
 trial is refused at the start if a request is not greedy, takes the step path or
 asks for fewer than two new tokens, if the workload's id is not a valid
-identifier, or if the Provider reports no free memory. A Provider that stops
-reporting in the middle of a step ends the trial with the same error, after the
-memory it did report is charged.
-It only runs on the loaded model that began it: a step on another is refused,
-and the trial goes on.
-It ends with a named error if the pins changed between two steps, the candidate
-was revoked or released, an arm did not dispatch its kernel (or the built-in arm
-dispatched a delivered one), an incumbent warm-up request failed, or a run had
-no latency to measure. Another operator's change of pins ends it too.
+identifier or is not one the policy names, or if the Provider reports no free
+memory. A Provider that stops reporting in the middle of a step ends the trial
+with the same error, after the memory it did report is charged. It only runs on
+the loaded model that began it: a step on another is refused, and the trial goes
+on. It ends with a named error if the pins changed between two steps, the
+candidate was revoked or released, an arm did not dispatch its kernel (or the
+built-in arm dispatched a delivered one), an incumbent warm-up request failed,
+or a run had no latency to measure. Another operator's change of pins ends it
+too.
 
 On an RTX 3060 (run 52253968554) a trial of one image under two identities found
 no significant gain, as it should, and the same TTFT in both arms, 11.6 and
@@ -440,6 +481,11 @@ a revocation: `submit_kernel_evidence`, and so a campaign result, and
 `observe_promoted_kernel` are refused as `Held` with nothing recorded, so no
 rollback is automatic. `swap_kernel_pin`, `request_kernel_rollback` and
 `advance_kernel_promotions` still act. Ticks count against the windows as usual.
+
+A swap is not a hold. Once promotions are started, evidence that comes after a
+`swap_kernel_pin` can still promote another kernel over that pin. To keep a pin,
+hold the operator. Before promotions are started, only a swap or a revocation
+changes what serves.
 
 A tuning policy that disables `adaptive_retuning`
 (`TuningPolicy::disabled_optimizations`) holds every operator from the start,

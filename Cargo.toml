@@ -17,8 +17,8 @@
 # only (#62), so it belongs here for the same reason.
 #
 # `tools/release-publish` (MAG-06, `implement-release-publication-automation`)
-# also has none of that: it depends on `roadmap-contracts` only, so it
-# belongs here for the same reason.
+# also has none of that: it depends on `roadmap-contracts` and
+# `magnetar-kernel` only, so it belongs here for the same reason.
 #
 # `tools/inference-qualification` (`qualify-real-checkpoint-performance`)
 # has no dependencies beyond serde/sha2, so it belongs here for the same
