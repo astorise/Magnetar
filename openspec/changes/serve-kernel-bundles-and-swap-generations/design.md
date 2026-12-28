@@ -85,7 +85,7 @@ Each delivered bundle gets its own `KernelId`, at generation 1, so a generation 
 - The registry then forgets a released, unrevoked kernel, so that the bundle can be delivered again.
 - `ProductionLoadedModel` does this; a host driving a `Runtime` alone releases only on revocation.
 - A leak shows up in the report as a draining kernel whose holders never reach zero.
-- Decision (2026-12-28, taken under the owner's delegation, not ratified): the model of several generations of one `KernelId` (`kernel_generation_leases.rs`, never wired) is removed. A bundle always gets its own `KernelId`, so nothing could have given it a second generation, and the rules it tested have live tests (task 2.1's notes).
+- Decision (2026-12-28, taken under the owner's delegation, not ratified): the model of several generations of one `KernelId` (`kernel_generation_leases.rs`, never wired) is removed. A bundle always gets its own `KernelId`, so nothing could have given it a second generation. Task 2.1's notes name the live test of each rule that still applies, and the removed tests that have none.
 
 ### D4. Promotion boundary
 
