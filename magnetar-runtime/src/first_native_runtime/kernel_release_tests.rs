@@ -26,6 +26,11 @@ pub(super) struct Model {
 }
 
 pub(super) fn load() -> Model {
+    load_on(ScriptedProvider::new())
+}
+
+/// [`load`] on the Provider `scripted`, which may declare a Device's memory.
+pub(super) fn load_on(scripted: ScriptedProvider) -> Model {
     let (fixture, payloads): (E2eFixture, ProductionIntegrationPayloadSource) =
         production_shaped_canonical_fixture();
     let width = fixture.config.architecture.hidden_size;
@@ -43,7 +48,6 @@ pub(super) fn load() -> Model {
         .inner
         .prepared_as_matmul
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let scripted = ScriptedProvider::new();
     let script = scripted.sharing();
     let mut model = ProductionLoadedModel::load_with_component(
         fixture.clone(),
