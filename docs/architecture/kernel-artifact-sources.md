@@ -387,10 +387,11 @@ end-to-end latencies and the primary latency the workload names. A step changes
 the pins, which ends every cached plan. So a measured run runs the workload
 twice and times the second pass only: the first prepares the plans, and leaves
 both arms in the same state whatever the host ran before the step. The failures,
-the tokens and the memory of both passes count. On an RTX 3060 the untimed pass
-had its first token 1.7 ms later in the candidate's arm, even with one image in
-both arms. The cause is not known (Magnetar#754): it is kept out of the timings,
-not removed. Its peak memory
+the tokens and the memory of both passes count. When a run timed its only pass,
+the candidate's first token came 1.7 ms later on an RTX 3060, even with one image
+in both arms (run 52244288748). The cause is not known (first point of
+Magnetar#754). The timed second pass does not show it; what the untimed pass takes
+in each arm was not measured. The run's peak memory
 is the Device's total memory (declared, else configured) less the lowest free
 memory the Provider reports at a token. It includes the recordings of both arms,
 so it compares runs and is not the footprint of one kernel, and it only covers

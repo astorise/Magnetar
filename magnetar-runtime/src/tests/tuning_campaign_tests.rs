@@ -151,6 +151,26 @@ fn a_round_that_does_not_qualify_drops_the_candidate_and_its_streak() {
     assert_eq!(submit(&mut campaign, 0, auto(3, 1)), Ok(evaluating(1, 1)));
 }
 
+/// A round measured on a workload the policy does not name ends the candidate's
+/// evaluation and counts as one, like any other rejected round.
+#[test]
+fn a_round_on_a_workload_the_policy_does_not_name_ends_the_candidate() {
+    let mut campaign = campaign(&[2, 3], budget(), config(1, 0, 1));
+    let evidence = AbEvidence {
+        workload_id: "another".to_owned(),
+        ..auto(2, 1)
+    };
+    assert_eq!(submit(&mut campaign, 0, evidence), Ok(evaluating(1, 0)));
+    assert_eq!(campaign.report().usage.candidate_evaluations, 1);
+    // The same gain on a workload the policy names does qualify.
+    let canary = CampaignPhase::Canary {
+        index: 1,
+        passed_windows: 0,
+    };
+    assert_eq!(submit(&mut campaign, 0, auto(3, 1)), Ok(canary));
+    assert_eq!(campaign.report().usage.candidate_evaluations, 2);
+}
+
 #[test]
 fn the_evidence_is_due_when_every_canary_window_has_passed() {
     let mut campaign = campaign(&[2], budget(), config(1, 0, 2));
