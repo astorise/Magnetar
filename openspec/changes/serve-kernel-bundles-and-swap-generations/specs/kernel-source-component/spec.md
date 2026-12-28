@@ -32,6 +32,20 @@ A descriptor marked `embedded` SHALL be read through `read-chunk` only. A descri
 - **WHEN** one manifest digest arrives embedded from a Component and from an authorized OCI source
 - **THEN** both resolve to one bundle identity with distinct observed sources
 
+### Requirement: OCI Sources Are Local Image Layouts
+
+An authorized OCI source SHALL be an OCI image layout in a directory the operator configures. The Runtime SHALL read it from disk, SHALL make no network request for it, and SHALL not follow a tag. It SHALL find a bundle by the kernel manifest digest its image manifest names, and SHALL treat that name, the sizes and the digests in the layout as claims that the gateway and the ingestion check.
+
+#### Scenario: A layout whose blob was altered
+
+- **WHEN** the blob of a bundle in a configured layout no longer matches its layer digest
+- **THEN** the read is refused at staging and the bundle never reaches a Provider
+
+#### Scenario: An image that names another bundle
+
+- **WHEN** an image manifest names a kernel manifest digest that is not that of the bundle in its layer
+- **THEN** ingestion refuses the bundle and it never reaches a Provider
+
 ### Requirement: Component-Served Bytes Are Ordinary Bundles
 
 Bytes from a kernel-package Component SHALL be a Kernel Exchange Bundle archive, validated by the existing extractor, path safety and manifest validation, and subject to lot 0 trust and execution permission like any other source.

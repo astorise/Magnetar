@@ -61,6 +61,10 @@ pub use magnetar_kernel::kernel_compilation;
 pub mod kernel_bundle_directory;
 #[cfg(not(target_arch = "wasm32"))]
 pub use kernel_bundle_directory::KernelBundleDirectory;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod kernel_bundle_layout;
+#[cfg(not(target_arch = "wasm32"))]
+pub use kernel_bundle_layout::{ConfiguredKernelSource, KernelBundleLayout};
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub mod kernel_component_source;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]

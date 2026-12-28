@@ -44,6 +44,7 @@ Lot 2 of the [accelerator packages RFC](../../../docs/rfcs/accelerator-packages-
 ### Modified Capabilities
 
 - `wit`: the additive `magnetar:kernel-source@0.1.0` package (added requirement).
+- `component-artifact-distribution`: a published kernel bundle names its kernel manifest digest (added requirement).
 
 ## Impact
 

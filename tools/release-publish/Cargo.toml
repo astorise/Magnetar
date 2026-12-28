@@ -7,7 +7,11 @@ publish = false
 description = "Credential-free release-proof and OCI manifest tooling for openspec/changes/implement-release-publication-automation (MAG-06)."
 
 [dependencies]
+magnetar-kernel = { path = "../../magnetar-kernel", version = "=1.0.0" }
 magnetar-roadmap-contracts = { path = "../../roadmap-contracts", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+
+[dev-dependencies]
+magnetar-runtime = { path = "../../magnetar-runtime", version = "=1.0.0", default-features = false }
