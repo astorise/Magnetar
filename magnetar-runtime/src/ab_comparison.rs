@@ -36,7 +36,7 @@
 
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::tuning_promotion::{
-    AbEvidence, GuardComparison, GuardSet, HardwareTarget, PromotionPolicy,
+    AbEvidence, GuardComparison, GuardSet, HardwareTarget, PromotionPolicy, TrialFigures,
 };
 use std::fmt;
 
@@ -353,12 +353,9 @@ pub fn compare_interleaved(
         .max()
         .unwrap_or(0);
 
-    let evidence = AbEvidence {
-        evidence_id: spec.evidence_id.clone(),
-        target: spec.target.clone(),
-        workload_id: spec.workload_id.clone(),
-        candidate: spec.candidate,
-        incumbent: spec.incumbent,
+    // Every run passed its checks above, so the trial was interleaved and the
+    // quality canary passed.
+    let figures = TrialFigures {
         interleaved: true,
         candidate_runs,
         incumbent_runs,
@@ -368,9 +365,8 @@ pub fn compare_interleaved(
         guards,
         candidate_peak_memory_bytes,
         candidate_p95_latency_us,
-        free_device_memory_bytes: spec.free_device_memory_bytes,
-        loaded_memory_bytes: spec.loaded_memory_bytes,
     };
+    let evidence = AbEvidence::from_measured_trial(spec.clone(), figures);
     Ok(AbComparison {
         evidence,
         gain_upper_bound_permille,
