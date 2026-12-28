@@ -90,6 +90,7 @@ impl OperatorPromotion {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum KernelPromotionError {
     /// [`Runtime::start_kernel_promotions`] was not called for the operator.
     NotStarted,
