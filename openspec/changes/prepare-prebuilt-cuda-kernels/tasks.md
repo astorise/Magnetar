@@ -23,9 +23,10 @@ none.
 
 - [x] 3.1 `nvidia:cubin` preparation: architecture check against the compute capability, in-memory module load, entry resolution, launch-descriptor checks against Device limits.
 - [x] 3.2 Generic launch from a descriptor on the Provider stream, with device-resident inputs and outputs.
-- [x] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
+- [x] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; a module is unloaded on release, on a refused preparation, or when the executor is dropped.
   Unticked 2026-12-25 (tech-lead review of #628, issue #667 task 1): no test fails if a prepared module stays loaded after `release` or shutdown; the Provider tests check `InUse` and a successful release only. Tick it again with a test that reads a counter of loaded modules on the executor after `release` and after shutdown.
   Ticked again 2026-12-28: `a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware` ([CUDA Provider PR 137](https://github.com/astorise/Magnetar-provider-CUDA/pull/137), in the pinned commit) reads how many holders each loaded module has left: none after `release`, after a refused preparation, and after the executor is dropped with a kernel still prepared. While a capture holds the kernel, `release` returns in use and the module stays loaded. Passed on an RTX 3060 (run 51811342897, 304 passed).
+  Reworded 2026-12-28 (issue #753): the test reads the module's `Arc` strong count, not a loaded-module counter; it returns early without a Device; it calls no shutdown, so 3.3 does not claim one.
 - [x] 3.4 Built-in advertisements unchanged; a revoked or failed prepared kernel leaves the built-in one selected.
 
 Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/prepared/tests.rs` of [CUDA Provider PR 130](https://github.com/astorise/Magnetar-provider-CUDA/pull/130), whose Device tests passed on an RTX 3060 (run 51744914489, 295 passed):
@@ -63,9 +64,9 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
 - [x] 5.2 Differential qualification on the GPU against the Reference CPU kernel, over the specialization's shapes with tails, before preparation is offered to selection.
   The bench in `tools/kernel-bundle-fixture/src/bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Run 51735359432, each kernel over eight shapes from `[1, 1]` to the served one:
   - `silu-mul`: 4.8e-7 absolute and 1.8e-7 relative at most;
-  - `rmsnorm`: 6.0e-7 absolute and 3.5e-7 relative at most.
+  - `rmsnorm` (the scale-less kernel): 6.0e-7 absolute and 3.5e-7 relative at most;
 
-  That `rmsnorm` had no weight. The one the fixture ships now multiplies by it: 1.4e-6 absolute and 3.7e-7 relative at most, over its eight shapes from `[1, 1]` to `[1, 896]` (run 52244288748).
+  That `rmsnorm` had no weight. The one the fixture ships now multiplies by it: 1.4e-6 absolute and 3.7e-7 relative at most, over its eight shapes from `[1, 1]` to `[1, 896]` (run 52244288748, job 161560644969, log line `[qualification] RmsNorm on sm_86`: max absolute 1.43e-6, max relative 3.67e-7, tolerance 1e-4).
 - [x] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
   - built-in versus pinned external `silu-mul`, then `rmsnorm`, on the same job;
   - identical tokens;
@@ -92,7 +93,13 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
 
   The tokens are the same in the three arms, and in the request whose two kernels are revoked halfway. `rmsnorm` is prepared in 0.16 ms, first launched in 0.023 ms, and delivered in 2.61 ms (`silu-mul`: 0.11, 0.024 and 2.15 ms).
 
-  The external `rmsnorm` adds 0.12 ms a token to the external `silu-mul` arm, outside the spread of the runs: about 2.5 µs for each of the 49 norms. It sums in the built-in kernel's order and writes the same expression, but takes its block size and its shared memory at launch, where the built-in kernel has them as constants. The run does not separate the two. This is the fixture's kernel, not a cost of the delivery path: `silu-mul` goes through the same path at the built-in speed.
+  Delivery of `rmsnorm` (2.61 ms) is the wall time of one `deliver_kernel` call in `tests_external_kernel.rs`, which reads the source, checks trust, signature and evidence, then prepares and registers the kernel. The 0.16 ms preparation and the 0.023 ms first launch come from the separate qualification bench, not from that call, so the remaining 2.4 ms is not explained by this run.
+
+  Bound: no TTFT, TPOT or memory bound is asserted (tech-lead decision): timings on the shared runner vary from run to run, so the figures are recorded as evidence only.
+
+  Peak Device memory (`LowWater` in `tests_external_kernel.rs`) is the largest fall of the Provider's free-memory figure below its reading before the model load, taken as the lowest reading of each arm: one at the arm's start, after the delivery, and one after each streamed token (about 32 a run). The figure is the driver's free memory plus the pool's idle memory and the expert cache's (`src/executor.rs` at `e445741e`). So it is sampled per token, not continuously, and a dip between two readings is not seen. The three arms read 1239.1 MiB because each arm's lowest reading is the same. Whether the sampling granularity hides the third arm's extra module is not known: the test does not measure that module's size.
+
+  The external `rmsnorm` adds 0.12 ms a token to the external `silu-mul` arm (TPOT p50 4.29 to 4.41 ms) and 0.13 ms to the built-in arm (4.28 ms), outside the spread of the runs: about 2.5 µs for each of the 49 norms. It sums in the built-in kernel's order and writes the same expression, but takes its block size and its shared memory at launch, where the built-in kernel has them as constants. The run does not separate the two. This is the fixture's kernel, not a cost of the delivery path: `silu-mul` goes through the same path at the built-in speed.
 - [x] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's. In the `quality` checks a merge requires, and in the CUDA Provider's CI.
 
 ## 6. Documentation
