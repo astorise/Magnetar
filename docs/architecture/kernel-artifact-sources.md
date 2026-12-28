@@ -305,8 +305,11 @@ an experiment control.
 
 `start_kernel_promotions` gives one operator a `TargetPromotionController` on a
 `HardwareTarget`: a registered Provider, an architecture (or CPU model) it
-prepares kernels for, and a driver or runtime major version. No Provider reports
-that version, so it is the caller's word. A generation is what serves the
+prepares kernels for, and a driver or runtime major version.
+`Runtime::hardware_target` gives the one a Provider reports of a Device
+(`Provider::hardware_identity`), and promotions do not start on another. A
+Provider that reports nothing leaves the driver version, and a CPU's features,
+to the caller's word. A generation is what serves the
 operator: 0 is the built-in kernels, and `kernel_generation` numbers each
 delivered bundle. A bundle keeps its number once released and delivered again.
 

@@ -25,7 +25,7 @@ const MEMORY_BOUND: u64 = 32 * 1024 * 1024;
 pub(super) struct Bench<'a> {
     pub(super) provider: String,
     version: String,
-    device: DeviceId,
+    pub(super) device: DeviceId,
     pub(super) architecture: &'a str,
     image: &'a [u8],
     outcome: DifferentialOutcome,

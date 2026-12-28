@@ -13,7 +13,8 @@ use magnetar_core::artifact_signature::{PublisherIdentity, SignatureRecord, key_
 
 use super::*;
 use crate::cuda_launch::{CUDA_LAUNCH_NAMESPACE, CudaLaunchLimits};
-use crate::device::{Device, DeviceDescriptor, DeviceMetadata, DeviceType};
+use crate::device::{Device, DeviceDescriptor, DeviceId, DeviceMetadata, DeviceType};
+use crate::hardware::HardwareIdentity;
 use crate::kernel_artifact::KernelArtifactBinding;
 use crate::kernel_artifact_manifest::{
     KernelArtifactFormat, KernelBlobDescriptor, KernelBlobRole, KernelManifestExtension,
@@ -36,6 +37,7 @@ use crate::reference_cpu::{
 use crate::runtime::RuntimeConfig;
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardSet, HardwareTarget, ObservationWindows, PromotionPolicy,
+    TuningPromotionError,
 };
 
 pub(crate) const ARCHITECTURE: &str = "sm_90";
@@ -72,6 +74,8 @@ pub(crate) struct ScriptedProvider {
     pub(crate) script: Arc<Script>,
     /// The total memory its first Device declares; 0 declares none.
     device_memory: u64,
+    /// What it reports of its first Device.
+    hardware: Option<HardwareIdentity>,
 }
 
 impl ScriptedProvider {
@@ -82,6 +86,7 @@ impl ScriptedProvider {
             architecture: ARCHITECTURE,
             script: Arc::default(),
             device_memory: 0,
+            hardware: None,
         }
     }
 
@@ -108,6 +113,7 @@ impl ScriptedProvider {
             architecture: ARCHITECTURE,
             script: self.script.clone(),
             device_memory: self.device_memory,
+            hardware: self.hardware.clone(),
         }
     }
 }
@@ -161,6 +167,11 @@ impl Provider for ScriptedProvider {
     }
     fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
         Some(self)
+    }
+    fn hardware_identity(&self, device: &DeviceId) -> Option<HardwareIdentity> {
+        (device.as_str() == REFERENCE_CPU_DEVICE_ID)
+            .then(|| self.hardware.clone())
+            .flatten()
     }
 }
 
@@ -1265,6 +1276,77 @@ fn a_bundle_for_another_architecture_is_not_promoted_on_the_target() {
         architecture: ARCHITECTURE.into(),
     };
     assert_not_promoted_from(&mut runtime, REFERENCE_CPU_PROVIDER_NAME, "sm_80", reason);
+}
+
+/// Promotions start on what the Provider reports of its Device, and on the
+/// caller's word where it reports nothing.
+#[test]
+fn a_target_is_the_hardware_the_provider_reports() {
+    let cpu = |features: &[&str]| DeviceTarget::Cpu {
+        model: ARCHITECTURE.into(),
+        features: features.iter().map(|name| (*name).to_owned()).collect(),
+    };
+    let accelerator = DeviceTarget::Accelerator {
+        architecture: ARCHITECTURE.into(),
+    };
+    let start = |reported: Option<(DeviceTarget, u32)>, target: (DeviceTarget, u32)| {
+        let provider = ScriptedProvider {
+            hardware: reported.map(|(device, driver_major)| HardwareIdentity {
+                device,
+                driver_major,
+            }),
+            ..ScriptedProvider::new()
+        };
+        let (mut runtime, _) = runtime_with(provider, config());
+        let target =
+            HardwareTarget::new(REFERENCE_CPU_PROVIDER_NAME, target.0, target.1).expect("target");
+        let started = runtime.start_kernel_promotions(
+            &matmul().id.operator,
+            target.clone(),
+            PromotionPolicy::default(),
+            ObservationWindows::new(10, 20).expect("windows"),
+        );
+        let found = runtime.hardware_target(REFERENCE_CPU_PROVIDER_NAME, device().id());
+        (started, found, target)
+    };
+
+    for (device, driver) in [(accelerator.clone(), 13), (cpu(&["avx2", "fma"]), 1)] {
+        let identity = (device, driver);
+        let (started, found, target) = start(Some(identity.clone()), identity);
+        assert_eq!((started, found), (Ok(()), Ok(target)));
+    }
+    let (started, found, _) = start(None, (accelerator.clone(), 12));
+    assert_eq!(started, Ok(()));
+    assert_eq!(found, Err(KernelPromotionError::UnreportedHardware));
+
+    for (reported, claimed) in [
+        ((accelerator.clone(), 13), (accelerator.clone(), 12)),
+        ((cpu(&["avx2"]), 1), (cpu(&["avx2", "fma"]), 1)),
+        ((cpu(&[]), 1), (accelerator.clone(), 1)),
+    ] {
+        let (started, found, target) = start(Some(reported), claimed);
+        let refused = KernelPromotionError::OtherHardware {
+            target: target.key(),
+            reported: vec![found.expect("reported").key()],
+        };
+        assert_eq!(started, Err(refused));
+    }
+    // A report that is no target is an error, not the caller's word.
+    let (started, _, _) = start(Some((accelerator.clone(), 0)), (accelerator, 1));
+    assert_eq!(
+        started,
+        Err(KernelPromotionError::Controller(
+            TuningPromotionError::ZeroDriverMajor
+        ))
+    );
+
+    let (runtime, _) = runtime(config());
+    assert_eq!(
+        runtime.hardware_target("magnetar:provider/absent", device().id()),
+        Err(KernelPromotionError::UnknownProvider {
+            provider: "magnetar:provider/absent".into()
+        })
+    );
 }
 
 #[test]
