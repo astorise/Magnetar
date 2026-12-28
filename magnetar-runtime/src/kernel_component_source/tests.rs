@@ -6,6 +6,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use super::*;
 use crate::component_wasmtime::WasmtimeComponentEngine;
 use crate::kernel_bundle_directory::tests::{Scratch, put};
+use crate::kernel_bundle_layout::tests::Layout;
 use crate::kernel_delivery::tests::{Delivery, Script, ScriptedProvider, config, delivery};
 use crate::kernel_delivery::{
     DeliveredKernel, KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest,
@@ -144,36 +145,57 @@ fn a_bundle_a_component_serves_is_prepared_and_registered() {
     assert_eq!(&*requests[0].bytes, b"cubin kernel-package");
 }
 
-#[test]
-fn the_same_bundle_embedded_and_from_a_directory_has_one_identity() {
+/// Delivers one bundle from the Component and from a configured source that
+/// `fill` writes: one identity, seen from two sources.
+fn one_identity_with(name: &str, kind: KernelArtifactSourceKind, fill: impl Fn(&str, &Delivery)) {
     let source = source(1_000_000_000);
     let delivery = delivery("kernel-package");
     let (mut from_component, _) = runtime(config());
     let component = deliver(&mut from_component, &delivery, &source, &signed(&source))
         .expect("delivered from the Component");
 
-    let scratch = Scratch::new("identity");
+    let scratch = Scratch::new(name);
     let holding = scratch.dir("bundles");
-    put(&holding, &delivery, &delivery);
-    let (mut from_directory, _) = runtime(RuntimeConfig {
-        kernel_sources: BTreeSet::from([holding]),
+    fill(&holding, &delivery);
+    let (mut configured, _) = runtime(RuntimeConfig {
+        kernel_sources: BTreeSet::from([holding.clone()]),
         ..config()
     });
-    let (directory, descriptor) = from_directory
+    let (found, descriptor) = configured
         .resolve_kernel_bundle(delivery.identity.manifest_digest())
         .expect("resolved");
-    assert_ne!(directory.locator(), source.locator());
-    let resolved = from_directory
+    assert_eq!(source.kind(), KernelArtifactSourceKind::ComponentServed);
+    assert_eq!(found.kind(), kind);
+    assert_eq!(found.locator(), holding);
+    let resolved = configured
         .deliver_kernel(
             &KernelDeliveryRequest {
-                source: &directory,
+                source: &found,
                 descriptor: &descriptor,
                 ..delivery.request()
             },
             &mut || 0,
         )
-        .expect("delivered from the directory");
+        .expect("delivered from the configured source");
     assert_eq!(component.record.identity(), resolved.record.identity());
+}
+
+#[test]
+fn the_same_bundle_embedded_and_from_a_directory_has_one_identity() {
+    one_identity_with(
+        "identity",
+        KernelArtifactSourceKind::LocalPath,
+        |holding, delivery| put(holding, delivery, delivery),
+    );
+}
+
+#[test]
+fn the_same_bundle_embedded_and_from_an_oci_layout_has_one_identity() {
+    one_identity_with(
+        "oci-identity",
+        KernelArtifactSourceKind::OciLocator,
+        |holding, delivery| drop(Layout::at(holding).publish(delivery)),
+    );
 }
 
 #[test]

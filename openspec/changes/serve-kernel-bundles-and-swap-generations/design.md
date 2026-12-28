@@ -72,6 +72,7 @@ world kernel-package {
 - Drive `list-bundles` and `read-chunk` through the lot 0 gateway. Each Component call is one bounded chunk.
 - A `resolvable` descriptor is resolved by the Runtime from operator-configured sources through `ArtifactSourceAuthority`, looking up the manifest digest. The Component supplies nothing else: no URL, no credentials.
 - Decision (2026-12-27, Magnetar#665 box 4, taken under the owner's delegation, not ratified): `Runtime::resolve_kernel_bundle` serves any digest held by an operator-configured absolute directory, not only the digests a Component named. The function takes no Component input, and the operator's directory is the trust boundary: a Component's list is a bounded claim with no authority, and delivery still checks the blob digest, the extractor, the manifest and the trust of the bytes. Filtering on Component-named digests is deferred: it needs per-source state and an API change, and no production caller needs it (the callers today are tests). Revisit it if a kernel directory can ever be written by a less trusted party, or if a Component becomes the only source of names.
+- Decision (2026-12-28, taken under the owner's delegation, not ratified): an OCI source is a local OCI image layout, a directory the operator configures and fills with a registry client. The Runtime gets no registry client. A client would bring TLS, authentication, redirects and credentials into the process that serves requests, to do what `oras cp --to-oci-layout` does outside it. The layout is what `release-publish` already writes, so publication and reading are tested against each other. A bundle is found by an annotation of its image manifest that names the kernel manifest digest. Without it, a lookup would have to open every bundle. The annotation is a claim, and delivery still checks the bundle's own manifest. Revisit it if a deployment needs the Runtime to fetch a bundle by itself.
 - The observed source is `ComponentServed { component_digest }` for embedded bytes, and the authorized OCI locator for resolved ones.
 
 ### D3. Who holds a kernel
@@ -141,7 +142,8 @@ Each delivered bundle gets its own `KernelId`, at generation 1, so a generation 
 
 The decision is per hardware target: the Provider identity, the Device architecture or CPU model with its feature set, and the driver or runtime major version.
 
-- **Evidence.** The candidate generation and the active one are run interleaved on the same host, on a qualified workload. Model, weights, prompts, precision, batch and memory policy are identical (RFC section 11). Each generation gets at least 10 measured runs (a policy minimum).
+- **Evidence.** The candidate generation and the active one are run interleaved on the same host, on a qualified workload. Model, weights, prompts, precision, batch and memory policy are identical (RFC section 11). Each generation gets at least the policy's minimum of measured runs: 5 by default (owner decision A6), more if the deployment asks.
+- **Qualified workload** (2026-12-28). The deployment qualifies a workload by naming it in its promotion policy. Evidence from any other is rejected, whether the Runtime measured it or a signed campaign result brought it, and a trial of another does not begin. In a campaign, a round of such evidence counts as an evaluation and ends that candidate's evaluation, like any other rejected round. The default policy names none, so it promotes nothing. The name is the deployment's word: the Runtime does not compare what is run under it.
 - **Gain.** The relative reduction of the workload's primary latency metric (end-to-end request latency, or TTFT or TPOT when the workload profile names it). Its 95% confidence interval comes from a bootstrap over the runs, and the gain counts only when that interval excludes zero.
 - **No significant regression.** TTFT, TPOT, p95 request latency, peak memory and error rate are guarded. A significant degradation beyond the tolerance (2% by default, a policy parameter) blocks promotion, as does any correctness failure.
 - **Bands:**
@@ -167,7 +169,7 @@ The decision is per hardware target: the Provider identity, the Device architect
 - **Recapture after promotion costs one warm step per pooled store set.** That cost is paid once per promotion, not per token.
 - **Lease accounting across the CUDA executor adds bookkeeping** to capture creation and release. These are not per-token paths, because a replay reuses the lease taken at capture.
 - **A kernel-package Component could serve a bundle larger than useful.** The gateway quota bounds it whatever the Component does.
-- **A comparison costs benchmark time on the target**: at least 10 runs per generation, interleaved. It runs off the token path, as a cold-path campaign, and only for ready generations.
+- **A comparison costs benchmark time on the target**: at least 5 runs per generation, interleaved. It runs off the token path, as a cold-path campaign, and only for ready generations.
 - **The 2% tolerance on guarded metrics is a default.** Each deployment sets it in its policy, like the minimum number of runs.
 
 ## Open Questions

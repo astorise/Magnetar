@@ -229,6 +229,20 @@ correction" below -- it is not retroactively rewritten. Republishing it
 (or any future Kernel Exchange Bundle) now produces a package whose
 declared and actual formats agree.
 
+## A published kernel bundle names its kernel manifest
+
+`oci-manifest --kind kernel-bundle` validates the archive as the Runtime does,
+and refuses one whose manifest or blobs are not valid. It writes the digest of
+the kernel manifest as the annotation `org.magnetar.kernel-manifest-digest` of
+the OCI manifest. The Runtime looks a bundle up by that digest in an OCI image
+layout, such as the `oci-layout` artifact of `component-artifact-distribution`
+(see [OCI image layouts](architecture/kernel-artifact-sources.md#oci-image-layouts)).
+
+A bundle published before this has no annotation, so the Runtime does not find
+it in a layout. Its digest stays resolvable as published. Republishing it gives
+the OCI image a new digest. The digest of its kernel manifest, which is the
+bundle's identity and what a Component names, does not change.
+
 ## Credential seam
 
 One repository secret, read only from the `release` GitHub Environment
