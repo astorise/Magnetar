@@ -215,11 +215,14 @@ fn measure_kernels(bench: &Bench<'_>) -> (PromotionDecision, CampaignPhase) {
 fn a_loaded_model_measures_real_kernels() {
     on_a_device(|bench| {
         let (decision, phase) = measure_kernels(bench);
+        // The guards are read before the gain, and compare noisy timings.
         assert!(
             matches!(
                 decision,
                 PromotionDecision::Reject(
-                    RejectReason::NotSignificant | RejectReason::GainBelowManualOffer { .. }
+                    RejectReason::NotSignificant
+                        | RejectReason::GainBelowManualOffer { .. }
+                        | RejectReason::GuardedRegression { .. }
                 )
             ),
             "an image against itself: {decision:?}"
