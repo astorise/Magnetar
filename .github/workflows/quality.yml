@@ -131,6 +131,11 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Test Wasmtime Component Engine
         run: cargo test --locked -p magnetar-engine -p magnetar-runtime --all-targets --features magnetar-engine/wasmtime-component-engine,magnetar-runtime/wasmtime-component-engine
+      # `--all-targets` does not run documentation tests. The Runtime's one
+      # doctest is the guard that `AbEvidence` cannot be built outside the crate
+      # (`compile_fail`); without this step it would never run.
+      - name: Run the Runtime's documentation tests
+        run: cargo test --locked -p magnetar-runtime --doc --features magnetar-runtime/wasmtime-component-engine
 
   wasm32-component-engine:
     name: quality / wasm32 component engine
