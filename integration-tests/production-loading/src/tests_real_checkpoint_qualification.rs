@@ -66,8 +66,8 @@ use magnetar_runtime::production_model_ingestion::{
 };
 use magnetar_runtime::tokenizer::{DecodeInput, EncodeInput, Tokenizer};
 use magnetar_runtime::{
-    E2eFixture, GenerationParameters, GenerationStreamEvent, ModelArtifactSource,
-    ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider,
+    DeviceSelectionStats, E2eFixture, GenerationParameters, GenerationStreamEvent,
+    ModelArtifactSource, ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider,
     ReferenceCpuProvider, StopConditions, production_model_fixture,
 };
 use std::{collections::BTreeMap, fs, ops::ControlFlow, path::PathBuf, sync::Arc, time::Instant};
@@ -1097,8 +1097,11 @@ fn real_checkpoint_decode_cost_profile() {
 /// `keep-sampling-on-device`: the same seeded requests with the sampling
 /// candidates selected on the Device and with every logits row downloaded, on
 /// one loaded instance, alternating. The tokens must be the same; the time
-/// per token and the host phases tell what the Device selection saves. The
-/// table is appended to `MAGNETAR_QUALIFICATION_SUMMARY_PATH`.
+/// per token and the host phases tell what the Device selection saves, and
+/// the per-model counters give the direct evidence: how many steps asked the
+/// Provider, how many settled on the Device and how many read their whole
+/// logits row back. The table is appended to
+/// `MAGNETAR_QUALIFICATION_SUMMARY_PATH`.
 #[test]
 #[ignore = "downloads/holds a ~1GB real checkpoint; manual/nightly qualification profile only"]
 fn real_checkpoint_device_sampling_comparison() {
@@ -1116,27 +1119,40 @@ fn real_checkpoint_device_sampling_comparison() {
         seed: Some(7),
         ..GenerationParameters::greedy()
     };
+    // A profile's label, parameters, the Provider hook its steps use (a
+    // plain greedy step asks for one column, any other asks for
+    // candidates) and whether a Provider whose hook works must settle it:
+    // the greedy and the bounded top-k/top-p profiles, not an unbounded
+    // top-p, whose nucleus can legitimately need columns past the margin.
     let profiles = [
-        ("greedy", GenerationParameters::greedy()),
+        ("greedy", GenerationParameters::greedy(), true, true),
         (
             "greedy, repetition 1.1",
             GenerationParameters {
                 repetition_penalty: Some(1.1),
                 ..GenerationParameters::greedy()
             },
+            false,
+            true,
         ),
         // The checkpoint's own generation defaults.
         (
             "temperature 0.7, top-p 0.8, top-k 20, repetition 1.1",
             sampled(0.7, 0.8, Some(20), Some(1.1)),
+            false,
+            true,
         ),
         (
             "temperature 0.7, top-p 0.95",
             sampled(0.7, 0.95, None, None),
+            false,
+            false,
         ),
         (
             "temperature 1.0, top-p 0.95",
             sampled(1.0, 0.95, None, None),
+            false,
+            false,
         ),
     ];
     let median = |mut values: Vec<f64>| {
@@ -1163,11 +1179,64 @@ fn real_checkpoint_device_sampling_comparison() {
              {tokens} new tokens, median of {measured_runs} alternating runs; host phases in ms \
              per decode step.\n\n\
              | Request | TPOT host (ms) | TPOT Device (ms) | Sampling host | Sampling Device | \
-             Logits copy host | Logits copy Device |\n|---|---|---|---|---|---|---|\n",
+             Logits copy host | Logits copy Device | Device attempts | Settled on Device | \
+             Full-row read-backs | Fallback share |\n|---|---|---|---|---|---|---|---|---|---|---|\n",
         );
-        for (label, parameters) in &profiles {
+        // Every Device-enabled run of this Provider, kept for the settle
+        // evidence asserted once all profiles have run.
+        let mut device_runs: Vec<(&str, bool, bool, DeviceSelectionStats)> = Vec::new();
+        for (label, parameters, greedy_hook, expect_settled) in &profiles {
+            // A host-disabled run: no attempt is made and every step reads
+            // its whole logits row back.
+            let check_host = |stats: &DeviceSelectionStats| {
+                assert_eq!(
+                    stats.selection_attempts, 0,
+                    "{label}: a host run asked the Provider for a selection"
+                );
+                assert_eq!(
+                    stats.settled_greedy_columns, 0,
+                    "{label}: a host run settled a greedy column"
+                );
+                assert_eq!(
+                    stats.settled_candidate_selections, 0,
+                    "{label}: a host run settled candidate selections"
+                );
+                assert!(stats.decode_steps > 0, "{label}: a host run executed no step");
+                assert_eq!(
+                    stats.full_row_readbacks, stats.decode_steps,
+                    "{label}: not every host step read its logits row back"
+                );
+                assert!(
+                    stats.logit_values_read >= stats.full_row_readbacks,
+                    "{label}: a read-back brought no logit values to the host"
+                );
+            };
+            // A Device-enabled run: every step either settled on the Device
+            // or read its row back, with at most one attempt per step, over
+            // the same steps the host run executed.
+            let check_device = |stats: &DeviceSelectionStats, steps: u64| {
+                let settled = stats.settled_greedy_columns + stats.settled_candidate_selections;
+                assert_eq!(
+                    stats.full_row_readbacks + settled,
+                    stats.decode_steps,
+                    "{label}: a step neither settled on the Device nor read its row back"
+                );
+                assert!(
+                    stats.selection_attempts >= settled,
+                    "{label}: a selection settled without an attempt"
+                );
+                assert!(
+                    stats.selection_attempts <= stats.decode_steps,
+                    "{label}: more selection attempts than steps"
+                );
+                assert_eq!(
+                    stats.decode_steps, steps,
+                    "{label}: the Device run executed different steps than the host run"
+                );
+            };
             let mut run = |on_device: bool| {
                 model.set_device_selection(on_device);
+                model.reset_device_selection_stats();
                 model.enable_phase_attribution();
                 let mut recorder = TraceRecorder::start();
                 let outcome = model
@@ -1198,6 +1267,7 @@ fn real_checkpoint_device_sampling_comparison() {
                         .filter_map(|row| row["ms_per_step"].as_f64())
                         .sum::<f64>()
                 };
+                let stats = model.device_selection_stats();
                 (
                     output.generated_token_ids.clone(),
                     metrics
@@ -1205,26 +1275,43 @@ fn real_checkpoint_device_sampling_comparison() {
                         .expect("several tokens are generated"),
                     phase_ms("sampling"),
                     phase_ms("logits_extract"),
+                    stats,
                 )
             };
-            let (expected, ..) = run(false);
-            run(true);
+            let (expected, .., control) = run(false);
+            check_host(&control);
+            let (_, .., mut last_device) = run(true);
+            check_device(&last_device, control.decode_steps);
+            device_runs.push((*label, *greedy_hook, *expect_settled, last_device.clone()));
             let mut measured = [Vec::new(), Vec::new()];
             for index in 0..2 * measured_runs {
                 // host, Device, Device, host, ...
                 let on_device = matches!(index % 4, 1 | 2);
-                let (ids, tpot, sampling, copy) = run(on_device);
+                let (ids, tpot, sampling, copy, stats) = run(on_device);
                 assert_eq!(
                     ids, expected,
                     "{label}: the Device selection changed the tokens"
                 );
+                if on_device {
+                    check_device(&stats, control.decode_steps);
+                    device_runs.push((*label, *greedy_hook, *expect_settled, stats.clone()));
+                    last_device = stats;
+                } else {
+                    check_host(&stats);
+                }
                 measured[usize::from(on_device)].push((tpot, sampling, copy));
             }
             let of = |side: usize, pick: fn(&(f64, f64, f64)) -> f64| {
                 median(measured[side].iter().map(pick).collect())
             };
+            // The last Device run's counters: the steady state, after the
+            // captures and programs have warmed.
+            let settled =
+                last_device.settled_greedy_columns + last_device.settled_candidate_selections;
+            let fallback_share = last_device.full_row_readbacks as f64
+                / last_device.decode_steps.max(1) as f64;
             let line = format!(
-                "| {label} ({} tokens) | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} |\n",
+                "| {label} ({} tokens) | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {} | {} | {} | {:.1}% |\n",
                 expected.len(),
                 of(0, |run| run.0),
                 of(1, |run| run.0),
@@ -1232,9 +1319,58 @@ fn real_checkpoint_device_sampling_comparison() {
                 of(1, |run| run.1),
                 of(0, |run| run.2),
                 of(1, |run| run.2),
+                last_device.selection_attempts,
+                settled,
+                last_device.full_row_readbacks,
+                fallback_share * 100.0,
             );
             eprint!("[{device}] {line}");
+            eprintln!(
+                "[{device}] {label}: {} steps, {} attempts ({} settled, {} attempted but unsettled), {} read back without an attempt, {} logit values read",
+                last_device.decode_steps,
+                last_device.selection_attempts,
+                settled,
+                last_device.selection_attempts - settled,
+                last_device.decode_steps - last_device.selection_attempts,
+                last_device.logit_values_read,
+            );
             summary.push_str(&line);
+        }
+        // The settle evidence: a Provider whose selection hook answers None
+        // (the Reference CPU double's hooks do) never settles and cannot be
+        // asked for settle evidence; a Provider whose hook did settle must
+        // settle the greedy and the bounded top-k/top-p profiles that use
+        // it.
+        let greedy_hook_settled = device_runs
+            .iter()
+            .any(|(_, hook, _, stats)| *hook && stats.settled_greedy_columns > 0);
+        let candidates_hook_settled = device_runs
+            .iter()
+            .any(|(_, hook, _, stats)| !*hook && stats.settled_candidate_selections > 0);
+        for (label, greedy_hook, expect_settled, stats) in &device_runs {
+            let hook_settled = if *greedy_hook {
+                greedy_hook_settled
+            } else {
+                candidates_hook_settled
+            };
+            if *expect_settled && hook_settled {
+                let settled = if *greedy_hook {
+                    stats.settled_greedy_columns
+                } else {
+                    stats.settled_candidate_selections
+                };
+                assert!(
+                    settled > 0,
+                    "{label}: a Provider whose selection hook settles steps settled none of this profile"
+                );
+            }
+        }
+        if !device_runs.iter().any(|(_, _, _, stats)| {
+            stats.settled_greedy_columns + stats.settled_candidate_selections > 0
+        }) {
+            eprintln!(
+                "[{device}] no Device selection settled on this Provider: its selection hooks answer None, so the counters record attempts and read-backs only"
+            );
         }
         model.unload().expect("the real checkpoint unloads");
         if let Some(path) = std::env::var_os("MAGNETAR_QUALIFICATION_SUMMARY_PATH") {

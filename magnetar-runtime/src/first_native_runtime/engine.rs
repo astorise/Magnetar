@@ -80,7 +80,13 @@ impl E2eRuntimeModelExecutionEngine {
         let vocab = self.fixture.config.architecture.vocabulary_size as usize;
         let selection_plan = selecting
             .filter(|_| forced_token.is_none())
-            .and_then(|sampling| crate::sampling::device_selection_plan(sampling, vocab));
+            .and_then(|sampling| {
+                crate::sampling::device_selection_plan_counted(
+                    sampling,
+                    vocab,
+                    self.step_replay.device_selection_stats_handle(),
+                )
+            });
         let mut device_selection = None;
         let model_input_token_count = if generated_tokens.is_empty() {
             request.input_token_ids.len()
@@ -480,7 +486,13 @@ impl E2eRuntimeModelExecutionEngine {
             // under.
             kv_state.provider = Some(resolved_provider);
             let logits_clock = runtime.phase_ledger().clock();
-            // A token selected on the Device leaves its logits there.
+            // A token selected on the Device leaves its logits there; every
+            // other step reads its logits row back to the host. Both are
+            // counted here, at the one point every execution path (per
+            // node, capture, replay) crosses -- never inferred from phase
+            // timings.
+            self.step_replay
+                .count_device_selection(|stats| stats.decode_steps += 1);
             let logits = if device_selection.is_some() {
                 Vec::new()
             } else {
@@ -490,6 +502,10 @@ impl E2eRuntimeModelExecutionEngine {
                         .ok_or_else(|| InferenceApiError::GenerationFailed {
                             reason: "first-native graph produced no logits output".into(),
                         })?;
+                self.step_replay.count_device_selection(|stats| {
+                    stats.full_row_readbacks += 1;
+                    stats.logit_values_read += logits_tensor.data.len() as u64;
+                });
                 let output_rows = logits_tensor.data.len() / vocab.max(1);
                 let last_row_start = output_rows.saturating_sub(1) * vocab;
                 logits_tensor.data[last_row_start..last_row_start + vocab].to_vec()
