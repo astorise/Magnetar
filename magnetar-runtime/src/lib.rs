@@ -79,7 +79,6 @@ pub use kernel_delivery::{
     KernelSwapStatus, PreparedKernelDelivery,
 };
 pub mod kernel_execution_config;
-pub mod kernel_generation_leases;
 pub use magnetar_kernel::kernel_measured_selection;
 pub use magnetar_kernel::kernel_preparation;
 pub mod kernel_optimization_orchestration;
