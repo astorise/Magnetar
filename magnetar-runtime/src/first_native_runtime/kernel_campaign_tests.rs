@@ -7,7 +7,7 @@ use magnetar_core::artifact_signature::{PublisherIdentity, SignatureRecord, key_
 use serde_json::{Value, json};
 
 use super::kernel_promotion_tests::{
-    Campaign, P95_REGRESSION, start, start_on, start_under_policy, target_of, windows,
+    Campaign, P95_REGRESSION, policy, start, start_on, start_under_policy, target_of, windows,
 };
 use super::kernel_release_tests::{load, load_on};
 use super::*;
@@ -20,7 +20,7 @@ use crate::kernel_execution_trust::{KernelTrustOutcome, KernelTrustStore};
 use crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME;
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardComparison, GuardSet, ObservationOutcome, PromotionDecision,
-    PromotionPolicy, PromotionRecord, RejectReason, TuningPromotionError,
+    PromotionRecord, RejectReason, TuningPromotionError,
 };
 use crate::{
     KernelCampaignRefusal, KernelCampaignResult, KernelPromotionError, KernelSwapState, OperatorId,
@@ -340,6 +340,19 @@ fn a_refused_result_does_not_enter_the_replay_set() {
 }
 
 #[test]
+fn a_signed_result_on_a_workload_the_policy_does_not_name_is_rejected() {
+    let mut campaign = start();
+    let n = campaign.n.clone();
+    let document = with(result(&campaign), "workload", json!("qwen-prefill"));
+    let record = submit_signed(&mut campaign, &document).expect("decided");
+    assert_eq!(
+        record.decision,
+        PromotionDecision::Reject(RejectReason::UnqualifiedWorkload)
+    );
+    campaign.assert_serves(Some(&n));
+}
+
+#[test]
 fn a_promotion_by_a_result_releases_what_the_last_swap_kept() {
     let mut campaign = start();
     let n = campaign.n.clone();
@@ -560,12 +573,7 @@ const CASES: &[Case] = &[
             campaign
                 .model
                 .model
-                .start_kernel_promotions(
-                    &other,
-                    target_of(ARCHITECTURE),
-                    PromotionPolicy::default(),
-                    windows(),
-                )
+                .start_kernel_promotions(&other, target_of(ARCHITECTURE), policy(), windows())
                 .expect("starts");
             let mut document = result(campaign);
             document["operator"]["namespace"] = json!("magnetar");

@@ -83,6 +83,13 @@ pub(super) fn start_under_policy(reason: &str) -> Campaign {
     start_on(model)
 }
 
+/// The default policy, with the workload of these tests qualified.
+pub(super) fn policy() -> PromotionPolicy {
+    PromotionPolicy::default()
+        .with_qualified_workloads(["qwen-decode"])
+        .expect("policy")
+}
+
 pub(super) fn start_on(mut model: Model) -> Campaign {
     let first = model.bundle("n");
     let second = model.bundle("n+1");
@@ -92,12 +99,7 @@ pub(super) fn start_on(mut model: Model) -> Campaign {
     let operator = n.operator.clone();
     model
         .model
-        .start_kernel_promotions(
-            &operator,
-            target_of(ARCHITECTURE),
-            PromotionPolicy::default(),
-            windows(),
-        )
+        .start_kernel_promotions(&operator, target_of(ARCHITECTURE), policy(), windows())
         .expect("starts");
     Campaign {
         model,
@@ -134,7 +136,7 @@ impl Campaign {
             resamples: DEFAULT_RESAMPLES,
             seed: 7,
         };
-        compare_interleaved(&spec, &runs(script), &PromotionPolicy::default(), bootstrap)
+        compare_interleaved(&spec, &runs(script), &policy(), bootstrap)
             .expect("comparable")
             .evidence
     }
@@ -340,12 +342,10 @@ fn evidence_and_promotions_keep_to_the_target() {
 
     let operator = campaign.operator.clone();
     let mut start_on = |target| {
-        campaign.model.model.start_kernel_promotions(
-            &operator,
-            target,
-            PromotionPolicy::default(),
-            windows(),
-        )
+        campaign
+            .model
+            .model
+            .start_kernel_promotions(&operator, target, policy(), windows())
     };
     assert_eq!(
         start_on(target_of(ARCHITECTURE)),
@@ -353,12 +353,9 @@ fn evidence_and_promotions_keep_to_the_target() {
     );
     let mut fresh = load();
     let mut start_on = |target| {
-        fresh.model.start_kernel_promotions(
-            &n.operator,
-            target,
-            PromotionPolicy::default(),
-            windows(),
-        )
+        fresh
+            .model
+            .start_kernel_promotions(&n.operator, target, policy(), windows())
     };
     assert_eq!(
         start_on(target_of("sm_86")),
@@ -873,7 +870,7 @@ fn a_policy_that_would_hold_nothing_by_mistake_starts_no_promotion() {
                 model.model.start_kernel_promotions(
                     &operator,
                     target_of(ARCHITECTURE),
-                    PromotionPolicy::default(),
+                    policy(),
                     windows(),
                 ),
                 Err(KernelPromotionError::Policy(_))
