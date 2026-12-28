@@ -162,9 +162,10 @@ fn tune(
     report.phase
 }
 
-/// Returns the decision on two identities of one image, and the phase in which
-/// a campaign on them ended.
-fn measure_kernels(bench: &Bench<'_>) -> (PromotionDecision, CampaignPhase) {
+/// Returns the decisions on an image against the built-in kernel and against
+/// itself under a second identity, and the phase in which a campaign on the two
+/// identities ended.
+fn measure_kernels(bench: &Bench<'_>) -> ([PromotionDecision; 2], CampaignPhase) {
     let n = bench.candidate("n");
     let mut model = bench.model(&n, None);
     let (expected, _) = generate(&mut model, bench, bench.tokens);
@@ -209,31 +210,37 @@ fn measure_kernels(bench: &Bench<'_>) -> (PromotionDecision, CampaignPhase) {
             .expect("pins");
         record.decision
     };
-    decide("external-against-built-in", &first);
-    let decision = decide("one-image-two-identities", &twin);
+    let decisions = [
+        decide("external-against-built-in", &first),
+        decide("one-image-two-identities", &twin),
+    ];
     // The second identity serves: the first one is its candidate.
     let phase = tune(bench, &mut model, &first, &expected);
     model.unload().expect("unloads");
-    (decision, phase)
+    (decisions, phase)
 }
 
 #[test]
 #[ignore = "needs a CUDA Device, NVRTC and the real checkpoint"]
 fn a_loaded_model_measures_real_kernels() {
     on_a_device(|bench| {
-        let (decision, phase) = measure_kernels(bench);
-        // The guards are read before the gain, and compare noisy timings.
-        assert!(
-            matches!(
-                decision,
-                PromotionDecision::Reject(
-                    RejectReason::NotSignificant
-                        | RejectReason::GainBelowManualOffer { .. }
-                        | RejectReason::GuardedRegression { .. }
-                )
-            ),
-            "an image against itself: {decision:?}"
-        );
+        let (decisions, phase) = measure_kernels(bench);
+        // The image computes what the built-in kernel does, so neither
+        // comparison has a gain. The guards are read before the gain, and
+        // compare noisy timings.
+        for decision in decisions {
+            assert!(
+                matches!(
+                    decision,
+                    PromotionDecision::Reject(
+                        RejectReason::NotSignificant
+                            | RejectReason::GainBelowManualOffer { .. }
+                            | RejectReason::GuardedRegression { .. }
+                    )
+                ),
+                "no gain to promote: {decision:?}"
+            );
+        }
         assert_eq!(phase, CampaignPhase::Completed, "nothing to promote");
     });
 }

@@ -64,6 +64,8 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
   The bench in `tools/kernel-bundle-fixture/src/bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Run 51735359432, each kernel over eight shapes from `[1, 1]` to the served one:
   - `silu-mul`: 4.8e-7 absolute and 1.8e-7 relative at most;
   - `rmsnorm`: 6.0e-7 absolute and 3.5e-7 relative at most.
+
+  That `rmsnorm` had no weight. The one the fixture ships now multiplies by it: 1.4e-6 absolute and 3.7e-7 relative at most, over its eight shapes from `[1, 1]` to `[1, 896]` (run 52244288748).
 - [x] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
   - built-in versus pinned external `silu-mul`, then `rmsnorm`, on the same job;
   - identical tokens;
@@ -90,7 +92,7 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
 
   The tokens are the same in the three arms, and in the request whose two kernels are revoked halfway. `rmsnorm` is prepared in 0.16 ms, first launched in 0.023 ms, and delivered in 2.61 ms (`silu-mul`: 0.11, 0.024 and 2.15 ms).
 
-  The external `rmsnorm` is 0.12 ms a token slower, outside the spread of the runs: about 2.5 µs for each of the 49 norms. It sums in the built-in kernel's order and writes the same expression, but takes its block size and its shared memory at launch, where the built-in kernel has them as constants. The run does not separate the two. This is the fixture's kernel, not a cost of the delivery path: `silu-mul` goes through the same path at the built-in speed.
+  The external `rmsnorm` adds 0.12 ms a token to the external `silu-mul` arm, outside the spread of the runs: about 2.5 µs for each of the 49 norms. It sums in the built-in kernel's order and writes the same expression, but takes its block size and its shared memory at launch, where the built-in kernel has them as constants. The run does not separate the two. This is the fixture's kernel, not a cost of the delivery path: `silu-mul` goes through the same path at the built-in speed.
 - [x] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's. In the `quality` checks a merge requires, and in the CUDA Provider's CI.
 
 ## 6. Documentation
