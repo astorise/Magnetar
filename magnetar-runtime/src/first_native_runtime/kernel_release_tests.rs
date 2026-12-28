@@ -743,3 +743,27 @@ fn without_a_replaced_or_revoked_kernel_a_drain_does_nothing() {
     model.model.release_unused_kernels();
     assert_eq!(model.model.kernel_swap_report().drains, drains);
 }
+
+/// A second revocation of a kernel already revoked and released finds nothing
+/// to do: it returns no revocation and changes no count.
+#[test]
+fn revoking_twice_finds_nothing_the_second_time() {
+    let mut model = load();
+    let delivery = model.bundle("n");
+    let n = model.deliver(&delivery);
+    model.pin(&n);
+    model.generate();
+    let key_id = delivery.signature.as_ref().unwrap().key_id.clone();
+    let revoked = delivery.trust.clone().revoke_key(key_id);
+    assert_eq!(model.model.revoke_delivered_kernels(&revoked).len(), 1);
+    let before = model.model.kernel_swap_report();
+
+    assert!(model.model.revoke_delivered_kernels(&revoked).is_empty());
+    let after = model.model.kernel_swap_report();
+    assert_eq!(
+        (after.revocations, after.releases),
+        (before.revocations, before.releases)
+    );
+    assert_eq!(model.released(), 1);
+    assert_eq!(model.state(&n), KernelSwapState::Released);
+}
