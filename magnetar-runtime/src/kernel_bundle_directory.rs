@@ -13,6 +13,7 @@ use crate::kernel_artifact_source::{
     KernelArtifactSource, KernelArtifactSourceKind, SourceBundleDescriptor, SourceError,
     authorize_source_locator,
 };
+use crate::kernel_bundle_layout::ConfiguredKernelSource;
 use crate::runtime::Runtime;
 
 /// The most bundles one source may list.
@@ -24,6 +25,12 @@ pub struct KernelBundleDirectory {
 }
 
 impl KernelBundleDirectory {
+    pub(crate) fn at(locator: &str) -> Self {
+        Self {
+            locator: locator.to_owned(),
+        }
+    }
+
     /// The archive of `digest`, open, and its length as the open handle
     /// reports it. The digest names a file only if it is well formed. The
     /// path is opened once, without following a link, and only the handle is
@@ -39,7 +46,7 @@ impl KernelBundleDirectory {
         metadata.is_file().then_some((file, metadata.len()))
     }
 
-    fn descriptor(&self, digest: &KernelBlobDigest) -> Option<SourceBundleDescriptor> {
+    pub(crate) fn descriptor(&self, digest: &KernelBlobDigest) -> Option<SourceBundleDescriptor> {
         let (_, declared_size) = self.archive(digest)?;
         Some(SourceBundleDescriptor {
             manifest_digest: digest.clone(),
@@ -85,28 +92,24 @@ impl KernelArtifactSource for KernelBundleDirectory {
         offset: u64,
         max_bytes: usize,
     ) -> Result<Vec<u8>, SourceError> {
-        let (mut file, _) = self
+        let (file, _) = self
             .archive(manifest_digest)
             .ok_or_else(|| unavailable("the directory does not hold this bundle"))?;
         #[cfg(test)]
         run_after_check();
-        file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-        let mut chunk = Vec::new();
-        file.take(max_bytes as u64)
-            .read_to_end(&mut chunk)
-            .map_err(io_error)?;
-        Ok(chunk)
+        read_at(file, offset, max_bytes)
     }
 }
 
 impl Runtime {
     /// The first directory of [`crate::RuntimeConfig::kernel_sources`], an
-    /// absolute path, that holds the bundle, and its descriptor, taken from the
-    /// file. Delivering it is up to [`Runtime::deliver_kernel`].
+    /// absolute path, that holds the bundle, and its descriptor. A directory
+    /// that is an OCI image layout is read as one. No network request is made.
+    /// Delivering the bundle is up to [`Runtime::deliver_kernel`].
     pub fn resolve_kernel_bundle(
         &self,
         manifest_digest: &KernelBlobDigest,
-    ) -> Result<(KernelBundleDirectory, SourceBundleDescriptor), SourceError> {
+    ) -> Result<(ConfiguredKernelSource, SourceBundleDescriptor), SourceError> {
         let authority = self.kernel_source_authority();
         self.runtime_config()
             .kernel_sources
@@ -115,14 +118,11 @@ impl Runtime {
             // process was started, names no directory.
             .filter(|locator| Path::new(locator).is_absolute())
             .find_map(|locator| {
-                // An entry the delivery would refuse is not opened.
+                // An entry the delivery would refuse is not opened. The check
+                // is the same one for both kinds of source.
                 authorize_source_locator(KernelArtifactSourceKind::LocalPath, locator, &authority)
                     .ok()?;
-                let directory = KernelBundleDirectory {
-                    locator: locator.clone(),
-                };
-                let descriptor = directory.descriptor(manifest_digest)?;
-                Some((directory, descriptor))
+                ConfiguredKernelSource::holding(locator, manifest_digest)
             })
             .ok_or_else(|| unavailable("no configured kernel source holds this bundle"))
     }
@@ -133,7 +133,7 @@ impl Runtime {
 /// On Unix the opened handle must also be the file that was checked, by device
 /// and inode: a path swapped for a link between the check and the open names
 /// another file and is refused. No platform constant is used.
-fn open_without_following(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_without_following(path: &Path) -> io::Result<fs::File> {
     let before = fs::symlink_metadata(path)?;
     if !before.file_type().is_file() {
         return Err(io::Error::from(io::ErrorKind::NotFound));
@@ -148,6 +148,20 @@ fn open_without_following(path: &Path) -> io::Result<fs::File> {
         }
     }
     Ok(file)
+}
+
+/// At most `max_bytes` bytes of `file` from `offset`.
+pub(crate) fn read_at(
+    mut file: fs::File,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, SourceError> {
+    file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+    let mut chunk = Vec::new();
+    file.take(max_bytes as u64)
+        .read_to_end(&mut chunk)
+        .map_err(io_error)?;
+    Ok(chunk)
 }
 
 #[cfg(test)]
@@ -165,13 +179,13 @@ fn run_after_check() {
     }
 }
 
-fn unavailable(reason: impl ToString) -> SourceError {
+pub(crate) fn unavailable(reason: impl ToString) -> SourceError {
     SourceError::Unavailable {
         reason: reason.to_string(),
     }
 }
 
-fn io_error(error: io::Error) -> SourceError {
+pub(crate) fn io_error(error: io::Error) -> SourceError {
     unavailable(error.kind())
 }
 

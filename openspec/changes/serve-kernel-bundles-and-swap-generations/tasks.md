@@ -1,4 +1,4 @@
-Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 4.3 and 5.1 to 5.4 are done. Requires lots 0 and 1.
+Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.1 to 4.3 and 5.1 to 5.4 are done. Requires lots 0 and 1.
 
 ## 1. WIT and host
 
@@ -8,6 +8,7 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 4.3 and 
 - [x] 1.3 A `ComponentServedSource` implementing the lot 0 `KernelArtifactSource` over `list-bundles` and `read-chunk`.
 - [x] 1.4 Resolution of `resolvable` descriptors by manifest digest from operator-configured sources (`kernel_sources`). Delivery refuses a local directory that no configured source names, through `ArtifactSourceAuthority`. With no configured source, no request is made and no source is read.
   - Note: `Runtime::resolve_kernel_bundle`, tested in `magnetar-runtime/src/kernel_bundle_directory/tests.rs` and `tests_external_kernel.rs` (`the_runtime_accepts_a_fixture_bundle_with_the_bench_evidence`). The only sources are local directories: there is no OCI client.
+  - Note (2026-12-28): an OCI image layout is now a source too (`magnetar-runtime/src/kernel_bundle_layout.rs`). It is a local directory. There is still no registry client.
 - [ ] 1.5 `components/kernel-package-fixture` (test-only): embeds the lot 1 bundles and lists one resolvable bundle.
   - Note: there is no checked-in Component of the lot 1 bundles. `tools/kernel-bundle-fixture` writes one at run time (`component::kernel_package`) from bundles compiled on the machine; the Device test embeds `silu-mul` and names `rmsnorm` (run 51790115513: a Component of 10,392 bytes, loaded in 6.0 ms, its bundle read in 0.05 ms). The checked-in fixture (`tools/component-fixtures/kernel-package`) embeds a small signed test bundle.
 
@@ -70,8 +71,9 @@ Status: **In progress (RFC lot 2).** Tasks 1.1 to 1.4, 3.3 to 3.5, 4.2, 4.3 and 
 
 ## 4. Adversarial and concurrency tests
 
-- [ ] 4.1 Sources: corrupt archive, wrong digest, a size lie, an oversized chunk, a Component that traps, loops or imports; a resolvable bundle without a configured source; the same bundle embedded and from OCI.
+- [x] 4.1 Sources: corrupt archive, wrong digest, a size lie, an oversized chunk, a Component that traps, loops or imports; a resolvable bundle without a configured source; the same bundle embedded and from OCI.
   - Note: all covered for a Component source except the OCI case; one bundle identity is checked between a Component and a local-path source.
+  - Note (2026-12-28): the OCI case is `the_same_bundle_embedded_and_from_an_oci_layout_has_one_identity` (`magnetar-runtime/src/kernel_component_source/tests.rs`), with an OCI image layout on disk (design D2). `magnetar-runtime/src/kernel_bundle_layout/tests.rs` covers altered bytes, a wrong name, wrong sizes, bounds and links. `tools/release-publish/tests/kernel_source.rs` has the Runtime read a layout the release tool wrote. No bundle was pulled from a registry. The other cases: a corrupt archive, a size lie, an oversized chunk, a trap and a loop in `magnetar-runtime/src/kernel_component_source/tests.rs`; a digest that is not the bundle's in `a_file_that_holds_another_bundle_never_reaches_the_provider` (`magnetar-runtime/src/kernel_bundle_directory/tests.rs`); an import in `a_package_that_imports_anything_does_not_link` (`magnetar-engine/src/component_wasmtime/kernel_package/tests.rs`); no configured source in `without_a_configured_source_nothing_is_read` (same file).
 - [x] 4.2 Trust: a trusted Component serving an unsigned bundle, a revoked key, a wrong architecture (`sm_90` on `sm_86`).
   - Note (2026-12-25): `magnetar-runtime/src/kernel_component_source/tests.rs`, with the checked-in fixture and a scripted Provider: each is refused before the Provider is asked.
 - [x] 4.3 Swap, on the GPU runner:
