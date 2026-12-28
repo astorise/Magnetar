@@ -1,9 +1,9 @@
 ## 1. Scope and compatibility
 
 - [x] 1.1 Reconcile C01, C05, C09 with the existing contracts linked in proposal.md and record the exact initial supported profile.
-  - Note (2026-12-28): in [design.md](design.md#initial-supported-profile-tasks-11-to-13). It replaces what the implementation notes below say of 1.1 to 1.3.
+  - Note (2026-12-28): in [design.md](design.md#initial-profile-tasks-11-to-13), with the commits, the driver, the precision and the warm-up of the run it comes from, and what was not run. The profile is experimental.
 - [x] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-  - Note (2026-12-28): settled by owner decisions A1, A2, A3 and A6, not by a measurement. The same section lists them, and the exit gates that are still open.
+  - Note (2026-12-28): settled by owner decisions A1, A2, A3 and A6, not by a measurement: they are limits to qualify against. The same section lists them, the exit gates that are still open, and three limits: the promotion decision does not check A3's 128 tokens and perplexity, its memory rule is a reading of A3 the owner has not ratified, and no SLO budget is set.
 - [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
   - Note (2026-12-28): no WIT is needed. A Component does not see which kernel runs, and the pin, the evidence and the disables are Rust configuration of the host.
 
@@ -48,8 +48,7 @@ Implemented in `magnetar-kernel/src/kernel_measured_selection.rs` (disabled by d
 
 Left open, with reasons:
 
-- 1.1, 1.2: choice of the initial supported profile, hardware, checkpoint, numeric and SLO thresholds are owner decisions and need real hardware.
-- 1.3: no WIT change was made. An additive versioned extension is not needed by the pure-Rust slice and needs an owner decision.
+- 1.1, 1.2, 1.3: closed on 2026-12-28, see their notes. Owner decisions A1 to A6 gave the profile and the thresholds, and no WIT is needed.
 - 1.4: migration of the `multi-device-placement` requirement and its registry tests are outside this slice. The spec delta is applied at archive time.
 - 2.1: real `KernelBenchmark` records enter through `MeasurementRecord::from_benchmark_record`. The route through `KernelPerformanceModel` and `KernelSelectionPolicy` is not wired, and real campaign evidence needs hardware (5.4).
 - 4.1: the pin, per-axis disable and safe-boundary rollback state exists, but it is not wired to `KernelRegistry` promotion or rollback, to an operator surface, or to in-flight work leases.

@@ -12,7 +12,9 @@ Deliver the explicitly enumerated C06, C08 outcomes through External Optimizatio
 
 Reuse qualification, artifact signing and ingestion rather than adding a privileged runtime compiler. Run budgeted campaigns outside decode, canary eligible candidates, then publish immutable generations with hysteresis and rollback.
 
-### Initial supported profile (tasks 1.1 to 1.3)
+### Initial profile (tasks 1.1 to 1.3)
+
+**Status: experimental.** It says what has been run, not what is supported: the promotion gate of this change's spec is not passed, and the qualification on real checkpoints is carried by astorise/Magnetar-server.
 
 Recorded on 2026-12-28 from the code on `main`.
 
@@ -21,10 +23,15 @@ Recorded on 2026-12-28 from the code on `main`.
 
 | Item | Value |
 | --- | --- |
-| Checkpoint, Device | Qwen2.5-0.5B-Instruct on one RTX 3060 of the CI runner; a scripted Provider for each refusal |
+| Run | 52253968554 (2026-12-28), Magnetar `a6ea145e`, CUDA Provider `e445741e`. Its trial code is the one Magnetar#760 merged. The `external-kernel` step passed; the job failed later, in two steps of another suite |
+| Checkpoint | Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775` |
+| Device | one RTX 3060 of the CI runner, driver 595.71.05. That Provider reports no driver, so the evidence carries the figure the test gives it (1). A scripted Provider for each refusal |
+| Precision | bf16 weights, f32 activations, f32 KV: the defaults, no switch set |
 | Candidates | delivered bundles of one operator, measured one after the other |
-| Workload | two short prompts of 32 greedy tokens, 10 interleaved runs an arm |
+| Workload | two prompts of a few tokens, 32 new greedy tokens each, one request at a time, 10 interleaved runs an arm |
+| Warm-up | one step an arm, the workload three times. A measured run runs the workload twice and times the second pass |
 | Budgets of that run | 4 evaluations, 10 minutes of runs, 1 GiB, 1,000 ticks. Each is explicit and at least 1; none has a default |
+| Not run | 4, 16 and 32 sessions; contexts of 512, 4,096 and 16,384 tokens; 128 new tokens or more; pinned perplexity |
 | Off by default | everything: no campaign starts by itself, and none starts on an operator that is held |
 
 Outside it: generating or specializing kernels, a schedule that finds idle time by itself, several operators at once, and results from another hardware target.
@@ -33,7 +40,7 @@ How the contracts linked in the proposal hold:
 
 | Contract | What holds | What does not |
 | --- | --- | --- |
-| `kernel-autotuning` | Bounded, with explicit budgets. The kernel that serves stays until a promotion. The winner is advice to the promotion. No source is generated. A step and a request both take the model exclusively, so a step never runs inside a request. | A request that arrives during a step waits for it: 22 steps took 15.7 s in run 52253968554. Specialization templates and the tuning cache are not used: `kernel_autotuning.rs` has no caller in the Runtime. |
+| `kernel-autotuning` | Bounded, with explicit budgets. The kernel that serves stays until a promotion. The winner is advice to the promotion. No source is generated. A step and a request both take the model exclusively, so a step never runs inside a request. | A request that arrives during a step waits for its end. Nobody measured that wait; the campaign was charged 15.7 s for its 22 runs in run 52253968554, so about 0.7 s a run on average. Specialization templates and the tuning cache are not used: `kernel_autotuning.rs` has no caller in the Runtime. |
 | `kernel-optimization-orchestration` | A result is not authoritative: its signature, its target, what it was measured against and the candidate's delivery are checked, and a request for an execution privilege is refused. Inference does not depend on an optimizer. | `kernel_optimization_orchestration.rs` is run by the conformance report only. |
 | `generated-kernel-qualification` | A candidate is delivered only with its qualification evidence. Tuning is not qualification. | |
 | `kernel-artifact-ingestion` | A candidate comes in like any other bundle. A campaign result carries no kernel, only its digest. | |
@@ -41,7 +48,9 @@ How the contracts linked in the proposal hold:
 Gates and budgets (task 1.2):
 
 - Hardware and checkpoints: A1 and A2.
-- Thresholds: A3 and A6, enforced by `PromotionPolicy`, which a deployment can only tighten. The memory rule compares what a candidate adds with 90 % of the free Device memory at load.
+- Thresholds: A3 and A6. `PromotionPolicy`, which a deployment can only tighten, enforces the gain bands, the 2 % tolerance, the minimum of 5 runs and a memory rule. It does not check A3's quality gate: a trial compares the greedy tokens of its own workload only (two prompts of 32 tokens, not 128 on every prompt), and nothing measures pinned perplexity.
+- Memory: what a candidate adds is compared with 90 % of the free Device memory at load. That is the tech lead's reading of A3, not ratified by the owner.
+- SLO budgets: none is set. A deployment can declare a peak-memory and a p95 latency budget.
 - Exit gates: `C05` is implemented in the registry's measured selection, which nothing calls yet. `C01` is open (task 2.1 of its change).
 
 ### Identity, eligibility and recovery

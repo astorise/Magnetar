@@ -12,7 +12,9 @@ Deliver the explicitly enumerated C01, C05, C09 outcomes through Runtime selecti
 
 Connect real benchmark results to the existing performance model and eligibility pipeline. Index by workload phase and hardware context, record provenance and sample uncertainty, and support pinned selections, targeted disable controls and safe generation rollback.
 
-### Initial supported profile (tasks 1.1 to 1.3)
+### Initial profile (tasks 1.1 to 1.3)
+
+**Status: experimental.** It says what has been run, not what is supported: the promotion gate of this change's spec is not passed, and the qualification on real checkpoints is carried by astorise/Magnetar-server.
 
 Recorded on 2026-12-28 from the code on `main`. Two paths use measurements, and only the first one serves requests.
 
@@ -23,11 +25,16 @@ The profile is what the first path has been run on:
 
 | Item | Value |
 | --- | --- |
-| Checkpoint | Qwen2.5-0.5B-Instruct, at the revision `gpu-runner-smoke.yml` pins |
-| Device | one RTX 3060 of the CI runner; the same scenarios run on the Reference CPU for conformance |
+| Run | 52253968554 (2026-12-28), Magnetar `a6ea145e`, CUDA Provider `e445741e`. Its trial code is the one Magnetar#760 merged. The `external-kernel` step passed; the job failed later, in two steps of another suite |
+| Checkpoint | Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775` |
+| Device | one RTX 3060 of the CI runner, driver 595.71.05. That Provider reports no driver, so the evidence carries the figure the test gives it (1). The same scenarios run on the Reference CPU for conformance |
+| Precision | bf16 weights, f32 activations, f32 KV: the defaults, no switch set |
 | Kernels | the built-in ones, and one delivered bundle, `silu-mul` |
-| Workload | two short prompts of 32 greedy tokens, one request at a time |
+| Workload | two prompts of a few tokens, 32 new greedy tokens each, one request at a time |
+| Warm-up | one step an arm, the workload three times. A measured run runs the workload twice and times the second pass |
 | Evidence | 10 interleaved runs an arm, TPOT as the primary figure |
+| Budgets | none declared: the policy's peak-memory and p95 budgets are optional. The free-memory rule applies |
+| Not run | 4, 16 and 32 sessions; contexts of 512, 4,096 and 16,384 tokens; 128 new tokens or more; pinned perplexity |
 | Off by default | promotions, which the host starts for each operator, and measured selection |
 | Disables | `fusion` and `adaptive_retuning` by name, or a hold on one operator |
 
@@ -45,13 +52,16 @@ How the contracts linked in the proposal hold on the first path:
 Two things to settle before task 2.1:
 
 - Both paths decide when a faster kernel replaces another, with different gates. The first compares interleaved runs and refuses a guarded regression beyond 2 % (A6). The second compares two mean latencies and refuses a regression beyond 5 % (A3). Called together they could disagree.
-- The task asks for `KernelPerformanceModel` on the way. The first path does not need it. Either the second path gets a caller, or the task is met by the first one, which is a decision to record.
+- The task asks for evidence to go through `KernelPerformanceModel` and `KernelSelectionPolicy`. The first path uses neither, so it does not meet the task as worded. Either the second path gets a caller and feeds both, or the owner changes what the task asks.
 
 Gates and budgets (task 1.2):
 
 - Hardware and checkpoints: A1 and A2. The CI runner is the only qualification hardware; every other backend is `skipped`.
-- Thresholds: A3 and A6. Identical greedy tokens; a gain of at least 10 % to promote, and of 5 % for an operator to; at most 2 % of regression on a guarded metric; at least 5 runs an arm; at most 90 % of the free Device memory at load.
-- Exit gates: `A06` is archived. `A01` is open. The part of `C02` that this needs, plans checked again at each reuse, is done; that change is open for `C03`.
+- Thresholds: A3 and A6. The promotion decision enforces part of them: a gain of at least 10 % to promote by itself, between 5 % and 10 % to offer the choice to an operator; at most 2 % of regression on a guarded metric; at least 5 runs an arm; a memory rule.
+- Not enforced by that decision: A3's quality gate. A trial checks that the greedy tokens of its own workload are the incumbent's, here two prompts of 32 tokens, not 128 new tokens on every prompt of the qualification set. Nothing measures pinned perplexity.
+- Memory: what the candidate adds is compared with 90 % of the free Device memory at load. That is the tech lead's reading of A3, not ratified by the owner.
+- SLO budgets: none is set. A deployment can declare a peak-memory and a p95 latency budget.
+- Exit gates: `A06` is archived. `A01` is open. The part of `C02` that this needs, plans checked again at each reuse, is done; that change leaves only task 3.1, on `C03`, open.
 
 ### Identity, eligibility and recovery
 
