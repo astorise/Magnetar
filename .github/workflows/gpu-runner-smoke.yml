@@ -256,6 +256,12 @@ jobs:
           fi
           dir="$RUNNER_TEMP/qualification-reports/external-kernel"
           mkdir -p "$dir"
+          # The three tests took 176.7 s in run 52244288748, of which the trial
+          # test (a_loaded_model_measures_real_kernels) is about 45 s: two
+          # trials of 10 runs an arm, then a tuning campaign of about 14 s that
+          # charged 9.8 s. The campaign is what this step gained with the
+          # trial. The step's own timestamps do not separate the tests; the
+          # figures come from the log lines of the test.
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml -- external_kernel_serves_a_real_checkpoint a_real_kernel_is_swapped_while_requests_run a_loaded_model_measures_real_kernels --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
           grep -h '^\[qualification\]\|^\[cuda\]\|^\[device\]\|^\[swap\]\|^\[trial\]' "$dir/run.log" || true
           grep -q 'test result: ok\. 3 passed' "$dir/run.log" || {
