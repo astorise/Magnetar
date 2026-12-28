@@ -419,9 +419,10 @@ was revoked or released, an arm did not dispatch its kernel (or the built-in arm
 dispatched a delivered one), an incumbent warm-up request failed, or a run had
 no latency to measure. Another operator's change of pins ends it too.
 
-On an RTX 3060 (run 52244288748) a trial of one image under two identities found
-no significant gain, as it should, but gave the candidate a TTFT 1.7 ms longer.
-Its cause is not known: until it is, a TTFT guard can reject a sound candidate.
+On an RTX 3060 (run 52253968554) a trial of one image under two identities found
+no significant gain, as it should, and the same TTFT in both arms, 11.6 and
+11.7 ms. While a run timed its only pass (run 52244288748), the candidate's was
+1.7 ms longer, and the TTFT guard rejected a kernel that was not slower.
 
 ### Hold
 
