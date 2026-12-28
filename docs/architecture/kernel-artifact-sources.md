@@ -358,7 +358,7 @@ A kernel trial has a loaded model (`ProductionLoadedModel`) measure a candidate
 against what serves the operator. Either may be the built-in kernels.
 `begin_kernel_trial` takes the candidate, a workload and a `KernelTrialConfig`,
 and returns a `KernelTrial` that the caller holds. Each `step_kernel_trial` runs
-one arm once: every request of the workload once, or, for a warm-up step, three
+one arm once: every request of the workload twice, or, for a warm-up step, three
 times (see below). The caller chooses when, for example while idle: a step takes
 the model mutably, so no request runs beside it, and nothing is on the token
 path. A hold does not prevent a trial.
@@ -382,8 +382,10 @@ once it is over or dropped, the next drain forgets them.
 
 A run records the mean TTFT and TPOT of its requests, the p95 of their
 end-to-end latencies and the primary latency the workload names. A step changes
-the pins, so its first request prepares its plans again and that time is in its
-TTFT, in both arms alike: prefer TPOT to judge a decode kernel. Its peak memory
+the pins, which ends every cached plan. So a measured run runs the workload
+twice and times the second pass only: the first prepares the plans, and leaves
+both arms in the same state whatever the host ran before the step. The failures,
+the tokens and the memory of both passes count. Its peak memory
 is the Device's total memory (declared, else configured) less the lowest free
 memory the Provider reports at a token. It includes the recordings of both arms,
 so it compares runs and is not the footprint of one kernel, and it only covers
@@ -417,9 +419,10 @@ was revoked or released, an arm did not dispatch its kernel (or the built-in arm
 dispatched a delivered one), an incumbent warm-up request failed, or a run had
 no latency to measure. Another operator's change of pins ends it too.
 
-On an RTX 3060 (run 52244288748) a trial of one image under two identities found
-no significant gain, as it should, but gave the candidate a TTFT 1.7 ms longer.
-Its cause is not known: until it is, a TTFT guard can reject a sound candidate.
+On an RTX 3060 (run 52253968554) a trial of one image under two identities found
+no significant gain, as it should, and the same TTFT in both arms, 11.6 and
+11.7 ms. While a run timed its only pass (run 52244288748), the candidate's was
+1.7 ms longer, and the TTFT guard rejected a kernel that was not slower.
 
 ### Hold
 
