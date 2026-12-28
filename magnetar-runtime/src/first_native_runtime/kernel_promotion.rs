@@ -2,6 +2,7 @@
 //! a swap leaves unused.
 
 use super::*;
+use crate::device::DeviceId;
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::kernel_artifact_source::KernelBundleIdentity;
 use crate::kernel_execution_trust::KernelTrustStore;
@@ -25,6 +26,15 @@ impl ProductionLoadedModel {
         bundle: Option<&KernelBundleIdentity>,
     ) -> Option<PreparedKernelGeneration> {
         self.runtime.kernel_generation(operator, bundle)
+    }
+
+    /// [`Runtime::hardware_target`] on this instance's Runtime.
+    pub fn hardware_target(
+        &self,
+        provider: &str,
+        device: &DeviceId,
+    ) -> Result<HardwareTarget, KernelPromotionError> {
+        self.runtime.hardware_target(provider, device)
     }
 
     /// [`Runtime::start_kernel_promotions`] on this instance's Runtime.

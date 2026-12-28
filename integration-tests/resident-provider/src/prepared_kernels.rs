@@ -9,6 +9,7 @@ use magnetar_runtime::execution::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionRequest,
     ProviderExecutionResult, ProviderExecutionStatus,
 };
+use magnetar_runtime::hardware::HardwareIdentity;
 use magnetar_runtime::kernel::{KernelAdvertisement, KernelInvocation, KernelResult};
 use magnetar_runtime::kernel_artifact::PreparedKernelId;
 use magnetar_runtime::kernel_preparation::{
@@ -105,6 +106,9 @@ impl<C: Provider, P: Provider> Provider for RunsPreparedKernels<C, P> {
     }
     fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
         self.preparer.free_memory_bytes(device)
+    }
+    fn hardware_identity(&self, device: &DeviceId) -> Option<HardwareIdentity> {
+        self.preparer.hardware_identity(device)
     }
     fn supports_multi_step_decode(&self) -> bool {
         self.cpu.supports_multi_step_decode()
