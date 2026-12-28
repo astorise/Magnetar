@@ -1,5 +1,7 @@
 2026-12-28: archived with 4.2, 4.3 and 5.2 open. 4.2: the design's Measurement section asks for a second readout, with the ranking cut to the first N pairs, and it was not run. 4.3: the design's decision rule is a proposal the owner has not confirmed, and the harness does not meet its premise. The seeding is off by default all the same, and no active change carries these two. 5.2: the export serves any mixture-of-experts Component, but no ranking exists for another one yet: `build-expert-rankings-from-routing-traces` builds them, and its section 3 serves them.
 
+Known gap, found in review (2026-12-28): the comment of `expert-ranking.pairs` in `magnetar-runtime/wit/model-component-graph.wit` says a repeated or out-of-range pair "is ignored". The Runtime refuses the whole ranking instead (`a_repeated_pair_is_rejected_at_its_second_appearance` in `first_native_runtime/expert_ranking/tests.rs`), as the requirement of this change says. That file is a byte copy of a release of `magnetar-component-api`, checked by `tools/check_component_contract_copy.py`, so the comment can only be corrected there, in a new release, and copied here after.
+
 ## 1. Contract
 
 - [x] 1.1 Define contract 1.20.0 in `magnetar-component-api`: the optional `expert-priors` export and its `expert-popularity` types, the checksum, the provenance row, the cargo feature and the README range. It passes the crate's fmt, clippy, tests (including the additivity check), the `wasm32-wasip2` build and the docs, on branch `claude/expert-popularity`.
