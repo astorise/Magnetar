@@ -46,7 +46,10 @@ fn workload(bench: &Bench<'_>) -> KernelTrialWorkload {
 fn trial_config() -> KernelTrialConfig {
     KernelTrialConfig {
         measured_pairs: PAIRS,
-        // The Reference CPU declares no total memory.
+        // The Reference CPU declares no total memory, so the test states one:
+        // the stand-in free memory plus half of it, so that the free figure
+        // fits under the total. The factor 1.5 is not derived: any total
+        // above the stand-in would do.
         device_memory_bytes: Some(STAND_IN_MEMORY + STAND_IN_MEMORY / 2),
     }
 }
@@ -127,7 +130,19 @@ fn tune(
     expected: &[u32],
 ) -> CampaignPhase {
     let operator = &candidate.operator;
-    // At most 10 minutes of runs, and 1 GiB more than when the campaign began.
+    // The budget, argument by argument (`CampaignBudget::new`). None of the
+    // values is derived from a measurement; each is a ceiling chosen to be
+    // far above what the test needs, so that no cap ends the campaign:
+    // - 4 candidate evaluations (evidence rounds). The one candidate needs one
+    //   round at hysteresis 1, so 4 is headroom.
+    // - 600_000_000 compute ticks. A compute tick is a microsecond (the tuner
+    //   charges the microseconds a step took), so this is 600 s, at most 10
+    //   minutes of runs. The campaign charged 9.8 s in run 52244288748.
+    // - 1 << 30 memory bytes, 1 GiB, charged in total as the rise of the
+    //   Device memory peak. It equals the stand-in memory; the campaign
+    //   charged 2.5 MiB in that run.
+    // - 1_000 wall ticks. A wall tick is a tick of `advance_kernel_promotions`.
+    //   This test never advances the ticks, so this cap is never reached.
     let budget = CampaignBudget::new(4, 600_000_000, 1 << 30, 1_000).expect("a budget");
     model
         .start_tuning_campaign(
@@ -256,9 +271,11 @@ fn a_loaded_model_measures_real_kernels() {
     });
 }
 
-/// Its timings mean nothing, so neither do its decisions.
+/// Its timings mean nothing, so neither do its decisions: this test asserts
+/// only that the campaign ends, whatever it decides. It is a smoke test of the
+/// path on a Device with no kernel timings, not a test of a decision.
 #[test]
-fn a_loaded_model_measures_kernels_without_a_device() {
+fn a_campaign_ends_on_the_cpu_whatever_its_decisions() {
     without_a_device(ReferenceCpuProvider::new(), |bench| {
         let (_, phase) = measure_kernels(bench);
         assert!(!phase.is_running(), "{phase:?}");
