@@ -447,6 +447,11 @@ a revocation: `submit_kernel_evidence`, and so a campaign result, and
 rollback is automatic. `swap_kernel_pin`, `request_kernel_rollback` and
 `advance_kernel_promotions` still act. Ticks count against the windows as usual.
 
+A swap is not a hold. Once promotions are started, evidence that comes after a
+`swap_kernel_pin` can still promote another kernel over that pin. To keep a pin,
+hold the operator. Before promotions are started, only a swap or a revocation
+changes what serves.
+
 A tuning policy that disables `adaptive_retuning`
 (`TuningPolicy::disabled_optimizations`) holds every operator from the start,
 with its reason, and no resume lifts it. Promotions do not start under a policy
