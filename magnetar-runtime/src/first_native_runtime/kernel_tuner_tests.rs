@@ -337,9 +337,10 @@ fn compute_is_the_time_the_steps_took() {
     host.run_some(3);
     let usage = host.report().usage.compute_ticks;
     // The tuner reads the clock before a step and after it. A run of one
-    // request of 5 tokens reads it 7 times. A warm-up is 3 runs.
+    // request of 5 tokens reads it 7 times. A warm-up is 3 of them, and a
+    // measured run 2.
     let warm_ups = (3 * 7 + 1) * 100 + (3 * 7 + 1) * 89;
-    let measured = (7 + 1) * 100;
+    let measured = (2 * 7 + 1) * 100;
     assert_eq!(usage, warm_ups + measured);
 }
 
