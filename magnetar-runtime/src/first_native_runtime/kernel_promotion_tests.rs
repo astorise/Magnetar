@@ -444,6 +444,8 @@ fn an_operator_can_roll_back_within_the_rollback_window() {
         evidence_id: decided,
     };
     assert_eq!(campaign.last_change(), change(&of_n, &of_next, promoted));
+    assert_eq!(campaign.model.state(&next), KernelSwapState::Pinned);
+    assert_eq!(campaign.model.state(&n), KernelSwapState::KeptForRollback);
     // Past the observation window, inside the rollback window.
     campaign.advance(20);
     assert!(matches!(
@@ -452,6 +454,10 @@ fn an_operator_can_roll_back_within_the_rollback_window() {
             regression: Some(_)
         }
     ));
+    // The regression closed the observation window, but the rollback window
+    // is still open: `n` is kept, so the rollback below can pin it.
+    assert_eq!(campaign.model.state(&next), KernelSwapState::Pinned);
+    assert_eq!(campaign.model.state(&n), KernelSwapState::KeptForRollback);
     campaign.assert_serves(Some(&next));
     let record = campaign
         .model
@@ -466,7 +472,11 @@ fn an_operator_can_roll_back_within_the_rollback_window() {
     assert_eq!(campaign.report().rollbacks, std::slice::from_ref(&record));
     let undone = KernelPinCause::Rollback(record);
     assert_eq!(campaign.last_change(), change(&of_next, &of_n, undone));
+    // Checked before any request runs, which would release `next` anyway.
+    assert_eq!(campaign.model.state(&n), KernelSwapState::Pinned);
+    assert_eq!(campaign.model.state(&next), KernelSwapState::Released);
     campaign.assert_serves(Some(&n));
+    assert_eq!(campaign.model.state(&n), KernelSwapState::Pinned);
     assert_eq!(campaign.model.state(&next), KernelSwapState::Released);
 }
 
