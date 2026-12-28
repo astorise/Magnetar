@@ -58,6 +58,10 @@ jobs:
         run: apt-get update && apt-get install -y --no-install-recommends git curl build-essential ca-certificates cmake pkg-config libssl-dev python3 python3-venv zstd
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Remove what an earlier job left
+        # The runner's temporary directory outlives the job: see the same
+        # step in gpu-runner-smoke.yml.
+        run: rm -rf "$RUNNER_TEMP/benchmark-results" "$RUNNER_TEMP/benchmark-work"
       - name: Install pinned Rust toolchain
         run: tools/install-rustup.sh
       - name: Select pinned Rust toolchain
@@ -110,6 +114,10 @@ jobs:
         run: apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates build-essential cmake python3 python3-venv python3-pip procps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Remove what an earlier job left
+        # The runner's temporary directory outlives the job: see the same
+        # step in gpu-runner-smoke.yml.
+        run: rm -rf "$RUNNER_TEMP/benchmark-results" "$RUNNER_TEMP/strata" "$RUNNER_TEMP/strata-data"
       - name: Record the host
         run: |
           set -u
