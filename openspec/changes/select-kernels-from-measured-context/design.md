@@ -12,6 +12,57 @@ Deliver the explicitly enumerated C01, C05, C09 outcomes through Runtime selecti
 
 Connect real benchmark results to the existing performance model and eligibility pipeline. Index by workload phase and hardware context, record provenance and sample uncertainty, and support pinned selections, targeted disable controls and safe generation rollback.
 
+### Initial profile (tasks 1.1 to 1.3)
+
+**Status: experimental.** It says what has been run, not what is supported: the promotion gate of this change's spec is not passed, and the qualification on real checkpoints is carried by astorise/Magnetar-server.
+
+Recorded on 2026-12-28 from the code on `main`. Two paths use measurements, and only the first one serves requests.
+
+1. **A delivered kernel, measured and then pinned.** A loaded model runs a workload on what serves and on the candidate in turn (`step_kernel_trial`), `compare_interleaved` gives the gain with its interval, and `submit_kernel_evidence` moves the operator's pin. This is where C09 acts, and where C01 has real evidence.
+2. **Measured selection in the registry.** `KernelRegistry::select_with_measured_evidence` ranks the candidates that `select` accepted by the records of one context (C05: phase, batch, context length, memory pressure, architecture). It is off by default. Nothing in the Runtime calls it or gives it records, and nothing feeds `KernelPerformanceModel`.
+
+The profile is what the first path has been run on:
+
+| Item | Value |
+| --- | --- |
+| Run | 52253968554 (2026-12-28), Magnetar `a6ea145e`, CUDA Provider `e445741e`. Its trial code is the one Magnetar#760 merged. The `external-kernel` step passed; the job failed later, in two steps of another suite |
+| Checkpoint | Qwen2.5-0.5B-Instruct at revision `7ae557604adf67be50417f59c2c2f167def9a775` |
+| Device | one RTX 3060 of the CI runner, driver 595.71.05. That Provider reports no driver, so the evidence carries the figure the test gives it (1). The same scenarios run on the Reference CPU for conformance |
+| Precision | bf16 weights, f32 activations, f32 KV: the defaults, no switch set |
+| Kernels | the built-in ones, and one delivered bundle, `silu-mul` |
+| Workload | two prompts of a few tokens, 32 new greedy tokens each, one request at a time |
+| Warm-up | one step an arm, the workload three times. A measured run runs the workload twice and times the second pass |
+| Evidence | 10 interleaved runs an arm, TPOT as the primary figure |
+| Budgets | none declared: the policy's peak-memory and p95 budgets are optional. The free-memory rule applies |
+| Not run | 4, 16 and 32 sessions; contexts of 512, 4,096 and 16,384 tokens; 128 new tokens or more; pinned perplexity |
+| Off by default | promotions, which the host starts for each operator, and measured selection |
+| Disables | `fusion` and `adaptive_retuning` by name, or a hold on one operator |
+
+Outside it: a choice between two built-in kernels, several requests in a batch, long contexts, several Devices, and any other backend. They keep the registry's own choice.
+
+How the contracts linked in the proposal hold on the first path:
+
+| Contract | What holds | What does not |
+| --- | --- | --- |
+| `kernel-selection-policy` | Filter before rank: a candidate is trusted, permitted, qualified and prepared before it can be measured. Selection and promotion are distinct: evidence moves a pin, and the registry then selects as usual. The promotion bands and the rollback window are the hysteresis. | The policy's own ranking and hysteresis functions are not called. |
+| `kernel-performance-model` | Evidence is bound to its hardware target and its workload. It never makes a kernel eligible. No measurement runs inside a request. An operator who needs reproducible runs disables `adaptive_retuning`. | No observation of real requests is aggregated, so drift is not detected. |
+| `kernel-registry` | A change of pin is atomic, gives a new revision and leaves existing plans as they are. A revoked kernel is not selected. | C09 asks for generations to be pinned. Each delivered bundle has its own `KernelId`, so a pin names a bundle. |
+| `generation` | A request keeps its kernels to its end, unless one is revoked. | |
+
+Two things to settle before task 2.1:
+
+- Both paths decide when a faster kernel replaces another, with different gates. The first compares interleaved runs and refuses a guarded regression beyond 2 % (A6). The second compares two mean latencies and refuses a regression beyond 5 % (A3). Called together they could disagree.
+- The task asks for evidence to go through `KernelPerformanceModel` and `KernelSelectionPolicy`. The first path uses neither, so it does not meet the task as worded. Either the second path gets a caller and feeds both, or the owner changes what the task asks.
+
+Gates and budgets (task 1.2):
+
+- Hardware and checkpoints: A1 and A2. The CI runner is the only qualification hardware; every other backend is `skipped`.
+- Thresholds: A3 and A6. The promotion decision enforces part of them: a gain of at least 10 % to promote by itself, between 5 % and 10 % to offer the choice to an operator; at most 2 % of regression on a guarded metric; at least 5 runs an arm; a memory rule.
+- Not enforced by that decision: A3's quality gate. A trial checks that the greedy tokens of its own workload are the incumbent's, here two prompts of 32 tokens, not 128 new tokens on every prompt of the qualification set. Nothing measures pinned perplexity.
+- Memory: what the candidate adds is compared with 90 % of the free Device memory at load. That is the tech lead's reading of A3, not ratified by the owner.
+- SLO budgets: none is set. A deployment can declare a peak-memory and a p95 latency budget.
+- Exit gates: `A06` is archived. `A01` is open. The part of `C02` that this needs, plans checked again at each reuse, is done; that change leaves only task 3.1, on `C03`, open.
+
 ### Identity, eligibility and recovery
 
 Inputs retain validated artifact/model/Component identities, dtype/layout, phase, shape and version provenance where relevant. Runtime checks trust, ResourceAffinity, capability support and MemoryManager admission before policy ranks candidates. Plans and state reference immutable generations and opaque leases. Cancellation stops future submissions; in-flight work retains its leases until completion. On Device loss or incompatible state, invalidate affected work and replan or fail explicitly; never silently rebind resources or restore an untrusted generation.

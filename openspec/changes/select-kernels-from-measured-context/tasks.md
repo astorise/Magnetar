@@ -1,14 +1,18 @@
 ## 1. Scope and compatibility
 
-- [ ] 1.1 Reconcile C01, C05, C09 with the existing contracts linked in proposal.md and record the exact initial supported profile.
-- [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.1 Reconcile C01, C05, C09 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+  - Note (2026-12-28): in [design.md](design.md#initial-profile-tasks-11-to-13), with the commits, the driver, the precision and the warm-up of the run it comes from, and what was not run. The profile is experimental.
+- [x] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
+  - Note (2026-12-28): settled by owner decisions A1, A2, A3 and A6, not by a measurement: they are limits to qualify against. The same section lists them, the exit gates that are still open, and three limits: the promotion decision does not check A3's 128 tokens and perplexity, its memory rule is a reading of A3 the owner has not ratified, and no SLO budget is set.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+  - Note (2026-12-28): no WIT is needed. A Component does not see which kernel runs, and the pin, the evidence and the disables are Rust configuration of the host.
 
 - [x] 1.4 Concrete contract migration: reconcile `multi-device-placement` / "Kernel Registry Candidate Selection Is Provider-Ranked, Not Provider-Filtered By Affinity" with "Kernel Candidate Enumeration Is Distinct From Affinity Safe Selection" and test both old baseline and new qualified profile.
 
 ## 2. C01 Measured benchmark to selection pipeline
 
 - [ ] 2.1 Implement C01: Runtime selection SHALL consume qualified real KernelBenchmark evidence through KernelPerformanceModel and KernelSelectionPolicy only after compatibility, trust, affinity and memory eligibility.
+  - Note (2026-12-28): 2.1 names `KernelPerformanceModel` and `KernelSelectionPolicy`, and the evidence path that serves requests (a trial, then `submit_kernel_evidence`) uses neither. The ranking of `KernelSelectionPolicy` (`rank_candidates`, `weighted_score`, `lexicographic_compare` in `magnetar-kernel/src/kernel_selection_policy.rs`) has no caller outside that file and its tests; its hysteresis is called only by `kernel_autotuning.rs`, which the Runtime does not call. The task stays open until the registry's measured selection has a caller that feeds both, or the owner changes what the task asks. See "Two things to settle before task 2.1" in [design.md](design.md#initial-profile-tasks-11-to-13).
 - [x] 2.2 Add the positive conformance case: when two eligible kernel candidates have versioned measurements, verify selection records the evidence and selects under the declared objective.
 - [x] 2.3 Add the failure/isolation case: when a faster candidate has invalid trust, incompatible affinity or an infeasible workspace, verify it is excluded before ranking regardless of benchmark score.
 
@@ -51,8 +55,7 @@ Implemented in `magnetar-kernel/src/kernel_measured_selection.rs` (disabled by d
 
 Left open, with reasons:
 
-- 1.1, 1.2: choice of the initial supported profile, hardware, checkpoint, numeric and SLO thresholds are owner decisions and need real hardware.
-- 1.3: no WIT change was made. An additive versioned extension is not needed by the pure-Rust slice and needs an owner decision.
+- 1.1, 1.2, 1.3: closed on 2026-12-28, see their notes. Owner decisions A1 to A6 gave the profile and the thresholds, and no WIT is needed.
 - 1.4 (2026-12-28): `KernelRegistry::select` excludes a Kernel of another Provider or Device than the request is bound to before it ranks, and lists it with `ResourceAffinityConflict`. Measured selection takes its candidates from there, so a faster foreign record promotes nothing. A request bound to no Provider still ranks every Provider, as before. A request bound to a Provider that has no Kernel for the operator is refused with that same reason, and falls back to no other Provider (`a_pinned_kernel_leads_only_for_its_own_provider_and_device`): a Kernel of another Provider cannot read the tensors that are already placed. Of the memory constraints the delta names, selection filters the memory class (`a_better_ranked_kernel_without_the_memory_class_is_not_selected`); it does not compare what a Kernel needs with the memory that is free. Authorized movement has no code here: a caller that moves a tensor asks again with the new affinity. The rule the main spec still states (rank every Provider, the caller filters) stopped a loaded model: with a better-ranked Provider registered beside its own, planning failed on the first node. The spec delta is applied at archive time.
 - 2.1: real `KernelBenchmark` records enter through `MeasurementRecord::from_benchmark_record`. The route through `KernelPerformanceModel` and `KernelSelectionPolicy` is not wired, and real campaign evidence needs hardware (5.4).
 - 4.1: the pin, per-axis disable and safe-boundary rollback state exists, but it is not wired to `KernelRegistry` promotion or rollback, to an operator surface, or to in-flight work leases.
