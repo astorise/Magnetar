@@ -588,7 +588,7 @@ fn nothing_replaces_a_pin_before_its_promotions_start() {
     assert_eq!(
         model
             .model
-            .submit_kernel_evidence(&n.operator, evidence, true),
+            .submit_kernel_evidence(&n.operator, evidence.clone(), true),
         Err(not_started.clone())
     );
     assert_eq!(
@@ -600,6 +600,27 @@ fn nothing_replaces_a_pin_before_its_promotions_start() {
     assert_eq!(model.state(&n), KernelSwapState::Pinned);
     assert_eq!(model.state(&next), KernelSwapState::Prepared);
     assert_eq!(model.model.kernel_swap_report().swaps, 1);
+
+    // The control: once they are started, the same evidence promotes.
+    model
+        .model
+        .start_kernel_promotions(
+            &n.operator,
+            target_of(ARCHITECTURE),
+            PromotionPolicy::default(),
+            windows(),
+        )
+        .expect("starts");
+    let candidate = model
+        .model
+        .kernel_generation(&n.operator, Some(next.record.identity()));
+    assert_eq!(candidate, Some(evidence.candidate));
+    let record = model
+        .model
+        .submit_kernel_evidence(&n.operator, evidence, false)
+        .expect("decided");
+    assert!(record.promoted, "{record:?}");
+    assert_eq!(model.state(&next), KernelSwapState::Pinned);
 }
 
 #[test]
