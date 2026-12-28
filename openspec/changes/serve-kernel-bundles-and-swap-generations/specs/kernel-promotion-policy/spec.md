@@ -2,12 +2,17 @@
 
 ### Requirement: Promotion Evidence Per Hardware Target
 
-The Runtime SHALL decide a kernel generation's promotion per hardware target, from an A/B comparison against the active generation measured on that target. A hardware target is the Provider identity, the Device architecture or CPU model with its feature set, and the driver or runtime major version. The comparison SHALL run on a qualified workload with the same model, weights, prompts, precision, batch and memory policy, interleaving the two generations on the same host. Evidence from another target, including published evidence, SHALL NOT promote a generation.
+The Runtime SHALL decide a kernel generation's promotion per hardware target, from an A/B comparison against the active generation measured on that target. A hardware target is the Provider identity, the Device architecture or CPU model with its feature set, and the driver or runtime major version. The comparison SHALL run on a qualified workload with the same model, weights, prompts, precision, batch and memory policy, interleaving the two generations on the same host. Evidence from another target, including published evidence, SHALL NOT promote a generation. A qualified workload is one the deployment's promotion policy names. Evidence from any other workload SHALL NOT promote a generation, and a policy that names none SHALL promote nothing.
 
 #### Scenario: Evidence from another architecture
 
 - **WHEN** a generation shows a 15% gain on `sm_90` and has no comparison on the local `sm_86`
 - **THEN** it is not promoted on `sm_86`
+
+#### Scenario: Evidence from a workload that is not qualified
+
+- **WHEN** a generation shows a significant 15% gain on a workload the policy does not name
+- **THEN** it is not promoted, and the decision names the reason
 
 #### Scenario: Promotion is scoped to its target
 
@@ -16,7 +21,7 @@ The Runtime SHALL decide a kernel generation's promotion per hardware target, fr
 
 ### Requirement: Gain And Significance
 
-The Runtime SHALL measure the gain as the relative reduction of the workload's primary latency metric (end-to-end request latency unless the workload profile names TTFT or TPOT). It SHALL estimate the gain from interleaved runs, at least the policy's minimum per generation (10 by default), with a 95% confidence interval. A gain SHALL count only when that interval excludes zero.
+The Runtime SHALL measure the gain as the relative reduction of the workload's primary latency metric (end-to-end request latency unless the workload profile names TTFT or TPOT). It SHALL estimate the gain from interleaved runs, at least the policy's minimum per generation (5 by default), with a 95% confidence interval. A gain SHALL count only when that interval excludes zero.
 
 #### Scenario: A large but noisy gain
 
