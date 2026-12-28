@@ -488,7 +488,11 @@ fn swap_under_load(bench: &Bench<'_>) {
         dispatched.push(served_by(&mut model, bench, &again, &short));
         if unload {
             model.unload().expect("unloads");
+        } else {
+            drop(model);
         }
+        let left = (bench.held_captures)();
+        assert!(left.is_none_or(|left| left == 0), "{left:?} captures left");
     }
     println!(
         "[swap] the pinned kernel is delivered again to the {} models loaded next, dispatched \
