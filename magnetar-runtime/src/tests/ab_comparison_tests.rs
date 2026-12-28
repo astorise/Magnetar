@@ -38,6 +38,8 @@ fn bootstrap(seed: u64) -> Bootstrap {
 
 fn policy() -> PromotionPolicy {
     PromotionPolicy::default()
+        .with_qualified_workloads(["qwen-128-token"])
+        .expect("policy")
 }
 
 /// Deterministic noise in [-1, 1], centred on zero.

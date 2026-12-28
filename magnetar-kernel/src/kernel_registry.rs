@@ -1403,15 +1403,19 @@ impl KernelRegistry {
                 operator: request.operator.clone(),
             });
         }
+        let bound = request.affinity.provider();
         candidates.sort_by_key(|candidate| {
-            // A pinned kernel leads the compatible ones; a held-back one
-            // trails, so that it never names why a selection failed.
+            // A pinned kernel leads the compatible ones. A held-back one, and
+            // then another Provider's, trails: neither names why a selection
+            // failed.
+            let foreign = bound.is_some_and(|bound| *bound != candidate.provider);
             let external = !self.pin_only_kernels.is_empty()
                 && candidate
                     .kernel
                     .with_stable_key(|key| self.pin_only_kernels.contains(key));
             (
                 !candidate.compatible,
+                foreign,
                 if candidate.compatible {
                     !external
                 } else {
@@ -1499,6 +1503,21 @@ impl KernelRegistry {
             return KernelCandidate::rejected(
                 advertisement,
                 KernelCandidateRejection::StaleRegistryEntry,
+            );
+        }
+        // Work bound to a Provider or a Device stays there: another one's
+        // kernel is listed, and never selected.
+        if request
+            .affinity
+            .provider()
+            .is_some_and(|bound| *bound != advertisement.id.provider)
+            || request.affinity.device().is_some_and(|bound| {
+                !advertisement.devices.is_empty() && !advertisement.devices.contains(bound)
+            })
+        {
+            return KernelCandidate::rejected(
+                advertisement,
+                KernelCandidateRejection::ResourceAffinityConflict,
             );
         }
         if !self.pin_only_kernels.is_empty() {

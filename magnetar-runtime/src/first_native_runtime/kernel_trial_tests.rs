@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::kernel_promotion_tests::{
-    Campaign, replayed_kernels, start, start_on, target_of, windows,
+    Campaign, policy, replayed_kernels, start, start_on, target_of, windows,
 };
 use super::kernel_release_tests::load;
 use super::kernel_trial::{Timing, device_total, dispatch_fault, latencies};
@@ -691,6 +691,16 @@ fn a_trial_that_cannot_give_evidence_is_refused_at_the_start() {
             id: "two prompts".into()
         }
     );
+    let named = KernelTrialWorkload {
+        id: "qwen-prefill".into(),
+        ..workload(1)
+    };
+    assert_eq!(
+        refused(&mut campaign, Some(&next), named, config()),
+        KernelTrialError::UnqualifiedWorkload {
+            id: "qwen-prefill".into()
+        }
+    );
     let few = KernelTrialConfig {
         measured_pairs: PromotionPolicy::default().min_runs_per_generation() - 1,
         ..config()
@@ -749,12 +759,7 @@ fn a_trial_that_cannot_give_evidence_is_refused_at_the_start() {
     );
     unstarted
         .model
-        .start_kernel_promotions(
-            &operator,
-            target_of(ARCHITECTURE),
-            PromotionPolicy::default(),
-            windows(),
-        )
+        .start_kernel_promotions(&operator, target_of(ARCHITECTURE), policy(), windows())
         .expect("starts");
     assert_eq!(
         begin(&mut unstarted.model).expect_err("no free memory"),

@@ -108,6 +108,11 @@ fn only_a_pin_changes_what_dispatches() {
     assert_eq!(after, text);
 
     let (mut chat, script) = open(pinning(&delivery));
+    // Pinned and not delivered: the pin is listed as refused, the built-in serves.
+    let (after, pinned) = turn(&mut chat);
+    assert!(pinned.is_empty(), "{pinned:?}");
+    assert_eq!(after, text);
+    assert_eq!(chat.runtime.kernel_pin_refusals().count(), 1);
     let kernel = deliver(&mut chat, &delivery).kernel;
     let (after, pinned) = turn(&mut chat);
     assert!(!pinned.is_empty());

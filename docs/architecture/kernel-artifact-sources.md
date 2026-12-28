@@ -316,7 +316,7 @@ delivered bundle. A bundle keeps its number once released and delivered again.
 Nothing runs a workload by itself. `compare_interleaved` turns interleaved runs
 into the evidence that `submit_kernel_evidence` takes: the runs of a
 [kernel trial](#kernel-trial), or the caller's own. Evidence for another target
-never promotes.
+never promotes, nor does evidence measured on a workload the policy does not name.
 
 | Significant gain | Outcome |
 | --- | --- |
@@ -326,12 +326,14 @@ never promotes.
 
 A significant regression of TTFT, TPOT, p95 latency, peak memory or error rate
 beyond the tolerance refuses any gain, as does a failed correctness check. The
-policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm (5,
-or more) and optional budgets for peak memory and p95 latency. The candidate
-must also fit in 90% of the free device memory. A candidate that cannot be
-pinned, that was delivered to another Provider than the target's or that was
-prepared for another architecture is not promoted, and the controller does not
-change.
+policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm
+(5, or more), optional budgets for peak memory and p95 latency, and the
+qualified workloads (`with_qualified_workloads`). The default policy names none,
+so it promotes nothing. A workload is named by its id: the Runtime does not
+check what is run under it. The candidate must also fit in 90% of the free
+device memory. A candidate that cannot be pinned, that was delivered to another
+Provider than the target's or that was prepared for another architecture is not
+promoted, and the controller does not change.
 
 Windows are in ticks, which the caller advances with
 `advance_kernel_promotions`: there is no clock. `observe_promoted_kernel` takes
@@ -385,7 +387,11 @@ end-to-end latencies and the primary latency the workload names. A step changes
 the pins, which ends every cached plan. So a measured run runs the workload
 twice and times the second pass only: the first prepares the plans, and leaves
 both arms in the same state whatever the host ran before the step. The failures,
-the tokens and the memory of both passes count. Its peak memory
+the tokens and the memory of both passes count. When a run timed its only pass,
+the candidate's first token came 1.7 ms later on an RTX 3060, even with one image
+in both arms (run 52244288748). The cause is not known (task 3.6 of
+`serve-kernel-bundles-and-swap-generations`). The timed second pass does not show
+it; what the untimed pass takes in each arm was not measured. The run's peak memory
 is the Device's total memory (declared, else configured) less the lowest free
 memory the Provider reports at a token. It includes the recordings of both arms,
 so it compares runs and is not the footprint of one kernel, and it only covers
@@ -409,20 +415,28 @@ A failed request counts as an error of its run. A greedy token that differs from
 the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
 trial is refused at the start if a request is not greedy, takes the step path or
 asks for fewer than two new tokens, if the workload's id is not a valid
-identifier, or if the Provider reports no free memory. A Provider that stops
-reporting in the middle of a step ends the trial with the same error, after the
-memory it did report is charged.
-It only runs on the loaded model that began it: a step on another is refused,
-and the trial goes on.
-It ends with a named error if the pins changed between two steps, the candidate
-was revoked or released, an arm did not dispatch its kernel (or the built-in arm
-dispatched a delivered one), an incumbent warm-up request failed, or a run had
-no latency to measure. Another operator's change of pins ends it too.
+identifier or is not one the policy names, or if the Provider reports no free
+memory. A Provider that stops reporting in the middle of a step ends the trial
+with the same error, after the memory it did report is charged. It only runs on
+the loaded model that began it: a step on another is refused, and the trial goes
+on. It ends with a named error if the pins changed between two steps, the
+candidate was revoked or released, an arm did not dispatch its kernel (or the
+built-in arm dispatched a delivered one), an incumbent warm-up request failed,
+or a run had no latency to measure. Another operator's change of pins ends it
+too.
 
 On an RTX 3060 (run 52253968554) a trial of one image under two identities found
 no significant gain, as it should, and the same TTFT in both arms, 11.6 and
 11.7 ms. While a run timed its only pass (run 52244288748), the candidate's was
 1.7 ms longer, and the TTFT guard rejected a kernel that was not slower.
+
+The test that runs these trials, `a_loaded_model_measures_real_kernels`, took
+about 45 s in that run (log lines 07:11:16.9 to 07:12:01.5), and the tuning
+campaign after the second trial about 14 s of it (07:11:47.9 to 07:12:01.5),
+of which 9.8 s were charged as compute. The three tests of the suite took
+176.7 s together. The GPU step's timestamps do not separate the tests, so
+these figures come from the log. The cause of the late first token is task 3.6
+of `serve-kernel-bundles-and-swap-generations`.
 
 ### Hold
 
@@ -432,6 +446,11 @@ a revocation: `submit_kernel_evidence`, and so a campaign result, and
 `observe_promoted_kernel` are refused as `Held` with nothing recorded, so no
 rollback is automatic. `swap_kernel_pin`, `request_kernel_rollback` and
 `advance_kernel_promotions` still act. Ticks count against the windows as usual.
+
+A swap is not a hold. Once promotions are started, evidence that comes after a
+`swap_kernel_pin` can still promote another kernel over that pin. To keep a pin,
+hold the operator. Before promotions are started, only a swap or a revocation
+changes what serves.
 
 A tuning policy that disables `adaptive_retuning`
 (`TuningPolicy::disabled_optimizations`) holds every operator from the start,

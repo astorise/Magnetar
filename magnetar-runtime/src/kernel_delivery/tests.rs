@@ -1202,7 +1202,9 @@ fn assert_not_promoted_from(
         .start_kernel_promotions(
             operator,
             target.clone(),
-            PromotionPolicy::default(),
+            PromotionPolicy::default()
+                .with_qualified_workloads(["decode"])
+                .expect("policy"),
             windows,
         )
         .expect("starts");
@@ -1345,6 +1347,152 @@ fn a_target_is_the_hardware_the_provider_reports() {
         runtime.hardware_target("magnetar:provider/absent", device().id()),
         Err(KernelPromotionError::UnknownProvider {
             provider: "magnetar:provider/absent".into()
+        })
+    );
+}
+
+/// A Device of the architecture that reports nothing.
+const SILENT_DEVICE: &str = "cpu:2";
+
+/// A [`ScriptedProvider`] with two more Devices of its architecture: the
+/// second (`SECOND_DEVICE`) reports driver 12, the third reports nothing.
+struct SeveralDevices {
+    inner: ScriptedProvider,
+}
+
+impl Provider for SeveralDevices {
+    fn metadata(&self) -> ProviderMetadata {
+        self.inner.metadata()
+    }
+    fn register(&self, registry: &mut ProviderRegistry) -> Result<(), ProviderError> {
+        self.inner.register(registry)
+    }
+    fn health(&self) -> ProviderHealth {
+        self.inner.health()
+    }
+    fn status_snapshot(&self) -> ProviderStatusSnapshot {
+        self.inner.status_snapshot()
+    }
+    fn devices(&self) -> Vec<Arc<dyn Device>> {
+        let mut devices = self.inner.devices();
+        for id in [SECOND_DEVICE, SILENT_DEVICE] {
+            devices.push(Arc::new(DeviceDescriptor::new(DeviceMetadata::new(
+                DeviceId::new(id),
+                "sibling",
+                DeviceType::Cpu,
+                REFERENCE_CPU_PROVIDER_NAME,
+            ))));
+        }
+        devices
+    }
+    fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
+        self.inner.kernel_advertisements()
+    }
+    fn initialize(&self) -> Result<(), ProviderError> {
+        self.inner.initialize()
+    }
+    fn shutdown(&self) -> Result<(), ProviderError> {
+        self.inner.shutdown()
+    }
+    fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
+        self.inner.execution_api()
+    }
+    fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
+        Some(self)
+    }
+    fn hardware_identity(&self, device: &DeviceId) -> Option<HardwareIdentity> {
+        match device.as_str() {
+            SECOND_DEVICE => Some(HardwareIdentity {
+                device: DeviceTarget::Accelerator {
+                    architecture: ARCHITECTURE.into(),
+                },
+                driver_major: 12,
+            }),
+            SILENT_DEVICE => None,
+            _ => self.inner.hardware_identity(device),
+        }
+    }
+}
+
+impl ProviderKernelPreparationApi for SeveralDevices {
+    fn capability(&self) -> KernelPreparationCapability {
+        KernelPreparationCapability {
+            targets: self
+                .devices()
+                .iter()
+                .map(|device| KernelPreparationTarget {
+                    device: DeviceBinding::new(device.id().clone()),
+                    format: KernelArtifactFormat::new("nvidia", "cubin"),
+                    architecture: ARCHITECTURE.to_owned(),
+                    limits: CudaLaunchLimits::default(),
+                })
+                .collect(),
+        }
+    }
+
+    fn prepare(
+        &self,
+        request: KernelPreparationRequest,
+    ) -> Result<PreparedKernelHandle, KernelPreparationError> {
+        self.inner.prepare(request)
+    }
+
+    fn release(&self, id: &PreparedKernelId) -> Result<(), KernelPreparationError> {
+        self.inner.release(id)
+    }
+}
+
+#[test]
+fn a_target_is_one_of_several_devices_of_one_architecture() {
+    let accelerator = || DeviceTarget::Accelerator {
+        architecture: ARCHITECTURE.into(),
+    };
+    let target = |driver: u32| {
+        HardwareTarget::new(REFERENCE_CPU_PROVIDER_NAME, accelerator(), driver).expect("target")
+    };
+    // A fresh runtime per start: one operator starts once.
+    let fresh = || {
+        let inner = ScriptedProvider {
+            hardware: Some(HardwareIdentity {
+                device: accelerator(),
+                driver_major: 13,
+            }),
+            ..ScriptedProvider::new()
+        };
+        Runtime::builder()
+            .register_provider(Arc::new(SeveralDevices { inner }))
+            .config(config())
+            .build()
+            .expect("runtime builds")
+    };
+    let start = |driver: u32| {
+        fresh().start_kernel_promotions(
+            &matmul().id.operator,
+            target(driver),
+            PromotionPolicy::default(),
+            ObservationWindows::new(10, 20).expect("windows"),
+        )
+    };
+
+    let runtime = fresh();
+    let found = |device: &DeviceId| runtime.hardware_target(REFERENCE_CPU_PROVIDER_NAME, device);
+    assert_eq!(found(device().id()), Ok(target(13)));
+    assert_eq!(found(&DeviceId::new(SECOND_DEVICE)), Ok(target(12)));
+    assert_eq!(
+        found(&DeviceId::new(SILENT_DEVICE)),
+        Err(KernelPromotionError::UnreportedHardware)
+    );
+
+    // Either reporting Device's target starts; the silent Device does not
+    // make the start fail.
+    assert_eq!(start(13), Ok(()));
+    assert_eq!(start(12), Ok(()));
+    // A third driver is refused, and both reports are named, in device order.
+    assert_eq!(
+        start(11),
+        Err(KernelPromotionError::OtherHardware {
+            target: target(11).key(),
+            reported: vec![target(13).key(), target(12).key()],
         })
     );
 }
