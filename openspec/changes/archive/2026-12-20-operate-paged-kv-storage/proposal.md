@@ -33,7 +33,7 @@ Existing contracts to reuse:
 ## Dependencies
 
 - `A07`: [`qualify-real-checkpoint-performance`](../../qualify-real-checkpoint-performance/proposal.md).
-- `B01`: [`execute-native-half-precision`](../../execute-native-half-precision/proposal.md).
+- `B01`: [`execute-native-half-precision`](../2026-12-28-execute-native-half-precision/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 

@@ -10,12 +10,12 @@ Deliver the explicitly enumerated B01, B02 outcomes through Runtime typed resour
 
 ### Supported profile
 
-What the change qualifies, by owner decision I8 ([`docs/owner-decisions.md`](../../../docs/owner-decisions.md)):
+What the change qualifies, by owner decision I8 ([`docs/owner-decisions.md`](../../../../docs/owner-decisions.md)):
 
 | | Stored as | Where it is `f32` |
 |---|---|---|
 | Dense weights | bfloat16 or F16 bits, for a matrix of at least 65,536 values whose every value is exactly one | Converted inside the Kernel, value by value; for good when an operand without such a Kernel reads the weight |
-| KV history | `f32`, or `bf16` on request ([`quantize-kv-history`](../quantize-kv-history/proposal.md)) | Converted inside the attention Kernel |
+| KV history | `f32`, or `bf16` on request ([`quantize-kv-history`](../../quantize-kv-history/proposal.md)) | Converted inside the attention Kernel |
 | Activations and intermediates | `f32` | Split into two `bf16` terms at the entry of a Tensor Core matmul |
 | Sums | `f32` | Always |
 
@@ -47,7 +47,7 @@ The first increment keeps every activation, intermediate, KV row and accumulatio
 **Limits.**
 - MemoryManager admission still counts 4 bytes per weight value, so it overstates the Device memory compact weights use.
 - A BF16 checkpoint whose weights are transformed before materialization so that they stop being bfloat16 values, or an F16 one whose weights stop being exact F16 values, keeps f32 weights for those values.
-- It covered weights only. The `bf16` KV history came with [`quantize-kv-history`](../quantize-kv-history/design.md), and the Tensor Core matmuls and attention over `bf16` weights with [`qualify-fusion-and-optimized-attention`](../qualify-fusion-and-optimized-attention/design.md) (runs 41904874231 and 41999569272). Activations stay `f32` (owner decision I8).
+- It covered weights only. The `bf16` KV history came with [`quantize-kv-history`](../../quantize-kv-history/design.md), and the Tensor Core matmuls and attention over `bf16` weights with [`qualify-fusion-and-optimized-attention`](../../qualify-fusion-and-optimized-attention/design.md) (runs 41904874231 and 41999569272). Activations stay `f32` (owner decision I8).
 
 ### Evidence for the initial profile
 

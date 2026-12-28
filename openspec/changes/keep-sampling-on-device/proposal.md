@@ -31,7 +31,7 @@ Existing contracts to reuse:
 
 ## Dependencies
 
-- `B01`: [`execute-native-half-precision`](../execute-native-half-precision/proposal.md).
+- `B01`: [`execute-native-half-precision`](../archive/2026-12-28-execute-native-half-precision/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
