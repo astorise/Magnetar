@@ -7,15 +7,15 @@ use magnetar_core::artifact_signature::{PublisherIdentity, SignatureRecord, key_
 use serde_json::{Value, json};
 
 use super::kernel_promotion_tests::{
-    Campaign, P95_REGRESSION, start, start_under_policy, target_of, windows,
+    Campaign, P95_REGRESSION, start, start_on, start_under_policy, target_of, windows,
 };
-use super::kernel_release_tests::load;
+use super::kernel_release_tests::{load, load_on};
 use super::*;
 use crate::kernel_artifact::PreparedKernelGeneration;
 use crate::kernel_artifact_manifest::{KernelBlobDigest, KernelManifestError};
 use crate::kernel_artifact_source::signed_digest_string;
 use crate::kernel_delivery::DeliveredKernel;
-use crate::kernel_delivery::tests::ARCHITECTURE;
+use crate::kernel_delivery::tests::{ARCHITECTURE, ScriptedProvider};
 use crate::kernel_execution_trust::{KernelTrustOutcome, KernelTrustStore};
 use crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME;
 use crate::tuning_promotion::{
@@ -181,6 +181,57 @@ fn the_callers_free_memory_bounds_the_candidate() {
         record.decision,
         PromotionDecision::Reject(RejectReason::FreeMemoryBudgetExceeded { .. })
     ));
+    campaign.assert_serves(Some(&n));
+}
+
+/// A campaign on a Device of 1600 MiB, of which the model occupies 900 MiB
+/// (more than half) when the result is submitted: 700 MiB free then. The
+/// candidate's peak is 1000 MiB, so it adds 100 MiB over the model.
+fn campaign_on_a_loaded_device() -> Campaign {
+    let scripted = ScriptedProvider::new().with_device_memory(1600 << 20);
+    let campaign = start_on(load_on(scripted));
+    campaign.free_memory(&[700 << 20]);
+    campaign
+}
+
+#[test]
+fn a_model_over_half_the_device_is_admitted_when_the_candidate_adds_little() {
+    let mut campaign = campaign_on_a_loaded_device();
+    let next = campaign.next.clone();
+    let document = result(&campaign).to_string();
+    let signature = sign_with(&key(), &document);
+    // The caller's free figure is 1100 MiB: 90 % of it is 990 MiB, which the
+    // full 1000 MiB peak exceeds, but the 100 MiB the candidate adds fits.
+    let record = campaign
+        .model
+        .model
+        .submit_campaign_result(&document, Some(&signature), &signers(), 1100 << 20, false)
+        .expect("admitted");
+    assert_eq!(record.evidence.loaded_memory_bytes, 900 << 20);
+    assert_eq!(record.decision, PromotionDecision::AutoPromote);
+    assert!(record.promoted);
+    campaign.assert_serves(Some(&next));
+}
+
+#[test]
+fn a_candidate_adding_over_ninety_percent_of_the_free_memory_is_refused() {
+    let mut campaign = campaign_on_a_loaded_device();
+    let n = campaign.n.clone();
+    let document = result(&campaign).to_string();
+    let signature = sign_with(&key(), &document);
+    // 90 % of the caller's 100 MiB free is 90 MiB; the candidate adds 100 MiB.
+    let record = campaign
+        .model
+        .model
+        .submit_campaign_result(&document, Some(&signature), &signers(), 100 << 20, false)
+        .expect("admitted");
+    assert_eq!(
+        record.decision,
+        PromotionDecision::Reject(RejectReason::FreeMemoryBudgetExceeded {
+            bytes: 100 << 20,
+            free_bytes: 100 << 20,
+        })
+    );
     campaign.assert_serves(Some(&n));
 }
 
