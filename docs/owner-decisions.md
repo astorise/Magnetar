@@ -384,6 +384,9 @@ half-precision operands.
 Confirmed by the tech lead on 2026-12-28, when asked whether it holds, for the reasons above and
 without new evidence. Still not ratified by the owner.
 
+**Ratified by the owner on 2026-12-29**, as written above and without new evidence. The two
+reasons to reopen it stand.
+
 ## J. Packed GGUF weights on CUDA (2026-12-25)
 
 **J1 `f32` activations by default for packed weights on CUDA (2026-12-25).** Taken by the tech
