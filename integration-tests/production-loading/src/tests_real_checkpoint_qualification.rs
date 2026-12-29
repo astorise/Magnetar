@@ -1201,7 +1201,10 @@ fn real_checkpoint_device_sampling_comparison() {
                     stats.settled_candidate_selections, 0,
                     "{label}: a host run settled candidate selections"
                 );
-                assert!(stats.decode_steps > 0, "{label}: a host run executed no step");
+                assert!(
+                    stats.decode_steps > 0,
+                    "{label}: a host run executed no step"
+                );
                 assert_eq!(
                     stats.full_row_readbacks, stats.decode_steps,
                     "{label}: not every host step read its logits row back"
@@ -1308,8 +1311,8 @@ fn real_checkpoint_device_sampling_comparison() {
             // captures and programs have warmed.
             let settled =
                 last_device.settled_greedy_columns + last_device.settled_candidate_selections;
-            let fallback_share = last_device.full_row_readbacks as f64
-                / last_device.decode_steps.max(1) as f64;
+            let fallback_share =
+                last_device.full_row_readbacks as f64 / last_device.decode_steps.max(1) as f64;
             let line = format!(
                 "| {label} ({} tokens) | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {} | {} | {} | {:.1}% |\n",
                 expected.len(),
