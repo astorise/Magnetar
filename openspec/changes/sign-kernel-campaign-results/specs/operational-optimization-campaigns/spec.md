@@ -40,7 +40,7 @@ A separate program SHALL sign a campaign result with the private key of whoever 
 
 A tool outside the Runtime MAY hand it a campaign result: a signed JSON document (`magnetar.kernel-campaign-result.v1`) with a candidate's digest and what was measured of it, and no kernel. The Runtime SHALL decide on its figures as on its own evidence, and only after it checked the document. It SHALL refuse a document that is malformed or unsigned, signed by an unauthorized or revoked key, already promoted in this Runtime, or that asks for any execution privilege. It SHALL refuse one measured on another hardware target than the promotions, or against another bundle than the one in force. It SHALL refuse one whose candidate was not delivered to this Runtime or is revoked, and one for an Operator whose promotions are held or not started. A refusal SHALL change neither what serves nor the promotions.
 
-- **Status:** the figures are the signer's word, and the Runtime does not measure again. The qualification checked is that of the candidate's delivery. The documents already promoted are remembered as long as the Runtime lives. This path ran with a scripted Provider, and with a tiny model on the Reference CPU. It did not run on a GPU.
+- **Status:** the figures are the signer's word, and the Runtime does not measure again. The qualification checked is that of the candidate's delivery. The documents already promoted are remembered as long as the Runtime lives. This path ran on an RTX 3060 with a real checkpoint (run 52476525818), where the result showed no gain and was not promoted. A signed result promoted its candidate with a scripted Provider only, and none was carried to a second machine.
 
 #### Scenario: C08 Qualified execution
 

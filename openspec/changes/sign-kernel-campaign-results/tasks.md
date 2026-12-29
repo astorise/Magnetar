@@ -26,7 +26,8 @@
 
 - [x] 3.1 The external kernel test decides its first comparison as a signed document, on a loaded model on the Reference CPU.
   - Test: `a_campaign_ends_on_the_cpu_whatever_its_decisions` (`integration-tests/production-loading/src/tests_external_kernel/trial.rs`). The model is the tiny one these tests make, and its timings mean nothing, so no decision is asserted.
-- [ ] 3.2 The same on a GPU, with the real checkpoint: `a_loaded_model_measures_real_kernels`, suite `external-kernel`.
+- [x] 3.2 The same on a GPU, with the real checkpoint: `a_loaded_model_measures_real_kernels`, suite `external-kernel`.
+  - Run 52476525818 (2026-12-29, commit 286d0dc1, RTX 3060, Qwen2.5-0.5B-Instruct): the result was made, signed, checked and submitted to the model that measured it, which decided `Reject(NotSignificant)`. That is the expected decision: the image computes what the built-in kernel does (gain -6 permille over 10 pairs). No signed result has promoted a kernel on a GPU, and none was carried to a second machine.
 
 ## 4. Documentation
 
