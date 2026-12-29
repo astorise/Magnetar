@@ -15,6 +15,7 @@ use crate::kernel_artifact_manifest::{
     KernelManifestLimits, parse_operator, scan_manifest_structure,
 };
 use crate::kernel_artifact_source::signed_digest_string;
+use crate::kernel_execution_trust::SigningPurpose;
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardComparison, GuardSet, HardwareTarget, PromotionRecord,
     TrialFigures, TuningPromotionError, is_identifier,
@@ -356,7 +357,11 @@ impl Runtime {
             ..trust.clone()
         };
         let document_digest = KernelBlobDigest::of_bytes(document.as_bytes());
-        let decision = signers.evaluate(&document_digest, Some(signature));
+        let decision = signers.evaluate_for(
+            SigningPurpose::CampaignResult,
+            &document_digest,
+            Some(signature),
+        );
         if !decision.is_trusted() {
             return Err(Refusal::Untrusted(decision));
         }
