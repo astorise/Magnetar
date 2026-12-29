@@ -187,6 +187,7 @@ pub(super) fn execute_history_prefill_attempt<Build, Inputs>(
     attempt: &HistoryPrefillAttempt<'_>,
     plan: &mut PreparedExecutionPlan,
     events: &mut Vec<PerNodeCausalEvent>,
+    stats: crate::sampling::SharedDeviceSelectionStats,
     mut build_graph: Build,
     mut inputs_for: Inputs,
 ) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError>
@@ -267,6 +268,18 @@ where
                 None,
                 true,
             )?;
+            // Every pass materializes its own logits row (`Row` above) on
+            // the host; count the row where this pass materializes it. The
+            // step accounting in engine.rs counts no read-back for a
+            // multi-pass prefill, so each pass -- the last included -- is
+            // counted here, exactly once.
+            if let Some(logits) = pass.1.get(&TensorEdgeId::new("logits")) {
+                let values = logits.data.len() as u64;
+                if let Ok(mut stats) = stats.lock() {
+                    stats.full_row_readbacks += 1;
+                    stats.logit_values_read += values;
+                }
+            }
             if pass.3 != provider {
                 if let Ok(actual) = resolve_kernel_execution_provider(runtime, &pass.3) {
                     release_staged_history(runtime, &actual, &pass.2, None);
@@ -385,6 +398,18 @@ impl E2eRuntimeModelExecutionEngine {
                 None,
                 true,
             )?;
+            // Every pass materializes its own logits row (`LastRow`/`Row`
+            // above) on the host; count the row where this pass
+            // materializes it. The step accounting in engine.rs counts no
+            // read-back for a multi-pass prefill, so each pass -- the last
+            // included -- is counted here, exactly once.
+            if let Some(logits) = pass.1.get(&TensorEdgeId::new("logits")) {
+                let values = logits.data.len() as u64;
+                self.step_replay.count_device_selection(|stats| {
+                    stats.full_row_readbacks += 1;
+                    stats.logit_values_read += values;
+                });
+            }
             // The history ends at this pass's last real row.
             for layer in pass.2.values_mut() {
                 if layer.rows.is_some() {

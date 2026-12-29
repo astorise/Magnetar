@@ -1,6 +1,7 @@
 //! Decode step replay: captured step graphs, per-request replay state and recordings.
 
 use super::*;
+use crate::sampling::DeviceSelectionStats;
 
 /// Integer attributes that advance by one from one decode step to the next
 /// (`capture-and-replay-cuda-graphs`): the RoPE position, the attention key
@@ -37,6 +38,10 @@ pub(in crate::first_native_runtime) struct StepReplayState {
     pub(in crate::first_native_runtime) programs:
         Mutex<BTreeMap<String, super::super::decode_program::ProgramSlot>>,
     pub(in crate::first_native_runtime) program_stats: Mutex<DecodeProgramStats>,
+    /// The Device-selection and full-logit read-back counters
+    /// (`keep-sampling-on-device`), shared with the selection plans the
+    /// engine builds for its steps.
+    pub(in crate::first_native_runtime) device_selection_stats: Arc<Mutex<DeviceSelectionStats>>,
     /// The registry revocation epoch the recordings were made at.
     revocation_epoch: std::sync::atomic::AtomicU64,
 }
@@ -168,6 +173,7 @@ impl Default for StepReplayState {
             ),
             programs: Mutex::default(),
             program_stats: Mutex::default(),
+            device_selection_stats: Arc::new(Mutex::new(DeviceSelectionStats::default())),
             revocation_epoch: std::sync::atomic::AtomicU64::default(),
         }
     }
@@ -552,6 +558,41 @@ impl StepReplay {
     ) {
         if let Ok(mut stats) = self.0.program_stats.lock() {
             count(&mut stats);
+        }
+    }
+
+    /// The Device-selection and full-logit read-back counters of this model
+    /// since it was loaded or they were last reset.
+    pub(crate) fn device_selection_stats(&self) -> DeviceSelectionStats {
+        self.0
+            .device_selection_stats
+            .lock()
+            .map(|stats| stats.clone())
+            .unwrap_or_default()
+    }
+
+    /// The shared counters, to attach to a step's selection plan so its
+    /// attempts and settled selections are counted where they happen.
+    pub(in crate::first_native_runtime) fn device_selection_stats_handle(
+        &self,
+    ) -> Arc<Mutex<DeviceSelectionStats>> {
+        Arc::clone(&self.0.device_selection_stats)
+    }
+
+    pub(in crate::first_native_runtime) fn count_device_selection(
+        &self,
+        count: impl FnOnce(&mut DeviceSelectionStats),
+    ) {
+        if let Ok(mut stats) = self.0.device_selection_stats.lock() {
+            count(&mut stats);
+        }
+    }
+
+    /// Zeroes the Device-selection and read-back counters, so a measurement
+    /// started now reports only what it does.
+    pub(crate) fn reset_device_selection_stats(&self) {
+        if let Ok(mut stats) = self.0.device_selection_stats.lock() {
+            *stats = DeviceSelectionStats::default();
         }
     }
 

@@ -1489,3 +1489,140 @@ fn a_greedy_step_answered_past_the_row_emits_the_host_argmax() {
     // Column 16 is past the 16 columns; the host argmax is still column 15.
     assert_eq!(greedy_step_token(Some(16)), 15);
 }
+
+// ---------------------------------------------------------------------------
+// The read-back evidence (`keep-sampling-on-device`): a plan counts an
+// attempt when it asks the Provider and a settled selection only when the
+// answer settles the step; building the plan counts nothing.
+// ---------------------------------------------------------------------------
+
+/// The counters a counted plan shares, read out.
+fn counted_stats(stats: &super::device::SharedDeviceSelectionStats) -> DeviceSelectionStats {
+    stats.lock().unwrap().clone()
+}
+
+#[test]
+fn a_counted_plan_counts_nothing_until_it_is_asked() {
+    let (request, _) = guarded_request();
+    let stats = super::device::SharedDeviceSelectionStats::default();
+    let _plan =
+        device_selection_plan_counted(&request, 16, stats.clone()).expect("a candidate plan");
+    assert_eq!(counted_stats(&stats), DeviceSelectionStats::default());
+}
+
+#[test]
+fn a_counted_candidate_plan_counts_the_attempt_and_the_settled_selection() {
+    let (request, scores) = guarded_request();
+    let stats = super::device::SharedDeviceSelectionStats::default();
+    let plan =
+        device_selection_plan_counted(&request, 16, stats.clone()).expect("a candidate plan");
+    let answer = honest_answer(&request, &scores);
+    let settled = plan.select(
+        &FixedCandidates {
+            candidates: Some(answer),
+            greedy: None,
+        },
+        &TensorResourceId::new("guarded-logits"),
+        0,
+    );
+    assert!(settled.is_some(), "a conforming answer settles the step");
+    assert_eq!(
+        counted_stats(&stats),
+        DeviceSelectionStats {
+            selection_attempts: 1,
+            settled_candidate_selections: 1,
+            ..DeviceSelectionStats::default()
+        }
+    );
+}
+
+#[test]
+fn a_counted_plan_counts_an_attempt_that_does_not_settle() {
+    let (request, scores) = guarded_request();
+    let stats = super::device::SharedDeviceSelectionStats::default();
+    let plan =
+        device_selection_plan_counted(&request, 16, stats.clone()).expect("a candidate plan");
+    // A Provider that answers nothing: the attempt is counted, no selection
+    // settled, and the caller downloads the row.
+    let declined = plan.select(
+        &FixedCandidates {
+            candidates: None,
+            greedy: None,
+        },
+        &TensorResourceId::new("guarded-logits"),
+        0,
+    );
+    assert_eq!(declined, None);
+    // An answer that breaks the contract decides nothing either.
+    let mut answer = honest_answer(&request, &scores);
+    answer.scores.reverse();
+    let broke = plan.select(
+        &FixedCandidates {
+            candidates: Some(answer),
+            greedy: None,
+        },
+        &TensorResourceId::new("guarded-logits"),
+        0,
+    );
+    assert_eq!(broke, None);
+    assert_eq!(
+        counted_stats(&stats),
+        DeviceSelectionStats {
+            selection_attempts: 2,
+            ..DeviceSelectionStats::default()
+        }
+    );
+}
+
+#[test]
+fn a_counted_greedy_plan_counts_the_settled_column() {
+    let request = guarded_greedy_request();
+    let stats = super::device::SharedDeviceSelectionStats::default();
+    let plan = device_selection_plan_counted(&request, 16, stats.clone()).expect("a greedy plan");
+    assert!(matches!(plan, DeviceSelectionPlan::Greedy { .. }));
+    let settled = plan.select(
+        &FixedCandidates {
+            candidates: None,
+            greedy: Some(7),
+        },
+        &TensorResourceId::new("greedy-logits"),
+        0,
+    );
+    assert_eq!(settled, Some(DeviceSelection::Column(7)));
+    // An excluded column decides nothing: one more attempt, still one settle.
+    let excluded = plan.select(
+        &FixedCandidates {
+            candidates: None,
+            greedy: Some(5),
+        },
+        &TensorResourceId::new("greedy-logits"),
+        0,
+    );
+    assert_eq!(excluded, None);
+    assert_eq!(
+        counted_stats(&stats),
+        DeviceSelectionStats {
+            selection_attempts: 2,
+            settled_greedy_columns: 1,
+            ..DeviceSelectionStats::default()
+        }
+    );
+}
+
+#[test]
+fn an_uncounted_plan_counts_nothing() {
+    let (request, scores) = guarded_request();
+    let plan = device_selection_plan(&request, 16).expect("a candidate plan");
+    let answer = honest_answer(&request, &scores);
+    assert!(
+        plan.select(
+            &FixedCandidates {
+                candidates: Some(answer),
+                greedy: None,
+            },
+            &TensorResourceId::new("guarded-logits"),
+            0,
+        )
+        .is_some()
+    );
+}
