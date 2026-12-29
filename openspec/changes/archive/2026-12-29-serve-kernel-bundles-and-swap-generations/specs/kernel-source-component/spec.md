@@ -40,7 +40,7 @@ A descriptor marked `embedded` SHALL be read through `read-chunk` only. The Comp
 
 ### Requirement: OCI Sources Are Local Image Layouts
 
-An authorized OCI source SHALL be an OCI image layout in a directory the operator configures. The Runtime SHALL read it from disk, SHALL make no network request for it, and SHALL not follow a tag. It SHALL find a bundle by the kernel manifest digest its image manifest names, and SHALL treat that name, the sizes and the digests in the layout as claims that the gateway and the ingestion check.
+An authorized OCI source SHALL be an OCI image layout in a directory the operator configures. The Runtime SHALL read it from disk, SHALL make no network request for it, and SHALL not follow a tag. It SHALL find a bundle by the kernel manifest digest its image manifest names, and SHALL treat that name, the sizes and the digests in the layout as claims that the gateway and the ingestion check. It SHALL refuse a layout whose `blobs/` or `blobs/sha256/` directory is a link, which would lead a read outside the layout.
 
 - **Status:** that no network request is made and no tag is followed are rules of the design. The code has no registry client and reads no tag; no test shows either.
 

@@ -25,6 +25,12 @@
   the others loaded them silently. Migration: remove those entries from the
   tuning configuration. `Runtime::initialize` panics on such a configuration.
 
+- Breaking: `Runtime::resolve_kernel_bundle` returns a
+  `ConfiguredKernelSource` in place of a `KernelBundleDirectory`, because a
+  configured directory can now also be an OCI image layout. Migration: name
+  `ConfiguredKernelSource` where the old type was named, and read the bundle
+  through the `KernelArtifactSource` methods, which it implements.
+
 - `magnetar-runtime` is split into layer crates: `magnetar-core`,
   `magnetar-graph`, `magnetar-model`, `magnetar-kernel`,
   `magnetar-provider-api` and `magnetar-engine`.

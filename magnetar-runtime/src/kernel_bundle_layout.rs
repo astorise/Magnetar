@@ -57,6 +57,7 @@ impl KernelBundleLayout {
     /// is ignored. Of two entries that name one bundle, the first is kept.
     fn open(locator: &str) -> Result<Self, SourceError> {
         let root = Path::new(locator);
+        refuse_linked_blob_dirs(root)?;
         let marker = read_json(&root.join(LAYOUT_FILE), MAX_MANIFEST_BYTES)?;
         if marker["imageLayoutVersion"] != LAYOUT_VERSION {
             return Err(unavailable("the OCI image layout has another version"));
@@ -224,6 +225,21 @@ fn digest(value: &Value) -> Option<KernelBlobDigest> {
 
 fn blob_path(root: &Path, digest: &KernelBlobDigest) -> PathBuf {
     root.join(digest.bundle_relative_path())
+}
+
+/// Refuses a layout whose `blobs/` or `blobs/sha256/` is a link. A blob is
+/// read through these directories, and a link in one of them would lead the
+/// read outside the layout, so each parent of the blob path is checked as
+/// well as the blob itself.
+fn refuse_linked_blob_dirs(root: &Path) -> Result<(), SourceError> {
+    for directory in ["blobs", "blobs/sha256"] {
+        let linked = fs::symlink_metadata(root.join(directory))
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if linked {
+            return Err(unavailable("the OCI layout links a blob directory"));
+        }
+    }
+    Ok(())
 }
 
 fn read_json(path: &Path, limit: u64) -> Result<Value, SourceError> {

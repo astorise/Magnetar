@@ -240,7 +240,8 @@ layout, such as the `oci-layout` artifact of `component-artifact-distribution`
 
 A bundle published before this has no annotation, so the Runtime does not find
 it in a layout. Its digest stays resolvable as published. Republishing it gives
-the OCI image a new digest. The digest of its kernel manifest, which is the
+the OCI image a new digest: the digest of the OCI image manifest, which is
+what a registry names. The digest of its kernel manifest, which is the
 bundle's identity and what a Component names, does not change.
 
 ## Credential seam
@@ -298,7 +299,9 @@ before pinning the new hash.
   corrected version under a new version number.
 - **OCI (GHCR)**: a bad published digest is never deleted or
   overwritten. Publish the correction as a new artifact under its own
-  new digest, then repoint the mutable convenience tag to it. The old
+  new digest (the OCI image digest; the kernel manifest digest changes only
+  if the bundle's content changes), then repoint the mutable convenience tag
+  to it. The old
   digest remains resolvable but should be documented as withdrawn.
 
 ## First real publication

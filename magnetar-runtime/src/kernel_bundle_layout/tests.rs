@@ -373,3 +373,24 @@ fn a_link_is_not_followed() {
         not_found(&runtime, digest);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_layout_whose_blob_directories_are_links_is_refused() {
+    let scratch = Scratch::new("oci-linked-dirs");
+    let delivery = delivery("oci-linked-dirs");
+    let digest = digest_of(&delivery);
+    for directory in ["blobs", "blobs/sha256"] {
+        let name = directory.replace('/', "-");
+        let root = scratch.dir(&name);
+        Layout::at(&root).publish(&delivery);
+        let runtime = runtime(configured(&delivery, &[&root])).0;
+        assert!(runtime.resolve_kernel_bundle(digest).is_ok());
+        let path = Path::new(&root).join(directory);
+        let outside = scratch.0.join(format!("{name}-outside"));
+        fs::rename(&path, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(KernelBundleLayout::open(&root).is_err());
+        not_found(&runtime, digest);
+    }
+}
