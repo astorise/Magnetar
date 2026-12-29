@@ -114,6 +114,18 @@ jobs:
           for device in cuda cpu; do
             python3 -I tools/measure_server.py "$RUNNER_TEMP/magnetar-server/target/release/magnetar-server" "$RUNNER_TEMP/server-models" "$device"
           done
+      - name: Tune a real kernel between requests on the GPU
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        env:
+          TUNING_REF: claude/tune-kernels-while-idle
+        run: |
+          set -eux
+          cd "$RUNNER_TEMP/magnetar-server"
+          git fetch --depth 1 origin "$TUNING_REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format=%H
+          MAGNETAR_TEST_CHECKPOINT="$RUNNER_TEMP/server-models/qwen2.5-0.5b-instruct" CARGO_INCREMENTAL=0 cargo test --release --locked --features cuda --lib -- --ignored --exact resident_model::tuning_tests::a_kernel_is_tuned_on_a_gpu --nocapture
       - name: Remove what this job put in the runner's volume
         if: always()
         run: rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/server-models"
