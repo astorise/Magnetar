@@ -10,6 +10,7 @@
 use super::*;
 use crate::test_support::INTERMEDIATE_SIZE;
 use magnetar_provider_cpu::native::{NativeCpuExecutor, NativeCpuProvider};
+use magnetar_runtime::KernelId;
 use magnetar_runtime::kernel_registry::RevocationInFlightPolicy;
 use magnetar_runtime::{
     DeliveredKernel, FirstNativeStepSession, KernelSwapReport, KernelSwapState,
@@ -40,8 +41,13 @@ pub(super) struct Bench<'a> {
     /// Whether the Provider captures steps: a capture then holds the kernels it
     /// launched.
     captures: bool,
-    /// How many captures it holds, where it says.
+    /// How many captures it holds, where it says. On the optimized CPU Provider
+    /// this counts the captures that the test wrapper `RunsPreparedKernels`
+    /// launched (its own bookkeeping, `launched.captures`), not the capture table
+    /// of `NativeCpuExecutor`, which the test cannot read.
     held_captures: &'a dyn Fn() -> Option<usize>,
+    /// How many prepared kernels (modules) the Provider holds, where it says.
+    prepared_modules: &'a dyn Fn() -> Option<usize>,
 }
 
 /// One bundle ready to be delivered.
@@ -149,6 +155,20 @@ fn served_by(
         "the pinned kernel is the one dispatched"
     );
     pinned[&kernel.kernel.name]
+}
+
+/// Checks that the pinned dispatches made were all of `kernel`, and some.
+fn assert_dispatches_only(
+    counts: &BTreeMap<KernelId, usize>,
+    kernel: &DeliveredKernel,
+    what: &str,
+) {
+    assert_eq!(
+        counts.keys().collect::<Vec<_>>(),
+        [&kernel.kernel],
+        "{what}: the pinned kernels dispatched"
+    );
+    assert!(counts[&kernel.kernel] > 0, "{what}: nothing dispatched");
 }
 
 fn state(report: &KernelSwapReport, kernel: &DeliveredKernel) -> KernelSwapState {
@@ -296,8 +316,28 @@ fn swap_under_load(bench: &Bench<'_>) {
     let draining = |holders| KernelSwapState::Draining { holders };
     let draining_holders = holders(&model.kernel_swap_report(), &first);
     assert_eq!(draining_holders, 8);
+    // The dispatches of the requests begun before the promotion, so far.
+    let at_promotion: Vec<usize> = running
+        .iter()
+        .map(|one| {
+            one.session
+                .pinned_kernel_dispatches()
+                .get(&first.kernel)
+                .copied()
+                .unwrap_or(0)
+        })
+        .collect();
     advance(&mut model, &mut running, bench.tokens);
     let on_next = served_by(&mut model, bench, &second, &whole);
+    // A request begun after the promotion dispatches the new kernel only.
+    let mut fresh = vec![start(&mut model, &bench.prompts[0], bench.tokens)];
+    advance(&mut model, &mut fresh, bench.tokens);
+    assert_dispatches_only(
+        fresh[0].session.pinned_kernel_dispatches(),
+        &second,
+        "a request begun after the swap",
+    );
+    finish(&mut model, fresh.remove(0));
     assert_eq!(
         sessions(&mut model, bench),
         reference,
@@ -305,6 +345,22 @@ fn swap_under_load(bench: &Bench<'_>) {
     );
     let open = running.len();
     for (index, one) in running.into_iter().enumerate() {
+        // Begun before the promotion: the steps after the swap still dispatch
+        // the old kernel, and never the new one.
+        let counts = one.session.pinned_kernel_dispatches();
+        assert_dispatches_only(
+            counts,
+            &first,
+            &format!("session {index}, begun before the swap"),
+        );
+        // A replayed capture dispatches none, so the steps after the swap are
+        // counted only where the Provider runs them (not on captures).
+        if !bench.captures {
+            assert!(
+                counts[&first.kernel] > at_promotion[index],
+                "session {index}: no dispatch of the old kernel after the swap"
+            );
+        }
         let report = model.kernel_swap_report();
         assert_eq!(state(&report, &first), draining(2 * (open - index)));
         assert_eq!(report.releases, 0);
@@ -396,6 +452,7 @@ fn swap_under_load(bench: &Bench<'_>) {
     let second = bench.deliver(&mut model, &next);
     let mut free_early = None;
     let mut captures_early = None;
+    let mut modules_early = None;
     let (swaps0, rollbacks0, releases0) = counters(&model);
     let started = Instant::now();
     for cycle in 1..=CYCLES {
@@ -407,9 +464,15 @@ fn swap_under_load(bench: &Bench<'_>) {
         if cycle == 10 {
             free_early = (bench.free_memory)();
             captures_early = (bench.held_captures)();
+            modules_early = (bench.prepared_modules)();
         }
     }
     assert_eq!((bench.held_captures)(), captures_early, "captures leak");
+    assert_eq!(
+        (bench.prepared_modules)(),
+        modules_early,
+        "modules leak: the Provider's prepared kernels after {CYCLES} cycles"
+    );
     let cycles_s = started.elapsed().as_secs_f64();
     let free_late = (bench.free_memory)();
     // Every swap but the first went back to the kernel kept.
@@ -480,6 +543,7 @@ fn swap_under_load(bench: &Bench<'_>) {
     // dropped, gives back the kernel it still pins.
     let candidate = candidate.expect("a candidate");
     let models = [true, false, true];
+    let modules_before = (bench.prepared_modules)();
     let mut dispatched = Vec::new();
     for unload in models {
         let mut model = bench.model(&candidate, None);
@@ -493,6 +557,11 @@ fn swap_under_load(bench: &Bench<'_>) {
         }
         let left = (bench.held_captures)();
         assert!(left.is_none_or(|left| left == 0), "{left:?} captures left");
+        let modules = (bench.prepared_modules)();
+        assert_eq!(
+            modules, modules_before,
+            "prepared kernels left once a model goes (unloaded: {unload})"
+        );
     }
     println!(
         "[swap] the pinned kernel is delivered again to the {} models loaded next, dispatched \
@@ -649,6 +718,7 @@ pub(super) fn on_a_device(scenario: impl FnOnce(&Bench<'_>)) {
         free_memory: &free_memory,
         captures: true,
         held_captures: &|| None,
+        prepared_modules: &|| None,
     });
 }
 
@@ -681,6 +751,7 @@ pub(super) fn without_a_device(cpu: impl Provider + 'static, scenario: impl FnOn
             .expect("the CPU Provider executes")
             .supports_step_capture(),
         held_captures: &|| Some(provider.step_captures()),
+        prepared_modules: &|| Some(provider.prepared_modules()),
     });
 }
 

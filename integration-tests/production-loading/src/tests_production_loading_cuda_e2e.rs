@@ -388,8 +388,10 @@ fn production_generation_request_streaming_matches_non_streaming_on_real_cuda_ha
     let reconstructed_text: String = events
         .iter()
         .filter_map(|event| match event {
-            magnetar_runtime::GenerationStreamEvent::Token { text_delta, .. } => text_delta.clone(),
-            magnetar_runtime::GenerationStreamEvent::Finished { .. } => None,
+            magnetar_runtime::GenerationStreamEvent::Token { text_delta, .. }
+            | magnetar_runtime::GenerationStreamEvent::Finished { text_delta, .. } => {
+                text_delta.clone()
+            }
         })
         .collect();
     assert_eq!(

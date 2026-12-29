@@ -942,11 +942,9 @@ fn production_generation_request_streaming_text_deltas_reconstruct_the_non_strea
         None,
         Arc::new(magnetar_runtime::ReferenceCpuProvider::new()),
         &mut |event| {
-            if let magnetar_runtime::GenerationStreamEvent::Token { text_delta, .. } = event
-                && let Some(text_delta) = text_delta
-            {
-                reconstructed_text.push_str(&text_delta);
-            }
+            let (magnetar_runtime::GenerationStreamEvent::Token { text_delta, .. }
+            | magnetar_runtime::GenerationStreamEvent::Finished { text_delta, .. }) = event;
+            reconstructed_text.push_str(&text_delta.unwrap_or_default());
             std::ops::ControlFlow::Continue(())
         },
     )
@@ -995,6 +993,7 @@ fn production_generation_request_streaming_finished_event_matches_non_streaming_
             if let magnetar_runtime::GenerationStreamEvent::Finished {
                 finish_reason,
                 usage,
+                ..
             } = event
             {
                 finished = Some((finish_reason, usage));

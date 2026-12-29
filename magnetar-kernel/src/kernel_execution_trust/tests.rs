@@ -376,3 +376,126 @@ fn trust_store_document_with_a_repeated_key_is_malformed() {
         Err(KernelTrustStoreError::Malformed { .. })
     ));
 }
+
+fn store_trusting_for(key: &SigningKey, purposes: &[SigningPurpose]) -> KernelTrustStore {
+    KernelTrustStore::default().trust_publisher_key_for(
+        key.verifying_key().to_bytes(),
+        PublisherIdentity::new("kernel-publisher"),
+        purposes,
+    )
+}
+
+#[test]
+fn a_bundle_publishing_only_key_is_refused_for_a_campaign_result() {
+    let key = signing_key(3);
+    let digest = manifest_digest("campaign-document-a");
+    let store = store_trusting_for(&key, &[SigningPurpose::BundlePublishing]);
+    let decision = store.evaluate_for(
+        SigningPurpose::CampaignResult,
+        &digest,
+        Some(&signed(&key, &digest)),
+    );
+    assert_eq!(decision.outcome, KernelTrustOutcome::Untrusted);
+    assert!(
+        decision.reason.contains("campaign results"),
+        "{}",
+        decision.reason
+    );
+}
+
+#[test]
+fn a_campaign_result_key_is_authorized_for_a_campaign_result() {
+    let key = signing_key(3);
+    let digest = manifest_digest("campaign-document-b");
+    let store = store_trusting_for(&key, &[SigningPurpose::CampaignResult]);
+    let decision = store.evaluate_for(
+        SigningPurpose::CampaignResult,
+        &digest,
+        Some(&signed(&key, &digest)),
+    );
+    assert_eq!(decision.outcome, KernelTrustOutcome::Trusted);
+}
+
+#[test]
+fn a_campaign_result_only_key_cannot_publish_a_bundle() {
+    let key = signing_key(3);
+    let digest = manifest_digest("bundle-c");
+    let store = store_trusting_for(&key, &[SigningPurpose::CampaignResult]);
+    let decision = store.evaluate(&digest, Some(&signed(&key, &digest)));
+    assert_eq!(decision.outcome, KernelTrustOutcome::Untrusted);
+    assert!(
+        decision.reason.contains("bundle publishing"),
+        "{}",
+        decision.reason
+    );
+}
+
+#[test]
+fn a_key_without_a_purpose_list_carries_both_purposes() {
+    let key = signing_key(3);
+    let digest = manifest_digest("both-d");
+    let record = signed(&key, &digest);
+    let store = store_trusting(&key);
+    assert_eq!(
+        store.evaluate(&digest, Some(&record)).outcome,
+        KernelTrustOutcome::Trusted
+    );
+    assert_eq!(
+        store
+            .evaluate_for(SigningPurpose::CampaignResult, &digest, Some(&record))
+            .outcome,
+        KernelTrustOutcome::Trusted
+    );
+}
+
+#[test]
+fn a_trust_store_document_narrows_a_key_to_its_purposes() {
+    let key = signing_key(3);
+    let digest = manifest_digest("document-e");
+    let record = signed(&key, &digest);
+    let key_id = key_id_for(&key.verifying_key().to_bytes());
+    let key_hex: String = key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let document = format!(
+        "schema: magnetar-component-trust\nschema_version: 1\ntrusted_publisher_keys:\n  {key_id}:\n    public_key: {key_hex}\n    publisher:\n      name: x\n    purposes:\n      - campaign_result\n"
+    );
+    let store = KernelTrustStore::from_trust_store_document(&document).expect("parsed");
+    assert_eq!(
+        store
+            .evaluate_for(SigningPurpose::CampaignResult, &digest, Some(&record))
+            .outcome,
+        KernelTrustOutcome::Trusted
+    );
+    assert_eq!(
+        store.evaluate(&digest, Some(&record)).outcome,
+        KernelTrustOutcome::Untrusted
+    );
+}
+
+#[test]
+fn a_trust_store_document_rejects_an_unknown_or_empty_purpose() {
+    let key = signing_key(3);
+    let key_id = key_id_for(&key.verifying_key().to_bytes());
+    let key_hex: String = key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    for purposes in ["[sign_anything]", "[]"] {
+        let document = format!(
+            "schema: magnetar-component-trust\nschema_version: 1\ntrusted_publisher_keys:\n  {key_id}:\n    public_key: {key_hex}\n    publisher:\n      name: x\n    purposes: {purposes}\n"
+        );
+        assert!(
+            matches!(
+                KernelTrustStore::from_trust_store_document(&document),
+                Err(KernelTrustStoreError::Malformed { .. })
+            ),
+            "{purposes}"
+        );
+    }
+}
