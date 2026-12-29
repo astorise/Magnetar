@@ -1,6 +1,6 @@
 ## Why
 
-Lot 2 of the [accelerator packages RFC](../../../docs/rfcs/accelerator-packages-2026-11-23.md) delivers two things.
+Lot 2 of the [accelerator packages RFC](../../../../docs/rfcs/accelerator-packages-2026-11-23.md) delivers two things.
 
 **1. Bundles served by WebAssembly Components.** A Component can carry kernel bundles embedded in it (offline installs), or list bundles whose bytes the Runtime resolves from an authorized OCI source. Today no WIT contract lets a Component serve bytes: the Runtime's packages are `model-component-graph@1.12.0`, `compute@2.0.0`, `decision@1.0.0` and `observability@1.0.0`.
 
@@ -56,7 +56,7 @@ Lot 2 of the [accelerator packages RFC](../../../docs/rfcs/accelerator-packages-
 
 ## Dependencies
 
-- Lot 0 ([`define-kernel-artifact-sources`](../archive/2026-12-25-define-kernel-artifact-sources/proposal.md)) and lot 1 ([`prepare-prebuilt-cuda-kernels`](../prepare-prebuilt-cuda-kernels/proposal.md)).
+- Lot 0 ([`define-kernel-artifact-sources`](../2026-12-25-define-kernel-artifact-sources/proposal.md)) and lot 1 ([`prepare-prebuilt-cuda-kernels`](../../prepare-prebuilt-cuda-kernels/proposal.md)).
 
 ## Compatibility and authority
 

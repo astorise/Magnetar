@@ -343,9 +343,9 @@ Comparer **prefill et decode séparément** ; inclure plusieurs tailles de conte
 - [x] Un bundle corrompu, mal ciblé, non qualifié ou non autorisé est rejeté/quarantainé et n'atteint jamais le dispatch.
 - [x] Un Provider CUDA prépare un CUBIN externe et annonce le kernel selon les règles du registre existant.
 - [x] Le kernel qualifié est exécuté sur GPU réel avec résultats comparés au CPU de référence.
-- [ ] Une génération N+1 devient active sans redémarrer Magnetar ; les invocations déjà associées à N se terminent correctement. (Ouvert sur GPU, voir le suivi lot 2.)
-- [ ] Les captures CUDA Graphs, caches et plans obsolètes sont gérés sans libération anticipée. (Ouvert sur GPU, voir le suivi lot 2.)
-- [ ] Rollback et révocation sont démontrés ; aucune compilation n'intervient dans la boucle de décodage. (Ouvert sur GPU, voir le suivi lot 2.)
+- [x] Une génération N+1 devient active sans redémarrer Magnetar ; les invocations déjà associées à N se terminent correctement.
+- [x] Les captures CUDA Graphs, caches et plans obsolètes sont gérés sans libération anticipée.
+- [ ] Rollback et révocation sont démontrés ; aucune compilation n'intervient dans la boucle de décodage. (Première moitié vérifiée ; aucun test ne montre la seconde, voir le suivi lot 2.)
 - [x] TTFT, TPOT, tokens/s, p50/p95 et mémoire sont mesurés avant/après sur un modèle et un matériel explicitement documentés.
 
 ## 14. Questions ouvertes à arbitrer avec l'équipe
@@ -379,7 +379,11 @@ Mesuré sur une RTX 3060 (`sm_86`), run 51735359432, avec le Provider CUDA au co
 - **Critère 1 :** un Component `kernel-package` est lié sans aucun import et sert les octets qu'il embarque (`a_package_that_imports_anything_does_not_link`, `a_bundle_a_component_serves_is_prepared_and_registered`). Sur la RTX 3060, un modèle a tourné avec un `silu-mul` lu dans un tel Component (run 51790115513).
 - **Critère 2 :** le même bundle, lu dans un Component ou dans un répertoire configuré, a une seule identité (`the_same_bundle_embedded_and_from_a_directory_has_one_identity`). Depuis le 28 décembre 2026, un répertoire OCI (*image layout*) configuré est aussi lu, avec la même identité (`the_same_bundle_embedded_and_from_an_oci_layout_has_one_identity`). Le Runtime ne contacte aucun registre.
 - **Critère 3 :** chaque refus a lieu avant tout appel au Provider, et rien n'est enregistré (`kernel_component_source/tests.rs`, `kernel_delivery/tests.rs`). La cible testée est un bundle `sm_90` sur `sm_86`.
-- **Critères 6, 7 et 8 :** ouverts sur GPU. Le swap N+1 et le rollback sont vérifiés avec un Provider simulé et sur le CPU de référence (`kernel_release_tests.rs`, `kernel_promotion_tests.rs`). Une exécution GPU du swap est citée (tâche 4.3 de `serve-kernel-bundles-and-swap-generations`, run 52023600057, RTX 3060, Qwen2.5-0.5B), mais ce job a été marqué en échec, et sa note ne couvre ni les captures CUDA Graphs, ni le rollback, ni la révocation. Les trois cases restent décochées jusqu'à une exécution GPU qui les couvre.
+- **Critères 6 et 7, et première moitié du critère 8 :** vérifiés le 28 décembre 2026 sur la RTX 3060, avec Qwen2.5-0.5B et le Provider CUDA au commit `cd17c3f1` (run 52384234284, test `a_real_kernel_is_swapped_while_requests_run`, tâche 4.3 de `serve-kernel-bundles-and-swap-generations`).
+  - **Critère 6 :** N+1 est préparé puis mis en service pendant que quatre requêtes décodent sur N. Leurs tokens ne changent pas, N est libéré à la fin de la dernière, et les requêtes suivantes utilisent N+1.
+  - **Critère 7 :** un noyau révoqué qu'une capture CUDA Graphs lance encore n'est libéré qu'une fois cette capture abandonnée : le test échoue si le Provider accepte de le libérer avant (`held by a capture`, `swap.rs`). Après 100 cycles, la mémoire libre est la même qu'après 10, et aucun ancien jeu de noyaux épinglés ne reste.
+  - **Critère 8 :** le retour à N redonne les mêmes tokens, et la révocation est vérifiée sous chacune des quatre politiques. Rien n'est compilé dans la boucle de décodage : le Provider CUDA compile ses propres noyaux une seule fois, à sa création, et n'accepte pour un noyau livré qu'un CUBIN déjà compilé. Ce dernier point est lu dans le code, aucun test ne le montre : la case reste ouverte.
+  - **Limite :** l'échange et le retour sont ici demandés par l'hôte. La promotion et le retour automatiques, décidés sur des mesures, n'ont été vérifiés qu'avec un Provider simulé.
 
 ## 15. Décision recommandée
 

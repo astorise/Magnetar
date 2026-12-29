@@ -61,7 +61,7 @@ the Provider to release them. A kernel that a capture or a live launch still
 holds is reported as in use: it is not released while that holds, and the
 release is retried once nothing holds it. A revoked kernel that nothing holds is
 released at once. See
-[D5 of the kernel bundle design](openspec/changes/serve-kernel-bundles-and-swap-generations/design.md)
+[D5 of the kernel bundle design](openspec/changes/archive/2026-12-29-serve-kernel-bundles-and-swap-generations/design.md)
 and
 [Kernel Artifact Sources](docs/architecture/kernel-artifact-sources.md).
 
