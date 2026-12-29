@@ -728,11 +728,12 @@ observation names the policy.
 | `ProviderSpecific` | as `FailClosed`: no Provider has a policy of its own |
 
 A refused session is closed at once, so its KV and its kernels are given up
-without waiting for the host. The tokens it committed stay valid. Committing a
-step that already ran is not a new step. In a served batch, `CancelIfSafe`
-gives `StepOutcome::Cancel`. `generate` and `generate_streaming` hold the model
-to their end, so no revocation reaches them. Rows of a registered prefix or of
-an exported state that the revoked kernel computed stay.
+without waiting for the host. The tokens it committed stay valid. A step that
+ran before the revocation is refused at its commit, and its token is not kept. In
+a served batch, `CancelIfSafe` gives `StepOutcome::Cancel`. `generate` and
+`generate_streaming` hold the model to their end, so no revocation reaches them.
+Rows of a registered prefix or of an exported state that the revoked kernel
+computed stay.
 
 ## Non-goals
 
