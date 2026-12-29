@@ -40,8 +40,13 @@ pub(super) struct Bench<'a> {
     /// Whether the Provider captures steps: a capture then holds the kernels it
     /// launched.
     captures: bool,
-    /// How many captures it holds, where it says.
+    /// How many captures it holds, where it says. On the optimized CPU Provider
+    /// this counts the captures that the test wrapper `RunsPreparedKernels`
+    /// launched (its own bookkeeping, `launched.captures`), not the capture table
+    /// of `NativeCpuExecutor`, which the test cannot read.
     held_captures: &'a dyn Fn() -> Option<usize>,
+    /// How many prepared kernels (modules) the Provider holds, where it says.
+    prepared_modules: &'a dyn Fn() -> Option<usize>,
 }
 
 /// One bundle ready to be delivered.
@@ -396,6 +401,7 @@ fn swap_under_load(bench: &Bench<'_>) {
     let second = bench.deliver(&mut model, &next);
     let mut free_early = None;
     let mut captures_early = None;
+    let mut modules_early = None;
     let (swaps0, rollbacks0, releases0) = counters(&model);
     let started = Instant::now();
     for cycle in 1..=CYCLES {
@@ -407,9 +413,15 @@ fn swap_under_load(bench: &Bench<'_>) {
         if cycle == 10 {
             free_early = (bench.free_memory)();
             captures_early = (bench.held_captures)();
+            modules_early = (bench.prepared_modules)();
         }
     }
     assert_eq!((bench.held_captures)(), captures_early, "captures leak");
+    assert_eq!(
+        (bench.prepared_modules)(),
+        modules_early,
+        "modules leak: the Provider's prepared kernels after {CYCLES} cycles"
+    );
     let cycles_s = started.elapsed().as_secs_f64();
     let free_late = (bench.free_memory)();
     // Every swap but the first went back to the kernel kept.
@@ -480,6 +492,7 @@ fn swap_under_load(bench: &Bench<'_>) {
     // dropped, gives back the kernel it still pins.
     let candidate = candidate.expect("a candidate");
     let models = [true, false, true];
+    let modules_before = (bench.prepared_modules)();
     let mut dispatched = Vec::new();
     for unload in models {
         let mut model = bench.model(&candidate, None);
@@ -493,6 +506,11 @@ fn swap_under_load(bench: &Bench<'_>) {
         }
         let left = (bench.held_captures)();
         assert!(left.is_none_or(|left| left == 0), "{left:?} captures left");
+        let modules = (bench.prepared_modules)();
+        assert_eq!(
+            modules, modules_before,
+            "prepared kernels left once a model goes (unloaded: {unload})"
+        );
     }
     println!(
         "[swap] the pinned kernel is delivered again to the {} models loaded next, dispatched \
@@ -649,6 +667,7 @@ pub(super) fn on_a_device(scenario: impl FnOnce(&Bench<'_>)) {
         free_memory: &free_memory,
         captures: true,
         held_captures: &|| None,
+        prepared_modules: &|| None,
     });
 }
 
@@ -681,6 +700,7 @@ pub(super) fn without_a_device(cpu: impl Provider + 'static, scenario: impl FnOn
             .expect("the CPU Provider executes")
             .supports_step_capture(),
         held_captures: &|| Some(provider.step_captures()),
+        prepared_modules: &|| Some(provider.prepared_modules()),
     });
 }
 
