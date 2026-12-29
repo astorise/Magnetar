@@ -8,7 +8,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Reuse authorized production loading and Runtime sessions for CLI streaming and a minimal concurrent service. Keep authentication, filesystem roots, request size limits and endpoint authorization at the adapter boundary; default to local-only binding until explicitly configured.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
@@ -25,14 +25,14 @@ Status: **Proposed implementation; production status requires the qualification 
 Owning layer: CLI and a transport adapter outside Runtime Core. Implementation may span Magnetar and the appropriate pinned Component, Provider, Format or Loader repositories; submodule revisions are updated only after their own validation. No runtime code, dependencies, WIT or canonical specifications are changed by this proposal.
 
 Existing contracts to reuse:
-- [`cli-boundary`](../../specs/cli-boundary/spec.md)
-- [`inference-api`](../../specs/inference-api/spec.md)
-- [`production-generation-api`](../../specs/production-generation-api/spec.md)
-- [`server-api-roadmap`](../../specs/server-api-roadmap/spec.md)
+- [`cli-boundary`](../../../specs/cli-boundary/spec.md)
+- [`inference-api`](../../../specs/inference-api/spec.md)
+- [`production-generation-api`](../../../specs/production-generation-api/spec.md)
+- [`server-api-roadmap`](../../../specs/server-api-roadmap/spec.md)
 
 ## Dependencies
 
-- `A01`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
+- `A01`: [`qualify-real-checkpoint-performance`](../../qualify-real-checkpoint-performance/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
