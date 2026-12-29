@@ -22,8 +22,8 @@ use magnetar_runtime::tuning_promotion::{
 };
 use magnetar_runtime::{
     DeliveredKernel, KernelCampaignResult, KernelPromotionError, KernelTrial, KernelTrialConfig,
-    KernelTrialWorkload, KernelTuner, KernelTunerConfig, PrimaryLatency,
-    campaign_signature_document, parse_campaign_signature,
+    KernelTrialWorkload, KernelTuner, KernelTunerConfig, PrimaryLatency, kernel_signature_document,
+    parse_kernel_signature,
 };
 
 const PAIRS: u32 = 10;
@@ -140,10 +140,10 @@ fn submit_signed(
     let key = SigningKey::from_bytes(&[11; 32]);
     let (signed, signature) = campaign_result::sign(&document, &key).expect("signs");
     assert_eq!(signed, result, "what the parser reads is what was measured");
-    let signature = campaign_signature_document(&signature);
+    let signature = kernel_signature_document(&signature);
     println!("[trial] {label}, campaign result: {document}\n{signature}");
 
-    let signature = parse_campaign_signature(&signature).expect("a signature");
+    let signature = parse_kernel_signature(&signature).expect("a signature");
     let trust = KernelTrustStore::default().trust_publisher_key(
         key.verifying_key().to_bytes(),
         PublisherIdentity::new("test-bench"),

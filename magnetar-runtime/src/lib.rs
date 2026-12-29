@@ -75,13 +75,14 @@ pub use magnetar_kernel::kernel_execution_plan;
 pub use magnetar_kernel::kernel_execution_trust;
 pub mod kernel_delivery;
 pub use kernel_delivery::{
-    DeliveredKernel, KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
-    KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest, KernelDeliveryStep,
-    KernelPinCause, KernelPinChange, KernelPinRefusal, KernelPinRefusalReason,
-    KernelPreparationTicket, KernelPromotionError, KernelPromotionHold, KernelPromotionReport,
-    KernelPromotionResume, KernelRevocation, KernelSwapError, KernelSwapReport, KernelSwapState,
-    KernelSwapStatus, PreparedKernelDelivery, campaign_signature_document,
-    parse_campaign_signature,
+    DeliveredKernel, KERNEL_CAMPAIGN_RESULT_SCHEMA, KERNEL_QUALIFICATION_EVIDENCE_SCHEMA,
+    KernelCampaignRefusal, KernelCampaignResult, KernelDeliveryCause, KernelDeliveryError,
+    KernelDeliveryRequest, KernelDeliveryStep, KernelDocumentError, KernelPinCause,
+    KernelPinChange, KernelPinRefusal, KernelPinRefusalReason, KernelPreparationTicket,
+    KernelPromotionError, KernelPromotionHold, KernelPromotionReport, KernelPromotionResume,
+    KernelRevocation, KernelSwapError, KernelSwapReport, KernelSwapState, KernelSwapStatus,
+    PreparedKernelDelivery, kernel_signature_document, parse_kernel_signature,
+    parse_qualification_evidence, qualification_evidence_document,
 };
 pub mod kernel_execution_config;
 pub use magnetar_kernel::kernel_measured_selection;

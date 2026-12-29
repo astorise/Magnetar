@@ -277,6 +277,18 @@ It denies by default. An empty `RuntimeConfig` prepares nothing:
 No file format or environment variable fills these. A Component gains nothing
 by serving a bundle.
 
+A host that delivers a kernel its operator put on disk reads each part from a
+file:
+
+| File | Read by |
+| --- | --- |
+| the bundle, `<manifest digest>.tar` | `resolve_kernel_bundle`, on the Runtime or on a loaded model |
+| the trust store | `KernelTrustStore::from_trust_store_document` |
+| the publisher's signature | `parse_kernel_signature`, the document `campaign-result sign` writes for a result |
+| the evidence of the test bench | `parse_qualification_evidence` |
+
+The operator to deliver is the one the evidence names.
+
 **Archive.** The staged bytes are a tar or tar.gz archive. It is read in memory,
 with a cap on what decompresses, and is never written to disk. On `wasm32` no
 archive is read, so nothing is prepared.
@@ -287,6 +299,34 @@ oracle must not be the Provider under test. Evidence limited to a shape envelope
 does not count. A rejected, revoked or expired record about the same blob,
 operator and architecture outweighs any pass. Evidence is not signed: the
 embedding deployment is trusted to pass what its test bench produced.
+
+A bench gives it to another host as a JSON document
+(`qualification_evidence_document`):
+
+```json
+{
+  "schema": "magnetar.kernel-qualification-evidence.v1",
+  "manifest": "sha256:<manifest digest>",
+  "blobs": ["sha256:<blob digest>"],
+  "operator": { "namespace": "magnetar", "name": "rmsnorm", "version": 1, "family": "normalization" },
+  "artifact": "sha256:<digest of the qualified blob>",
+  "architecture": "sm_86",
+  "provider_version": "0.1.0",
+  "dtype": "f32",
+  "layout": "contiguous",
+  "suite": "kernel-bundle-bench@1",
+  "profile": { "name": "baseline-correctness", "version": 1 },
+  "oracle": { "provider": "magnetar:provider/reference-cpu", "version": "0.1.0" },
+  "status": "qualified"
+}
+```
+
+`status` is `qualified`, `rejected`, `revoked` or `expired`. The last two have a
+`reason`. An unknown field refuses the document. What it cannot say, such as a
+shape envelope, is refused when it is written, not left out: read back without
+it, the evidence would claim more than the bench found. This file is the
+operator's word, like the trust store. Whoever can write it can qualify a
+kernel, but cannot make an untrusted publisher's kernel run.
 
 **Target.** A target constraint the Runtime cannot verify refuses the artifact:
 device type or features, vendor, execution environment, driver compatibility,
@@ -594,7 +634,7 @@ So a kernel measured on one machine can be promoted on others:
    measured: the Runtime reads public keys only.
 3. The operator of the other machine checks the pair with
    `campaign-result verify`, against its own trust store.
-4. Its host passes the document and `parse_campaign_signature` of the signature
+4. Its host passes the document and `parse_kernel_signature` of the signature
    file to `submit_campaign_result`.
 
 ```bash
