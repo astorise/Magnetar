@@ -118,6 +118,7 @@ impl ProductionLoadedModel {
                 return Err(error);
             }
         };
+        count_pinned_dispatches(session, &events);
         for layer in layer_kv.values_mut() {
             if layer.rows.is_some() {
                 layer.rows = Some(start + rows);

@@ -317,6 +317,7 @@ impl ProductionLoadedModel {
             None,
             true,
         )?;
+        count_pinned_dispatches(session, &events);
         validate_extended_kv_rows(&committed.layer_kv, &layer_kv, start, length)?;
         let vocab = self.fixture.config.architecture.vocabulary_size as usize;
         let logits_tensor = bindings

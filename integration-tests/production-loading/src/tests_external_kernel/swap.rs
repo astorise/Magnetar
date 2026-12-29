@@ -10,6 +10,7 @@
 use super::*;
 use crate::test_support::INTERMEDIATE_SIZE;
 use magnetar_provider_cpu::native::{NativeCpuExecutor, NativeCpuProvider};
+use magnetar_runtime::KernelId;
 use magnetar_runtime::kernel_registry::RevocationInFlightPolicy;
 use magnetar_runtime::{
     DeliveredKernel, FirstNativeStepSession, KernelSwapReport, KernelSwapState,
@@ -154,6 +155,20 @@ fn served_by(
         "the pinned kernel is the one dispatched"
     );
     pinned[&kernel.kernel.name]
+}
+
+/// Checks that the pinned dispatches made were all of `kernel`, and some.
+fn assert_dispatches_only(
+    counts: &BTreeMap<KernelId, usize>,
+    kernel: &DeliveredKernel,
+    what: &str,
+) {
+    assert_eq!(
+        counts.keys().collect::<Vec<_>>(),
+        [&kernel.kernel],
+        "{what}: the pinned kernels dispatched"
+    );
+    assert!(counts[&kernel.kernel] > 0, "{what}: nothing dispatched");
 }
 
 fn state(report: &KernelSwapReport, kernel: &DeliveredKernel) -> KernelSwapState {
@@ -301,8 +316,28 @@ fn swap_under_load(bench: &Bench<'_>) {
     let draining = |holders| KernelSwapState::Draining { holders };
     let draining_holders = holders(&model.kernel_swap_report(), &first);
     assert_eq!(draining_holders, 8);
+    // The dispatches of the requests begun before the promotion, so far.
+    let at_promotion: Vec<usize> = running
+        .iter()
+        .map(|one| {
+            one.session
+                .pinned_kernel_dispatches()
+                .get(&first.kernel)
+                .copied()
+                .unwrap_or(0)
+        })
+        .collect();
     advance(&mut model, &mut running, bench.tokens);
     let on_next = served_by(&mut model, bench, &second, &whole);
+    // A request begun after the promotion dispatches the new kernel only.
+    let mut fresh = vec![start(&mut model, &bench.prompts[0], bench.tokens)];
+    advance(&mut model, &mut fresh, bench.tokens);
+    assert_dispatches_only(
+        fresh[0].session.pinned_kernel_dispatches(),
+        &second,
+        "a request begun after the swap",
+    );
+    finish(&mut model, fresh.remove(0));
     assert_eq!(
         sessions(&mut model, bench),
         reference,
@@ -310,6 +345,22 @@ fn swap_under_load(bench: &Bench<'_>) {
     );
     let open = running.len();
     for (index, one) in running.into_iter().enumerate() {
+        // Begun before the promotion: the steps after the swap still dispatch
+        // the old kernel, and never the new one.
+        let counts = one.session.pinned_kernel_dispatches();
+        assert_dispatches_only(
+            counts,
+            &first,
+            &format!("session {index}, begun before the swap"),
+        );
+        // A replayed capture dispatches none, so the steps after the swap are
+        // counted only where the Provider runs them (not on captures).
+        if !bench.captures {
+            assert!(
+                counts[&first.kernel] > at_promotion[index],
+                "session {index}: no dispatch of the old kernel after the swap"
+            );
+        }
         let report = model.kernel_swap_report();
         assert_eq!(state(&report, &first), draining(2 * (open - index)));
         assert_eq!(report.releases, 0);
