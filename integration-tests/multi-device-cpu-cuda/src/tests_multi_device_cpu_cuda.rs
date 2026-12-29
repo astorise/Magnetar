@@ -377,6 +377,10 @@ fn dispatch_add(
 fn cpu_and_cuda_providers_execute_one_chained_add_across_two_real_devices_in_one_runtime() {
     let cuda_probe = CudaProvider::new();
     if !cuda_probe.is_available() {
+        assert!(
+            std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1"),
+            "MAGNETAR_REQUIRE_CUDA=1 but no compatible CUDA device is available"
+        );
         eprintln!(
             "skipping: no compatible CUDA device found on this host \
              (this test needs a real second, heterogeneous Device to prove anything)"

@@ -1632,6 +1632,22 @@ fn a_kernel_on_another_device_is_not_selected() {
     );
 }
 
+/// Decision on issue #763 (recorded by the tech lead under the owner's
+/// delegation, not ratified by the owner): a request bound to a Provider that
+/// has no Kernel for the operator is refused with `ResourceAffinityConflict`.
+/// It is never served by a Kernel of another Provider, even a better-ranked
+/// one (fail closed, no fallback to another Provider's built-in kernels).
+#[test]
+fn a_request_bound_to_a_provider_without_a_kernel_is_refused_not_served_elsewhere() {
+    let registry = registry_of_two_providers("0");
+    assert_eq!(served(&registry, &bound_request("cpu")), "own");
+    assert_eq!(served(&registry, &bound_request("other")), "foreign");
+    assert_eq!(
+        refused(&registry, &bound_request("third")),
+        KernelCandidateRejection::ResourceAffinityConflict
+    );
+}
+
 #[test]
 fn an_external_kernel_is_not_selected_without_a_pin() {
     let (registry, external) = registry_with_external(0);

@@ -8,6 +8,7 @@
   - Note (2026-12-28): no WIT is needed. A Component does not see which kernel runs, and the pin, the evidence and the disables are Rust configuration of the host.
 
 - [x] 1.4 Concrete contract migration: reconcile `multi-device-placement` / "Kernel Registry Candidate Selection Is Provider-Ranked, Not Provider-Filtered By Affinity" with "Kernel Candidate Enumeration Is Distinct From Affinity Safe Selection" and test both old baseline and new qualified profile.
+  - Note (2026-12-29): not built, and removed from the requirement text: a memory-capacity filter (selection filters only the memory class, not what a Kernel needs against the free memory) and an authorized-movement clause (no movement edge or destination creation exists; a caller asks again with the new affinity). Test of the Provider decision: `a_request_bound_to_a_provider_without_a_kernel_is_refused_not_served_elsewhere` in `magnetar-kernel/src/kernel_measured_selection/tests.rs`. The decision (refuse, never fall back to another Provider) is the tech lead's, under the owner's delegation, not ratified by the owner.
 
 ## 2. C01 Measured benchmark to selection pipeline
 
