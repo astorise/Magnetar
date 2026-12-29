@@ -882,6 +882,7 @@ impl ProductionLoadedModel {
             output,
             decoded_text: None,
             model_instance: Some(self.instance.clone()),
+            session: Some(prepared.session.clone()),
             cache_usage: CacheUsageSummary::default(),
             redacted: false,
             error: None,

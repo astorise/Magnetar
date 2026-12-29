@@ -18,7 +18,7 @@ Status: **Proposed implementation; production status requires the qualification 
 
 ### Modified Capabilities
 
-None by default; profile-specific replacements, where required, are enumerated in the delta specs and compatibility section.
+- `inference-api`: the result of a generation names the session of its request.
 
 ## Impact
 

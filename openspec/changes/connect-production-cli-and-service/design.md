@@ -6,6 +6,40 @@ This draft is derived from roadmap proposal 1.0 (2026-10-29), whose reference co
 
 Deliver the explicitly enumerated A05 outcomes through CLI and a transport adapter outside Runtime Core, preserving existing trust, resolution, lifetime and portable Component contracts. Reuse the baseline contracts linked from proposal.md. Broader roadmap work is split into independent changes; adopting an inspiration project or copying its implementation is not a goal.
 
+## Initial supported profile
+
+Recorded on 2026-12-29, from the code of [`Magnetar-cli`](https://github.com/astorise/Magnetar-cli) and [`Magnetar-server`](https://github.com/astorise/Magnetar-server). It stays experimental (promotion gate of the delta spec): no latency or memory objective is promised.
+
+| | `magnetar-cli run` and `chat` | `magnetar-server` |
+| --- | --- | --- |
+| Model | A directory holding a Hugging Face checkpoint, of a family the bundled Qwen Component runs. `Qwen2.5-0.5B-Instruct` is the one tried | The same |
+| Device | Optimized CPU Provider | The same, or one CUDA GPU (feature `cuda`, off by default) |
+| Requests | One | N at a time. A model generates for one after the other, in order of arrival: batching them is E01, not A05 |
+| Stream | Each token's text on stdout | Server-sent events, one per token that has text |
+| Cancellation | At the next token once nobody reads the output. Ctrl-C ends the process | At the next token once the client leaves |
+| Authorized models | The path that the user typed | Direct subdirectories of `--model-dir`, by name |
+| Limits | `--max-tokens` | `--max-concurrent-requests` (off by default), `max_tokens`, and the 2 MB of a request's body |
+| Access | The user's own | `127.0.0.1` unless `--host` says otherwise, and an optional key |
+
+Not in it: embeddings, GGUF files, several GPUs, prefix reuse, speculation and adapters.
+
+### Reconciliation with the existing contracts
+
+- **`cli-boundary`:** the CLI resolves the path, reads the files and renders the stream. The Runtime receives an authorized bundle and a prompt.
+- **`inference-api` and `production-generation-api`:** both programs load with `ProductionLoadedModel` and generate with `generate_streaming`. Neither has an inference path of its own. One thing was missing: the Runtime opens a session for each request but did not say which, so a host could attribute a stream to a name of its own only. `GenerationResult::session` names it now, for a cancelled generation too.
+- **`server-api-roadmap`:** the server is the optional OpenAI-compatible facade. It has no session endpoints and no cancellation endpoint: a client cancels by leaving. It has no readiness endpoint either: `/health` tells liveness only.
+- **Components:** they get no authority from a request. The Component engine refuses an import of files, sockets or the environment that nobody authorized (`component_wasi_imports_fail_closed_without_authorization`), and neither program authorizes one.
+
+No WIT change: requests, results and events cross the Rust API only.
+
+### Dependencies, hardware, thresholds and budgets
+
+- **Dependency:** A05 depends on A01, which is met (`qualify-real-checkpoint-performance` 2.1 to 2.3). What is still open there is A03, A07 and part of A08.
+- **Hardware:** any CPU for the first profile of [A1](../../../docs/owner-decisions.md), and the RTX 3060 of the `arc-gpu-magnetar` runner for the second one (A2).
+- **Checkpoint:** `Qwen/Qwen2.5-0.5B-Instruct` (Apache-2.0). CI uses a tiny checkpoint with made-up weights, which proves the path and nothing about a real model.
+- **Threshold:** the programs add no arithmetic, so what they answer is compared with the Runtime API exactly: same tokens and same text, on the same Provider. The numeric quality of that Provider is the A02 and A08 gates.
+- **Budgets:** the admission of the Runtime's MemoryManager. No objective of latency is set, which keeps this profile experimental.
+
 ## Decisions
 
 ### Implementation boundary and data flow
