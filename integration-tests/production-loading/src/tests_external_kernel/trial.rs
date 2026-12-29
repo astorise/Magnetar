@@ -136,11 +136,11 @@ fn submit_signed(
     label: &str,
 ) -> PromotionDecision {
     let result = trial.campaign_result(label, BOOTSTRAP).expect("a result");
-    let document = result.document();
+    let document = result.document().expect("written");
     let key = SigningKey::from_bytes(&[11; 32]);
     let (signed, signature) = campaign_result::sign(&document, &key).expect("signs");
     assert_eq!(signed, result, "what the parser reads is what was measured");
-    let signature = campaign_signature_document(&signature);
+    let signature = campaign_signature_document(&signature).expect("written");
     println!("[trial] {label}, campaign result: {document}\n{signature}");
 
     let signature = parse_campaign_signature(&signature).expect("a signature");

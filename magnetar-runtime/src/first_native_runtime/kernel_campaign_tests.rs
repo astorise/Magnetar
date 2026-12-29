@@ -950,7 +950,7 @@ fn a_document_is_read_back_unchanged() {
     cpu["requested_privileges"] = json!(["filesystem"]);
     for document in [result(&campaign), cpu] {
         let parsed = KernelCampaignResult::parse(&document.to_string()).expect("parses");
-        let written = parsed.document();
+        let written = parsed.document().expect("written");
         assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), document);
         assert_eq!(KernelCampaignResult::parse(&written), Ok(parsed));
     }
@@ -961,7 +961,8 @@ fn a_signature_document_is_read_back_and_verified_as_before() {
     let mut campaign = start();
     let document = result(&campaign).to_string();
     let signature = sign_with(&key(), &document);
-    let read = parse_campaign_signature(&campaign_signature_document(&signature));
+    let written = campaign_signature_document(&signature).expect("written");
+    let read = parse_campaign_signature(&written);
     assert_eq!(read.as_ref(), Ok(&signature));
     let record = submit(
         &mut campaign,
@@ -977,7 +978,8 @@ fn a_signature_document_is_read_back_and_verified_as_before() {
 fn a_malformed_signature_document_is_refused() {
     let signature = sign_with(&key(), "{}");
     let document: Value =
-        serde_json::from_str(&campaign_signature_document(&signature)).expect("JSON");
+        serde_json::from_str(&campaign_signature_document(&signature).expect("written"))
+            .expect("JSON");
     for (field, value, expected) in [
         ("algorithm", json!("rsa"), "unsupported algorithm 'rsa'"),
         ("signature", json!("ab"), "128 hex digits"),

@@ -1,6 +1,13 @@
 //! The command line of `campaign_result`.
 
-use std::{env, error::Error, fs, io::Write, process};
+use std::{
+    env,
+    error::Error,
+    fs,
+    io::{self, Write},
+    path::Path,
+    process,
+};
 
 use magnetar_runtime::kernel_execution_trust::KernelTrustStore;
 use magnetar_runtime::{
@@ -49,7 +56,20 @@ fn values<const N: usize>(args: Vec<String>, flags: [&str; N]) -> [String; N] {
 }
 
 fn read(path: &str) -> Result<String, String> {
-    fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
+    campaign_result::read_file(Path::new(path)).map_err(|error| format!("{path}: {error}"))
+}
+
+/// Writes a new file, or leaves none. It never writes over a file that is
+/// there: it could be the key.
+fn write_new(path: &str, text: &str) -> io::Result<()> {
+    let mut file = fs::File::create_new(path)?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    if written.is_err() {
+        // The first error is the one to report.
+        let _ = fs::remove_file(path);
+    }
+    written
 }
 
 fn sign(args: Vec<String>) -> Result<(), Box<dyn Error>> {
@@ -58,9 +78,7 @@ fn sign(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let key = campaign_result::read_key(&read(&key_file)?)
         .map_err(|error| format!("{key_file}: not an Ed25519 key in PKCS#8 PEM: {error}"))?;
     let (result, signature) = campaign_result::sign(&document, &key)?;
-    // Never over a file that is there: it could be the key.
-    fs::File::create_new(&out)
-        .and_then(|mut file| file.write_all(campaign_signature_document(&signature).as_bytes()))
+    write_new(&out, &campaign_signature_document(&signature)?)
         .map_err(|error| format!("{out}: {error}"))?;
     describe(&result);
     println!("signed digest  {}", signature.signed_digest);

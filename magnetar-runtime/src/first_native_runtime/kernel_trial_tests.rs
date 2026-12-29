@@ -210,7 +210,7 @@ fn a_trial_gives_the_result_that_promotes_its_candidate_on_another_runtime() {
     let result = trial
         .campaign_result("campaign-1", bootstrap())
         .expect("a finished trial");
-    let document = result.document();
+    let document = result.document().expect("written");
     assert_eq!(KernelCampaignResult::parse(&document), Ok(result.clone()));
     let evidence = trial
         .comparison("campaign-1", bootstrap())

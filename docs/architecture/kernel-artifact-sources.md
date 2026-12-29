@@ -589,7 +589,7 @@ code, permits no publisher and qualifies no bundle.
 So a kernel measured on one machine can be promoted on others:
 
 1. The host that measures runs a [kernel trial](#kernel-trial) and writes the
-   bytes of `trial.campaign_result(id, bootstrap)?.document()` to a file.
+   bytes of `trial.campaign_result(id, bootstrap)?.document()?` to a file.
 2. `campaign-result sign` signs that file. The private key stays with whoever
    measured: the Runtime reads public keys only.
 3. The operator of the other machine checks the pair with

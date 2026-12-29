@@ -289,9 +289,8 @@ fn signers(trust: &KernelTrustStore) -> KernelTrustStore {
     }
 }
 
-fn to_json(document: &impl Serialize) -> String {
-    // Strings, integers and booleans under string keys: nothing can fail.
-    serde_json::to_string_pretty(document).expect("a document of plain values")
+fn to_json(document: &impl Serialize) -> Result<String, KernelCampaignRefusal> {
+    serde_json::to_string_pretty(document).map_err(|error| malformed(error.to_string()))
 }
 
 /// Parses the signature of a campaign result, for
@@ -315,7 +314,9 @@ pub fn parse_campaign_signature(text: &str) -> Result<SignatureRecord, KernelCam
 }
 
 /// The JSON document of a signature, which [`parse_campaign_signature`] reads.
-pub fn campaign_signature_document(signature: &SignatureRecord) -> String {
+pub fn campaign_signature_document(
+    signature: &SignatureRecord,
+) -> Result<String, KernelCampaignRefusal> {
     let hex = signature.signature.iter();
     to_json(&SignatureDocument {
         algorithm: SIGNATURE_ALGORITHM.into(),
@@ -357,7 +358,7 @@ impl KernelCampaignResult {
     /// The JSON document of this result, whose exact bytes are what is signed.
     /// [`Self::parse`] gives this result back, unless it was built by hand with
     /// an identifier that the parser refuses.
-    pub fn document(&self) -> String {
+    pub fn document(&self) -> Result<String, KernelCampaignRefusal> {
         let operator = &self.operator;
         let (architecture, cpu) = match self.target.device() {
             DeviceTarget::Accelerator { architecture } => (Some(architecture.clone()), None),

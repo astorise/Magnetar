@@ -148,6 +148,23 @@ fn sign_overwrites_no_file() {
     assert_eq!(fs::read(files.path("key.pem")).expect("reads"), key);
 }
 
+/// No file can grow: the signature is created, then its text is refused.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_signature_that_cannot_be_written_leaves_no_file() {
+    let files = Files::new("full");
+    let output = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_campaign-result"))
+        .args(["sign", "--result", &files.path("result.json")])
+        .args(["--key", &files.path("key.pem")])
+        .args(["--out", &files.path("signature.json")])
+        .output()
+        .expect("runs");
+    refused(&output, "File too large");
+    assert!(!files.0.join("signature.json").exists());
+}
+
 #[test]
 fn what_cannot_be_signed_leaves_no_signature() {
     let files = Files::new("refused");

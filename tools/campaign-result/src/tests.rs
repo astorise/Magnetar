@@ -56,10 +56,11 @@ fn untrusted<T: Debug>(outcome: Result<T, KernelCampaignRefusal>) -> KernelTrust
 
 #[test]
 fn a_signed_result_verifies_once_its_signature_is_written_and_read() {
-    let (key, document) = (key(1), result().document());
+    let (key, document) = (key(1), result().document().expect("written"));
     let (signed, signature) = sign(&document, &key).expect("signs");
     assert_eq!(signed, result());
-    let read = parse_campaign_signature(&campaign_signature_document(&signature));
+    let written = campaign_signature_document(&signature).expect("written");
+    let read = parse_campaign_signature(&written);
     assert_eq!(read.as_ref(), Ok(&signature));
     assert_eq!(
         KernelCampaignResult::verify(&document, &signature, &trusting(&key)),
@@ -70,7 +71,7 @@ fn a_signed_result_verifies_once_its_signature_is_written_and_read() {
 #[test]
 fn a_signature_covers_the_exact_bytes_of_one_document_and_one_key() {
     let (key, other) = (key(1), key(2));
-    let document = result().document();
+    let document = result().document().expect("written");
     let (_, signature) = sign(&document, &key).expect("signs");
     let trust = trusting(&key);
     let spaced = format!("{document}\n");
@@ -97,7 +98,7 @@ fn a_signature_covers_the_exact_bytes_of_one_document_and_one_key() {
 
 #[test]
 fn a_check_refuses_what_every_runtime_with_this_store_would() {
-    let (key, document) = (key(1), result().document());
+    let (key, document) = (key(1), result().document().expect("written"));
     let (_, signature) = sign(&document, &key).expect("signs");
     // The digest the operator pinned for a development bundle signs nothing.
     let digest = KernelBlobDigest::of_bytes(document.as_bytes());
@@ -146,7 +147,7 @@ fn asking_for_a_privilege() -> String {
         requested_privileges: vec!["filesystem".into()],
         ..result()
     };
-    asking.document()
+    asking.document().expect("written")
 }
 
 #[test]
@@ -184,4 +185,30 @@ fn a_key_is_read_with_or_without_its_public_half() {
     }
     assert!(read_key("").is_err());
     assert!(read_key(&"0".repeat(64)).is_err());
+}
+
+#[test]
+fn a_file_longer_than_any_document_is_not_read_whole() {
+    let name = format!("campaign-result-long-{}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let limit = KernelManifestLimits::default().max_manifest_bytes;
+    let file = File::create(&path).expect("a file");
+    let read = [limit, limit + 1].map(|length| {
+        file.set_len(length as u64).expect("grows");
+        read_file(&path).map(|text| text.len())
+    });
+    std::fs::remove_file(&path).expect("removes");
+    assert_eq!(read[0].as_ref().ok(), Some(&limit));
+    assert!(matches!(read[1], Err(FileRefusal::TooLong { limit: at }) if at == limit));
+}
+
+#[test]
+fn a_file_that_is_no_text_is_refused() {
+    let name = format!("campaign-result-bytes-{}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, [0xFF]).expect("writes");
+    let read = read_file(&path);
+    std::fs::remove_file(&path).expect("removes");
+    assert!(matches!(read, Err(FileRefusal::NotText)), "{read:?}");
+    assert!(matches!(read_file(&path), Err(FileRefusal::Unreadable(_))));
 }
