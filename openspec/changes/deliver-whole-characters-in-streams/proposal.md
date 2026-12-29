@@ -13,10 +13,13 @@ duplicated or missing text". `Magnetar-server` found it with
 - A character that the last tokens leave incomplete is held back, and delivered
   whole with the token that completes it.
 - The three copies of the code that computes the deltas become one.
-- The requirement states the one case where the deltas and the final text
-  differ: a generation that ends in the middle of a character. No event follows
-  the last token to carry it, and the caller has the final text.
+- `Finished` gains `text_delta`, the end of the text that no token delivered. A
+  generation can end in the middle of a character, or with a real U+FFFD, and
+  the decoded text does not tell one from the other. The deltas joined are then
+  always the final text.
 
 ## Impact
-- Every host that streams: the events keep their type and their order.
+- Every host that streams: the events keep their order. A host that names every
+  field of `Finished` must add `text_delta`, and a host that forwards the text
+  must forward this one too.
 - Code: `magnetar-runtime/src/first_native_runtime/text_deltas.rs`.

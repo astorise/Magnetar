@@ -2557,6 +2557,7 @@ impl ProductionLoadedModel {
             }
         };
         let _ = on_event(GenerationStreamEvent::Finished {
+            text_delta: deltas.rest(),
             finish_reason: generation_result.output.finish_reason,
             usage: generation_result.output.usage.clone(),
         });
@@ -2894,7 +2895,8 @@ pub(super) struct PreparedResidentProductionGeneration {
 /// produced token, in production order, carrying an incremental,
 /// tokenizer-decoded text delta. A character that spans several tokens is
 /// delivered whole, by the token that completes it; one that the generation
-/// leaves incomplete is in no delta. `Finished` is delivered exactly once,
+/// leaves incomplete is in the delta of `Finished`, so that the deltas joined
+/// are the text of the generation. `Finished` is delivered exactly once,
 /// after the last `Token`, whether generation ended by a stop condition, the
 /// token budget, or caller-requested cancellation.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -2905,6 +2907,8 @@ pub enum GenerationStreamEvent {
         text_delta: Option<String>,
     },
     Finished {
+        /// The end of the text that no token's delta carried.
+        text_delta: Option<String>,
         finish_reason: FinishReason,
         usage: GenerationUsage,
     },
@@ -2959,6 +2963,7 @@ pub fn run_production_qwen_generation_for_provider_streaming(
     )?;
 
     let _ = on_event(GenerationStreamEvent::Finished {
+        text_delta: deltas.rest(),
         finish_reason: generation_result.output.finish_reason,
         usage: generation_result.output.usage.clone(),
     });

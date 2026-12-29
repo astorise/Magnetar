@@ -906,6 +906,7 @@ impl ProductionLoadedModel {
         let mut on_token = |token_id: TokenId| on_event(deltas.event(token_id));
         let generation = self.generate_by_steps(request, chat_formatter, &mut on_token)?;
         let _ = on_event(GenerationStreamEvent::Finished {
+            text_delta: deltas.rest(),
             finish_reason: generation.result.output.finish_reason,
             usage: generation.result.output.usage.clone(),
         });

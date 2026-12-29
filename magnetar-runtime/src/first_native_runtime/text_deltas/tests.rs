@@ -1,11 +1,13 @@
 use super::next_delta;
 
-fn deltas(texts: &[&str]) -> Vec<Option<String>> {
-    let mut delivered = String::new();
-    texts
+/// The delta of each token, and what the end of the generation has left.
+fn deltas(texts: &[&str]) -> (Vec<Option<String>>, String) {
+    let (mut delivered, mut held) = (String::new(), String::new());
+    let deltas = texts
         .iter()
-        .map(|text| next_delta(&mut delivered, text))
-        .collect()
+        .map(|text| next_delta(&mut delivered, &mut held, text))
+        .collect();
+    (deltas, held)
 }
 
 fn some(text: &str) -> Option<String> {
@@ -22,7 +24,10 @@ fn a_character_is_delivered_by_the_token_that_completes_it() {
             "Hi 🎉",
             "Hi 🎉!"
         ]),
-        [some("Hi"), some(" "), None, some("🎉"), some("!")]
+        (
+            vec![some("Hi"), some(" "), None, some("🎉"), some("!")],
+            String::new()
+        )
     );
 }
 
@@ -30,7 +35,7 @@ fn a_character_is_delivered_by_the_token_that_completes_it() {
 fn a_token_can_complete_a_character_and_start_another() {
     assert_eq!(
         deltas(&["\u{fffd}", "é\u{fffd}", "éà"]),
-        [None, some("é"), some("à")]
+        (vec![None, some("é"), some("à")], String::new())
     );
 }
 
@@ -40,6 +45,16 @@ fn a_token_can_complete_a_character_and_start_another() {
 fn invalid_bytes_are_delivered_with_the_text_that_follows() {
     assert_eq!(
         deltas(&["a\u{fffd}", "a\u{fffd}b"]),
-        [some("a"), some("\u{fffd}b")]
+        (vec![some("a"), some("\u{fffd}b")], String::new())
+    );
+}
+
+/// Nothing tells a last character left incomplete from a real U+FFFD: the end
+/// of the generation gives what the text ends with, in both cases.
+#[test]
+fn the_end_gives_what_no_token_completed() {
+    assert_eq!(
+        deltas(&["a", "a\u{fffd}"]),
+        (vec![some("a"), None], "\u{fffd}".into())
     );
 }
