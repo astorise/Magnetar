@@ -185,6 +185,8 @@ pub use session_steps::{
     FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, RestoreChoice,
     SessionOffloadError, SessionOffloadReceipt, SessionRestore, inspectable_rng,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod text_deltas;
 mod weights;
 
 pub use chat_session::*;
