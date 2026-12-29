@@ -40,7 +40,10 @@ pub(super) struct Bench<'a> {
     /// Whether the Provider captures steps: a capture then holds the kernels it
     /// launched.
     captures: bool,
-    /// How many captures it holds, where it says.
+    /// How many captures it holds, where it says. On the optimized CPU Provider
+    /// this counts the captures that the test wrapper `RunsPreparedKernels`
+    /// launched (its own bookkeeping, `launched.captures`), not the capture table
+    /// of `NativeCpuExecutor`, which the test cannot read.
     held_captures: &'a dyn Fn() -> Option<usize>,
 }
 
