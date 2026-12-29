@@ -24,7 +24,7 @@ use crate::tuning_promotion::{
 };
 use crate::{
     KernelCampaignRefusal, KernelCampaignResult, KernelPromotionError, KernelSwapState, OperatorId,
-    campaign_signature_document, parse_campaign_signature,
+    kernel_signature_document, parse_kernel_signature,
 };
 
 pub(super) const FREE_MEMORY: u64 = 8 << 30;
@@ -961,8 +961,8 @@ fn a_signature_document_is_read_back_and_verified_as_before() {
     let mut campaign = start();
     let document = result(&campaign).to_string();
     let signature = sign_with(&key(), &document);
-    let written = campaign_signature_document(&signature).expect("written");
-    let read = parse_campaign_signature(&written);
+    let written = kernel_signature_document(&signature).expect("written");
+    let read = parse_kernel_signature(&written);
     assert_eq!(read.as_ref(), Ok(&signature));
     let record = submit(
         &mut campaign,
@@ -972,47 +972,4 @@ fn a_signature_document_is_read_back_and_verified_as_before() {
         false,
     );
     assert!(record.expect("admitted").promoted);
-}
-
-#[test]
-fn a_malformed_signature_document_is_refused() {
-    let signature = sign_with(&key(), "{}");
-    let document: Value =
-        serde_json::from_str(&campaign_signature_document(&signature).expect("written"))
-            .expect("JSON");
-    for (field, value, expected) in [
-        ("algorithm", json!("rsa"), "unsupported algorithm 'rsa'"),
-        ("signature", json!("ab"), "128 hex digits"),
-        ("signature", json!("zz".repeat(64)), "128 hex digits"),
-        ("signature", json!("+f".repeat(64)), "128 hex digits"),
-        ("signature", Value::Null, "invalid type"),
-        ("public_key", json!("ab"), "unknown field `public_key`"),
-    ] {
-        let refusal = parse_campaign_signature(&with(document.clone(), field, value))
-            .expect_err("a malformed signature");
-        assert!(malformed(&refusal, expected), "{field}: {refusal:?}");
-    }
-    for field in ["algorithm", "key_id", "signed_digest", "signature"] {
-        let mut without = document.clone();
-        without.as_object_mut().unwrap().remove(field);
-        let refusal = parse_campaign_signature(&without.to_string()).expect_err("a missing field");
-        assert!(malformed(&refusal, field), "{field}: {refusal:?}");
-    }
-    let values: Vec<_> = ["algorithm", "key_id", "signed_digest", "signature"]
-        .map(|field| document[field].clone())
-        .into();
-    let refusal = parse_campaign_signature(&Value::Array(values).to_string());
-    assert!(malformed(
-        &refusal.expect_err("an array"),
-        "an object is expected"
-    ));
-    let twice = document
-        .to_string()
-        .replacen('{', "{\"key_id\":\"other\",", 1);
-    assert!(matches!(
-        parse_campaign_signature(&twice),
-        Err(KernelCampaignRefusal::Document(
-            KernelManifestError::DuplicateKey { .. }
-        ))
-    ));
 }

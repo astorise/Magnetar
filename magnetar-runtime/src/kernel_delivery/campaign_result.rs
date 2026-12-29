@@ -5,16 +5,13 @@
 
 use std::{collections::BTreeSet, error::Error, fmt};
 
-use magnetar_core::artifact_signature::decode_hex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
+use super::documents::{digest, operator, operator_value, to_json, untrusted_document};
 use super::*;
 use crate::ab_comparison::AbSpec;
 use crate::device::DeviceId;
-use crate::kernel_artifact_manifest::{
-    KernelManifestLimits, parse_operator, scan_manifest_structure,
-};
 use crate::kernel_artifact_source::signed_digest_string;
 use crate::kernel_execution_trust::SigningPurpose;
 use crate::tuning_promotion::{
@@ -25,9 +22,6 @@ use crate::tuning_promotion::{
 /// The schema of a campaign result. It also tells the document apart from
 /// anything else signed with the same key.
 pub const KERNEL_CAMPAIGN_RESULT_SCHEMA: &str = "magnetar.kernel-campaign-result.v1";
-
-/// What a campaign result is signed with.
-const SIGNATURE_ALGORITHM: &str = "ed25519";
 
 /// A campaign result: made by a finished kernel trial
 /// (`KernelTrial::campaign_result`) or parsed. Parsing checks its form only.
@@ -130,6 +124,16 @@ impl fmt::Display for KernelCampaignRefusal {
 
 impl Error for KernelCampaignRefusal {}
 
+impl From<KernelDocumentError> for KernelCampaignRefusal {
+    fn from(error: KernelDocumentError) -> Self {
+        match error {
+            KernelDocumentError::Document(error) => Self::Document(error),
+            KernelDocumentError::Schema { schema } => Self::Schema { schema },
+            KernelDocumentError::Malformed { reason } => Self::Malformed { reason },
+        }
+    }
+}
+
 /// The document, as it is read and as it is written.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -190,18 +194,6 @@ struct Guard {
     significant: bool,
 }
 
-/// The detached signature of a campaign result, with the field names of a
-/// kernel manifest's signature.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct SignatureDocument {
-    algorithm: String,
-    key_id: String,
-    signed_digest: String,
-    /// In hex.
-    signature: String,
-}
-
 impl From<Guard> for GuardComparison {
     fn from(guard: Guard) -> Self {
         Self {
@@ -234,52 +226,6 @@ fn identifier(field: &str, value: String) -> Result<String, KernelCampaignRefusa
     }
 }
 
-fn digest(field: &str, text: &str) -> Result<KernelBlobDigest, KernelCampaignRefusal> {
-    text.strip_prefix("sha256:")
-        .map(|value| KernelBlobDigest {
-            algorithm: "sha256".into(),
-            value: value.into(),
-        })
-        .filter(KernelBlobDigest::is_well_formed)
-        .ok_or_else(|| malformed(format!("{field} is not 'sha256:<64 lowercase hex>'")))
-}
-
-/// Whether the arrays of `value` are lists of strings, the only ones there are.
-/// The derived readers take an array for a structure too, and its fields would
-/// go unnamed.
-fn names_its_fields(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().all(Value::is_string),
-        Value::Object(fields) => fields.values().all(names_its_fields),
-        _ => true,
-    }
-}
-
-/// Reads an untrusted JSON object, in the order of manifest v1: size limit,
-/// then the duplicate-key and nesting scan, then the value.
-fn untrusted_json(text: &str) -> Result<Value, KernelCampaignRefusal> {
-    let limits = KernelManifestLimits::default();
-    if text.len() > limits.max_manifest_bytes {
-        return Err(KernelCampaignRefusal::Document(
-            KernelManifestError::TooLarge {
-                limit: limits.max_manifest_bytes,
-                actual: text.len(),
-            },
-        ));
-    }
-    scan_manifest_structure(text, &limits).map_err(KernelCampaignRefusal::Document)?;
-    let value: Value = serde_json::from_str(text).map_err(|error| {
-        KernelCampaignRefusal::Document(KernelManifestError::InvalidJson {
-            reason: error.to_string(),
-        })
-    })?;
-    if value.is_object() && names_its_fields(&value) {
-        Ok(value)
-    } else {
-        Err(malformed("an object is expected where another value is"))
-    }
-}
-
 /// `trust` without its pinned digests. A pin is for a development bundle: it
 /// signs nothing.
 fn signers(trust: &KernelTrustStore) -> KernelTrustStore {
@@ -287,43 +233,6 @@ fn signers(trust: &KernelTrustStore) -> KernelTrustStore {
         pinned_manifest_digests: BTreeSet::new(),
         ..trust.clone()
     }
-}
-
-fn to_json(document: &impl Serialize) -> Result<String, KernelCampaignRefusal> {
-    serde_json::to_string_pretty(document).map_err(|error| malformed(error.to_string()))
-}
-
-/// Parses the signature of a campaign result, for
-/// [`Runtime::submit_campaign_result`]. Nothing is verified here.
-pub fn parse_campaign_signature(text: &str) -> Result<SignatureRecord, KernelCampaignRefusal> {
-    let document: SignatureDocument = serde_json::from_value(untrusted_json(text)?)
-        .map_err(|error| malformed(format!("signature: {error}")))?;
-    if document.algorithm != SIGNATURE_ALGORITHM {
-        return Err(malformed(format!(
-            "signature: unsupported algorithm '{}'",
-            document.algorithm
-        )));
-    }
-    let signature = decode_hex(&document.signature)
-        .ok_or_else(|| malformed("signature: not 128 hex digits"))?;
-    Ok(SignatureRecord::new(
-        document.key_id,
-        signature,
-        document.signed_digest,
-    ))
-}
-
-/// The JSON document of a signature, which [`parse_campaign_signature`] reads.
-pub fn campaign_signature_document(
-    signature: &SignatureRecord,
-) -> Result<String, KernelCampaignRefusal> {
-    let hex = signature.signature.iter();
-    to_json(&SignatureDocument {
-        algorithm: SIGNATURE_ALGORITHM.into(),
-        key_id: signature.key_id.clone(),
-        signed_digest: signature.signed_digest.clone(),
-        signature: hex.map(|byte| format!("{byte:02x}")).collect(),
-    })
 }
 
 impl KernelCampaignResult {
@@ -359,7 +268,6 @@ impl KernelCampaignResult {
     /// [`Self::parse`] gives this result back, unless it was built by hand with
     /// an identifier that the parser refuses.
     pub fn document(&self) -> Result<String, KernelCampaignRefusal> {
-        let operator = &self.operator;
         let (architecture, cpu) = match self.target.device() {
             DeviceTarget::Accelerator { architecture } => (Some(architecture.clone()), None),
             DeviceTarget::Cpu { model, features } => {
@@ -367,15 +275,10 @@ impl KernelCampaignResult {
                 (None, Some(Cpu { model, features }))
             }
         };
-        to_json(&Document {
+        Ok(to_json(&Document {
             schema: KERNEL_CAMPAIGN_RESULT_SCHEMA.into(),
             id: self.id.clone(),
-            operator: json!({
-                "namespace": operator.namespace(),
-                "name": operator.name(),
-                "version": operator.version(),
-                "family": operator.family().id(),
-            }),
+            operator: operator_value(&self.operator),
             target: Target {
                 provider: self.target.provider().into(),
                 driver_major: self.target.driver_major(),
@@ -401,33 +304,13 @@ impl KernelCampaignResult {
             candidate_peak_memory_bytes: self.candidate_peak_memory_bytes,
             candidate_p95_latency_us: self.candidate_p95_latency_us,
             requested_privileges: self.requested_privileges.clone(),
-        })
+        })?)
     }
 
     /// Parses an untrusted document: its size and structure, then its fields.
     pub fn parse(text: &str) -> Result<Self, KernelCampaignRefusal> {
-        let value = untrusted_json(text)?;
-        // Before the fields: another schema has other ones.
-        if let Some(schema) = value.get("schema").and_then(Value::as_str)
-            && schema != KERNEL_CAMPAIGN_RESULT_SCHEMA
-        {
-            return Err(KernelCampaignRefusal::Schema {
-                schema: schema.into(),
-            });
-        }
-        let document: Document =
-            serde_json::from_value(value).map_err(|error| malformed(error.to_string()))?;
-
-        let known = ["namespace", "name", "version", "family"];
-        if let Some(field) = document
-            .operator
-            .as_object()
-            .and_then(|object| object.keys().find(|key| !known.contains(&key.as_str())))
-        {
-            return Err(malformed(format!("unknown field `operator.{field}`")));
-        }
-        let operator =
-            parse_operator(&document.operator).map_err(KernelCampaignRefusal::Document)?;
+        let document: Document = untrusted_document(text, KERNEL_CAMPAIGN_RESULT_SCHEMA)?;
+        let operator = operator(&document.operator)?;
         let target = document.target;
         let device = match (target.architecture, target.cpu) {
             (Some(architecture), None) => DeviceTarget::Accelerator { architecture },

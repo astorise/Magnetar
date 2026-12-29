@@ -6,7 +6,7 @@
 //!
 //! The Runtime gets `silu-mul` from a `kernel-package` Component that embeds
 //! it, and `rmsnorm` from a configured directory, which the same Component
-//! only names.
+//! only names. The signature and the evidence of `rmsnorm` are read from files.
 //!
 //! Needs a CUDA Device, NVRTC and `MAGNETAR_QWEN_REAL_CHECKPOINT_DIR` (see
 //! `tests_real_checkpoint_smoke.rs`):
@@ -32,7 +32,7 @@ use magnetar_loader_huggingface::{HuggingFaceIngestor, HuggingFaceTokenizer};
 use magnetar_provider_cuda::CudaProvider;
 use magnetar_runtime::OperatorAttributeValue;
 use magnetar_runtime::affinity::{DeviceBinding, ProviderBinding};
-use magnetar_runtime::artifact_signature::PublisherIdentity;
+use magnetar_runtime::artifact_signature::{PublisherIdentity, SignatureRecord};
 use magnetar_runtime::device::{Device, DeviceId};
 use magnetar_runtime::hardware::HardwareIdentity;
 use magnetar_runtime::kernel::KernelAdvertisement;
@@ -64,7 +64,9 @@ use magnetar_runtime::{
     InferenceApiObservation, KernelDeliveryRequest, KernelSwapState, ModelArtifactSource,
     ProductionGenerationRequest, ProductionLoadedModel, PromptInput, Provider, ProviderError,
     ProviderHealth, ProviderMetadata, ProviderRegistry, ReferenceCpuProvider, Runtime,
-    RuntimeConfig, StopConditions, production_model_fixture, set_production_runtime_config,
+    RuntimeConfig, StopConditions, kernel_signature_document, parse_kernel_signature,
+    parse_qualification_evidence, production_model_fixture, qualification_evidence_document,
+    set_production_runtime_config,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -136,6 +138,30 @@ fn configuration(
 fn publish(directory: &Path, bundle: &KernelBundle) {
     let name = format!("{}.tar", bundle.manifest.digest().value);
     std::fs::write(directory.join(name), &bundle.archive).expect("writes the bundle");
+}
+
+/// Writes what else a host needs to deliver `bundle`, and gives what it reads
+/// back from the files.
+fn through_files(
+    directory: &Path,
+    bundle: &KernelBundle,
+    evidence: &KernelQualificationEvidence,
+) -> (SignatureRecord, KernelQualificationEvidence) {
+    let through = |name: &str, document: String| {
+        let path = directory.join(name);
+        std::fs::write(&path, document).expect("writes the document");
+        std::fs::read_to_string(path).expect("reads the document")
+    };
+    let signature = through(
+        "signature.json",
+        kernel_signature_document(&bundle.signature).expect("written"),
+    );
+    let written = qualification_evidence_document(evidence).expect("the bench's evidence");
+    let evidence = through("evidence.json", written);
+    (
+        parse_kernel_signature(&signature).expect("the signature"),
+        parse_qualification_evidence(&evidence).expect("the evidence"),
+    )
 }
 
 /// The CUDA Provider without the built-in `gated-matmul`, so that graph
@@ -608,13 +634,14 @@ fn external_kernel_serves_a_real_checkpoint() {
 
     // Both are signed with the same key.
     let trusted = trust(&bundle);
+    let (named_signature, named_record) = through_files(directory.path(), &named, &named_record);
     let deliveries: [(_, Fixture, &dyn KernelArtifactSource, _, _, _); 2] = [
         (
             "external silu-mul",
             Fixture::SiluMul,
             &source,
             &descriptor,
-            &bundle,
+            &bundle.signature,
             [record],
         ),
         (
@@ -622,12 +649,12 @@ fn external_kernel_serves_a_real_checkpoint() {
             Fixture::RmsNorm,
             &found,
             &resolved,
-            &named,
+            &named_signature,
             [named_record],
         ),
     ];
     let mut served = BTreeSet::new();
-    for (name, kernel, source, descriptor, bundle, evidence) in deliveries {
+    for (name, kernel, source, descriptor, signature, evidence) in deliveries {
         let started = Instant::now();
         let delivered = model
             .deliver_kernel(
@@ -636,7 +663,7 @@ fn external_kernel_serves_a_real_checkpoint() {
                     descriptor,
                     limits: SourceReadLimits::default(),
                     trust: &trusted,
-                    signature: Some(&bundle.signature),
+                    signature: Some(signature),
                     evidence: &evidence,
                     operator: kernel.operator(),
                     provider: ProviderBinding::new(provider_name.clone()),
@@ -759,6 +786,13 @@ fn prepares_kernels<P: Provider>(cpu: P) -> Arc<RunsPreparedKernels<P, PreparesO
 /// runs them all in a decode step, and the built-in one keeps the prompt's.
 #[test]
 fn a_delivered_norm_serves_a_model_without_a_device() {
+    for route in [Route::Embedded, Route::Named] {
+        delivers_a_norm(route);
+    }
+}
+
+/// By [`Route::Named`], the signature and the evidence come from files too.
+fn delivers_a_norm(route: Route) {
     let tiny = tiny_model(prepares_kernels(ReferenceCpuProvider::new()));
     let reference = ReferenceCpuProvider::new();
     let provider = reference.metadata().name;
@@ -771,9 +805,6 @@ fn a_delivered_norm_serves_a_model_without_a_device() {
         &ephemeral_key(),
     )
     .expect("bundles");
-    let component = kernel_package(&[&bundle], &[]).expect("the Component");
-    let source = ComponentServedSource::new(load(&component)).expect("the listing");
-    let descriptor = source.descriptors().expect("lists").remove(0);
     let mut record = evidence(
         Fixture::RmsNorm,
         &bundle,
@@ -784,10 +815,11 @@ fn a_delivered_norm_serves_a_model_without_a_device() {
     );
     // The stand-in is the Reference CPU: evidence must name another oracle.
     record.record.oracle.provider = ProviderBinding::new("stand-in-oracle");
+    let directory = tempfile::tempdir().expect("a temporary directory");
     let mut model = tiny(configuration(
         &provider,
         &[(Fixture::RmsNorm, &bundle)],
-        None,
+        matches!(route, Route::Named).then(|| directory.path()),
     ));
     let generate = |model: &mut ProductionLoadedModel| {
         let generation = model
@@ -808,14 +840,32 @@ fn a_delivered_norm_serves_a_model_without_a_device() {
     };
     let (expected, pinned) = generate(&mut model);
     assert!(pinned.is_empty(), "{pinned:?}");
+    let (served, found);
+    let (source, descriptor, signature, record): (&dyn KernelArtifactSource, _, _, _) = match route
+    {
+        Route::Embedded => {
+            let component = kernel_package(&[&bundle], &[]).expect("the Component");
+            served = ComponentServedSource::new(load(&component)).expect("the listing");
+            let descriptor = served.descriptors().expect("lists").remove(0);
+            (&served, descriptor, bundle.signature.clone(), record)
+        }
+        Route::Named => {
+            publish(directory.path(), &bundle);
+            let resolved = model.resolve_kernel_bundle(&bundle.manifest.digest());
+            let (source, descriptor) = resolved.expect("in the configured directory");
+            found = source;
+            let (signature, record) = through_files(directory.path(), &bundle, &record);
+            (&found, descriptor, signature, record)
+        }
+    };
     let delivered = model
         .deliver_kernel(
             &KernelDeliveryRequest {
-                source: &source,
+                source,
                 descriptor: &descriptor,
                 limits: SourceReadLimits::default(),
                 trust: &trust(&bundle),
-                signature: Some(&bundle.signature),
+                signature: Some(&signature),
                 evidence: &[record],
                 operator: Fixture::RmsNorm.operator(),
                 provider: ProviderBinding::new(provider.clone()),

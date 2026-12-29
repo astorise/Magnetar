@@ -2160,6 +2160,20 @@ impl ProductionLoadedModel {
         self.graph_cache.tensor_parallel()
     }
 
+    /// [`Runtime::resolve_kernel_bundle`] on this instance's Runtime.
+    pub fn resolve_kernel_bundle(
+        &self,
+        manifest_digest: &crate::kernel_artifact_manifest::KernelBlobDigest,
+    ) -> Result<
+        (
+            crate::ConfiguredKernelSource,
+            crate::kernel_artifact_source::SourceBundleDescriptor,
+        ),
+        crate::kernel_artifact_source::SourceError,
+    > {
+        self.runtime.resolve_kernel_bundle(manifest_digest)
+    }
+
     /// [`Runtime::deliver_kernel`] on this instance's Runtime. Delivery is
     /// allowed by its `RuntimeConfig` alone (`set_production_runtime_config`).
     pub fn deliver_kernel(

@@ -8,7 +8,7 @@ use magnetar_runtime::kernel_execution_trust::{
 };
 use magnetar_runtime::operator::OperatorFamily;
 use magnetar_runtime::tuning_promotion::{DeviceTarget, GuardSet, HardwareTarget};
-use magnetar_runtime::{OperatorId, campaign_signature_document, parse_campaign_signature};
+use magnetar_runtime::{OperatorId, kernel_signature_document, parse_kernel_signature};
 
 use super::*;
 
@@ -59,8 +59,8 @@ fn a_signed_result_verifies_once_its_signature_is_written_and_read() {
     let (key, document) = (key(1), result().document().expect("written"));
     let (signed, signature) = sign(&document, &key).expect("signs");
     assert_eq!(signed, result());
-    let written = campaign_signature_document(&signature).expect("written");
-    let read = parse_campaign_signature(&written);
+    let written = kernel_signature_document(&signature).expect("written");
+    let read = parse_kernel_signature(&written);
     assert_eq!(read.as_ref(), Ok(&signature));
     assert_eq!(
         KernelCampaignResult::verify(&document, &signature, &trusting(&key)),

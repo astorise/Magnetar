@@ -10,9 +10,7 @@ use std::{
 };
 
 use magnetar_runtime::kernel_execution_trust::KernelTrustStore;
-use magnetar_runtime::{
-    KernelCampaignResult, campaign_signature_document, parse_campaign_signature,
-};
+use magnetar_runtime::{KernelCampaignResult, kernel_signature_document, parse_kernel_signature};
 
 const USAGE: &str = "usage: campaign-result <command> [args]
 
@@ -78,7 +76,7 @@ fn sign(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let key = campaign_result::read_key(&read(&key_file)?)
         .map_err(|error| format!("{key_file}: not an Ed25519 key in PKCS#8 PEM: {error}"))?;
     let (result, signature) = campaign_result::sign(&document, &key)?;
-    write_new(&out, &campaign_signature_document(&signature)?)
+    write_new(&out, &kernel_signature_document(&signature)?)
         .map_err(|error| format!("{out}: {error}"))?;
     describe(&result);
     println!("signed digest  {}", signature.signed_digest);
@@ -95,7 +93,7 @@ fn sign(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 fn verify(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let [result, signature, trust] = values(args, ["--result", "--signature", "--trust-store"]);
     let document = read(&result)?;
-    let signature = parse_campaign_signature(&read(&signature)?)?;
+    let signature = parse_kernel_signature(&read(&signature)?)?;
     let trust = KernelTrustStore::from_trust_store_document(&read(&trust)?)
         .map_err(|error| format!("{trust}: {error}"))?;
     describe(&KernelCampaignResult::verify(
