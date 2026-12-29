@@ -519,8 +519,9 @@ fn a_failed_request_counts_as_an_error_and_a_run_of_failures_stops() {
     let executor = campaign.model.executor.clone();
     executor.fail_submission_in.store(1, Ordering::SeqCst);
     campaign.step(&mut trial).expect("one request failed");
+    // The timed pass is not run after the first pass failed: two requests, one pass.
     let run = trial.runs()[0];
-    assert_eq!((run.errors, run.requests, run.correct), (1, 4, true));
+    assert_eq!((run.errors, run.requests, run.correct), (1, 2, true));
 
     let (mut trial, _) = campaign.begin(Some(&next), 1);
     campaign.steps(&mut trial, 2);
@@ -540,6 +541,48 @@ fn a_failed_request_counts_as_an_error_and_a_run_of_failures_stops() {
     );
     campaign.model.model.set_step_replay(true);
     campaign.assert_serves(Some(&n));
+}
+
+#[test]
+fn a_first_pass_that_fails_is_not_timed_again() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    // Every step runs per node, so that a submission can be made to fail.
+    campaign.model.model.set_step_replay(false);
+    let (mut trial, _) = campaign.begin(Some(&next), 2);
+    // The incumbent's warm-up and measured run, then the candidate's warm-up.
+    campaign.steps(&mut trial, 3);
+    let executor = campaign.model.executor.clone();
+    // The candidate's first pass fails its first request, the next submission.
+    executor.fail_submission_in.store(1, Ordering::SeqCst);
+    // Counts the clock readings of the step: each request reads it at its
+    // start and its end, and at each of its tokens.
+    let readings = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = readings.clone();
+    trial.set_clock(Arc::new(move || {
+        let call = counter.fetch_add(1, Ordering::SeqCst);
+        Duration::from_micros(call * 100)
+    }));
+    campaign.step(&mut trial).expect("a run");
+    let run = trial.runs()[1];
+    assert_eq!(run.arm, Arm::Candidate);
+    assert_eq!((run.errors, run.requests, run.correct), (1, 2, true));
+    // One pass: the failed request reads twice, the other reads its start,
+    // its five tokens and its end. A timed pass would read 14 more.
+    assert_eq!(readings.load(Ordering::SeqCst), 9);
+}
+
+#[test]
+fn the_first_pass_free_memory_counts_towards_the_peak() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 2);
+    // The first pass reads six times, at the request's start and at each of its
+    // five tokens, and its least is 100. The timed pass reads 600 only.
+    campaign.free_memory(&[900, 900, 900, 900, 900, 100, 600, 600, 600, 600, 600, 600]);
+    campaign.step(&mut trial).expect("a run");
+    assert_eq!(trial.runs()[0].peak_memory_bytes, 900);
 }
 
 #[test]
