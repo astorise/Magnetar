@@ -63,6 +63,11 @@ impl<C: Provider, P: Provider> RunsPreparedKernels<C, P> {
         self.executor.launched.lock().unwrap().captures.len()
     }
 
+    /// How many prepared kernels (modules) are loaded and not released.
+    pub fn prepared_modules(&self) -> usize {
+        self.prepared.lock().unwrap().len()
+    }
+
     fn preparation(&self) -> Result<&dyn ProviderKernelPreparationApi, KernelPreparationError> {
         self.preparer.kernel_preparation_api().ok_or_else(|| {
             KernelPreparationError::ProviderFailure("the Provider prepares nothing".into())
