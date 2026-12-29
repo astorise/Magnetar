@@ -3,7 +3,9 @@ use std::fmt::Debug;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{EncodePrivateKey, KeypairBytes};
 use magnetar_runtime::artifact_signature::PublisherIdentity;
-use magnetar_runtime::kernel_execution_trust::{KernelTrustOutcome, KernelTrustStore};
+use magnetar_runtime::kernel_execution_trust::{
+    KernelTrustOutcome, KernelTrustStore, SigningPurpose,
+};
 use magnetar_runtime::operator::OperatorFamily;
 use magnetar_runtime::tuning_promotion::{DeviceTarget, GuardSet, HardwareTarget};
 use magnetar_runtime::{OperatorId, campaign_signature_document, parse_campaign_signature};
@@ -102,6 +104,19 @@ fn a_check_refuses_what_every_runtime_with_this_store_would() {
     let pinned = KernelTrustStore::default().pin_manifest_digest(&digest);
     assert_eq!(
         untrusted(KernelCampaignResult::verify(&document, &signature, &pinned)),
+        KernelTrustOutcome::Untrusted
+    );
+    let publishing = KernelTrustStore::default().trust_publisher_key_for(
+        key.verifying_key().to_bytes(),
+        PublisherIdentity::new("bench"),
+        &[SigningPurpose::BundlePublishing],
+    );
+    assert_eq!(
+        untrusted(KernelCampaignResult::verify(
+            &document,
+            &signature,
+            &publishing
+        )),
         KernelTrustOutcome::Untrusted
     );
     let candidate = result().candidate;

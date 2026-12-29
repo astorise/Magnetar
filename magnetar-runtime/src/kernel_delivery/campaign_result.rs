@@ -16,6 +16,7 @@ use crate::kernel_artifact_manifest::{
     KernelManifestLimits, parse_operator, scan_manifest_structure,
 };
 use crate::kernel_artifact_source::signed_digest_string;
+use crate::kernel_execution_trust::SigningPurpose;
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardComparison, GuardSet, HardwareTarget, PromotionRecord,
     TrialFigures, TuningPromotionError, is_identifier,
@@ -489,7 +490,8 @@ impl KernelCampaignResult {
         let result = Self::parse(document)?;
         let signature = signature.ok_or(KernelCampaignRefusal::Unsigned)?;
         let digest = KernelBlobDigest::of_bytes(document.as_bytes());
-        let decision = signers(trust).evaluate(&digest, Some(signature));
+        let decision =
+            signers(trust).evaluate_for(SigningPurpose::CampaignResult, &digest, Some(signature));
         if decision.is_trusted() {
             Ok(result)
         } else {

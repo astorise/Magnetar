@@ -31,10 +31,22 @@ The Runtime SHALL evaluate kernel bundle trust against a deployment-owned kernel
 
 Each publisher SHALL sign its own kernel bundles with its own private key, outside the Runtime. The Runtime SHALL verify those signatures only against public keys that the deployment's operator has authorized in the kernel trust store. Neither the Runtime nor any Component SHALL hold, receive or use a private key, and no WIT contract SHALL carry key material or a signing operation.
 
+An operator-authorized key SHALL be authorized for the purposes the operator grants it: bundle publishing, campaign results, or both. A key that names no purpose carries both. A key authorized for one purpose SHALL be refused for the other, and the refusal SHALL name the purpose the key lacks.
+
 #### Scenario: A valid signature under an unauthorized key
 
 - **WHEN** a bundle's signature verifies under a publisher key the operator has not authorized
 - **THEN** the bundle is untrusted, and the decision names the unauthorized key identifier
+
+#### Scenario: A bundle publishing key signs a campaign result
+
+- **WHEN** a campaign result verifies under a key authorized only for bundle publishing
+- **THEN** the result is untrusted, and the decision names the key and the purpose it lacks
+
+#### Scenario: A campaign result key signs a bundle
+
+- **WHEN** a bundle verifies under a key authorized only for campaign results
+- **THEN** the bundle is untrusted, and the decision names the key and the purpose it lacks
 
 #### Scenario: A Component bundles its own key
 

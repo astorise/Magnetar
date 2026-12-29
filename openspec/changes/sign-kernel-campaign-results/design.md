@@ -61,9 +61,9 @@ promotions.
 
 ## Risks
 
-- A key authorized for bundles and for results can do both. The deployment
-  passes the store to `submit_campaign_result`, so it can give results a store
-  of their own.
+- A key authorized without a purpose can sign both bundles and results. An
+  operator narrows it with the `purposes` of its entry in the trust store, which
+  the submission and the tool's `verify` both check.
 - Nothing in the document says when it was measured. It names what it was
   measured against, and is refused once that no longer serves.
 
