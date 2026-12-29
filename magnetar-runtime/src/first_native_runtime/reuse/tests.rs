@@ -1159,6 +1159,46 @@ fn a_streaming_break_at_any_position_returns_exactly_the_streamed_tokens() {
     }
 }
 
+/// Whichever path generates, whether the caller lets it finish or stops it.
+/// The Runtime's own record says which sessions a request opened: the first is
+/// the request's, and the step path runs in a second one.
+#[test]
+fn a_result_names_the_session_of_its_request() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abababab");
+    let greedy = GenerationParameters::greedy();
+    for parameters in [
+        greedy.clone(),
+        greedy.clone().with_speculation(speculative(4)),
+    ] {
+        for stopped in [false, true] {
+            let recorded = model.runtime.session_observations().len();
+            let generation = model
+                .generate_streaming(request(&tokens, parameters.clone(), 4), None, &mut |_| {
+                    if stopped {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .expect("streaming generation succeeds");
+            assert_eq!(
+                generation.result.output.finish_reason == FinishReason::Cancelled,
+                stopped
+            );
+            let session_of = |kind| {
+                let mut recorded = model.runtime.session_observations().range(recorded..);
+                recorded
+                    .find(|observation| observation.kind == kind)
+                    .and_then(|observation| observation.session.clone())
+            };
+            let session = generation.result.session;
+            assert!(session.is_some());
+            assert_eq!(session, session_of(SessionObservationKind::Created));
+        }
+    }
+}
+
 #[test]
 fn prefilled_target_hands_back_its_first_token_only_for_its_prompt() {
     let mut model = loaded_model();

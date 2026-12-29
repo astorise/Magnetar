@@ -1416,6 +1416,10 @@ pub struct GenerationResult {
     pub output: GenerationOutput,
     pub decoded_text: Option<String>,
     pub model_instance: Option<ModelInstanceId>,
+    /// The session of the request, also when it was cancelled: what a host
+    /// attributes the answer to. No other session of this process has its
+    /// name, and it is closed already when the generation opened it itself.
+    pub session: Option<InferenceSessionId>,
     pub cache_usage: CacheUsageSummary,
     pub redacted: bool,
     pub error: Option<String>,
@@ -1432,6 +1436,7 @@ impl GenerationResult {
             output,
             decoded_text: None,
             model_instance: None,
+            session: None,
             cache_usage: CacheUsageSummary::default(),
             redacted: true,
             error,
@@ -1445,6 +1450,11 @@ impl GenerationResult {
 
     pub fn with_model_instance(mut self, instance: ModelInstanceId) -> Self {
         self.model_instance = Some(instance);
+        self
+    }
+
+    pub fn with_session(mut self, session: Option<InferenceSessionId>) -> Self {
+        self.session = session;
         self
     }
 
@@ -2269,7 +2279,9 @@ fn run_generation_loop_inner(
             correlation_id,
         );
     }
-    Ok(GenerationResult::new(output).with_cache_usage(cache_usage))
+    Ok(GenerationResult::new(output)
+        .with_session(request.session.clone())
+        .with_cache_usage(cache_usage))
 }
 
 // ---------------------------------------------------------------------
