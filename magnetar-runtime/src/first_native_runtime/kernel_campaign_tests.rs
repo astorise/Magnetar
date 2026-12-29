@@ -16,7 +16,7 @@ use crate::kernel_artifact_manifest::{KernelBlobDigest, KernelManifestError};
 use crate::kernel_artifact_source::signed_digest_string;
 use crate::kernel_delivery::DeliveredKernel;
 use crate::kernel_delivery::tests::{ARCHITECTURE, ScriptedProvider};
-use crate::kernel_execution_trust::{KernelTrustOutcome, KernelTrustStore};
+use crate::kernel_execution_trust::{KernelTrustOutcome, KernelTrustStore, SigningPurpose};
 use crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME;
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardComparison, GuardSet, ObservationOutcome, PromotionDecision,
@@ -376,6 +376,15 @@ struct Submission {
     trust: KernelTrustStore,
 }
 
+/// The store that authorizes `key` to publish bundles only.
+fn bundle_only_signers() -> KernelTrustStore {
+    KernelTrustStore::default().trust_publisher_key_for(
+        key().verifying_key().to_bytes(),
+        PublisherIdentity::new("optimization-plane"),
+        &[SigningPurpose::BundlePublishing],
+    )
+}
+
 /// `document`, signed by the authorized key.
 fn signed(document: String) -> Submission {
     Submission {
@@ -423,6 +432,18 @@ fn pinned(submission: Submission) -> Submission {
 }
 
 const CASES: &[Case] = &[
+    (
+        "a key authorized for bundle publishing only",
+        |campaign| {
+            let document = result(campaign).to_string();
+            Submission {
+                signature: Some(sign_with(&key(), &document)),
+                document,
+                trust: bundle_only_signers(),
+            }
+        },
+        |refusal| untrusted(refusal, KernelTrustOutcome::Untrusted),
+    ),
     ("unsigned", unsigned, |refusal| {
         *refusal == KernelCampaignRefusal::Unsigned
     }),
@@ -763,6 +784,23 @@ const CASES: &[Case] = &[
         |refusal| *refusal == KernelCampaignRefusal::Target(TuningPromotionError::ZeroDriverMajor),
     ),
 ];
+
+#[test]
+fn a_key_authorized_for_campaign_results_promotes_a_result() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let document = result(&campaign).to_string();
+    let signature = sign_with(&key(), &document);
+    let trust = KernelTrustStore::default().trust_publisher_key_for(
+        key().verifying_key().to_bytes(),
+        PublisherIdentity::new("optimization-plane"),
+        &[SigningPurpose::CampaignResult],
+    );
+    let record =
+        submit(&mut campaign, &document, Some(&signature), &trust, false).expect("admitted");
+    assert!(record.promoted);
+    campaign.assert_serves(Some(&next));
+}
 
 #[test]
 fn a_refused_result_changes_neither_what_serves_nor_the_report() {
