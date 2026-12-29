@@ -445,7 +445,7 @@ When the bound configuration declares latent attention, mixed expert layers or e
 
 ### Requirement: A Component May Serve Advisory Expert Priors
 
-A Model Component MAY export `expert-priors`, which returns for the active Model Instance a ranking of the `(layer, expert)` pairs of its mixture of experts, the most routed first, together with the layer count, the routed experts per layer and a source description. A ranking MAY leave pairs out: they rank after every pair it holds. The ranking SHALL be advisory: no token a Model Instance computes SHALL depend on whether it was exported, validated, handed to a Provider or used.
+A Model Component MAY export `expert-priors`, which returns for the active Model Instance a ranking of the `(layer, expert)` pairs of its mixture of experts, the most routed first, together with the layer count, the routed experts per layer and a source description. A ranking MAY leave pairs out: they rank after every pair it holds. A ranking that names a pair twice, or a pair outside the declared layers and experts, is refused whole: the Runtime does not skip the bad pair and keeps none of the ranking. The ranking SHALL be advisory: no token a Model Instance computes SHALL depend on whether it was exported, validated, handed to a Provider or used.
 
 #### Scenario: A Component does not export expert priors
 
