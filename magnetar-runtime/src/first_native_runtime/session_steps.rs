@@ -244,15 +244,14 @@ pub fn greedy_token_from_logits(logits: &[f32]) -> Option<TokenId> {
     best.map(|(index, _)| index as TokenId)
 }
 
-/// Keeps a step until its token commits; returns the step's logits.
-fn park_step(
+/// Adds the pinned dispatches among `events` to the session's counts. Every
+/// path that executes a graph for the session calls it: a step, a span of
+/// the prompt, a verification pass.
+pub(super) fn count_pinned_dispatches(
     session: &mut FirstNativeStepSession,
-    step: RuntimeModelExecutionStep,
-    next: FirstNativeStepPhase,
-) -> Vec<f32> {
-    let logits = step.logits.clone();
-    for kernel in step
-        .node_events
+    events: &[PerNodeCausalEvent],
+) {
+    for kernel in events
         .iter()
         .filter_map(|event| event.pinned_kernel.as_ref())
     {
@@ -263,6 +262,16 @@ fn park_step(
             }
         }
     }
+}
+
+/// Keeps a step until its token commits; returns the step's logits.
+fn park_step(
+    session: &mut FirstNativeStepSession,
+    step: RuntimeModelExecutionStep,
+    next: FirstNativeStepPhase,
+) -> Vec<f32> {
+    let logits = step.logits.clone();
+    count_pinned_dispatches(session, &step.node_events);
     session.pending = Some(step);
     session.phase = next;
     logits
