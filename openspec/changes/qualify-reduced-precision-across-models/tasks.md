@@ -2,6 +2,7 @@
 
 - [ ] 1.1 Record in `design.md` the exact initial profile: the checkpoints, contexts and the card of each task below, and that no task of the archived `execute-native-half-precision` is ticked, moved or archived by this change.
 - [ ] 1.2 Decide the reference for a checkpoint that does not fit dequantized (Mistral 7B `Q4_K_M`) and show, on the checkpoints that fit, that the packed `f32` path equals the dequantized reference on every text; record both in `design.md`.
+  - Note (2026-12-29): the suite takes the packed `f32` path as the reference with `MAGNETAR_PACKED_QUALITY_REFERENCE=packed` (workflow input `packed_reference`); the default is unchanged. Tests: `a_packed_reference_runs_no_dequantized_path_and_starts_with_the_default`, `a_misspelt_reference_is_refused_and_not_run_as_the_default` (`integration-tests/production-loading/src/tests_packed_weights_quality.rs`). Unticked: the packed path equals the dequantized one on every text of six runs (8 of 8 each, the four of task 3.1 and runs 52501312286 and 51680853135), and `design.md` does not record it yet.
 
 ## 2. Half-precision and packed weights in one model
 
@@ -11,9 +12,12 @@
 
 ## 3. Packed activations across checkpoints and lengths
 
-- [ ] 3.1 Run the packed-weights suite on Qwen2.5 1.5B `Q4_K_M` and `Q5_K_M` at 2048 and 4096 tokens (`MAGNETAR_KV_QUALITY_CASES`), one GPU run at a time, and cite each run.
+- [x] 3.1 Run the packed-weights suite on Qwen2.5 1.5B `Q4_K_M` and `Q5_K_M` at 2048 and 4096 tokens (`MAGNETAR_KV_QUALITY_CASES`), one GPU run at a time, and cite each run.
+  - Runs (2026-12-29, RTX 3060, 8 texts each, all green): 52562338168 (`Q4_K_M`, 2048, `main` at `20ea86fe`), 52567154436 (`Q5_K_M`, 2048, `0cea405e`), 52570295858 (`Q4_K_M`, 4096, `8483c723`), 52574257585 (`Q5_K_M`, 4096, `f8d96d36`). Packed with `f32` activations gave the same 128 greedy tokens on 8 of 8 texts in each; with int8 activations on 5, 3, 3 and 7 of 8. The time per token with int8 was higher than with `f32` in all four (7.02 against 6.33, 8.19 against 7.05, 8.17 against 7.43, 9.31 against 8.18 ms).
 - [ ] 3.2 Run it on Gemma 4 E2B `q4_0` at the largest context that fits dequantized; record the context that does not fit.
+  - Note (2026-12-29): run 52581322294 (2048 tokens, `main` at `f8d96d36`) failed before any text: loading the dequantized reference ran the card out of memory (`CUDA_ERROR_OUT_OF_MEMORY` writing `layers.26.per_layer_embedding`). No context fits dequantized, so the run is to be made with the packed reference (task 1.2).
 - [ ] 3.3 Run it on Mistral 7B `Q4_K_M` against the reference of task 1.2.
+  - Note (2026-12-29): not run: the suite loaded the dequantized reference first, which does not fit the card; it needs `packed_reference`.
 - [ ] 3.4 Report per checkpoint and length: texts with the same greedy tokens, perplexity change, logit error, time per token, and the first differing token of each text that differs. Add the rows to the table of `qualify-real-checkpoint-performance/design.md`, and say which cases were not run.
 - [ ] 3.5 If the `f32` default changes a token on any case, record it in `docs/owner-decisions.md` as a reason to reopen J2 for that format; do not change the default in this change.
 
