@@ -80,7 +80,8 @@ pub use kernel_delivery::{
     KernelPinCause, KernelPinChange, KernelPinRefusal, KernelPinRefusalReason,
     KernelPreparationTicket, KernelPromotionError, KernelPromotionHold, KernelPromotionReport,
     KernelPromotionResume, KernelRevocation, KernelSwapError, KernelSwapReport, KernelSwapState,
-    KernelSwapStatus, PreparedKernelDelivery,
+    KernelSwapStatus, PreparedKernelDelivery, campaign_signature_document,
+    parse_campaign_signature,
 };
 pub mod kernel_execution_config;
 pub use magnetar_kernel::kernel_measured_selection;

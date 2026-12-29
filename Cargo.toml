@@ -31,6 +31,9 @@
 #
 # `tools/layering-check` (`layer-and-split-runtime-crate`) depends on
 # `syn`/`toml` only, so it belongs here for the same reason.
+#
+# `tools/campaign-result` (`sign-kernel-campaign-results`) depends on
+# magnetar-runtime and its layers only, so it belongs here for the same reason.
 members = [
     "magnetar-engine",
     "magnetar-core",
@@ -45,5 +48,6 @@ members = [
     "tools/inference-qualification",
     "tools/layering-check",
     "tools/cache-policy-sim",
+    "tools/campaign-result",
 ]
 resolver = "2"
