@@ -9,7 +9,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Reuse qualification, artifact signing and ingestion rather than adding a privileged runtime compiler. Run budgeted campaigns outside decode, canary eligible candidates, then publish immutable generations with hysteresis and rollback.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
@@ -26,15 +26,15 @@ None by default; profile-specific replacements, where required, are enumerated i
 Owning layer: External Optimization Plane; Runtime admission and promotion. Implementation may span Magnetar and the appropriate pinned Component, Provider, Format or Loader repositories; submodule revisions are updated only after their own validation. No runtime code, dependencies, WIT or canonical specifications are changed by this proposal.
 
 Existing contracts to reuse:
-- [`kernel-autotuning`](../../specs/kernel-autotuning/spec.md)
-- [`kernel-optimization-orchestration`](../../specs/kernel-optimization-orchestration/spec.md)
-- [`generated-kernel-qualification`](../../specs/generated-kernel-qualification/spec.md)
-- [`kernel-artifact-ingestion`](../../specs/kernel-artifact-ingestion/spec.md)
+- [`kernel-autotuning`](../../../specs/kernel-autotuning/spec.md)
+- [`kernel-optimization-orchestration`](../../../specs/kernel-optimization-orchestration/spec.md)
+- [`generated-kernel-qualification`](../../../specs/generated-kernel-qualification/spec.md)
+- [`kernel-artifact-ingestion`](../../../specs/kernel-artifact-ingestion/spec.md)
 
 ## Dependencies
 
-- `C01`: [`select-kernels-from-measured-context`](../select-kernels-from-measured-context/proposal.md).
-- `C05`: [`select-kernels-from-measured-context`](../select-kernels-from-measured-context/proposal.md).
+- `C01`: [`select-kernels-from-measured-context`](../2026-12-29-select-kernels-from-measured-context/proposal.md).
+- `C05`: [`select-kernels-from-measured-context`](../2026-12-29-select-kernels-from-measured-context/proposal.md).
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
