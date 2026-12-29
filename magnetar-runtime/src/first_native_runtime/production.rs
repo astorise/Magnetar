@@ -1,5 +1,7 @@
 //! Production generation: Component artifact resolution, loaded models, generation requests and streaming.
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+use super::text_deltas::TextDeltas;
 use super::*;
 
 /// The tokenization of a production generation's prompt
@@ -2505,31 +2507,8 @@ impl ProductionLoadedModel {
             return self.generate_streaming_by_steps(request, chat_formatter, on_event);
         }
         let mut prepared = self.prepare_generation(request, chat_formatter)?;
-        let prepared_tokenizer = self.fixture.tokenizer.clone();
-        let mut generated_so_far: Vec<TokenId> = Vec::new();
-        let mut previously_emitted_text = String::new();
-        let mut on_token = |token_id: TokenId| -> std::ops::ControlFlow<()> {
-            generated_so_far.push(token_id);
-            let full_text = decode_tokens_streaming(
-                &prepared_tokenizer,
-                StreamingDecodeRequest::new(generated_so_far.clone()),
-            )
-            .map(|decoded| decoded.text)
-            .ok();
-            let text_delta = full_text.as_ref().and_then(|full_text| {
-                full_text
-                    .strip_prefix(previously_emitted_text.as_str())
-                    .filter(|delta| !delta.is_empty())
-                    .map(str::to_string)
-            });
-            if let Some(full_text) = full_text {
-                previously_emitted_text = full_text;
-            }
-            on_event(GenerationStreamEvent::Token {
-                token_id,
-                text_delta,
-            })
-        };
+        let mut deltas = TextDeltas::new(self.fixture.tokenizer.clone());
+        let mut on_token = |token_id: TokenId| on_event(deltas.event(token_id));
         let mut execution_plans = RuntimeGenerationExecutionPlans {
             prefill: &mut prepared.prepared_plans.prefill,
             decode: &mut prepared.prepared_plans.decode,
@@ -2913,11 +2892,11 @@ pub(super) struct PreparedResidentProductionGeneration {
 /// An incrementally-delivered production generation event
 /// (`stream-production-generation-events`): `Token` is delivered once per
 /// produced token, in production order, carrying an incremental,
-/// tokenizer-decoded text delta (`Tokenizer::streaming_decode`'s own
-/// UTF-8-boundary-safe accumulation -- never a duplicated or truncated
-/// character); `Finished` is delivered exactly once, after the last
-/// `Token`, whether generation ended by a stop condition, the token
-/// budget, or caller-requested cancellation.
+/// tokenizer-decoded text delta. A character that spans several tokens is
+/// delivered whole, by the token that completes it; one that the generation
+/// leaves incomplete is in no delta. `Finished` is delivered exactly once,
+/// after the last `Token`, whether generation ended by a stop condition, the
+/// token budget, or caller-requested cancellation.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum GenerationStreamEvent {
@@ -2961,45 +2940,8 @@ pub fn run_production_qwen_generation_for_provider_streaming(
         provider,
     )?;
 
-    // Not built on `Tokenizer::streaming_decode`/`StreamingDecodeState`:
-    // the real production tokenizer (`loaders/huggingface`'s
-    // `HuggingFaceTokenizer`, reached through `FixtureTokenizer`'s
-    // delegate) does not implement genuine incremental decode -- its
-    // `decode()` ignores `streaming_state` entirely and simply decodes
-    // whatever token slice it is given, discovered via this change's own
-    // multi-token streaming test producing "!chi!" (per-token decode,
-    // losing the underlying BPE decoder's inter-token joining) instead of
-    // the correct "! c hi !" (whole-sequence decode). Full-redecoding the
-    // cumulative token list every step and diffing against the
-    // previously emitted text is slower (`O(n)` work per step) but is
-    // correct for any `Tokenizer` implementation, including one that
-    // (like the real production tokenizer today) carries no genuine
-    // incremental state at all.
-    let prepared_tokenizer = prepared.fixture.tokenizer.clone();
-    let mut generated_so_far: Vec<TokenId> = Vec::new();
-    let mut previously_emitted_text = String::new();
-    let mut on_token = |token_id: TokenId| -> std::ops::ControlFlow<()> {
-        generated_so_far.push(token_id);
-        let full_text = decode_tokens_streaming(
-            &prepared_tokenizer,
-            StreamingDecodeRequest::new(generated_so_far.clone()),
-        )
-        .map(|decoded| decoded.text)
-        .ok();
-        let text_delta = full_text.as_ref().and_then(|full_text| {
-            full_text
-                .strip_prefix(previously_emitted_text.as_str())
-                .filter(|delta| !delta.is_empty())
-                .map(str::to_string)
-        });
-        if let Some(full_text) = full_text {
-            previously_emitted_text = full_text;
-        }
-        on_event(GenerationStreamEvent::Token {
-            token_id,
-            text_delta,
-        })
-    };
+    let mut deltas = TextDeltas::new(prepared.fixture.tokenizer.clone());
+    let mut on_token = |token_id: TokenId| on_event(deltas.event(token_id));
 
     let mut execution_plans = RuntimeGenerationExecutionPlans {
         prefill: &mut prepared.prepared_plans.prefill,

@@ -221,8 +221,11 @@ An embedder crate depends on:
 
    `Token` events are delivered in production order, one per generated
    token, with an incremental text delta already decoded through the real
-   tokenizer -- concatenating every delivered `text_delta` reconstructs
-   `outcome.text` exactly. Exactly one `Finished` event follows the last
+   tokenizer. A character that spans several tokens, as many emoji do, is
+   delivered whole by the token that completes it. Concatenating every
+   delivered `text_delta` reconstructs `outcome.text`, except for a last
+   character that the generation left incomplete: `outcome.text` ends with
+   U+FFFD in its place. Exactly one `Finished` event follows the last
    `Token`, carrying the same `finish_reason`/`usage` `outcome.result.output`
    itself reports, regardless of whether generation ended by a stop
    condition, the token budget, or the callback requesting cancellation.
