@@ -470,8 +470,9 @@ about 45 s in that run (log lines 07:11:16.9 to 07:12:01.5), and the tuning
 campaign after the second trial about 14 s of it (07:11:47.9 to 07:12:01.5),
 of which 9.8 s were charged as compute. The three tests of the suite took
 176.7 s together. The GPU step's timestamps do not separate the tests, so
-these figures come from the log. The cause of the late first token is task 3.6
-of `serve-kernel-bundles-and-swap-generations`.
+these figures come from the log. The cause of the late first token is still open:
+it is task 3.6 of `serve-kernel-bundles-and-swap-generations`, which stays unticked
+(issue #754 is closed).
 
 ### Hold
 

@@ -749,7 +749,8 @@ impl ProductionLoadedModel {
     /// Runs the workload twice and times the second pass. A change of pins
     /// ends every cached plan, so the first pass prepares them again, and it
     /// leaves both arms in the same state whatever ran before the step. Its
-    /// failures, its tokens and its memory count like the second's.
+    /// failures, its tokens and its memory count like the second's. A first
+    /// pass that counted a failure is not timed: the request is not run twice.
     fn measure(
         &mut self,
         trial: &mut KernelTrial,
@@ -761,12 +762,19 @@ impl ProductionLoadedModel {
         if settling.unreported {
             return Err(KernelTrialError::NoFreeMemory);
         }
-        let mut pass = self.run_workload(trial)?;
-        trial.note_free_memory(pass.least_free);
-        if pass.unreported {
-            return Err(KernelTrialError::NoFreeMemory);
-        }
-        pass.read(settling.least_free);
+        let timed = if settling.errors > 0 {
+            None
+        } else {
+            let mut pass = self.run_workload(trial)?;
+            trial.note_free_memory(pass.least_free);
+            if pass.unreported {
+                return Err(KernelTrialError::NoFreeMemory);
+            }
+            pass.read(settling.least_free);
+            Some(pass)
+        };
+        let passes = if timed.is_some() { 2 } else { 1 };
+        let pass = timed.as_ref().unwrap_or(&settling);
         let no_latency = KernelTrialError::NoLatency { arm };
         let [primary, ttft, tpot, p95] =
             latencies(&pass.timings, trial.workload.primary).ok_or(no_latency.clone())?;
@@ -786,8 +794,8 @@ impl ProductionLoadedModel {
             tpot_us: tpot,
             p95_latency_us: p95,
             peak_memory_bytes: peak,
-            errors: settling.errors + pass.errors,
-            requests: 2 * trial.workload.requests.len() as u64,
+            errors: settling.errors + timed.as_ref().map_or(0, |pass| pass.errors),
+            requests: passes * trial.workload.requests.len() as u64,
             correct: !trial.arms[index].diverged
                 && settling.matches(&trial.reference)
                 && pass.matches(&trial.reference),
