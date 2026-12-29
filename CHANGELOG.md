@@ -5,6 +5,7 @@
 ### Added
 
 - `magnetar-runtime` local inference runtime baseline.
+- `FirstNativeStepSession::pinned_kernel_dispatches` reports, per pinned Kernel, how many dispatches the session's steps made under its plans' pins.
 - `magnetar-cli` boundary harness for local run, chat, model, provider,
   device, and serve workflows.
 - Runtime contracts for Component, Capability, Provider, Device, Resource
