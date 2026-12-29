@@ -1,8 +1,8 @@
 ## 1. Scope and compatibility
 
-- [ ] 1.1 Reconcile A05 with the existing contracts linked in proposal.md and record the exact initial supported profile.
-- [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.1 Reconcile A05 with the existing contracts linked in proposal.md and record the exact initial supported profile. Recorded in design.md, "Initial supported profile".
+- [x] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets. Confirmed in design.md, "Dependencies, hardware, thresholds and budgets": A01 is met, and no latency objective is set.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation. No WIT change. The Rust result of a generation gains the name of its session (`GenerationResult::session`, test `a_result_names_the_session_of_its_request`).
 
 ## 2. A05 Production CLI and minimal service
 
