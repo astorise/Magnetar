@@ -21,7 +21,7 @@ What the change qualifies, by decision I8, taken under the owner's delegation an
 
 Tensor Core matmuls read `bf16` weights. An F16 weight takes the CUDA-core Kernels: the matrices it was added for are an embedding table and an output head, and a prefill computes the head for its last row only.
 
-Evidence for the Tensor Core paths: the CUDA Provider's Tensor Core tests return early without a Device, so a run without a GPU proves nothing about them; only the GPU runs prove them.
+Evidence for the Tensor Core paths: the CUDA Provider's Tensor Core tests return early without a Device, so a run without a GPU proves nothing about them; only the GPU runs prove them, and a CPU-only CI reports them as passed, not as skipped, because `kernels_or_skip` in `providers/cuda/src/tests_conformance.rs` returns before any assertion without printing `SKIPPED` and without failing under `MAGNETAR_REQUIRE_CUDA=1` (for example `tensor_core_matmul_keeps_f32_activation_precision`, `tensor_core_matmul_keeps_activations_near_f32_max_finite`, `tensor_core_attention_keeps_large_finite_values_finite` and `long_prefill_matmuls_run_in_row_blocks`).
 
 F16 storage is in astorise/Magnetar-provider-CUDA#128 and astorise/Magnetar-provider-CPU#55, pinned by astorise/Magnetar#594 (`providers/cuda` f4226e3f, `providers/cpu` d104e15a in `repositories.lock`). Both Providers store a matrix of at least 65,536 values as F16 bits only when every value is exactly representable in F16 (exact-only); a bfloat16-exact matrix is stored as bfloat16 bits first. Smaller weights, and any weight not exact in either encoding, stay `f32`.
 
