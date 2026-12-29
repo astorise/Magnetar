@@ -107,6 +107,10 @@ pub struct FirstNativeStepSession {
     /// request's, so every selection is the generation loop's for that
     /// request (`GenerationParameters::greedy` until the caller sets them).
     selection: GenerationParameters,
+    /// How many pinned dispatches each pinned Kernel served in this session's
+    /// steps, under the pin sets of its plans. A plan keeps the pins it was
+    /// prepared under, so a swap of the pins later leaves them as they were.
+    pinned_dispatched: BTreeMap<KernelId, usize>,
 }
 
 /// A verification pass between its run and its commit.
@@ -141,6 +145,13 @@ impl FirstNativeStepSession {
 
     pub fn phase(&self) -> FirstNativeStepPhase {
         self.phase
+    }
+
+    /// The pinned dispatches this session's steps have made so far, by
+    /// Kernel. A step counts each dispatch of a Kernel its plan pins; a step
+    /// replayed from a recording dispatches none, so counts none.
+    pub fn pinned_kernel_dispatches(&self) -> &BTreeMap<KernelId, usize> {
+        &self.pinned_dispatched
     }
 
     /// The tokens this session committed, in generation order.
@@ -233,6 +244,26 @@ pub fn greedy_token_from_logits(logits: &[f32]) -> Option<TokenId> {
     best.map(|(index, _)| index as TokenId)
 }
 
+/// Adds the pinned dispatches among `events` to the session's counts. Every
+/// path that executes a graph for the session calls it: a step, a span of
+/// the prompt, a verification pass.
+pub(super) fn count_pinned_dispatches(
+    session: &mut FirstNativeStepSession,
+    events: &[PerNodeCausalEvent],
+) {
+    for kernel in events
+        .iter()
+        .filter_map(|event| event.pinned_kernel.as_ref())
+    {
+        match session.pinned_dispatched.get_mut(kernel) {
+            Some(count) => *count += 1,
+            None => {
+                session.pinned_dispatched.insert(kernel.clone(), 1);
+            }
+        }
+    }
+}
+
 /// Keeps a step until its token commits; returns the step's logits.
 fn park_step(
     session: &mut FirstNativeStepSession,
@@ -240,6 +271,7 @@ fn park_step(
     next: FirstNativeStepPhase,
 ) -> Vec<f32> {
     let logits = step.logits.clone();
+    count_pinned_dispatches(session, &step.node_events);
     session.pending = Some(step);
     session.phase = next;
     logits
