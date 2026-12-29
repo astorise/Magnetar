@@ -30,6 +30,25 @@ pub const TRUST_STORE_DOCUMENT_SCHEMA: &str = "magnetar-component-trust";
 /// Version of that document, as `magnetar-engine` checks it.
 pub const TRUST_STORE_DOCUMENT_SCHEMA_VERSION: u64 = 1;
 
+/// What an authorized key may sign. A key authorized without a purpose list
+/// carries both.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum SigningPurpose {
+    /// A kernel bundle, by its manifest digest.
+    BundlePublishing,
+    /// A campaign result document (`magnetar.kernel-campaign-result.v1`).
+    CampaignResult,
+}
+
+impl SigningPurpose {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::BundlePublishing => "bundle publishing",
+            Self::CampaignResult => "campaign results",
+        }
+    }
+}
+
 /// Trust store for kernel bundles. Trusted publisher keys and revocations
 /// come from the operator's trust-store document. Pinned manifest digests are
 /// set in code, for development only.
@@ -41,6 +60,9 @@ pub struct KernelTrustStore {
     pub revoked_manifest_digests: BTreeSet<String>,
     /// Ed25519 keys the operator authorized, by key id.
     pub trusted_publisher_keys: BTreeMap<String, (VerifyingKeyBytes, PublisherIdentity)>,
+    /// Purposes narrowed by the operator, by key id. A key listed here may
+    /// sign only the purposes in its set; a key not listed carries both.
+    pub key_purposes: BTreeMap<String, BTreeSet<SigningPurpose>>,
     /// Key ids whose signatures are rejected outright.
     pub revoked_keys: BTreeSet<String>,
 }
@@ -93,13 +115,31 @@ impl KernelTrustStore {
         self
     }
 
+    /// Authorizes a key for every purpose.
     pub fn trust_publisher_key(
         mut self,
         public_key: VerifyingKeyBytes,
         publisher: PublisherIdentity,
     ) -> Self {
+        let key_id = key_id_for(&public_key);
+        self.key_purposes.remove(&key_id);
         self.trusted_publisher_keys
-            .insert(key_id_for(&public_key), (public_key, publisher));
+            .insert(key_id, (public_key, publisher));
+        self
+    }
+
+    /// Authorizes a key for the given purposes only.
+    pub fn trust_publisher_key_for(
+        mut self,
+        public_key: VerifyingKeyBytes,
+        publisher: PublisherIdentity,
+        purposes: &[SigningPurpose],
+    ) -> Self {
+        let key_id = key_id_for(&public_key);
+        self.key_purposes
+            .insert(key_id.clone(), purposes.iter().copied().collect());
+        self.trusted_publisher_keys
+            .insert(key_id, (public_key, publisher));
         self
     }
 
@@ -141,6 +181,11 @@ impl KernelTrustStore {
             if declared_key_id.to_ascii_lowercase() != actual_key_id {
                 return Err(KernelTrustStoreError::KeyIdMismatch);
             }
+            if let Some(purposes) = entry.purposes {
+                store
+                    .key_purposes
+                    .insert(actual_key_id.clone(), purposes.into_iter().collect());
+            }
             store.trusted_publisher_keys.insert(
                 actual_key_id,
                 (public_key, PublisherIdentity::new(entry.publisher.name)),
@@ -154,13 +199,31 @@ impl KernelTrustStore {
         Ok(store)
     }
 
+    /// Whether `key_id` may sign for `purpose`.
+    fn key_allows(&self, key_id: &str, purpose: SigningPurpose) -> bool {
+        self.key_purposes
+            .get(key_id)
+            .is_none_or(|purposes| purposes.contains(&purpose))
+    }
+
     /// Evaluates a bundle by its manifest digest and its signature record, if
-    /// any. Order matches the Component store: revoked digest, pinned digest,
-    /// then the signature (revoked key, unauthorized key, verification).
-    /// Envelope metadata is not an input: a claim that does not verify is not
-    /// trust.
+    /// any, for bundle publishing. See [`Self::evaluate_for`].
     pub fn evaluate(
         &self,
+        manifest_digest: &KernelBlobDigest,
+        signature: Option<&SignatureRecord>,
+    ) -> KernelTrustDecision {
+        self.evaluate_for(SigningPurpose::BundlePublishing, manifest_digest, signature)
+    }
+
+    /// Evaluates a digest and its signature record, if any, for `purpose`.
+    /// Order matches the Component store: revoked digest, pinned digest,
+    /// then the signature (revoked key, unauthorized key, purpose, verification).
+    /// Envelope metadata is not an input: a claim that does not verify is not
+    /// trust.
+    pub fn evaluate_for(
+        &self,
+        purpose: SigningPurpose,
         manifest_digest: &KernelBlobDigest,
         signature: Option<&SignatureRecord>,
     ) -> KernelTrustDecision {
@@ -199,6 +262,18 @@ impl KernelTrustStore {
                 )
             };
         };
+        if !self.key_allows(&key_id, purpose) {
+            return KernelTrustDecision {
+                key_id: Some(key_id.clone()),
+                ..KernelTrustDecision::new(
+                    KernelTrustOutcome::Untrusted,
+                    format!(
+                        "signing key {key_id} is not authorized for {}",
+                        purpose.describe()
+                    ),
+                )
+            };
+        }
         match verify_signature(record, public_key, &digest) {
             SignatureVerification::Verified => KernelTrustDecision {
                 outcome: KernelTrustOutcome::Trusted,
@@ -391,6 +466,8 @@ struct TrustStoreDocument {
 struct TrustedPublisherKeyEntry {
     public_key: String,
     publisher: TrustedPublisherName,
+    /// None when the entry names no purposes: the key carries both.
+    purposes: Option<BTreeSet<SigningPurpose>>,
 }
 
 struct TrustedPublisherName {
@@ -421,8 +498,32 @@ impl TrustedPublisherKeyEntry {
             publisher: TrustedPublisherName {
                 name: expect_string(required(publisher, "name")?, "name")?,
             },
+            purposes: optional_purposes(entry)?,
         })
     }
+}
+
+/// The optional `purposes` of a key entry: a non-empty sequence of
+/// `bundle_publishing` and `campaign_result`.
+fn optional_purposes(map: &Map<String, Value>) -> Result<Option<BTreeSet<SigningPurpose>>, String> {
+    let Some(tree) = map.get("purposes") else {
+        return Ok(None);
+    };
+    let items = tree
+        .as_array()
+        .ok_or_else(|| invalid_type("purposes", "a sequence"))?;
+    let mut purposes = BTreeSet::new();
+    for item in items {
+        purposes.insert(match expect_string(item, "purposes")?.as_str() {
+            "bundle_publishing" => SigningPurpose::BundlePublishing,
+            "campaign_result" => SigningPurpose::CampaignResult,
+            other => return Err(format!("unknown signing purpose `{other}`")),
+        });
+    }
+    if purposes.is_empty() {
+        return Err("`purposes` names no purpose".into());
+    }
+    Ok(Some(purposes))
 }
 
 fn required<'a>(map: &'a Map<String, Value>, field: &str) -> Result<&'a Value, String> {
