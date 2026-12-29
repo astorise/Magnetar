@@ -267,7 +267,7 @@ impl KernelCampaignResult {
     /// The JSON document of this result, whose exact bytes are what is signed.
     /// [`Self::parse`] gives this result back, unless it was built by hand with
     /// an identifier that the parser refuses.
-    pub fn document(&self) -> String {
+    pub fn document(&self) -> Result<String, KernelCampaignRefusal> {
         let (architecture, cpu) = match self.target.device() {
             DeviceTarget::Accelerator { architecture } => (Some(architecture.clone()), None),
             DeviceTarget::Cpu { model, features } => {
@@ -275,7 +275,7 @@ impl KernelCampaignResult {
                 (None, Some(Cpu { model, features }))
             }
         };
-        to_json(&Document {
+        Ok(to_json(&Document {
             schema: KERNEL_CAMPAIGN_RESULT_SCHEMA.into(),
             id: self.id.clone(),
             operator: operator_value(&self.operator),
@@ -304,7 +304,7 @@ impl KernelCampaignResult {
             candidate_peak_memory_bytes: self.candidate_peak_memory_bytes,
             candidate_p95_latency_us: self.candidate_p95_latency_us,
             requested_privileges: self.requested_privileges.clone(),
-        })
+        })?)
     }
 
     /// Parses an untrusted document: its size and structure, then its fields.

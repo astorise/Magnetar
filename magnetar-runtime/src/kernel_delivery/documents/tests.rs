@@ -1,5 +1,7 @@
 //! Kept in its own file so coverage tooling classifies it as test source.
 
+use std::fs;
+
 use magnetar_core::artifact_signature::key_id_for;
 
 use super::*;
@@ -35,7 +37,7 @@ fn malformed_by<T: fmt::Debug>(read: Result<T, KernelDocumentError>, naming: &st
 #[test]
 fn a_malformed_signature_document_is_refused() {
     let signature = delivery("signature").signature.expect("signed");
-    let document = json_of(&kernel_signature_document(&signature));
+    let document = json_of(&kernel_signature_document(&signature).expect("written"));
     for (field, value, expected) in [
         ("algorithm", json!("rsa"), "unsupported algorithm 'rsa'"),
         ("signature", json!("ab"), "128 hex digits"),
@@ -72,7 +74,7 @@ fn a_malformed_signature_document_is_refused() {
     ));
 }
 
-/// What an operator has on disk for one bundle, beside the bundle itself.
+/// The text of each file an operator has for one bundle, beside the bundle.
 struct Files {
     trust: String,
     signature: String,
@@ -96,29 +98,39 @@ impl Files {
             trust: format!(
                 "schema: magnetar-component-trust\nschema_version: 1\ntrusted_publisher_keys:\n{entries}"
             ),
-            signature: kernel_signature_document(delivery.signature.as_ref().expect("signed")),
+            signature: kernel_signature_document(delivery.signature.as_ref().expect("signed"))
+                .expect("written"),
             evidence: qualification_evidence_document(&delivery.evidence[0]).expect("written"),
         }
     }
 
-    /// Delivers the bundle `digest` names from the configured directory. The
-    /// operator that it implements is the one its evidence names.
+    /// Writes the files and the bundle, then delivers what is read back. The
+    /// operator that the bundle implements is the one its evidence names.
     fn deliver(&self, delivery: &Delivery) -> Result<DeliveredKernel, KernelDeliveryError> {
-        let scratch = Scratch::new(&format!("documents-{}", delivery.identity.key().len()));
+        let digest = &delivery.identity.manifest_digest().value;
+        let scratch = Scratch::new(&format!("documents-{digest}"));
+        let through_a_file = |name: &str, text: &str| {
+            let path = scratch.0.join(name);
+            fs::write(&path, text).expect("writes");
+            fs::read_to_string(path).expect("reads")
+        };
+        let trust = through_a_file("trust.yaml", &self.trust);
+        let signature = through_a_file("signature.json", &self.signature);
+        let evidence = through_a_file("evidence.json", &self.evidence);
         let directory = scratch.dir("bundles");
         put(&directory, delivery, delivery);
         let (mut runtime, _) = runtime(configured(delivery, &[&directory]));
         let (source, descriptor) = runtime
             .resolve_kernel_bundle(delivery.identity.manifest_digest())
             .expect("resolved");
-        let evidence = parse_qualification_evidence(&self.evidence).expect("evidence");
+        let evidence = parse_qualification_evidence(&evidence).expect("evidence");
         let operator = evidence.operator.clone();
         runtime.deliver_kernel(
             &KernelDeliveryRequest {
                 source: &source,
                 descriptor: &descriptor,
-                trust: &KernelTrustStore::from_trust_store_document(&self.trust).expect("a store"),
-                signature: Some(&parse_kernel_signature(&self.signature).expect("a signature")),
+                trust: &KernelTrustStore::from_trust_store_document(&trust).expect("a store"),
+                signature: Some(&parse_kernel_signature(&signature).expect("a signature")),
                 evidence: &[evidence],
                 operator,
                 ..delivery.request()

@@ -21,6 +21,7 @@
   - Test: `a_check_refuses_what_every_runtime_with_this_store_would` (`tools/campaign-result/src/tests.rs`).
 - [x] 2.5 `tools/campaign-result`: `sign` and `verify`.
   - Tests: `tools/campaign-result/src/tests.rs`, `tools/campaign-result/tests/cli.rs`. Checked by hand with a key made by `openssl genpkey`; `openssl pkeyutl` verifies the signature.
+  - No file is read past the size limit of a kernel manifest (`a_file_longer_than_any_document_is_not_read_whole`), and a signature that cannot be written leaves no file (`a_signature_that_cannot_be_written_leaves_no_file`).
 
 ## 3. The path on a loaded model
 
@@ -28,6 +29,7 @@
   - Test: `a_campaign_ends_on_the_cpu_whatever_its_decisions` (`integration-tests/production-loading/src/tests_external_kernel/trial.rs`). The model is the tiny one these tests make, and its timings mean nothing, so no decision is asserted.
 - [x] 3.2 The same on a GPU, with the real checkpoint: `a_loaded_model_measures_real_kernels`, suite `external-kernel`.
   - Run 52476525818 (2026-12-29, commit 286d0dc1, RTX 3060, Qwen2.5-0.5B-Instruct): the result was made, signed, checked and submitted to the model that measured it, which decided `Reject(NotSignificant)`. That is the expected decision: the image computes what the built-in kernel does (gain -6 permille over 10 pairs). No signed result has promoted a kernel on a GPU, and none was carried to a second machine.
+  - The test asserts a rejection for one of three reasons: no significant gain, a gain below the offer, or a guard. Timings are noisy and the guards are read first, so to ask for `NotSignificant` alone would fail at random. The log of the run gives the reason.
 
 ## 4. Documentation
 

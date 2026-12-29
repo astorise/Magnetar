@@ -14,7 +14,7 @@
 ## 2. A delivery from files
 
 - [x] 2.1 A bundle, a trust store, a signature and evidence, all read from files, deliver a kernel; refusing evidence refuses it.
-  - Tests: `a_kernel_is_delivered_from_files_alone`, `evidence_read_from_a_file_refuses_as_the_bench_said`. The Provider is the scripted one.
+  - Tests: `a_kernel_is_delivered_from_files_alone`, `evidence_read_from_a_file_refuses_as_the_bench_said`. The Provider is the scripted one. The bundle, the trust store, the signature and the evidence are written to a directory and read back.
 - [x] 2.2 The same on a loaded model, which resolves the bundle.
   - Test: `a_delivered_norm_serves_a_model_without_a_device`, second route (`integration-tests/production-loading/src/tests_external_kernel.rs`). The tiny model on a stand-in for the Reference CPU; its trust store is built in memory.
 - [x] 2.3 The same on a GPU, with the real checkpoint: `external_kernel_serves_a_real_checkpoint`, suite `external-kernel`.

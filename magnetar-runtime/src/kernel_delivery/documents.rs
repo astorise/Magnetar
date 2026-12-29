@@ -144,9 +144,8 @@ pub(super) fn untrusted_document<T: for<'de> Deserialize<'de>>(
     serde_json::from_value(value).map_err(|error| malformed(error.to_string()))
 }
 
-pub(super) fn to_json(document: &impl Serialize) -> String {
-    // Strings, integers and booleans under string keys: nothing can fail.
-    serde_json::to_string_pretty(document).expect("a document of plain values")
+pub(super) fn to_json(document: &impl Serialize) -> Result<String, KernelDocumentError> {
+    serde_json::to_string_pretty(document).map_err(|error| malformed(error.to_string()))
 }
 
 /// The detached signature of a kernel bundle or of a campaign result, with the
@@ -183,7 +182,9 @@ pub fn parse_kernel_signature(text: &str) -> Result<SignatureRecord, KernelDocum
 }
 
 /// The JSON document of a signature, which [`parse_kernel_signature`] reads.
-pub fn kernel_signature_document(signature: &SignatureRecord) -> String {
+pub fn kernel_signature_document(
+    signature: &SignatureRecord,
+) -> Result<String, KernelDocumentError> {
     let hex = signature.signature.iter();
     to_json(&SignatureDocument {
         algorithm: SIGNATURE_ALGORITHM.into(),
@@ -379,7 +380,7 @@ pub fn qualification_evidence_document(
         },
         status,
         reason: record.revocation_reason.clone(),
-    });
+    })?;
     // Whatever the document has no field for is found here.
     if parse_qualification_evidence(&text).as_ref() == Ok(evidence) {
         Ok(text)

@@ -154,7 +154,7 @@ fn through_files(
     };
     let signature = through(
         "signature.json",
-        kernel_signature_document(&bundle.signature),
+        kernel_signature_document(&bundle.signature).expect("written"),
     );
     let written = qualification_evidence_document(evidence).expect("the bench's evidence");
     let evidence = through("evidence.json", written);
