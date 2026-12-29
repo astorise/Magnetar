@@ -25,7 +25,7 @@ A descriptor marked `embedded` SHALL be read through `read-chunk` only. A descri
 #### Scenario: A resolvable bundle without a configured source
 
 - **WHEN** a Component lists a `resolvable` bundle and no OCI source is configured
-- **THEN** the bundle stays discovered and unavailable, and the Runtime makes no network request
+- **THEN** the bundle stays discovered and unavailable, and the Runtime makes no network request (a design rule: no test checks the absence of a network request)
 
 #### Scenario: The same bundle embedded and from OCI
 
@@ -35,6 +35,8 @@ A descriptor marked `embedded` SHALL be read through `read-chunk` only. A descri
 ### Requirement: OCI Sources Are Local Image Layouts
 
 An authorized OCI source SHALL be an OCI image layout in a directory the operator configures. The Runtime SHALL read it from disk, SHALL make no network request for it, and SHALL not follow a tag. It SHALL find a bundle by the kernel manifest digest its image manifest names, and SHALL treat that name, the sizes and the digests in the layout as claims that the gateway and the ingestion check.
+
+Test status of the rules in this requirement: "makes no network request" and "does not follow a tag" are design rules without a test. The layout code reads files only and reads no tag annotation, but no test asserts either. "Treat that name ... as claims" is tested for the name by `an_image_that_names_another_bundle_never_reaches_the_provider` (`magnetar-runtime/src/kernel_bundle_layout/tests.rs`); the test does not cover the sizes or the tag.
 
 #### Scenario: A layout whose blob was altered
 
