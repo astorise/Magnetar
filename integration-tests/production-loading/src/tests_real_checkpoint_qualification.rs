@@ -1283,7 +1283,7 @@ fn real_checkpoint_device_sampling_comparison() {
             };
             let (expected, .., control) = run(false);
             check_host(&control);
-            let (_, .., mut last_device) = run(true);
+            let (.., mut last_device) = run(true);
             check_device(&last_device, control.decode_steps);
             device_runs.push((*label, *greedy_hook, *expect_settled, last_device.clone()));
             let mut measured = [Vec::new(), Vec::new()];
