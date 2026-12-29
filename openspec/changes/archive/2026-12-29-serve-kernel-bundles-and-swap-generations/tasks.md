@@ -94,7 +94,7 @@
 - [x] 4.4 The swap test of 4.3 on the optimized CPU Provider's captures (lot 3 kernels, or a test-only prepared kernel), without the free-memory bound: that Provider reports no free memory.
   - Note (2026-12-28): `a_kernel_is_swapped_while_the_optimized_cpu_replays_its_captures` (`integration-tests/production-loading/src/tests_external_kernel/swap.rs`, a plain `#[test]`) runs the scenario of 4.3 on `NativeCpuProvider` with a test-only prepared kernel. A step capture keeps the prepared kernels it launched, so a release answers in use while one is held, as on CUDA. It checks that a capture holds the revoked kernel under each in-flight policy, that the kernel is released all the same, that as many captures are held after 100 cycles as after 10, and that none is left once a model is unloaded or dropped. Free memory is not checked: this Provider does not report it. It fails if the Runtime keeps the captures of a replaced set of pins, or those of a model that goes; the test on the Reference CPU, which captures nothing, passes in both cases. The kernel's code is the built-in one's: the test shows the swap, not a precompiled CPU kernel.
 - [x] 4.5 `cargo fmt`, `clippy -D warnings`, tests of both workspaces, and the Providers' tests.
-  - Note (2026-12-29): on `main` at `2b3f5a56`, `quality / rustfmt`, `clippy`, `test`, `wasmtime component engine`, `submodule static checks` and `submodule workspace tests` pass. At the commits pinned there, `module / checks` and `module / gpu` pass for the CUDA Provider (`cd17c3f1`), and `module / checks`, `simd (scalar)` and `simd (avx2)` for the CPU Provider (`d1f12555`).
+  - Note (2026-12-29): on the branch of this archive at `5e7f7327`, which has `main` up to `e442ccc1`, the 26 `quality` checks pass, among them `rustfmt`, `clippy`, `test`, `wasmtime component engine`, `submodule static checks` and `submodule workspace tests`. At the commits pinned there, `module / checks` and `module / gpu` pass for the CUDA Provider (`cd17c3f1`), and `module / checks`, `simd (scalar)` and `simd (avx2)` for the CPU Provider (`d1f12555`).
 
 ## 5. Documentation
 
@@ -103,6 +103,6 @@
 - [x] 5.2 `docs/architecture/component-runtime.md`: the kernel-package role and its empty import set.
 - [x] 5.3 RFC acceptance criteria 1, 2 and 3 (section 13), checked against the tests.
   - Note (2026-12-25): 1, 2 and 3 are met and ticked in the RFC, with the tests that show them. Criteria 6, 7 and 8 are not ticked: they are open on a GPU (RFC section 13 unticks them, and its follow-up of lot 2 says why). Task 4.3's GPU run is cited for the swap, but its job was marked failed, and its note covers neither CUDA Graphs captures, nor rollback, nor revocation.
-  - Note (2026-12-29): criteria 6, 7 and 8 are ticked in the RFC now that a GPU run covers them (4.3, run 52384234284).
+  - Note (2026-12-29): criteria 6 and 7 are ticked in the RFC now that a GPU run covers them (4.3, run 52384234284). Criterion 8 stays open: the run covers rollback and revocation, and no test shows that nothing is compiled in the decode loop.
 - [x] 5.4 `docs/architecture/kernel-artifact-sources.md`: the promotion policy (bands, significance, guarded metrics, per-target scope, automatic rollback) and its parameters.
   - Note (2026-12-25): the "Promotion" section covers them for the live path.
