@@ -4,9 +4,7 @@
 This specification defines two ways to bring evidence to the kernel promotions of an Operator without touching the decode path: a tuning campaign, which the host runs step by step on a loaded model, and a campaign result, a signed document measured elsewhere. Neither decides what serves: the promotion does, by the rules of `kernel-promotion-policy`.
 
 It comes from the change `run-bounded-external-autotuning`, archived on 2026-12-29 with tasks 2.1, 3.1 and 4.1 to 4.7 open. The requirements below state what the code does, not the whole of those tasks.
-
 ## Requirements
-
 ### Requirement: C06 Bounded off path autotuning
 
 A tuning campaign SHALL start only when the host asks for it, for an Operator whose promotions are started and not held. Its candidates SHALL be bundles already delivered for that Operator on the Provider and architecture of the promotions, and neither revoked, released, barred by an earlier rollback nor in force. It SHALL have explicit budgets for evidence rounds, compute, memory and ticks, each at least 1 and none with a default. A campaign over a budget SHALL end at its next step and promote nothing more.
@@ -31,7 +29,7 @@ A step of a `KernelTuner` SHALL run at most one step of one arm of a kernel tria
 
 A tool outside the Runtime MAY hand it a campaign result: a signed JSON document (`magnetar.kernel-campaign-result.v1`) with a candidate's digest and what was measured of it, and no kernel. The Runtime SHALL decide on its figures as on its own evidence, and only after it checked the document. It SHALL refuse a document that is malformed or unsigned, signed by an unauthorized or revoked key, already promoted in this Runtime, or that asks for any execution privilege. It SHALL refuse one measured on another hardware target than the promotions, or against another bundle than the one in force. It SHALL refuse one whose candidate was not delivered to this Runtime or is revoked, and one for an Operator whose promotions are held or not started. A refusal SHALL change neither what serves nor the promotions.
 
-- **Status:** no tool in this repository makes or signs a campaign result (task 3.1): the tests sign their own. The figures are the signer's word, and the Runtime does not measure again. The qualification checked is that of the candidate's delivery. The documents already promoted are remembered as long as the Runtime lives. This path ran with a scripted Provider only.
+- **Status:** the figures are the signer's word, and the Runtime does not measure again. The qualification checked is that of the candidate's delivery. The documents already promoted are remembered as long as the Runtime lives. This path ran on an RTX 3060 with a real checkpoint (run 52476525818), where the result showed no gain and was not promoted. A signed result promoted its candidate with a scripted Provider only, and none was carried to a second machine.
 
 #### Scenario: C08 Qualified execution
 
@@ -58,3 +56,35 @@ This profile SHALL NOT be reported as production-validated until its qualificati
 
 - **WHEN** a faster candidate is revoked, or was not delivered for the Operator
 - **THEN** no campaign and no campaign result promotes it, whatever its measured speed
+
+### Requirement: Campaign Results Come From A Finished Trial
+
+A finished kernel trial SHALL give its campaign result: the figures of its own comparison, its hardware target, and the manifest digests of its candidate and of what served. The result SHALL ask for no execution privilege and SHALL leave out the free memory of the measuring machine. An unfinished trial, one whose arms are not comparable, and one whose candidate is the built-in kernels SHALL give none. The document written for a result SHALL be read back unchanged by the parser of the Runtime that decides it.
+
+- **Status:** no program of this repository runs a trial for an operator: a host does, through the library.
+
+#### Scenario: A measurement promotes a kernel on another Runtime
+
+- **WHEN** a trial finds a candidate 11% faster, and its signed result is submitted to a second Runtime that holds the same bundles and serves the same one
+- **THEN** the second Runtime decides on the figures that the trial measured, and promotes the candidate
+
+#### Scenario: The built-in kernels have no document
+
+- **WHEN** a trial measured the built-in kernels as its candidate
+- **THEN** it gives no campaign result, and says why
+
+### Requirement: Campaign Results Are Signed Outside The Runtime
+
+A separate program SHALL sign a campaign result with the private key of whoever measured it. The Runtime and its Components SHALL read no private key. The program SHALL sign only a document that the Runtime's parser accepts and that asks for no execution privilege. It SHALL write the signature beside the document, which it SHALL leave unchanged, and SHALL overwrite no file. It SHALL also check a signature against the trust store of an operator, by the rules of the Runtime.
+
+- **Status:** `tools/campaign-result`. It reads an Ed25519 key in PKCS#8 PEM, unencrypted, and makes no key. Its check says nothing of what depends on the Runtime that decides: a document already promoted, the target, the bundle in force, the delivery, the promotions.
+
+#### Scenario: A signed document is altered
+
+- **WHEN** one byte of a document changes after its signature
+- **THEN** both the program's check and the Runtime refuse it
+
+#### Scenario: Something else is given to sign
+
+- **WHEN** the program is given a kernel manifest, or a campaign result that asks for a privilege
+- **THEN** it signs nothing
