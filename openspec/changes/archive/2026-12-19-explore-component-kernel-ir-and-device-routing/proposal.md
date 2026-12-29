@@ -64,7 +64,7 @@ None as prerequisites. Related changes, each keeping its own scope (the boundari
 - [`enforce-local-multigpu-and-expert-placement`](../../enforce-local-multigpu-and-expert-placement/proposal.md): placement across Devices.
 - [`define-kernel-artifact-sources`](../2026-12-25-define-kernel-artifact-sources/proposal.md), [`prepare-prebuilt-cuda-kernels`](../../prepare-prebuilt-cuda-kernels/proposal.md), [`prepare-compiled-graph-artifacts`](../../prepare-compiled-graph-artifacts/proposal.md), [`publish-accelerator-packages`](../../publish-accelerator-packages/proposal.md): delivery of binaries and compiled graphs.
 - [`evaluate-iree-provider-compilation`](../../evaluate-iree-provider-compilation/proposal.md): a compiler behind a Provider, the closest alternative to a Magnetar IR.
-- [`run-bounded-external-autotuning`](../../run-bounded-external-autotuning/proposal.md): campaigns outside the hot path, for qualified kernel candidates. Whether it also covers declared policy values (design D10) is open.
+- [`run-bounded-external-autotuning`](../2026-12-29-run-bounded-external-autotuning/proposal.md): campaigns outside the hot path, for qualified kernel candidates. Whether it also covers declared policy values (design D10) is open.
 - [`support-qwen38-flash-next`](../../support-qwen38-flash-next/proposal.md): the checkpoint, the baseline and the measured rounds.
 
 ## Compatibility and authority

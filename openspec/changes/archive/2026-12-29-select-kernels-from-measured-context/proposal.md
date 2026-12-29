@@ -10,7 +10,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Connect real benchmark results to the existing performance model and eligibility pipeline. Index by workload phase and hardware context, record provenance and sample uncertainty, and support pinned selections, targeted disable controls and safe generation rollback.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
@@ -27,16 +27,16 @@ Status: **Proposed implementation; production status requires the qualification 
 Owning layer: Runtime selection policy; benchmark tools. Implementation may span Magnetar and the appropriate pinned Component, Provider, Format or Loader repositories; submodule revisions are updated only after their own validation. No runtime code, dependencies, WIT or canonical specifications are changed by this proposal.
 
 Existing contracts to reuse:
-- [`kernel-performance-model`](../../specs/kernel-performance-model/spec.md)
-- [`kernel-selection-policy`](../../specs/kernel-selection-policy/spec.md)
-- [`kernel-registry`](../../specs/kernel-registry/spec.md)
-- [`generation`](../../specs/generation/spec.md)
+- [`kernel-performance-model`](../../../specs/kernel-performance-model/spec.md)
+- [`kernel-selection-policy`](../../../specs/kernel-selection-policy/spec.md)
+- [`kernel-registry`](../../../specs/kernel-registry/spec.md)
+- [`generation`](../../../specs/generation/spec.md)
 
 ## Dependencies
 
-- `A01`: [`qualify-real-checkpoint-performance`](../qualify-real-checkpoint-performance/proposal.md).
-- `A06`: [`attribute-redacted-inference-costs`](../archive/2026-12-20-attribute-redacted-inference-costs/proposal.md).
-- `C02`: [`cache-and-optimize-prepared-graphs`](../archive/2026-12-28-cache-and-optimize-prepared-graphs/proposal.md), for `C05` and `C09` only. `C01` does not depend on it: `C01` comes first, `C02` and `C03` depend on `C01`, and `C05` and `C09` follow `C02`.
+- `A01`: [`qualify-real-checkpoint-performance`](../../qualify-real-checkpoint-performance/proposal.md).
+- `A06`: [`attribute-redacted-inference-costs`](../2026-12-20-attribute-redacted-inference-costs/proposal.md).
+- `C02`: [`cache-and-optimize-prepared-graphs`](../2026-12-28-cache-and-optimize-prepared-graphs/proposal.md), for `C05` and `C09` only. `C01` does not depend on it: `C01` comes first, `C02` and `C03` depend on `C01`, and `C05` and `C09` follow `C02`.
 
 Dependencies are exit-gate prerequisites, not a ban on independent design or hardware experiments.
 
