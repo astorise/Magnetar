@@ -1,0 +1,11 @@
+[package]
+name = "campaign-result"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Signs the result of a kernel campaign, for another Runtime to decide, and checks such a signature."
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", features = ["pem", "pkcs8", "signature"] }
+magnetar-runtime = { path = "../../magnetar-runtime", version = "=1.0.0", default-features = false }

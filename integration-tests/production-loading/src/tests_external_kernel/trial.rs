@@ -1,23 +1,29 @@
 //! A loaded model measures delivered kernels itself
 //! (`serve-kernel-bundles-and-swap-generations` 3.2): `silu-mul` against the
 //! built-in kernels, then against the same image under another identity, which
-//! shows what the measurement makes of no difference. A tuning campaign then
-//! runs by itself on that pair (`run-bounded-external-autotuning` 2.1).
+//! shows what the measurement makes of no difference. The first comparison is
+//! decided as a signed document, as another Runtime would get it
+//! (`sign-kernel-campaign-results`), the second as evidence. A tuning campaign
+//! then runs by itself on that pair (`run-bounded-external-autotuning` 2.1).
 //!
 //! `cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
 //!    a_loaded_model_measures_real_kernels -- --include-ignored --test-threads=1 --nocapture`
 
 use super::swap::{Bench, generate, on_a_device, without_a_device};
 use super::*;
-use magnetar_runtime::ab_comparison::{AbComparison, Arm, Bootstrap, DEFAULT_RESAMPLES};
+use ed25519_dalek::SigningKey;
+use magnetar_runtime::ab_comparison::{Arm, Bootstrap, DEFAULT_RESAMPLES};
+use magnetar_runtime::artifact_signature::PublisherIdentity;
+use magnetar_runtime::kernel_execution_trust::KernelTrustStore;
 use magnetar_runtime::tuning_campaign::{CampaignBudget, CampaignConfig, CampaignPhase};
 use magnetar_runtime::tuning_promotion::{
     DeviceTarget, HardwareTarget, ObservationWindows, PromotionDecision, PromotionPolicy,
     RejectReason,
 };
 use magnetar_runtime::{
-    DeliveredKernel, KernelPromotionError, KernelTrialConfig, KernelTrialWorkload, KernelTuner,
-    KernelTunerConfig, PrimaryLatency,
+    DeliveredKernel, KernelCampaignResult, KernelPromotionError, KernelTrial, KernelTrialConfig,
+    KernelTrialWorkload, KernelTuner, KernelTunerConfig, PrimaryLatency,
+    campaign_signature_document, parse_campaign_signature,
 };
 
 const PAIRS: u32 = 10;
@@ -54,7 +60,7 @@ fn trial_config() -> KernelTrialConfig {
     }
 }
 
-/// Compares `candidate` with what serves. The host serves a request between
+/// Measures `candidate` and what serves. The host serves a request between
 /// every two steps, on the kernel in force.
 fn measure(
     bench: &Bench<'_>,
@@ -62,7 +68,7 @@ fn measure(
     label: &str,
     candidate: &DeliveredKernel,
     expected: &[u32],
-) -> AbComparison {
+) -> KernelTrial {
     let mut trial = model
         .begin_kernel_trial(
             &candidate.operator,
@@ -118,7 +124,37 @@ fn measure(
         2 * PAIRS + 2,
         spent.as_secs_f64(),
     );
-    comparison
+    trial
+}
+
+/// Decides a finished trial as the document another Runtime would get: written,
+/// signed, checked, then submitted.
+fn submit_signed(
+    bench: &Bench<'_>,
+    model: &mut ProductionLoadedModel,
+    trial: &KernelTrial,
+    label: &str,
+) -> PromotionDecision {
+    let result = trial.campaign_result(label, BOOTSTRAP).expect("a result");
+    let document = result.document();
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let (signed, signature) = campaign_result::sign(&document, &key).expect("signs");
+    assert_eq!(signed, result, "what the parser reads is what was measured");
+    let signature = campaign_signature_document(&signature);
+    println!("[trial] {label}, campaign result: {document}\n{signature}");
+
+    let signature = parse_campaign_signature(&signature).expect("a signature");
+    let trust = KernelTrustStore::default().trust_publisher_key(
+        key.verifying_key().to_bytes(),
+        PublisherIdentity::new("test-bench"),
+    );
+    let checked = KernelCampaignResult::verify(&document, &signature, &trust);
+    assert_eq!(checked, Ok(result), "the check a submitter can make first");
+    let free = (bench.free_memory)().unwrap_or(STAND_IN_MEMORY);
+    let record = model
+        .submit_campaign_result(&document, Some(&signature), &trust, free, false)
+        .expect("the result is of what serves");
+    record.decision
 }
 
 /// A campaign on `candidate` that steps itself to its end, with a request of
@@ -220,12 +256,16 @@ fn measure_kernels(bench: &Bench<'_>) -> ([PromotionDecision; 2], CampaignPhase)
         )
         .expect("promotions start");
 
-    let mut decide = |label: &str, candidate: &DeliveredKernel| {
-        let comparison = measure(bench, &mut model, label, candidate, &expected);
-        let record = model
-            .submit_kernel_evidence(&operator, comparison.evidence, false)
-            .expect("the evidence is of what serves");
-        println!("[trial] {label}: {:?}", record.decision);
+    let mut decide = |label: &str, candidate: &DeliveredKernel, signed: bool| {
+        let trial = measure(bench, &mut model, label, candidate, &expected);
+        let decision = if signed {
+            submit_signed(bench, &mut model, &trial, label)
+        } else {
+            let comparison = trial.comparison(label, BOOTSTRAP).expect("comparable");
+            let record = model.submit_kernel_evidence(&operator, comparison.evidence, false);
+            record.expect("the evidence is of what serves").decision
+        };
+        println!("[trial] {label}: {decision:?}");
         // The next comparison is against this one, promoted or not.
         model
             .swap_kernel_pin(
@@ -234,11 +274,11 @@ fn measure_kernels(bench: &Bench<'_>) -> ([PromotionDecision; 2], CampaignPhase)
                 "next incumbent",
             )
             .expect("pins");
-        record.decision
+        decision
     };
     let decisions = [
-        decide("external-against-built-in", &first),
-        decide("one-image-two-identities", &twin),
+        decide("external-against-built-in", &first, true),
+        decide("one-image-two-identities", &twin, false),
     ];
     // The second identity serves: the first one is its candidate.
     let phase = tune(bench, &mut model, &first, &expected);

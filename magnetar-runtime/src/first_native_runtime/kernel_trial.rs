@@ -25,7 +25,7 @@ use crate::kernel_artifact_source::KernelBundleIdentity;
 use crate::kernel_delivery::TrialPinError;
 use crate::kernel_registry::{KernelPinSet, KernelRegistryError};
 use crate::tuning_promotion::{HardwareTarget, PromotionPolicy, is_identifier};
-use crate::{KernelPinRefusal, KernelPromotionError, OperatorId};
+use crate::{KernelCampaignResult, KernelPinRefusal, KernelPromotionError, OperatorId};
 
 /// The latency a workload is judged on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +71,8 @@ pub enum KernelTrialError {
     Promotion(KernelPromotionError),
     Pin(KernelPinRefusal),
     CandidateIsIncumbent,
+    /// The built-in kernels are no bundle a campaign result can name.
+    CandidateIsBuiltIn,
     /// The target is not of the model's Provider.
     OtherProvider {
         provider: String,
@@ -148,6 +150,9 @@ impl fmt::Display for KernelTrialError {
             Self::Promotion(error) => write!(f, "{error}"),
             Self::Pin(refusal) => write!(f, "{refusal}"),
             Self::CandidateIsIncumbent => f.write_str("the candidate is what already serves"),
+            Self::CandidateIsBuiltIn => {
+                f.write_str("a campaign result names a bundle, not the built-in kernels")
+            }
             Self::OtherProvider { provider } => {
                 write!(f, "the model does not run on Provider '{provider}'")
             }
@@ -291,6 +296,28 @@ impl KernelTrial {
         };
         compare_interleaved(&spec, &self.runs, &self.policy, bootstrap)
             .map_err(KernelTrialError::Comparison)
+    }
+
+    /// [`Self::comparison`] as a campaign result, for another Runtime to decide
+    /// once it is signed. It leaves out this machine's free memory: whoever
+    /// submits the result gives that of the other machine.
+    pub fn campaign_result(
+        &self,
+        id: &str,
+        bootstrap: Bootstrap,
+    ) -> Result<KernelCampaignResult, KernelTrialError> {
+        let [incumbent, candidate] = &self.arms;
+        let candidate = candidate
+            .bundle
+            .as_ref()
+            .ok_or(KernelTrialError::CandidateIsBuiltIn)?;
+        let evidence = self.comparison(id, bootstrap)?.evidence;
+        Ok(KernelCampaignResult::of_comparison(
+            &self.operator,
+            candidate,
+            incumbent.bundle.as_ref(),
+            evidence,
+        ))
     }
 
     fn end(&mut self) {

@@ -24,16 +24,17 @@ use crate::tuning_promotion::{
 };
 use crate::{
     KernelCampaignRefusal, KernelCampaignResult, KernelPromotionError, KernelSwapState, OperatorId,
+    campaign_signature_document, parse_campaign_signature,
 };
 
-const FREE_MEMORY: u64 = 8 << 30;
+pub(super) const FREE_MEMORY: u64 = 8 << 30;
 
-fn key() -> SigningKey {
+pub(super) fn key() -> SigningKey {
     SigningKey::from_bytes(&[9; 32])
 }
 
 /// The store that authorizes `key` to sign campaign results.
-fn signers() -> KernelTrustStore {
+pub(super) fn signers() -> KernelTrustStore {
     KernelTrustStore::default().trust_publisher_key(
         key().verifying_key().to_bytes(),
         PublisherIdentity::new("optimization-plane"),
@@ -44,7 +45,7 @@ fn digest_of(document: &str) -> KernelBlobDigest {
     KernelBlobDigest::of_bytes(document.as_bytes())
 }
 
-fn sign_with(key: &SigningKey, document: &str) -> SignatureRecord {
+pub(super) fn sign_with(key: &SigningKey, document: &str) -> SignatureRecord {
     let signed = signed_digest_string(&digest_of(document));
     SignatureRecord::new(
         key_id_for(&key.verifying_key().to_bytes()),
@@ -96,6 +97,27 @@ fn result(campaign: &Campaign) -> Value {
         "requested_privileges": [],
     })
 }
+
+/// In the order of the structure they are read into.
+const DOCUMENT_FIELDS: [&str; 17] = [
+    "schema",
+    "id",
+    "operator",
+    "target",
+    "candidate",
+    "based_on",
+    "workload",
+    "interleaved",
+    "candidate_runs",
+    "incumbent_runs",
+    "gain_permille",
+    "gain_lower_bound_permille",
+    "correctness_passed",
+    "guards",
+    "candidate_peak_memory_bytes",
+    "candidate_p95_latency_us",
+    "requested_privileges",
+];
 
 fn with(mut document: Value, field: &str, value: Value) -> String {
     document[field] = value;
@@ -672,6 +694,25 @@ const CASES: &[Case] = &[
         |refusal| malformed(refusal, "energy"),
     ),
     (
+        "an array for the document, with a value for each field",
+        |campaign| {
+            let document = result(campaign);
+            let mut values: Vec<_> = DOCUMENT_FIELDS.map(|field| document[field].clone()).into();
+            values[0] = json!("another schema");
+            signed(Value::Array(values).to_string())
+        },
+        |refusal| malformed(refusal, "an object is expected"),
+    ),
+    (
+        "an array for a guard",
+        |campaign| {
+            let mut document = result(campaign);
+            document["guards"]["ttft"] = json!([1, false]);
+            signed(document.to_string())
+        },
+        |refusal| malformed(refusal, "an object is expected"),
+    ),
+    (
         "duplicate key",
         |campaign| {
             let document = result(campaign).to_string();
@@ -857,4 +898,81 @@ fn a_cpu_target_is_read_with_its_model_and_features() {
             features: BTreeSet::from(["avx2".into(), "fma".into()]),
         }
     );
+}
+
+#[test]
+fn a_document_is_read_back_unchanged() {
+    let campaign = start();
+    let mut cpu = result(&campaign);
+    let target = cpu["target"].as_object_mut().unwrap();
+    target.remove("architecture");
+    let device = json!({"model": "epyc", "features": ["avx2", "fma"]});
+    target.insert("cpu".into(), device);
+    cpu["based_on"] = Value::Null;
+    cpu["requested_privileges"] = json!(["filesystem"]);
+    for document in [result(&campaign), cpu] {
+        let parsed = KernelCampaignResult::parse(&document.to_string()).expect("parses");
+        let written = parsed.document();
+        assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), document);
+        assert_eq!(KernelCampaignResult::parse(&written), Ok(parsed));
+    }
+}
+
+#[test]
+fn a_signature_document_is_read_back_and_verified_as_before() {
+    let mut campaign = start();
+    let document = result(&campaign).to_string();
+    let signature = sign_with(&key(), &document);
+    let read = parse_campaign_signature(&campaign_signature_document(&signature));
+    assert_eq!(read.as_ref(), Ok(&signature));
+    let record = submit(
+        &mut campaign,
+        &document,
+        read.as_ref().ok(),
+        &signers(),
+        false,
+    );
+    assert!(record.expect("admitted").promoted);
+}
+
+#[test]
+fn a_malformed_signature_document_is_refused() {
+    let signature = sign_with(&key(), "{}");
+    let document: Value =
+        serde_json::from_str(&campaign_signature_document(&signature)).expect("JSON");
+    for (field, value, expected) in [
+        ("algorithm", json!("rsa"), "unsupported algorithm 'rsa'"),
+        ("signature", json!("ab"), "128 hex digits"),
+        ("signature", json!("zz".repeat(64)), "128 hex digits"),
+        ("signature", json!("+f".repeat(64)), "128 hex digits"),
+        ("signature", Value::Null, "invalid type"),
+        ("public_key", json!("ab"), "unknown field `public_key`"),
+    ] {
+        let refusal = parse_campaign_signature(&with(document.clone(), field, value))
+            .expect_err("a malformed signature");
+        assert!(malformed(&refusal, expected), "{field}: {refusal:?}");
+    }
+    for field in ["algorithm", "key_id", "signed_digest", "signature"] {
+        let mut without = document.clone();
+        without.as_object_mut().unwrap().remove(field);
+        let refusal = parse_campaign_signature(&without.to_string()).expect_err("a missing field");
+        assert!(malformed(&refusal, field), "{field}: {refusal:?}");
+    }
+    let values: Vec<_> = ["algorithm", "key_id", "signed_digest", "signature"]
+        .map(|field| document[field].clone())
+        .into();
+    let refusal = parse_campaign_signature(&Value::Array(values).to_string());
+    assert!(malformed(
+        &refusal.expect_err("an array"),
+        "an object is expected"
+    ));
+    let twice = document
+        .to_string()
+        .replacen('{', "{\"key_id\":\"other\",", 1);
+    assert!(matches!(
+        parse_campaign_signature(&twice),
+        Err(KernelCampaignRefusal::Document(
+            KernelManifestError::DuplicateKey { .. }
+        ))
+    ));
 }

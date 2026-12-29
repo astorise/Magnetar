@@ -584,8 +584,31 @@ the compute budget.
 A campaign run outside the Runtime proposes its result as a JSON document. It
 names a delivered bundle and what was measured of it, and
 `submit_campaign_result` decides it. The document grants nothing: it loads no
-code, permits no publisher and qualifies no bundle. Nothing in this repository
-produces or signs one.
+code, permits no publisher and qualifies no bundle.
+
+So a kernel measured on one machine can be promoted on others:
+
+1. The host that measures runs a [kernel trial](#kernel-trial) and writes the
+   bytes of `trial.campaign_result(id, bootstrap)?.document()` to a file.
+2. `campaign-result sign` signs that file. The private key stays with whoever
+   measured: the Runtime reads public keys only.
+3. The operator of the other machine checks the pair with
+   `campaign-result verify`, against its own trust store.
+4. Its host passes the document and `parse_campaign_signature` of the signature
+   file to `submit_campaign_result`.
+
+```bash
+openssl genpkey -algorithm ed25519 -out bench.pem
+cargo run -p campaign-result -- sign --result result.json --key bench.pem --out signature.json
+cargo run -p campaign-result -- verify --result result.json --signature signature.json \
+    --trust-store trust.yaml
+```
+
+`sign` prints the key id and the public key, which the operator adds to
+`trusted_publisher_keys` once it has checked them with the measurer. It signs
+nothing but a campaign result, and overwrites no file.
+
+The document:
 
 ```json
 {
@@ -622,7 +645,9 @@ and `based_on` are manifest digests; `based_on` is the bundle measured against,
 the caller passes it.
 
 The signature is an Ed25519 `SignatureRecord` over `sha256:<hex>` of the
-document's exact bytes, carried beside it. The deployment decides who may sign
+document's exact bytes, carried beside it: reformatting the document breaks it.
+Its file has the fields `algorithm` (`ed25519`), `key_id`, `signed_digest` and
+`signature`, in hex. The deployment decides who may sign
 results by the `KernelTrustStore` it passes: its publisher keys, revoked keys
 and revoked digests. A revoked digest refuses the document or the candidate it
 names, as does the revocation of a blob of the candidate or of the key that

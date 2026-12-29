@@ -5,6 +5,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::kernel_campaign_tests::{FREE_MEMORY, key, sign_with, signers};
 use super::kernel_promotion_tests::{
     Campaign, policy, replayed_kernels, start, start_on, target_of, windows,
 };
@@ -15,8 +16,8 @@ use crate::ab_comparison::{AbRefusal, Arm, Bootstrap, DEFAULT_RESAMPLES};
 use crate::kernel_artifact_source::KernelBundleIdentity;
 use crate::kernel_delivery::tests::{ARCHITECTURE, delivery_for};
 use crate::kernel_delivery::{DeliveredKernel, KernelSwapReport};
-use crate::tuning_promotion::{PromotionDecision, PromotionPolicy};
-use crate::{KernelPromotionError, OperatorId};
+use crate::tuning_promotion::{AbEvidence, PromotionDecision, PromotionPolicy};
+use crate::{KernelCampaignResult, KernelPromotionError, OperatorId};
 
 const PAIRS: u32 = 5;
 const TOKENS: usize = 5;
@@ -185,6 +186,96 @@ fn a_faster_candidate_is_measured_and_promoted() {
     let record = campaign.submit(comparison.evidence, false);
     assert_eq!(record.decision, PromotionDecision::AutoPromote);
     campaign.assert_serves(Some(&next));
+}
+
+/// A finished trial of `n+1` over what serves, whose clock runs 11% faster.
+fn faster_candidate(campaign: &mut Campaign) -> KernelTrial {
+    let next = campaign.next.clone();
+    let (mut trial, pace) = campaign.begin(Some(&next), 1);
+    for step in 0.. {
+        if trial.is_finished() {
+            break;
+        }
+        pace.store([100, 89][step % 2], Ordering::SeqCst);
+        campaign.step(&mut trial).expect("a step");
+    }
+    trial
+}
+
+#[test]
+fn a_trial_gives_the_result_that_promotes_its_candidate_on_another_runtime() {
+    let mut measured = start();
+    let n = measured.n.clone();
+    let trial = faster_candidate(&mut measured);
+    let result = trial
+        .campaign_result("campaign-1", bootstrap())
+        .expect("a finished trial");
+    let document = result.document();
+    assert_eq!(KernelCampaignResult::parse(&document), Ok(result.clone()));
+    let evidence = trial
+        .comparison("campaign-1", bootstrap())
+        .expect("comparable")
+        .evidence;
+    measured.assert_serves(Some(&n));
+
+    // The same bundles, delivered to a second model.
+    let mut deciding = start();
+    let signature = sign_with(&key(), &document);
+    let record = deciding
+        .model
+        .model
+        .submit_campaign_result(&document, Some(&signature), &signers(), FREE_MEMORY, false)
+        .expect("admitted");
+    assert_eq!(record.decision, PromotionDecision::AutoPromote);
+    // What was measured, and the memory of the Runtime that decides.
+    assert_eq!(
+        record.evidence,
+        AbEvidence {
+            free_device_memory_bytes: FREE_MEMORY,
+            loaded_memory_bytes: record.evidence.loaded_memory_bytes,
+            ..evidence
+        }
+    );
+    let next = deciding.next.clone();
+    deciding.assert_serves(Some(&next));
+    measured.assert_serves(Some(&n));
+}
+
+#[test]
+fn a_result_over_the_built_in_kernels_names_no_base() {
+    let mut campaign = start();
+    let operator = campaign.operator.clone();
+    campaign
+        .model
+        .model
+        .swap_kernel_pin(&operator, None, "test")
+        .expect("unpins");
+    let trial = faster_candidate(&mut campaign);
+    let result = trial
+        .campaign_result("first", bootstrap())
+        .expect("a result");
+    assert_eq!(result.based_on, None);
+    assert_eq!(
+        &result.candidate,
+        campaign.next.record.identity().manifest_digest()
+    );
+}
+
+#[test]
+fn a_trial_gives_no_result_before_its_end_nor_of_the_built_in_kernels() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (trial, _) = campaign.begin(Some(&next), 1);
+    assert_eq!(
+        trial.campaign_result("early", bootstrap()),
+        Err(KernelTrialError::NotFinished)
+    );
+    let (mut trial, _) = campaign.begin(None, 1);
+    campaign.finish(&mut trial);
+    assert_eq!(
+        trial.campaign_result("built-in", bootstrap()),
+        Err(KernelTrialError::CandidateIsBuiltIn)
+    );
 }
 
 #[test]
@@ -475,12 +566,9 @@ fn a_candidate_with_other_tokens_is_not_comparable() {
     for run in trial.runs() {
         assert_eq!(run.correct, run.arm == Arm::Incumbent, "{run:?}");
     }
-    assert_eq!(
-        trial.comparison("wrong", bootstrap()),
-        Err(KernelTrialError::Comparison(AbRefusal::CorrectnessFailed {
-            run: 1
-        }))
-    );
+    let refusal = KernelTrialError::Comparison(AbRefusal::CorrectnessFailed { run: 1 });
+    assert_eq!(trial.comparison("wrong", bootstrap()), Err(refusal.clone()));
+    assert_eq!(trial.campaign_result("wrong", bootstrap()), Err(refusal));
 }
 
 #[test]
