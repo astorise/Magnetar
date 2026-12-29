@@ -34,8 +34,10 @@ name: TurboQuant KV gains
 # checkpoint's weights instead (`packed_weights_quality_on_cuda`,
 # `execute-direct-quantized-weights`): dequantized, packed as the Provider reads
 # them by default, and packed with int8 activations. The gains, the precisions
-# and `quality_defaults` are then not read, and nothing is gated. Pick a
-# checkpoint that fits the card dequantized: not mistral-7b-q4_k_m.
+# and `quality_defaults` are then not read, and nothing is gated. A checkpoint
+# that does not fit the card dequantized (mistral-7b-q4_k_m, gemma-4-e2b-qat-q4_0)
+# needs `packed_reference`: the packed path with `f32` activations is then the
+# reference, and the two paths left are compared to it.
 on:
   workflow_dispatch:
     inputs:
@@ -87,6 +89,14 @@ on:
         description: >-
           Compare the weights packed and dequantized, over the texts of
           quality, instead of KV precisions.
+        type: boolean
+        required: false
+        default: false
+      packed_reference:
+        description: >-
+          With packed_weights: take the packed path with f32 activations as
+          the reference, for a checkpoint whose weights do not fit the card
+          dequantized. Its "same tokens" is then relative to that path.
         type: boolean
         required: false
         default: false
@@ -213,6 +223,7 @@ jobs:
           MAGNETAR_KV_QUALITY_CASES: ${{ inputs.quality }}
           MAGNETAR_KV_QUALITY_DEFAULTS: ${{ inputs.quality_defaults }}
           PACKED_WEIGHTS: ${{ inputs.packed_weights }}
+          PACKED_REFERENCE: ${{ inputs.packed_reference }}
           MAGNETAR_REQUIRE_CUDA: "1"
           MAGNETAR_KV_POOL_BYTES: "0"
         shell: bash
@@ -226,6 +237,9 @@ jobs:
           if [ "$PACKED_WEIGHTS" = "true" ]; then
             test=packed_weights_quality_on_cuda
             report=packed-weights-quality
+            if [ "$PACKED_REFERENCE" = "true" ]; then
+              export MAGNETAR_PACKED_QUALITY_REFERENCE=packed
+            fi
           fi
           # label -> repository revision file sha256: the same pins as the
           # gains step (see there).
