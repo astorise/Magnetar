@@ -22,9 +22,13 @@ const CANDIDATE_LIMIT: u32 = 16_384;
 /// What the Device selections and the full-logit host read-backs of one
 /// model did (`keep-sampling-on-device`): counted where they happen, never
 /// inferred from phase timings. Every step that reaches the engine's logits
-/// decision either settles on the Device or reads its logits row back, so
-/// `full_row_readbacks + settled_greedy_columns + settled_candidate_selections
-/// == decode_steps` holds for every run.
+/// decision either settles on the Device or reads its logits row back. When
+/// each step materializes at most one row -- one-pass prefills and decode
+/// steps -- `full_row_readbacks + settled_greedy_columns +
+/// settled_candidate_selections == decode_steps` holds; a multi-pass
+/// prefill (a history chunk or a chunked prefill) materializes one row per
+/// pass, counted where each pass materializes it, so its read-backs exceed
+/// its step count by one row per pass after the first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceSelectionStats {
     /// Steps that reached the logits decision since the counters were last
@@ -39,9 +43,10 @@ pub struct DeviceSelectionStats {
     pub settled_greedy_columns: u64,
     /// Steps a Provider's candidate answer settled.
     pub settled_candidate_selections: u64,
-    /// Steps whose logits row was read back to the host in full: no
-    /// selection settled them, whether none was attempted (per-node and
-    /// capture steps) or the attempt did not settle.
+    /// Logit rows read back to the host in full: one per step that no
+    /// selection settled (whether none was attempted -- per-node and
+    /// capture steps -- or the attempt did not settle), and one per pass
+    /// of a multi-pass prefill, whose every pass materializes its own row.
     pub full_row_readbacks: u64,
     /// The logit values those read-backs brought to the host.
     pub logit_values_read: u64,
