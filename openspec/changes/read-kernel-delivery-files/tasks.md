@@ -17,8 +17,8 @@
   - Tests: `a_kernel_is_delivered_from_files_alone`, `evidence_read_from_a_file_refuses_as_the_bench_said`. The Provider is the scripted one.
 - [x] 2.2 The same on a loaded model, which resolves the bundle.
   - Test: `a_delivered_norm_serves_a_model_without_a_device`, second route (`integration-tests/production-loading/src/tests_external_kernel.rs`). The tiny model on a stand-in for the Reference CPU; its trust store is built in memory.
-- [ ] 2.3 The same on a GPU, with the real checkpoint: `external_kernel_serves_a_real_checkpoint`, suite `external-kernel`.
-  - **Status:** the test reads the signature and the evidence of `rmsnorm` from files. It has not run on a GPU since.
+- [x] 2.3 The same on a GPU, with the real checkpoint: `external_kernel_serves_a_real_checkpoint`, suite `external-kernel`.
+  - Run 52541657588 (2026-12-29, commit 9d7ce00a, RTX 3060, Qwen2.5-0.5B-Instruct): the signature and the evidence of `rmsnorm` were read from files, its bundle from a directory, and the kernel served the checkpoint (101 dispatches observed; replayed steps add none).
 
 ## 3. Documentation
 
