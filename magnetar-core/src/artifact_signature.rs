@@ -73,9 +73,10 @@ pub fn key_id_for(public_key_bytes: &[u8; 32]) -> String {
 /// Decodes a lowercase or uppercase hex string into exactly `N` bytes.
 /// Used to parse YAML-carried public keys (32 bytes) and signatures (64
 /// bytes) -- neither has a natural YAML scalar representation, so both are
-/// carried as hex strings in trust store and manifest files.
+/// carried as hex strings in trust store and manifest files. The text may come
+/// from anyone: only ASCII hex digits are sliced below.
 pub fn decode_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    if hex.len() != N * 2 {
+    if hex.len() != N * 2 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut bytes = [0u8; N];

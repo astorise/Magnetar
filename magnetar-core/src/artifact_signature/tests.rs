@@ -30,6 +30,10 @@ fn decode_hex_round_trips_a_public_key() {
 fn decode_hex_rejects_wrong_length_and_non_hex() {
     assert_eq!(decode_hex::<32>("ab"), None);
     assert_eq!(decode_hex::<32>(&"zz".repeat(32)), None);
+    // `from_str_radix` alone takes a sign.
+    assert_eq!(decode_hex::<32>(&"+f".repeat(32)), None);
+    // As long as a key in hex, and no digit starts at every other byte.
+    assert_eq!(decode_hex::<32>(&format!("a{}b", "é".repeat(31))), None);
 }
 
 #[test]

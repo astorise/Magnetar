@@ -28,6 +28,7 @@ pub(crate) use trial::TrialPinError;
 
 pub use campaign_result::{
     KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
+    campaign_signature_document, parse_campaign_signature,
 };
 pub use promotion::{
     KernelPromotionError, KernelPromotionHold, KernelPromotionReport, KernelPromotionResume,
