@@ -470,8 +470,8 @@ about 45 s in that run (log lines 07:11:16.9 to 07:12:01.5), and the tuning
 campaign after the second trial about 14 s of it (07:11:47.9 to 07:12:01.5),
 of which 9.8 s were charged as compute. The three tests of the suite took
 176.7 s together. The GPU step's timestamps do not separate the tests, so
-these figures come from the log. The cause of the late first token is task 3.6
-of `serve-kernel-bundles-and-swap-generations`.
+these figures come from the log. The cause of the late first token is still open
+(task 3.6 of `serve-kernel-bundles-and-swap-generations`).
 
 ### Hold
 
@@ -727,11 +727,12 @@ observation names the policy.
 | `ProviderSpecific` | as `FailClosed`: no Provider has a policy of its own |
 
 A refused session is closed at once, so its KV and its kernels are given up
-without waiting for the host. The tokens it committed stay valid. Committing a
-step that already ran is not a new step. In a served batch, `CancelIfSafe`
-gives `StepOutcome::Cancel`. `generate` and `generate_streaming` hold the model
-to their end, so no revocation reaches them. Rows of a registered prefix or of
-an exported state that the revoked kernel computed stay.
+without waiting for the host. The tokens it committed stay valid. A step that
+ran before the revocation is refused at its commit, and its token is not kept. In
+a served batch, `CancelIfSafe` gives `StepOutcome::Cancel`. `generate` and
+`generate_streaming` hold the model to their end, so no revocation reaches them.
+Rows of a registered prefix or of an exported state that the revoked kernel
+computed stay.
 
 ## Non-goals
 
