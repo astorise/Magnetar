@@ -21,6 +21,8 @@ pub enum DeviceTarget {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HardwareIdentity {
     pub device: DeviceTarget,
-    /// The major version of the driver, or of the runtime, the Device runs with.
+    /// The major version of the driver API the Device runs with, as the Provider
+    /// reports it: for CUDA, the driver API version divided by 1000 (13 for CUDA
+    /// 13.x), not the NVIDIA driver release number.
     pub driver_major: u32,
 }
