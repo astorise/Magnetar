@@ -19,9 +19,14 @@ use std::{
 };
 
 mod device;
+pub use device::DeviceSelectionStats;
 pub(crate) use device::{
-    DeviceSelection, DeviceSelectionPlan, device_selection_plan, device_selection_result,
+    DeviceSelection, DeviceSelectionPlan, SharedDeviceSelectionStats,
+    device_selection_plan_counted, device_selection_result,
 };
+// Only tests still build a plan without the model's counters.
+#[cfg(test)]
+pub(crate) use device::device_selection_plan;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SamplingRequestId(String);

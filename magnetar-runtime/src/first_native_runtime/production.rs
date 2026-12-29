@@ -2345,6 +2345,20 @@ impl ProductionLoadedModel {
         self.step_replay.program_stats()
     }
 
+    /// What the Device selections and the full-logit host read-backs did
+    /// since this model was loaded or the counters were last reset
+    /// (`keep-sampling-on-device`): every step either settled its token or
+    /// its candidates on the Device or read its logits row back to the host.
+    pub fn device_selection_stats(&self) -> crate::sampling::DeviceSelectionStats {
+        self.step_replay.device_selection_stats()
+    }
+
+    /// Zeroes the Device-selection and read-back counters, so a measurement
+    /// started now reports only what it does.
+    pub fn reset_device_selection_stats(&self) {
+        self.step_replay.reset_device_selection_stats();
+    }
+
     /// Asks for KV stores in `precisions` instead of what
     /// `MAGNETAR_KV_PRECISION` names (`turboquant-kv-history`). Takes
     /// effect at the next prefill that creates stores, before any
