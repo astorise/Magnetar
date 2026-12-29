@@ -567,9 +567,10 @@ fn a_first_pass_that_fails_is_not_timed_again() {
     let run = trial.runs()[1];
     assert_eq!(run.arm, Arm::Candidate);
     assert_eq!((run.errors, run.requests, run.correct), (1, 2, true));
-    // One pass: the failed request reads twice, the other reads its start,
-    // its five tokens and its end. A timed pass would read 14 more.
-    assert_eq!(readings.load(Ordering::SeqCst), 9);
+    // One pass: the failed request reads its start, the one token it drew
+    // before it failed and its end (three), the other reads its start, its
+    // five tokens and its end (seven). A timed pass would read 14 more.
+    assert_eq!(readings.load(Ordering::SeqCst), 10);
 }
 
 #[test]
