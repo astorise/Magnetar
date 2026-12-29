@@ -72,7 +72,7 @@ Run 51680853135, green, one RTX 3060, Magnetar at commit `a98bba8e`, whose `repo
 - **Not covered**: other architectures and lengths. The weights of Mistral 7B do not fit this card dequantized.
 - **Run and CI status.** The packed-weights quality test runs only from `turboquant-kv-gains.yml`, which is `workflow_dispatch` only. `gpu-runner-smoke.yml` runs on `workflow_dispatch` and a daily schedule, not on pull requests, so no GPU check runs on the pull request that changes this evidence.
 
-The default is `f32` activations, with int8 ones on request (task 7.4): J1 in `docs/owner-decisions.md`, confirmed as J2 by the tech lead under the owner's delegation (not ratified by the owner).
+The default is `f32` activations, with int8 ones on request (task 7.4): J1 in `docs/owner-decisions.md`, confirmed as J2 by the tech lead under the owner's delegation, then ratified by the owner on 2026-12-29.
 
 ### Identity, eligibility and recovery
 

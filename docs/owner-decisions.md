@@ -432,6 +432,9 @@ the dequantized weights, and int8 activations are an explicit option.
 - *Not covered:* the optimized CPU Provider, which has its own switch
   (`MAGNETAR_CPU_INT8_ACTIVATIONS`), still rounds by default and has not been measured against A3.
 
+**Ratified by the owner on 2026-12-29**, with its exception to A3 and what it does not cover, as
+written above and without new evidence. J2 confirms J1's rule, which is settled with it.
+
 ## K. Bounded weight streaming (2026-12-25)
 
 **K1 Reference CPU is the first explicit asynchronous streaming profile (2026-12-25).** Taken
@@ -443,6 +446,9 @@ ranges, bounded MemoryManager admissions, asynchronous prefetch and explicit Pro
 write/read-back/release movement. It is a correctness and accounting baseline only: no CUDA,
 performance or production-qualification claim follows. CUDA remains skipped until its own
 runner CI evidence qualifies it, and the promotion gates in A2/A3 remain open.
+
+**Ratified by the owner on 2026-12-29**, as written above and without new evidence. What it leaves
+open stays open.
 
 ## What this unblocks
 
