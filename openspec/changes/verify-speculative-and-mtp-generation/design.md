@@ -65,6 +65,8 @@ A verification pass writes the K/V rows of all its `length` rows in place, but c
 
 A verify step with a fixed `k` has fixed shapes, so it is captured and replayed like a decode step (position and key count advancing). The draft length is adapted only among a few captured lengths (for example 1, 2, 4), each captured once. If acceptance makes speculation slower than target-only decode (measured per request over a window), the request falls back to target-only steps.
 
+A step that has no draft is the request's ordinary decode step, with its recording or its program, and not a verification pass of one row. A request whose text repeats nothing then costs what it costs without speculation. Such a step can follow a verification pass, so a request's step is captured once one ran per node, and no longer from its second token on.
+
 ### 5. Controls and reporting
 
 `GenerationParameters` gains an optional speculation setting (source, maximum `k`); a Model Instance setting gives the default; an environment variable mirrors the disable control for CI. Usage reports drafted and accepted counts; campaigns report acceptance rate per prompt class, TPOT, and tokens per verification step.
@@ -106,7 +108,7 @@ Rejected rows need no rollback. Attention is causal over absolute positions, and
 
 Tests: `integration-tests/production-loading/src/tests_recurrent_step_session.rs` exécute ces chemins sur le petit checkpoint Qwen3.5 hybride (`fixtures/qwen3_5/hybrid`, Reference CPU) et compare logits et jetons à une session de préfill complet. Le fork et le rejeu ont été mutés (fork sauté, rejeu sauté, état en attente conservé): chaque mutation fait échouer au moins un test.
 
-**Trait change.** `VerifyTarget` gains `prefill_greedy` (commits prompt rows, returns the first pending token) and `commit_verified(accepted, next)`; `verify_greedy` stays non-committing. The speculative session commits through `commit_verified` after acceptance, so a failed verification changes no state.
+**Trait change.** `VerifyTarget` gains `prefill` (commits the prompt's rows, returns the first pending token) and `commit_verified(accepted, next)`; `verify` stays non-committing. The speculative session commits through `commit_verified` after acceptance, so a failed verification changes no state. The two methods that select were named `prefill_greedy` and `verify_greedy` until sampled requests could speculate.
 
 **Tests.** Uncached equality for (A) on the real Qwen Component (Reference CPU); speculative greedy identity against the non-speculative generation for `k` in {1, 2, 4}; all-rejected and all-accepted steps with a scripted draft source; bf16 and non-f32 prefix requests give a safe miss.
 

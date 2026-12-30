@@ -15,6 +15,10 @@
 //! that does not depend on the stream this is rejection sampling with a one-hot
 //! proposal: a draft is accepted with the probability the target gives it.
 //!
+//! This takes a row of a pass to equal the logits of the decode step it stands
+//! for. A Provider that computes one row and several rows with Kernels that
+//! round differently can select another token on a near-tie.
+//!
 //! KV rule: rows the target writes for drafts are written in place beyond the
 //! committed row count. Only the pending token's row and the accepted drafts'
 //! rows advance the committed count; rows of rejected drafts sit beyond it and
