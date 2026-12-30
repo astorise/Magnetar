@@ -99,7 +99,7 @@ jobs:
         timeout-minutes: 20
         env:
           MAGNETAR_REQUIRE_CUDA: 1
-        run: CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --manifest-path providers/cuda/Cargo.toml --lib -- --nocapture by_row split_k few_rows
+        run: CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --manifest-path providers/cuda/Cargo.toml --lib -- --nocapture by_row split_k few_rows several_rows
       - name: Passes of each length, and speculation
         if: ${{ !cancelled() }}
         timeout-minutes: 45
@@ -117,11 +117,11 @@ jobs:
       - name: Clone and build the two servers
         # The first steps one session after the other: Magnetar 606c93d0, CUDA
         # Provider 7b4a706. The second decodes them in one replayed pass:
-        # Magnetar 8d9a5790, CUDA Provider a0e1271b.
+        # Magnetar fad81d58, CUDA Provider 00ecfada.
         if: ${{ !cancelled() }}
         env:
           ALONE: 0591234aeb0f08e81c3e2819230dff4b89cd88b8
-          SHARES: 172403d738ad62e9a6cbd546706e807b6f9b4c2b
+          SHARES: 6fa93925db202fd37c93453457b697b49e95b55e
         run: |
           set -eux
           rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/servers"

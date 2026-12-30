@@ -5,6 +5,7 @@ TOKENS = int(sys.argv[6]) if len(sys.argv) > 6 else 100
 MODEL = "qwen2.5-0.5b-instruct"
 TOPICS = ["a lighthouse", "a clockmaker", "a mountain village", "a lost letter", "an old bridge", "a night train", "a small bakery", "a silent forest"]
 PORTS = {"previous": 18431, "new": 18432}
+STARTED = time.time()
 servers = {n: subprocess.Popen([b, "--port", str(PORTS[n]), "--model-dir", models, "--device", device, "--max-active-sessions", "8"], stdout=open(f"/tmp/pass_{n}.log", "w"), stderr=subprocess.STDOUT) for n, b in binaries.items()}
 def post(name, path, body):
     return urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORTS[name]}{path}", json.dumps(body).encode(), {"content-type": "application/json"}))
@@ -18,9 +19,13 @@ def ask(name, i, out):
     out[i] = (times, text)
 try:
     for name in servers:
+        # Both servers compile their kernels first, on the same few cores.
         for _ in range(600):
             try: urllib.request.urlopen(f"http://127.0.0.1:{PORTS[name]}/health"); break
-            except OSError: time.sleep(0.05)
+            except OSError: time.sleep(0.5)
+            if servers[name].poll() is not None: break
+        else: print(name, "never answered")
+        print(name, "answers after", round(time.time() - STARTED, 1), "s", open(f"/tmp/pass_{name}.log").read()[-1500:], flush=True)
         post(name, "/api/models/load", {"model": MODEL}).read()
         ask(name, 0, {})
     alone, rates, steps, differ = {}, {}, {}, {}
