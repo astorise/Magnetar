@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replays recorded answers under several rules for guessing the next tokens, without a model.
 
-usage: draft_rule_replay.py ANSWERS.jsonl... [--max-tokens 400] [--costs 1.52:0.2 1.0:0.2 2.5:0.2]
+usage: draft_rule_replay.py ANSWERS.jsonl... [--max-tokens 400] [--costs 1.13:0.21 1.52:0.2 2.5:0.2]
 
 An answer is fixed by its request, whatever is guessed, so the guesses a rule makes over it, and the
 ones that are right, follow from its tokens alone. Each line of ANSWERS.jsonl is one answer:
@@ -11,8 +11,10 @@ A rule is the lengths of the repeated run it guesses after: "1 to 3" guesses aft
 to 3 tokens that occurred earlier, "3" after 3 tokens only. The rest is the Runtime's own policy
 (`SpeculationController`): how many tokens it guesses, and when a request stops guessing.
 
-A pass that checks k guesses costs P + G x k decode steps. `--costs` gives pairs P:G. The speed of an
-answer is that of the same answer without guesses divided into it: 1.0 gains nothing.
+A pass that checks k guesses costs P + G x k decode steps, and that depends on the machine. `--costs`
+gives pairs P:G. The first two were fitted on timings of the optimized CPU Provider, on two machines;
+the last stands for a Device where a pass is dear. The speed of an answer is relative to the same answer
+without guesses: 1.0 gains nothing.
 """
 import argparse
 import json
@@ -93,7 +95,7 @@ def main(arguments):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("answers", nargs="+")
     parser.add_argument("--max-tokens", type=int, default=400)
-    parser.add_argument("--costs", nargs="+", default=["1.52:0.2", "1.0:0.2", "2.5:0.2"])
+    parser.add_argument("--costs", nargs="+", default=["1.13:0.21", "1.52:0.2", "2.5:0.2"])
     options = parser.parse_args(arguments)
     costs = [tuple(map(float, cost.split(":"))) for cost in options.costs]
     for path in options.answers:

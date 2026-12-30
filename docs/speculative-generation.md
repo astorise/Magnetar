@@ -52,22 +52,21 @@ and range for greedy selection, then the medians of three seeds for sampling
 
 | Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
 |---|---|---|---|---|
-| Rewrite a Python class | greedy | 31.5 (26.9–37.2) | 57.6 (51.2–66.6) | 73.0 (58.6–76.0) |
-| | sampled | 27.6–29.4 | 52.1–57.5 | 55.3–60.7 |
-| Turn a list into JSON | greedy | 32.9 (26.2–42.0) | 35.1 (30.6–41.3) | 34.6 (29.8–39.3) |
-| | sampled | 26.6–31.1 | 29.9–35.4 | 28.7–32.8 |
-| Write a story | greedy | 27.5 (26.3–30.5) | 27.7 (27.0–30.5) | 28.1 (27.0–30.8) |
-| | sampled | 25.7–27.8 | 26.2–27.2 | 25.6–28.5 |
+| Rewrite a Python class | greedy | 31.7 (31.5–32.1) | 66.8 (65.5–66.9) | 66.1 (63.8–66.4) |
+| | sampled | 30.8 (30.7–30.9) | 64.2 (61.9–64.4) | 63.3 (63.3–63.7) |
+| Turn a list into JSON | greedy | 31.7 (31.7–31.8) | 36.0 (36.0–36.3) | 34.0 (33.8–34.1) |
+| | sampled | 30.6 (30.4–30.8) | 35.1 (34.6–35.3) | 33.2 (33.2–33.4) |
+| Write a story | greedy | 32.1 (32.1–32.3) | 31.9 (31.4–32.2) | 31.6 (31.5–31.8) |
+| | sampled | 31.1 (31.0–31.1) | 30.9 (30.7–30.9) | 30.5 (30.4–30.6) |
 
 Every run gave exactly the tokens of the run without speculation.
 
 - **Text copied from the prompt gains.** Of 132 tokens guessed for the class, 107
   were right.
-- **Other text neither gains nor loses.** The story made 17 guesses in 150
-  tokens, and a step without a guess costs what it costs without speculation.
-- **The JSON gains little.** 43 of its 95 guesses were right, which about pays
-  for the passes that check them. The difference is within the spread of the
-  runs.
+- **An answer that repeats its own structure gains less.** 43 of the 95 guesses
+  for the JSON were right, and it goes 14 % faster.
+- **Other text loses next to nothing.** The story made 17 guesses in 150 tokens
+  and 4 were right. It is 1 % slower with up to 4 guesses, 2 % with up to 7.
 - **The first token does not come sooner.** Only the tokens after it are guessed.
 
 These figures are for one CPU. A GPU has not been measured yet.

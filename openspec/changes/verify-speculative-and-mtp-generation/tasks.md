@@ -36,9 +36,23 @@
 
 No task is ticked. The n-gram source drafts only when the last 3 tokens occurred earlier (`MIN_NGRAM_MATCH`). It drafted after a single repeated token, and most of those drafts were wrong.
 
-- Chosen offline over 30 recorded answers of `Qwen2.5-0.5B-Instruct` (10 prompts, greedy and two seeds, up to 400 tokens), with the measured cost of a verification pass on the CPU (1.52 decode steps plus 0.2 per draft). With up to 4 drafts, the mean speed goes from 1.05 to 1.11 times that of the request without speculation, the slowest answer from 0.90 to 0.96, and the answers that lose more than 3 % from 9 to 2.
-- Measured on the three requests of [`docs/speculative-generation.md`](../../../docs/speculative-generation.md), 5 repeats: code 57.6 tokens per second against 31.5 without speculation, JSON 35.1 against 32.9, prose 27.7 against 27.5. The table of the guide now holds these figures. The JSON request no longer gives up after 8 passes: 43 of its 95 drafts are right, where 3 of 13 were. The 180 runs with speculation each gave the tokens of the run without it.
-- What still costs is the pass itself, which runs node by node (2.4). With recorded passes, the same simulation gives a mean of 1.23.
+- Chosen offline: `tools/draft_rule_replay.py` replays recorded answers under several rules. `answers-that-chose-the-draft-rule.jsonl` holds the 30 answers it was chosen on (`Qwen2.5-0.5B-Instruct`, 10 prompts, greedy and two seeds, up to 400 tokens), and `answers-that-check-the-draft-rule.jsonl` 30 answers to 10 other prompts, recorded after the choice. The tool finds the guessed and right counts that the Runtime reports.
+
+  Speed relative to the same answer without guesses, up to 4 guesses, for three costs of a pass, in decode steps:
+
+  | A pass costs | Guess after | Mean | Slowest answer | Answers slower by more than 3 % |
+  |---|---|---|---|---|
+  | 1.13 + 0.21 per guess | 1 to 3 tokens | 1.10 / 1.14 | 0.94 / 0.97 | 5 / 1 |
+  | 1.13 + 0.21 per guess | 3 tokens | 1.18 / 1.20 | 0.98 / 0.98 | 0 / 0 |
+  | 1.52 + 0.2 per guess | 1 to 3 tokens | 1.05 / 1.06 | 0.90 / 0.91 | 9 / 9 |
+  | 1.52 + 0.2 per guess | 3 tokens | 1.11 / 1.13 | 0.96 / 0.96 | 2 / 3 |
+  | 2.5 + 0.2 per guess | 1 to 3 tokens | 0.94 / 0.93 | 0.79 / 0.78 | 25 / 25 |
+  | 2.5 + 0.2 per guess | 3 tokens | 0.96 / 0.98 | 0.77 / 0.84 | 20 / 22 |
+
+  In each cell, the 30 answers that chose the rule, then the 30 that check it. The first cost fits the run below, the second an earlier run on another machine, and the third stands for a Device where a pass is dear. Three tokens have the better mean and fewer slow answers at each cost, on both sets. When a pass costs 2.5 steps, no rule gains.
+- Measured on the three requests of [`docs/speculative-generation.md`](../../../docs/speculative-generation.md) ([run 52841951763](https://github.com/astorise/Magnetar/actions/runs/52841951763), up to 4 drafts, greedy): code 66.8 tokens per second against 31.7 without speculation, JSON 36.0 against 31.7, a story 31.9 against 32.1. The table of the guide now holds these figures. The same run timed the change before this one, on another machine of the same kind: there the JSON lost 3 %, with 3 right drafts of 13, and gave up after 8 passes. It now has 43 right of 95. The 90 runs with speculation (3 requests, greedy and one seed, 2, 4 and 7 drafts, 5 repeats) each gave the tokens of the run without it.
+- The tests of a whole request forced a source that drafts after one token. `the_default_source_gives_the_loops_tokens` uses the default one, with right and wrong drafts.
+- What still costs is the pass itself, which runs node by node (2.4).
 
 ## Implementation status (sampled requests, task 3.2, 2026-12-30)
 

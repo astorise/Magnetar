@@ -154,8 +154,8 @@ impl SpeculationStats {
 
 /// The fewest tokens a suffix must repeat before drafts follow from it, for a
 /// source that may match as many. After one or two repeated tokens the next one
-/// is too often another: over 30 recorded answers of a chat model, such drafts
-/// cost more passes than they saved.
+/// is too often another: over recorded answers of a chat model, such drafts cost
+/// more than they save (`tools/draft_rule_replay.py`).
 pub const MIN_NGRAM_MATCH: usize = 3;
 
 /// Stage 1 draft source: no model, host-side suffix match.

@@ -32,7 +32,7 @@ class DraftRuleReplay(unittest.TestCase):
         self.assertEqual(speed(record, 4, (3, 3), (1.52, 0.2), 400), 1.0)
 
     def test_it_finds_the_counts_that_the_runtime_reported(self):
-        """Guessed and right, for greedy answers of 150 tokens on the optimized CPU Provider."""
+        """Guessed and right for greedy answers of 150 tokens (run 52841951763 for the first two)."""
         reported = {
             "code": {2: (104, 88), 4: (132, 107), 7: (160, 116)},
             "json": {2: (76, 38), 4: (95, 43), 7: (93, 33)},
