@@ -42,7 +42,7 @@ Ticked: 2.4 and 2.5. This replaces what the sections below say of them.
 - What ran on the GPU: Runtime `fad81d58` and CUDA Provider `00ecfada`, which holds [astorise/Magnetar-provider-CUDA#157](https://github.com/astorise/Magnetar-provider-CUDA/pull/157). The CUDA Provider pinned here does not replay these passes yet, and runs them per node. The commits since `fad81d58` add tests, stop the captures of a Provider that never replays, and bring in `main`.
 - Time of one pass between two ordinary steps on the GPU, in ms: 9.8 for 1 draft, 10.2 for 2, 12.4 for 4 and 13.0 for 7, where a step takes 4.35. On the CPU, in decode steps, per node then replayed: 1.6 then 1.3 for 1 draft, 1.9 then 1.6 for 4, 2.4 then 2.1 for 7.
 - The steps without drafts read their logits back to the host, where the generation loop selects on the Device. That cost 20 % on the story of the guide on the GPU ([run 52785400283](https://github.com/astorise/Magnetar/actions/runs/52785400283)). They now select as the loop does.
-- The CPU figures of the guide were measured with the CPU Provider of [astorise/Magnetar-provider-CPU#66](https://github.com/astorise/Magnetar-provider-CPU/pull/66).
+- The CPU figures of the guide are those of [run 52845855782](https://github.com/astorise/Magnetar/actions/runs/52845855782), with the CPU Provider pinned here.
 
 Not ticked, with reasons:
 - 2.3: a Model Instance has no default.
