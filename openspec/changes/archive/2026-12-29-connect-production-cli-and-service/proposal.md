@@ -8,7 +8,7 @@ The 29 October 2026 inference optimization roadmap identifies execution gaps bey
 
 Reuse authorized production loading and Runtime sessions for CLI streaming and a minimal concurrent service. Keep authentication, filesystem roots, request size limits and endpoint authorization at the adapter boundary; default to local-only binding until explicitly configured.
 
-Status: **Proposed implementation; production status requires the qualification gates below.** All tasks are future work; authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
+Status: **Proposed implementation; production status requires the qualification gates below.** Tasks 1.1 to 1.3 and 2.1 to 2.3 are ticked: the scope was reconciled, and the CLI and the minimal service were built outside this repository, in astorise/Magnetar-cli and astorise/Magnetar-server, with their conformance checks. Tasks 3.1 to 3.7 (qualification, rollout and documentation) were moved to astorise/Magnetar-server, OpenSpec change `qualify-magnetar-runtime-through-service`, tasks 5.3.1 to 5.3.7, which are still open there and are not verified in this repository. Authoring or validating this proposal does not implement an optimization. Indicative waves, dependencies, priorities, acceptance profiles and unresolved decisions are recorded in the [roadmap coverage index](../../../../docs/roadmaps/inference-optimizations-2026-2028.md).
 
 ## Capabilities
 
