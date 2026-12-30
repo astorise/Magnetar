@@ -50,7 +50,7 @@ fn drawn(prompt: &str, seed: u64) -> ProductionGenerationRequest {
 }
 
 fn columns(model: &ProductionLoadedModel) -> u64 {
-    u64::from(model.fixture.config.architecture.vocabulary_size)
+    model.fixture.config.architecture.vocabulary_size
 }
 
 /// Requests that select under their own rules share their passes, and each gets
