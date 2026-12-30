@@ -2732,7 +2732,8 @@ impl ProductionLoadedModel {
                     && (graph_length != prompt_token_count
                         || self.graph_cache.is_prefill_bucket(graph_length))
                 {
-                    self.graph_cache.stop_padding();
+                    self.graph_cache.set_prefill_buckets(Vec::new());
+                    self.graph_cache.set_prefill_chunk(0);
                     continue;
                 }
                 if component_graphs.history_input {
@@ -2749,7 +2750,7 @@ impl ProductionLoadedModel {
                 if graph_length < prompt_token_count
                     && !super::prefill_chunks::prefill_continues_history(&component_graphs.prefill)
                 {
-                    self.graph_cache.stop_chunking();
+                    self.graph_cache.set_prefill_chunk(0);
                     continue;
                 }
                 // Padding rows are only invisible to KV history kept in place,
@@ -2762,7 +2763,8 @@ impl ProductionLoadedModel {
                         .prefill_memo
                         .kv_edges_feed_only_attention(&component_graphs.prefill)
                 {
-                    self.graph_cache.stop_padding();
+                    self.graph_cache.set_prefill_buckets(Vec::new());
+                    self.graph_cache.set_prefill_chunk(0);
                     continue;
                 }
                 // Padding rows would advance recurrent state past the prompt.
@@ -2779,7 +2781,8 @@ impl ProductionLoadedModel {
                     && graph_length != prompt_token_count
                     && !full_recurrent_chunks
                 {
-                    self.graph_cache.stop_padding();
+                    self.graph_cache.set_prefill_buckets(Vec::new());
+                    self.graph_cache.set_prefill_chunk(0);
                     continue;
                 }
                 break (graph_length, component_graphs);
