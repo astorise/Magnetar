@@ -28,7 +28,15 @@ fn loaded_model() -> ProductionLoadedModel {
 
 /// [`loaded_model`] over `fixture` and its payloads.
 fn loaded_model_over(
+    parts: (E2eFixture, ProductionIntegrationPayloadSource),
+) -> ProductionLoadedModel {
+    loaded_model_on(parts, Arc::new(ReferenceCpuProvider::new()))
+}
+
+/// [`loaded_model_over`], executed by `provider`.
+fn loaded_model_on(
     (fixture, payload_source): (E2eFixture, ProductionIntegrationPayloadSource),
+    provider: Arc<dyn Provider>,
 ) -> ProductionLoadedModel {
     let component_trust = ComponentTrustStore::default()
         .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value);
@@ -43,7 +51,7 @@ fn loaded_model_over(
         fixture.clone(),
         &payload_source,
         ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
-        Arc::new(ReferenceCpuProvider::new()),
+        provider,
         Some(digest),
     )
     .expect("production loading succeeds")

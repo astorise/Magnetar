@@ -514,19 +514,21 @@ fn a_budget_spent_waiting_ends_the_session_before_its_first_token() {
     assert!(served.answers[&hurried].tokens().is_empty());
 }
 
+/// The allocations that `model`'s Memory Manager counts.
+fn live(model: &ProductionLoadedModel) -> usize {
+    model
+        .runtime
+        .memory()
+        .allocations()
+        .filter(|allocation| allocation.state == MemoryAllocationState::Active)
+        .count()
+}
+
 /// No session leaves anything behind: neither in the serving nor in the model,
 /// also when the serving is dropped with sessions in it.
 #[test]
 fn sessions_leave_nothing_behind() {
     let mut model = loaded_model();
-    let live = |model: &ProductionLoadedModel| {
-        model
-            .runtime
-            .memory()
-            .allocations()
-            .filter(|allocation| allocation.state == MemoryAllocationState::Active)
-            .count()
-    };
     let round = |model: &mut ProductionLoadedModel, finish: bool| {
         let mut serving = model.serve(policy()).expect("a valid policy");
         let mut served = Served::default();
@@ -615,7 +617,9 @@ fn a_session_without_memory_waits_for_another_to_end() {
     let ends = served.order.iter().rposition(|id| *id == first);
     assert!(ends < begins, "one after the other: {:?}", served.order);
 
-    let (served, ids) = serve(short);
+    // Well below what a session needs: what others leave in passing counts for
+    // a few bytes.
+    let (served, ids) = serve(short - 1024);
     for id in ids {
         assert!(
             matches!(
@@ -626,6 +630,72 @@ fn a_session_without_memory_waits_for_another_to_end() {
             served.answers[&id].ended
         );
     }
+
+    // Nor does a session that fails leave anything behind.
+    let mut model = load(Some(short));
+    let left = [(); 3].map(|()| {
+        assert!(matches!(
+            alone(&mut model, roomy()).ended,
+            Some(Err(InferenceApiError::MemoryAdmissionFailed { .. }))
+        ));
+        live(&model)
+    });
+    assert_eq!(left[1], left[2]);
+}
+
+/// Sessions with KV stores of their own, as those whose prompt is read in
+/// chunks have, keep their recorded steps while others run: each is recorded
+/// once, then replayed. They also leave nothing behind.
+#[test]
+fn sessions_with_stores_of_their_own_keep_their_recorded_steps() {
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor.follow_storage.store(true, Ordering::Relaxed);
+    let mut model = loaded_model_on(
+        production_shaped_canonical_fixture(),
+        Arc::new(ReplayingProvider {
+            inner: ReferenceCpuProvider::new(),
+            executor: executor.clone(),
+        }),
+    );
+    let requests = [
+        (0, request("abcdefgh", 8)),
+        (1, request("hey you", 8)),
+        (1, request("abcdefghabcdefgh", 8)),
+    ];
+    assert_served_like_the_loop(&mut model, &requests);
+    let kept = live(&model);
+
+    let (recorded_before, replayed_before, left_before) = executor.counts();
+    let mut serving = model.serve(policy()).expect("a valid policy");
+    let mut served = Served::default();
+    for (_, request) in &requests {
+        serving
+            .submit(request.clone(), None, QosProfile::Interactive)
+            .expect("submitted");
+    }
+    let decodes = |served: &Served| {
+        let answers = served.answers.values();
+        answers.filter(|answer| answer.tokens().len() > 2).count() == requests.len()
+    };
+    while !decodes(&served) {
+        served.step(&mut serving);
+    }
+    // No prefill's outputs either, once every session decodes.
+    let shared = TensorResourceId::new("edge.logits");
+    assert_eq!(executor.inner.resident_shape(&shared), None);
+    served.finish(&mut serving);
+    drop(serving);
+    let (recorded, replayed, left) = executor.counts();
+    let decoded = |answer: &Answer| answer.result().output.generated_token_ids.len() as u64 - 1;
+    let steps: Vec<u64> = served.answers.values().map(decoded).collect();
+    assert!(steps.iter().all(|steps| *steps > 3), "{steps:?}");
+    // Of the decode steps of each: one per node, one recorded, the rest
+    // replayed.
+    let expected: u64 = steps.iter().map(|steps| steps - 2).sum();
+    assert_eq!(replayed - replayed_before, expected);
+    assert_eq!(recorded - recorded_before, requests.len() as u64);
+    assert_eq!(left, left_before, "recordings left");
+    assert_eq!(live(&model), kept);
 }
 
 /// The sessions that decode at the same time do it in one pass, and get the

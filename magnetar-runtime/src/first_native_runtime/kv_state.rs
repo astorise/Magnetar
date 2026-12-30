@@ -282,14 +282,49 @@ pub(super) fn release_pending_kv_resource(
     }
 }
 
+/// The namespace of the resources that only the decode steps of `cache` use.
+fn own_decode_namespace(cache: &KvCacheId) -> String {
+    cache.to_string()
+}
+
+/// The token of the recorded decode steps of `namespace`.
+fn decode_input_resource(namespace: &str) -> TensorResourceId {
+    TensorResourceId::new(format!("{namespace}.input.token_ids"))
+}
+
+/// Releases what the steps of a cache admitted: the outputs of
+/// [`release_shared_edges`], and everything its decode steps have of their
+/// own. Every step overwrites them and nothing else frees the last step's, so
+/// they outlive the request unless released here.
+pub(super) fn release_step_edge_resources(
+    runtime: &mut Runtime,
+    provider: &Arc<dyn ProviderExecutionApi>,
+    cache: &KvCacheId,
+) {
+    release_shared_edges(runtime, provider, cache);
+    let namespace = own_decode_namespace(cache);
+    let own = format!("{namespace}.");
+    let owned: Vec<TensorResourceId> = runtime
+        .memory()
+        .tensor_residencies()
+        .map(|residency| &residency.tensor)
+        .filter(|tensor| tensor.as_str().starts_with(&own))
+        .cloned()
+        // A graph input has no residency.
+        .chain([decode_input_resource(&namespace)])
+        .collect();
+    for resource in &owned {
+        release_pending_kv_resource(runtime, provider, resource);
+    }
+}
+
 /// Releases the graph node outputs (`edge.*`) that a cache's steps admitted
-/// under its session owner. Every step overwrites them and nothing else frees
-/// the last step's, so they outlive the request unless released here.
+/// under its session owner: names the steps of every request share.
 ///
 /// Only this cache's own admissions are released: an edge another cache last
 /// wrote carries that cache's owner and is left alone, and KV stores, pending
 /// resources and captures are never named `edge.*`.
-pub(super) fn release_step_edge_resources(
+fn release_shared_edges(
     runtime: &mut Runtime,
     provider: &Arc<dyn ProviderExecutionApi>,
     cache: &KvCacheId,
@@ -460,7 +495,11 @@ impl E2eRuntimeModelExecutionEngine {
                 return Ok(output);
             }
         }
-        if replayable {
+        // The request's decode steps have resources of their own: a recording
+        // no longer replays once the storage it uses is replaced, and the
+        // steps of another request would replace storage they shared.
+        let namespace = replayable.then(|| own_decode_namespace(&kv_state.cache));
+        if let Some(namespace) = &namespace {
             // A request whose plan was replaced by one of other pins captures
             // again.
             // The stale test reads only; the recording of other pins is
@@ -498,6 +537,7 @@ impl E2eRuntimeModelExecutionEngine {
                     absolute_position,
                     node_events,
                     kv_stores,
+                    namespace,
                 )? {
                     Some((recorded, output)) => {
                         trace_step_capture("captured", format!("decode step {decode_index}"));
@@ -530,6 +570,16 @@ impl E2eRuntimeModelExecutionEngine {
                 selecting,
             );
         }
+        if namespace.is_some() {
+            // The outputs of its prefill: no step reads them any more, and
+            // none overwrites them either.
+            let provider = kv_state
+                .provider
+                .clone()
+                .unwrap_or_else(|| default_host_provider_binding(runtime));
+            let provider = resolve_kernel_execution_provider(runtime, &provider)?;
+            release_shared_edges(runtime, &provider, &kv_state.cache);
+        }
         execute_first_native_graph_namespaced(
             runtime,
             &self.fixture,
@@ -544,7 +594,7 @@ impl E2eRuntimeModelExecutionEngine {
             MaterializedEdges::Only(&["logits"]),
             Some(&graphs.decode_memo),
             kv_stores,
-            None,
+            namespace.as_deref(),
             true,
         )
         .map(|output| (output, None))
@@ -617,7 +667,7 @@ impl E2eRuntimeModelExecutionEngine {
                     memo: &graphs.decode_memo,
                     inputs: vec![(
                         TensorEdgeId::new("input.token_ids"),
-                        TensorResourceId::new(format!("{namespace}.input.token_ids")),
+                        decode_input_resource(&namespace),
                         ids_tensor.clone(),
                     )],
                     input_owner: MemoryAllocationOwner::Session(namespace.clone()),
@@ -685,6 +735,7 @@ impl E2eRuntimeModelExecutionEngine {
         absolute_position: u64,
         node_events: &mut Vec<PerNodeCausalEvent>,
         kv_stores: Option<KvStoreSpec>,
+        namespace: &str,
     ) -> Result<Option<(RecordedDecodeStep, FirstNativeGraphExecutionOutput)>, InferenceApiError>
     {
         self.capture_step(
@@ -695,13 +746,13 @@ impl E2eRuntimeModelExecutionEngine {
                 memo: &graphs.decode_memo,
                 inputs: vec![(
                     TensorEdgeId::new("input.token_ids"),
-                    TensorResourceId::new("input.token_ids"),
+                    decode_input_resource(namespace),
                     ids_tensor,
                 )],
-                input_owner: MemoryAllocationOwner::Session(kv_state.cache.to_string()),
+                input_owner: MemoryAllocationOwner::Session(namespace.to_string()),
                 kv_history: Some(&kv_state.layer_kv),
                 position: absolute_position,
-                resource_namespace: None,
+                resource_namespace: Some(namespace),
                 advancing_attributes: &STEP_ADVANCING_ATTRIBUTES,
             },
             execution_plan,

@@ -6870,6 +6870,9 @@ pub(super) struct ReplayingExecutor {
     /// next one); 0 fails none.
     pub(super) fail_submission_in: AtomicU64,
     pub(super) invalidate_next_replay: AtomicBool,
+    /// Refuses to replay a capture once the storage of a resource it read or
+    /// wrote was replaced, as the CUDA Provider does.
+    pub(super) follow_storage: AtomicBool,
     /// Refuses to begin a capture for lack of memory, as a Provider that
     /// cannot reserve the memory a capture needs.
     pub(super) refuse_capture_memory: AtomicBool,
@@ -6912,6 +6915,8 @@ pub(super) struct ReplayingState {
     pub(super) offsets: Vec<u64>,
     /// Each replayed capture, in order.
     pub(super) replays: Vec<StepCaptureId>,
+    /// How many times the storage of each resource was replaced.
+    pub(super) replaced: BTreeMap<TensorResourceId, u64>,
 }
 
 #[derive(Clone, Default)]
@@ -6919,6 +6924,9 @@ pub(super) struct RecordingCapture {
     pub(super) advancing: Vec<String>,
     pub(super) invocations: Vec<(KernelAdvertisement, OperatorSpec, KernelInvocation)>,
     pub(super) poisoned: bool,
+    /// The storage of each resource it read or wrote, as counted by
+    /// [`ReplayingState::replaced`].
+    pub(super) storage: BTreeMap<TensorResourceId, u64>,
 }
 
 impl ReplayingExecutor {
@@ -6929,6 +6937,7 @@ impl ReplayingExecutor {
             fail_capture: AtomicBool::new(false),
             fail_submission_in: AtomicU64::new(0),
             invalidate_next_replay: AtomicBool::new(false),
+            follow_storage: AtomicBool::new(false),
             refuse_capture_memory: AtomicBool::new(false),
             capture_attempts: AtomicU64::new(0),
             select_greedy: AtomicBool::new(false),
@@ -6954,6 +6963,17 @@ impl ReplayingExecutor {
                 self.inner.write_tensor(id, tensor);
             }
         }
+    }
+
+    /// Notes that `id` has other storage from now on.
+    fn replace_storage(&self, id: &TensorResourceId) {
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .replaced
+            .entry(id.clone())
+            .or_default() += 1;
     }
 
     pub(super) fn poison_if_recording(&self) {
@@ -7045,6 +7065,12 @@ impl ProviderExecutionApi for ReplayingExecutor {
                     .unwrap_or(0),
             );
         }
+        for output in &invocation.outputs {
+            let shape = &output.resource.descriptor.shape.dimensions;
+            if self.inner.resident_shape(&output.resource.id).as_ref() != Some(shape) {
+                self.replace_storage(&output.resource.id);
+            }
+        }
         if let Some(recording) = self.state.lock().unwrap().recording.as_mut() {
             recording.invocations.push((
                 advertisement.clone(),
@@ -7070,6 +7096,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         tensor: HostTensor,
     ) -> Result<(), ProviderExecutionError> {
         self.poison_if_recording();
+        self.replace_storage(&id);
         self.inner.write_tensor(id, tensor);
         Ok(())
     }
@@ -7077,6 +7104,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         self.inner.read_tensor(id)
     }
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
+        self.replace_storage(id);
         Ok(self.inner.release_tensor(id))
     }
     fn release_admitted_tensor(
@@ -7084,6 +7112,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         memory: &mut MemoryManager,
         id: &TensorResourceId,
     ) -> Result<bool, ProviderExecutionError> {
+        self.replace_storage(id);
         Ok(self.inner.release_admitted_tensor(memory, id))
     }
     fn write_tensor_admitted(
@@ -7095,6 +7124,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         owner: MemoryAllocationOwner,
     ) -> Result<(), MemoryError> {
         self.poison_if_recording();
+        self.replace_storage(&resource_id);
         self.inner
             .write_tensor_admitted(memory, resource_id, tensor, class, owner)
     }
@@ -7111,6 +7141,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
     ) -> Result<(), ProviderExecutionError> {
         if matches!(value, TensorValue::Host(_)) {
             self.poison_if_recording();
+            self.replace_storage(&id);
         }
         self.inner.write_tensor_value(id, value)
     }
@@ -7215,6 +7246,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
     ) -> Result<(), TensorValueAdmissionError> {
         if matches!(value, TensorValue::Host(_)) {
             self.poison_if_recording();
+            self.replace_storage(&resource_id);
         }
         self.inner
             .write_tensor_value_admitted(memory, resource_id, value, class, owner)
@@ -7270,10 +7302,17 @@ impl ProviderExecutionApi for ReplayingExecutor {
     }
     fn end_step_capture(&self) -> Result<StepCaptureId, ProviderExecutionError> {
         let mut state = self.state.lock().unwrap();
-        let recording = state
+        let mut recording = state
             .recording
             .take()
             .ok_or_else(|| Self::failure("no capture in progress"))?;
+        for (_, _, invocation) in &recording.invocations {
+            for resource in invocation.inputs.iter().chain(&invocation.outputs) {
+                let id = &resource.resource.id;
+                let count = state.replaced.get(id).copied().unwrap_or_default();
+                recording.storage.insert(id.clone(), count);
+            }
+        }
         if recording.poisoned || self.fail_capture.load(Ordering::SeqCst) {
             return Err(Self::failure("the capture wrote host data"));
         }
@@ -7309,6 +7348,16 @@ impl ProviderExecutionApi for ReplayingExecutor {
             })?;
         {
             let mut state = self.state.lock().unwrap();
+            let replaced = |(id, count): &(&TensorResourceId, &u64)| {
+                state.replaced.get(*id).copied().unwrap_or_default() != **count
+            };
+            if self.follow_storage.load(Ordering::Relaxed)
+                && let Some((id, _)) = capture.storage.iter().find(replaced)
+            {
+                return Err(StepReplayError::Invalidated {
+                    reason: format!("'{id}' no longer has its captured storage"),
+                });
+            }
             state.offsets.push(offset);
             state.replays.push(id.clone());
         }

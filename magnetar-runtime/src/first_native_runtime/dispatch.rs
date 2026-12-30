@@ -1663,13 +1663,16 @@ pub(super) fn resolve_output_target(
 /// uniformly here, by wrapping the entire post-admission call rather than
 /// distinguishing where exactly it failed).
 ///
-/// `provider.release_tensor` runs first, Memory Manager second (audit-
-/// complet-cuda-hot-path-2026-09-08's Correctif B): a submit-time failure
-/// never reached the Provider, so `release_tensor` is a correctly-`Ok(false)`
-/// no-op there -- calling it unconditionally rather than trying to guess
-/// whether the Provider materialized anything is simpler and no less
-/// correct, since `release_tensor` is documented idempotent for exactly
-/// this "nothing to release" case. Best-effort on both sides: this runs on
+/// `provider.release_admitted_tensor` runs first, Memory Manager second
+/// (audit-complet-cuda-hot-path-2026-09-08's Correctif B): a submit-time
+/// failure never reached the Provider, so the release is a
+/// correctly-`Ok(false)` no-op there -- calling it unconditionally rather
+/// than trying to guess whether the Provider materialized anything is simpler
+/// and no less correct, since it is documented idempotent for exactly this
+/// "nothing to release" case. It also gives back what the Provider admitted
+/// itself for the resource, which an earlier step may have left: no later
+/// step writes a resource of a request that ends here, so nothing else
+/// would. Best-effort on both sides: this runs on
 /// an already-failing path, so a further failure releasing either side is
 /// not itself surfaced -- the original dispatch error is what the caller
 /// needs to see.
@@ -1678,7 +1681,7 @@ pub(super) fn rollback_pre_admitted_output(
     memory: &mut MemoryManager,
     id: &TensorResourceId,
 ) {
-    let _ = provider.release_tensor(id);
+    let _ = provider.release_admitted_tensor(memory, id);
     if let Some(residency) = memory.remove_tensor_residency(id)
         && let Some(allocation) = residency.allocation
     {
