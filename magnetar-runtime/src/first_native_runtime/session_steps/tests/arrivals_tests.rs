@@ -1065,6 +1065,51 @@ fn sessions_that_decode_together_share_their_passes() {
     );
 }
 
+/// More sessions than a pass takes run several of them, the sessions with the
+/// largest stores in the first: its recording serves the next one too. In
+/// their order of arrival, neither pass here would have stores that fit the
+/// other's recording, and each would be captured at every step.
+#[test]
+fn two_full_passes_replay_one_recording() {
+    let (mut model, executor) = model_on_a_device();
+    executor.follow_storage.store(true, Ordering::Relaxed);
+    let most = model.sessions_per_pass().expect("the model shares passes");
+    let requests: Vec<_> = (0..2 * most)
+        .map(|index| match index {
+            0 => request("abcdefgh", 20),
+            _ if index < most => request("abcdefgh", 6),
+            _ => request("abcdefgh", 12),
+        })
+        .collect();
+    let policy = ServingPolicy {
+        max_step_tokens: 8 * most,
+        max_active_sessions: 2 * most,
+        kv_capacity_tokens: 32 * 2 * most,
+        ..policy()
+    };
+    let mut serving = model.serve(policy).expect("a valid policy");
+    for request in &requests {
+        serving
+            .submit(request.clone(), None, QosProfile::Interactive)
+            .expect("submitted");
+    }
+    let mut served = Served::default();
+    while serving.executor.shared_passes == 0 {
+        served.step(&mut serving);
+    }
+    let (captured, replayed, _) = executor.counts();
+    for _ in 0..3 {
+        served.step(&mut serving);
+    }
+    assert!(served.answers.values().all(|answer| answer.ended.is_none()));
+    assert_eq!(serving.executor.shared_passes, 8);
+    // The first step ran one pass per node and captured the other, whose
+    // stores are the smaller ones; the first pass is captured in turn.
+    let after = executor.counts();
+    assert_eq!((after.0 - captured, after.1 - replayed), (1, 5));
+    served.finish(&mut serving);
+}
+
 /// A session alone, or a model that cannot share a pass, decodes as before.
 #[test]
 fn a_session_alone_shares_no_pass() {
