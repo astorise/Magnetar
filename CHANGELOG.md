@@ -5,6 +5,11 @@
 ### Added
 
 - `magnetar-runtime` local inference runtime baseline.
+- `Tokenizer::decode_bytes` gives the raw bytes the tokens stand for, for a
+  tokenizer whose tokens are bytes. It has a default body that returns `None`,
+  so no implementation breaks. The text stream uses it when `decode` fails:
+  the text it delivers is then decoded lossily (an incomplete or invalid
+  byte sequence becomes U+FFFD) instead of going silent.
 - `FirstNativeStepSession::pinned_kernel_dispatches` reports, per pinned Kernel, how many dispatches the session's steps made under its plans' pins.
 - Breaking: `GenerationResult::session` names the session of the request, so
   that a host can attribute an answer or a cancellation to it.

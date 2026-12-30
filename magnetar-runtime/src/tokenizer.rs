@@ -556,6 +556,15 @@ pub trait Tokenizer {
     fn encode(&self, input: EncodeInput) -> Result<EncodeOutput, TokenizerError>;
     fn decode(&self, input: DecodeInput) -> Result<DecodeOutput, TokenizerError>;
 
+    /// The raw bytes the tokens stand for, for a tokenizer whose tokens are
+    /// bytes. A caller uses them when `decode` fails, to build the text
+    /// lossily: bytes that are not valid UTF-8 (an incomplete character
+    /// included) then become U+FFFD. Special tokens are skipped, as `decode`
+    /// skips them by default. `None` when the tokenizer has no such bytes.
+    fn decode_bytes(&self, _token_ids: &[TokenId]) -> Option<Vec<u8>> {
+        None
+    }
+
     fn batch_encode(&self, input: BatchEncodeInput) -> BatchEncodeOutput {
         BatchEncodeOutput {
             outputs: input
@@ -905,6 +914,30 @@ impl Tokenizer for FixtureTokenizer {
             pending_partial_state: None,
             diagnostics: Vec::new(),
         })
+    }
+
+    fn decode_bytes(&self, token_ids: &[TokenId]) -> Option<Vec<u8>> {
+        if let Some(delegate) = &self.delegate {
+            return delegate.decode_bytes(token_ids);
+        }
+        let mut bytes = Vec::new();
+        for id in token_ids {
+            if !self.metadata.token_id_range.contains(*id) {
+                return None;
+            }
+            if self
+                .metadata
+                .special_tokens
+                .iter()
+                .any(|token| token.skipped_during_decode && token.id == *id)
+            {
+                continue;
+            }
+            if let Some(byte) = id.checked_sub(1).and_then(|id| u8::try_from(id).ok()) {
+                bytes.push(byte);
+            }
+        }
+        Some(bytes)
     }
 }
 
