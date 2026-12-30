@@ -18,7 +18,7 @@ A step of several sessions that share a pass is worth more than guesses: on the 
 
 A session may therefore guess when it is the only one that decodes at the step, or when the model's sessions cannot share a pass. Waiting tokens count as decoding: while one session gives the tokens it has ahead, another runs ordinary steps. If it guessed too, the two would keep missing each other and never share a pass again.
 
-A pass over 8 rows takes about three times an ordinary step there. A session that arrives waits that much longer at worst.
+A pass over 8 rows takes about three times an ordinary step there. A session that arrives waits longer for its first token: 165 to 171 ms instead of 33 in the measurement of task 2.1, more than one such pass. The likely cause is the capture of the passes, which each request repeats.
 
 ### D3. The request's own selector reads every row
 
