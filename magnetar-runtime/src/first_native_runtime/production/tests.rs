@@ -2949,3 +2949,79 @@ fn a_generation_ending_in_an_incomplete_character_carries_replacement_in_finishe
         "the deltas join to the text"
     );
 }
+
+/// The fixture's model, decoding its tokens with the strict byte fixture: an
+/// incomplete or invalid byte sequence is a decode error, not U+FFFD.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn strict_fixture_model() -> ProductionLoadedModel {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .unwrap()
+}
+
+/// The strict byte fixture cannot decode a lone lead byte as text, yet the
+/// generation still carries it as U+FFFD in `Finished`, as a Hugging Face
+/// decoder would.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_strict_tokenizer_generation_ending_in_an_incomplete_character_carries_replacement() {
+    let mut model = strict_fixture_model();
+    let lead = 0xC3 + 1;
+    let (tokens, events) = stream_restricted_to(&mut model, &[lead]);
+    assert_eq!(tokens, vec![lead], "the premise: a lone C3");
+    match events.as_slice() {
+        [
+            GenerationStreamEvent::Token {
+                text_delta: None, ..
+            },
+            GenerationStreamEvent::Finished {
+                text_delta: end, ..
+            },
+        ] => assert_eq!(end.as_deref(), Some("\u{fffd}")),
+        other => panic!("unexpected events: {other:?}"),
+    }
+}
+
+/// An invalid byte in the middle of a generation: the strict byte fixture
+/// cannot decode the tokens from it on, but the stream keeps delivering, so
+/// the byte after it still carries its text.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_stream_survives_an_invalid_byte_in_the_middle_of_a_generation() {
+    let mut model = strict_fixture_model();
+    // `a`, then the invalid byte FF, then `b`.
+    let (a, invalid, b) = (0x61 + 1, 0xFF + 1, 0x62 + 1);
+    let (tokens, events) = stream_restricted_to(&mut model, &[a, invalid, b]);
+    assert_eq!(tokens, vec![a, invalid, b], "the premise: a, FF, b");
+    match events.as_slice() {
+        [
+            GenerationStreamEvent::Token {
+                text_delta: first_delta,
+                ..
+            },
+            GenerationStreamEvent::Token {
+                text_delta: second_delta,
+                ..
+            },
+            GenerationStreamEvent::Token {
+                text_delta: third_delta,
+                ..
+            },
+            GenerationStreamEvent::Finished {
+                text_delta: end, ..
+            },
+        ] => {
+            assert_eq!(first_delta.as_deref(), Some("a"));
+            assert_eq!(second_delta, &None, "FF alone is an incomplete character");
+            assert_eq!(third_delta.as_deref(), Some("\u{fffd}b"));
+            assert_eq!(end, &None);
+        }
+        other => panic!("unexpected events: {other:?}"),
+    }
+    assert_eq!(streamed_text(&events), "a\u{fffd}b");
+}

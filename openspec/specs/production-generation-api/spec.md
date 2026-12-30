@@ -91,6 +91,12 @@ A production generation entry point SHALL be able to deliver each produced token
 - **THEN** no `Token` event carries that end of the text
 - **AND** the `Finished` event carries it
 
+#### Scenario: A tokenizer that cannot decode the tokens as text still streams
+
+- **WHEN** the tokenizer's decode fails on the produced tokens, because they leave a byte sequence incomplete or invalid as UTF-8, and the tokenizer has the bytes of its tokens
+- **THEN** the text of those bytes is delivered decoded lossily, each invalid or incomplete byte sequence as U+FFFD, and the later tokens still carry their text deltas, so the stream does not go silent
+- **AND** a later token that completes a character delivers it whole
+
 #### Scenario: A token rewrites text already delivered
 
 - **WHEN** the text decoded from the produced tokens no longer starts with the text that earlier deltas carried
