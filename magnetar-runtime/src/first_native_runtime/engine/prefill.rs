@@ -19,6 +19,7 @@ impl E2eRuntimeModelExecutionEngine {
         graphs: &CachedGraphs,
         model_instance: &ModelInstanceId,
         graph_length: u64,
+        padded: bool,
         bucketed: bool,
         node_events: &mut Vec<PerNodeCausalEvent>,
         kv_stores: Option<KvStoreSpec>,
@@ -138,7 +139,7 @@ impl E2eRuntimeModelExecutionEngine {
             node_events,
             // Only the last prompt row's logits are sampled (the graph's
             // one row with a logits row gather).
-            if bucketed && !graphs.logits_row {
+            if padded && !graphs.logits_row {
                 MaterializedEdges::Row(&["logits"], sampled_row)
             } else {
                 MaterializedEdges::LastRow(&["logits"])

@@ -2,8 +2,24 @@
 
 use super::*;
 
-/// How many prompt lengths' graphs one loaded model keeps.
+/// How many graphs of a prompt's exact length one loaded model keeps.
 pub(crate) const COMPONENT_GRAPH_CACHE_CAPACITY: usize = 8;
+
+/// How many graphs of the lengths every request shares one loaded model
+/// keeps: the prompt buckets, the chunks, and the passes over several rows.
+/// By default there are 22 of them. The graphs of `Qwen2.5-0.5B-Instruct` take
+/// 3 MiB for each length.
+pub(crate) const SHARED_GRAPH_CACHE_CAPACITY: usize = 32;
+
+/// A served prompt longer than every bucket runs in passes of a multiple of
+/// this many rows.
+const SERVED_LENGTH_STEP: u64 = 32;
+
+/// The length that runs `rows` prompt rows no bucket holds, in a pass of at
+/// most `longest`.
+fn shared_length(rows: u64, longest: u64) -> u64 {
+    rows.next_multiple_of(SERVED_LENGTH_STEP).min(longest)
+}
 
 /// The execution graphs one loaded model's Component built. Ordinary graphs
 /// are keyed by prompt length and extend graphs by row count. As for ordinary
@@ -12,7 +28,9 @@ pub(crate) const COMPONENT_GRAPH_CACHE_CAPACITY: usize = 8;
 /// attention derives query alignment from the KV and query shapes. Plans are
 /// prepared against these exact graphs and every step dispatches them, so a
 /// step can never execute a graph other than the one its plan was
-/// fingerprinted against. Bounded, least recently used first out.
+/// fingerprinted against. Bounded, least recently used first out, with a
+/// bound for the lengths requests share and one for exact prompt lengths: a
+/// run of prompts of unusual lengths evicts none of the shared graphs.
 #[derive(Clone, Default)]
 pub(crate) struct ComponentGraphCache {
     pub(in crate::first_native_runtime) entries: Arc<Mutex<VecDeque<CachedComponentGraphs>>>,
@@ -33,6 +51,11 @@ pub(crate) struct ComponentGraphCache {
     /// longer prompt runs in passes of this many rows. `0` runs every
     /// prompt in one pass.
     pub(in crate::first_native_runtime) prefill_chunk: Arc<std::sync::atomic::AtomicU64>,
+    /// The longest pass of the prompts being served (`serve`), or `0` while
+    /// no session is served.
+    served_chunk: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether the served prompts longer than that run in several passes.
+    served_splits: Arc<std::sync::atomic::AtomicBool>,
     /// A validated 1.19 Component on the qualified Reference CPU path.
     pub(in crate::first_native_runtime) history_prefill_contract:
         Arc<std::sync::atomic::AtomicBool>,
@@ -783,10 +806,34 @@ impl ComponentGraphCache {
     fn insert_entry(&self, key: ComponentGraphCacheKey, graphs: CachedComponentGraph) {
         let mut entries = self.entries.lock().unwrap();
         entries.retain(|(candidate, _)| *candidate != key);
-        if entries.len() == COMPONENT_GRAPH_CACHE_CAPACITY {
-            entries.pop_front();
+        let shared = self.is_shared(&key);
+        let capacity = if shared {
+            SHARED_GRAPH_CACHE_CAPACITY
+        } else {
+            COMPONENT_GRAPH_CACHE_CAPACITY
+        };
+        let alike = |entries: &VecDeque<CachedComponentGraphs>| {
+            let mut alike = (0..entries.len()).filter(|i| self.is_shared(&entries[*i].0) == shared);
+            (alike.next(), 1 + alike.count())
+        };
+        while let (Some(oldest), count) = alike(&entries)
+            && count >= capacity
+        {
+            entries.remove(oldest);
         }
         entries.push_back((key, graphs));
+    }
+
+    /// Whether requests of different lengths run the graphs of `key`.
+    fn is_shared(&self, key: &ComponentGraphCacheKey) -> bool {
+        let ComponentGraphCacheKey::Prompt(length) = *key else {
+            return true;
+        };
+        let served = self.served_chunk();
+        self.prefill_buckets.lock().unwrap().contains(&length)
+            || length == self.prefill_chunk()
+            || length == served
+            || length < served && length.is_multiple_of(SERVED_LENGTH_STEP)
     }
 
     /// Forgets the plans cached under any other set of pins than `in_force`.
@@ -939,10 +986,15 @@ impl ComponentGraphCache {
     /// its bucket when bucketing applies, the prompt's own length
     /// otherwise. A bucket length is never the exact length of an
     /// unbucketed prompt (those are longer than every bucket), so graphs
-    /// stay keyed by this length alone.
+    /// stay keyed by this length alone. While sessions are served, no prompt
+    /// has a graph of its own length: it takes that of its longest pass.
     pub(crate) fn prefill_graph_length(&self, prompt_tokens: u64) -> u64 {
         if self.tensor_parallel() || self.history_prefill_enabled() {
             return prompt_tokens;
+        }
+        let served = self.served_chunk();
+        if served > 0 && prompt_tokens > served && self.served_splits() {
+            return served;
         }
         // A prompt longer than the chunk runs in passes of the chunk's
         // graph (`chunk-long-prefills`).
@@ -950,11 +1002,66 @@ impl ComponentGraphCache {
         if chunk > 0 && prompt_tokens > chunk {
             return chunk;
         }
-        crate::first_native_runtime::prefill_buckets::prefill_bucket(
-            &self.prefill_buckets.lock().unwrap(),
-            prompt_tokens,
+        let buckets = self.prefill_buckets.lock().unwrap();
+        let bucket =
+            crate::first_native_runtime::prefill_buckets::prefill_bucket(&buckets, prompt_tokens);
+        bucket.unwrap_or(if prompt_tokens <= served && !buckets.is_empty() {
+            shared_length(prompt_tokens, served)
+        } else {
+            prompt_tokens
+        })
+    }
+
+    /// The rows of the graph that runs a pass of `rows` prompt rows, of a
+    /// prompt whose passes have at most `longest`: the shortest length that
+    /// requests share and that holds them. Without buckets no prompt is
+    /// padded to a shared length, and every pass has `longest` rows.
+    pub(crate) fn pass_length(&self, rows: u64, longest: u64) -> u64 {
+        let buckets = self.prefill_buckets.lock().unwrap();
+        if buckets.is_empty() {
+            return longest;
+        }
+        crate::first_native_runtime::prefill_buckets::prefill_bucket(&buckets, rows).map_or_else(
+            || shared_length(rows, longest),
+            |bucket| bucket.min(longest),
         )
-        .unwrap_or(prompt_tokens)
+    }
+
+    /// The longest pass of the prompts being served, or `0`.
+    fn served_chunk(&self) -> u64 {
+        self.served_chunk.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn served_splits(&self) -> bool {
+        self.served_splits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// From now on prompts are served in passes of at most `longest` rows; `0`
+    /// when the last session is over. Graphs keep: they depend on their own
+    /// length alone.
+    pub(crate) fn set_served_chunk(&self, longest: u64) {
+        self.served_chunk
+            .store(longest, std::sync::atomic::Ordering::Relaxed);
+        self.set_served_splits(false);
+    }
+
+    /// Whether the prompts longer than a served pass run in several.
+    pub(crate) fn set_served_splits(&self, splits: bool) {
+        self.served_splits
+            .store(splits, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Runs every later prompt in one pass.
+    pub(crate) fn stop_chunking(&self) {
+        self.set_prefill_chunk(0);
+        self.set_served_splits(false);
+    }
+
+    /// Runs every later prompt in one pass of its exact length.
+    pub(crate) fn stop_padding(&self) {
+        self.set_prefill_buckets(Vec::new());
+        self.stop_chunking();
     }
 
     /// Whether a prefill graph of `graph_length` rows is a bucket's or the

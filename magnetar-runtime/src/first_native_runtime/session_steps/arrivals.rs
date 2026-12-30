@@ -52,6 +52,14 @@ impl ProductionLoadedModel {
     pub fn serve(&mut self, policy: ServingPolicy) -> Result<ProductionServing<'_>, ServingError> {
         let scheduler = ContinuousServingLoop::new(policy)?;
         let span_length = policy.max_prefill_chunk_tokens as u64;
+        if self.runs_spans() {
+            // A padded pass stays within the positions the model knows.
+            let longest = match self.fixture.config.architecture.context_length {
+                0 => span_length,
+                positions => span_length.min(positions),
+            };
+            self.graph_cache.set_served_chunk(longest);
+        }
         Ok(ProductionServing {
             scheduler,
             executor: StepServingExecutor::empty(self, span_length, None),
@@ -118,6 +126,9 @@ impl ProductionServing<'_> {
         // A prompt of one chunk runs whole, as the generation loop runs it.
         let chunk = self.scheduler.policy().max_prefill_chunk_tokens;
         let splits = prompt.len() > chunk && model.splits_prompts(chunk)?;
+        if splits {
+            model.graph_cache.set_served_splits(true);
+        }
         let id = ServingSessionId::new(self.next_id);
         let spec = ServingSessionSpec {
             request: profile.request(id, prompt.len(), max_new_tokens, None, splits),
@@ -250,6 +261,7 @@ impl ProductionServing<'_> {
 
 impl Drop for ProductionServing<'_> {
     fn drop(&mut self) {
+        self.executor.model().graph_cache.set_served_chunk(0);
         // The sessions are closed on a panic too, so their stores go back.
         // A panic that escapes a drop while unwinding would end the whole
         // process, so there it is caught and the first panic is what remains.

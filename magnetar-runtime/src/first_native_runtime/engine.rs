@@ -273,17 +273,18 @@ impl E2eRuntimeModelExecutionEngine {
                     && size < prompt_token_count)
                     .then_some(size)
             });
+            // The graph has more rows than the prompt.
+            let padded = !chunked && history_chunk.is_none() && graph_length != prompt_token_count;
             // A bucket's prefill: padded, or of a bucket's length exactly.
-            // A prompt of exactly the chunk's length runs the chunk's graph
-            // in one pass, unpooled and unrecorded.
+            // A prompt of the length of a chunk or of a served pass, or padded
+            // to it, runs that graph in one pass, unpooled and unrecorded.
             let bucketed = !chunked
                 && history_chunk.is_none()
-                && (graph_length != prompt_token_count
-                    || (component_graphs.logits_row
-                        && self
-                            .graph_cache
-                            .as_ref()
-                            .is_some_and(|cache| cache.is_bucket_length(graph_length))));
+                && (padded || component_graphs.logits_row)
+                && self
+                    .graph_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.is_bucket_length(graph_length));
             let rows_needed = (request.input_token_ids.len() as u64)
                 .saturating_add(request.max_new_tokens as u64)
                 .max(if chunked {
@@ -311,14 +312,14 @@ impl E2eRuntimeModelExecutionEngine {
                     self.fixture.config.architecture.hidden_size,
                     placement.as_deref(),
                     // The graph is the pass's own only when it is neither
-                    // padded to a bucket (its rows would not be the pass's,
-                    // and a recorded one is already resident) nor a history
+                    // padded (its rows would not be the pass's) nor a bucket's
+                    // (a recorded one is already resident) nor a history
                     // chunk (built per chunk, not this one), and its shapes
                     // are a Device's own only without tensor parallelism.
                     || {
                         let own_shapes = history_chunk.is_none() && !tensor_parallel;
                         super::super::prefill_admission::PrefillParts {
-                            peaks: (own_shapes && !bucketed).then(|| {
+                            peaks: (own_shapes && !padded && !bucketed).then(|| {
                                 component_graphs
                                     .prefill_activation_peaks(execution_plan, placement.as_deref())
                             }),
@@ -467,13 +468,14 @@ impl E2eRuntimeModelExecutionEngine {
                     &component_graphs,
                     model_instance,
                     graph_length,
+                    padded,
                     bucketed,
                     &mut node_events,
                     kv_stores,
                     selection_plan.as_ref(),
                 )?;
                 device_selection = selected;
-                if bucketed {
+                if padded {
                     // The padding rows lie beyond the committed length:
                     // the first decode step writes row `n` over them.
                     for layer in output.2.values_mut() {
