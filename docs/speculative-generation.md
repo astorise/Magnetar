@@ -113,7 +113,9 @@ Through a service on an RTX 3060, up to 7 guesses take the rewriting of a Python
 class from 227 to 325 tokens per second, but cost 12 % on a list turned into
 JSON, 8 % on a story and 19 % on four requests at once, because each request
 records its passes again. A client that arrives meanwhile waits 171 ms for its
-first token instead of 33. Ask for guesses where most answers copy their prompt.
+first token instead of 33
+([run 52812370340](https://github.com/astorise/Magnetar/actions/runs/52812370340)).
+Ask for guesses where most answers copy their prompt.
 
 ## What it does not serve
 
