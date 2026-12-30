@@ -59,3 +59,16 @@ Measured the same way on an RTX 3060, answers of 300 tokens, median and range of
 - Sharing gains 15 % at 4 answers and 93 % at 8, and loses 34 % at 2. A pass of 2 rows takes 12.8 ms, against 4.3 ms for a lone step.
 - The likely cause is the dense product: from 2 rows on, the CUDA Provider runs a Kernel written for 8 rows, which does the work of 8 rows however few there are. It is a cause read in the code, not yet measured on its own.
 - Decision: the CUDA operators are not offered while a pass of 2 rows is slower than two lone steps. Tasks 4.1 to 4.3 stay open until the product of a few rows is faster and this table is measured again.
+
+The product of 2 to 63 rows has its own Kernels since ([astorise/Magnetar-provider-CUDA#156](https://github.com/astorise/Magnetar-provider-CUDA/pull/156)). The same table measured again with them, answers of 300 tokens, median and range of the repeats ([run 52790829591](https://github.com/astorise/Magnetar/actions/runs/52790829591)):
+
+| Answers at once | Each session alone | One replayed pass | Time of a step, alone and shared |
+|---|---|---|---|
+| 1 | 233.1 (230.9–237.1) | 231.8 (229.1–234.4) | 4.3 ms, 4.3 ms |
+| 2 | 234.5 (232.9–235.8) | 305.3 (298.8–309.4) | 8.5 ms, 6.6 ms |
+| 4 | 233.5 (233.0–234.2) | 463.3 (419.7–475.9) | 17.1 ms, 8.6 ms |
+| 8 | 184.2 (181.7–187.7) | 473.8 (301.9–501.3) | 43.4 ms, 16.9 ms |
+
+- Every answer has the text the same request gets alone.
+- Sharing gains 30 % at 2 answers, 98 % at 4 and 157 % at 8. A lone answer shows no difference.
+- Decision: the CUDA operators are offered, in [astorise/Magnetar-provider-CUDA#158](https://github.com/astorise/Magnetar-provider-CUDA/pull/158), with sharing on. A row of either operator goes through the launches of its session's own step there and has its bits, tested on the GPU. Tasks 4.1 to 4.3 are ticked once that Provider is pinned here.
