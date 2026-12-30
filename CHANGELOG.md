@@ -16,6 +16,9 @@
   `GenerationResult` has public fields and no `#[non_exhaustive]`, so code that
   builds one field by field no longer compiles. Migration: build it with
   `GenerationResult::new` and `with_session`, or set `session` in the literal.
+- `ProductionLoadedModel::sessions_per_decode_pass` gives the number of
+  sessions that one decode pass serves on a loaded model, or the reason why
+  each of them decodes alone.
 - `magnetar-cli` boundary harness for local run, chat, model, provider,
   device, and serve workflows.
 - Runtime contracts for Component, Capability, Provider, Device, Resource
@@ -38,9 +41,11 @@
 - A request that speculates or shares a prefix selects the tokens of its
   ordinary steps on the Device, as the generation loop does.
 
-- `NgramDraftSource` drafts only when the last 3 tokens occurred earlier
-  (`MIN_NGRAM_MATCH`), and no longer after a single repeated token. A source
-  with a `max_ngram` of 1 or 2 still drafts at that length.
+- A request that speculates with the default source drafts only when its last 3
+  tokens occurred earlier (`MIN_NGRAM_MATCH`), and no longer after a single
+  repeated token: it makes fewer drafts, and the tokens are the same. So does
+  any `NgramDraftSource` with a `max_ngram` of 3 or more. With 1 or 2, it still
+  drafts at that length.
 
 - Breaking: requests that sample can speculate, so the speculation API no
   longer speaks of greedy selection. `VerifyTarget::prefill_greedy` and
