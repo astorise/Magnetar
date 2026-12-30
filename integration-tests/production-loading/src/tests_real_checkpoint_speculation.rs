@@ -223,3 +223,70 @@ fn real_checkpoint_speculation_changes_no_token() {
         assert!(different.is_empty(), "[{device}] {different:#?}");
     }
 }
+
+/// Measurement only: the time of one pass of each length, between ordinary
+/// steps of one session. No draft is kept.
+#[test]
+#[ignore = "measurement"]
+fn a_pass_of_each_length_timed() {
+    const CYCLES: usize = 100;
+    let real = load_real_checkpoint(1024);
+    for (device, provider) in selected_real_providers() {
+        let fixture = production_model_fixture(
+            real.ingested.manifest.clone(),
+            real.tokenizer_metadata.clone(),
+            Arc::clone(&real.tokenizer),
+        )
+        .expect("the fixture builds");
+        let mut model = ProductionLoadedModel::load_with_component(
+            fixture,
+            real.ingested.payload_source.as_ref(),
+            real.trust_store.clone(),
+            provider,
+            Some(real.component.clone()),
+        )
+        .expect("the real checkpoint loads");
+        let prompt = "The lighthouse keeper wrote a line every evening. ".repeat(20);
+        let mut session = model
+            .begin_step_session(PromptInput::PlainText(prompt), 5 * CYCLES + 20)
+            .unwrap();
+        let top = |row: &[f32]| {
+            (0..row.len())
+                .max_by(|a, b| row[*a].total_cmp(&row[*b]))
+                .unwrap() as TokenId
+        };
+        let logits = model.step_prefill(&mut session).unwrap();
+        model.step_commit(&mut session, top(&logits)).unwrap();
+        let lengths = [0usize, 1, 2, 4, 7];
+        let mut times = vec![Vec::new(); lengths.len()];
+        for cycle in 0..CYCLES {
+            for (index, drafts) in lengths.iter().enumerate() {
+                let start = Instant::now();
+                let rows = match drafts {
+                    0 => vec![model.step_decode(&mut session).unwrap()],
+                    _ => model.step_verify(&mut session, &vec![7; *drafts]).unwrap(),
+                };
+                let took = start.elapsed().as_secs_f64() * 1e3;
+                let next = top(&rows[0]);
+                match drafts {
+                    0 => model.step_commit(&mut session, next).unwrap(),
+                    _ => model.step_commit_verified(&mut session, 0, next).unwrap(),
+                };
+                if cycle >= 5 {
+                    times[index].push(took);
+                }
+            }
+        }
+        for (drafts, mut times) in lengths.iter().zip(times) {
+            times.sort_by(f64::total_cmp);
+            let at = |q: usize| times[times.len() * q / 4];
+            eprintln!(
+                "[{device}] a pass with {drafts} drafts: {:.2} ms ({:.2}-{:.2})",
+                at(2),
+                at(1),
+                at(3)
+            );
+        }
+        model.step_finish(&mut session).unwrap();
+    }
+}
