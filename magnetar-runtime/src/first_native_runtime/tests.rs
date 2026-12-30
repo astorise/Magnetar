@@ -6888,6 +6888,13 @@ pub(super) struct ReplayingExecutor {
     /// Zeroes KV stores "on the Device" (`write_zeroed_tensor`).
     pub(super) zero_on_provider: AtomicBool,
     pub(super) zeroed_tensors: AtomicU64,
+    /// Refuses to zero a KV store, as a full Device does, while it holds this
+    /// many of them; 0 refuses none.
+    pub(super) room_for_stores: AtomicU64,
+    pub(super) zeroed_ids: Mutex<BTreeSet<TensorResourceId>>,
+    /// Has the Kernel that completes this many completions from now (1 is the
+    /// next one) report a full Device; 0 has none.
+    pub(super) fill_device_in: AtomicU64,
     /// Reports half the default layout formula's bytes from
     /// `kv_store_stored_bytes` (finding #442 audit fixture,
     /// `quantize-kv-history`): proves the dispatch admits a store at the
@@ -6949,6 +6956,9 @@ impl ReplayingExecutor {
             candidate_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
             zeroed_tensors: AtomicU64::new(0),
+            room_for_stores: AtomicU64::new(0),
+            zeroed_ids: Mutex::default(),
+            fill_device_in: AtomicU64::new(0),
             divergent_kv_stored_bytes_report: AtomicBool::new(false),
             skew_kernel: Mutex::default(),
             logits_rows: Mutex::default(),
@@ -6978,6 +6988,15 @@ impl ReplayingExecutor {
             .replaced
             .entry(id.clone())
             .or_default() += 1;
+    }
+
+    /// How many of the stores it zeroed it holds now, `but` aside.
+    pub(super) fn zeroed_held(&self, but: &TensorResourceId) -> u64 {
+        let zeroed = self.zeroed_ids.lock().unwrap();
+        zeroed
+            .iter()
+            .filter(|id| *id != but && self.inner.resident_shape(id).is_some())
+            .count() as u64
     }
 
     pub(super) fn poison_if_recording(&self) {
@@ -7092,7 +7111,18 @@ impl ProviderExecutionApi for ReplayingExecutor {
         &self,
         handle: &ProviderExecutionHandle,
     ) -> Result<KernelResult, ProviderExecutionError> {
-        self.inner.complete_kernel(handle)
+        let mut result = self.inner.complete_kernel(handle)?;
+        let countdown = self.fill_device_in.load(Ordering::SeqCst);
+        if countdown > 0 {
+            self.fill_device_in.store(countdown - 1, Ordering::SeqCst);
+            if countdown == 1 {
+                result.status = KernelResultStatus::Failed;
+                result.error = Some(KernelError::KernelOutOfDeviceMemory {
+                    reason: "a test asked for a full Device".into(),
+                });
+            }
+        }
+        Ok(result)
     }
     fn write_tensor(
         &self,
@@ -7162,6 +7192,17 @@ impl ProviderExecutionApi for ReplayingExecutor {
         let len = shape.iter().product::<u64>() as usize;
         let zeros = HostTensor::new(shape.to_vec(), vec![0.0; len])
             .map_err(|_| Self::failure("zeroed tensor shape"))?;
+        let room = self.room_for_stores.load(Ordering::SeqCst);
+        if room > 0 && self.zeroed_held(id) >= room {
+            return Err(ProviderExecutionError::new(
+                ProviderExecutionErrorCode::OutOfMemory,
+                ProviderExecutionPhase::Submit,
+                ProviderBinding::new(REFERENCE_CPU_PROVIDER_NAME),
+                None,
+                "the Device is full",
+            ));
+        }
+        self.zeroed_ids.lock().unwrap().insert(id.clone());
         self.zeroed_tensors.fetch_add(1, Ordering::SeqCst);
         self.inner
             .write_tensor_value(id.clone(), TensorValue::Host(zeros))

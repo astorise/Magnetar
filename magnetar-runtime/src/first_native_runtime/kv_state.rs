@@ -421,12 +421,11 @@ pub(super) fn promote_pending_kv_layer_role(
                 ),
             },
             TensorValueAdmissionError::Provider(error) => {
-                InferenceApiError::ProviderTensorWriteFailed {
-                    reason: format!(
-                        "failed to commit KV resource for layer {layer} ({role}) on provider \
+                let reason = format!(
+                    "failed to commit KV resource for layer {layer} ({role}) on provider \
                          '{provider_binding}': {error}"
-                    ),
-                }
+                );
+                provider_write_failed(&error, reason)
             }
         })?;
     Ok((committed_resource, allocation_id))

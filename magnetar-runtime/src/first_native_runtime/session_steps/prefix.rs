@@ -493,9 +493,7 @@ pub(super) fn copy_prefix_store(
                 reason: format!("failed to admit a bound KV store: {error:?}"),
             },
             TensorValueAdmissionError::Provider(error) => {
-                InferenceApiError::ProviderTensorWriteFailed {
-                    reason: error.to_string(),
-                }
+                provider_write_failed(&error, error.to_string())
             }
         })
 }
