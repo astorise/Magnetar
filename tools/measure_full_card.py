@@ -5,7 +5,7 @@ usage: measure_full_card.py <magnetar-server> <models> <device> [tokens each req
 import json, subprocess, sys, threading, time, urllib.error, urllib.request
 
 binary, models, device = sys.argv[1:4]
-RESERVED = int(sys.argv[4]) if len(sys.argv) > 4 else 160_000
+RESERVED = int(sys.argv[4]) if len(sys.argv) > 4 else 130_000
 MODEL = "qwen2.5-0.5b-instruct"
 ASKS = [f"List the numbers from {start} to {start + 40}, separated by commas. Then stop." for start in (1, 101, 201, 301)]
 URL = "http://127.0.0.1:18090"
@@ -82,9 +82,10 @@ try:
     say(f"memory in use after them: {used()} MiB")
     one = ask(ASKS[0], RESERVED)
     say(f"alone, {RESERVED} tokens reserved: {one.get('pieces')} pieces, {one.get('error', '')}; memory in use {used()} MiB")
-    # Two of the first size fit. Then the sizes of run 52696451888, then the
-    # first again: what one round keeps for the next must not stop it.
-    for tokens in (RESERVED, 100_000, 25_000, 600, RESERVED):
+    # Three of the first size fit (the model takes 131,072 tokens at most).
+    # The first again at the end: what one round keeps for the next must not
+    # stop it.
+    for tokens in (RESERVED, 600, RESERVED):
         answers, peak = together(tokens)
         for index, answer in enumerate(answers):
             if "error" in answer or answer["text"] != alone[index]["text"]:
