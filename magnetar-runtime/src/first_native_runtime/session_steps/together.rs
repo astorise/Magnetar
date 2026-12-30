@@ -85,6 +85,10 @@ impl ProductionLoadedModel {
     /// [`Self::sessions_per_decode_pass`] without a look at the model's graph,
     /// which the first pass has.
     pub(super) fn sessions_per_pass(&self) -> Result<usize, String> {
+        // Measurement branch: every session decodes alone.
+        if std::env::var("MEASURED_PASS").as_deref() == Ok("alone") {
+            return Err("this measurement asked for it".into());
+        }
         if self.graph_cache.tensor_parallel() || self.graph_cache.layer_placement().is_some() {
             return Err("it is split over several Devices".into());
         }
@@ -334,7 +338,9 @@ impl ProductionLoadedModel {
         let replay = self.step_replay.clone();
         replay.drop_on_revocation(self.runtime.kernel_registry().revocation_epoch());
         let executor = resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)?;
-        let stage = if replay.is_enabled() && executor.supports_step_capture() {
+        // Measurement branch: every pass runs node by node.
+        let nodes = std::env::var("MEASURED_PASS").as_deref() == Ok("nodes");
+        let stage = if !nodes && replay.is_enabled() && executor.supports_step_capture() {
             replay.shared_pass_stage(&key)
         } else {
             RecordingStage::Declined
