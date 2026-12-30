@@ -6,9 +6,12 @@
 
 ## 2. Half-precision and packed weights in one model
 
-- [ ] 2.1 Choose the checkpoint and the two weights (one held in half precision, one packed), name the Provider that executes both, and record why in `design.md`.
-- [ ] 2.2 Add a real-Provider test that generates greedy tokens from that model and compares tokens and logits with the reference; the test fails when either weight is read in the wrong format (box 5 of #579). Run it on the GPU CI and cite the run.
+- [x] 2.1 Choose the checkpoint and the two weights (one held in half precision, one packed), name the Provider that executes both, and record why in `design.md`.
+- [ ] 2.2 Add a real-Provider test that generates greedy tokens from that model and compares tokens and logits with the reference; the test fails when either weight is read in the wrong format (box 5 of #579). Run it on CI and cite the run.
+  - Re-scoped 2026-12-30: the Provider that executes both on CI without a GPU is the optimized CPU Provider (`design.md`, "Half-held and packed weights in one model"), so the run to cite is the CI of the pull request that adds the test; the run on the GPU CI is task 2.4. Tests: `a_half_held_weight_and_a_packed_weight_give_the_reference_tokens_and_logits`, `a_weight_with_one_value_f16_cannot_hold_is_held_as_f32`, `a_misread_of_either_weight_moves_the_logits_by_more_than_the_limit`. Unticked until that run is cited.
 - [ ] 2.3 Add the case where the Provider declines a format: the report names the weight and the fallback, and the run does not count as packed.
+  - Test `a_provider_that_declines_a_format_is_reported_with_the_weight_and_its_fallback`: the optimized CPU Provider declining packed weights, and the Reference CPU Provider, each report `mlp.down_proj` as dequantized from Q8_0 (declined by the Provider), hold it as `f32`, give the Reference's tokens, and do not count as packed. Unticked until the CI run of the pull request is cited.
+- [ ] 2.4 Run the same model on the CUDA Provider on the GPU CI, with the same assertions on the form and the bytes held of each weight, and cite the run.
 
 ## 3. Packed activations across checkpoints and lengths
 
