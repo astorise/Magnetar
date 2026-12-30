@@ -6936,6 +6936,8 @@ pub(super) struct ReplayingExecutor {
     /// Selects over the rows before this one only.
     pub(super) selects_below_row: AtomicU64,
     pub(super) greedy_selections: AtomicU64,
+    /// How many times the host read what the latest replay wrote.
+    pub(super) replayed_reads: AtomicU64,
     /// Selects sampling candidates too (`select_sampling_candidates`).
     pub(super) candidate_selections: AtomicU64,
     /// Zeroes KV stores "on the Device" (`write_zeroed_tensor`).
@@ -6986,6 +6988,18 @@ pub(super) struct ReplayingState {
     pub(super) replaced: BTreeMap<TensorResourceId, u64>,
 }
 
+impl ReplayingState {
+    fn latest_replay_wrote(&self, id: &TensorResourceId) -> bool {
+        (self.replays.last())
+            .and_then(|capture| self.captures.get(capture))
+            .is_some_and(|capture| {
+                (capture.invocations.iter())
+                    .flat_map(|(_, _, invocation)| &invocation.outputs)
+                    .any(|output| output.resource.id == *id)
+            })
+    }
+}
+
 /// How a Kernel of [`ReplayingExecutor`] fails.
 #[derive(Clone, Debug)]
 pub(super) enum KernelFailure {
@@ -7034,6 +7048,7 @@ impl ReplayingExecutor {
             select_greedy: AtomicBool::new(false),
             selects_below_row: AtomicU64::new(u64::MAX),
             greedy_selections: AtomicU64::new(0),
+            replayed_reads: AtomicU64::new(0),
             candidate_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
             zeroed_tensors: AtomicU64::new(0),
@@ -7233,6 +7248,9 @@ impl ProviderExecutionApi for ReplayingExecutor {
         Ok(())
     }
     fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
+        if self.state.lock().unwrap().latest_replay_wrote(id) {
+            self.replayed_reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.read_tensor(id)
     }
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
