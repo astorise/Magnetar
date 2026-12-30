@@ -1175,3 +1175,162 @@ fn interactive_sessions_are_planned_before_batch_sessions_under_one_slot() {
     let planned: Vec<ServingSessionId> = step.prefill.iter().map(|chunk| chunk.session).collect();
     assert_eq!(planned, vec![sid(2)], "the interactive session is admitted");
 }
+
+#[test]
+fn a_session_is_forgotten_only_once_it_is_over() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 4, 2));
+    harness.submit(request(2, 4, 3));
+    assert!(!harness.lp.forget(sid(1)), "it waits");
+    assert!(!harness.lp.forget(sid(9)), "it is unknown");
+    harness.tick(None);
+    let step = harness.lp.plan_step().unwrap().expect("a decode step");
+    harness.lp.cancel(sid(2)).expect("cancelled");
+    assert!(!harness.lp.forget(sid(2)), "its step is in flight");
+    harness.complete(&step, &harness.executor_outcomes(&step));
+    for id in [sid(1), sid(2)] {
+        assert!(harness.lp.forget(id));
+        assert_eq!(harness.lp.phase(id), None);
+        assert!(!harness.lp.forget(id));
+    }
+    assert_eq!(harness.lp.session_count(), 0);
+    harness
+        .lp
+        .submit(request(1, 4, 2))
+        .expect("the name is free again");
+}
+
+/// The sessions of the prefill chunks of the next step, which is completed
+/// with `outcomes` over the simulated executor's own.
+fn prefill_step(harness: &mut Harness, outcomes: &[(u64, StepOutcome)]) -> Vec<PrefillChunk> {
+    let step = harness.lp.plan_step().unwrap().expect("a step");
+    let mut all = harness.executor_outcomes(&step);
+    all.extend(outcome_map(outcomes));
+    harness.lp.complete_step(step.id, &all).expect("completed");
+    harness.drain_all();
+    for id in &step.decode {
+        *harness.emitted.get_mut(id).unwrap() += 1;
+    }
+    for chunk in &step.prefill {
+        let deferred = all.get(&chunk.session) == Some(&StepOutcome::Defer);
+        let processed = harness.processed.get_mut(&chunk.session).unwrap();
+        *processed = if deferred { 0 } else { *processed + chunk.len };
+        *harness.emitted.get_mut(&chunk.session).unwrap() +=
+            usize::from(chunk.completes_prefill && !deferred);
+    }
+    step.prefill
+}
+
+/// A deferred session gives up its commitment and its progress, keeps its place
+/// before those that came after it, and begins again once another has ended.
+#[test]
+fn a_deferred_session_waits_for_another_to_end_and_keeps_its_place() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 4, 4));
+    prefill_step(&mut harness, &[]);
+    harness.submit(request(2, 8, 2));
+    harness.submit(request(3, 4, 2));
+    // Its first chunk ran, its second did not.
+    let first = prefill_step(&mut harness, &[]);
+    assert_eq!(first[0].session, sid(2));
+    prefill_step(
+        &mut harness,
+        &[(2, StepOutcome::Defer), (3, StepOutcome::Defer)],
+    );
+    assert_eq!(harness.lp.phase(sid(2)), Some(SessionPhase::Waiting));
+    assert_eq!(harness.lp.committed_kv_tokens(), 8, "session 1 alone");
+
+    // Session 1 gives its last token in the next step, which defers nobody.
+    let step = harness.lp.plan_step().unwrap().expect("a decode step");
+    assert_eq!(
+        (step.decode.as_slice(), step.prefill.len()),
+        (&[sid(1)][..], 0)
+    );
+    harness
+        .lp
+        .complete_step(step.id, &harness.executor_outcomes(&step))
+        .expect("completed");
+    *harness.emitted.get_mut(&sid(1)).unwrap() += 1;
+    harness.drain_all();
+    assert_eq!(harness.lp.phase(sid(1)), Some(SessionPhase::Finished));
+
+    let again = prefill_step(&mut harness, &[]);
+    assert_eq!((again[0].session, again[0].start_position), (sid(2), 0));
+    harness.run_to_idle();
+    for id in [1, 2, 3] {
+        let request = harness.requests[&sid(id)];
+        assert_eq!(harness.traces[&sid(id)], expected_trace(request));
+    }
+}
+
+/// With nobody to wait for, a deferred session is planned again at once: also
+/// when the last one ends in the very step that defers it.
+#[test]
+fn a_deferred_session_does_not_wait_for_nobody() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 4, 1));
+    harness.submit(request(2, 4, 2));
+    let planned = prefill_step(&mut harness, &[(2, StepOutcome::Defer)]);
+    assert_eq!(planned.len(), 2);
+    assert_eq!(harness.lp.phase(sid(1)), Some(SessionPhase::Finished));
+    let planned = prefill_step(&mut harness, &[(2, StepOutcome::Defer)]);
+    assert_eq!(planned[0].session, sid(2));
+    let planned = prefill_step(&mut harness, &[]);
+    assert_eq!(planned[0].session, sid(2));
+    harness.run_to_idle();
+    assert_eq!(harness.traces[&sid(2)], expected_trace(request(2, 4, 2)));
+}
+
+/// It takes one session ending, not all of them.
+#[test]
+fn a_deferred_session_is_tried_again_while_others_still_run() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 4, 3));
+    harness.submit(request(2, 4, 20));
+    prefill_step(&mut harness, &[]);
+    harness.submit(request(3, 4, 2));
+    prefill_step(&mut harness, &[(3, StepOutcome::Defer)]);
+    let planned = prefill_step(&mut harness, &[]);
+    assert_eq!(planned, [], "nobody has ended");
+    assert_eq!(harness.lp.phase(sid(1)), Some(SessionPhase::Finished));
+    let planned = prefill_step(&mut harness, &[]);
+    assert_eq!(planned[0].session, sid(3));
+    assert_eq!(harness.lp.phase(sid(2)), Some(SessionPhase::Decode));
+}
+
+/// The rows of a shared prefix stay credited: they are bound again.
+#[test]
+fn a_deferred_session_keeps_its_prefix() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 4, 8));
+    prefill_step(&mut harness, &[]);
+    let with_prefix = request(2, 8, 2);
+    harness
+        .lp
+        .submit_with_prefilled_prefix(with_prefix, 4)
+        .expect("submitted");
+    let step = harness.lp.plan_step().unwrap().expect("a step");
+    assert_eq!(step.prefill[0].start_position, 4);
+    let outcomes = outcome_map(&[(1, StepOutcome::Token(0)), (2, StepOutcome::Defer)]);
+    harness
+        .lp
+        .complete_step(step.id, &outcomes)
+        .expect("completed");
+    harness.lp.cancel(sid(1)).expect("cancelled");
+    let step = harness.lp.plan_step().unwrap().expect("a step");
+    assert_eq!(step.prefill[0].start_position, 4);
+}
+
+#[test]
+fn only_a_prefill_is_deferred() {
+    let mut harness = Harness::new(policy());
+    harness.submit(request(1, 4, 4));
+    harness.tick(None);
+    let step = harness.lp.plan_step().unwrap().expect("a decode step");
+    assert_eq!(
+        harness
+            .lp
+            .complete_step(step.id, &outcome_map(&[(1, StepOutcome::Defer)])),
+        Err(ServingError::UnexpectedStepOutcome(sid(1)))
+    );
+}

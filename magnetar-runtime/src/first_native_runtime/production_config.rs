@@ -56,7 +56,30 @@ pub fn set_production_runtime_config(config: Option<RuntimeConfig>) {
 
 /// The configuration a production load builds its Runtime with now.
 pub(super) fn production_runtime_config() -> RuntimeConfig {
+    #[cfg(test)]
+    if let Some(config) = THREAD_CONFIG.with_borrow(Clone::clone) {
+        return config;
+    }
     PRODUCTION_RUNTIME_CONFIG.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_CONFIG: std::cell::RefCell<Option<RuntimeConfig>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `load` with `config` for the production loads of this thread alone:
+/// the tests of one binary share the process's slot.
+#[cfg(test)]
+pub(super) fn with_production_runtime_config<T>(
+    config: RuntimeConfig,
+    load: impl FnOnce() -> T,
+) -> T {
+    THREAD_CONFIG.set(Some(config));
+    let loaded = load();
+    THREAD_CONFIG.set(None);
+    loaded
 }
 
 #[cfg(test)]

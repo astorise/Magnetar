@@ -181,6 +181,12 @@ impl ProductionLoadedModel {
         } else {
             Vec::new()
         };
+        // Its row copies are qualified on the Reference CPU only.
+        if !self.graph_cache.supports_history_prefill() {
+            return Err(InferenceApiError::Unsupported {
+                reason: "prefix reuse needs a Component with the history-prefill contract".into(),
+            });
+        }
         self.begin_span_prefill(session, span_len)?;
         let capacity = session
             .staged
@@ -487,9 +493,7 @@ pub(super) fn copy_prefix_store(
                 reason: format!("failed to admit a bound KV store: {error:?}"),
             },
             TensorValueAdmissionError::Provider(error) => {
-                InferenceApiError::ProviderTensorWriteFailed {
-                    reason: error.to_string(),
-                }
+                provider_write_failed(&error, error.to_string())
             }
         })
 }

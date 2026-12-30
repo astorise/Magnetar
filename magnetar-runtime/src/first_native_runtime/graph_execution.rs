@@ -2229,11 +2229,9 @@ pub(super) fn execute_first_native_graph_nodes(
                     }
                 }
                 TensorValueAdmissionError::Provider(error) => {
-                    InferenceApiError::ProviderTensorWriteFailed {
-                        reason: format!(
-                            "failed to write graph input resource '{resource_id}': {error}"
-                        ),
-                    }
+                    let reason =
+                        format!("failed to write graph input resource '{resource_id}': {error}");
+                    provider_write_failed(&error, reason)
                 }
             })?;
         if let Some(written) = written_resources.as_mut() {
@@ -2676,85 +2674,105 @@ pub(super) fn execute_first_native_graph_nodes(
                             )),
                             _ => None,
                         };
-                        let zeroed = if let Some((head, stored_bytes)) = compact {
-                            let stored_bytes = stored_bytes.ok_or_else(|| {
-                                InferenceApiError::KvCacheUnavailable {
-                                    reason: format!(
-                                        "layer {layer}: a {} store of {width}-wide rows cannot \
+                        let created = (|| {
+                            let zeroed = if let Some((head, stored_bytes)) = compact {
+                                let stored_bytes = stored_bytes.ok_or_else(|| {
+                                    InferenceApiError::KvCacheUnavailable {
+                                        reason: format!(
+                                            "layer {layer}: a {} store of {width}-wide rows cannot \
                                          hold {head}-wide heads",
-                                        precision.as_str()
-                                    ),
-                                }
-                            })?;
-                            dispatch_ctx
-                                .runtime
-                                .memory_mut()
-                                .admit_kernel_output_bytes(
-                                    store.clone(),
-                                    stored_bytes,
-                                    placement,
-                                    owner,
-                                    ResourceAffinity::new(FallbackClass::Transparent),
-                                )
-                                .map_err(|error| InferenceApiError::MemoryAdmissionFailed {
-                                    reason: format!(
-                                        "cannot admit the {} KV store {store}: {error:?}",
-                                        precision.as_str()
-                                    ),
+                                            precision.as_str()
+                                        ),
+                                    }
                                 })?;
-                            let created = dispatch_ctx
-                                .provider
-                                .write_zeroed_kv_store_with_exact_head(
-                                    &store,
-                                    &[capacity, width],
-                                    precision,
-                                    head,
-                                    exact_rows,
-                                )
-                                .map_err(|error| InferenceApiError::ProviderTensorWriteFailed {
-                                    reason: error.to_string(),
-                                })?;
-                            if !created {
-                                return Err(InferenceApiError::KvCacheUnavailable {
-                                    reason: format!(
-                                        "layer {layer}: the Provider advertises TurboQuant KV \
+                                dispatch_ctx
+                                    .runtime
+                                    .memory_mut()
+                                    .admit_kernel_output_bytes(
+                                        store.clone(),
+                                        stored_bytes,
+                                        placement,
+                                        owner,
+                                        ResourceAffinity::new(FallbackClass::Transparent),
+                                    )
+                                    .map_err(|error| InferenceApiError::MemoryAdmissionFailed {
+                                        reason: format!(
+                                            "cannot admit the {} KV store {store}: {error:?}",
+                                            precision.as_str()
+                                        ),
+                                    })?;
+                                let created = dispatch_ctx
+                                    .provider
+                                    .write_zeroed_kv_store_with_exact_head(
+                                        &store,
+                                        &[capacity, width],
+                                        precision,
+                                        head,
+                                        exact_rows,
+                                    )
+                                    .map_err(|error| {
+                                        provider_write_failed(&error, error.to_string())
+                                    })?;
+                                if !created {
+                                    return Err(InferenceApiError::KvCacheUnavailable {
+                                        reason: format!(
+                                            "layer {layer}: the Provider advertises TurboQuant KV \
                                          stores but declined a {} store",
-                                        precision.as_str()
-                                    ),
-                                });
+                                            precision.as_str()
+                                        ),
+                                    });
+                                }
+                                true
+                            } else {
+                                let target: OutputTarget = (store.clone(), placement, owner);
+                                let (store_id, _) = resolve_output_target(
+                                    &mut dispatch_ctx,
+                                    &format!("{node_id}.kv-store"),
+                                    store_descriptor.clone(),
+                                    Some(target),
+                                )?;
+                                // Zeroed where the store lives when the Provider
+                                // can, instead of building and uploading host
+                                // zeros: at prefill, one store per layer and role.
+                                dispatch_ctx
+                                    .provider
+                                    .write_zeroed_tensor(&store_id, &[capacity, width])
+                                    .map_err(|error| {
+                                        provider_write_failed(&error, error.to_string())
+                                    })?
+                            };
+                            let store_id = store.clone();
+                            if !zeroed {
+                                let zeros = HostTensor::new(
+                                    [capacity, width],
+                                    vec![0.0; (capacity * width) as usize],
+                                )
+                                .map_err(runtime_generation_failed)?;
+                                dispatch_ctx
+                                    .provider
+                                    .write_tensor_value(store_id, TensorValue::Host(zeros))
+                                    .map_err(|error| {
+                                        provider_write_failed(&error, error.to_string())
+                                    })?;
                             }
-                            true
-                        } else {
-                            let target: OutputTarget = (store.clone(), placement, owner);
-                            let (store_id, _) = resolve_output_target(
-                                &mut dispatch_ctx,
-                                &format!("{node_id}.kv-store"),
-                                store_descriptor.clone(),
-                                Some(target),
-                            )?;
-                            // Zeroed where the store lives when the Provider
-                            // can, instead of building and uploading host
-                            // zeros: at prefill, one store per layer and role.
-                            dispatch_ctx
-                                .provider
-                                .write_zeroed_tensor(&store_id, &[capacity, width])
-                                .map_err(|error| InferenceApiError::ProviderTensorWriteFailed {
-                                    reason: error.to_string(),
-                                })?
-                        };
-                        let store_id = store.clone();
-                        if !zeroed {
-                            let zeros = HostTensor::new(
-                                [capacity, width],
-                                vec![0.0; (capacity * width) as usize],
-                            )
-                            .map_err(runtime_generation_failed)?;
-                            dispatch_ctx
-                                .provider
-                                .write_tensor_value(store_id, TensorValue::Host(zeros))
-                                .map_err(|error| InferenceApiError::ProviderTensorWriteFailed {
-                                    reason: error.to_string(),
-                                })?;
+                            Ok(())
+                        })();
+                        if let Err(error) = created {
+                            // Its admission would tell the next request of a
+                            // pooled set that the store is there.
+                            rollback_pre_admitted_output(
+                                dispatch_ctx.provider.as_ref(),
+                                dispatch_ctx.runtime.memory_mut(),
+                                &store,
+                            );
+                            return Err(error);
+                        }
+                        // A store of the request's own goes with a pass that
+                        // fails: no later step knows of it.
+                        if spec.pool_set.is_none()
+                            && let Some(written) = written_resources.as_mut()
+                        {
+                            written.push(store.clone());
                         }
                     }
                     let mut attributes = BTreeMap::new();
@@ -2958,11 +2976,10 @@ pub(super) fn execute_first_native_graph_nodes(
                             }
                         }
                         TensorValueAdmissionError::Provider(error) => {
-                            InferenceApiError::ProviderTensorWriteFailed {
-                                reason: format!(
+                            let reason = format!(
                                     "failed to write pending KV resource '{pending_resource}': {error}"
-                                ),
-                            }
+                                );
+                                provider_write_failed(&error, reason)
                         }
                     })?;
                     dispatch_ctx
@@ -3018,11 +3035,10 @@ pub(super) fn execute_first_native_graph_nodes(
                         }
                     }
                     TensorValueAdmissionError::Provider(error) => {
-                        InferenceApiError::ProviderTensorWriteFailed {
-                            reason: format!(
+                        let reason = format!(
                                 "failed to write graph edge resource '{output_resource_id}': {error}"
-                            ),
-                        }
+                            );
+                            provider_write_failed(&error, reason)
                     }
                 })?;
                 if let Some(written) = written_resources.as_mut() {

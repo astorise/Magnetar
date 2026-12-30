@@ -499,13 +499,6 @@ fn serving_refuses_the_settings_it_does_not_carry() {
             .expect_err("the setting must be refused")
     };
 
-    let mut sampled = spec_for(1, &prompt, 2, None);
-    sampled.parameters = GenerationParameters::default();
-    assert!(matches!(
-        refused(sampled),
-        ServingError::InvalidRequest { .. }
-    ));
-
     let mut adapter = spec_for(2, &prompt, 2, Some(SCOPE));
     adapter.parameters = adapter.parameters.with_adapter_set(serving_adapter());
     assert!(matches!(
@@ -827,9 +820,16 @@ fn serving_budget_stops_before_the_next_token_on_the_injected_clock() {
     let mut budgeted = spec_for(1, &prompt, max_new, None);
     budgeted.max_generation_millis = Some(3);
     let without = spec_for(2, &other, max_new, None);
+    // The prompt runs in one chunk, so the clock advances once per token.
+    let whole_prompts = ServingPolicy {
+        max_prefill_chunk_tokens: 32,
+        max_step_tokens: 64,
+        ..prefix_serving_policy()
+    };
+    assert!(prompt.len() <= whole_prompts.max_prefill_chunk_tokens);
     let served = serve_on_production_model_with_clock(
         &mut model,
-        prefix_serving_policy(),
+        whole_prompts,
         &[budgeted, without],
         &clock,
     )
@@ -846,6 +846,46 @@ fn serving_budget_stops_before_the_next_token_on_the_injected_clock() {
         served.outcomes[&ServingSessionId::new(2)],
         SessionOutcome::Completed
     );
+}
+
+/// A prompt that runs in chunks stops between two of them once its budget has
+/// run out: the clock reads 1 at the start, 2 before the first chunk and 3
+/// before the second. The session beside it runs to completion.
+#[test]
+fn serving_budget_stops_between_two_chunks_of_a_prompt() {
+    let mut model = loaded_model();
+    let prompt = prompt_tokens(&mut model, "abcdefghabcd");
+    let other = prompt_tokens(&mut model, "hey you");
+    let policy = prefix_serving_policy();
+    assert!(prompt.len() > 2 * policy.max_prefill_chunk_tokens);
+    let expected = loop_tokens_under(
+        &mut model,
+        &other,
+        4,
+        GenerationParameters::greedy(),
+        StopConditions::default(),
+    );
+    let reads = std::cell::Cell::new(0u64);
+    let clock = || {
+        reads.set(reads.get() + 1);
+        reads.get()
+    };
+    let mut budgeted = spec_for(1, &prompt, 4, None);
+    budgeted.max_generation_millis = Some(2);
+    let without = spec_for(2, &other, 4, None);
+    let served =
+        serve_on_production_model_with_clock(&mut model, policy, &[budgeted, without], &clock)
+            .expect("serving succeeds");
+    let [budgeted, without] = [1, 2].map(ServingSessionId::new);
+    assert_eq!(served.tokens[&budgeted], Vec::<TokenId>::new());
+    assert_eq!(
+        served.outcomes[&budgeted],
+        SessionOutcome::Cancelled {
+            reason: crate::serving_loop::CancelReason::DeadlineExpired,
+        }
+    );
+    assert_eq!(reads.get(), 3, "no chunk runs after the budget");
+    assert_eq!(served.tokens[&without], expected);
 }
 
 /// A zero budget delivers no token: the loop's budget check runs before its
