@@ -369,6 +369,7 @@ impl ProductionLoadedModel {
         let key = SharedPassKey {
             graph: graphs.memo.fingerprint(&graphs.graph).clone(),
             pin_set: session.plans.decode.pin_set.id(),
+            adapters: session.adapters().cloned(),
             rows: vec![(self.store_holder(session), 0)],
         };
         Ok(match self.recorded_pass_stage(&key)? {

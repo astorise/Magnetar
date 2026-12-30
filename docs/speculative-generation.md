@@ -43,6 +43,10 @@ One limit: this assumes that the Provider computes the same output for a token
 alone and for a token in a pass. When it rounds the two differently, two tokens
 that are almost equally likely can be exchanged.
 
+This was checked on the Reference CPU, with tokens selected by the host and by a
+test Device, and with the requests below on the optimized CPU Provider and on an
+RTX 3060.
+
 ## What it gains
 
 `Qwen2.5-0.5B-Instruct`, answers of 150 tokens, 5 repeats. Tokens per second
@@ -71,7 +75,12 @@ On an RTX 3060:
 | Write a story | greedy | 235 (232–236) | 234 (223–234) | 231 (223–234) |
 | | sampled | 231 (230–231) | 228 (227–229) | 226 (226–228) |
 
-Every run gave exactly the tokens of the run without speculation.
+Every run gave exactly the tokens of the run without speculation: on each
+machine 90 runs, for the three requests, the two selections, 2, 4 and 7 guesses,
+and 5 runs of each. The requests and the timing are the test
+`real_checkpoint_speculation` of `integration-tests/production-loading`. The
+figures of the GPU are those of
+[run 52790829591](https://github.com/astorise/Magnetar/actions/runs/52790829591).
 
 - **Text copied from the prompt gains.** With up to 4 guesses, 107 of the 132
   tokens guessed for the class were right.
