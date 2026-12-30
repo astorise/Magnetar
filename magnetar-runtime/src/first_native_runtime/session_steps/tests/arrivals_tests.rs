@@ -650,6 +650,7 @@ fn a_session_without_memory_waits_for_another_to_end() {
 fn sessions_with_stores_of_their_own_keep_their_recorded_steps() {
     let executor = Arc::new(ReplayingExecutor::new());
     executor.follow_storage.store(true, Ordering::Relaxed);
+    executor.one_session_a_step.store(true, Ordering::Relaxed);
     let mut model = loaded_model_on(
         production_shaped_canonical_fixture(),
         Arc::new(ReplayingProvider {
