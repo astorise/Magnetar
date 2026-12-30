@@ -96,7 +96,7 @@ jobs:
         # pass: Magnetar f6e89dcc, CUDA Provider 863cbda. The third captures
         # and replays that pass.
         env:
-          WAITS: 55049176fdb57bd33fec5a36f5cad22a53785334
+          WAITS: 0591234aeb0f08e81c3e2819230dff4b89cd88b8
           SHARES: b31f7b1c9b5b48edb8403f685a7ba75c4a86cd44
           REPLAYS: 6aa2d3342fe852fb561fa6d7d62802642f194be6
         run: |
