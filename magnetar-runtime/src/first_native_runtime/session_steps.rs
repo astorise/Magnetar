@@ -39,6 +39,8 @@ mod offload;
 mod prefill;
 mod prefix;
 mod recorded_pass;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod served_drafts;
 mod serving;
 mod state_transfer;
 mod together;

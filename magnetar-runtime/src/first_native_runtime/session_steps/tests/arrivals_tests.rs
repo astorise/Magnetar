@@ -8,7 +8,7 @@ use crate::sampling_plan::{FallbackPolicy, ProviderSamplingCapability, REFERENCE
 use crate::serving_loop::QosProfile;
 
 /// A step holds two chunks of four rows.
-fn policy() -> ServingPolicy {
+pub(super) fn policy() -> ServingPolicy {
     ServingPolicy {
         max_step_tokens: 8,
         max_prefill_chunk_tokens: 4,
@@ -22,7 +22,7 @@ fn policy() -> ServingPolicy {
     }
 }
 
-fn request(prompt: &str, max_new: usize) -> ProductionGenerationRequest {
+pub(super) fn request(prompt: &str, max_new: usize) -> ProductionGenerationRequest {
     ProductionGenerationRequest {
         prompt: PromptInput::PlainText(prompt.into()),
         parameters: GenerationParameters::greedy(),
@@ -32,7 +32,7 @@ fn request(prompt: &str, max_new: usize) -> ProductionGenerationRequest {
     }
 }
 
-fn seeded(prompt: &str, max_new: usize, seed: u64) -> ProductionGenerationRequest {
+pub(super) fn seeded(prompt: &str, max_new: usize, seed: u64) -> ProductionGenerationRequest {
     let mut request = request(prompt, max_new);
     request.parameters.greedy = false;
     request.parameters.sampling_enabled = true;
@@ -43,13 +43,13 @@ fn seeded(prompt: &str, max_new: usize, seed: u64) -> ProductionGenerationReques
 
 /// All that a client sees of one answer.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Answer {
-    events: Vec<GenerationStreamEvent>,
-    ended: Option<Result<GenerationResult, InferenceApiError>>,
+pub(super) struct Answer {
+    pub(super) events: Vec<GenerationStreamEvent>,
+    pub(super) ended: Option<Result<GenerationResult, InferenceApiError>>,
 }
 
 impl Answer {
-    fn tokens(&self) -> Vec<TokenId> {
+    pub(super) fn tokens(&self) -> Vec<TokenId> {
         self.events
             .iter()
             .filter_map(|event| match event {
@@ -59,7 +59,7 @@ impl Answer {
             .collect()
     }
 
-    fn result(&self) -> &GenerationResult {
+    pub(super) fn result(&self) -> &GenerationResult {
         self.ended
             .as_ref()
             .expect("the session is over")
@@ -69,7 +69,7 @@ impl Answer {
 
     /// Without what differs between two runs of one request: names, and the
     /// times, of which only the presence stays.
-    fn comparable(mut self) -> Self {
+    pub(super) fn comparable(mut self) -> Self {
         let untimed = |usage: &mut GenerationUsage| {
             usage.prefill_duration_millis = usage.prefill_duration_millis.map(|_| 0);
             usage.decode_duration_millis = usage.decode_duration_millis.map(|_| 0);
@@ -90,7 +90,10 @@ impl Answer {
 }
 
 /// The generation loop's answer to `request` on its own.
-fn alone(model: &mut ProductionLoadedModel, request: ProductionGenerationRequest) -> Answer {
+pub(super) fn alone(
+    model: &mut ProductionLoadedModel,
+    request: ProductionGenerationRequest,
+) -> Answer {
     let mut events = Vec::new();
     let ended = model
         .generate_streaming(request, None, &mut |event| {
@@ -106,13 +109,13 @@ fn alone(model: &mut ProductionLoadedModel, request: ProductionGenerationRequest
 
 /// Answers by session, and the sessions in the order of their events.
 #[derive(Default)]
-struct Served {
-    answers: BTreeMap<ServingSessionId, Answer>,
+pub(super) struct Served {
+    pub(super) answers: BTreeMap<ServingSessionId, Answer>,
     order: Vec<ServingSessionId>,
 }
 
 impl Served {
-    fn step(&mut self, serving: &mut ProductionServing<'_>) {
+    pub(super) fn step(&mut self, serving: &mut ProductionServing<'_>) {
         for event in serving.step() {
             self.order.push(event.session);
             let answer = self.answers.entry(event.session).or_default();
@@ -124,7 +127,7 @@ impl Served {
         }
     }
 
-    fn finish(&mut self, serving: &mut ProductionServing<'_>) {
+    pub(super) fn finish(&mut self, serving: &mut ProductionServing<'_>) {
         for _ in 0..200 {
             if serving.is_idle() {
                 return;
@@ -455,6 +458,8 @@ fn a_request_that_cannot_be_served_is_refused_at_once() {
         enabled: true,
         ..SpeculationSettings::default()
     };
+    // `generate` refuses the two together as well.
+    speculative.parameters.kv_precisions = Some(KvPrecisions::default());
     let mut adapted = request("hi", 2);
     adapted.parameters = adapted.parameters.with_adapter_set(serving_adapter());
     let mut serving = model.serve(policy()).expect("a valid policy");
@@ -515,7 +520,7 @@ fn a_budget_spent_waiting_ends_the_session_before_its_first_token() {
 }
 
 /// The allocations that `model`'s Memory Manager counts.
-fn live(model: &ProductionLoadedModel) -> usize {
+pub(super) fn live(model: &ProductionLoadedModel) -> usize {
     model
         .runtime
         .memory()

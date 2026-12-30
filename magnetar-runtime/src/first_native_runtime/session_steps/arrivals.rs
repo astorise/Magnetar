@@ -83,8 +83,9 @@ impl ProductionServing<'_> {
     /// Adds the session of `request`, which waits for its turn to begin.
     /// `profile` gives its priority class; the policy is the same for all.
     ///
-    /// Refuses what a served session does not carry (speculation, adapter
-    /// sets) and a request the policy can never admit. What
+    /// Refuses what a served session does not carry (an adapter set) and a
+    /// request the policy can never admit. A request that speculates verifies
+    /// its drafts in the steps where no other session decodes. What
     /// `generate_streaming` would refuse otherwise ends the session when it
     /// begins.
     pub fn submit(

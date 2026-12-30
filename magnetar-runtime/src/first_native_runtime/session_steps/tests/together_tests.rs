@@ -342,7 +342,7 @@ fn each_adapter_set_gets_its_own_pass() {
         for id in &ids {
             let second = match ran.get(id) {
                 Some(millis) => executor.select_decoded(*id, *millis),
-                None => executor.decode(*id),
+                None => executor.decode(*id, false),
             };
             assert_eq!(token(second), expected[1], "{id}");
         }

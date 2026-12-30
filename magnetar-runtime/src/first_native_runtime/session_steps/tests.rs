@@ -14,6 +14,7 @@ mod arrivals_tests;
 mod held_pins_tests;
 mod offload_tests;
 mod revocation_tests;
+mod served_drafts_tests;
 mod serving_tests;
 mod shared_graph_tests;
 mod shared_replay_tests;

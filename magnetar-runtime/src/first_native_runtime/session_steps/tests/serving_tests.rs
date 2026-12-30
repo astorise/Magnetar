@@ -563,6 +563,7 @@ fn serving_refuses_the_settings_it_does_not_carry() {
             enabled: true,
             ..SpeculationSettings::default()
         });
+    speculative.parameters.kv_precisions = Some(KvPrecisions::default());
     assert!(matches!(
         refused(speculative),
         ServingError::InvalidRequest { .. }
@@ -1192,7 +1193,7 @@ fn a_revocation_cancels_or_fails_a_served_step() {
                 );
             }
         }
-        let after = executor.decode(id);
+        let after = executor.decode(id, false);
         if policy == RevocationInFlightPolicy::AllowToComplete {
             assert!(
                 !matches!(&after, StepOutcome::Failed(reason)

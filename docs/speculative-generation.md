@@ -91,11 +91,20 @@ positions
 ([astorise/Magnetar-provider-CUDA#157](https://github.com/astorise/Magnetar-provider-CUDA/pull/157)).
 With an older one they all run operator by operator.
 
+## Several requests at once
+
+A request served beside others (`ProductionLoadedModel::serve`) may ask for it
+too. It guesses only while it is the only one that decodes. When several do,
+one pass runs a step of them all, which gains more, and on any text. On a model
+whose requests cannot share a pass, each one guesses.
+
+What such a pass verified comes out one token per step.
+
 ## What it does not serve
 
-These requests are refused when they ask for speculation: a constrained output,
-stop sequences or stop tokens other than the end of sequence, and a KV precision
-of their own. So are requests served beside others
+These requests are refused when they ask for speculation: a constrained output
+and a KV precision of their own. So are stop sequences and stop tokens other
+than the end of sequence, unless the request is served
 (`ProductionLoadedModel::serve`).
 
 A model whose Component does not export `build-extend-graph` answers without
