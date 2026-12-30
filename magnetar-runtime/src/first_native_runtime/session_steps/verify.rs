@@ -484,6 +484,7 @@ impl ProductionLoadedModel {
 
 /// The numbers of drafts whose passes are recorded: those the draft length
 /// moves among, up to the most a request may ask for.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 const RECORDED_DRAFTS: [usize; 4] = [1, 2, 4, MAX_SPECULATIVE_DRAFT_TOKENS];
 
 /// The rows of the smallest recorded pass that holds `length` tokens, the
@@ -562,6 +563,23 @@ impl RequestSelector {
             .select_row(&self.request, history, logits)
             .map(|selected| selected.token_id)
     }
+
+    /// Runs the next decode step of `session` and selects its token, as the
+    /// generation loop does: on the Device when the request allows it. The
+    /// token then waits for its commit.
+    pub(in crate::first_native_runtime) fn decode(
+        &mut self,
+        model: &mut ProductionLoadedModel,
+        session: &mut FirstNativeStepSession,
+    ) -> Result<TokenId, InferenceApiError> {
+        require_phase(session, &[FirstNativeStepPhase::Committed], "decode")?;
+        let for_device = self.selector.for_device(&self.request, &session.committed);
+        model.run_whole_step(session, for_device.as_ref())?;
+        let (request, committed) = (&self.request, &session.committed);
+        let (pending, selector) = (&mut session.pending, &mut self.selector);
+        select_step(pending, request, committed, selector, for_device)
+            .map(|selected| selected.token_id)
+    }
 }
 
 /// The production model's verification target over one step session. The
@@ -626,13 +644,9 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
         if tokens.len() == 1 {
             // Nothing to verify: the pass would be a decode step without its
             // recording or its program, so the decode step runs instead.
-            let logits = self
-                .model
-                .step_decode(self.session)
-                .map_err(|error| error.to_string())?;
             return self
                 .selector
-                .select(&self.session.committed, logits)
+                .decode(self.model, self.session)
                 .map(|token| vec![token])
                 .map_err(|error| error.to_string());
         }

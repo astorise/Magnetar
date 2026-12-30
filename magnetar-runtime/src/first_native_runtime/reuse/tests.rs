@@ -572,12 +572,39 @@ fn sampled_tokens_are_identical_with_speculation() {
     }
 }
 
+/// A model whose replayed steps select their token, or the candidates it is
+/// drawn from, where their logits are.
+fn model_selecting_on_its_device() -> (ProductionLoadedModel, Arc<ReplayingExecutor>) {
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor.follow_storage.store(true, Ordering::Relaxed);
+    executor.select_greedy.store(true, Ordering::SeqCst);
+    let provider = ReplayingProvider {
+        inner: ReferenceCpuProvider::new(),
+        executor: executor.clone(),
+    };
+    let model = loaded_model_on(production_shaped_canonical_fixture(), Arc::new(provider));
+    (model, executor)
+}
+
 #[test]
 fn penalties_filters_and_processors_are_identical_with_speculation() {
-    let mut model = loaded_model();
-    let tokens = prompt_tokens(&mut model, "abababab");
+    let on_the_host = compare_penalties_filters_and_processors(&mut loaded_model());
+    let (mut model, _) = model_selecting_on_its_device();
+    let on_the_device = compare_penalties_filters_and_processors(&mut model);
+    assert_eq!(on_the_device, on_the_host);
+    let stats = model.device_selection_stats();
+    assert!(stats.settled_greedy_columns > 0, "{stats:?}");
+    assert!(stats.settled_candidate_selections > 0, "{stats:?}");
+}
+
+/// The answers of `model`, each checked to be the same with speculation.
+fn compare_penalties_filters_and_processors(
+    model: &mut ProductionLoadedModel,
+) -> Vec<Vec<TokenId>> {
+    let mut answers = Vec::new();
+    let tokens = prompt_tokens(model, "abababab");
     for base in [GenerationParameters::greedy(), sampled(42), sampled(7777)] {
-        let unfiltered = generate_with(&mut model, &tokens, base.clone(), SAMPLED_TOKENS)
+        let unfiltered = generate_with(model, &tokens, base.clone(), SAMPLED_TOKENS)
             .result
             .output
             .generated_token_ids;
@@ -612,13 +639,14 @@ fn penalties_filters_and_processors_are_identical_with_speculation() {
         ] {
             let label = format!("{name}, seed {:?}", parameters.seed);
             let expected = assert_speculation_matches_the_loop(
-                &mut model,
+                model,
                 &tokens,
                 &parameters,
                 &mut counts,
                 &label,
             );
             assert_eq!(expected != unfiltered, changes_tokens, "{label}");
+            answers.push(expected);
         }
         assert!(
             counts.accepted > 0,
@@ -631,6 +659,7 @@ fn penalties_filters_and_processors_are_identical_with_speculation() {
             base.seed
         );
     }
+    answers
 }
 
 #[test]
@@ -1178,15 +1207,7 @@ fn a_step_without_drafts_is_a_recorded_decode_step() {
         (tokens, expected)
     };
     for pooled in [true, false] {
-        let executor = Arc::new(ReplayingExecutor::new());
-        executor.follow_storage.store(true, Ordering::Relaxed);
-        let mut model = loaded_model_on(
-            production_shaped_canonical_fixture(),
-            Arc::new(ReplayingProvider {
-                inner: ReferenceCpuProvider::new(),
-                executor: executor.clone(),
-            }),
-        );
+        let (mut model, executor) = model_selecting_on_its_device();
         if !pooled {
             model.kv_pool.set_max_bytes(0);
         }
@@ -1208,6 +1229,12 @@ fn a_step_without_drafts_is_a_recorded_decode_step() {
         let stats = run.speculation.expect("stats");
         assert_eq!((stats.drafted_tokens, stats.accepted_tokens), (4, 3));
         let (captured, replayed, _) = executor.counts();
+        // A replayed step selects its token where its logits are, as the
+        // generation loop's does.
+        assert_eq!(
+            model.device_selection_stats().settled_greedy_columns,
+            replayed as u64
+        );
         // The second verification pass is captured too, for itself.
         assert_eq!(
             (captured, replayed),
