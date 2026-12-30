@@ -31,6 +31,8 @@
 - A pass that verifies drafts is captured and replayed on Providers that
   capture steps, as a decode step is. It runs as the next of 1, 2, 4 and 7
   drafts.
+- A request that speculates or shares a prefix selects the tokens of its
+  ordinary steps on the Device, as the generation loop does.
 
 - `NgramDraftSource` drafts only when the last 3 tokens occurred earlier
   (`MIN_NGRAM_MATCH`), and no longer after a single repeated token. A source

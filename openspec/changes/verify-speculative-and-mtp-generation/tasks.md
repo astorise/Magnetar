@@ -9,8 +9,8 @@
 - [x] 2.1 Implement the verify step: extend graph over the last committed token plus `k` drafts, greedy acceptance, the target's correction, KV commit of accepted rows only.
 - [x] 2.2 Implement the n-gram draft source over the request's prompt and generated tokens.
 - [ ] 2.3 Add `GenerationParameters` speculation settings, the instance default, the disable control and drafted/accepted usage counts.
-- [ ] 2.4 Capture and replay verify steps for a small set of draft lengths; adaptive length within the bound; per-request fallback to target-only steps. (Note: adaptive length and per-request fallback now run on the production step path through `SpeculationController`; capture and replay of verify steps is still open and needs a device.)
-- [ ] 2.5 Tests: greedy identity with target-only generation (tiny bundle on Reference CPU, real checkpoint on CUDA); all-rejected and all-accepted steps; cancellation during verification leaves committed KV unchanged; no cross-request draft input.
+- [x] 2.4 Capture and replay verify steps for a small set of draft lengths; adaptive length within the bound; per-request fallback to target-only steps. (Note: adaptive length and per-request fallback now run on the production step path through `SpeculationController`; capture and replay of verify steps is still open and needs a device.)
+- [x] 2.5 Tests: greedy identity with target-only generation (tiny bundle on Reference CPU, real checkpoint on CUDA); all-rejected and all-accepted steps; cancellation during verification leaves committed KV unchanged; no cross-request draft input.
 - [ ] 2.6 Campaign: Qwen2.5 and Mistral 7B (`Q8_0`, `Q4_K_M`) on the RTX 3060, code and prose prompts: acceptance rate, tokens per step, TPOT with and without speculation.
 
 ## 3. Draft model (stage 2)
@@ -31,6 +31,22 @@
 - [ ] 5.1 cargo fmt/clippy/tests in the Runtime, affected Providers and Components; WIT validation; native and `wasm32` builds.
 - [ ] 5.2 Document the controls, the exactness guarantee, the measured gains per prompt class and the limits (no prefill effect, acceptance-dependent).
 - [x] 5.3 Update the roadmap coverage index (E08 for stages 1-2, F03 and E09 for stage 3) only with qualified evidence. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.27.1). Carried there, not verified in this repository.
+
+## Implementation status (recorded verification passes, tasks 2.4 and 2.5, 2026-12-30)
+
+Ticked: 2.4 and 2.5. This replaces what the sections below say of them.
+
+- 2.4: passes of 1, 2, 4 and 7 drafts are captured and replayed, and a pass of another length runs as the next one up (`session_steps/recorded_pass.rs`, `verify.rs`). The adaptive length and the fallback were already there. `session_steps/tests/verify_replay_tests.rs` compares every row and every committed token with a model that captures nothing, on a test Provider that captures over the Reference CPU: ends of the stores and of the context, dropped pins, a revocation, other pins on the same stores, a failed capture, a recording the Provider refuses.
+- 2.5, the parts that were missing. The same tokens on the RTX 3060: `real_checkpoint_speculation_changes_no_token` on `Qwen2.5-0.5B-Instruct`, three requests, greedy and sampled, up to 2, 4 and 7 drafts, 5 repeats each ([run 52790829591](https://github.com/astorise/Magnetar/actions/runs/52790829591)). It is in the on-demand suite `speculation` of `gpu-runner-smoke.yml`. A cancelled pass leaves the committed rows bit for bit: `a_cancelled_verify_pass_leaves_the_committed_rows_as_they_were`.
+- What ran on the GPU: Runtime `fad81d58` and CUDA Provider `00ecfada`, which holds [astorise/Magnetar-provider-CUDA#157](https://github.com/astorise/Magnetar-provider-CUDA/pull/157). The CUDA Provider pinned here does not replay these passes yet, and runs them per node. The commits since `fad81d58` add tests, stop the captures of a Provider that never replays, and bring in `main`.
+- Time of one pass between two ordinary steps on the GPU, in ms: 9.8 for 1 draft, 10.2 for 2, 12.4 for 4 and 13.0 for 7, where a step takes 4.35. On the CPU, in decode steps, per node then replayed: 1.6 then 1.3 for 1 draft, 1.9 then 1.6 for 4, 2.4 then 2.1 for 7.
+- The steps without drafts read their logits back to the host, where the generation loop selects on the Device. That cost 20 % on the story of the guide on the GPU ([run 52785400283](https://github.com/astorise/Magnetar/actions/runs/52785400283)). They now select as the loop does.
+- The CPU figures of the guide were measured with the CPU Provider of [astorise/Magnetar-provider-CPU#66](https://github.com/astorise/Magnetar-provider-CPU/pull/66).
+
+Not ticked, with reasons:
+- 2.3: a Model Instance has no default.
+- 2.6: one model, in f32. Mistral 7B and the packed weights are not measured.
+- 5.2: the guide holds the figures of one model.
 
 ## Implementation status (drafts after three repeated tokens, 2026-12-30)
 

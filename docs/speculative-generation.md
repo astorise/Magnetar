@@ -45,32 +45,51 @@ that are almost equally likely can be exchanged.
 
 ## What it gains
 
-`Qwen2.5-0.5B-Instruct` in f32 on the optimized CPU Provider, four cloud cores,
-answers of 150 tokens, 5 repeats. Tokens per second after the first one: median
-and range for greedy selection, then the medians of three seeds for sampling
-(temperature 0.7, `top_p` 0.9).
+`Qwen2.5-0.5B-Instruct`, answers of 150 tokens, 5 repeats. Tokens per second
+after the first one: median and range. Sampling is at temperature 0.7 and
+`top_p` 0.9.
+
+On the optimized CPU Provider, with four cloud cores:
 
 | Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
 |---|---|---|---|---|
-| Rewrite a Python class | greedy | 31.5 (26.9–37.2) | 57.6 (51.2–66.6) | 73.0 (58.6–76.0) |
-| | sampled | 27.6–29.4 | 52.1–57.5 | 55.3–60.7 |
-| Turn a list into JSON | greedy | 32.9 (26.2–42.0) | 35.1 (30.6–41.3) | 34.6 (29.8–39.3) |
-| | sampled | 26.6–31.1 | 29.9–35.4 | 28.7–32.8 |
-| Write a story | greedy | 27.5 (26.3–30.5) | 27.7 (27.0–30.5) | 28.1 (27.0–30.8) |
-| | sampled | 25.7–27.8 | 26.2–27.2 | 25.6–28.5 |
+| Rewrite a Python class | greedy | 25.5 (25.0–26.2) | 58.4 (55.6–60.0) | 60.9 (57.3–63.3) |
+| | sampled | 24.6 (23.7–25.4) | 54.5 (53.2–56.5) | 57.5 (57.3–59.5) |
+| Turn a list into JSON | greedy | 25.7 (25.1–26.3) | 30.7 (29.7–32.0) | 28.7 (27.7–30.1) |
+| | sampled | 25.7 (25.3–26.0) | 31.5 (31.0–31.9) | 29.6 (28.0–30.1) |
+| Write a story | greedy | 27.4 (27.2–27.8) | 28.4 (26.7–29.2) | 28.4 (26.9–29.9) |
+| | sampled | 26.8 (26.1–28.6) | 27.1 (26.5–27.5) | 26.8 (26.0–28.5) |
+
+On an RTX 3060:
+
+| Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
+|---|---|---|---|---|
+| Rewrite a Python class | greedy | 227 (226–231) | 300 (261–302) | 346 (292–351) |
+| | sampled | 225 (223–227) | 246 (243–247) | 273 (273–276) |
+| Turn a list into JSON | greedy | 235 (231–236) | 230 (220–233) | 228 (221–232) |
+| | sampled | 235 (234–236) | 211 (210–212) | 215 (213–216) |
+| Write a story | greedy | 235 (232–236) | 234 (223–234) | 231 (223–234) |
+| | sampled | 231 (230–231) | 228 (227–229) | 226 (226–228) |
 
 Every run gave exactly the tokens of the run without speculation.
 
-- **Text copied from the prompt gains.** Of 132 tokens guessed for the class, 107
-  were right.
-- **Other text neither gains nor loses.** The story made 17 guesses in 150
-  tokens, and a step without a guess costs what it costs without speculation.
-- **The JSON gains little.** 43 of its 95 guesses were right, which about pays
-  for the passes that check them. The difference is within the spread of the
-  runs.
+- **Text copied from the prompt gains.** With up to 4 guesses, 107 of the 132
+  tokens guessed for the class were right.
+- **Text that repeats nothing loses at most 2 %.** The story made between 4 and
+  23 guesses in 150 tokens. A step without a guess is an ordinary step.
+- **The JSON is in between.** 43 of its 95 guesses were right. That gains 20 % on
+  the CPU, and loses 2 % with greedy selection and 10 % with sampling on the GPU.
+- **A pass costs more steps on a GPU.** A pass that checks 4 guesses takes 1.6
+  steps on the CPU and 2.9 on the GPU. Its tokens are selected on the host, which
+  takes longer when sampling.
 - **The first token does not come sooner.** Only the tokens after it are guessed.
 
-These figures are for one CPU. A GPU has not been measured yet.
+The first two passes of each length are slower: the first runs operator by
+operator, the second is recorded, and the next ones replay the recording. The
+figures for the GPU need a CUDA Provider that replays these passes at later
+positions
+([astorise/Magnetar-provider-CUDA#157](https://github.com/astorise/Magnetar-provider-CUDA/pull/157)).
+With an older one they all run operator by operator.
 
 ## What it does not serve
 
