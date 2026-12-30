@@ -19,7 +19,7 @@ let parameters = GenerationParameters::default().with_speculation(SpeculationSet
 | Setting | Default | Meaning |
 |---|---|---|
 | `max_draft_tokens` | 4 | Most tokens guessed for one pass, up to 7. |
-| `source` | n-gram of 3 | Where guesses come from: the tokens that followed the same words earlier in the prompt or the answer. |
+| `source` | n-gram of 3 | Where guesses come from: the tokens that followed the same 3 tokens earlier in the prompt or the answer. Nothing is guessed when the last 3 tokens are new. |
 | `min_acceptance_rate` | 0.25 | Below this share of right guesses over 8 passes, the request stops guessing. |
 
 `MAGNETAR_DISABLE_SPECULATION=1` turns it off for the whole process, whatever
@@ -52,22 +52,22 @@ and range for greedy selection, then the medians of three seeds for sampling
 
 | Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
 |---|---|---|---|---|
-| Rewrite a Python class | greedy | 41.1 (30.9–41.6) | 70.0 (66.2–76.1) | 83.9 (76.5–86.0) |
-| | sampled | 37.3–39.6 | 64.4–68.4 | 74.4–77.8 |
-| Turn a list into JSON | greedy | 34.3 (27.2–43.5) | 30.1 (27.2–39.4) | 31.4 (26.6–41.8) |
-| | sampled | 29.9–33.3 | 25.0–31.7 | 29.0–34.9 |
-| Write a story | greedy | 38.7 (36.1–42.2) | 38.8 (34.7–40.5) | 38.5 (28.9–40.5) |
-| | sampled | 36.4–39.0 | 36.1–37.9 | 36.1–38.1 |
+| Rewrite a Python class | greedy | 31.5 (26.9–37.2) | 57.6 (51.2–66.6) | 73.0 (58.6–76.0) |
+| | sampled | 27.6–29.4 | 52.1–57.5 | 55.3–60.7 |
+| Turn a list into JSON | greedy | 32.9 (26.2–42.0) | 35.1 (30.6–41.3) | 34.6 (29.8–39.3) |
+| | sampled | 26.6–31.1 | 29.9–35.4 | 28.7–32.8 |
+| Write a story | greedy | 27.5 (26.3–30.5) | 27.7 (27.0–30.5) | 28.1 (27.0–30.8) |
+| | sampled | 25.7–27.8 | 26.2–27.2 | 25.6–28.5 |
 
 Every run gave exactly the tokens of the run without speculation.
 
-- **Text copied from the prompt gains.** Of 137 tokens guessed for the class, 108
+- **Text copied from the prompt gains.** Of 132 tokens guessed for the class, 107
   were right.
-- **Other text gains nothing.** Few guesses are made, and a step without a guess
-  costs what it costs without speculation.
-- **The JSON gains nothing yet.** Its first guesses, taken from the prompt, are
-  mostly wrong (3 right of 13). The request then stops guessing for good, before
-  its own structure starts to repeat.
+- **Other text neither gains nor loses.** The story made 17 guesses in 150
+  tokens, and a step without a guess costs what it costs without speculation.
+- **The JSON gains little.** 43 of its 95 guesses were right, which about pays
+  for the passes that check them. The difference is within the spread of the
+  runs.
 - **The first token does not come sooner.** Only the tokens after it are guessed.
 
 These figures are for one CPU. A GPU has not been measured yet.

@@ -32,16 +32,24 @@
 - [ ] 5.2 Document the controls, the exactness guarantee, the measured gains per prompt class and the limits (no prefill effect, acceptance-dependent).
 - [x] 5.3 Update the roadmap coverage index (E08 for stages 1-2, F03 and E09 for stage 3) only with qualified evidence. — Moved to astorise/Magnetar-server (OpenSpec change `qualify-magnetar-runtime-through-service`, task 5.27.1). Carried there, not verified in this repository.
 
+## Implementation status (drafts after three repeated tokens, 2026-12-30)
+
+No task is ticked. The n-gram source drafts only when the last 3 tokens occurred earlier (`MIN_NGRAM_MATCH`). It drafted after a single repeated token, and most of those drafts were wrong.
+
+- Chosen offline over 30 recorded answers of `Qwen2.5-0.5B-Instruct` (10 prompts, greedy and two seeds, up to 400 tokens), with the measured cost of a verification pass on the CPU (1.52 decode steps plus 0.2 per draft). With up to 4 drafts, the mean speed goes from 1.05 to 1.11 times that of the request without speculation, the slowest answer from 0.90 to 0.96, and the answers that lose more than 3 % from 9 to 2.
+- Measured on the three requests of [`docs/speculative-generation.md`](../../../docs/speculative-generation.md), 5 repeats: code 57.6 tokens per second against 31.5 without speculation, JSON 35.1 against 32.9, prose 27.7 against 27.5. The table of the guide now holds these figures. The JSON request no longer gives up after 8 passes: 43 of its 95 drafts are right, where 3 of 13 were. The 180 runs with speculation each gave the tokens of the run without it.
+- What still costs is the pass itself, which runs node by node (2.4). With recorded passes, the same simulation gives a mean of 1.23.
+
 ## Implementation status (sampled requests, task 3.2, 2026-12-30)
 
 Ticked: 3.2. Requests that sample now speculate, by rejection sampling, with every draft source of the repository: the n-gram source and the draft-model source both give drafts that do not depend on the request's random stream. The task expected to wait for distributions computed on the Device. They are not needed (design, decision 1): the rows of a pass are on the host, where the request's own selector reads them.
 
 - Tokens are those of the request without speculation, under the same seed: `reuse/tests.rs`, with n-gram drafts and with drafts of which every third is wrong, over temperature, `top_k`, `top_p`, penalties, token lists, processors, a planned sampling, a reused prefix and an end of sequence inside a pass. They run on the Reference CPU with the real Qwen Component.
 - A step without a draft is the request's ordinary decode step. It ran node by node through the verification pass, which cost 10 to 35 % on text that repeats nothing. `a_step_without_drafts_is_a_recorded_decode_step` checks that it is captured once and then replayed between verification passes, with stores from the pool and with stores of its own.
-- Measured on `Qwen2.5-0.5B-Instruct` with the optimized CPU Provider: 1.7 times as many tokens per second when rewriting code, nothing gained on prose or JSON. The figures are in [`docs/speculative-generation.md`](../../../docs/speculative-generation.md). The 180 runs with speculation each gave the tokens of the run without it.
+- Measured on `Qwen2.5-0.5B-Instruct` with the optimized CPU Provider, before the section above: 1.7 times as many tokens per second when rewriting code (70.0 against 41.1), nothing gained on prose (38.8 against 38.7) or JSON (30.1 against 34.3). The 180 runs with speculation each gave the tokens of the run without it.
 
 Not ticked, with reasons:
-- 2.4: verification passes are still not captured. The fallback is for good: on the JSON request it comes after 8 passes, before the answer starts to repeat its own structure.
+- 2.4: verification passes are still not captured. The fallback is for good: on the JSON request it came after 8 passes, before the answer started to repeat its own structure (no longer the case since the section above).
 - 2.6 and 3.4: no figure on a GPU.
 - 3.3: no request uses a draft model, so its real-checkpoint identity is not tested. The distribution of the output has no statistical test on a model; equality of tokens under the same seed is what is tested.
 - 5.2: the guide is written, for one CPU. The gains of the campaign on the RTX 3060 are missing.
