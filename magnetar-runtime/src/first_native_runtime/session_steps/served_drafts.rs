@@ -68,10 +68,14 @@ impl ServedDrafts {
         self.stats.target_only_steps += 1;
     }
 
-    /// Adds what the drafts did to the output of the session.
+    /// Adds what the drafts did to the output of the session. Those a pass
+    /// accepted and the session never gave do not count as accepted.
     pub(super) fn report(self, output: &mut GenerationOutput) {
         if self.refusal.is_none() || self.stats.drafted_tokens > 0 {
+            // The last token of a pass is not a draft.
+            let never_given = self.ahead.len().saturating_sub(1) as u64;
             output.usage.speculation = Some(SpeculationStats {
+                accepted_tokens: self.stats.accepted_tokens - never_given,
                 generated_tokens: output.generated_token_ids.len() as u64,
                 ..self.stats
             });

@@ -280,7 +280,13 @@ fn a_session_cancelled_with_tokens_ahead_returns_what_it_gave() {
         assert_eq!(result.output.finish_reason, FinishReason::Cancelled);
         assert_eq!(result.output.generated_token_ids, given);
         assert_eq!(given, whole[..given.len()]);
-        assert_eq!(stats(&result).generated_tokens, given.len() as u64);
+        let stats = stats(&result);
+        assert_eq!(stats.generated_tokens, given.len() as u64);
+        // The first token of its last pass, an accepted draft, was given.
+        assert_eq!(
+            1 + stats.steps + stats.accepted_tokens,
+            given.len() as u64 + 1
+        );
         drop(serving);
         // The first round fills what the model keeps for the next requests.
         assert_eq!(*kept.get_or_insert(live(&model)), live(&model));
