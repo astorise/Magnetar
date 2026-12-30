@@ -90,42 +90,35 @@ jobs:
           verify tokenizer.json "$TOKENIZER_JSON_SHA256"
           verify tokenizer_config.json "$TOKENIZER_CONFIG_JSON_SHA256"
           echo "MAGNETAR_QWEN_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
-      - name: Clone and build the server
+      - name: Clone and build the previous server and the new one
+        # The previous one is the head of Magnetar-server#45, the new one of #48.
         env:
-          SERVER_REF: claude/serve-on-cuda
+          PREVIOUS: a4242a719edf55d1c8b7d1f8f2a1dc64e6feca5c
+          NEW: 6fb79e512aced0859d7a5ea65a65a43925fd3bbd
         run: |
           set -eux
           rm -rf "$RUNNER_TEMP/magnetar-server"
-          git clone --depth 1 -b "$SERVER_REF" https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
+          git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          git log -1 --format=%H
-          rustup show
-          CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
-      - name: The server's checkpoint tests on the GPU
+          for commit in "$PREVIOUS" "$NEW"; do
+            git checkout -q "$commit"
+            git log -1 --format=%H
+            CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
+            cp target/release/magnetar-server "server-$commit"
+          done
+          mv "server-$PREVIOUS" server-previous
+          mv "server-$NEW" server-new
+      - name: The new server's checkpoint tests on the GPU
         timeout-minutes: 20
         run: |
           cd "$RUNNER_TEMP/magnetar-server"
           MAGNETAR_TEST_DEVICE=cuda CARGO_INCREMENTAL=0 cargo test --release --locked --features cuda --test checkpoint_service -- --test-threads=1 --nocapture
-      - name: Serve the real checkpoint on the GPU, then on this host's CPU
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        run: |
-          set -u
-          for device in cuda cpu; do
-            python3 -I tools/measure_server.py "$RUNNER_TEMP/magnetar-server/target/release/magnetar-server" "$RUNNER_TEMP/server-models" "$device"
-          done
-      - name: Tune a real kernel between requests on the GPU
+      - name: Several clients at once, the previous server against the new one
         if: ${{ !cancelled() }}
         timeout-minutes: 25
-        env:
-          TUNING_REF: claude/tune-kernels-while-idle
         run: |
-          set -eux
           cd "$RUNNER_TEMP/magnetar-server"
-          git fetch --depth 1 origin "$TUNING_REF"
-          git checkout -q FETCH_HEAD
-          git log -1 --format=%H
-          MAGNETAR_TEST_CHECKPOINT="$RUNNER_TEMP/server-models/qwen2.5-0.5b-instruct" CARGO_INCREMENTAL=0 cargo test --release --locked --features cuda --lib -- --ignored --exact resident_model::tuning_tests::a_kernel_is_tuned_on_a_gpu --nocapture
+          python3 -I "$GITHUB_WORKSPACE/tools/measure_concurrency.py" ./server-previous ./server-new "$RUNNER_TEMP/server-models" cuda
       - name: Remove what this job put in the runner's volume
         if: always()
         run: rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/server-models"
