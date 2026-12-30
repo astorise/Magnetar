@@ -93,7 +93,7 @@ jobs:
           echo "MAGNETAR_QWEN_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Clone and build the server
         env:
-          SERVER: 3931793e4522caf34fc8b104990b0785060e0c9b
+          SERVER: 5873f9ee63dfb76ad46df9bcdbd270c0a17cda8c
         run: |
           set -eux
           rm -rf "$RUNNER_TEMP/magnetar-server"
