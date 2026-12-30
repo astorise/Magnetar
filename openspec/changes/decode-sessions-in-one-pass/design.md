@@ -40,6 +40,16 @@ A pass writes only rows after those each session has committed. If it fails, no 
 
 `attention-by-row` writes into its inputs. A Component that could emit it would name any tensor of its graph as a store, a weight included. The operator scope, which every Component graph is checked against, does not list either operator, so such a graph is refused.
 
+### D8. A group of sessions replays its pass
+
+A lone decode step is run node by node once, captured the second time and replayed from then on, by a Provider that captures steps. A pass run node by node each time could cost more than the replayed steps it stands for. A group therefore follows the same sequence.
+
+A recording holds the stores it fills and where in each it writes, and a replay moves every position by the same number of rows. So a recording serves one group: the same graph, the same pinned Kernels, the same stores, and each session as many rows ahead of the first as when it was captured. A session that joins, leaves or runs a step more than the others makes another group. The order in which the sessions come does not matter, as the pass sorts them by store.
+
+Each group has resources of its own for the inputs, the intermediates and the logits. Two groups that shared them would replace the storage the other's recording reads, and a Provider that checks it refuses to replay. This costs memory for each group, so only the last four that ran keep a recording. It goes with the stores it fills: with the request when they are the request's, and with the set when they are the pool's, so later requests in the same sets replay it.
+
+A group whose capture failed runs its passes node by node and does not try again.
+
 ## Alternatives not taken
 
 - **A batch dimension in every tensor.** It is what a graph made for batching has. Every Component and every Kernel of every Provider would change.

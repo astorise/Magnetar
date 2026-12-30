@@ -27,3 +27,7 @@
 
 - [ ] 5.1 Pin the Providers and measure the service with several clients.
 - [ ] 5.2 Report to the operator of a service whether its model shares passes, and why not.
+
+## Implementation status (2026-12-30)
+
+- Recorded passes (design D8) are written in the Runtime: a group of sessions runs its first pass node by node, captures the second one and replays it. Evidence, on a test Provider that captures steps and refuses a recording whose storage was replaced: `session_steps/tests/shared_replay_tests.rs`, where every logits row is compared bit for bit with the same session alone on the Reference CPU. What a replayed pass gains over one run node by node is not measured yet.

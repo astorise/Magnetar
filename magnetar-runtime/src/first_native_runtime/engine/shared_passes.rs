@@ -59,7 +59,7 @@ impl SharedPassKey {
 enum GroupStage {
     /// Its last pass ran per node in its namespace: the next one captures.
     Warmed,
-    Recorded(RecordedDecodeStep),
+    Recorded(Box<RecordedDecodeStep>),
     /// Its capture failed: its passes run per node, in no namespace.
     Declined,
 }
@@ -75,7 +75,7 @@ impl SharedPasses {
             Some((_, GroupStage::Warmed)) => RecordingStage::Capture,
             Some((_, GroupStage::Declined)) => RecordingStage::Declined,
             Some((_, GroupStage::Recorded(step))) => {
-                RecordingStage::Replay(Box::new(RecordedDecodeStepHandle(step.clone())))
+                RecordingStage::Replay(Box::new(RecordedDecodeStepHandle((**step).clone())))
             }
         }
     }
@@ -131,7 +131,7 @@ impl StepReplay {
         key: SharedPassKey,
         step: RecordedDecodeStep,
     ) {
-        self.with_shared_passes(|passes| passes.put(key, GroupStage::Recorded(step)));
+        self.with_shared_passes(|passes| passes.put(key, GroupStage::Recorded(Box::new(step))));
     }
 
     pub(in crate::first_native_runtime) fn decline_shared_pass(&self, key: SharedPassKey) {
