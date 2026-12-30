@@ -3244,6 +3244,23 @@ pub(super) fn execute_first_native_graph_nodes(
 /// `MAGNETAR_STEP_CAPTURE_TRACE=1`: either silently falls back to running
 /// the step per node, so a Provider's capture support is otherwise only
 /// visible in step times.
+/// Measurement branch: how the pass in progress ran. 0 per node, 1 replayed, 2 captured.
+pub(super) static PASS_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Measurement branch: runs `pass` and prints how it ran and for how long.
+pub(super) fn timed_pass<T>(kind: &str, rows: usize, pass: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering::Relaxed;
+    PASS_STAGE.store(0, Relaxed);
+    let started = std::time::Instant::now();
+    let done = pass();
+    let stage = ["node", "replay", "capture"][PASS_STAGE.load(Relaxed) as usize];
+    eprintln!(
+        "[pass] {kind} {rows} {stage} {}",
+        started.elapsed().as_micros()
+    );
+    done
+}
+
 pub(super) fn trace_step_capture(what: &str, reason: impl std::fmt::Display) {
     if std::env::var("MAGNETAR_STEP_CAPTURE_TRACE").as_deref() == Ok("1") {
         eprintln!("[step capture] {what}: {reason}");
@@ -3300,6 +3317,7 @@ pub(super) fn replay_recorded_step(
         trace_step_capture("replay invalidated", format!("{error:?}"));
         return Ok(None);
     }
+    PASS_STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
     let materialize_clock = runtime.phase_ledger().clock();
     let (logits_resource, logits_shape) = &recorded.logits;
     let last_row = logits_shape

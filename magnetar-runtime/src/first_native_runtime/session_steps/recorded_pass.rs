@@ -53,6 +53,22 @@ impl ProductionLoadedModel {
         plan: &mut PreparedExecutionPlan,
         events: &mut Vec<PerNodeCausalEvent>,
     ) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError> {
+        let kind = match &pass.stores {
+            PassStores::Rows(_) => "shared",
+            PassStores::Session(..) => "guesses",
+        };
+        let rows = pass.inputs[0].1.data.len();
+        crate::first_native_runtime::graph_execution::timed_pass(kind, rows, || {
+            self.run_recorded_pass_inner(pass, plan, events)
+        })
+    }
+
+    fn run_recorded_pass_inner(
+        &mut self,
+        pass: RecordedPass<'_>,
+        plan: &mut PreparedExecutionPlan,
+        events: &mut Vec<PerNodeCausalEvent>,
+    ) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError> {
         let RecordedPass {
             key,
             graphs,

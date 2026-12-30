@@ -452,6 +452,40 @@ impl E2eRuntimeModelExecutionEngine {
         kv_stores: Option<KvStoreSpec>,
         selecting: Option<&DeviceSelectionPlan<'_>>,
     ) -> Result<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>), InferenceApiError> {
+        timed_pass("step", 1, || {
+            self.execute_decode_graph_inner(
+                runtime,
+                request,
+                kv_state,
+                execution_plan,
+                graphs,
+                model_instance,
+                token,
+                absolute_position,
+                decode_index,
+                node_events,
+                kv_stores,
+                selecting,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_decode_graph_inner(
+        &self,
+        runtime: &mut Runtime,
+        request: &GenerationRequest,
+        kv_state: &FirstNativeExecutionKvState,
+        execution_plan: &mut PreparedExecutionPlan,
+        graphs: &CachedGraphs,
+        model_instance: &ModelInstanceId,
+        token: TokenId,
+        absolute_position: u64,
+        decode_index: usize,
+        node_events: &mut Vec<PerNodeCausalEvent>,
+        kv_stores: Option<KvStoreSpec>,
+        selecting: Option<&DeviceSelectionPlan<'_>>,
+    ) -> Result<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>), InferenceApiError> {
         let ids_tensor =
             HostTensor::new([1], vec![token as f32]).map_err(runtime_generation_failed)?;
         let key = Self::kv_state_key(request);
@@ -893,6 +927,7 @@ impl E2eRuntimeModelExecutionEngine {
         runtime
             .phase_ledger_mut()
             .record(materialize_clock, StepPhase::OutputMaterialize);
+        PASS_STAGE.store(2, std::sync::atomic::Ordering::Relaxed);
         let recorded = RecordedDecodeStep {
             capture,
             executor: executor.clone(),
