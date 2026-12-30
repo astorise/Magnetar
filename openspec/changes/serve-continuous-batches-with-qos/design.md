@@ -19,7 +19,7 @@ The Reference CPU in f32, one Device, the registered Qwen Component: the first p
 | Action | Contract it extends | What this change adds |
 |---|---|---|
 | E01 | [`continuous-batching`](../../specs/continuous-batching/spec.md), [`generation`](../../specs/generation/spec.md) | `ContinuousServingLoop` plans steps over sessions that join and leave; `ProductionServing` runs them on a loaded model |
-| E02 | [`batching`](../../specs/batching/spec.md) | A prefill chunk of a fixed length per policy, on Components with the history-prefill contract |
+| E02 | [`batching`](../../specs/batching/spec.md) | A prefill chunk of a fixed length per policy, on models that keep their whole history in place on one Device |
 | E05 | [`scheduler`](../../specs/scheduler/spec.md) | `Runtime::route_generation_instance`, among the instances the manager admits |
 | E06 | [`inference-api`](../../specs/inference-api/spec.md) | Priority classes with aging, deadlines and wall-clock budgets, bounded streams, cancellation of one session |
 
