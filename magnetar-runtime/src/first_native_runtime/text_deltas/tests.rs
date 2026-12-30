@@ -58,3 +58,13 @@ fn the_end_gives_what_no_token_completed() {
         (vec![some("a"), None], "\u{fffd}".into())
     );
 }
+
+/// A token that rewrites text already delivered (here the space before a full
+/// stop is cleaned up) delivers the whole new text, rather than dropping it.
+#[test]
+fn a_rewrite_of_delivered_text_is_delivered_whole() {
+    assert_eq!(
+        deltas(&["Hi .", "Hi.", "Hi.!"]),
+        (vec![some("Hi ."), some("Hi."), some("!")], String::new())
+    );
+}

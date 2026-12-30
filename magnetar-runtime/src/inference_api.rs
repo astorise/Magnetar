@@ -1420,8 +1420,12 @@ pub struct GenerationResult {
     pub decoded_text: Option<String>,
     pub model_instance: Option<ModelInstanceId>,
     /// The session of the request, also when it was cancelled: what a host
-    /// attributes the answer to. No other session of this process has its
-    /// name, and it is closed already when the generation opened it itself.
+    /// attributes the answer to. For a request that runs by steps (speculation,
+    /// prefix reuse), it is the session that `prepare_generation` opened for
+    /// the request; the model steps run in a second session, which
+    /// `begin_step_session_in_scope` opens and closes before the result is
+    /// returned. No other session of this process has its name, and it is
+    /// closed already when the generation opened it itself.
     pub session: Option<InferenceSessionId>,
     pub cache_usage: CacheUsageSummary,
     pub redacted: bool,

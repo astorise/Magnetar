@@ -6,8 +6,11 @@
 
 - `magnetar-runtime` local inference runtime baseline.
 - `FirstNativeStepSession::pinned_kernel_dispatches` reports, per pinned Kernel, how many dispatches the session's steps made under its plans' pins.
-- `GenerationResult::session` names the session of the request, so that a host
-  can attribute an answer or a cancellation to it.
+- Breaking: `GenerationResult::session` names the session of the request, so
+  that a host can attribute an answer or a cancellation to it.
+  `GenerationResult` has public fields and no `#[non_exhaustive]`, so code that
+  builds one field by field no longer compiles. Migration: build it with
+  `GenerationResult::new` and `with_session`, or set `session` in the literal.
 - `magnetar-cli` boundary harness for local run, chat, model, provider,
   device, and serve workflows.
 - Runtime contracts for Component, Capability, Provider, Device, Resource

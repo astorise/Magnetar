@@ -54,12 +54,19 @@ impl<T: Tokenizer> TextDeltas<T> {
 /// incomplete. Such a character decodes to U+FFFD until the token that
 /// completes it, which then delivers it whole. The decoded text does not tell
 /// it from a real U+FFFD, so both are `held` until the next token or the end.
+///
+/// When `text` no longer starts with what was delivered (the tokenizer
+/// rewrote earlier text, for instance by cleaning up spaces before
+/// punctuation), the delta is the whole new text, so that the rewrite shows
+/// in the deltas instead of being dropped. The deltas joined then repeat
+/// the text that was rewritten; nothing reconciles them.
 fn next_delta(delivered: &mut String, held: &mut String, text: &str) -> Option<String> {
     let complete = text.trim_end_matches(char::REPLACEMENT_CHARACTER);
     let delta = complete
         .strip_prefix(delivered.as_str())
-        .filter(|delta| !delta.is_empty())
-        .map(str::to_string);
+        .unwrap_or(complete)
+        .to_string();
+    let delta = (!delta.is_empty()).then_some(delta);
     delivered.replace_range(.., complete);
     held.replace_range(.., &text[complete.len()..]);
     delta

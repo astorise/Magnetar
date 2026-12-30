@@ -4,7 +4,9 @@
 This specification defines two ways to bring evidence to the kernel promotions of an Operator without touching the decode path: a tuning campaign, which the host runs step by step on a loaded model, and a campaign result, a signed document measured elsewhere. Neither decides what serves: the promotion does, by the rules of `kernel-promotion-policy`.
 
 It comes from the change `run-bounded-external-autotuning`, archived on 2026-12-29 with tasks 2.1, 3.1 and 4.1 to 4.7 open. The requirements below state what the code does, not the whole of those tasks.
+
 ## Requirements
+
 ### Requirement: C06 Bounded off path autotuning
 
 A tuning campaign SHALL start only when the host asks for it, for an Operator whose promotions are started and not held. Its candidates SHALL be bundles already delivered for that Operator on the Provider and architecture of the promotions, and neither revoked, released, barred by an earlier rollback nor in force. It SHALL have explicit budgets for evidence rounds, compute, memory and ticks, each at least 1 and none with a default. A campaign over a budget SHALL end at its next step and promote nothing more.

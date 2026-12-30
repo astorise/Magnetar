@@ -1162,6 +1162,10 @@ fn a_streaming_break_at_any_position_returns_exactly_the_streamed_tokens() {
 /// Whichever path generates, whether the caller lets it finish or stops it.
 /// The Runtime's own record says which sessions a request opened: the first is
 /// the request's, and the step path runs in a second one.
+///
+/// The record is read by index from the length before the call. That window is
+/// valid only while the observation buffer drops nothing during the call, so
+/// the test checks the drop count first; if the buffer wrapped, it fails.
 #[test]
 fn a_result_names_the_session_of_its_request() {
     let mut model = loaded_model();
@@ -1173,6 +1177,7 @@ fn a_result_names_the_session_of_its_request() {
     ] {
         for stopped in [false, true] {
             let recorded = model.runtime.session_observations().len();
+            let dropped = model.runtime.dropped_session_observations();
             let generation = model
                 .generate_streaming(request(&tokens, parameters.clone(), 4), None, &mut |_| {
                     if stopped {
@@ -1186,6 +1191,11 @@ fn a_result_names_the_session_of_its_request() {
                 generation.result.output.finish_reason == FinishReason::Cancelled,
                 stopped
             );
+            assert_eq!(
+                model.runtime.dropped_session_observations(),
+                dropped,
+                "the observation window is only valid when nothing was dropped"
+            );
             let session_of = |kind| {
                 let mut recorded = model.runtime.session_observations().range(recorded..);
                 recorded
@@ -1197,6 +1207,35 @@ fn a_result_names_the_session_of_its_request() {
             assert_eq!(session, session_of(SessionObservationKind::Created));
         }
     }
+}
+
+/// Two requests of one model name two different sessions, and each name
+/// has exactly one creation record in the Runtime's observations: no other
+/// session of this process has it. The lookup is by session id, not by
+/// position, so it does not depend on the observation buffer's window.
+#[test]
+fn two_requests_of_one_model_name_two_different_sessions() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abababab");
+    let mut names = Vec::new();
+    for _ in 0..2 {
+        let generation = model
+            .generate(request(&tokens, GenerationParameters::greedy(), 4), None)
+            .expect("generation succeeds");
+        let session = generation.result.session.expect("the request's session");
+        let created = model
+            .runtime
+            .session_observations()
+            .iter()
+            .filter(|observation| {
+                observation.kind == SessionObservationKind::Created
+                    && observation.session.as_ref() == Some(&session)
+            })
+            .count();
+        assert_eq!(created, 1, "{session} has one creation record");
+        names.push(session);
+    }
+    assert_ne!(names[0], names[1]);
 }
 
 #[test]
