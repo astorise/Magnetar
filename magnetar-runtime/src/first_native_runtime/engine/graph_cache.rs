@@ -3,7 +3,7 @@
 use super::*;
 
 /// How many prompt lengths' graphs one loaded model keeps.
-pub(crate) const COMPONENT_GRAPH_CACHE_CAPACITY: usize = 8;
+pub(crate) const COMPONENT_GRAPH_CACHE_CAPACITY: usize = 64;
 
 /// The execution graphs one loaded model's Component built. Ordinary graphs
 /// are keyed by prompt length and extend graphs by row count. As for ordinary
