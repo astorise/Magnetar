@@ -499,13 +499,6 @@ fn serving_refuses_the_settings_it_does_not_carry() {
             .expect_err("the setting must be refused")
     };
 
-    let mut sampled = spec_for(1, &prompt, 2, None);
-    sampled.parameters = GenerationParameters::default();
-    assert!(matches!(
-        refused(sampled),
-        ServingError::InvalidRequest { .. }
-    ));
-
     let mut adapter = spec_for(2, &prompt, 2, Some(SCOPE));
     adapter.parameters = adapter.parameters.with_adapter_set(serving_adapter());
     assert!(matches!(

@@ -2,16 +2,9 @@
 
 use super::*;
 
-/// Runs the continuous serving loop's steps on a production model through the
-/// step API: the loop plans each step (chunked prefill budgets, admission,
-/// cancellation, deadlines), and this executor runs it. Each token is the
-/// greedy choice of its step's logits, so a session's tokens equal the
-/// generation loop's tokens for the same prompt.
 /// One session served on a production model: its loop request, its prompt, and
-/// the settings its tokens are selected and stopped under. Selection is the
-/// generation loop's (`loop_selected_token` under `parameters`), and stopping
-/// is the loop's `stop_reason_for` under `stop`, so the served tokens are the
-/// tokens the loop returns for the same request.
+/// the settings its tokens are selected and stopped under, as the generation
+/// loop selects and stops them.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 #[derive(Clone, Debug)]
 pub struct ServingSessionSpec {
@@ -20,9 +13,9 @@ pub struct ServingSessionSpec {
     pub parameters: GenerationParameters,
     pub stop: StopConditions,
     /// The wall-clock budget of the session, as `ProductionGenerationRequest`
-    /// carries it. It starts when the batch is served, and a session whose
-    /// budget has run out stops before it selects its next token, as the
-    /// generation loop does. `None` runs without a clock.
+    /// carries it. It starts when the session is submitted, so the wait for
+    /// its turn counts. A session whose budget has run out stops before its
+    /// next step, as the generation loop does. `None` runs without a clock.
     pub max_generation_millis: Option<u64>,
     /// Opt-in QoS profile for the batch this session is served in. `None`
     /// serves the policy and the request exactly as given. When set, the batch
@@ -122,6 +115,15 @@ pub(super) struct WaitingSession {
     boundary: Option<usize>,
 }
 
+/// A session that ended: what the generation loop returns for its request.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) type EndedSession = Result<GenerationResult, InferenceApiError>;
+
+/// Runs the continuous serving loop's steps on a production model through the
+/// step API: the loop plans each step (chunked prefill budgets, admission,
+/// cancellation, deadlines), and this executor runs it, one session after the
+/// other. Each session selects its tokens as the generation loop does for its
+/// request (`StepSelector`), so its tokens are the loop's.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub struct StepServingExecutor<'a> {
     model: &'a mut ProductionLoadedModel,
@@ -129,18 +131,26 @@ pub struct StepServingExecutor<'a> {
     /// Sessions not yet begun.
     waiting: BTreeMap<ServingSessionId, WaitingSession>,
     active: BTreeMap<ServingSessionId, ServingStepSession>,
+    /// Sessions that ended and whose result was not taken yet.
+    ended: BTreeMap<ServingSessionId, EndedSession>,
     report: ServingPrefixReport,
-    clock: &'a dyn ServingClock,
+    clock: Option<&'a dyn ServingClock>,
+    system_clock: SystemServingClock,
     /// Sessions with a wall-clock budget.
     budgets: BTreeMap<ServingSessionId, GenerationBudget>,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-pub(super) struct ServingStepSession {
+struct ServingStepSession {
+    /// What it began from, to begin again if memory runs out.
+    origin: WaitingSession,
     step: FirstNativeStepSession,
-    max_new_tokens: usize,
-    /// The tokens selected so far, the history the loop's stop check reads.
+    selector: StepSelector,
+    /// The tokens of the session's output.
     generated: Vec<TokenId>,
+    /// The time its own steps took, without those of other sessions.
+    prefill_millis: Option<u64>,
+    decode_millis: Option<u64>,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -155,43 +165,65 @@ impl<'a> StepServingExecutor<'a> {
         sessions: impl IntoIterator<Item = (ServingSessionSpec, Option<usize>)>,
         clock: &'a dyn ServingClock,
     ) -> Self {
-        let started_at = clock.now_millis();
-        let mut budgets = BTreeMap::new();
-        let waiting = sessions
-            .into_iter()
-            .map(|(spec, boundary)| {
-                if let Some(max_millis) = spec.max_generation_millis {
-                    budgets.insert(
-                        spec.request.id,
-                        GenerationBudget {
-                            started_at,
-                            max_millis,
-                        },
-                    );
-                }
-                let key = spec
-                    .parameters
-                    .prefix_scope
-                    .as_deref()
-                    .map(|scope| sharing_key(scope, None));
-                (
-                    spec.request.id,
-                    WaitingSession {
-                        spec,
-                        key,
-                        boundary,
-                    },
-                )
-            })
-            .collect();
+        let mut executor = Self::empty(model, span_length, Some(clock));
+        for (spec, boundary) in sessions {
+            executor.add(spec, boundary);
+        }
+        executor
+    }
+
+    /// An executor without a session yet. `None` is the system clock.
+    pub(super) fn empty(
+        model: &'a mut ProductionLoadedModel,
+        span_length: u64,
+        clock: Option<&'a dyn ServingClock>,
+    ) -> Self {
         Self {
             model,
             span_length,
-            waiting,
+            waiting: BTreeMap::new(),
             active: BTreeMap::new(),
+            ended: BTreeMap::new(),
             report: ServingPrefixReport::default(),
             clock,
-            budgets,
+            system_clock: SystemServingClock::new(),
+            budgets: BTreeMap::new(),
+        }
+    }
+
+    /// Adds a session, which begins at the first step that names it. Its
+    /// wall-clock budget starts now.
+    pub(super) fn add(&mut self, spec: ServingSessionSpec, boundary: Option<usize>) {
+        let id = spec.request.id;
+        if let Some(max_millis) = spec.max_generation_millis {
+            let started_at = self.now_millis();
+            self.budgets.insert(
+                id,
+                GenerationBudget {
+                    started_at,
+                    max_millis,
+                },
+            );
+        }
+        let key = spec
+            .parameters
+            .prefix_scope
+            .as_deref()
+            .map(|scope| sharing_key(scope, None));
+        self.waiting.insert(
+            id,
+            WaitingSession {
+                spec,
+                key,
+                boundary,
+            },
+        );
+    }
+
+    fn now_millis(&self) -> u64 {
+        match self.clock {
+            Some(clock) => clock.now_millis(),
+            None => self.system_clock.now_millis(),
         }
     }
 
@@ -199,70 +231,71 @@ impl<'a> StepServingExecutor<'a> {
     /// test (`elapsed >= deadline`), read on the injected clock.
     fn budget_expired(&self, id: ServingSessionId) -> bool {
         self.budgets.get(&id).is_some_and(|budget| {
-            self.clock.now_millis().saturating_sub(budget.started_at) >= budget.max_millis
+            self.now_millis().saturating_sub(budget.started_at) >= budget.max_millis
         })
     }
 
-    /// The shared-prefix report so far.
+    /// The shared-prefix report so far. A session counts each time it begins,
+    /// so again after it was sent back to waiting for lack of memory.
     pub fn prefix_report(&self) -> ServingPrefixReport {
         self.report.clone()
+    }
+
+    /// The model the sessions run on.
+    pub(super) fn model(&mut self) -> &mut ProductionLoadedModel {
+        self.model
     }
 
     /// Prefills the first `boundary` prompt rows of `step` in spans, for a
     /// session whose prefix could not be bound: the same rows a whole-prompt
     /// chunked prefill commits, so the decode that follows is unchanged.
-    pub(super) fn prefill_prefix_rows(
+    fn prefill_prefix_rows(
         &mut self,
         step: &mut FirstNativeStepSession,
         boundary: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), InferenceApiError> {
         let mut done = 0u64;
         while done < boundary as u64 {
             let rows = self.span_length.min(boundary as u64 - done);
-            match self
-                .model
-                .step_prefill_span(step, rows)
-                .map_err(|error| error.to_string())?
-            {
-                None => done += rows,
-                Some(_) => {
-                    return Err("the prefix rows completed the prompt before its suffix".into());
-                }
+            if self.model.step_prefill_span(step, rows)?.is_some() {
+                return Err(InferenceApiError::GenerationFailed {
+                    reason: "the prefix rows completed the prompt before its suffix".into(),
+                });
             }
+            done += rows;
         }
         Ok(())
     }
 
-    /// Begins a waiting session, at its first chunk. A session credited with a
+    /// Begins `origin`, at its first chunk. A session credited with a
     /// registered prefix binds that prefix's rows here, when the loop admits
     /// it; a safe miss prefills them instead, so the credit never changes the
     /// session's rows.
-    pub(super) fn begin(&mut self, id: ServingSessionId) -> Result<(), String> {
-        let waiting = self
-            .waiting
-            .remove(&id)
-            .ok_or_else(|| format!("session {id} has no prompt"))?;
-        let spec = &waiting.spec;
-        let max_new_tokens = spec.request.max_new_tokens;
-        let mut step = self
-            .model
-            .begin_step_session_in_scope(
-                PromptInput::TokenIds(spec.prompt.clone()),
-                max_new_tokens,
-                waiting.key.as_deref(),
-            )
-            .map_err(|error| error.to_string())?;
-        let configured = (|| -> Result<(), String> {
-            step.set_span_length(self.span_length)
-                .map_err(|error| error.to_string())?;
-            step.set_selection(&spec.parameters);
-            step.set_stop_conditions(&spec.stop);
-            if let (Some(key), Some(boundary)) = (waiting.key.as_deref(), waiting.boundary) {
-                let bound = self
+    fn begin(
+        &mut self,
+        origin: &WaitingSession,
+    ) -> Result<(FirstNativeStepSession, StepSelector), InferenceApiError> {
+        let spec = &origin.spec;
+        let key = origin.key.as_deref();
+        let mut step = self.model.begin_request_session(
+            ProductionGenerationRequest {
+                prompt: PromptInput::TokenIds(spec.prompt.clone()),
+                parameters: spec.parameters.clone(),
+                stop_conditions: spec.stop.clone(),
+                max_new_tokens: Some(spec.request.max_new_tokens),
+                max_generation_millis: None,
+            },
+            key,
+        )?;
+        let configured = (|| {
+            step.set_span_length(self.span_length)?;
+            let policy = self.model.sampling_policy.clone();
+            let selector = StepSelector::new(step.generation_request(), policy)?;
+            if let (Some(key), Some(boundary)) = (key, origin.boundary) {
+                if self
                     .model
-                    .bind_serving_prefix(&mut step, &spec.prompt, key, boundary)
-                    .map_err(|error| error.to_string())?;
-                if bound {
+                    .bind_serving_prefix(&mut step, &spec.prompt, key, boundary)?
+                {
                     self.report.hits += 1;
                     self.report.prefill_rows_avoided += boundary as u64;
                 } else {
@@ -270,129 +303,214 @@ impl<'a> StepServingExecutor<'a> {
                     self.prefill_prefix_rows(&mut step, boundary)?;
                 }
             }
-            Ok(())
+            Ok(selector)
         })();
-        if let Err(reason) = configured {
-            let _ = self.model.step_cancel(&mut step);
-            return Err(reason);
-        }
-        self.active.insert(
-            id,
-            ServingStepSession {
-                step,
-                max_new_tokens,
-                generated: Vec::new(),
-            },
-        );
-        Ok(())
-    }
-
-    /// Commits the greedy token of `logits` for `id` and reports it.
-    pub(super) fn emit(&mut self, id: ServingSessionId, logits: &[f32]) -> StepOutcome {
-        // The loop checks its cancellation before it selects a token. A session
-        // whose budget has run out selects none: it is released now, and the
-        // tokens it delivered before stand. The loop records the cancellation.
-        if self.budget_expired(id) {
-            if let Some(mut ended) = self.active.remove(&id) {
-                let _ = self.model.step_cancel(&mut ended.step);
-            }
-            return StepOutcome::Cancel(CancelReason::DeadlineExpired);
-        }
-        let Some(session) = self.active.get_mut(&id) else {
-            return StepOutcome::Failed(format!("session {id} is not open"));
-        };
-        let token = match session.step.select_token(logits.to_vec()) {
-            Ok(token) => token,
-            Err(error) => return StepOutcome::Failed(error.to_string()),
-        };
-        session.generated.push(token);
-        // The loop's own stop check, over the history including this token.
-        let reason = stop_reason_for(session.step.generation_request(), &session.generated);
-        let withheld = session
-            .step
-            .generation_request()
-            .stop_conditions
-            .eos
-            .output
-            .withholds(reason);
-        match reason {
-            // The loop stops on its EOS, stop token or stop sequence. Its output
-            // carries that token (a stop sequence's tokens are all kept), unless
-            // the EOS output policy withholds an EOS token. The session's KV is
-            // released now: nothing more runs for it.
-            Some(FinishReason::EosToken | FinishReason::StopToken | FinishReason::StopSequence) => {
-                if let Some(mut ended) = self.active.remove(&id) {
-                    let _ = self.model.step_cancel(&mut ended.step);
-                }
-                if withheld {
-                    StepOutcome::Stop
-                } else {
-                    StepOutcome::StopAfter(token)
-                }
-            }
-            None | Some(FinishReason::MaxNewTokens | FinishReason::MaxTotalTokens) => {
-                if let Err(error) = self.model.step_commit(&mut session.step, token) {
-                    return StepOutcome::Failed(error.to_string());
-                }
-                if reason.is_some()
-                    && let Err(error) = self.model.step_finish(&mut session.step)
-                {
-                    return StepOutcome::Failed(error.to_string());
-                }
-                StepOutcome::Token(token)
-            }
-            // Cancellation is not requested on the serving path, and the budget
-            // is checked above, so the loop cannot stop here for another reason.
-            Some(other) => {
-                StepOutcome::Failed(format!("the serving path does not stop on {other:?}"))
+        match configured {
+            Ok(selector) => Ok((step, selector)),
+            Err(error) => {
+                let _ = self.model.step_cancel(&mut step);
+                Err(error)
             }
         }
     }
 
     pub(super) fn prefill(&mut self, chunk: &PrefillChunk) -> Option<StepOutcome> {
-        if !self.active.contains_key(&chunk.session)
-            && let Err(reason) = self.begin(chunk.session)
-        {
-            return Some(StepOutcome::Failed(reason));
+        let id = chunk.session;
+        if let Some(origin) = self.waiting.remove(&id) {
+            match self.begin(&origin) {
+                Ok((step, selector)) => {
+                    self.active.insert(
+                        id,
+                        ServingStepSession {
+                            origin,
+                            step,
+                            selector,
+                            generated: Vec::new(),
+                            prefill_millis: None,
+                            decode_millis: None,
+                        },
+                    );
+                }
+                Err(error) => {
+                    self.waiting.insert(id, origin);
+                    return Some(self.prefill_refused(id, error));
+                }
+            }
+            // The loop checks its budget before its first step.
+            if self.budget_expired(id) {
+                self.end(id, Ok(FinishReason::Cancelled));
+                return Some(StepOutcome::Cancel(CancelReason::DeadlineExpired));
+            }
         }
-        let session = self.active.get_mut(&chunk.session)?;
-        match self
-            .model
-            .step_prefill_span(&mut session.step, chunk.len as u64)
-        {
-            Ok(None) if chunk.completes_prefill => Some(StepOutcome::Failed(
-                "the prefill chunk did not complete the prompt".into(),
-            )),
+        let Some(session) = self.active.get_mut(&id) else {
+            return Some(StepOutcome::Failed(format!("session {id} has no prompt")));
+        };
+        let started_at = std::time::Instant::now();
+        // A prompt that runs in one chunk takes the loop's own prefill: a span
+        // would pad it to the span length.
+        let whole = chunk.start_position == 0 && chunk.completes_prefill;
+        let selected = if whole {
+            self.model
+                .step_select(&mut session.step, &mut session.selector)
+                .map(Some)
+        } else {
+            match self
+                .model
+                .step_prefill_span(&mut session.step, chunk.len as u64)
+            {
+                Ok(logits) if logits.is_some() != chunk.completes_prefill => {
+                    Err(InferenceApiError::GenerationFailed {
+                        reason: "the prefill did not complete at its planned last chunk".into(),
+                    })
+                }
+                Ok(None) => Ok(None),
+                Ok(Some(_)) => session
+                    .step
+                    .select_pending(&mut session.selector, None)
+                    .map(Some),
+                Err(error) => Err(error),
+            }
+        };
+        let millis = started_at.elapsed().as_millis() as u64;
+        session.prefill_millis = Some(session.prefill_millis.unwrap_or(0) + millis);
+        match selected {
             Ok(None) => None,
-            Ok(Some(logits)) if chunk.completes_prefill => Some(self.emit(chunk.session, &logits)),
-            Ok(Some(_)) => Some(StepOutcome::Failed(
-                "the prefill completed before its planned last chunk".into(),
-            )),
-            Err(error) => Some(self.step_refused(chunk.session, error)),
+            Ok(Some(selected)) => Some(self.deliver(id, selected)),
+            Err(error) => Some(self.prefill_refused(id, error)),
         }
     }
 
     pub(super) fn decode(&mut self, id: ServingSessionId) -> StepOutcome {
+        // The loop checks its budget before each step. The tokens delivered
+        // before stand; the loop records the cancellation.
+        if self.active.contains_key(&id) && self.budget_expired(id) {
+            self.end(id, Ok(FinishReason::Cancelled));
+            return StepOutcome::Cancel(CancelReason::DeadlineExpired);
+        }
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} has no open step session"));
         };
-        match self.model.step_decode(&mut session.step) {
-            Ok(logits) => self.emit(id, &logits),
+        let started_at = std::time::Instant::now();
+        let selected = self
+            .model
+            .step_select(&mut session.step, &mut session.selector);
+        let millis = started_at.elapsed().as_millis() as u64;
+        session.decode_millis = Some(session.decode_millis.unwrap_or(0) + millis);
+        match selected {
+            Ok(selected) => self.deliver(id, selected),
             Err(error) => self.step_refused(id, error),
         }
     }
 
-    /// The outcome of a step the model did not run.
+    /// Adds the selected token to the session's output and commits it, or ends
+    /// the session where the generation loop ends: its output then carries the
+    /// last token (a stop sequence's tokens are all kept), unless the EOS
+    /// output policy withholds an EOS token.
+    fn deliver(&mut self, id: ServingSessionId, selected: SelectedToken) -> StepOutcome {
+        let Some(session) = self.active.get_mut(&id) else {
+            return StepOutcome::Failed(format!("session {id} is not open"));
+        };
+        let token = selected.token_id;
+        let eos = &session.step.generation_request().stop_conditions.eos;
+        let withheld = eos.output.withholds(selected.finish_reason);
+        if !withheld {
+            session.generated.push(token);
+        }
+        if let Some(reason) = selected.finish_reason {
+            self.end(id, Ok(reason));
+            return if withheld {
+                StepOutcome::Stop
+            } else {
+                StepOutcome::StopAfter(token)
+            };
+        }
+        match self.model.step_commit(&mut session.step, token) {
+            Ok(()) => StepOutcome::Token(token),
+            Err(error) => {
+                session.generated.pop();
+                self.step_refused(id, error)
+            }
+        }
+    }
+
+    /// The outcome of a prefill that did not run. For lack of memory beside
+    /// other sessions, which hold some, the session goes back to waiting: alone
+    /// it may fit, as it does in the generation loop. It selected no token yet,
+    /// so it begins again from its prompt.
+    fn prefill_refused(&mut self, id: ServingSessionId, error: InferenceApiError) -> StepOutcome {
+        let beside_others = self.active.keys().any(|other| *other != id);
+        if !beside_others || !matches!(error, InferenceApiError::MemoryAdmissionFailed { .. }) {
+            return self.step_refused(id, error);
+        }
+        if let Some(mut session) = self.active.remove(&id) {
+            self.release(&mut session.step);
+            self.waiting.insert(id, session.origin);
+        }
+        StepOutcome::Defer
+    }
+
+    /// The outcome of a step the model did not run. The session is over.
     fn step_refused(&mut self, id: ServingSessionId, error: InferenceApiError) -> StepOutcome {
-        let cancelled = error == InferenceApiError::GenerationCancelled;
         // The model closed the session itself, under its revocation policy.
-        if cancelled || matches!(error, InferenceApiError::KernelRevoked { .. }) {
-            self.active.remove(&id);
+        let outcome = if error == InferenceApiError::GenerationCancelled {
+            StepOutcome::Cancel(CancelReason::Requested)
+        } else {
+            StepOutcome::Failed(error.to_string())
+        };
+        self.end(id, Err(error));
+        outcome
+    }
+
+    /// Ends a session, releasing its KV, and keeps its result.
+    fn end(&mut self, id: ServingSessionId, finish: Result<FinishReason, InferenceApiError>) {
+        self.waiting.remove(&id);
+        self.budgets.remove(&id);
+        let ended = match self.active.remove(&id) {
+            Some(mut session) => {
+                self.release(&mut session.step);
+                finish.map(|reason| self.result_of(session, reason))
+            }
+            None => finish.and(Err(InferenceApiError::GenerationCancelled)),
+        };
+        self.ended.insert(id, ended);
+    }
+
+    fn release(&mut self, step: &mut FirstNativeStepSession) {
+        if step.phase() != FirstNativeStepPhase::Closed {
+            // The session is over either way, and its outcome is known.
+            let _ = self.model.step_cancel(step);
         }
-        if cancelled {
-            return StepOutcome::Cancel(CancelReason::Requested);
+    }
+
+    /// What the generation loop returns for the session's request.
+    fn result_of(&self, session: ServingStepSession, reason: FinishReason) -> GenerationResult {
+        let text = self.model.decoded_text(&session.generated);
+        let output = with_step_times(
+            GenerationOutput::new(session.step.generation_request(), session.generated, reason),
+            session.prefill_millis,
+            session.decode_millis,
+        );
+        GenerationResult::new(output)
+            .with_session(Some(session.step.session_id().clone()))
+            .with_decoded_text(text)
+    }
+
+    /// Ends a session at the caller's request. A session that was still
+    /// waiting has no result: `GenerationCancelled`.
+    pub(super) fn cancel(&mut self, id: ServingSessionId) {
+        if self.active.contains_key(&id) || self.waiting.contains_key(&id) {
+            self.end(id, Ok(FinishReason::Cancelled));
         }
-        StepOutcome::Failed(error.to_string())
+    }
+
+    /// Takes the result of a session that ended.
+    pub(super) fn take_ended(&mut self, id: ServingSessionId) -> Option<EndedSession> {
+        self.ended.remove(&id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn session_count(&self) -> usize {
+        self.waiting.len() + self.active.len() + self.ended.len() + self.budgets.len()
     }
 
     /// The model, for a test that changes it between two steps.
@@ -403,11 +521,11 @@ impl<'a> StepServingExecutor<'a> {
 
     /// Cancels every session the loop did not finish, releasing its KV.
     pub fn close(&mut self) {
-        for session in self.active.values_mut() {
-            let _ = self.model.step_cancel(&mut session.step);
+        while let Some((_, mut session)) = self.active.pop_first() {
+            self.release(&mut session.step);
         }
-        self.active.clear();
         self.waiting.clear();
+        self.budgets.clear();
     }
 }
 
@@ -454,7 +572,7 @@ pub fn serve_on_production_model(
 /// names the setting, so no session runs with tokens the loop would not
 /// produce for its request.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
-pub(super) fn validate_serving_spec(spec: &ServingSessionSpec) -> Result<(), ServingError> {
+fn validate_serving_spec(spec: &ServingSessionSpec) -> Result<(), ServingError> {
     let refuse = |reason: &'static str| Err(ServingError::InvalidRequest { reason });
     if spec.request.prompt_tokens != spec.prompt.len() {
         return refuse("a request's prompt_tokens must equal its prompt length");
@@ -462,22 +580,42 @@ pub(super) fn validate_serving_spec(spec: &ServingSessionSpec) -> Result<(), Ser
     if spec.parameters.validate().is_err() {
         return refuse("a session's generation parameters are invalid");
     }
-    if !(spec.parameters.greedy || !spec.parameters.sampling_enabled) {
-        return refuse("serving selects greedily only");
+    match unserved_setting(&spec.parameters) {
+        Some(setting) => refuse(setting),
+        None => Ok(()),
     }
-    if spec.parameters.speculation.enabled {
-        return refuse("serving does not run speculative decoding");
+}
+
+/// The setting of `parameters` that a served session does not carry, if any.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn unserved_setting(parameters: &GenerationParameters) -> Option<&'static str> {
+    if parameters.speculation.enabled {
+        return Some("serving does not run speculative decoding");
     }
-    if spec.parameters.adapter_set.is_some() {
-        return refuse("serving sessions do not carry an adapter set");
+    if parameters.adapter_set.is_some() {
+        return Some("serving sessions do not carry an adapter set");
     }
-    if spec.parameters.kv_precisions.is_some() {
-        return refuse("serving sessions do not carry a request-level KV precision");
+    if parameters.prefix_scope.is_some() {
+        // Refused by `generate` too.
+        if parameters.output_constraint.is_some() {
+            return Some("an output constraint is not supported with prefix reuse");
+        }
+        if parameters.kv_precisions.is_some() {
+            return Some("a request-level KV precision is not supported with prefix reuse");
+        }
     }
-    if !spec.parameters.logits_processors.is_empty() {
-        return refuse("serving sessions do not run logits processors");
-    }
-    Ok(())
+    None
+}
+
+/// The rows of a registered prefix that `spec`'s session starts from, when its
+/// scope has one. Only its own scope is looked up: adapters are refused.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) fn boundary_of(
+    model: &ProductionLoadedModel,
+    spec: &ServingSessionSpec,
+) -> Option<usize> {
+    let key = sharing_key(spec.parameters.prefix_scope.as_deref()?, None);
+    model.serving_prefix_boundary(&key, &spec.prompt)
 }
 
 /// The stop conditions a served session runs under, as the generation loop
@@ -561,13 +699,7 @@ pub fn serve_on_production_model_with_clock(
             spec.request.priority = profile.priority();
         }
         spec.stop = prepared_stop_conditions(model, &spec.stop)?;
-        // Only the request's own scope is looked up: adapters are refused above.
-        let boundary = spec
-            .parameters
-            .prefix_scope
-            .as_deref()
-            .map(|scope| sharing_key(scope, None))
-            .and_then(|key| model.serving_prefix_boundary(&key, &spec.prompt));
+        let boundary = boundary_of(model, &spec);
         match boundary {
             Some(boundary) => loop_state.submit_with_prefilled_prefix(spec.request, boundary)?,
             None => loop_state.submit(spec.request)?,

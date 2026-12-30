@@ -12,6 +12,19 @@ Deliver the explicitly enumerated E01, E02, E05, E06 outcomes through Runtime lo
 
 Operate one production scheduling loop with per-session token/KV commits, mixed decode, chunked prefill and bounded stream queues. Route only among eligible local instances. Profiles declare priority/deadline/fairness and measurable TTFT/TPOT objectives.
 
+### Initial supported profile
+
+The Reference CPU in f32, one Device, the registered Qwen Component: the first profile of owner decision A1. One 12 GB CUDA GPU is the second and is not measured yet. The four actions reuse existing contracts as follows, and none needs a WIT change: sessions, budgets and routing are Runtime state that no Component sees.
+
+| Action | Contract it extends | What this change adds |
+|---|---|---|
+| E01 | [`continuous-batching`](../../specs/continuous-batching/spec.md), [`generation`](../../specs/generation/spec.md) | `ContinuousServingLoop` plans steps over sessions that join and leave; `ProductionServing` runs them on a loaded model |
+| E02 | [`batching`](../../specs/batching/spec.md) | A prefill chunk of a fixed length per policy, on Components with the history-prefill contract |
+| E05 | [`scheduler`](../../specs/scheduler/spec.md) | `Runtime::route_generation_instance`, among the instances the manager admits |
+| E06 | [`inference-api`](../../specs/inference-api/spec.md) | Priority classes with aging, deadlines and wall-clock budgets, bounded streams, cancellation of one session |
+
+Outside the profile, the outcome is explicit: `Unsupported` for speculation and adapter sets, a whole-prompt step for a model that cannot split its prompts, `MemoryAdmissionFailed` for a session that fits nowhere.
+
 ### Identity, eligibility and recovery
 
 Inputs retain validated artifact/model/Component identities, dtype/layout, phase, shape and version provenance where relevant. Runtime checks trust, ResourceAffinity, capability support and MemoryManager admission before policy ranks candidates. Plans and state reference immutable generations and opaque leases. Cancellation stops future submissions; in-flight work retains its leases until completion. On Device loss or incompatible state, invalidate affected work and replan or fail explicitly; never silently rebind resources or restore an untrusted generation.

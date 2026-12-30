@@ -1,8 +1,8 @@
 ## 1. Scope and compatibility
 
-- [ ] 1.1 Reconcile E01, E02, E05, E06 with the existing contracts linked in proposal.md and record the exact initial supported profile.
+- [x] 1.1 Reconcile E01, E02, E05, E06 with the existing contracts linked in proposal.md and record the exact initial supported profile.
 - [ ] 1.2 Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeric/quality thresholds and memory/SLO budgets.
-- [ ] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
+- [x] 1.3 Prefer current WIT; if new portable operators/state/results are needed, design a versioned additive extension, migration and unsupported behavior before implementation.
 
 ## 2. E01 Production continuous batching loop
 
@@ -93,3 +93,23 @@ Not ticked, with reasons:
 A local Reference CPU end-to-end test now routes a request and generates on the chosen instance: `routed_request_generates_on_the_chosen_instance` in `magnetar-runtime/src/first_native_runtime/routing_e2e_tests.rs` (run: `cargo test -p magnetar-runtime --lib routed_request_generates_on_the_chosen_instance`). One shared Runtime holds two instances of the embedded Qwen fixture over a small real KV page pool (64 pages at the default page size, replaced before any cache exists). A real generation on the first instance, with its session left open, commits real KV pages to the shared pool; `Runtime::route_generation_instance` is then called with caller-injected `InstanceSignalOverrides` (FLOP quota and TTFT figures, which the Runtime does not hold). The test asserts the router chooses the unpressured second instance with considered costs read from real pool state (101 vs 100: one held page of 64 is 1 percent pressure on a FLOP cost of 100), that no instance is excluded under the injected figures and the TTFT objective, and that a generation driven on the chosen instance produces the reference greedy tokens. The spike behind it also confirmed a shared Runtime loads two fixture instances and generates on each with identical tokens, with no production change.
 
 Proven: the opt-in routing entry reads real shared-Runtime KV state end to end, honors caller-injected FLOP/TTFT figures, and the chosen instance really generates the reference tokens. Not proven, and why 4.1 stays unticked: the injected figures are test fixtures, not measured telemetry; TTFT is counted in plan steps, not wall-clock time; the test drives the entry directly, the default generation path still does not call it, and no production caller supplies real FLOP/TTFT figures. Remaining for 4.1: a production caller that supplies FLOP quota and TTFT and routes in the default generation path. No other task box is changed by this note.
+
+## Implementation status (sessions served as they arrive, 2026-12-30)
+
+The serving path took a batch known in advance and returned once all of it was done, so no host could use it: its requests arrive while others run. `ProductionLoadedModel::serve` (`first_native_runtime/session_steps/arrivals.rs`) is the entry for that. It returns a `ProductionServing`, on which a host calls `submit`, `step` and `cancel`: a session joins at any step and leaves when it ends, and each step returns the sessions' stream events and their results. The scheduler and the executor are the ones the batch entry runs on, and the batch entry keeps its behaviour.
+
+- A served session is prepared as `generate_streaming` prepares its request, and both select tokens with the same code (`StepSelector`, `inference_api/step_selection.rs`, taken out of the generation loop). Serving therefore carries sampling and its penalties and token lists, planned sampling, output constraints and a request-level KV precision, which it refused before. It still refuses speculation and adapter sets, and with `prefix_scope` an output constraint or a request-level KV precision, as `generate` does.
+- A prompt of one chunk runs whole, through the loop's own prefill: a chunk would pad it to the chunk's length. A longer one runs in chunks only where `ProductionLoadedModel::splits_prompts` allows it. Recurrent state and copied history would take in the padding of the last chunk, so those models run each prompt in one step, and the policy's `max_step_tokens` has to hold it.
+- A session whose prefill is refused for lack of memory beside others goes back to waiting, with nothing of it kept, until one of them ends (`StepOutcome::Defer`). It keeps its place: a session that came later does not pass it. Alone, it fails, as in the loop.
+- A session that ends is released at once, and `ContinuousServingLoop::forget` drops what the scheduler kept of it. Dropping the `ProductionServing` cancels what is left.
+- The wall-clock budget runs from the submission, so the wait for a turn counts.
+
+What it is not: the sessions of one step run one after the other on the Device. A long answer or a long prompt no longer holds the others back, but the sessions together get no more tokens per second. A tensor batch of the decode steps is not written.
+
+Evidence, on the Reference CPU with the registered Qwen fixture (`session_steps/tests/arrivals_tests.rs`): every answer equals `generate_streaming`'s for the same request, events, text and result included, and only names and durations are left out of the comparison. The tests cover sessions that arrive and leave, each carried setting, a long prompt beside a session that decodes, models that do not split prompts, cancellation while running and while waiting, a failing session, a request refused at once, the priority of an interactive session, a budget spent waiting, a scheduler that cannot go on, memory that holds one session at a time, and what stays allocated after the sessions. The scheduler's part is in `serving_loop/tests.rs`. Mutation checks: 18 deliberate faults in the scheduler, the executor and the entry are each caught by at least one of these tests.
+
+Ticked: 1.1 and 1.3, on the profile recorded in `design.md`. Not ticked:
+
+- 1.2: `B07` (`qualify-fusion-and-optimized-attention`), which E02 depends on, has not passed its exit gates.
+- 2.1: no host calls `serve` yet. The service still answers one request of a model after the other.
+- 5.1: the chunk and aging numbers are still to be confirmed by a campaign, and the profiles' policies now apply to a session's priority only: the chunk is the policy's, one for all the sessions served together.

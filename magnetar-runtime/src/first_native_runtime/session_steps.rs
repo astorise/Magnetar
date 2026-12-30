@@ -17,13 +17,12 @@
 //! session holds.
 
 use super::prefill_buckets::{LOGITS_ROW_INPUT, pad_prompt_ids};
+use super::prefill_chunks::prefill_continues_history;
 use super::recurrent_state::{recurrent_bindings, recurrent_frontier_miss};
 use super::reuse::sharing_key;
 use super::*;
 use crate::FinishReason;
-use crate::generation::{
-    GenerationParameters, StopConditions, loop_selected_token, stop_reason_for,
-};
+use crate::generation::{GenerationParameters, StopConditions, loop_selected_token};
 use crate::serving_loop::{
     CancelReason, ContinuousServingLoop, PrefillChunk, QosProfile, ServingError, ServingPolicy,
     ServingRequest, ServingSessionId, ServingStep, ServingStepExecutor, SessionMetrics,
@@ -34,12 +33,14 @@ use crate::speculative_generation::VerifyTarget;
 #[cfg(test)]
 mod tests;
 
+mod arrivals;
 mod lifecycle;
 mod offload;
 mod prefill;
 mod prefix;
 mod serving;
 mod state_transfer;
+pub use arrivals::{ProductionServing, ServedEvent, ServedUpdate};
 pub use offload::{RestoreChoice, SessionOffloadError, SessionOffloadReceipt, SessionRestore};
 pub use state_transfer::inspectable_rng;
 mod verify;
@@ -174,13 +175,6 @@ impl FirstNativeStepSession {
         &self.request
     }
 
-    /// Sets the stop conditions the session's tokens are checked against. The
-    /// generation loop's own `stop_reason_for` reads them, so the serving path
-    /// stops exactly where the loop stops. Set before the first step.
-    pub(crate) fn set_stop_conditions(&mut self, stop: &StopConditions) {
-        self.request.stop_conditions = stop.clone();
-    }
-
     /// The request the session runs, with its prompt, budgets and stop
     /// conditions as the generation loop reads them.
     pub(crate) fn generation_request(&self) -> &GenerationRequest {
@@ -204,6 +198,24 @@ impl FirstNativeStepSession {
         let history: Vec<TokenId> = self.committed.iter().chain(drafts).copied().collect();
         loop_selected_token(&self.request, &self.selection, &history, logits)
             .map_err(InferenceApiError::from)
+    }
+
+    /// Selects the token of the pending step with `selector`, once the step's
+    /// evidence shows that a Provider ran it, as the generation loop does.
+    /// `for_device` is what the step was executed with.
+    fn select_pending(
+        &mut self,
+        selector: &mut StepSelector,
+        for_device: Option<SamplingRequest>,
+    ) -> Result<SelectedToken, InferenceApiError> {
+        let step = self
+            .pending
+            .as_mut()
+            .ok_or_else(|| InferenceApiError::GenerationFailed {
+                reason: "no step awaits its token".into(),
+            })?;
+        step.evidence.clone().validate()?;
+        selector.select(&self.request, &self.committed, step, for_device)
     }
 
     /// For a session that runs no further step, closed or only lending its
@@ -262,19 +274,6 @@ pub(super) fn count_pinned_dispatches(
             }
         }
     }
-}
-
-/// Keeps a step until its token commits; returns the step's logits.
-fn park_step(
-    session: &mut FirstNativeStepSession,
-    step: RuntimeModelExecutionStep,
-    next: FirstNativeStepPhase,
-) -> Vec<f32> {
-    let logits = step.logits.clone();
-    count_pinned_dispatches(session, &step.node_events);
-    session.pending = Some(step);
-    session.phase = next;
-    logits
 }
 
 fn require_phase(
