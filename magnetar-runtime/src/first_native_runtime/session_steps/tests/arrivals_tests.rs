@@ -643,6 +643,134 @@ fn a_session_without_memory_waits_for_another_to_end() {
     assert_eq!(left[1], left[2]);
 }
 
+/// A model on a Provider that zeroes KV stores on its Device.
+fn model_on_a_device() -> (ProductionLoadedModel, Arc<ReplayingExecutor>) {
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor.zero_on_provider.store(true, Ordering::SeqCst);
+    let provider = ReplayingProvider {
+        inner: ReferenceCpuProvider::new(),
+        executor: executor.clone(),
+    };
+    let model = loaded_model_on(production_shaped_canonical_fixture(), Arc::new(provider));
+    (model, executor)
+}
+
+/// [`policy`], with room for a whole prompt in one chunk.
+fn whole_prompts() -> ServingPolicy {
+    ServingPolicy {
+        max_step_tokens: 64,
+        max_prefill_chunk_tokens: 32,
+        ..policy()
+    }
+}
+
+/// The Memory Manager counts what the Runtime asks for; only the Device knows
+/// what it holds. When it refuses the stores of a session beside another, the
+/// session waits, whichever store it was refused.
+#[test]
+fn a_session_that_a_full_device_refuses_waits_for_another_to_end() {
+    let requests = || [request("hi", 20), request("hi there", 8)];
+    let (mut model, executor) = model_on_a_device();
+    let expected = requests().map(|request| alone(&mut model, request).comparable());
+    let any = TensorResourceId::new("any");
+    let stores = executor.zeroed_held(&any);
+    assert_eq!(stores, 2, "a key and a value store for the only layer");
+
+    for room in stores..2 * stores {
+        // A prompt read in chunks has stores of its own, which end with it. A
+        // whole one takes the pool's, which keeps them.
+        for (policy, left) in [(policy(), 0), (whole_prompts(), stores)] {
+            let (mut model, executor) = model_on_a_device();
+            executor.room_for_stores.store(room, Ordering::SeqCst);
+            let mut serving = model.serve(policy).expect("a valid policy");
+            let mut served = Served::default();
+            let ids = requests().map(|request| {
+                serving
+                    .submit(request, None, QosProfile::Interactive)
+                    .expect("submitted")
+            });
+            served.finish(&mut serving);
+            for (id, expected) in ids.iter().zip(&expected) {
+                let answer = served.answers[id].clone().comparable();
+                assert_eq!(&answer, expected, "room for {room} stores");
+            }
+            let begins = served.order.iter().position(|id| *id == ids[1]);
+            let ends = served.order.iter().rposition(|id| *id == ids[0]);
+            assert!(ends < begins, "one after the other: {:?}", served.order);
+            assert_eq!(executor.zeroed_held(&any), left);
+        }
+    }
+
+    // Alone, there is nothing to wait for.
+    for policy in [policy(), whole_prompts()] {
+        let (mut model, executor) = model_on_a_device();
+        executor.room_for_stores.store(stores - 1, Ordering::SeqCst);
+        let mut serving = model.serve(policy).expect("a valid policy");
+        let mut served = Served::default();
+        let id = serving
+            .submit(request("hi there", 8), None, QosProfile::Interactive)
+            .expect("submitted");
+        served.finish(&mut serving);
+        assert!(matches!(
+            served.answers[&id].ended,
+            Some(Err(InferenceApiError::MemoryAdmissionFailed { .. }))
+        ));
+    }
+}
+
+/// So does a session whose prefill fills the Device from within a Kernel, in
+/// whichever of its chunks. With no other session, what the pool keeps for
+/// later requests is given back first, and that is enough here.
+#[test]
+fn a_prefill_that_fills_the_device_from_within_a_kernel_begins_again() {
+    const FAR: u64 = 100_000;
+    let (mut model, _) = model_on_a_device();
+    let expected = alone(&mut model, request("hi there", 8)).comparable();
+    for beside_another in [true, false] {
+        // Serves the second session with the Device full at its `at`th Kernel.
+        // Returns how many Kernels its prefill ran.
+        let serve = |at: u64| {
+            let (mut model, executor) = model_on_a_device();
+            if !beside_another {
+                let _ = alone(&mut model, request("hi", 2));
+            }
+            let mut serving = model.serve(policy()).expect("a valid policy");
+            let mut served = Served::default();
+            if beside_another {
+                let first = serving
+                    .submit(request("hi", 20), None, QosProfile::Interactive)
+                    .expect("submitted");
+                while !served.order.contains(&first) {
+                    served.step(&mut serving);
+                }
+            }
+            let second = serving
+                .submit(request("hi there", 8), None, QosProfile::Interactive)
+                .expect("submitted");
+            executor.fill_device_in.store(at, Ordering::SeqCst);
+            while !served.order.contains(&second) {
+                served.step(&mut serving);
+            }
+            let ran = at - executor.fill_device_in.load(Ordering::SeqCst);
+            served.finish(&mut serving);
+            for (id, answer) in &served.answers {
+                assert!(
+                    matches!(answer.ended, Some(Ok(_))),
+                    "{id} of Kernel {at}: {:?}",
+                    answer.ended
+                );
+            }
+            assert_eq!(served.answers[&second].clone().comparable(), expected);
+            ran
+        };
+        // The first chunk runs before anything else. Alone, so do the others.
+        let kernels = if beside_another { 5 } else { serve(FAR) };
+        for at in 1..=kernels {
+            assert_eq!(serve(at), at);
+        }
+    }
+}
+
 /// Sessions with KV stores of their own, as those whose prompt is read in
 /// chunks have, keep their recorded steps while others run: each is recorded
 /// once, then replayed. They also leave nothing behind.

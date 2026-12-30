@@ -1242,11 +1242,9 @@ fn dispatch_reference_cpu_operator_multi_inner(
                 if super::decode_program::is_recording() {
                     fresh_inputs.push((input_index, id.clone(), tensor.clone()));
                 }
-                ctx.provider.write_tensor(id, tensor).map_err(|error| {
-                    InferenceApiError::ProviderTensorWriteFailed {
-                        reason: error.to_string(),
-                    }
-                })?;
+                ctx.provider
+                    .write_tensor(id, tensor)
+                    .map_err(|error| provider_write_failed(&error, error.to_string()))?;
                 resource
             }
             // Already resident under `id` in the resolved Provider's own
@@ -1410,10 +1408,11 @@ fn dispatch_reference_cpu_operator_multi_inner(
     let handle = ctx
         .provider
         .submit_kernel(advertisement, operator_spec, &plan.invocation, memory)
-        .map_err(|error| InferenceApiError::ProviderUnavailable {
-            reason: format!(
+        .map_err(|error| {
+            let reason = format!(
                 "Reference CPU dispatch for {operation_id} could not be submitted: {error}"
-            ),
+            );
+            provider_run_failed(&error, reason)
         })?;
     ctx.node_events.push(PerNodeCausalEvent::new(
         InferenceApiObservationKind::ProviderSubmitted,
@@ -1432,11 +1431,9 @@ fn dispatch_reference_cpu_operator_multi_inner(
     // twice from this single call site, but the check keeps this path
     // honest about what "complete" means).
     let kernel_result = ctx.provider.complete_kernel(&handle).map_err(|error| {
-        InferenceApiError::ProviderUnavailable {
-            reason: format!(
-                "Reference CPU dispatch for {operation_id} could not be completed: {error}"
-            ),
-        }
+        let reason =
+            format!("Reference CPU dispatch for {operation_id} could not be completed: {error}");
+        provider_run_failed(&error, reason)
     })?;
     phases.record_operator(
         execute_clock,
@@ -1445,12 +1442,7 @@ fn dispatch_reference_cpu_operator_multi_inner(
     );
     let dispatch_result = KernelDispatchResult::from_kernel_result(&plan, kernel_result);
     if dispatch_result.status != KernelResultStatus::Succeeded {
-        return Err(InferenceApiError::ProviderUnavailable {
-            reason: format!(
-                "Reference CPU dispatch for {operation_id} failed: {:?}",
-                dispatch_result.error
-            ),
-        });
+        return Err(kernel_failed(&dispatch_result, operation_id));
     }
     if super::decode_program::is_recording() {
         super::decode_program::note_submission(
@@ -1542,6 +1534,54 @@ pub(super) fn dispatch_reference_cpu_operator(
             reason: format!("Reference CPU dispatch for {operation_id} produced no output"),
         })?;
     Ok((dispatch_result, output_tensor))
+}
+
+/// Why a Provider did not hold a value. A full Device is a lack of memory, as a
+/// refusal of the Memory Manager is: it ends when others give theirs back, so
+/// a caller may wait for that. Any other failure is final.
+pub(super) fn provider_write_failed(
+    error: &ProviderExecutionError,
+    reason: String,
+) -> InferenceApiError {
+    if out_of_memory(error.code) {
+        InferenceApiError::MemoryAdmissionFailed { reason }
+    } else {
+        InferenceApiError::ProviderTensorWriteFailed { reason }
+    }
+}
+
+/// Why a Kernel was not submitted or completed, a full Device told apart as in
+/// [`provider_write_failed`].
+pub(super) fn provider_run_failed(
+    error: &ProviderExecutionError,
+    reason: String,
+) -> InferenceApiError {
+    if out_of_memory(error.code) {
+        InferenceApiError::MemoryAdmissionFailed { reason }
+    } else {
+        InferenceApiError::ProviderUnavailable { reason }
+    }
+}
+
+fn out_of_memory(code: ProviderExecutionErrorCode) -> bool {
+    matches!(
+        code,
+        ProviderExecutionErrorCode::OutOfMemory | ProviderExecutionErrorCode::ResourceExhausted
+    )
+}
+
+/// Why a Kernel that ran did not succeed, a full Device told apart as in
+/// [`provider_write_failed`].
+fn kernel_failed(result: &KernelDispatchResult, operation_id: &str) -> InferenceApiError {
+    let reason = format!(
+        "Reference CPU dispatch for {operation_id} failed: {:?}",
+        result.error
+    );
+    if matches!(result.error, Some(KernelDispatchError::MemoryInfeasible(_))) {
+        InferenceApiError::MemoryAdmissionFailed { reason }
+    } else {
+        InferenceApiError::ProviderUnavailable { reason }
+    }
 }
 
 pub(super) fn runtime_generation_failed(error: impl std::fmt::Display) -> InferenceApiError {
@@ -1926,11 +1966,9 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
                 if super::decode_program::is_recording() {
                     fresh_inputs.push((input_index, id.clone(), tensor.clone()));
                 }
-                ctx.provider.write_tensor(id, tensor).map_err(|error| {
-                    InferenceApiError::ProviderTensorWriteFailed {
-                        reason: error.to_string(),
-                    }
-                })?;
+                ctx.provider
+                    .write_tensor(id, tensor)
+                    .map_err(|error| provider_write_failed(&error, error.to_string()))?;
                 resource
             }
             NodeInputResource::Resident(id, descriptor) => {
@@ -2009,29 +2047,23 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
             &plan.invocation,
             memory,
         )
-        .map_err(|error| InferenceApiError::ProviderUnavailable {
-            reason: format!(
+        .map_err(|error| {
+            let reason = format!(
                 "Reference CPU dispatch for {operation_id} could not be submitted: {error}"
-            ),
+            );
+            provider_run_failed(&error, reason)
         })?;
     if let Some(workspace) = plan.workspace_reservation.take() {
         let _ = memory.release(workspace);
     }
     let kernel_result = ctx.provider.complete_kernel(&handle).map_err(|error| {
-        InferenceApiError::ProviderUnavailable {
-            reason: format!(
-                "Reference CPU dispatch for {operation_id} could not be completed: {error}"
-            ),
-        }
+        let reason =
+            format!("Reference CPU dispatch for {operation_id} could not be completed: {error}");
+        provider_run_failed(&error, reason)
     })?;
     let dispatch_result = KernelDispatchResult::from_kernel_result(&plan, kernel_result);
     if dispatch_result.status != KernelResultStatus::Succeeded {
-        return Err(InferenceApiError::ProviderUnavailable {
-            reason: format!(
-                "Reference CPU dispatch for {operation_id} failed: {:?}",
-                dispatch_result.error
-            ),
-        });
+        return Err(kernel_failed(&dispatch_result, operation_id));
     }
     if super::decode_program::is_recording() {
         super::decode_program::note_submission(

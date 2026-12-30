@@ -316,6 +316,25 @@ impl<'a> StepServingExecutor<'a> {
 
     pub(super) fn prefill(&mut self, chunk: &PrefillChunk) -> Option<StepOutcome> {
         let id = chunk.session;
+        let mut ran = self.run_chunk(chunk);
+        // The stores the pool keeps for later requests go first.
+        if matches!(ran, Err(InferenceApiError::MemoryAdmissionFailed { .. }))
+            && self.model.release_free_kv_sets()
+        {
+            self.wait_again(id);
+            if chunk.start_position > 0 {
+                return Some(StepOutcome::Defer);
+            }
+            ran = self.run_chunk(chunk);
+        }
+        ran.unwrap_or_else(|error| Some(self.prefill_refused(id, error)))
+    }
+
+    fn run_chunk(
+        &mut self,
+        chunk: &PrefillChunk,
+    ) -> Result<Option<StepOutcome>, InferenceApiError> {
+        let id = chunk.session;
         if let Some(origin) = self.waiting.remove(&id) {
             match self.begin(&origin) {
                 Ok((step, selector)) => {
@@ -333,7 +352,7 @@ impl<'a> StepServingExecutor<'a> {
                 }
                 Err(error) => {
                     self.waiting.insert(id, origin);
-                    return Some(self.prefill_refused(id, error));
+                    return Err(error);
                 }
             }
         }
@@ -341,10 +360,11 @@ impl<'a> StepServingExecutor<'a> {
         // a prompt wait for other sessions, so each one checks it.
         if self.active.contains_key(&id) && self.budget_expired(id) {
             self.end(id, Ok(FinishReason::Cancelled));
-            return Some(StepOutcome::Cancel(CancelReason::DeadlineExpired));
+            return Ok(Some(StepOutcome::Cancel(CancelReason::DeadlineExpired)));
         }
         let Some(session) = self.active.get_mut(&id) else {
-            return Some(StepOutcome::Failed(format!("session {id} has no prompt")));
+            let reason = format!("session {id} has no prompt");
+            return Ok(Some(StepOutcome::Failed(reason)));
         };
         let started_at = std::time::Instant::now();
         // A prompt that runs in one chunk takes the loop's own prefill: a span
@@ -374,11 +394,7 @@ impl<'a> StepServingExecutor<'a> {
         };
         let millis = started_at.elapsed().as_millis() as u64;
         session.prefill_millis = Some(session.prefill_millis.unwrap_or(0) + millis);
-        match selected {
-            Ok(None) => None,
-            Ok(Some(selected)) => Some(self.deliver(id, selected)),
-            Err(error) => Some(self.prefill_refused(id, error)),
-        }
+        Ok(selected?.map(|selected| self.deliver(id, selected)))
     }
 
     pub(super) fn decode(&mut self, id: ServingSessionId) -> StepOutcome {
@@ -443,11 +459,16 @@ impl<'a> StepServingExecutor<'a> {
         if !beside_others || !matches!(error, InferenceApiError::MemoryAdmissionFailed { .. }) {
             return self.step_refused(id, error);
         }
+        self.wait_again(id);
+        StepOutcome::Defer
+    }
+
+    /// Takes a session back to before its prompt.
+    fn wait_again(&mut self, id: ServingSessionId) {
         if let Some(mut session) = self.active.remove(&id) {
             self.release(&mut session.step);
             self.waiting.insert(id, session.origin);
         }
-        StepOutcome::Defer
     }
 
     /// The outcome of a step the model did not run. The session is over.
