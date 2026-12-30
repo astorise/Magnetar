@@ -19,6 +19,7 @@ mod shared_graph_tests;
 mod shared_replay_tests;
 mod steps_tests;
 mod together_tests;
+mod verify_replay_tests;
 mod verify_tests;
 
 /// The production model the step API is compared against, loaded through

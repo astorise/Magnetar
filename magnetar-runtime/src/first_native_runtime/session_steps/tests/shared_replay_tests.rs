@@ -6,7 +6,7 @@ use super::*;
 
 /// What a pass did: ran per node, was captured, or was replayed.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Ran {
+pub(super) enum Ran {
     PerNode,
     Captured,
     Replayed,

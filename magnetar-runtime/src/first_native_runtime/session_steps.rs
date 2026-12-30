@@ -38,6 +38,7 @@ mod lifecycle;
 mod offload;
 mod prefill;
 mod prefix;
+mod recorded_pass;
 mod serving;
 mod state_transfer;
 mod together;

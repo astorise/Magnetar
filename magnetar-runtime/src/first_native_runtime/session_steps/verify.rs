@@ -1,6 +1,9 @@
 //! Verification passes of a speculative step session, and their verify target.
 
+use super::recorded_pass::{PassStores, RecordedPass};
 use super::*;
+use crate::first_native_runtime::engine::{RecordingStage, SharedPassKey, TOKENS_INPUT};
+use crate::speculative_generation::MAX_SPECULATIVE_DRAFT_TOKENS;
 
 /// Whether two extend graphs have identical position-independent semantics.
 /// Graph identity deliberately differs: begin-graph records the requested
@@ -273,7 +276,8 @@ impl ProductionLoadedModel {
         self.runtime
             .kv_cache_can_append(&committed.cache, length as u32)?;
         let capacity = committed_store_capacity(&self.runtime, &committed)?;
-        let graphs = self.verify_graphs(start, length)?;
+        let (rows, key) = self.verify_pass_rows(session, start, length, capacity)?;
+        let graphs = self.verify_graphs(start, rows)?;
         // The model cache revalidates this plan's bindings and live guards on
         // every pass. The absolute position is supplied at execution below,
         // so equal-length passes share both graph and prepared plan safely.
@@ -281,51 +285,49 @@ impl ProductionLoadedModel {
             .prepared_plan(
                 &self.runtime,
                 &self.instance,
-                length,
+                rows,
                 &self.provider_binding,
                 &session.plans.decode.pin_set,
             )
             .map_err(|error| InferenceApiError::GraphPlanningFailed {
                 reason: error.to_string(),
             })?;
-        let inputs = BTreeMap::from([(
-            TensorEdgeId::new("input.token_ids"),
-            HostTensor::new([length], pad_prompt_ids(tokens, length as usize))
+        let inputs = vec![(
+            TOKENS_INPUT,
+            HostTensor::new([rows], pad_prompt_ids(tokens, rows as usize))
                 .map_err(runtime_generation_failed)?,
-        )]);
-        let history = Some(committed.layer_kv.clone());
+        )];
         let kv_stores = KvStoreSpec {
             capacity,
             pool_set: None,
             precisions: KvPrecisions::default(),
         };
         let mut events = Vec::new();
-        let (_dispatch, mut bindings, layer_kv, provider) = execute_first_native_graph_namespaced(
-            &mut self.runtime,
-            &self.fixture,
-            &self.instance,
-            &committed.cache,
-            &graphs.graph,
+        let (_dispatch, mut bindings, mut layer_kv, provider) = self.run_recorded_pass(
+            RecordedPass {
+                key,
+                graphs: &graphs,
+                cache: &committed.cache,
+                inputs,
+                stores: PassStores::Session(&committed.layer_kv, kv_stores),
+                position: start,
+            },
             &mut plan,
-            inputs,
-            history.as_ref(),
-            Some(start),
             &mut events,
-            MaterializedEdges::Only(&["logits"]),
-            Some(&graphs.memo),
-            Some(kv_stores),
-            None,
-            true,
         )?;
         count_pinned_dispatches(session, &events);
-        validate_extended_kv_rows(&committed.layer_kv, &layer_kv, start, length)?;
+        validate_extended_kv_rows(&committed.layer_kv, &layer_kv, start, rows)?;
+        // The padding rows are nobody's.
+        for layer in layer_kv.values_mut() {
+            layer.rows = Some(start + length);
+        }
         let vocab = self.fixture.config.architecture.vocabulary_size as usize;
         let logits_tensor = bindings
             .remove(&TensorEdgeId::new("logits"))
             .ok_or_else(|| InferenceApiError::GenerationFailed {
                 reason: "first-native graph produced no logits output".into(),
             })?;
-        if vocab == 0 || logits_tensor.data.len() != vocab * length as usize {
+        if vocab == 0 || logits_tensor.data.len() != vocab * rows as usize {
             return Err(InferenceApiError::GenerationFailed {
                 reason: "verification pass did not produce one logits row per input".into(),
             });
@@ -333,12 +335,50 @@ impl ProductionLoadedModel {
         let rows = logits_tensor
             .data
             .chunks_exact(vocab)
+            .take(length as usize)
             .map(<[f32]>::to_vec)
             .collect();
         let mut pending_state = committed;
         pending_state.layer_kv = layer_kv;
         pending_state.provider = Some(provider);
         Ok((pending_state, rows, graphs.recurrent))
+    }
+
+    /// How many rows the pass over `length` tokens runs, and under which key
+    /// it is recorded. A recording serves one number of rows: the pass takes
+    /// the next of a few ([`RECORDED_DRAFTS`]) and repeats its last token in
+    /// the rows it has no token for, which nothing reads. A pass that is not
+    /// recorded runs its own rows.
+    fn verify_pass_rows(
+        &self,
+        session: &FirstNativeStepSession,
+        start: u64,
+        length: u64,
+        capacity: u64,
+    ) -> Result<(u64, Option<SharedPassKey>), InferenceApiError> {
+        let unrecorded = (length, None);
+        let Some(rows) = recorded_verify_rows(length) else {
+            return Ok(unrecorded);
+        };
+        if start.saturating_add(rows) > capacity
+            || self.check_extend_position_limit(start, rows).is_err()
+        {
+            return Ok(unrecorded);
+        }
+        let graphs = self.verify_graphs(start, rows)?;
+        // Its state is another tensor after each step.
+        if graphs.recurrent {
+            return Ok(unrecorded);
+        }
+        let key = SharedPassKey {
+            graph: graphs.memo.fingerprint(&graphs.graph).clone(),
+            pin_set: session.plans.decode.pin_set.id(),
+            rows: vec![(self.store_holder(session), 0)],
+        };
+        Ok(match self.recorded_pass_stage(&key)? {
+            RecordingStage::Declined => unrecorded,
+            _ => (rows, Some(key)),
+        })
     }
 
     /// Replays the verification pass over the pending token and the first
@@ -440,6 +480,20 @@ impl ProductionLoadedModel {
         session.phase = FirstNativeStepPhase::Committed;
         Ok(())
     }
+}
+
+/// The numbers of drafts whose passes are recorded: those the draft length
+/// moves among, up to the most a request may ask for.
+const RECORDED_DRAFTS: [usize; 4] = [1, 2, 4, MAX_SPECULATIVE_DRAFT_TOKENS];
+
+/// The rows of the smallest recorded pass that holds `length` tokens, the
+/// first of which is no draft. `None` for a lone token, which is a decode
+/// step, and for more drafts than a request may ask for.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn recorded_verify_rows(length: u64) -> Option<u64> {
+    (RECORDED_DRAFTS.into_iter())
+        .map(|drafts| drafts as u64 + 1)
+        .find(|rows| length > 1 && *rows >= length)
 }
 
 /// The rows of the smallest in-place store of `committed`: the one capacity

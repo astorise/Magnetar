@@ -1208,9 +1208,10 @@ fn a_step_without_drafts_is_a_recorded_decode_step() {
         let stats = run.speculation.expect("stats");
         assert_eq!((stats.drafted_tokens, stats.accepted_tokens), (4, 3));
         let (captured, replayed, _) = executor.counts();
+        // The second verification pass is captured too, for itself.
         assert_eq!(
             (captured, replayed),
-            (1, without_drafts - 2),
+            (1 + 1, without_drafts - 2),
             "pooled {pooled}: {without_drafts} steps without drafts"
         );
     }

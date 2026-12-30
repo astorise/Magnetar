@@ -1,12 +1,16 @@
-//! Recorded decode passes of several sessions (`decode-sessions-in-one-pass`):
-//! a group of sessions runs its first pass per node, captures the second one
-//! and replays it for the next.
+//! Recorded decode passes over several rows: one of several sessions
+//! (`decode-sessions-in-one-pass`), or several tokens of one session, which
+//! verifies its drafts (`verify-speculative-and-mtp-generation`). A group of
+//! sessions runs its first pass per node, captures the second one and replays
+//! it for the next.
 
 use super::*;
 
-/// The groups of sessions that keep a recording. Groups take turns when their
-/// adapters differ, or when they are more sessions than a pass takes. A group
-/// that a session joins or leaves is another one.
+/// The groups of several sessions that keep a recording, and beside them the
+/// passes of a lone one. Groups take turns when their adapters differ, or when
+/// they are more sessions than a pass takes, and a group that a session joins
+/// or leaves is another one. A lone session has a pass for each number of
+/// drafts that is recorded, which are as many.
 const HELD_GROUPS: usize = 4;
 
 /// What every resource of a recorded pass starts with.
@@ -83,13 +87,13 @@ impl SharedPasses {
     }
 
     fn put(&mut self, key: SharedPassKey, stage: GroupStage) {
-        self.forget(|held| *held == key);
+        let of_a_kind = |held: &SharedPassKey| (held.rows.len() == 1) == (key.rows.len() == 1);
+        let oldest = (self.0.iter().map(|(held, _)| held))
+            .filter(|held| **held != key && of_a_kind(held))
+            .nth_back(HELD_GROUPS - 1)
+            .cloned();
+        self.forget(|held| *held == key || Some(held) == oldest.as_ref());
         self.0.push_back((key, stage));
-        if self.0.len() > HELD_GROUPS
-            && let Some((_, GroupStage::Recorded(step))) = self.0.pop_front()
-        {
-            step.executor.release_step_capture(&step.capture);
-        }
     }
 
     /// Forgets the groups that `ended` names, and releases their captures.
