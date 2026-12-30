@@ -755,6 +755,10 @@ pub(in crate::first_native_runtime) struct RecordedDecodeStep {
     /// The inputs the captured step read, in the order a replay writes
     /// them: its token ids, then (a prefill) its logits row.
     pub(in crate::first_native_runtime) inputs: Vec<TensorResourceId>,
+    /// The graph inputs the captured step read where the Provider holds them:
+    /// each row's stores, in a pass of several sessions.
+    pub(in crate::first_native_runtime) resident:
+        BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
     /// The logits the captured step wrote, and their shape.
     pub(in crate::first_native_runtime) logits: (TensorResourceId, Vec<u64>),
     /// The KV state the captured step left, its row counts at `position`.

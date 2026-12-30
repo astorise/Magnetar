@@ -487,6 +487,11 @@ impl<'a> StepServingExecutor<'a> {
                 .iter_mut()
                 .filter(|(id, _)| group.contains(id))
                 .collect();
+            // Of several passes, the first then has the largest stores: its
+            // recording serves the others that have as many sessions.
+            if sessions.len() > most {
+                sessions.sort_by_cached_key(|(_, session)| self.model.store_order(&session.step));
+            }
             for pass in sessions.chunks_mut(most).filter(|pass| pass.len() > 1) {
                 let started_at = std::time::Instant::now();
                 let selecting: Vec<Option<SamplingRequest>> = (pass.iter())

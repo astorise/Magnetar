@@ -793,7 +793,7 @@ impl E2eRuntimeModelExecutionEngine {
         // The inputs are written before the capture starts, as the per-node
         // path writes them: a replay writes each step's values into them.
         let upload_clock = runtime.phase_ledger().clock();
-        let mut resident_inputs = step.resident;
+        let mut resident_inputs = step.resident.clone();
         let mut input_resources = Vec::new();
         for (edge, resource, tensor) in step.inputs {
             resident_inputs.insert(edge, (resource.clone(), tensor.shape.clone()));
@@ -901,6 +901,7 @@ impl E2eRuntimeModelExecutionEngine {
             pin_set: execution_plan.pin_set.id(),
             position: step.position,
             inputs: input_resources,
+            resident: step.resident,
             logits: (logits, logits_shape),
             layer_kv: layer_kv.clone(),
             dispatch: dispatch.clone(),

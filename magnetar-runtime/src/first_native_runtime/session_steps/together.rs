@@ -120,8 +120,10 @@ impl ProductionLoadedModel {
         &mut self,
         mut pass: Vec<PassRow<'_>>,
     ) -> Result<(), NotShared> {
-        // A group replays its last pass in whatever order it comes.
-        pass.sort_by_cached_key(|row| self.store_holder(row.session));
+        // A recording serves stores no larger than its own, row by row: the
+        // largest first lets it serve the most groups, in whatever order they
+        // come.
+        pass.sort_by_cached_key(|row| self.store_order(row.session));
         let (mut sessions, selecting): (Vec<_>, Vec<_>) = (pass.into_iter())
             .map(|row| (row.session, row.selecting))
             .unzip();
@@ -227,13 +229,7 @@ impl ProductionLoadedModel {
             graph: graphs.memo.fingerprint(&graphs.graph).clone(),
             pin_set: sessions[0].plans.decode.pin_set.id(),
             adapters: sessions[0].adapters().cloned(),
-            rows: sessions
-                .iter()
-                .map(|session| {
-                    let ahead = session.committed_rows().wrapping_sub(first_rows);
-                    (self.store_holder(session), ahead)
-                })
-                .collect(),
+            session: None,
         };
         let mut events = Vec::new();
         self.runtime.phase_ledger_mut().begin_step(StepKind::Decode);
@@ -320,6 +316,23 @@ impl ProductionLoadedModel {
             }) => StoreHolder::Set(set),
             _ => StoreHolder::Request(key),
         }
+    }
+
+    /// Orders sessions by their stores, the largest first.
+    pub(super) fn store_order(
+        &self,
+        session: &FirstNativeStepSession,
+    ) -> (std::cmp::Reverse<u64>, StoreHolder) {
+        let engine = &self.execution_engine;
+        let key = E2eRuntimeModelExecutionEngine::kv_state_key(&session.request);
+        let pooled = engine.kv_pool.current(&key).map(|stores| stores.capacity);
+        let capacity = pooled.or_else(|| {
+            let states = engine.kv_states.lock().ok()?;
+            committed_store_capacity(&self.runtime, states.get(&key)?).ok()
+        });
+        // A session without stores is the pass's to refuse.
+        let capacity = std::cmp::Reverse(capacity.unwrap_or_default());
+        (capacity, self.store_holder(session))
     }
 
     /// The store each input of `graph` names: row `i`'s are those of

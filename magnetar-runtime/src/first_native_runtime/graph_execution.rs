@@ -3281,15 +3281,22 @@ pub(super) fn replay_recorded_step(
 ) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>)>, InferenceApiError> {
     let last_row = (recorded.logits.1.first()).map_or(0, |rows| rows.saturating_sub(1));
     let plans = selecting.map(|plan| (last_row, plan));
-    let replayed = replay_recorded_rows(
-        runtime,
-        recorded,
-        inputs,
+    let to = ReplayTo::Offset {
         offset,
         advance_kv_rows,
-        plans.as_slice(),
-    )?;
+    };
+    let replayed = replay_recorded_rows(runtime, recorded, inputs, to, plans.as_slice())?;
     Ok(replayed.map(|(output, mut selected)| (output, selected.pop())))
+}
+
+/// Where a replay of a recorded step reads and writes.
+pub(super) enum ReplayTo<'a> {
+    /// The captured stores, every advancing attribute increased by `offset`
+    /// and the KV rows with it, unless they ignore it (`advance_kv_rows`).
+    Offset { offset: u64, advance_kv_rows: bool },
+    /// For each captured store, the one in its place, each row at the position
+    /// its input gives (`replay-passes-over-any-stores`).
+    Stores(&'a [(TensorResourceId, TensorResourceId)]),
 }
 
 /// [`replay_recorded_step`] for a pass whose rows each have a token to select:
@@ -3300,24 +3307,29 @@ pub(super) fn replay_recorded_rows(
     runtime: &mut Runtime,
     recorded: &RecordedDecodeStep,
     inputs: Vec<HostTensor>,
-    offset: u64,
-    advance_kv_rows: bool,
+    to: ReplayTo<'_>,
     selecting: &[(u64, &DeviceSelectionPlan<'_>)],
 ) -> Result<Option<(FirstNativeGraphExecutionOutput, Vec<DeviceSelection>)>, InferenceApiError> {
     let mut layer_kv = recorded.layer_kv.clone();
-    for layer in layer_kv.values_mut().filter(|_| advance_kv_rows) {
-        let Some(rows) = layer.rows.and_then(|rows| rows.checked_add(offset)) else {
-            return Ok(None);
-        };
-        layer.rows = Some(rows);
+    if let ReplayTo::Offset {
+        offset,
+        advance_kv_rows: true,
+    } = to
+    {
+        for layer in layer_kv.values_mut() {
+            let Some(rows) = layer.rows.and_then(|rows| rows.checked_add(offset)) else {
+                return Ok(None);
+            };
+            layer.rows = Some(rows);
+        }
     }
     let executor = recorded.executor.clone();
+    let inputs = recorded.inputs.iter().cloned().zip(inputs).collect();
     let replay_clock = runtime.phase_ledger().clock();
-    let replayed = executor.replay_step(
-        &recorded.capture,
-        offset,
-        recorded.inputs.iter().cloned().zip(inputs).collect(),
-    );
+    let replayed = match to {
+        ReplayTo::Offset { offset, .. } => executor.replay_step(&recorded.capture, offset, inputs),
+        ReplayTo::Stores(stores) => executor.replay_step_on(&recorded.capture, inputs, stores),
+    };
     runtime
         .phase_ledger_mut()
         .record(replay_clock, StepPhase::StepReplay);

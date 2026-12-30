@@ -378,6 +378,17 @@ impl ProviderExecutionApi for RunsBuiltIn {
     ) -> Result<(), StepReplayError> {
         self.inner.replay_step(id, offset, inputs)
     }
+    fn replays_on_other_stores(&self) -> bool {
+        self.inner.replays_on_other_stores()
+    }
+    fn replay_step_on(
+        &self,
+        id: &StepCaptureId,
+        inputs: Vec<(TensorResourceId, HostTensor)>,
+        stores: &[(TensorResourceId, TensorResourceId)],
+    ) -> Result<(), StepReplayError> {
+        self.inner.replay_step_on(id, inputs, stores)
+    }
     fn release_step_capture(&self, id: &StepCaptureId) {
         self.inner.release_step_capture(id);
         self.launched.lock().unwrap().captures.remove(id);

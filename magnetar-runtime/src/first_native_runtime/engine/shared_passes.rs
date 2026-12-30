@@ -1,18 +1,21 @@
 //! Recorded decode passes over several rows: one of several sessions
 //! (`decode-sessions-in-one-pass`), or several tokens of one session, which
-//! verifies its drafts (`verify-speculative-and-mtp-generation`). A group of
-//! sessions runs its first pass per node, captures the second one and replays
-//! it for the next.
+//! verifies its drafts (`verify-speculative-and-mtp-generation`). A pass runs
+//! per node the first time, is captured the second and replayed for the next.
+//! The recording of a pass of several sessions serves any of them
+//! (`replay-passes-over-any-stores`).
 
 use super::*;
 use crate::AdapterSetId;
 
-/// The groups of several sessions that keep a recording, and beside them the
-/// passes of a lone one. Groups take turns when their adapters differ, or when
-/// they are more sessions than a pass takes, and a group that a session joins
-/// or leaves is another one. A lone session has a pass for each number of
-/// drafts that is recorded, which are as many.
-const HELD_GROUPS: usize = 4;
+/// The passes of several sessions that keep a recording. Each number of
+/// sessions is a pass, under each adapter set: sessions come and go one at a
+/// time, so the numbers that come back are the latest ones.
+const HELD_SHARED: usize = 8;
+
+/// The passes of a lone session that keep one, beside them: one for each
+/// number of drafts that is recorded.
+const HELD_LONE: usize = 4;
 
 /// What every resource of a recorded pass starts with.
 const NAMESPACE_PREFIX: &str = "shared-pass-";
@@ -38,9 +41,9 @@ pub(in crate::first_native_runtime) struct SharedPassKey {
     pub(in crate::first_native_runtime) pin_set: KernelPinSetId,
     /// The rows' adapters: the later requests of a store set may use others.
     pub(in crate::first_native_runtime) adapters: Option<AdapterSetId>,
-    /// Each row's stores, and how many more rows they hold than the first
-    /// row's (modulo 2^64): a replay advances every row alike.
-    pub(in crate::first_native_runtime) rows: Vec<(StoreHolder, u64)>,
+    /// The one session whose stores the recording fills. `None` for a pass of
+    /// several sessions: its replay names each row's stores and position.
+    pub(in crate::first_native_runtime) session: Option<StoreHolder>,
 }
 
 /// The resource a pass of `namespace` reads its input `edge` from.
@@ -54,61 +57,62 @@ pub(in crate::first_native_runtime) fn shared_pass_input(
 impl SharedPassKey {
     /// The namespace of the pass's inputs, intermediates and logits. A
     /// recording no longer replays once their storage is replaced, so no two
-    /// groups share one.
+    /// passes share one.
     pub(in crate::first_native_runtime) fn namespace(&self) -> String {
-        let group = stable_digest(&format!("{self:?}"));
-        format!("{NAMESPACE_PREFIX}{group:016x}")
-    }
-
-    fn fills(&self, holder: &StoreHolder) -> bool {
-        self.rows.iter().any(|(row, _)| row == holder)
+        let pass = stable_digest(&format!("{self:?}"));
+        format!("{NAMESPACE_PREFIX}{pass:016x}")
     }
 }
 
-enum GroupStage {
-    /// Its last pass ran per node in its namespace: the next one captures.
+enum PassStage {
+    /// It last ran per node in its namespace: the next time captures.
     Warmed,
     Recorded {
         step: Box<RecordedDecodeStep>,
         /// Whether the Provider replayed it at least once.
         replayed: bool,
     },
-    /// Its capture failed, or the Provider never replayed it: its passes run
-    /// per node, in no namespace.
+    /// Its capture failed, or the Provider never replayed it: it runs per
+    /// node, in no namespace.
     Declined,
 }
 
-/// The latest groups, the oldest first.
+/// The latest passes, the one that last changed or was replayed at the back.
 #[derive(Default)]
-pub(in crate::first_native_runtime) struct SharedPasses(VecDeque<(SharedPassKey, GroupStage)>);
+pub(in crate::first_native_runtime) struct SharedPasses(VecDeque<(SharedPassKey, PassStage)>);
 
 impl SharedPasses {
     pub(super) fn stage(&self, key: &SharedPassKey) -> RecordingStage {
         match self.0.iter().find(|(held, _)| held == key) {
             None => RecordingStage::Warm,
-            Some((_, GroupStage::Warmed)) => RecordingStage::Capture,
-            Some((_, GroupStage::Declined)) => RecordingStage::Declined,
-            Some((_, GroupStage::Recorded { step, .. })) => {
+            Some((_, PassStage::Warmed)) => RecordingStage::Capture,
+            Some((_, PassStage::Declined)) => RecordingStage::Declined,
+            Some((_, PassStage::Recorded { step, .. })) => {
                 RecordingStage::Replay(Box::new(RecordedDecodeStepHandle((**step).clone())))
             }
         }
     }
 
-    fn put(&mut self, key: SharedPassKey, stage: GroupStage) {
-        let of_a_kind = |held: &SharedPassKey| (held.rows.len() == 1) == (key.rows.len() == 1);
+    fn put(&mut self, key: SharedPassKey, stage: PassStage) {
+        let of_a_kind = |held: &SharedPassKey| held.session.is_none() == key.session.is_none();
+        let held_of_a_kind = if key.session.is_none() {
+            HELD_SHARED
+        } else {
+            HELD_LONE
+        };
         let oldest = (self.0.iter().map(|(held, _)| held))
             .filter(|held| **held != key && of_a_kind(held))
-            .nth_back(HELD_GROUPS - 1)
+            .nth_back(held_of_a_kind - 1)
             .cloned();
         self.forget(|held| *held == key || Some(held) == oldest.as_ref());
         self.0.push_back((key, stage));
     }
 
-    /// Forgets the groups that `ended` names, and releases their captures.
+    /// Forgets the passes that `ended` names, and releases their captures.
     pub(super) fn forget(&mut self, ended: impl Fn(&SharedPassKey) -> bool) {
         self.0.retain(|(key, stage)| {
             let keep = !ended(key);
-            if !keep && let GroupStage::Recorded { step, .. } = stage {
+            if !keep && let PassStage::Recorded { step, .. } = stage {
                 step.executor.release_step_capture(&step.capture);
             }
             keep
@@ -125,7 +129,7 @@ impl StepReplay {
             .unwrap_or_default()
     }
 
-    /// Where the group of `key` is in its sequence.
+    /// Where the pass of `key` is in its sequence.
     pub(in crate::first_native_runtime) fn shared_pass_stage(
         &self,
         key: &SharedPassKey,
@@ -137,7 +141,7 @@ impl StepReplay {
     }
 
     pub(in crate::first_native_runtime) fn shared_pass_warmed(&self, key: SharedPassKey) {
-        self.with_shared_passes(|passes| passes.put(key, GroupStage::Warmed));
+        self.with_shared_passes(|passes| passes.put(key, PassStage::Warmed));
     }
 
     pub(in crate::first_native_runtime) fn record_shared_pass(
@@ -145,7 +149,7 @@ impl StepReplay {
         key: SharedPassKey,
         step: RecordedDecodeStep,
     ) {
-        let recorded = GroupStage::Recorded {
+        let recorded = PassStage::Recorded {
             step: Box::new(step),
             replayed: false,
         };
@@ -155,12 +159,16 @@ impl StepReplay {
     /// The Provider replayed the recording of `key`.
     pub(in crate::first_native_runtime) fn shared_pass_replayed(&self, key: &SharedPassKey) {
         self.with_shared_passes(|passes| {
-            for (held, stage) in &mut passes.0 {
-                if held == key
-                    && let GroupStage::Recorded { replayed, .. } = stage
-                {
-                    *replayed = true;
-                }
+            let Some(at) = passes.0.iter().position(|(held, _)| held == key) else {
+                return;
+            };
+            if let PassStage::Recorded { replayed, .. } = &mut passes.0[at].1 {
+                *replayed = true;
+            }
+            if at + 1 < passes.0.len()
+                && let Some(latest) = passes.0.remove(at)
+            {
+                passes.0.push_back(latest);
             }
         });
     }
@@ -173,7 +181,7 @@ impl StepReplay {
     ) -> bool {
         self.with_shared_passes(|passes| {
             (passes.0.iter()).any(|(held, stage)| {
-                held == key && matches!(stage, GroupStage::Recorded { replayed: true, .. })
+                held == key && matches!(stage, PassStage::Recorded { replayed: true, .. })
             })
         })
     }
@@ -184,13 +192,29 @@ impl StepReplay {
     }
 
     pub(in crate::first_native_runtime) fn decline_shared_pass(&self, key: SharedPassKey) {
-        self.with_shared_passes(|passes| passes.put(key, GroupStage::Declined));
+        self.with_shared_passes(|passes| passes.put(key, PassStage::Declined));
     }
 
-    /// Forgets the groups with a row in the stores of `holder`, which are
-    /// about to be released.
+    /// Forgets the passes over the stores of `holder` alone, which are about
+    /// to be released. A pass of several sessions whose capture failed is
+    /// tried again by the ones left: what it lacked may be there now.
     pub(in crate::first_native_runtime) fn release_shared_passes_of(&self, holder: &StoreHolder) {
-        self.with_shared_passes(|passes| passes.forget(|key| key.fills(holder)));
+        self.with_shared_passes(|passes| {
+            let declined: Vec<SharedPassKey> = (passes.0.iter())
+                .filter(|(_, stage)| matches!(stage, PassStage::Declined))
+                .map(|(key, _)| key.clone())
+                .collect();
+            passes.forget(|key| match &key.session {
+                Some(session) => session == holder,
+                None => declined.contains(key),
+            });
+        });
+    }
+
+    /// Forgets the passes of several sessions: the memory they hold is needed
+    /// for something else.
+    pub(in crate::first_native_runtime) fn release_passes_of_several_sessions(&self) {
+        self.with_shared_passes(|passes| passes.forget(|key| key.session.is_none()));
     }
 
     /// How many passes are recorded (tests).
@@ -198,15 +222,15 @@ impl StepReplay {
     pub(in crate::first_native_runtime) fn shared_pass_recordings(&self) -> usize {
         self.with_shared_passes(|passes| {
             let recorded =
-                |(_, stage): &&(_, GroupStage)| matches!(stage, GroupStage::Recorded { .. });
+                |(_, stage): &&(_, PassStage)| matches!(stage, PassStage::Recorded { .. });
             passes.0.iter().filter(recorded).count()
         })
     }
 }
 
 impl E2eRuntimeModelExecutionEngine {
-    /// Releases what the passes of groups that ended left in their namespaces.
-    /// Says whether there was anything.
+    /// Releases what the passes that are no longer held left in their
+    /// namespaces. Says whether there was anything.
     pub(in crate::first_native_runtime) fn release_ended_shared_passes(
         &self,
         runtime: &mut Runtime,
@@ -214,7 +238,7 @@ impl E2eRuntimeModelExecutionEngine {
     ) -> bool {
         let held: BTreeSet<String> = self.step_replay.with_shared_passes(|passes| {
             (passes.0.iter())
-                .filter(|(_, stage)| !matches!(stage, GroupStage::Declined))
+                .filter(|(_, stage)| !matches!(stage, PassStage::Declined))
                 .map(|(key, _)| key.namespace())
                 .collect()
         });

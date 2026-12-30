@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::first_native_runtime::engine::{
-    RecordingStage, STEP_ADVANCING_ATTRIBUTES, SharedPassKey, shared_pass_input,
+    RecordedDecodeStep, RecordingStage, STEP_ADVANCING_ATTRIBUTES, SharedPassKey, shared_pass_input,
 };
+use crate::first_native_runtime::graph_execution::ReplayTo;
 
 /// The stores a pass reads its history from and fills.
 pub(super) enum PassStores<'a> {
@@ -33,9 +34,39 @@ pub(super) struct RecordedPass<'a> {
     pub(super) selecting: Vec<DeviceSelectionPlan<'a>>,
 }
 
+/// How a recording serves this pass.
+enum Serves {
+    Offset(u64),
+    /// For each captured store, the one in its place.
+    Stores(Vec<(TensorResourceId, TensorResourceId)>),
+}
+
+impl RecordedPass<'_> {
+    /// How `recorded` serves this pass, if it does: over the same stores, from
+    /// its position on; over the stores of other rows, when none is larger
+    /// than the one it was captured with.
+    fn served_by(&self, recorded: &RecordedDecodeStep) -> Option<Serves> {
+        let PassStores::Rows(stores) = &self.stores else {
+            return (self.position.checked_sub(recorded.position)).map(Serves::Offset);
+        };
+        (recorded.resident.iter())
+            .map(|(edge, (captured, room))| {
+                let (store, shape) = stores.get(edge)?;
+                let fits = shape.len() == room.len()
+                    && shape.first() <= room.first()
+                    && shape.get(1..) == room.get(1..);
+                fits.then(|| (captured.clone(), store.clone()))
+            })
+            .collect::<Option<_>>()
+            .map(Serves::Stores)
+    }
+}
+
 impl ProductionLoadedModel {
     /// Where the pass of `key` is in its sequence. A model that does not
     /// replay, or whose Provider captures nothing, runs every pass per node.
+    /// So does a pass of several sessions, which come and go, on a Provider
+    /// that replays over the captured stores only.
     pub(super) fn recorded_pass_stage(
         &self,
         key: &SharedPassKey,
@@ -43,7 +74,9 @@ impl ProductionLoadedModel {
         let replay = &self.step_replay;
         replay.drop_on_revocation(self.runtime.kernel_registry().revocation_epoch());
         let executor = resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)?;
-        Ok(if replay.is_enabled() && executor.supports_step_capture() {
+        let captures = executor.supports_step_capture()
+            && (key.session.is_some() || executor.replays_on_other_stores());
+        Ok(if replay.is_enabled() && captures {
             replay.shared_pass_stage(key)
         } else {
             RecordingStage::Declined
@@ -59,6 +92,16 @@ impl ProductionLoadedModel {
         pass: RecordedPass<'_>,
         events: &mut Vec<PerNodeCausalEvent>,
     ) -> Result<(FirstNativeGraphExecutionOutput, Vec<DeviceSelection>), InferenceApiError> {
+        // A replay reads nothing that would tell: it is asked at every step.
+        require_ready_first_native_instance(&self.runtime, &self.instance)?;
+        let stage = match &pass.key {
+            Some(key) => self.recorded_pass_stage(key)?,
+            None => RecordingStage::Declined,
+        };
+        let serves = match &stage {
+            RecordingStage::Replay(recorded) => pass.served_by(&recorded.0),
+            _ => None,
+        };
         let RecordedPass {
             key,
             graphs,
@@ -69,33 +112,31 @@ impl ProductionLoadedModel {
             position,
             selecting,
         } = pass;
-        // A replay reads nothing that would tell: it is asked at every step.
-        require_ready_first_native_instance(&self.runtime, &self.instance)?;
         let (resident, kv_history, kv_stores) = match stores {
             PassStores::Rows(resident) => (resident, None, None),
             PassStores::Session(history, stores) => (BTreeMap::new(), Some(history), Some(stores)),
-        };
-        let stage = match &key {
-            Some(key) => self.recorded_pass_stage(key)?,
-            None => RecordingStage::Declined,
         };
         let replay = self.step_replay.clone();
         let recording = key
             .filter(|_| stage != RecordingStage::Declined)
             .map(|key| (key.namespace(), key));
         let mut warms = recording.is_some();
-        let captures = match stage {
-            RecordingStage::Replay(recorded) if position >= recorded.0.position => {
+        // A recording that does not serve this pass is replaced by one that
+        // does: the intermediates are in place.
+        let replaces = matches!(stage, RecordingStage::Replay(_)) && serves.is_none();
+        let captures = match (stage, serves) {
+            (RecordingStage::Replay(recorded), Some(serves)) => {
                 let values = inputs.iter().map(|(_, tensor)| tensor.clone()).collect();
                 let selecting: Vec<_> = (0..).zip(&selecting).collect();
-                let replayed = replay_recorded_rows(
-                    &mut self.runtime,
-                    &recorded.0,
-                    values,
-                    position - recorded.0.position,
-                    true,
-                    &selecting,
-                )?;
+                let to = match &serves {
+                    Serves::Offset(offset) => ReplayTo::Offset {
+                        offset: *offset,
+                        advance_kv_rows: true,
+                    },
+                    Serves::Stores(stores) => ReplayTo::Stores(stores),
+                };
+                let replayed =
+                    replay_recorded_rows(&mut self.runtime, &recorded.0, values, to, &selecting)?;
                 if let Some((_, key)) = &recording {
                     if let Some(replayed) = replayed {
                         replay.shared_pass_replayed(key);
@@ -108,9 +149,8 @@ impl ProductionLoadedModel {
                 }
                 false
             }
-            // The same stores, from an earlier position.
-            RecordingStage::Replay(_) | RecordingStage::Capture => true,
-            RecordingStage::Warm | RecordingStage::Declined => false,
+            (RecordingStage::Replay(_) | RecordingStage::Capture, _) => true,
+            (RecordingStage::Warm | RecordingStage::Declined, _) => false,
         };
         // Only a replay runs without a plan.
         let rows = inputs[0].1.data.len() as u64;
@@ -161,12 +201,17 @@ impl ProductionLoadedModel {
                 }
             };
             if let Some((recorded, output)) = captured {
-                trace_step_capture("captured", format!("pass of group {namespace}"));
+                trace_step_capture("captured", format!("pass {namespace}"));
                 replay.record_shared_pass(key.clone(), recorded);
                 return Ok((output, Vec::new()));
             }
-            replay.decline_shared_pass(key.clone());
-            warms = false;
+            // Larger stores than the ones it recorded may need more of the
+            // Device than a capture can take: run per node, this pass takes
+            // it, and the next one captures.
+            if !replaces {
+                replay.decline_shared_pass(key.clone());
+                warms = false;
+            }
         }
         // Outside a namespace, the pass's own resources belong to the first
         // session's cache, and go with it.
