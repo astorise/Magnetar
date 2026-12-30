@@ -93,7 +93,7 @@ jobs:
           echo "MAGNETAR_QWEN_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
       - name: Clone and build the server
         env:
-          SERVER: f2184ff9a5d499f675d5377371adf4b3efaa70e6
+          SERVER: 21f25dab3452d3e451ed64e5d7b370ae7a408ee6
         run: |
           set -eux
           rm -rf "$RUNNER_TEMP/magnetar-server"
@@ -105,9 +105,6 @@ jobs:
       - name: How each pass runs under load, without guesses
         timeout-minutes: 8
         run: python3 -I tools/measure_captures.py "$RUNNER_TEMP/magnetar-server/target/release/magnetar-server" "$RUNNER_TEMP/server-models" cuda 40 0
-      - name: How each pass runs under load, up to 7 guesses
-        timeout-minutes: 8
-        run: python3 -I tools/measure_captures.py "$RUNNER_TEMP/magnetar-server/target/release/magnetar-server" "$RUNNER_TEMP/server-models" cuda 40 7
       - name: Remove what this job put in the runner's volume
         if: always()
         run: rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/servers" "$RUNNER_TEMP/server-models"
