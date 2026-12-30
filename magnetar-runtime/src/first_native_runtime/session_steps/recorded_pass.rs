@@ -115,6 +115,7 @@ impl ProductionLoadedModel {
                 kv_stores,
             )?;
             if let Some((recorded, output)) = captured {
+                trace_step_capture("captured", format!("pass of group {namespace}"));
                 replay.record_shared_pass(key.clone(), recorded);
                 return Ok(output);
             }

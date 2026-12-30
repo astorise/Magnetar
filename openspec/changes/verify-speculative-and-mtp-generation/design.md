@@ -65,6 +65,8 @@ A verification pass writes the K/V rows of all its `length` rows in place, but c
 
 A verify step with a fixed `k` has fixed shapes, so it is captured and replayed like a decode step (position and key count advancing). The draft length is adapted only among a few captured lengths (for example 1, 2, 4), each captured once. If acceptance makes speculation slower than target-only decode (measured per request over a window), the request falls back to target-only steps.
 
+The recorded passes are those that several sessions share (`decode-sessions-in-one-pass`), here with the rows of one session: the first pass of a length runs per node, the second is captured and the next ones are replayed. The lengths are 1, 2, 4 and 7 drafts (the hard cap). A pass with another number of drafts runs as the next length up: it repeats its last token in the rows it has no draft for, their logits are dropped, and the rows they write are past the committed ones, where the next step writes. When the stores have no room for these rows, the pass runs its own rows and is not recorded. A graph with recurrent state is never recorded, since its state is another tensor after each step. A recording is over one store set and goes with it, or with the request when the stores are its own.
+
 A step that has no draft is the request's ordinary decode step, with its recording or its program, and not a verification pass of one row. A request whose text repeats nothing then costs what it costs without speculation. Such a step can follow a verification pass, so a request's step is captured once one ran per node, and no longer from its second token on.
 
 ### 5. Controls and reporting

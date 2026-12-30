@@ -35,10 +35,11 @@ on:
       suite:
         description: >-
           Comma-separated groups to run: dense, long-context, gguf,
-          multi-gpu, moe, gemma, kv, hybrid, qwen4exp, external-kernel, sampling; or "standard" (all but
+          multi-gpu, moe, gemma, kv, hybrid, qwen4exp, external-kernel, sampling, speculation; or "standard" (all but
           long-context and kv) or "all".
-          "latent" (the f32 latent history's context ceiling, 16.7 GB to download) and "sampling"
-          (the keep-sampling-on-device read-back evidence) are never part of
+          "latent" (the f32 latent history's context ceiling, 16.7 GB to download) "sampling"
+          (the keep-sampling-on-device read-back evidence) and "speculation" (the same tokens with
+          and without speculation, and its gain) are never part of
           "standard" or "all". The daily schedule always runs "all".
         required: false
         default: standard
@@ -75,7 +76,7 @@ jobs:
             *,all,*) suite="dense,long-context,gguf,multi-gpu,moe,gemma,kv,hybrid,qwen4exp,external-kernel" ;;
             *,standard,*) suite="$suite,dense,gguf,multi-gpu,moe,gemma,hybrid,qwen4exp,external-kernel" ;;
           esac
-          for group in dense long-context gguf multi-gpu moe gemma kv hybrid qwen4exp external-kernel latent sampling; do
+          for group in dense long-context gguf multi-gpu moe gemma kv hybrid qwen4exp external-kernel latent sampling speculation; do
             var="SUITE_$(echo "$group" | tr 'a-z-' 'A-Z_')"
             case ",$suite," in
               *",$group,"*) echo "$var=true" >> "$GITHUB_ENV"; echo "$group: on" ;;
@@ -84,7 +85,7 @@ jobs:
           done
           for group in $(echo "$suite" | tr ',' ' '); do
             case "$group" in
-              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|qwen4exp|external-kernel|latent|sampling) ;;
+              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|qwen4exp|external-kernel|latent|sampling|speculation) ;;
               *) echo "::error::unknown suite group: $group"; exit 1 ;;
             esac
           done
@@ -2334,6 +2335,30 @@ jobs:
           export MAGNETAR_QUALIFICATION_REPORT_DIR="$dir"
           export MAGNETAR_QUALIFICATION_SUMMARY_PATH="$GITHUB_STEP_SUMMARY"
           cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_checkpoint_device_sampling_comparison -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
+      - name: Speculation on the real checkpoint (tokens and gain)
+        # verify-speculative-and-mtp-generation: three requests, greedy and
+        # sampled, without guesses and with up to 2, 4 and 7, on one loaded
+        # instance, alternating. The tokens must be the same; the table of
+        # tokens per second is appended to the step summary. The suite was
+        # requested, so an empty checkpoint directory fails the step instead
+        # of skipping.
+        if: ${{ !cancelled() && env.SUITE_SPECULATION == 'true' }}
+        timeout-minutes: 60
+        env:
+          MAGNETAR_QUALIFICATION_PROVIDERS: cuda
+          MAGNETAR_QUALIFICATION_REQUIRE_CUDA: "1"
+          MAGNETAR_QUALIFICATION_MEASURED_RUNS: "5"
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ -z "${MAGNETAR_QWEN_REAL_CHECKPOINT_DIR:-}" ]; then
+            echo "::warning::MAGNETAR_QWEN_REAL_CHECKPOINT_DIR is empty: the speculation suite was requested, but the real checkpoint was not downloaded"
+            exit 1
+          fi
+          dir="$RUNNER_TEMP/qualification-reports/speculation"
+          mkdir -p "$dir"
+          export MAGNETAR_QUALIFICATION_SUMMARY_PATH="$GITHUB_STEP_SUMMARY"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_checkpoint_speculation_changes_no_token -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
       - name: GPU peer-to-peer readiness, again (diagnostic)
         # The readiness printed at the start, repeated where the job's log
         # tail keeps it.
