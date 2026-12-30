@@ -248,6 +248,9 @@ impl ProductionServing<'_> {
 
 impl Drop for ProductionServing<'_> {
     fn drop(&mut self) {
-        self.executor.close();
+        // A second panic would end the whole process.
+        if !std::thread::panicking() {
+            self.executor.close();
+        }
     }
 }
