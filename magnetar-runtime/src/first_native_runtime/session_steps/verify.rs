@@ -303,7 +303,7 @@ impl ProductionLoadedModel {
             precisions: KvPrecisions::default(),
         };
         let mut events = Vec::new();
-        let (_dispatch, mut bindings, mut layer_kv, provider) = self.run_recorded_pass(
+        let (_dispatch, mut bindings, layer_kv, provider) = self.run_recorded_pass(
             RecordedPass {
                 key,
                 graphs: &graphs,
@@ -317,10 +317,6 @@ impl ProductionLoadedModel {
         )?;
         count_pinned_dispatches(session, &events);
         validate_extended_kv_rows(&committed.layer_kv, &layer_kv, start, rows)?;
-        // The padding rows are nobody's.
-        for layer in layer_kv.values_mut() {
-            layer.rows = Some(start + length);
-        }
         let vocab = self.fixture.config.architecture.vocabulary_size as usize;
         let logits_tensor = bindings
             .remove(&TensorEdgeId::new("logits"))
