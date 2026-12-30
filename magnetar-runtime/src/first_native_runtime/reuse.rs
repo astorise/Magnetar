@@ -267,7 +267,8 @@ impl ProductionLoadedModel {
             }
         };
         // Prefilled and its first token committed: the shape a prefix must
-        // have to serve a boundary (`prefix_miss_reason`).
+        // have to serve a boundary (`prefix_miss_reason`). No request reads
+        // that token: it comes after the prefix's rows.
         let prefilled = self.step_prefill(&mut session).and_then(|logits| {
             let token = session.select_token(logits)?;
             self.step_commit(&mut session, token)
