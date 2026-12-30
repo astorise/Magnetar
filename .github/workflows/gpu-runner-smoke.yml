@@ -37,7 +37,7 @@ on:
           Comma-separated groups to run: dense, long-context, gguf,
           multi-gpu, moe, gemma, kv, hybrid, qwen4exp, external-kernel, sampling, speculation; or "standard" (all but
           long-context and kv) or "all".
-          "latent" (the f32 latent history's context ceiling, 16.7 GB to download) "sampling"
+          "latent" (the f32 latent history's context ceiling, 16.7 GB to download), "sampling"
           (the keep-sampling-on-device read-back evidence) and "speculation" (the same tokens with
           and without speculation, and its gain) are never part of
           "standard" or "all". The daily schedule always runs "all".
@@ -202,7 +202,7 @@ jobs:
         # step) and would otherwise panic here for a missing env var.
         run: cargo test --locked --manifest-path integration-tests/production-loading/Cargo.toml tests_production_loading -- --include-ignored
       - name: Download the pinned real Qwen2.5-0.5B-Instruct checkpoint
-        if: ${{ (env.SUITE_DENSE == 'true' || env.SUITE_LONG_CONTEXT == 'true' || env.SUITE_EXTERNAL_KERNEL == 'true' || env.SUITE_SAMPLING == 'true') }}
+        if: ${{ (env.SUITE_DENSE == 'true' || env.SUITE_LONG_CONTEXT == 'true' || env.SUITE_EXTERNAL_KERNEL == 'true' || env.SUITE_SAMPLING == 'true' || env.SUITE_SPECULATION == 'true') }}
         # implement-production-qwen-model-loading task 12.4/12.5: pinned by
         # exact revision; `tests_real_checkpoint_smoke.rs` independently
         # verifies model.safetensors' real sha256 against the digest that
