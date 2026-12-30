@@ -144,10 +144,18 @@ impl ProductionLoadedModel {
         let resident_bindings = self.row_stores(&graphs.graph, &states)?;
         require_ready_first_native_instance(&self.runtime, &self.instance)?;
 
+        // A row without its token would be padded with another session's, so
+        // a session of the pass without one refuses the pass.
         let pending_tokens: Vec<TokenId> = sessions
             .iter()
-            .filter_map(|session| session.committed.last().copied())
-            .collect();
+            .map(|session| {
+                session.committed.last().copied().ok_or_else(|| {
+                    InferenceApiError::GenerationFailed {
+                        reason: "a session of the pass has no committed token to decode".into(),
+                    }
+                })
+            })
+            .collect::<Result<_, _>>()?;
         let positions: Vec<f32> = sessions
             .iter()
             .map(|session| session.committed_rows() as f32)
