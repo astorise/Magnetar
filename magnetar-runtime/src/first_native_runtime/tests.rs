@@ -6933,6 +6933,8 @@ pub(super) struct ReplayingExecutor {
     pub(super) capture_attempts: AtomicU64,
     /// Selects greedy tokens "on the Device" (`select_greedy_column`).
     pub(super) select_greedy: AtomicBool,
+    /// Selects over the rows before this one only.
+    pub(super) selects_below_row: AtomicU64,
     pub(super) greedy_selections: AtomicU64,
     /// Selects sampling candidates too (`select_sampling_candidates`).
     pub(super) candidate_selections: AtomicU64,
@@ -7012,6 +7014,12 @@ pub(super) struct RecordingCapture {
 }
 
 impl ReplayingExecutor {
+    /// Whether it selects a token over the logits row `row`.
+    fn selects_row(&self, row: u64) -> bool {
+        self.select_greedy.load(Ordering::SeqCst)
+            && row < self.selects_below_row.load(Ordering::SeqCst)
+    }
+
     pub(super) fn new() -> Self {
         Self {
             inner: ReferenceCpuExecutor::new(),
@@ -7024,6 +7032,7 @@ impl ReplayingExecutor {
             refuse_capture_memory: AtomicBool::new(false),
             capture_attempts: AtomicU64::new(0),
             select_greedy: AtomicBool::new(false),
+            selects_below_row: AtomicU64::new(u64::MAX),
             greedy_selections: AtomicU64::new(0),
             candidate_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
@@ -7532,7 +7541,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         excluded: &[std::ops::Range<u64>],
         temperature: f32,
     ) -> Option<u64> {
-        if !self.select_greedy.load(Ordering::SeqCst) {
+        if !self.selects_row(row) {
             return None;
         }
         let tensor = self.inner.read_tensor(logits)?;
@@ -7564,7 +7573,7 @@ impl ProviderExecutionApi for ReplayingExecutor {
         row: u64,
         request: &SamplingCandidateRequest,
     ) -> Option<SamplingCandidates> {
-        if !self.select_greedy.load(Ordering::SeqCst) {
+        if !self.selects_row(row) {
             return None;
         }
         let tensor = self.inner.read_tensor(logits)?;

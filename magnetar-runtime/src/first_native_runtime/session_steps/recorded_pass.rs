@@ -26,6 +26,9 @@ pub(super) struct RecordedPass<'a> {
     pub(super) stores: PassStores<'a>,
     /// How many rows the first session's stores hold.
     pub(super) position: u64,
+    /// How to select the token of each row where the logits are, when the pass
+    /// is replayed. Empty when a row's token needs its logits.
+    pub(super) selecting: Vec<DeviceSelectionPlan<'a>>,
 }
 
 impl ProductionLoadedModel {
@@ -46,13 +49,15 @@ impl ProductionLoadedModel {
     }
 
     /// Runs a pass: per node the first time its key comes, then captured, then
-    /// replayed.
+    /// replayed. Gives the selections that the Provider settled, for the first
+    /// rows, with the pass's output: it holds the logits of all rows unless
+    /// each of them is settled.
     pub(super) fn run_recorded_pass(
         &mut self,
         pass: RecordedPass<'_>,
         plan: &mut PreparedExecutionPlan,
         events: &mut Vec<PerNodeCausalEvent>,
-    ) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError> {
+    ) -> Result<(FirstNativeGraphExecutionOutput, Vec<DeviceSelection>), InferenceApiError> {
         let kind = match &pass.stores {
             PassStores::Rows(_) => "shared",
             PassStores::Session(..) => "guesses",
@@ -68,7 +73,7 @@ impl ProductionLoadedModel {
         pass: RecordedPass<'_>,
         plan: &mut PreparedExecutionPlan,
         events: &mut Vec<PerNodeCausalEvent>,
-    ) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError> {
+    ) -> Result<(FirstNativeGraphExecutionOutput, Vec<DeviceSelection>), InferenceApiError> {
         let RecordedPass {
             key,
             graphs,
@@ -76,6 +81,7 @@ impl ProductionLoadedModel {
             inputs,
             stores,
             position,
+            selecting,
         } = pass;
         let (resident, kv_history, kv_stores) = match stores {
             PassStores::Rows(resident) => (resident, None, None),
@@ -93,12 +99,19 @@ impl ProductionLoadedModel {
         let captures = match stage {
             RecordingStage::Replay(recorded) if position >= recorded.0.position => {
                 let values = inputs.iter().map(|(_, tensor)| tensor.clone()).collect();
-                let replayed =
-                    replay_decode_step(&mut self.runtime, &recorded.0, values, position, None)?;
+                let selecting: Vec<_> = (0..).zip(&selecting).collect();
+                let replayed = replay_recorded_rows(
+                    &mut self.runtime,
+                    &recorded.0,
+                    values,
+                    position - recorded.0.position,
+                    true,
+                    &selecting,
+                )?;
                 if let Some((_, key)) = &recording {
-                    if let Some((output, _)) = replayed {
+                    if let Some(replayed) = replayed {
                         replay.shared_pass_replayed(key);
-                        return Ok(output);
+                        return Ok(replayed);
                     }
                     if !replay.shared_pass_was_replayed(key) {
                         replay.decline_shared_pass(key.clone());
@@ -140,7 +153,7 @@ impl ProductionLoadedModel {
             if let Some((recorded, output)) = captured {
                 trace_step_capture("captured", format!("pass of group {namespace}"));
                 replay.record_shared_pass(key.clone(), recorded);
-                return Ok(output);
+                return Ok((output, Vec::new()));
             }
             replay.decline_shared_pass(key.clone());
             warms = false;
@@ -182,6 +195,6 @@ impl ProductionLoadedModel {
             self.execution_engine
                 .release_ended_shared_passes(&mut self.runtime, &executor);
         }
-        output
+        output.map(|output| (output, Vec::new()))
     }
 }

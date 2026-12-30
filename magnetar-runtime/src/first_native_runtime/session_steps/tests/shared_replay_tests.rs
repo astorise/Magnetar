@@ -1,7 +1,7 @@
 //! Unit tests: the passes of a group of sessions, recorded and replayed.
 
 use super::arrivals_tests::model_on_a_device;
-use super::together_tests::{PROMPTS, bits, prefilled};
+use super::together_tests::{PROMPTS, bits, prefilled, rows};
 use super::*;
 
 /// What a pass did: ran per node, was captured, or was replayed.
@@ -52,7 +52,10 @@ impl Groups {
         let mut steps: Vec<_> = held.into_iter().map(|(_, session)| session).collect();
         match &mut steps[..] {
             [session] => drop(self.model.step_decode(session).expect("a lone step")),
-            steps => self.model.step_decode_together(steps).expect("a pass"),
+            _ => self
+                .model
+                .step_decode_together(rows(steps))
+                .expect("a pass"),
         }
         let after = counts(&self.executor);
         for &member in members {

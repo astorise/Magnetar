@@ -1,7 +1,7 @@
 //! Serving over step sessions: a batch of served sessions on one production model.
 
 use super::served_drafts::ServedDrafts;
-use super::together::NotShared;
+use super::together::{NotShared, PassRow};
 use super::*;
 
 /// One session served on a production model: its loop request, its prompt, and
@@ -120,6 +120,15 @@ pub(super) struct WaitingSession {
 /// A session that ended: what the generation loop returns for its request.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) type EndedSession = Result<GenerationResult, InferenceApiError>;
+
+/// A decode step that ran with those of other sessions.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) struct SharedStep {
+    /// How long their pass took.
+    millis: u64,
+    /// What the session's token was to be selected with on the Device.
+    selecting: Option<SamplingRequest>,
+}
 
 /// Runs the continuous serving loop's steps on a production model through the
 /// step API: the loop plans each step (chunked prefill budgets, admission,
@@ -457,11 +466,11 @@ impl<'a> StepServingExecutor<'a> {
 
     /// Runs the decode step of the sessions of `ids` that can share a pass,
     /// as many at a time as the model takes. Returns those whose step ran and
-    /// now awaits its token, with the time of their pass. The others run alone.
+    /// now awaits its token, with their pass. The others run alone.
     pub(super) fn decode_together(
         &mut self,
         ids: &[ServingSessionId],
-    ) -> BTreeMap<ServingSessionId, u64> {
+    ) -> BTreeMap<ServingSessionId, SharedStep> {
         let mut ran = BTreeMap::new();
         if self.lone_steps > 0 {
             self.lone_steps -= 1;
@@ -485,23 +494,36 @@ impl<'a> StepServingExecutor<'a> {
                 .partition(|id| first.decodes_beside(&self.active[id].step));
             let group: BTreeSet<ServingSessionId> = group.into_iter().chain([left[0]]).collect();
             left = others;
-            let mut sessions: Vec<(ServingSessionId, &mut FirstNativeStepSession)> = self
+            let mut sessions: Vec<_> = self
                 .active
                 .iter_mut()
                 .filter(|(id, _)| group.contains(id))
-                .map(|(id, session)| (*id, &mut session.step))
                 .collect();
             for pass in sessions.chunks_mut(most).filter(|pass| pass.len() > 1) {
                 let started_at = std::time::Instant::now();
-                let mut steps: Vec<&mut FirstNativeStepSession> =
-                    pass.iter_mut().map(|(_, step)| &mut **step).collect();
+                let selecting: Vec<Option<SamplingRequest>> = crate::first_native_runtime::graph_execution::span("requests", || (pass.iter())
+                    .map(|(_, session)| {
+                        let step = &session.step;
+                        session.selector.for_device(&step.request, &step.committed)
+                    })
+                    .collect());
+                let rows = (pass.iter_mut().zip(&selecting))
+                    .map(|((_, session), selecting)| PassRow {
+                        session: &mut session.step,
+                        selecting: selecting.as_ref(),
+                    })
+                    .collect();
                 match crate::first_native_runtime::graph_execution::span("together", || {
-                    self.model.step_decode_together(&mut steps)
+                    self.model.step_decode_together(rows)
                 }) {
                     Ok(()) => {
                         let millis = started_at.elapsed().as_millis() as u64;
                         self.shared_passes += 1;
-                        ran.extend(pass.iter().map(|(id, _)| (*id, millis)));
+                        ran.extend(
+                            (pass.iter().zip(selecting)).map(|((id, _), selecting)| {
+                                (**id, SharedStep { millis, selecting })
+                            }),
+                        );
                     }
                     Err(NotShared::Unsupported(_)) => {}
                     // Each session runs its step alone, now and for a while:
@@ -516,17 +538,16 @@ impl<'a> StepServingExecutor<'a> {
         ran
     }
 
-    /// Selects and delivers the token of a step that ran with others, in
-    /// `millis`.
-    pub(super) fn select_decoded(&mut self, id: ServingSessionId, millis: u64) -> StepOutcome {
+    /// Selects and delivers the token of a step that ran with others.
+    pub(super) fn select_decoded(&mut self, id: ServingSessionId, ran: SharedStep) -> StepOutcome {
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} has no open step session"));
         };
         let started_at = std::time::Instant::now();
         let selected = crate::first_native_runtime::graph_execution::span("select", || {
-            session.step.select_pending(&mut session.selector, None)
+            (session.step).select_pending(&mut session.selector, ran.selecting)
         });
-        let millis = millis + started_at.elapsed().as_millis() as u64;
+        let millis = ran.millis + started_at.elapsed().as_millis() as u64;
         session.decode_millis = Some(session.decode_millis.unwrap_or(0) + millis);
         if let Some(drafts) = &mut session.drafts {
             drafts.count_plain_step();
@@ -727,11 +748,11 @@ impl ServingStepExecutor for StepServingExecutor<'_> {
                 outcomes.insert(chunk.session, outcome);
             }
         }
-        let ran = self.decode_together(&step.decode);
+        let mut ran = self.decode_together(&step.decode);
         let may_draft = step.decode.len() == 1 || self.model.sessions_per_pass().is_err();
         for id in &step.decode {
-            let outcome = match ran.get(id) {
-                Some(millis) => self.select_decoded(*id, *millis),
+            let outcome = match ran.remove(id) {
+                Some(shared) => self.select_decoded(*id, shared),
                 None => self.decode(*id, may_draft),
             };
             outcomes.insert(*id, outcome);

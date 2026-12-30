@@ -11,6 +11,7 @@ use crate::speculative_generation::SpeculationSettings;
 use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, AdapterSetId};
 
 mod arrivals_tests;
+mod device_rows_tests;
 mod held_pins_tests;
 mod offload_tests;
 mod pass_lengths_tests;

@@ -1046,22 +1046,10 @@ impl ComponentGraphCache {
         self.set_served_splits(false);
     }
 
-    /// Whether the prompts longer than a served pass run in several.
+    /// Whether the prompts longer than a served pass run in several, padded.
     pub(crate) fn set_served_splits(&self, splits: bool) {
         self.served_splits
             .store(splits, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Runs every later prompt in one pass.
-    pub(crate) fn stop_chunking(&self) {
-        self.set_prefill_chunk(0);
-        self.set_served_splits(false);
-    }
-
-    /// Runs every later prompt in one pass of its exact length.
-    pub(crate) fn stop_padding(&self) {
-        self.set_prefill_buckets(Vec::new());
-        self.stop_chunking();
     }
 
     /// Whether a prefill graph of `graph_length` rows is a bucket's or the

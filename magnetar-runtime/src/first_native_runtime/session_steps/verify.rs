@@ -303,7 +303,7 @@ impl ProductionLoadedModel {
             precisions: KvPrecisions::default(),
         };
         let mut events = Vec::new();
-        let (_dispatch, mut bindings, layer_kv, provider) = self.run_recorded_pass(
+        let ((_dispatch, mut bindings, layer_kv, provider), _) = self.run_recorded_pass(
             RecordedPass {
                 key,
                 graphs: &graphs,
@@ -311,6 +311,7 @@ impl ProductionLoadedModel {
                 inputs,
                 stores: PassStores::Session(&committed.layer_kv, kv_stores),
                 position: start,
+                selecting: Vec::new(),
             },
             &mut plan,
             &mut events,

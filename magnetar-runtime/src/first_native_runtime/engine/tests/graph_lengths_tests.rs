@@ -53,16 +53,14 @@ fn a_served_prompt_is_padded_to_a_whole_pass_at_most() {
 
 #[test]
 fn a_prompt_that_may_not_be_padded_keeps_its_length_when_served() {
-    let served = |stop: fn(&ComponentGraphCache)| {
+    let served = |change: fn(&ComponentGraphCache)| {
         let cache = cache_of_a_loaded_model();
         cache.set_served_chunk(256);
         cache.set_served_splits(true);
-        stop(&cache);
+        change(&cache);
         [3, 130, 300].map(|prompt| cache.prefill_graph_length(prompt))
     };
     assert_eq!(served(|_| ()), [8, 160, 256]);
-    assert_eq!(served(ComponentGraphCache::stop_chunking), [8, 160, 300]);
-    assert_eq!(served(ComponentGraphCache::stop_padding), [3, 130, 300]);
     assert_eq!(
         served(|cache| cache.set_tensor_parallel(true)),
         [3, 130, 300]

@@ -1,7 +1,6 @@
 //! The graphs that served prompts run: those of a few shared lengths, with the
 //! generation loop's answers.
 
-use super::super::arrivals::*;
 use super::arrivals_tests::{Served, alone, policy, request};
 use super::*;
 use crate::serving_loop::QosProfile;

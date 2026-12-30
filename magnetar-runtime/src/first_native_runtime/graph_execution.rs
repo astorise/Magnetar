@@ -3318,6 +3318,31 @@ pub(super) fn replay_recorded_step(
     advance_kv_rows: bool,
     selecting: Option<&DeviceSelectionPlan<'_>>,
 ) -> Result<Option<(FirstNativeGraphExecutionOutput, Option<DeviceSelection>)>, InferenceApiError> {
+    let last_row = (recorded.logits.1.first()).map_or(0, |rows| rows.saturating_sub(1));
+    let plans = selecting.map(|plan| (last_row, plan));
+    let replayed = replay_recorded_rows(
+        runtime,
+        recorded,
+        inputs,
+        offset,
+        advance_kv_rows,
+        plans.as_slice(),
+    )?;
+    Ok(replayed.map(|(output, mut selected)| (output, selected.pop())))
+}
+
+/// [`replay_recorded_step`] for a pass whose rows each have a token to select:
+/// `selecting` names a row of the logits and its plan. Gives the selections of
+/// the first of them, up to the first that the Provider does not settle. The
+/// output holds no logits when it settles them all.
+pub(super) fn replay_recorded_rows(
+    runtime: &mut Runtime,
+    recorded: &RecordedDecodeStep,
+    inputs: Vec<HostTensor>,
+    offset: u64,
+    advance_kv_rows: bool,
+    selecting: &[(u64, &DeviceSelectionPlan<'_>)],
+) -> Result<Option<(FirstNativeGraphExecutionOutput, Vec<DeviceSelection>)>, InferenceApiError> {
     let mut layer_kv = recorded.layer_kv.clone();
     for layer in layer_kv.values_mut().filter(|_| advance_kv_rows) {
         let Some(rows) = layer.rows.and_then(|rows| rows.checked_add(offset)) else {
@@ -3341,17 +3366,18 @@ pub(super) fn replay_recorded_step(
     }
     PASS_STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
     let materialize_clock = runtime.phase_ledger().clock();
-    let (logits_resource, logits_shape) = &recorded.logits;
-    let last_row = logits_shape
-        .first()
-        .map_or(0, |rows| rows.saturating_sub(1));
-    let selected = selecting.and_then(|plan| plan.select(&*executor, logits_resource, last_row));
-    let bindings = match selected {
-        Some(_) => BTreeMap::new(),
-        None => materialize_first_native_graph_bindings(
+    let selected: Vec<DeviceSelection> = span("ask", || {
+        (selecting.iter())
+            .map_while(|(row, plan)| plan.select(&*executor, &recorded.logits.0, *row))
+            .collect()
+    });
+    let bindings = if !selecting.is_empty() && selected.len() == selecting.len() {
+        BTreeMap::new()
+    } else {
+        materialize_first_native_graph_bindings(
             &*executor,
             &BTreeMap::from([(TensorEdgeId::new("logits"), recorded.logits.clone())]),
-        )?,
+        )?
     };
     runtime
         .phase_ledger_mut()

@@ -1,0 +1,139 @@
+//! Unit tests: passes of several sessions whose tokens are selected where the
+//! logits are.
+
+use super::arrivals_tests::{Served, alone, policy, request, seeded};
+use super::*;
+use crate::sampling::DeviceSelectionStats;
+use crate::serving_loop::QosProfile;
+
+/// A Device that selects tokens over the first `rows` rows of a pass.
+fn device_selecting(rows: u64) -> (ProductionLoadedModel, Arc<ReplayingExecutor>) {
+    let (model, executor) = super::arrivals_tests::model_on_a_device();
+    executor.follow_storage.store(true, Ordering::Relaxed);
+    executor.select_greedy.store(true, Ordering::SeqCst);
+    executor.selects_below_row.store(rows, Ordering::SeqCst);
+    (model, executor)
+}
+
+/// Serves `requests` at once and checks each answer against the generation
+/// loop's on the Reference CPU. Gives what the Device selected.
+fn served_at_once(
+    model: &mut ProductionLoadedModel,
+    requests: &[ProductionGenerationRequest],
+) -> DeviceSelectionStats {
+    model.reset_device_selection_stats();
+    let mut serving = model.serve(policy()).expect("a valid policy");
+    let ids: Vec<ServingSessionId> = (requests.iter())
+        .map(|request| {
+            (serving.submit(request.clone(), None, QosProfile::Interactive)).expect("submitted")
+        })
+        .collect();
+    let mut served = Served::default();
+    served.finish(&mut serving);
+    drop(serving);
+    let mut reference = loaded_model();
+    for (id, request) in ids.iter().zip(requests) {
+        let expected = alone(&mut reference, request.clone()).comparable();
+        let answer = served.answers[id].clone().comparable();
+        assert_eq!(answer, expected, "{:?}", request.prompt);
+    }
+    model.device_selection_stats()
+}
+
+/// A drawn request whose cut lets the Device settle its candidates.
+fn drawn(prompt: &str, seed: u64) -> ProductionGenerationRequest {
+    let mut request = seeded(prompt, 12, seed);
+    request.parameters.top_k = Some(4);
+    request.parameters.repetition_penalty = Some(1.2);
+    request
+}
+
+fn columns(model: &ProductionLoadedModel) -> u64 {
+    u64::from(model.fixture.config.architecture.vocabulary_size)
+}
+
+/// Requests that select under their own rules share their passes, and each gets
+/// the tokens it gets alone. A replayed pass brings no logits to the host.
+#[test]
+fn a_replayed_pass_selects_each_sessions_token_on_the_device() {
+    let (mut model, executor) = device_selecting(u64::MAX);
+    let requests = [
+        request("abcdefgh", 12),
+        drawn("hi", 5),
+        drawn("hey you", 9),
+        request("hey", 12),
+    ];
+    let stats = served_at_once(&mut model, &requests);
+    let replayed = executor.state.lock().unwrap().replayed;
+    assert!(replayed >= 4, "{replayed} passes replayed");
+    assert!(stats.settled_greedy_columns >= 8, "{stats:?}");
+    assert!(stats.settled_candidate_selections >= 8, "{stats:?}");
+    assert_every_row_is_accounted_for(&stats);
+    // Prefills, first passes and captures read their rows, and nothing else.
+    assert_eq!(
+        stats.selection_attempts,
+        stats.decode_steps - stats.full_row_readbacks
+    );
+    assert_eq!(
+        stats.logit_values_read,
+        stats.full_row_readbacks * columns(&model)
+    );
+}
+
+fn assert_every_row_is_accounted_for(stats: &DeviceSelectionStats) {
+    let settled = stats.settled_greedy_columns + stats.settled_candidate_selections;
+    assert_eq!(
+        settled + stats.full_row_readbacks,
+        stats.decode_steps,
+        "{stats:?}"
+    );
+}
+
+/// The rows before the first one that the Device does not settle keep its
+/// selection. The others are selected from the logits, which the host then
+/// reads for all rows.
+#[test]
+fn a_row_the_device_does_not_settle_is_selected_from_its_logits() {
+    let requests = [request("abcdefgh", 12), drawn("hi", 5), drawn("hey you", 9)];
+    let settled = |rows| {
+        let (mut model, _) = device_selecting(rows);
+        let stats = served_at_once(&mut model, &requests);
+        assert_every_row_is_accounted_for(&stats);
+        (
+            stats.settled_greedy_columns + stats.settled_candidate_selections,
+            stats,
+        )
+    };
+    let (none, stats) = settled(0);
+    assert_eq!(none, 0);
+    let asked_once_a_pass = stats.selection_attempts;
+    let (first, stats) = settled(1);
+    // A pass that ends at row 1 was asked about rows 0 and 1.
+    assert!(first >= 4, "{first} rows");
+    assert!(stats.selection_attempts > asked_once_a_pass);
+    let (all, stats) = settled(3);
+    assert!(all > 2 * first, "{all} rows, {first} with one a pass");
+    assert_eq!(stats.selection_attempts, all);
+}
+
+/// A session that needs its whole row brings all of them to the host: the
+/// Device is not asked about the others.
+#[test]
+fn a_session_that_needs_its_logits_keeps_the_pass_on_the_host() {
+    let (mut model, executor) = device_selecting(u64::MAX);
+    // A draw over the whole vocabulary: no cut bounds it.
+    let requests = [request("abcdefgh", 12), seeded("hi", 12, 5)];
+    let stats = served_at_once(&mut model, &requests);
+    assert!(executor.state.lock().unwrap().replayed >= 4);
+    assert_eq!(stats.selection_attempts, 0, "{stats:?}");
+    assert_eq!(stats.full_row_readbacks, stats.decode_steps);
+}
+
+/// `MAGNETAR_DEVICE_SELECTION=0` holds for shared passes too.
+#[test]
+fn a_shared_pass_asks_nothing_when_selection_on_the_device_is_off() {
+    let (mut model, _) = device_selecting(u64::MAX);
+    model.set_device_selection(false);
+    let stats = served_at_once(&mut model, &[request("abcdefgh", 12), drawn("hi", 5)]);
+    assert_eq!(stats.selection_attempts, 0, "{stats:?}");
+}
