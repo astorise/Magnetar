@@ -1,4 +1,6 @@
 """Tests of tools/draft_rule_replay.py."""
+import contextlib
+import io
 import json
 import sys
 import unittest
@@ -47,7 +49,11 @@ class DraftRuleReplay(unittest.TestCase):
         self.assertEqual(reported, {})
 
     def test_the_table_has_a_line_for_each_rule(self):
-        main([str(RECORDED), "--max-tokens", "20", "--costs", "1:0"])
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            main([str(RECORDED), "--max-tokens", "20", "--costs", "1:0"])
+        lines = [line for line in printed.getvalue().splitlines() if line.startswith("| 1.0 +")]
+        self.assertEqual(len(lines), 2 * len(RULES))
 
 
 if __name__ == "__main__":

@@ -43,12 +43,16 @@ One limit: this assumes that the Provider computes the same output for a token
 alone and for a token in a pass. When it rounds the two differently, two tokens
 that are almost equally likely can be exchanged.
 
+This was checked on the Reference CPU, with tokens selected by the host and by a
+test Device, and on the optimized CPU Provider with the requests below. No GPU
+has been compared yet.
+
 ## What it gains
 
-`Qwen2.5-0.5B-Instruct` in f32 on the optimized CPU Provider, four cloud cores,
-answers of 150 tokens, 5 repeats. Tokens per second after the first one: median
-and range for greedy selection, then the medians of three seeds for sampling
-(temperature 0.7, `top_p` 0.9).
+`Qwen2.5-0.5B-Instruct` in f32 on the optimized CPU Provider, on a hosted runner
+of GitHub with 4 CPUs (AMD EPYC 9V74), answers of 150 tokens. Tokens per second
+after the first one: median and range of 5 runs. Sampling is at temperature 0.7,
+`top_p` 0.9 and seed 1.
 
 | Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
 |---|---|---|---|---|
@@ -59,7 +63,11 @@ and range for greedy selection, then the medians of three seeds for sampling
 | Write a story | greedy | 32.1 (32.1–32.3) | 31.9 (31.4–32.2) | 31.6 (31.5–31.8) |
 | | sampled | 31.1 (31.0–31.1) | 30.9 (30.7–30.9) | 30.5 (30.4–30.6) |
 
-Every run gave exactly the tokens of the run without speculation.
+Every run gave exactly the tokens of the run without speculation: 90 runs, for
+the three requests, the two selections, 2, 4 and 7 guesses, and 5 runs of each.
+The requests and the timing are the test `real_checkpoint_speculation` of
+`integration-tests/production-loading`, and the figures are those of
+[run 52841951763](https://github.com/astorise/Magnetar/actions/runs/52841951763).
 
 - **Text copied from the prompt gains.** Of 132 tokens guessed for the class, 107
   were right.
