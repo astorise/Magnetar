@@ -294,16 +294,22 @@ fn a_session_cancelled_with_tokens_ahead_returns_what_it_gave() {
 }
 
 /// Verified tokens wait for their step, so a kernel revoked in between refuses
-/// them as it refuses a token between its step and its commit.
+/// them as it refuses the step that would have computed them: the last token of
+/// an answer as any other.
 #[test]
 fn a_revocation_refuses_the_tokens_ahead() {
     use super::held_pins_tests::{model_with_generations, projection};
     use crate::kernel_delivery::tests::config;
     use crate::kernel_registry::RevocationInFlightPolicy;
 
-    for policy_in_flight in [
-        RevocationInFlightPolicy::AllowToComplete,
-        RevocationInFlightPolicy::FailClosed,
+    let mut last_tokens_ahead = 0;
+    for (policy_in_flight, max_new, at_the_last) in [
+        (RevocationInFlightPolicy::AllowToComplete, 16, false),
+        (RevocationInFlightPolicy::FailClosed, 16, false),
+        (RevocationInFlightPolicy::CancelIfSafe, 16, false),
+        (RevocationInFlightPolicy::AllowToComplete, 10, true),
+        (RevocationInFlightPolicy::FailClosed, 10, true),
+        (RevocationInFlightPolicy::CancelIfSafe, 10, true),
     ] {
         let shapes = loaded_model();
         let first = projection(&shapes, 1, "n");
@@ -312,7 +318,7 @@ fn a_revocation_refuses_the_tokens_ahead() {
         let mut configuration = config();
         configuration.kernel_revocation_in_flight = policy_in_flight;
         model.runtime.set_config_for_test(configuration);
-        let request = speculative(request("abcdefgh", 16));
+        let request = speculative(request("abcdefgh", max_new));
         let whole = alone(&mut model, request.clone()).tokens();
         let mut serving = model.serve(policy()).expect("a valid policy");
         let mut served = Served::default();
@@ -320,7 +326,12 @@ fn a_revocation_refuses_the_tokens_ahead() {
             .submit(request, None, QosProfile::Interactive)
             .expect("submitted");
         run_until_ahead(&mut serving, &mut served, id);
+        while at_the_last && served.answers[&id].tokens().len() + 1 < max_new {
+            served.step(&mut serving);
+        }
+        assert!(serving.executor.has_tokens_ahead(id));
         let given = served.answers[&id].tokens();
+        last_tokens_ahead += usize::from(given.len() + 1 == max_new);
         (serving.executor.model_for_tests().runtime)
             .kernel_registry_mut()
             .revoke_kernel(&n.kernel, "test");
@@ -328,18 +339,19 @@ fn a_revocation_refuses_the_tokens_ahead() {
         let answer = &served.answers[&id];
         if policy_in_flight == RevocationInFlightPolicy::AllowToComplete {
             assert_eq!(answer.tokens(), whole);
+            continue;
+        }
+        assert_eq!(answer.tokens(), given);
+        let refusal = answer.ended.as_ref().expect("it ended").as_ref();
+        let refusal = refusal.expect_err("no result");
+        if policy_in_flight == RevocationInFlightPolicy::CancelIfSafe {
+            assert_eq!(*refusal, InferenceApiError::GenerationCancelled);
         } else {
-            assert_eq!(answer.tokens(), given);
-            assert!(
-                matches!(
-                    answer.ended,
-                    Some(Err(InferenceApiError::KernelRevoked { .. }))
-                ),
-                "{:?}",
-                answer.ended
-            );
+            let revoked = matches!(refusal, InferenceApiError::KernelRevoked { .. });
+            assert!(revoked, "{refusal:?}");
         }
     }
+    assert_eq!(last_tokens_ahead, 3);
 }
 
 /// A pass over drafts that fails costs the session its drafts, not its answer.

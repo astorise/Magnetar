@@ -561,6 +561,11 @@ impl<'a> StepServingExecutor<'a> {
         let Some(session) = self.active.get_mut(&id) else {
             return StepOutcome::Failed(format!("session {id} is not open"));
         };
+        // A revocation since its pass refuses a verified token, the last one of
+        // an answer too: its own step would have been refused.
+        if committed && let Err(error) = self.model.refuse_revoked(&mut session.step) {
+            return self.step_refused(id, error);
+        }
         let token = selected.token_id;
         let eos = &session.step.generation_request().stop_conditions.eos;
         let withheld = eos.output.withholds(selected.finish_reason);
@@ -575,19 +580,11 @@ impl<'a> StepServingExecutor<'a> {
                 StepOutcome::StopAfter(token)
             };
         }
-        // A revocation since its pass refuses a verified token too.
-        let kept = if committed {
-            self.model.refuse_revoked(&mut session.step)
-        } else {
-            self.model.step_commit(&mut session.step, token)
-        };
-        match kept {
-            Ok(()) => StepOutcome::Token(token),
-            Err(error) => {
-                session.generated.pop();
-                self.step_refused(id, error)
-            }
+        if !committed && let Err(error) = self.model.step_commit(&mut session.step, token) {
+            session.generated.pop();
+            return self.step_refused(id, error);
         }
+        StepOutcome::Token(token)
     }
 
     /// The outcome of a prefill that did not run. For lack of memory beside
