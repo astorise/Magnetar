@@ -842,9 +842,6 @@ fn map_kernel_error(error: KernelError) -> KernelDispatchError {
             }
         }
         KernelError::KernelWorkspaceUnavailable => KernelDispatchError::WorkspaceUnavailable,
-        KernelError::KernelOutOfDeviceMemory { reason } => {
-            KernelDispatchError::MemoryInfeasible(reason)
-        }
         KernelError::KernelResourceAffinityConflict { reason } => {
             KernelDispatchError::ResourceAffinityConflict(reason)
         }
