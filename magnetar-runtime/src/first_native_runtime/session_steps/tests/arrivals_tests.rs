@@ -646,13 +646,16 @@ fn a_session_without_memory_waits_for_another_to_end() {
 /// A model on a Provider that zeroes KV stores on its Device.
 fn model_on_a_device() -> (ProductionLoadedModel, Arc<ReplayingExecutor>) {
     let executor = Arc::new(ReplayingExecutor::new());
+    (model_on_the_device_of(&executor), executor)
+}
+
+fn model_on_the_device_of(executor: &Arc<ReplayingExecutor>) -> ProductionLoadedModel {
     executor.zero_on_provider.store(true, Ordering::SeqCst);
     let provider = ReplayingProvider {
         inner: ReferenceCpuProvider::new(),
         executor: executor.clone(),
     };
-    let model = loaded_model_on(production_shaped_canonical_fixture(), Arc::new(provider));
-    (model, executor)
+    loaded_model_on(production_shaped_canonical_fixture(), Arc::new(provider))
 }
 
 /// [`policy`], with room for a whole prompt in one chunk.
@@ -879,34 +882,45 @@ fn a_prefill_that_fails_for_another_reason_does_not_wait() {
 }
 
 /// A session that already decodes does not begin again: a Device that fills up
-/// in one of its steps ends it, and no other.
+/// in one of its steps ends it, and no other. In a pass of several sessions it
+/// ends none, as each then runs the step alone.
 #[test]
 fn a_decode_step_that_fills_the_device_ends_its_session_only() {
-    let (mut model, executor) = model_on_a_device();
-    // Each step runs its Kernels one by one.
-    model.set_step_replay(false);
-    let expected = alone(&mut model, request("hi there", 12)).comparable();
-    let mut serving = model.serve(policy()).expect("a valid policy");
-    let mut served = Served::default();
-    let [first, second] = ["hi", "hi there"].map(|prompt| {
-        serving
-            .submit(request(prompt, 12), None, QosProfile::Interactive)
-            .expect("submitted")
-    });
-    while [first, second].iter().any(|id| !served.order.contains(id)) {
-        served.step(&mut serving);
+    for in_one_pass in [false, true] {
+        let executor = Arc::new(ReplayingExecutor::new());
+        (executor.one_session_a_step).store(!in_one_pass, Ordering::Relaxed);
+        let mut model = model_on_the_device_of(&executor);
+        // Each step runs its Kernels one by one.
+        model.set_step_replay(false);
+        let expected =
+            ["hi", "hi there"].map(|prompt| alone(&mut model, request(prompt, 12)).comparable());
+        let mut serving = model.serve(policy()).expect("a valid policy");
+        let mut served = Served::default();
+        let [first, second] = ["hi", "hi there"].map(|prompt| {
+            serving
+                .submit(request(prompt, 12), None, QosProfile::Interactive)
+                .expect("submitted")
+        });
+        while [first, second].iter().any(|id| !served.order.contains(id)) {
+            served.step(&mut serving);
+        }
+        executor.fill_device_in.store(1, Ordering::SeqCst);
+        served.finish(&mut serving);
+        assert_eq!(executor.fill_device_in.load(Ordering::SeqCst), 0);
+        if in_one_pass {
+            assert_eq!(served.answers[&first].clone().comparable(), expected[0]);
+        } else {
+            assert!(
+                matches!(
+                    served.answers[&first].ended,
+                    Some(Err(InferenceApiError::MemoryAdmissionFailed { .. }))
+                ),
+                "{:?}",
+                served.answers[&first].ended
+            );
+        }
+        assert_eq!(served.answers[&second].clone().comparable(), expected[1]);
     }
-    executor.fill_device_in.store(1, Ordering::SeqCst);
-    served.finish(&mut serving);
-    assert!(
-        matches!(
-            served.answers[&first].ended,
-            Some(Err(InferenceApiError::MemoryAdmissionFailed { .. }))
-        ),
-        "{:?}",
-        served.answers[&first].ended
-    );
-    assert_eq!(served.answers[&second].clone().comparable(), expected);
 }
 
 /// Sessions with KV stores of their own, as those whose prompt is read in
