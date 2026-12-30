@@ -2779,3 +2779,173 @@ fn a_provider_that_does_not_hold_a_bound_weight_reports_it_as_not_reported() {
     assert_eq!(report.held_bytes(), Some(1));
     assert_eq!(report.not_reported(), 1);
 }
+
+/// Streams a greedy generation that may only emit `allowed` tokens (the
+/// synthetic model picks among them), returning its generated tokens and every
+/// event delivered.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn stream_restricted_to(
+    model: &mut ProductionLoadedModel,
+    allowed: &[TokenId],
+) -> (Vec<TokenId>, Vec<GenerationStreamEvent>) {
+    let mut parameters = GenerationParameters::greedy();
+    parameters.allowed_token_ids = Some(allowed.to_vec());
+    let request = ProductionGenerationRequest {
+        prompt: PromptInput::TokenIds(vec![5, 6, 7]),
+        parameters,
+        stop_conditions: StopConditions::default(),
+        max_new_tokens: Some(allowed.len()),
+        max_generation_millis: None,
+    };
+    let mut events = Vec::new();
+    let generation = model
+        .generate_streaming(request, None, &mut |event| {
+            events.push(event);
+            std::ops::ControlFlow::Continue(())
+        })
+        .expect("streaming generation succeeds");
+    (generation.result.output.generated_token_ids, events)
+}
+
+/// The text the events carry, in delivery order.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn streamed_text(events: &[GenerationStreamEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            GenerationStreamEvent::Token { text_delta, .. }
+            | GenerationStreamEvent::Finished { text_delta, .. } => text_delta.clone(),
+        })
+        .collect()
+}
+
+/// U+00E1 (`á`, bytes C3 A1) generated as two byte tokens. The
+/// first token leaves the character incomplete, so it carries nothing; the
+/// second completes it and carries it whole.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_character_spanning_two_tokens_is_delivered_whole_by_the_second() {
+    let mut model = lossy_fixture_model();
+    // Byte b is token b + 1 in the fixture tokenizer.
+    let (lead, continuation) = (0xC3 + 1, 0xA1 + 1);
+    let (tokens, events) = stream_restricted_to(&mut model, &[lead, continuation]);
+    assert_eq!(tokens, vec![lead, continuation], "the premise: C3 then A1");
+    match events.as_slice() {
+        [
+            GenerationStreamEvent::Token {
+                token_id: first,
+                text_delta: first_delta,
+            },
+            GenerationStreamEvent::Token {
+                token_id: second,
+                text_delta: second_delta,
+            },
+            GenerationStreamEvent::Finished {
+                text_delta: end,
+                finish_reason,
+                ..
+            },
+        ] => {
+            assert_eq!((*first, *second), (lead, continuation));
+            assert_eq!(
+                first_delta, &None,
+                "the incomplete character is not delivered"
+            );
+            assert_eq!(second_delta.as_deref(), Some("\u{e1}"));
+            assert_eq!(end, &None);
+            assert_eq!(finish_reason, &FinishReason::MaxNewTokens);
+        }
+        other => panic!("unexpected events: {other:?}"),
+    }
+    assert_eq!(
+        streamed_text(&events),
+        "\u{e1}",
+        "the deltas join to the text"
+    );
+}
+
+/// A tokenizer that decodes the bytes of its tokens lossily, as a Hugging
+/// Face decoder does: an incomplete character decodes to U+FFFD until the
+/// token that completes it. The byte fixture's decoder reports the incomplete
+/// bytes as an error instead, so the streaming path never sees U+FFFD from it.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+struct LossyByteTokenizer(FixtureTokenizer);
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+impl crate::tokenizer::Tokenizer for LossyByteTokenizer {
+    fn metadata(&self) -> &crate::tokenizer::TokenizerMetadata {
+        self.0.metadata()
+    }
+
+    fn encode(
+        &self,
+        input: crate::tokenizer::EncodeInput,
+    ) -> Result<crate::tokenizer::EncodeOutput, crate::tokenizer::TokenizerError> {
+        self.0.encode(input)
+    }
+
+    fn decode(
+        &self,
+        input: crate::tokenizer::DecodeInput,
+    ) -> Result<crate::tokenizer::DecodeOutput, crate::tokenizer::TokenizerError> {
+        let bytes: Vec<u8> = input
+            .token_ids
+            .iter()
+            .filter_map(|id| id.checked_sub(1))
+            .filter_map(|id| u8::try_from(id).ok())
+            .collect();
+        Ok(crate::tokenizer::DecodeOutput {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            consumed_token_count: input.token_ids.len(),
+            pending_partial_state: None,
+            diagnostics: Vec::new(),
+        })
+    }
+}
+
+/// The fixture's model, decoding its tokens with [`LossyByteTokenizer`].
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+fn lossy_fixture_model() -> ProductionLoadedModel {
+    let (mut fixture, payload_source) = production_shaped_canonical_fixture();
+    let metadata = fixture.tokenizer.metadata().clone();
+    fixture.tokenizer = FixtureTokenizer::wrapping(
+        metadata,
+        Arc::new(LossyByteTokenizer(fixture.tokenizer.clone())),
+    );
+    ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .unwrap()
+}
+
+/// A generation that ends before the token completing its character: the
+/// character is incomplete, so no `Token` event carries it and the `Finished`
+/// event does, as U+FFFD.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_generation_ending_in_an_incomplete_character_carries_replacement_in_finished() {
+    let mut model = lossy_fixture_model();
+    // The first byte of a two-byte character, and nothing after it.
+    let lead = 0xC3 + 1;
+    let (tokens, events) = stream_restricted_to(&mut model, &[lead]);
+    assert_eq!(tokens, vec![lead], "the premise: a lone C3");
+    match events.as_slice() {
+        [
+            GenerationStreamEvent::Token {
+                text_delta: None, ..
+            },
+            GenerationStreamEvent::Finished {
+                text_delta: end, ..
+            },
+        ] => assert_eq!(end.as_deref(), Some("\u{fffd}")),
+        other => panic!("unexpected events: {other:?}"),
+    }
+    assert_eq!(
+        streamed_text(&events),
+        "\u{fffd}",
+        "the deltas join to the text"
+    );
+}
