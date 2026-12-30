@@ -501,12 +501,15 @@ impl<'a> StepServingExecutor<'a> {
                 .collect();
             for pass in sessions.chunks_mut(most).filter(|pass| pass.len() > 1) {
                 let started_at = std::time::Instant::now();
-                let selecting: Vec<Option<SamplingRequest>> = crate::first_native_runtime::graph_execution::span("requests", || (pass.iter())
-                    .map(|(_, session)| {
-                        let step = &session.step;
-                        session.selector.for_device(&step.request, &step.committed)
-                    })
-                    .collect());
+                let selecting: Vec<Option<SamplingRequest>> =
+                    crate::first_native_runtime::graph_execution::span("requests", || {
+                        (pass.iter())
+                            .map(|(_, session)| {
+                                let step = &session.step;
+                                session.selector.for_device(&step.request, &step.committed)
+                            })
+                            .collect()
+                    });
                 let rows = (pass.iter_mut().zip(&selecting))
                     .map(|((_, session), selecting)| PassRow {
                         session: &mut session.step,
