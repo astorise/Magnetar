@@ -719,56 +719,194 @@ fn a_session_that_a_full_device_refuses_waits_for_another_to_end() {
 }
 
 /// So does a session whose prefill fills the Device from within a Kernel, in
-/// whichever of its chunks. With no other session, what the pool keeps for
-/// later requests is given back first, and that is enough here.
+/// whichever of its chunks, and however the Provider says it. With no other
+/// session, what the pool keeps for later requests is given back first, and
+/// that is enough here.
 #[test]
 fn a_prefill_that_fills_the_device_from_within_a_kernel_begins_again() {
     const FAR: u64 = 100_000;
     let (mut model, _) = model_on_a_device();
     let expected = alone(&mut model, request("hi there", 8)).comparable();
-    for beside_another in [true, false] {
-        // Serves the second session with the Device full at its `at`th Kernel.
-        // Returns how many Kernels its prefill ran.
-        let serve = |at: u64| {
+    // Serves the second session with the Device full at its `at`th Kernel.
+    // Returns how many Kernels its first chunk and its whole prefill ran.
+    let serve = |at: u64, beside_another: bool, says: &KernelFailure| {
+        let (mut model, executor) = model_on_a_device();
+        *executor.device_says.lock().unwrap() = says.clone();
+        if !beside_another {
+            let _ = alone(&mut model, request("hi", 2));
+        }
+        let mut serving = model.serve(policy()).expect("a valid policy");
+        let mut served = Served::default();
+        if beside_another {
+            let first = serving
+                .submit(request("hi", 20), None, QosProfile::Interactive)
+                .expect("submitted");
+            while !served.order.contains(&first) {
+                served.step(&mut serving);
+            }
+        }
+        let second = serving
+            .submit(request("hi there", 8), None, QosProfile::Interactive)
+            .expect("submitted");
+        executor.fill_device_in.store(at, Ordering::SeqCst);
+        let ran = || at - executor.fill_device_in.load(Ordering::SeqCst);
+        served.step(&mut serving);
+        let first_chunk = ran();
+        while !served.order.contains(&second) {
+            served.step(&mut serving);
+        }
+        let prefill = ran();
+        served.finish(&mut serving);
+        for (id, answer) in &served.answers {
+            assert!(
+                matches!(answer.ended, Some(Ok(_))),
+                "{id} of Kernel {at}: {:?}",
+                answer.ended
+            );
+        }
+        assert_eq!(served.answers[&second].clone().comparable(), expected);
+        (first_chunk, prefill)
+    };
+    let ways = [
+        KernelFailure::full_device(),
+        KernelFailure::NoResult(ProviderExecutionErrorCode::OutOfMemory),
+        KernelFailure::NoResult(ProviderExecutionErrorCode::ResourceExhausted),
+    ];
+    let (first_chunk, prefill) = serve(FAR, false, &ways[0]);
+    assert!(0 < first_chunk && first_chunk < prefill, "several chunks");
+    // Beside another, only the first chunk is known to run before its steps.
+    for (beside_another, kernels) in [(true, first_chunk), (false, prefill)] {
+        for says in &ways {
+            for at in 1..=kernels {
+                assert_eq!(serve(at, beside_another, says).1, at);
+            }
+        }
+    }
+}
+
+/// Alone, a request that the Device has no room for ends with that error once
+/// the pool gave back what it keeps: served or not, whole or in chunks, it
+/// waits for nobody.
+#[test]
+fn a_lone_request_ends_on_a_device_that_stays_full() {
+    let refused = |answer: &Answer| {
+        assert!(
+            matches!(
+                answer.ended,
+                Some(Err(InferenceApiError::MemoryAdmissionFailed { .. }))
+            ),
+            "{:?}",
+            answer.ended
+        );
+    };
+    let (mut model, _) = model_on_a_device();
+    let expected = alone(&mut model, request("hi there", 8)).comparable();
+    for (served_under, at) in [
+        (None, 1),
+        (Some(whole_prompts()), 1),
+        (Some(policy()), 1),
+        // In a later chunk.
+        (Some(policy()), 8),
+    ] {
+        for pool_keeps_stores in [false, true] {
             let (mut model, executor) = model_on_a_device();
-            if !beside_another {
+            if pool_keeps_stores {
                 let _ = alone(&mut model, request("hi", 2));
             }
-            let mut serving = model.serve(policy()).expect("a valid policy");
-            let mut served = Served::default();
-            if beside_another {
-                let first = serving
-                    .submit(request("hi", 20), None, QosProfile::Interactive)
-                    .expect("submitted");
-                while !served.order.contains(&first) {
+            executor.device_stays_full.store(true, Ordering::SeqCst);
+            executor.fill_device_in.store(at, Ordering::SeqCst);
+            match served_under {
+                None => refused(&alone(&mut model, request("hi there", 8))),
+                Some(policy) => {
+                    let mut serving = model.serve(policy).expect("a valid policy");
+                    let mut served = Served::default();
+                    let id = serving
+                        .submit(request("hi there", 8), None, QosProfile::Interactive)
+                        .expect("submitted");
+                    served.finish(&mut serving);
+                    refused(&served.answers[&id]);
+                    assert_eq!(served.answers[&id].events, [], "no token came");
+                }
+            }
+            assert_eq!(executor.fill_device_in.load(Ordering::SeqCst), 1);
+            // The model goes on once the Device has room.
+            executor.fill_device_in.store(0, Ordering::SeqCst);
+            let next = alone(&mut model, request("hi there", 8)).comparable();
+            assert_eq!(next, expected);
+        }
+    }
+}
+
+/// Only a lack of memory ends when another session does: any other failure of
+/// a prefill ends its session at once.
+#[test]
+fn a_prefill_that_fails_for_another_reason_does_not_wait() {
+    for failure in [
+        KernelFailure::Result(KernelError::KernelExecutionFailed {
+            reason: "a test asked for it".into(),
+        }),
+        KernelFailure::NoResult(ProviderExecutionErrorCode::MemoryPlanRejected),
+        KernelFailure::NoResult(ProviderExecutionErrorCode::ExecutionFailed),
+    ] {
+        let (mut model, executor) = model_on_a_device();
+        *executor.device_says.lock().unwrap() = failure.clone();
+        let mut serving = model.serve(policy()).expect("a valid policy");
+        let mut served = Served::default();
+        let [first, second] = ["hi", "hi there"].map(|prompt| {
+            let id = serving
+                .submit(request(prompt, 20), None, QosProfile::Interactive)
+                .expect("submitted");
+            if prompt == "hi" {
+                while !served.order.contains(&id) {
                     served.step(&mut serving);
                 }
             }
-            let second = serving
-                .submit(request("hi there", 8), None, QosProfile::Interactive)
-                .expect("submitted");
-            executor.fill_device_in.store(at, Ordering::SeqCst);
-            while !served.order.contains(&second) {
-                served.step(&mut serving);
-            }
-            let ran = at - executor.fill_device_in.load(Ordering::SeqCst);
-            served.finish(&mut serving);
-            for (id, answer) in &served.answers {
-                assert!(
-                    matches!(answer.ended, Some(Ok(_))),
-                    "{id} of Kernel {at}: {:?}",
-                    answer.ended
-                );
-            }
-            assert_eq!(served.answers[&second].clone().comparable(), expected);
-            ran
-        };
-        // The first chunk runs before anything else. Alone, so do the others.
-        let kernels = if beside_another { 5 } else { serve(FAR) };
-        for at in 1..=kernels {
-            assert_eq!(serve(at), at);
-        }
+            id
+        });
+        executor.fill_device_in.store(1, Ordering::SeqCst);
+        served.step(&mut serving);
+        assert!(
+            matches!(
+                served.answers[&second].ended,
+                Some(Err(InferenceApiError::ProviderUnavailable { .. }))
+            ),
+            "{failure:?}: {:?}",
+            served.answers[&second].ended
+        );
+        served.finish(&mut serving);
+        assert!(matches!(served.answers[&first].ended, Some(Ok(_))));
     }
+}
+
+/// A session that already decodes does not begin again: a Device that fills up
+/// in one of its steps ends it, and no other.
+#[test]
+fn a_decode_step_that_fills_the_device_ends_its_session_only() {
+    let (mut model, executor) = model_on_a_device();
+    // Each step runs its Kernels one by one.
+    model.set_step_replay(false);
+    let expected = alone(&mut model, request("hi there", 12)).comparable();
+    let mut serving = model.serve(policy()).expect("a valid policy");
+    let mut served = Served::default();
+    let [first, second] = ["hi", "hi there"].map(|prompt| {
+        serving
+            .submit(request(prompt, 12), None, QosProfile::Interactive)
+            .expect("submitted")
+    });
+    while [first, second].iter().any(|id| !served.order.contains(id)) {
+        served.step(&mut serving);
+    }
+    executor.fill_device_in.store(1, Ordering::SeqCst);
+    served.finish(&mut serving);
+    assert!(
+        matches!(
+            served.answers[&first].ended,
+            Some(Err(InferenceApiError::MemoryAdmissionFailed { .. }))
+        ),
+        "{:?}",
+        served.answers[&first].ended
+    );
+    assert_eq!(served.answers[&second].clone().comparable(), expected);
 }
 
 /// Sessions with KV stores of their own, as those whose prompt is read in

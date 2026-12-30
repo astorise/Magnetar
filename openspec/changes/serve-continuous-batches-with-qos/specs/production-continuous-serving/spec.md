@@ -31,6 +31,24 @@ Runtime SHALL let a host add a session to those already running on a loaded mode
 - **WHEN** both are added
 - **THEN** the second begins once the first has ended, and both get their whole answers
 
+#### Scenario: The Device is full
+
+- **GIVEN** a session whose prefill the Memory Manager admitted
+- **WHEN** the Provider reports that the Device has no memory left for it
+- **THEN** the session waits as for a refusal of the Memory Manager, and any other failure of the Provider ends it at once
+
+#### Scenario: A lone request on a full Device
+
+- **GIVEN** a request that runs alone, served or not
+- **WHEN** the Device has no memory left for its prefill
+- **THEN** the stores kept for later requests are given back and the prefill runs once more, and the request ends with its answer or with the lack of memory as its error
+
+#### Scenario: A decode step on a full Device
+
+- **GIVEN** two sessions that have emitted tokens
+- **WHEN** the Device has no memory left for a step of one of them
+- **THEN** that session ends with the lack of memory as its error, and the other gets its whole answer
+
 #### Scenario: A model with recurrent state
 
 - **GIVEN** a model whose graph carries recurrent state

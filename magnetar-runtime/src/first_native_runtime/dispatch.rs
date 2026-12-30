@@ -1440,10 +1440,7 @@ fn dispatch_reference_cpu_operator_multi_inner(
         StepPhase::KernelExecute,
         advertisement.implemented_operator.name(),
     );
-    let dispatch_result = KernelDispatchResult::from_kernel_result(&plan, kernel_result);
-    if dispatch_result.status != KernelResultStatus::Succeeded {
-        return Err(kernel_failed(&dispatch_result, operation_id));
-    }
+    let dispatch_result = succeeded(&plan, kernel_result, operation_id)?;
     if super::decode_program::is_recording() {
         super::decode_program::note_submission(
             operation_id,
@@ -1570,18 +1567,30 @@ fn out_of_memory(code: ProviderExecutionErrorCode) -> bool {
     )
 }
 
-/// Why a Kernel that ran did not succeed, a full Device told apart as in
-/// [`provider_write_failed`].
-fn kernel_failed(result: &KernelDispatchResult, operation_id: &str) -> InferenceApiError {
+/// The result of a Kernel that ran, or why it did not succeed: a full Device
+/// told apart as in [`provider_write_failed`].
+fn succeeded(
+    plan: &KernelDispatchPlan,
+    result: KernelResult,
+    operation_id: &str,
+) -> Result<KernelDispatchResult, InferenceApiError> {
+    let device_is_full = matches!(
+        result.error,
+        Some(KernelError::KernelOutOfDeviceMemory { .. })
+    );
+    let result = KernelDispatchResult::from_kernel_result(plan, result);
+    if result.status == KernelResultStatus::Succeeded {
+        return Ok(result);
+    }
     let reason = format!(
         "Reference CPU dispatch for {operation_id} failed: {:?}",
         result.error
     );
-    if matches!(result.error, Some(KernelDispatchError::MemoryInfeasible(_))) {
+    Err(if device_is_full {
         InferenceApiError::MemoryAdmissionFailed { reason }
     } else {
         InferenceApiError::ProviderUnavailable { reason }
-    }
+    })
 }
 
 pub(super) fn runtime_generation_failed(error: impl std::fmt::Display) -> InferenceApiError {
@@ -2061,10 +2070,7 @@ fn dispatch_runtime_internal_operator_inner<const N: usize>(
             format!("Reference CPU dispatch for {operation_id} could not be completed: {error}");
         provider_run_failed(&error, reason)
     })?;
-    let dispatch_result = KernelDispatchResult::from_kernel_result(&plan, kernel_result);
-    if dispatch_result.status != KernelResultStatus::Succeeded {
-        return Err(kernel_failed(&dispatch_result, operation_id));
-    }
+    succeeded(&plan, kernel_result, operation_id)?;
     if super::decode_program::is_recording() {
         super::decode_program::note_submission(
             operation_id,
