@@ -31,15 +31,33 @@ impl<T: Tokenizer> TextDeltas<T> {
     /// The stream event of the next generated token.
     pub(super) fn event(&mut self, token_id: TokenId) -> GenerationStreamEvent {
         self.tokens.push(token_id);
-        let text_delta = decode_tokens_streaming(
+        let text = match decode_tokens_streaming(
             &self.tokenizer,
             StreamingDecodeRequest::new(self.tokens.clone()),
-        )
-        .ok()
-        .and_then(|decoded| next_delta(&mut self.delivered, &mut self.held, &decoded.text));
+        ) {
+            Ok(decoded) => Some(decoded.text),
+            Err(error) => self.lossy_text(&error),
+        };
+        let text_delta =
+            text.and_then(|text| next_delta(&mut self.delivered, &mut self.held, &text));
         GenerationStreamEvent::Token {
             token_id,
             text_delta,
+        }
+    }
+
+    /// The whole generation decoded from its bytes, lossily, after `decode`
+    /// failed. `None` when the tokenizer has no bytes: no text is delivered
+    /// for the token, and the failure is reported on stderr.
+    fn lossy_text(&self, error: &InferenceApiError) -> Option<String> {
+        match self.tokenizer.decode_bytes(&self.tokens) {
+            Some(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            None => {
+                eprintln!(
+                    "[text deltas] warning: decode failed and the tokenizer has no bytes to decode lossily, no text delta for this token: {error:?}"
+                );
+                None
+            }
         }
     }
 
