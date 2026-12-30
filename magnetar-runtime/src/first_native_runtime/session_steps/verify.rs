@@ -477,28 +477,67 @@ impl FirstNativeStepSession {
     }
 }
 
+/// What one step-path request selects its tokens with: the session's request
+/// under its selection parameters, and the one [`StepSelector`] that all the
+/// request's tokens go through, so its random stream advances once per token.
+pub(in crate::first_native_runtime) struct RequestSelector {
+    request: GenerationRequest,
+    selector: StepSelector,
+}
+
+impl RequestSelector {
+    /// Built once per request, before its first token.
+    pub(in crate::first_native_runtime) fn new(
+        session: &FirstNativeStepSession,
+        policy: SamplingPolicy,
+    ) -> Result<Self, InferenceApiError> {
+        let mut request = session.request.clone();
+        request.parameters = session.selection.clone();
+        let selector = StepSelector::new(&request, policy)?;
+        Ok(Self { request, selector })
+    }
+
+    /// The next token of the request: `logits` is the row computed after the
+    /// generated tokens `history`.
+    pub(in crate::first_native_runtime) fn select(
+        &mut self,
+        history: &[TokenId],
+        logits: Vec<f32>,
+    ) -> Result<TokenId, InferenceApiError> {
+        self.selector
+            .select_row(&self.request, history, logits)
+            .map(|selected| selected.token_id)
+    }
+}
+
 /// The production model's verification target over one step session. The
 /// speculative loop runs its prefill, verification and commits through the
-/// Component's own passes, with the greedy choice on each row's logits.
+/// Component's own passes, and selects with the request's [`RequestSelector`].
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub struct ProductionVerifyTarget<'a> {
     model: &'a mut ProductionLoadedModel,
     session: &'a mut FirstNativeStepSession,
+    selector: &'a mut RequestSelector,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 impl<'a> ProductionVerifyTarget<'a> {
-    pub fn new(
+    pub(in crate::first_native_runtime) fn new(
         model: &'a mut ProductionLoadedModel,
         session: &'a mut FirstNativeStepSession,
+        selector: &'a mut RequestSelector,
     ) -> Self {
-        Self { model, session }
+        Self {
+            model,
+            session,
+            selector,
+        }
     }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 impl VerifyTarget for ProductionVerifyTarget<'_> {
-    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+    fn prefill(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
         if self.session.request.input_token_ids.as_slice() != prompt {
             return Err("the prompt differs from the step session's prompt".into());
         }
@@ -507,8 +546,8 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
             .step_prefill(self.session)
             .map_err(|error| error.to_string())?;
         let token = self
-            .session
-            .select_token(logits)
+            .selector
+            .select(&self.session.committed, logits)
             .map_err(|error| error.to_string())?;
         self.model
             .step_commit(self.session, token)
@@ -516,7 +555,7 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
         Ok(token)
     }
 
-    fn verify_greedy(
+    fn verify(
         &mut self,
         committed_rows: usize,
         tokens: &[TokenId],
@@ -535,15 +574,22 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
             .step_verify(self.session, &tokens[1..])
             .map_err(|error| error.to_string())?;
         // Row `i` is the choice after input `i`: after the committed tokens
-        // and the first `i` drafts. Nothing was committed by the pass.
-        rows.into_iter()
-            .enumerate()
-            .map(|(index, row)| {
-                self.session
-                    .select_token_after(&tokens[1..index + 1], row)
-                    .map_err(|error| error.to_string())
-            })
-            .collect()
+        // and the first `i` drafts. Nothing was committed by the pass. The
+        // rows after a rejected draft are dropped without selecting from them.
+        let mut history = self.session.committed.clone();
+        let mut selections = Vec::with_capacity(rows.len());
+        for (index, row) in rows.into_iter().enumerate() {
+            let token = self
+                .selector
+                .select(&history, row)
+                .map_err(|error| error.to_string())?;
+            selections.push(token);
+            if tokens.get(index + 1) != Some(&token) {
+                break;
+            }
+            history.push(token);
+        }
+        Ok(selections)
     }
 
     fn commit_verified(&mut self, accepted: &[TokenId], next: TokenId) -> Result<(), String> {

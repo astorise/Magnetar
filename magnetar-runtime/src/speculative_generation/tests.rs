@@ -10,6 +10,22 @@ use crate::GenerationParameters;
 
 const VOCAB: TokenId = 32;
 
+/// Drops the selections after the first one that differs from the next input
+/// token, as `VerifyTarget::verify` returns them. For toy targets with no
+/// random stream.
+pub(crate) fn until_first_difference(
+    tokens: &[TokenId],
+    mut selections: Vec<TokenId>,
+) -> Vec<TokenId> {
+    let matching = selections
+        .iter()
+        .zip(tokens.iter().skip(1))
+        .take_while(|(selected, token)| selected == token)
+        .count();
+    selections.truncate(matching + 1);
+    selections
+}
+
 /// Next token depends on the whole prefix, so drafts are rarely accepted.
 fn hash_next(prefix: &[TokenId]) -> TokenId {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -76,12 +92,9 @@ impl ToyTarget {
 }
 
 impl VerifyTarget for ToyTarget {
-    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
-        let selections = self.verify_greedy(0, prompt)?;
-        selections
-            .last()
-            .copied()
-            .ok_or_else(|| "empty prompt".to_string())
+    fn prefill(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+        self.rows = prompt.to_vec();
+        Ok((self.next)(&self.rows))
     }
 
     fn commit_verified(&mut self, accepted: &[TokenId], next: TokenId) -> Result<(), String> {
@@ -89,7 +102,7 @@ impl VerifyTarget for ToyTarget {
         Ok(())
     }
 
-    fn verify_greedy(
+    fn verify(
         &mut self,
         committed_rows: usize,
         tokens: &[TokenId],
@@ -111,7 +124,7 @@ impl VerifyTarget for ToyTarget {
             }
             selections.push((self.next)(&self.rows[..=position]));
         }
-        Ok(selections)
+        Ok(until_first_difference(tokens, selections))
     }
 }
 
@@ -127,14 +140,7 @@ fn session(
         max_draft_tokens: max_draft.max(1),
         ..SpeculationSettings::default()
     };
-    SpeculativeSession::new(
-        prompt,
-        settings,
-        &GenerationParameters::greedy(),
-        max_new,
-        eos,
-    )
-    .unwrap()
+    SpeculativeSession::new(prompt, settings, max_new, eos).unwrap()
 }
 
 fn run(
@@ -182,32 +188,48 @@ fn ngram_length_is_bounded() {
 }
 
 #[test]
-fn greedy_all_rejected_emits_only_the_target_selection() {
-    let acceptance = accept_greedy(&[4, 5, 6], &[9, 5, 6, 7]).unwrap();
+fn a_first_draft_rejected_emits_only_the_target_selection() {
+    let acceptance = accept_selected(&[4, 5, 6], &[9]).unwrap();
     assert_eq!(acceptance.accepted_drafts, 0);
     assert_eq!(acceptance.emitted, vec![9]);
 }
 
 #[test]
-fn greedy_all_accepted_emits_the_bonus_token() {
-    let acceptance = accept_greedy(&[4, 5], &[4, 5, 8]).unwrap();
+fn all_drafts_accepted_emit_the_bonus_token() {
+    let acceptance = accept_selected(&[4, 5], &[4, 5, 8]).unwrap();
     assert_eq!(acceptance.accepted_drafts, 2);
     assert_eq!(acceptance.emitted, vec![4, 5, 8]);
 }
 
 #[test]
-fn greedy_partial_acceptance_emits_prefix_and_correction() {
-    let acceptance = accept_greedy(&[4, 5, 6, 7], &[4, 5, 2, 0, 1]).unwrap();
+fn a_rejection_in_the_middle_emits_prefix_and_correction() {
+    let acceptance = accept_selected(&[4, 5, 6, 7], &[4, 5, 2]).unwrap();
     assert_eq!(acceptance.accepted_drafts, 2);
     assert_eq!(acceptance.emitted, vec![4, 5, 2]);
 }
 
 #[test]
-fn greedy_rejects_mismatched_selection_count() {
-    assert!(matches!(
-        accept_greedy(&[1, 2], &[1, 2]),
-        Err(SpeculationError::ShapeMismatch { .. })
-    ));
+fn selections_that_do_not_end_at_the_first_difference_are_refused() {
+    for (drafts, selections) in [
+        // Short, and the last selection equals its draft.
+        (&[1, 2][..], &[1, 2][..]),
+        (&[1, 2], &[1]),
+        // Empty.
+        (&[1, 2], &[]),
+        (&[], &[]),
+        // A selection past the first difference.
+        (&[1, 2], &[9, 2, 3]),
+        // One too many after every draft matched.
+        (&[1, 2], &[1, 2, 3, 4]),
+    ] {
+        assert!(
+            matches!(
+                accept_selected(drafts, selections),
+                Err(SpeculationError::ShapeMismatch { .. })
+            ),
+            "{drafts:?} {selections:?}"
+        );
+    }
 }
 
 #[test]
@@ -331,56 +353,21 @@ fn disabled_speculation_is_target_only_with_identical_output() {
 }
 
 #[test]
-fn stochastic_sessions_are_refused_explicitly() {
-    let settings = SpeculationSettings {
+fn a_session_speculates_when_its_settings_enable_it() {
+    let enabled = SpeculationSettings {
         enabled: true,
         ..SpeculationSettings::default()
     };
-    let parameters = GenerationParameters {
-        sampling_enabled: true,
-        greedy: false,
-        temperature: 0.7,
-        ..GenerationParameters::default()
-    };
-    assert!(!settings.applies_to(&parameters));
-    let error = SpeculativeSession::new(&[1, 2], settings, &parameters, 8, Vec::new())
-        .expect_err("stochastic request must not silently run greedy");
-    assert!(
-        matches!(&error, SpeculationError::Unsupported { message } if message.contains("stochastic")),
-        "unexpected error: {error}"
-    );
-    // Greedy requests and disabled speculation keep their behaviour.
-    let greedy = SpeculativeSession::new(
-        &[1, 2],
-        SpeculationSettings {
-            enabled: true,
-            ..SpeculationSettings::default()
-        },
-        &GenerationParameters::greedy(),
-        8,
-        Vec::new(),
-    )
-    .unwrap();
+    assert!(enabled.applies_to());
+    assert!(!SpeculationSettings::default().applies_to());
+    let speculating = SpeculativeSession::new(&[1, 2], enabled, 8, Vec::new()).unwrap();
     assert_eq!(
-        greedy.draft_length(),
+        speculating.draft_length(),
         SpeculationSettings::default().max_draft_tokens
     );
-    let disabled = SpeculativeSession::new(
-        &[1, 2],
-        SpeculationSettings::default(),
-        &GenerationParameters::greedy(),
-        8,
-        Vec::new(),
-    )
-    .unwrap();
+    let disabled =
+        SpeculativeSession::new(&[1, 2], SpeculationSettings::default(), 8, Vec::new()).unwrap();
     assert_eq!(disabled.draft_length(), 0);
-    assert!(
-        SpeculationSettings {
-            enabled: true,
-            ..SpeculationSettings::default()
-        }
-        .applies_to(&GenerationParameters::greedy())
-    );
 }
 
 #[test]

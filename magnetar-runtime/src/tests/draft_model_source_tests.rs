@@ -14,8 +14,8 @@ use crate::speculative_generation::{
 };
 use crate::tokenizer::{SpecialToken, SpecialTokenKind, TokenizerMetadata};
 use crate::{
-    GenerationParameters, ModelDigest, TokenId, TokenIdRange, TokenizerArtifactId, TokenizerFamily,
-    TokenizerId, TokenizerRevision,
+    ModelDigest, TokenId, TokenIdRange, TokenizerArtifactId, TokenizerFamily, TokenizerId,
+    TokenizerRevision,
 };
 
 const VOCAB: u32 = 32;
@@ -140,12 +140,12 @@ struct ToyTarget {
 }
 
 impl VerifyTarget for ToyTarget {
-    fn prefill_greedy(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
+    fn prefill(&mut self, prompt: &[TokenId]) -> Result<TokenId, String> {
         self.committed = prompt.to_vec();
         Ok((self.next)(&self.committed))
     }
 
-    fn verify_greedy(
+    fn verify(
         &mut self,
         committed_rows: usize,
         tokens: &[TokenId],
@@ -160,7 +160,7 @@ impl VerifyTarget for ToyTarget {
             selections.push((self.next)(&sequence));
         }
         self.last_input = tokens.to_vec();
-        Ok(selections)
+        Ok(crate::speculative_generation::tests::until_first_difference(tokens, selections))
     }
 
     fn commit_verified(&mut self, accepted: &[TokenId], _next: TokenId) -> Result<(), String> {
@@ -205,14 +205,6 @@ fn expect_mismatch<T>(result: Result<T, DraftModelAdmissionError>) -> String {
     }
 }
 
-fn greedy() -> GenerationParameters {
-    GenerationParameters {
-        greedy: true,
-        sampling_enabled: false,
-        ..GenerationParameters::default()
-    }
-}
-
 /// Runs one greedy request with an admitted draft source, checking after every
 /// step that the draft's KV agrees with the target's committed rows.
 fn run_admitted(
@@ -238,8 +230,7 @@ fn run_admitted(
         max_draft_tokens: 4,
         ..SpeculationSettings::default()
     };
-    let mut session =
-        SpeculativeSession::new(prompt, settings, &greedy(), max_new, vec![]).unwrap();
+    let mut session = SpeculativeSession::new(prompt, settings, max_new, vec![]).unwrap();
     session.prefill(&mut target).unwrap();
     while session.finish_reason().is_none() {
         let committed_before = session.committed_rows();
