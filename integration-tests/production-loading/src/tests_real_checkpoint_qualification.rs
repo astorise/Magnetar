@@ -497,7 +497,7 @@ fn selected_providers() -> Vec<String> {
     providers
 }
 
-fn env_usize(key: &str, default: usize) -> usize {
+pub(crate) fn env_usize(key: &str, default: usize) -> usize {
     std::env::var(key)
         .ok()
         .map(|value| {
@@ -655,7 +655,7 @@ fn hardware_matrix_never_turns_discovery_or_absence_into_a_capability_claim() {
 
 /// The selected Providers that can run here, honoring
 /// `MAGNETAR_QUALIFICATION_REQUIRE_CUDA=1`.
-fn selected_real_providers() -> Vec<(&'static str, Arc<dyn Provider>)> {
+pub(crate) fn selected_real_providers() -> Vec<(&'static str, Arc<dyn Provider>)> {
     let selected = selected_providers();
     let require_cuda = std::env::var("MAGNETAR_QUALIFICATION_REQUIRE_CUDA").as_deref() == Ok("1");
     let mut providers: Vec<(&'static str, Arc<dyn Provider>)> = Vec::new();
