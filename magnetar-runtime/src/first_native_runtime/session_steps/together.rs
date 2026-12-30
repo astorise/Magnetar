@@ -413,11 +413,14 @@ impl ProductionLoadedModel {
             true,
             None,
         );
-        if output.is_err() {
+        if warms && output.is_ok() {
+            replay.shared_pass_warmed(key);
+        }
+        // This pass failed, or its capture did, or its group may have taken
+        // the place of an older one.
+        if warms || captures || output.is_err() {
             self.execution_engine
                 .release_ended_shared_passes(&mut self.runtime, &executor);
-        } else if warms {
-            replay.shared_pass_warmed(key);
         }
         output
     }

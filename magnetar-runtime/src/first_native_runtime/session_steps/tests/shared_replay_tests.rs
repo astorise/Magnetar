@@ -85,6 +85,17 @@ impl Groups {
         self.executor.state.lock().unwrap().captures.len()
     }
 
+    /// The groups whose passes hold tensors.
+    fn groups_with_tensors(&self) -> usize {
+        let residencies = self.model.runtime.memory().tensor_residencies();
+        residencies
+            .filter_map(|held| held.tensor.as_str().split_once('.'))
+            .map(|(group, _)| group)
+            .filter(|group| group.starts_with("shared-pass-"))
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
     /// Whether the passes left something in the Memory Manager or in the
     /// Provider.
     fn left(&self) -> bool {
@@ -145,7 +156,8 @@ fn groups_that_take_turns_keep_their_recordings() {
     );
 }
 
-/// Only the latest groups keep one, and a dropped capture is released.
+/// Only the latest groups keep one. A dropped capture is released, and the
+/// tensors of its group with it, while the sessions run on.
 #[test]
 fn a_bounded_number_of_groups_keep_a_recording() {
     let mut groups = Groups::of(&["abcdefgh", "hi", "hey you", "hi there"]);
@@ -157,6 +169,7 @@ fn a_bounded_number_of_groups_keep_a_recording() {
         assert_eq!(groups.step(pair), Captured);
         assert_eq!(groups.recordings(), (count + 1).min(4));
         assert_eq!(groups.captures(), groups.recordings());
+        assert_eq!(groups.groups_with_tensors(), groups.recordings());
     }
 }
 
@@ -172,6 +185,7 @@ fn a_group_whose_capture_fails_runs_per_node() {
         assert_eq!(groups.step(&[0, 1, 2]), PerNode);
     }
     assert_eq!(attempts(&groups), before + 1);
+    assert_eq!(groups.groups_with_tensors(), 0);
     groups.executor.fail_capture.store(false, Ordering::Relaxed);
     assert_eq!(groups.step(&[0, 1, 2]), PerNode);
     assert_eq!(groups.step(&[0, 1]), PerNode);
