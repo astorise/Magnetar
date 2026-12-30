@@ -62,6 +62,19 @@ Reading, which is about these cases and no others:
 
 Not run: Gemma at any context but 2048, Mistral 7B at any context but 512, either of them at 4096, and Qwen2.5 0.5B `Q8_0` again at the lengths above.
 
+## The `q4_0` V history
+
+Both runs are on the RTX 3060 of the CI runner, `main` at `92d95519` (which holds the `q4_0` V history and its decode), `bf16/q4_0` (a bfloat16 K beside a `q4_0` V) against the `f32` history, 128 greedy tokens per text, dispatched one at a time through `turboquant-kv-gains.yml`. The older numbers for commit `ed9ba8ce` stay in `quantize-kv-history/design.md` as the first measurement.
+
+| Checkpoint | Tokens | Texts | Same 128 tokens | Same first token | Perplexity change | Mean / max logit error | Time per token, `f32` / `bf16/q4_0` | Run |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen2.5 0.5B `Q8_0` | 512 | 48 | 13 of 48 | 45 of 48 | +0.7545 % | 0.149 / 3.58 | 3.40 / 3.40 ms | [52702301482](https://github.com/astorise/Magnetar/actions/runs/52702301482) |
+| Qwen2.5 0.5B `Q8_0` | 4096 | 8 | 1 of 8 | 8 of 8 | +1.1115 % | 0.153 / 2.15 | 4.50 / 4.23 ms | [52702301482](https://github.com/astorise/Magnetar/actions/runs/52702301482) |
+| Mistral 7B `Q4_K_M` | 512 | 48 | 17 of 48 | 48 of 48 | +0.0202 % | 0.067 / 7.63 | 17.50 / 17.21 ms | [52704701935](https://github.com/astorise/Magnetar/actions/runs/52704701935) |
+| Mistral 7B `Q4_K_M` | 4096 | 8 | 2 of 8 | 8 of 8 | -0.0997 % | 0.069 / 5.22 | 21.73 / 19.74 ms | [52704701935](https://github.com/astorise/Magnetar/actions/runs/52704701935) |
+
+The history is 3.12 times smaller than the `f32` one. Reading, about these cases and no others: A3's opt-in rule (perplexity delta at most 2 %) holds on all four; its default rule (identical greedy tokens on the whole set, perplexity delta at most 0.5 %) fails on all four, because the tokens differ on most texts. So `bf16/q4_0` stays an option, never the default. The decode is guarded by hardware tests: with its zero point changed from 8 to 7, five of them fail ([52713553862](https://github.com/astorise/Magnetar-provider-CUDA/actions/runs/52713553862), listed in task 4.1) and pass on the unchanged `main` ([52532685067](https://github.com/astorise/Magnetar-provider-CUDA/actions/runs/52532685067)). Not run: the other checkpoints of the campaign, and 16384 tokens.
+
 ## Risks / Trade-offs
 
 - [The mixed-storage test needs a model whose weights the Provider can hold both ways] → pick the checkpoint and the two weights in task 2.1 before writing the test, and record why.
