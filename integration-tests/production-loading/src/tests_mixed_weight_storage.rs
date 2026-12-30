@@ -425,7 +425,7 @@ fn mixed_weight_storage_on_cuda() {
     check_mixed_model(
         cuda,
         "the CUDA Provider",
-        CUDA_LOGIT_LIMIT,
+        LOGIT_LIMIT,
         Held {
             // The bits and the one-value f32 placeholder no Kernel reads.
             gate: 2 * MATRIX_VALUES + 4,
@@ -441,13 +441,9 @@ fn mixed_weight_storage_on_cuda() {
 /// this test); the mildest misreads that can be written, the gate's values
 /// rounded to bfloat16 and the down matrix's block scales one F16 step off, gave
 /// 2.2e-3 and 3.6e-4 (`a_misread_of_either_weight_moves_the_logits_by_more_than_the_limit`).
+/// The CUDA Provider, whose Kernels sum on a GPU, gave 1.2e-6 on an RTX 3060
+/// (run 52678369233), so the same limit holds for it.
 const LOGIT_LIMIT: f32 = 1e-4;
-
-/// The same on the CUDA Provider, whose Kernels sum in another order than the
-/// Reference CPU's: set from the run that measured it (see the task notes of
-/// `qualify-reduced-precision-across-models`), and never above the gate's
-/// misread, 2.2e-3.
-const CUDA_LOGIT_LIMIT: f32 = 1e-3;
 
 #[test]
 fn a_weight_with_one_value_f16_cannot_hold_is_held_as_f32() {
