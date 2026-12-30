@@ -46,6 +46,14 @@ impl FirstNativeStepSession {
     }
 }
 
+/// One row of a shared pass.
+pub(super) struct PassRow<'a> {
+    pub(super) session: &'a mut FirstNativeStepSession,
+    /// What the session's token may be selected with where the logits are
+    /// ([`StepSelector::for_device`]). `None` when it needs its logits.
+    pub(super) selecting: Option<&'a SamplingRequest>,
+}
+
 impl ProductionLoadedModel {
     /// The most sessions that one decode pass serves on this model, or why
     /// each session decodes in a pass of its own. It is what an operator who
@@ -105,13 +113,17 @@ impl ProductionLoadedModel {
 
     /// Runs the next decode step of `sessions` in one pass. Each session's
     /// step then awaits its token, as after [`Self::step_decode`], with the
-    /// logits of its own row. Their KV history must be kept in place.
+    /// logits of its own row, or with the Device's selection from them. Their
+    /// KV history must be kept in place.
     pub(super) fn step_decode_together(
         &mut self,
-        sessions: &mut [&mut FirstNativeStepSession],
+        mut pass: Vec<PassRow<'_>>,
     ) -> Result<(), NotShared> {
         // A group replays its last pass in whatever order it comes.
-        sessions.sort_by_cached_key(|session| self.store_holder(session));
+        pass.sort_by_cached_key(|row| self.store_holder(row.session));
+        let (mut sessions, selecting): (Vec<_>, Vec<_>) = (pass.into_iter())
+            .map(|row| (row.session, row.selecting))
+            .unzip();
         let unsupported = |reason: &str| NotShared::Unsupported(reason.into());
         // What stops one session is its own step's to report.
         let refused = |error: InferenceApiError| NotShared::Unsupported(error.to_string());
@@ -202,6 +214,14 @@ impl ProductionLoadedModel {
                 HostTensor::new([rows as u64], positions).map_err(runtime_generation_failed)?,
             ),
         ];
+        let vocab = self.fixture.config.architecture.vocabulary_size as usize;
+        // One row that needs its logits brings those of all rows to the host.
+        let selecting: Option<Vec<_>> = (selecting.into_iter())
+            .map(|sampling| {
+                let stats = self.step_replay.device_selection_stats_handle();
+                crate::sampling::device_selection_plan_counted(sampling?, vocab, stats)
+            })
+            .collect();
         let first_rows = sessions[0].committed_rows();
         let key = SharedPassKey {
             graph: graphs.memo.fingerprint(&graphs.graph).clone(),
@@ -237,30 +257,33 @@ impl ProductionLoadedModel {
                 inputs,
                 stores: PassStores::Rows(resident_bindings),
                 position: first_rows,
+                selecting: selecting.unwrap_or_default(),
             },
             &mut plan,
             &mut events,
         );
         self.runtime.phase_ledger_mut().end_step();
-        let (dispatch, mut bindings, _, provider) = ran?;
-        let vocab = self.fixture.config.architecture.vocabulary_size as usize;
-        let logits = bindings
-            .remove(&TensorEdgeId::new("logits"))
-            .filter(|logits| vocab > 0 && logits.data.len() == vocab * rows)
-            .ok_or_else(|| InferenceApiError::GenerationFailed {
-                reason: "the pass did not produce one logits row per session".into(),
-            })?;
+        let ((dispatch, mut bindings, _, provider), selected) = ran?;
+        // The Device settled the first rows, and the host reads the others.
+        let read = rows - selected.len();
+        let logits = if read == 0 {
+            Vec::new()
+        } else {
+            (bindings.remove(&TensorEdgeId::new("logits")))
+                .map(|logits| logits.data)
+                .filter(|logits| vocab > 0 && logits.len() == vocab * rows)
+                .ok_or_else(|| InferenceApiError::GenerationFailed {
+                    reason: "the pass did not produce one logits row per session".into(),
+                })?
+        };
         self.step_replay.count_device_selection(|stats| {
             stats.decode_steps += rows as u64;
-            stats.full_row_readbacks += rows as u64;
-            stats.logit_values_read += logits.data.len() as u64;
+            stats.full_row_readbacks += read as u64;
+            stats.logit_values_read += logits.len() as u64;
         });
 
-        for ((session, mut state), row) in sessions
-            .iter_mut()
-            .zip(states)
-            .zip(logits.data.chunks_exact(vocab))
-        {
+        let mut selected = selected.into_iter();
+        for (row, (session, mut state)) in sessions.iter_mut().zip(states).enumerate() {
             let held = session.committed_rows();
             for layer in state.layer_kv.values_mut() {
                 layer.rows = Some(held + 1);
@@ -283,10 +306,15 @@ impl ProductionLoadedModel {
             self.execution_engine
                 .store_pending_kv_state(&session.request, state)?;
             count_pinned_dispatches(session, &events);
-            session.pending = Some(
-                RuntimeModelExecutionStep::new(row.to_vec(), evidence)
-                    .with_kv_commit(RuntimeKvCacheCommit::DecodeAppended { cache, tokens: 1 }),
-            );
+            let device_selection = selected.next();
+            let logits = match device_selection {
+                Some(_) => Vec::new(),
+                None => logits[row * vocab..][..vocab].to_vec(),
+            };
+            let mut step = RuntimeModelExecutionStep::new(logits, evidence)
+                .with_kv_commit(RuntimeKvCacheCommit::DecodeAppended { cache, tokens: 1 });
+            step.device_selection = device_selection;
+            session.pending = Some(step);
             session.phase = FirstNativeStepPhase::DecodePending;
         }
         Ok(())

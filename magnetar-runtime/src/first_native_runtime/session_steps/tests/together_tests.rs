@@ -1,6 +1,6 @@
 //! Unit tests: one decode step of several sessions in one pass.
 
-use super::super::together::NotShared;
+use super::super::together::{NotShared, PassRow};
 use super::*;
 
 /// Three layers whose two query heads share one KV head.
@@ -31,12 +31,22 @@ pub(super) fn prefilled(
         .collect()
 }
 
+/// The rows of a pass over `sessions`, which gives each one its logits.
+pub(super) fn rows<'a>(
+    sessions: impl IntoIterator<Item = &'a mut FirstNativeStepSession>,
+) -> Vec<PassRow<'a>> {
+    let row = |session| PassRow {
+        session,
+        selecting: None,
+    };
+    sessions.into_iter().map(row).collect()
+}
+
 pub(super) fn together(
     model: &mut ProductionLoadedModel,
     sessions: &mut [FirstNativeStepSession],
 ) -> Result<Vec<Vec<f32>>, NotShared> {
-    let mut steps: Vec<_> = sessions.iter_mut().collect();
-    model.step_decode_together(&mut steps)?;
+    model.step_decode_together(rows(sessions.iter_mut()))?;
     Ok(sessions
         .iter()
         .map(|session| session.pending.as_ref().expect("a step").logits.clone())
@@ -337,16 +347,16 @@ fn each_adapter_set_gets_its_own_pass() {
             let first = executor.prefill(&whole).expect("the prompt is complete");
             assert_eq!(token(first), expected[0], "{id}");
         }
-        let ran = executor.decode_together(&ids);
+        let mut ran = executor.decode_together(&ids);
+        assert_eq!(ids.len() - ran.len(), alone, "{count} sessions");
         assert_eq!(executor.shared_passes, passes, "{count} sessions");
         for id in &ids {
-            let second = match ran.get(id) {
-                Some(millis) => executor.select_decoded(*id, *millis),
+            let second = match ran.remove(id) {
+                Some(shared) => executor.select_decoded(*id, shared),
                 None => executor.decode(*id, false),
             };
             assert_eq!(token(second), expected[1], "{id}");
         }
-        assert_eq!(ids.len() - ran.len(), alone, "{count} sessions");
     }
 }
 
