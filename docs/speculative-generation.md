@@ -43,31 +43,39 @@ One limit: this assumes that the Provider computes the same output for a token
 alone and for a token in a pass. When it rounds the two differently, two tokens
 that are almost equally likely can be exchanged.
 
+This was checked on the Reference CPU, with tokens selected by the host and by a
+test Device, and on the optimized CPU Provider with the requests below. No GPU
+has been compared yet.
+
 ## What it gains
 
-`Qwen2.5-0.5B-Instruct` in f32 on the optimized CPU Provider, four cloud cores,
-answers of 150 tokens, 5 repeats. Tokens per second after the first one: median
-and range for greedy selection, then the medians of three seeds for sampling
-(temperature 0.7, `top_p` 0.9).
+`Qwen2.5-0.5B-Instruct` in f32 on the optimized CPU Provider, on a hosted runner
+of GitHub with 4 CPUs (AMD EPYC 9V74), answers of 150 tokens. Tokens per second
+after the first one: median and range of 5 runs. Sampling is at temperature 0.7,
+`top_p` 0.9 and seed 1.
 
 | Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
 |---|---|---|---|---|
-| Rewrite a Python class | greedy | 41.1 (30.9–41.6) | 70.0 (66.2–76.1) | 83.9 (76.5–86.0) |
-| | sampled | 37.3–39.6 | 64.4–68.4 | 74.4–77.8 |
-| Turn a list into JSON | greedy | 34.3 (27.2–43.5) | 30.1 (27.2–39.4) | 31.4 (26.6–41.8) |
-| | sampled | 29.9–33.3 | 25.0–31.7 | 29.0–34.9 |
-| Write a story | greedy | 38.7 (36.1–42.2) | 38.8 (34.7–40.5) | 38.5 (28.9–40.5) |
-| | sampled | 36.4–39.0 | 36.1–37.9 | 36.1–38.1 |
+| Rewrite a Python class | greedy | 29.8 (28.2–30.2) | 52.4 (50.2–53.3) | 53.4 (50.8–54.4) |
+| | sampled | 28.3 (27.5–28.6) | 49.4 (49.0–50.6) | 50.5 (49.2–51.6) |
+| Turn a list into JSON | greedy | 29.5 (28.6–29.7) | 28.7 (28.5–29.0) | 28.8 (27.9–29.0) |
+| | sampled | 28.2 (26.2–28.2) | 27.2 (26.0–27.8) | 27.2 (26.4–28.0) |
+| Write a story | greedy | 29.6 (28.3–29.9) | 28.6 (26.9–29.0) | 28.2 (27.8–29.0) |
+| | sampled | 28.0 (27.2–28.7) | 27.5 (27.1–27.8) | 27.0 (26.4–27.5) |
 
-Every run gave exactly the tokens of the run without speculation.
+Every run gave exactly the tokens of the run without speculation: 90 runs, for
+the three requests, the two selections, 2, 4 and 7 guesses, and 5 runs of each.
+The requests and the timing are the test `real_checkpoint_speculation` of
+`integration-tests/production-loading`, and the figures are those of
+[run 52841951763](https://github.com/astorise/Magnetar/actions/runs/52841951763).
 
 - **Text copied from the prompt gains.** Of 137 tokens guessed for the class, 108
   were right.
-- **Other text gains nothing.** Few guesses are made, and a step without a guess
-  costs what it costs without speculation.
-- **The JSON gains nothing yet.** Its first guesses, taken from the prompt, are
-  mostly wrong (3 right of 13). The request then stops guessing for good, before
-  its own structure starts to repeat.
+- **Other text loses a little**, 2 to 5 %. Its few guesses are nearly all wrong.
+  A step without a guess costs what it costs without speculation.
+- **The JSON stops guessing too soon.** Its first guesses, taken from the prompt,
+  are mostly wrong (3 right of 13). The request then stops for good, before its
+  own structure starts to repeat.
 - **The first token does not come sooner.** Only the tokens after it are guessed.
 
 These figures are for one CPU. A GPU has not been measured yet.
