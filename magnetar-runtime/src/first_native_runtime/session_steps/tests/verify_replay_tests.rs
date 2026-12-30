@@ -1,6 +1,5 @@
 //! Unit tests: the verification passes of a session, recorded and replayed.
 
-use super::arrivals_tests::model_on_a_device;
 use super::shared_replay_tests::Ran::{self, *};
 use super::together_tests::{bits, prefilled};
 use super::*;
@@ -26,9 +25,23 @@ impl Verified {
 
     /// [`Self::of`], the model changed by `set_up` before its first request.
     fn set_up(max_new: usize, set_up: impl Fn(&mut ProductionLoadedModel)) -> Self {
-        let (mut model, executor) = model_on_a_device();
+        Self::over(production_shaped_canonical_fixture, max_new, set_up)
+    }
+
+    /// [`Self::set_up`], for the model of `parts`.
+    fn over(
+        parts: fn() -> (E2eFixture, ProductionIntegrationPayloadSource),
+        max_new: usize,
+        set_up: impl Fn(&mut ProductionLoadedModel),
+    ) -> Self {
+        let executor = Arc::new(ReplayingExecutor::new());
         executor.follow_storage.store(true, Ordering::Relaxed);
-        let mut reference = loaded_model();
+        let provider = ReplayingProvider {
+            inner: ReferenceCpuProvider::new(),
+            executor: executor.clone(),
+        };
+        let mut model = loaded_model_on(parts(), Arc::new(provider));
+        let mut reference = loaded_model_over(parts());
         set_up(&mut model);
         set_up(&mut reference);
         Self {
@@ -234,6 +247,17 @@ fn a_model_that_does_not_replay_records_no_verification_pass() {
     let mut verified = Verified::set_up(MAX_NEW, |model| model.set_step_replay(false));
     for accepted in [0, 1, 2] {
         assert_eq!(verified.verify(2, accepted), PerNode);
+    }
+    assert!(!verified.left());
+}
+
+/// A recurrent state is another tensor after each step, which a replay would
+/// not read: such a model runs its passes per node, each with its own rows.
+#[test]
+fn the_passes_of_a_recurrent_model_are_not_recorded() {
+    let mut verified = Verified::over(|| hybrid_canonical_fixture(2), MAX_NEW, |_| ());
+    for accepted in [3, 0, 2, 3] {
+        assert_eq!(verified.verify(3, accepted), PerNode);
     }
     assert!(!verified.left());
 }

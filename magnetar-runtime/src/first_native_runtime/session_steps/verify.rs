@@ -484,6 +484,7 @@ impl ProductionLoadedModel {
 
 /// The numbers of drafts whose passes are recorded: those the draft length
 /// moves among, up to the most a request may ask for.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 const RECORDED_DRAFTS: [usize; 4] = [1, 2, 4, MAX_SPECULATIVE_DRAFT_TOKENS];
 
 /// The rows of the smallest recorded pass that holds `length` tokens, the

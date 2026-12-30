@@ -1366,6 +1366,56 @@ pub(super) fn production_shaped_canonical_fixture()
     production_shaped_fixture(e2e_fixture_config())
 }
 
+/// The canonical fixture with `layer_count` layers, the first a gated-delta
+/// linear-attention one, which keeps a convolution and a delta-rule state and
+/// no K/V, and synthetic weights for that geometry.
+pub(super) fn hybrid_canonical_fixture(
+    layer_count: u64,
+) -> (E2eFixture, ProductionIntegrationPayloadSource) {
+    let mut config = crate::e2e_fixture_config();
+    config.architecture.layer_count = layer_count;
+    config.linear_attention = Some(crate::LinearAttentionConfig {
+        layers: (0..layer_count).map(|layer| layer == 0).collect(),
+        key_heads: 1,
+        value_heads: 2,
+        key_head_dim: 4,
+        value_head_dim: 4,
+        conv_kernel: 3,
+    });
+    config.attention_output_gate = true;
+    config.norm_weight_offset = Some(1.0);
+    config.tied_embeddings = false;
+    let architecture = architecture_config_from_first_native_model_config(&config);
+
+    let (mut fixture, mut payload) = production_shaped_canonical_fixture();
+    let template = fixture.manifest.tensors[0].clone();
+    fixture.manifest.tensors.clear();
+    payload.bytes_by_name.clear();
+    let mut offset = 0;
+    for (name, shape) in weight_shapes_for_architecture_config(&architecture) {
+        let count = shape.iter().product::<u64>();
+        let norm = name.contains("norm");
+        let bytes: Vec<u8> = (0..count)
+            .flat_map(|index| {
+                let step = ((index * 7 + name.len() as u64) % 13) as f32 - 6.0;
+                let value = if norm { 0.01 * step } else { 0.05 * step };
+                value.to_le_bytes()
+            })
+            .collect();
+        let mut tensor = template.clone();
+        tensor.name = name.clone();
+        tensor.shape = shape;
+        tensor.offset_bytes = Some(offset);
+        tensor.size_bytes = Some(bytes.len() as u64);
+        offset += bytes.len() as u64;
+        fixture.manifest.tensors.push(tensor);
+        payload.bytes_by_name.insert(name, bytes);
+    }
+    fixture.manifest.architecture_config = Some(architecture);
+    fixture.config = config;
+    (fixture, payload)
+}
+
 /// [`production_shaped_canonical_fixture`] for `config` (an untied
 /// `lm_head`).
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
