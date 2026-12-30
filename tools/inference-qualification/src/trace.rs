@@ -127,7 +127,7 @@ impl GenerationTrace {
             end_to_end_latency_ms,
             request_throughput_tokens_per_second: (generated_tokens > 0
                 && end_to_end_latency_ms > 0.0)
-                .then(|| generated_tokens as f64 / (end_to_end_latency_ms / 1_000.0)),
+                .then_some(generated_tokens as f64 / (end_to_end_latency_ms / 1_000.0)),
             decode_throughput_tokens_per_second: decode_span_ms
                 .filter(|span| *span > 0.0)
                 .map(|span| (generated_tokens - 1) as f64 / (span / 1_000.0)),
