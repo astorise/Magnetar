@@ -110,7 +110,7 @@ impl AcceptanceWindow {
             .steps
             .iter()
             .fold((0usize, 0usize), |(d, a), (sd, sa)| (d + sd, a + sa));
-        (drafted > 0).then(|| accepted as f64 / drafted as f64)
+        (drafted > 0).then_some(accepted as f64 / drafted as f64)
     }
 }
 

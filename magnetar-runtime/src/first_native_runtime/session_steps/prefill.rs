@@ -11,6 +11,13 @@ use super::*;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 impl ProductionLoadedModel {
+    /// Releases the KV stores the engine keeps for later requests. Says whether
+    /// there were any.
+    pub(super) fn release_free_kv_sets(&mut self) -> bool {
+        self.execution_engine
+            .release_free_kv_sets(&mut self.runtime)
+    }
+
     /// Prefills the next `rows` prompt rows of a session as one pass at their
     /// absolute position. The first span fixes the pass length for the whole
     /// prompt. Returns `None` while the prompt is still arriving, and the last
