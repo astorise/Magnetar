@@ -6873,6 +6873,9 @@ pub(super) struct ReplayingExecutor {
     /// Refuses to replay a capture once the storage of a resource it read or
     /// wrote was replaced, as the CUDA Provider does.
     pub(super) follow_storage: AtomicBool,
+    /// Offers no operator that serves a row of each of several sessions, so
+    /// that each one decodes in steps of its own.
+    pub(super) one_session_a_step: AtomicBool,
     /// Refuses to begin a capture for lack of memory, as a Provider that
     /// cannot reserve the memory a capture needs.
     pub(super) refuse_capture_memory: AtomicBool,
@@ -6966,6 +6969,7 @@ impl ReplayingExecutor {
             fail_submission_in: AtomicU64::new(0),
             invalidate_next_replay: AtomicBool::new(false),
             follow_storage: AtomicBool::new(false),
+            one_session_a_step: AtomicBool::new(false),
             refuse_capture_memory: AtomicBool::new(false),
             capture_attempts: AtomicU64::new(0),
             select_greedy: AtomicBool::new(false),
@@ -7560,7 +7564,11 @@ impl Provider for ReplayingProvider {
         self.inner.devices()
     }
     fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
-        self.inner.kernel_advertisements()
+        let mut advertisements = self.inner.kernel_advertisements();
+        if self.executor.one_session_a_step.load(Ordering::Relaxed) {
+            advertisements.retain(|kernel| !kernel.id.name.ends_with("-by-row"));
+        }
+        advertisements
     }
     fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {
         Some(self.executor.clone())

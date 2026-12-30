@@ -486,10 +486,12 @@ pub(super) fn dispatch_first_native_graph_node(
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
         }
-        "rope" => {
-            if inputs.len() != 1 {
+        "rope" | "rope-by-row" => {
+            let by_row = node.operator.name() == "rope-by-row";
+            let expected = 1 + usize::from(by_row);
+            if inputs.len() != expected {
                 return Err(InferenceApiError::GraphPlanningFailed {
-                    reason: format!("graph node '{node_id}' expects 1 rope input"),
+                    reason: format!("graph node '{node_id}' expects {expected} rope input(s)"),
                 });
             }
             // A single Kernel invocation now rotates every head block at
@@ -558,9 +560,15 @@ pub(super) fn dispatch_first_native_graph_node(
                     });
                 }
             };
-            let position_offset = absolute_position_override
-                .map(Ok)
-                .unwrap_or_else(|| node_attribute_u64(node, "position_offset"))?;
+            let positions = if by_row {
+                super::dispatch::RopePositions::ByRow(inputs.remove(0))
+            } else {
+                super::dispatch::RopePositions::From(
+                    absolute_position_override
+                        .map(Ok)
+                        .unwrap_or_else(|| node_attribute_u64(node, "position_offset"))?,
+                )
+            };
             // Per-frequency scaling is model-family
             // semantics: the Model Component declares it on the node and the
             // Runtime forwards it unchanged, never deriving it itself.
@@ -624,7 +632,7 @@ pub(super) fn dispatch_first_native_graph_node(
                 frequency_scaling.as_ref(),
                 yarn.as_ref(),
                 partial_rotary_factor,
-                position_offset,
+                positions,
                 (!output_has_kv_semantics).then_some(output_target),
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
@@ -1333,6 +1341,34 @@ pub(super) fn dispatch_first_native_graph_node(
                 &node.attributes,
                 Some(output_target),
                 key_count,
+            )
+            .map(|(dispatch, value)| (dispatch, vec![value]))
+        }
+        // The graph rewrite set every attribute, so the node's are the
+        // Kernel's (`share_decode_graph`).
+        "attention-by-row" => {
+            let output_descriptor = match inputs.first() {
+                Some(q) => f32_tensor_descriptor_from_shape(q.shape()),
+                None => {
+                    return Err(InferenceApiError::GraphPlanningFailed {
+                        reason: format!("graph node '{node_id}' has no attention inputs"),
+                    });
+                }
+            };
+            let resources = ["q", "k", "v", "rows"]
+                .into_iter()
+                .chain(std::iter::repeat("store"))
+                .zip(inputs)
+                .map(|(role, value)| node_input_resource(node_id, role, value))
+                .collect();
+            dispatch_reference_cpu_operator_pre_admitted(
+                ctx,
+                node_id,
+                dispatch_operator_id("attention-by-row", OperatorFamily::Attention),
+                resources,
+                output_descriptor,
+                Some(output_target),
+                node.attributes.clone(),
             )
             .map(|(dispatch, value)| (dispatch, vec![value]))
         }
@@ -2344,6 +2380,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "row-scale"
                 | "activation"
                 | "attention"
+                | "attention-by-row"
                 | "encoder-attention"
                 | "gelu"
                 | "gelu-exact"
@@ -2355,6 +2392,7 @@ pub(super) fn execute_first_native_graph_nodes(
                 | "embedding"
                 | "rmsnorm"
                 | "rope"
+                | "rope-by-row"
                 | "concat"
                 // Reads only its input's shape (`support-qwen38-flash-next`).
                 | "split"
@@ -2407,6 +2445,17 @@ pub(super) fn execute_first_native_graph_nodes(
                 }
             }
             let value = match bindings.get(edge_id) {
+                // The Kernel writes the stores of `attention-by-row` in
+                // place: it gets the sessions' own, never a copy read here.
+                Some((resource_id, shape))
+                    if node.operator.name() == "attention-by-row"
+                        && input_index >= crate::operator::ATTENTION_BY_ROW_LEADING_INPUTS =>
+                {
+                    NodeValue::Resident {
+                        id: resource_id.clone(),
+                        shape: shape.clone(),
+                    }
+                }
                 Some((resource_id, shape)) => {
                     let value = dispatch_ctx
                         .provider

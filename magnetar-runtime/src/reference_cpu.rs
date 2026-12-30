@@ -150,6 +150,7 @@ use crate::operator::{
     ROPE_PARTIAL_ROTARY_FEATURE, ROPE_YARN_FREQUENCY_SCALING_FEATURE, RopeBandedFrequencyScaling,
     RopeYarnFrequencyScaling, SPLIT_PER_HEAD_FEATURE, TensorLayoutKind, TensorRole, concat_axis,
 };
+use crate::operator_semantics::{AttentionByRow, row_positions};
 pub use crate::operator_semantics::{
     MOE_EXPERT_COUNT_ATTRIBUTE, MOE_EXPERT_FIRST_ATTRIBUTE, MoeRouting, NATIVE_CPU_PROVIDER_NAME,
     batched_matmul, moe_experts, moe_experts_local, moe_local_experts, moe_route, row_scale,
@@ -624,6 +625,33 @@ pub fn rope_scaled(
     frequencies: RopeFrequencies<'_>,
     partial_rotary_factor: Option<f32>,
 ) -> Result<HostTensor, ReferenceCpuError> {
+    rope_at(
+        input,
+        base,
+        scale,
+        dimension,
+        |row| position_offset as usize + row,
+        head_count,
+        pairing,
+        frequencies,
+        partial_rotary_factor,
+    )
+}
+
+/// [`rope_scaled`] whose row `row` stands at `position_of(row)`: the rows of
+/// one sequence, or one row of as many sequences (`rope-by-row`).
+#[allow(clippy::too_many_arguments)]
+fn rope_at(
+    input: &HostTensor,
+    base: f32,
+    scale: f32,
+    dimension: u64,
+    position_of: impl Fn(usize) -> usize,
+    head_count: u64,
+    pairing: RopePairing,
+    frequencies: RopeFrequencies<'_>,
+    partial_rotary_factor: Option<f32>,
+) -> Result<HostTensor, ReferenceCpuError> {
     if partial_rotary_factor
         .is_some_and(|factor| !(factor.is_finite() && factor > 0.0 && factor <= 1.0))
     {
@@ -672,7 +700,7 @@ pub fn rope_scaled(
     let table = frequencies.table(base, dimension, rotated_pairs.min(half));
     let amplitude = frequencies.amplitude();
     for row in 0..rows as usize {
-        let position = ((position_offset as usize + row) as f32) * scale;
+        let position = (position_of(row) as f32) * scale;
         let row_start = row * cols as usize;
         for head in 0..head_count as usize {
             let col_base = row_start + head * head_width;
@@ -1617,6 +1645,20 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
             ROPE_YARN_FREQUENCY_SCALING_FEATURE,
         ],
     );
+    // The decode step of several sessions (`decode-sessions-in-one-pass`).
+    let rope_by_row = with_features(
+        "rope-by-row",
+        OperatorFamily::PositionEncoding,
+        &[
+            ROPE_BANDED_FREQUENCY_SCALING_FEATURE,
+            ROPE_PARTIAL_ROTARY_FEATURE,
+            ROPE_YARN_FREQUENCY_SCALING_FEATURE,
+        ],
+    );
+    let mut attention_by_row =
+        baseline_advertisement("attention-by-row", OperatorFamily::Attention);
+    attention_by_row.workspace = attention.workspace.clone();
+    attention_by_row.browser_compatible = false;
     let concat = with_features("concat", OperatorFamily::Tensor, &[CONCAT_HEADS_FEATURE]);
 
     vec![
@@ -1631,7 +1673,9 @@ pub fn reference_cpu_kernel_advertisements() -> Vec<KernelAdvertisement> {
         embedding,
         rmsnorm,
         rope,
+        rope_by_row,
         attention,
+        attention_by_row,
         baseline_advertisement("encoder-attention", OperatorFamily::Attention),
         baseline_advertisement("differential-attention", OperatorFamily::Attention),
         baseline_advertisement(
@@ -3202,6 +3246,83 @@ impl ReferenceCpuExecutor {
         Ok(())
     }
 
+    /// `attention-by-row`: writes each row of K and V after the rows its
+    /// session holds, in place, then runs `attention` for that session's query
+    /// over its own rows. Every row is checked before the first one is written.
+    fn attention_by_row(&self, invocation: &KernelInvocation) -> Result<HostTensor, KernelError> {
+        let shapes: Vec<&[u64]> = invocation
+            .inputs
+            .iter()
+            .map(|input| &input.resource.descriptor.shape.dimensions[..])
+            .collect();
+        let config =
+            AttentionByRow::new(&invocation.attributes, &shapes).map_err(KernelError::from)?;
+        let [q, k, v, held] = [0, 1, 2, 3].map(|index| self.input_tensor(invocation, index));
+        let (q, k, v) = (q?, k?, v?);
+        let held = row_positions(&held?, config.rows).map_err(KernelError::from)?;
+        let stores = &invocation.inputs[crate::operator::ATTENTION_BY_ROW_LEADING_INPUTS..];
+        let failed = |reason: String| KernelError::KernelExecutionFailed { reason };
+        let ids: BTreeSet<_> = stores.iter().map(|store| &store.resource.id).collect();
+        if ids.len() != stores.len() {
+            return Err(failed("two rows of attention-by-row share a store".into()));
+        }
+        let width = config.kv_width() as usize;
+        let mut storage = self.storage.lock().unwrap();
+        for (index, store) in stores.iter().enumerate() {
+            let capacity = store.resource.descriptor.shape.dimensions[0];
+            config
+                .check_room(index / 2, held[index / 2], capacity)
+                .map_err(KernelError::from)?;
+            match storage.get(&store.resource.id) {
+                Some(StoredTensor::Host(tensor))
+                    if tensor.shape == store.resource.descriptor.shape.dimensions => {}
+                _ => {
+                    return Err(failed(format!(
+                        "'{}' is not an f32 KV store of the shape given",
+                        store.resource.id
+                    )));
+                }
+            }
+        }
+        let row_of = |tensor: &HostTensor, row: usize| {
+            let width = tensor.shape[1] as usize;
+            HostTensor::new(
+                [1, width as u64],
+                tensor.data[row * width..(row + 1) * width].to_vec(),
+            )
+        };
+        let mut output = Vec::with_capacity(q.data.len());
+        for (row, &rows_held) in held.iter().enumerate() {
+            let end = (rows_held as usize + 1) * width;
+            let mut keys_and_values = Vec::with_capacity(2);
+            for (store, rows) in stores[2 * row..2 * row + 2].iter().zip([&k, &v]) {
+                let Some(StoredTensor::Host(tensor)) = storage.get_mut(&store.resource.id) else {
+                    return Err(failed(format!("'{}' was released", store.resource.id)));
+                };
+                tensor.data[end - width..end]
+                    .copy_from_slice(&rows.data[row * width..(row + 1) * width]);
+                keys_and_values.push(
+                    HostTensor::new([rows_held + 1, width as u64], tensor.data[..end].to_vec())
+                        .map_err(KernelError::from)?,
+                );
+            }
+            let attended = attention_scaled(
+                &row_of(&q, row).map_err(KernelError::from)?,
+                &keys_and_values[0],
+                &keys_and_values[1],
+                config.head_count,
+                config.head_dimension,
+                Some(config.kv_head_count),
+                config.window_size,
+                true,
+                config.scale,
+            )
+            .map_err(KernelError::from)?;
+            output.extend(attended.data);
+        }
+        HostTensor::new(q.shape.clone(), output).map_err(KernelError::from)
+    }
+
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
         let name = invocation.kernel.name.as_str();
         #[cfg(test)]
@@ -3505,8 +3626,17 @@ impl ReferenceCpuExecutor {
                     .map_err(KernelError::from)?,
                 }
             }
-            "rope" => {
+            "rope" | "rope-by-row" => {
                 let input = self.input_tensor(invocation, 0)?;
+                // One position per row, each row being a session's next token.
+                let row_positions = match name {
+                    "rope-by-row" => {
+                        let (rows, _) = input.rows_cols().map_err(KernelError::from)?;
+                        let positions = self.input_tensor(invocation, 1)?;
+                        Some(row_positions(&positions, rows).map_err(KernelError::from)?)
+                    }
+                    _ => None,
+                };
                 let base = Self::attribute_float(&invocation.attributes, "base", 10000.0);
                 let scale = Self::attribute_float(&invocation.attributes, "scale", 1.0);
                 let dimension = Self::attribute_integer(&invocation.attributes, "dimension")
@@ -3583,12 +3713,15 @@ impl ReferenceCpuExecutor {
                     (Some(yarn), _) => RopeFrequencies::Yarn(yarn),
                     (None, banded) => RopeFrequencies::from_banded(banded.as_ref()),
                 };
-                rope_scaled(
+                rope_at(
                     &input,
                     base,
                     scale,
                     dimension,
-                    position_offset,
+                    |row| match &row_positions {
+                        Some(positions) => positions[row] as usize,
+                        None => position_offset as usize + row,
+                    },
                     head_count,
                     pairing,
                     frequencies,
@@ -3596,6 +3729,7 @@ impl ReferenceCpuExecutor {
                 )
                 .map_err(KernelError::from)?
             }
+            "attention-by-row" => self.attention_by_row(invocation)?,
             // Qwen4-Exp's blocks (`support-qwen38-flash-next` lot 3), through
             // the shared semantics.
             name @ ("gated-residual"

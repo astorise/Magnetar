@@ -28,16 +28,19 @@ pub enum ServedUpdate {
 ///
 /// Every [`Self::step`] gives each decoding session one token and lets the
 /// waiting prompts advance by a bounded number of rows, so a long answer or a
-/// long prompt does not hold the others back. The steps of the sessions run one
-/// after the other on the Device: this shares its time, it is not a tensor
-/// batch, and the sessions together get no more tokens per second.
+/// long prompt does not hold the others back. Where the model and its Provider
+/// can, one pass computes the next token of all the decoding sessions. The
+/// prompts always run one after the other, and so do the decode steps
+/// elsewhere: the sessions then share the Device's time and get no more tokens
+/// per second together than one would alone.
 ///
 /// Each session gets the tokens [`ProductionLoadedModel::generate_streaming`]
-/// gives its request, whatever runs beside it. Dropping this cancels the
+/// gives its request, whatever runs beside it, on a Provider whose Kernels
+/// compute a row alike alone and among others, as the Reference CPU's do. Dropping this cancels the
 /// sessions left and releases their KV.
 pub struct ProductionServing<'a> {
     pub(super) scheduler: ContinuousServingLoop,
-    executor: StepServingExecutor<'a>,
+    pub(super) executor: StepServingExecutor<'a>,
     /// The text of each session that is not over.
     streams: BTreeMap<ServingSessionId, TextDeltas<FixtureTokenizer>>,
     next_id: u64,

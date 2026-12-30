@@ -2666,9 +2666,18 @@ pub(super) fn dispatch_qwen_rope(
         frequency_scaling,
         None,
         None,
-        position_offset,
+        RopePositions::From(position_offset),
         output_target,
     )
+}
+
+/// Where the rows of a rotation stand.
+pub(super) enum RopePositions {
+    /// Consecutive tokens of one sequence, the first at this position.
+    From(u64),
+    /// One token of as many sessions, each at its own position
+    /// (`rope-by-row`, `decode-sessions-in-one-pass`).
+    ByRow(NodeValue),
 }
 
 /// [`dispatch_qwen_rope`] for a graph node, with its partial rotation
@@ -2685,7 +2694,7 @@ pub(super) fn dispatch_rope_node(
     frequency_scaling: Option<&crate::operator::RopeBandedFrequencyScaling>,
     yarn: Option<&crate::operator::RopeYarnFrequencyScaling>,
     partial_rotary_factor: Option<f64>,
-    position_offset: u64,
+    positions: RopePositions,
     output_target: Option<OutputTarget>,
 ) -> Result<(KernelDispatchResult, NodeValue), InferenceApiError> {
     let mut attributes = BTreeMap::new();
@@ -2710,14 +2719,20 @@ pub(super) fn dispatch_rope_node(
         "dimension".into(),
         OperatorAttributeValue::Integer(rope_config.dimension as i64),
     );
-    attributes.insert(
-        "position_mode".into(),
-        OperatorAttributeValue::String(rope_config.position_mode.as_str().into()),
-    );
-    attributes.insert(
-        "position_offset".into(),
-        OperatorAttributeValue::Integer(position_offset as i64),
-    );
+    let operator = match &positions {
+        RopePositions::From(position_offset) => {
+            attributes.insert(
+                "position_mode".into(),
+                OperatorAttributeValue::String(rope_config.position_mode.as_str().into()),
+            );
+            attributes.insert(
+                "position_offset".into(),
+                OperatorAttributeValue::Integer(*position_offset as i64),
+            );
+            "rope"
+        }
+        RopePositions::ByRow(_) => "rope-by-row",
+    };
     attributes.insert(
         "head_count".into(),
         OperatorAttributeValue::Integer(head_count as i64),
@@ -2732,11 +2747,13 @@ pub(super) fn dispatch_rope_node(
         // A Kernel that ignored these attributes would rotate with unscaled
         // frequencies and silently degrade every token: refuse a Provider
         // whose `rope` Kernels do not all declare that they honour them.
-        if let Some(provider) = ctx
-            .prepared_plan
-            .as_ref()
-            .and_then(|plan| plan.node_bindings.first())
-            .map(|binding| binding.provider.clone())
+        // (The graph of `rope-by-row` is built only for Kernels that do.)
+        if operator == "rope"
+            && let Some(provider) = ctx
+                .prepared_plan
+                .as_ref()
+                .and_then(|plan| plan.node_bindings.first())
+                .map(|binding| binding.provider.clone())
             && !rope_banded_scaling_supported(ctx.runtime, &provider)
         {
             return Err(InferenceApiError::KernelUnavailable {
@@ -2750,11 +2767,15 @@ pub(super) fn dispatch_rope_node(
         scaling.insert_attributes(&mut attributes);
     }
     let output_descriptor = f32_tensor_descriptor_from_shape(input.shape());
+    let mut resources = vec![node_input_resource(operation_id, "input", input)];
+    if let RopePositions::ByRow(positions) = positions {
+        resources.push(node_input_resource(operation_id, "positions", positions));
+    }
     dispatch_reference_cpu_operator_pre_admitted(
         ctx,
         operation_id,
-        dispatch_operator_id("rope", OperatorFamily::PositionEncoding),
-        vec![node_input_resource(operation_id, "input", input)],
+        dispatch_operator_id(operator, OperatorFamily::PositionEncoding),
+        resources,
         output_descriptor,
         output_target,
         attributes,
