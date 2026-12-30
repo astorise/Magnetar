@@ -1369,6 +1369,7 @@ pub(super) fn production_shaped_canonical_fixture()
 /// The canonical fixture with `layer_count` layers, the first a gated-delta
 /// linear-attention one, which keeps a convolution and a delta-rule state and
 /// no K/V, and synthetic weights for that geometry.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub(super) fn hybrid_canonical_fixture(
     layer_count: u64,
 ) -> (E2eFixture, ProductionIntegrationPayloadSource) {
