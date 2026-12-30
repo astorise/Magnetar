@@ -59,14 +59,12 @@ impl ProductionLoadedModel {
 
     /// Whether a prompt longer than `chunk_tokens` may run in chunks of that
     /// many rows with the result of one pass, so that other sessions run
-    /// between them. It takes a Component with the history-prefill contract and
-    /// a graph that keeps its whole history in place: recurrent state would
-    /// advance over the padding of the last chunk. Such a prompt runs in one
-    /// step otherwise, and the policy's `max_step_tokens` has to hold it.
+    /// between them. It takes a graph that keeps its whole history in place, on
+    /// one Device: recurrent state would advance over the padding of the last
+    /// chunk. Such a prompt runs in one step otherwise, and the policy's
+    /// `max_step_tokens` has to hold it.
     pub fn splits_prompts(&mut self, chunk_tokens: usize) -> Result<bool, InferenceApiError> {
-        if !self.graph_cache.supports_history_prefill()
-            || !in_place_kv_supported(&self.runtime, &self.provider_binding)
-        {
+        if !self.runs_spans() {
             return Ok(false);
         }
         let graphs = self.prompt_graphs(chunk_tokens as u64)?;

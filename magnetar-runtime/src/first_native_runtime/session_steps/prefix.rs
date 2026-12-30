@@ -181,6 +181,12 @@ impl ProductionLoadedModel {
         } else {
             Vec::new()
         };
+        // Its row copies are qualified on the Reference CPU only.
+        if !self.graph_cache.supports_history_prefill() {
+            return Err(InferenceApiError::Unsupported {
+                reason: "prefix reuse needs a Component with the history-prefill contract".into(),
+            });
+        }
         self.begin_span_prefill(session, span_len)?;
         let capacity = session
             .staged

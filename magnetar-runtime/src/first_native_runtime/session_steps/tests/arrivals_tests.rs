@@ -281,8 +281,8 @@ fn a_long_prompt_does_not_hold_back_a_session_that_decodes() {
     assert_eq!(served.answers[&arrived].tokens(), expected);
 }
 
-/// A model whose Component has no history-prefill contract runs each prompt in
-/// one step, however long, with the loop's answers.
+/// A model spread over several Devices runs each prompt in one step, however
+/// long, with the loop's answers.
 #[test]
 fn a_model_that_cannot_split_prompts_runs_them_whole() {
     let (fixture, payload_source) = production_shaped_canonical_fixture();
@@ -294,9 +294,7 @@ fn a_model_that_cannot_split_prompts_runs_them_whole() {
         Arc::new(ReferenceCpuProvider::new()),
     )
     .expect("the model loads");
-    if model.graph_cache.supports_history_prefill() {
-        model.graph_cache.set_history_prefill_contract(false);
-    }
+    model.graph_cache.set_tensor_parallel(true);
     assert!(!model.splits_prompts(4).expect("no graph is needed"));
     let short_steps = |model: &mut ProductionLoadedModel| {
         let mut serving = model.serve(policy()).expect("a valid policy");

@@ -165,6 +165,13 @@ impl ProductionLoadedModel {
         Ok(Some(logits))
     }
 
+    /// Whether a prompt may run in spans, on the conditions of the generation
+    /// loop's own chunks: a history kept in place, and no tensor parallelism.
+    pub(super) fn runs_spans(&self) -> bool {
+        !self.graph_cache.tensor_parallel()
+            && in_place_kv_supported(&self.runtime, &self.provider_binding)
+    }
+
     /// Fixes the span length from the first span and allocates the stores
     /// every span of this prompt writes, sized for the prompt and its
     /// generation, as the chunked prefill sizes them.
@@ -173,9 +180,9 @@ impl ProductionLoadedModel {
         session: &mut FirstNativeStepSession,
         span_len: u64,
     ) -> Result<(), InferenceApiError> {
-        if !self.graph_cache.supports_history_prefill() {
+        if !self.runs_spans() {
             return Err(InferenceApiError::Unsupported {
-                reason: "span prefill needs a Component with the history-prefill contract".into(),
+                reason: "span prefill needs a KV history kept in place, on one Device".into(),
             });
         }
         let prompt = session.prompt_token_count();
