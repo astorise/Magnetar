@@ -93,7 +93,7 @@ jobs:
       - name: Clone and build the server
         # The head of Magnetar-server#48.
         env:
-          NEW: 6fb79e512aced0859d7a5ea65a65a43925fd3bbd
+          NEW: 43954d5b9873be235dc6fc6942f22a355365d0a9
         run: |
           set -eux
           rm -rf "$RUNNER_TEMP/magnetar-server"
@@ -107,6 +107,12 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/magnetar-server"
           python3 -I "$GITHUB_WORKSPACE/tools/measure_full_card.py" target/release/magnetar-server "$RUNNER_TEMP/server-models" cuda
+      - name: A long prompt of a client alone, whole and in parts
+        if: always()
+        timeout-minutes: 15
+        run: |
+          cd "$RUNNER_TEMP/magnetar-server"
+          python3 -I "$GITHUB_WORKSPACE/tools/measure_long_prompt.py" target/release/magnetar-server "$RUNNER_TEMP/server-models" cuda
       - name: Remove what this job put in the runner's volume
         if: always()
         run: rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/server-models"
