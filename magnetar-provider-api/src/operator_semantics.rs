@@ -10,6 +10,7 @@
 use crate::tensor::{HostOperatorError, HostOperatorErrorCode, HostTensor};
 
 mod add_scalar;
+mod by_row;
 mod differential_attention;
 mod encoder_attention;
 mod encoder_ops;
@@ -33,6 +34,7 @@ mod sigmoid_routing;
 mod token_selected_attention;
 mod token_shift;
 pub use add_scalar::{add_scalar, add_scalar_value};
+pub use by_row::{AttentionByRow, ROW_POSITION_LIMIT, row_positions};
 pub use differential_attention::{
     DifferentialAttention, differential_attention, differential_attention_from_attributes,
 };

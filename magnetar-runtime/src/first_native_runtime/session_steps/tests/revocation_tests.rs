@@ -2,6 +2,7 @@
 
 use super::super::super::kernel_delivery_tests::{delivered_in, names};
 use super::super::super::kernel_release_tests::{Model, load};
+use super::super::together::NotShared;
 use super::*;
 use crate::KernelObservationKind;
 use crate::KernelSwapState;
@@ -336,4 +337,46 @@ fn a_kernel_pinned_only_by_the_decode_plan_is_refused() {
     let error = step(&mut model, &mut session, At::Decoding).expect_err("refused");
     assert_refusal(RevocationInFlightPolicy::FailClosed, &kernel, error);
     assert_eq!(session.phase(), FirstNativeStepPhase::Closed);
+}
+
+/// A pass runs under one set of pins. Sessions begun before and after a swap
+/// decode alone, and so does a session older than a revocation: its own step
+/// follows the policy.
+#[test]
+fn a_pass_takes_sessions_under_the_same_pins_and_no_older_than_a_revocation() {
+    let mut model = load_under(RevocationInFlightPolicy::FailClosed);
+    let mut before = at(&mut model, At::Decoding);
+    let (delivery, kernel) = pinned(&mut model);
+    let mut after = at(&mut model, At::Decoding);
+    let mut beside = at(&mut model, At::Decoding);
+    assert!(!before.decodes_beside(&after), "another set of pins");
+    let mixed = model
+        .model
+        .step_decode_together(&mut [&mut before, &mut after]);
+    assert!(matches!(mixed, Err(NotShared::Unsupported(_))), "{mixed:?}");
+
+    assert!(after.decodes_beside(&beside));
+    model
+        .model
+        .step_decode_together(&mut [&mut after, &mut beside])
+        .expect("both hold the pinned kernel");
+    for session in [&mut after, &mut beside] {
+        let logits = session.pending.as_ref().expect("a step").logits.clone();
+        model.commit(session, logits);
+    }
+
+    revoke(&mut model, &delivery);
+    let revoked = model
+        .model
+        .step_decode_together(&mut [&mut after, &mut beside]);
+    assert!(
+        matches!(revoked, Err(NotShared::Unsupported(_))),
+        "{revoked:?}"
+    );
+    for session in [&mut after, &mut beside] {
+        assert_eq!(session.phase(), FirstNativeStepPhase::Committed);
+        let refused = step(&mut model, session, At::Decoding).expect_err("it holds the kernel");
+        assert_refusal(RevocationInFlightPolicy::FailClosed, &kernel, refused);
+    }
+    step(&mut model, &mut before, At::Decoding).expect("it never held the kernel");
 }

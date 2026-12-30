@@ -188,6 +188,8 @@ pub use session_steps::{
     SessionRestore, inspectable_rng,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+mod shared_decode;
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 mod text_deltas;
 mod weights;
 

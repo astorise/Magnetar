@@ -627,3 +627,96 @@ fn a_session_without_memory_waits_for_another_to_end() {
         );
     }
 }
+
+/// The sessions that decode at the same time do it in one pass, and get the
+/// loop's answers: greedy and seeded, short and long, one leaving while the
+/// others go on.
+#[test]
+fn sessions_that_decode_together_share_their_passes() {
+    let mut model = together_tests::deep_model();
+    let requests = [
+        request("abcdefgh", 9),
+        seeded("hey you", 9, 7),
+        request("hi", 4),
+    ];
+    let expected: Vec<Answer> = requests
+        .iter()
+        .map(|request| alone(&mut model, request.clone()).comparable())
+        .collect();
+    let mut serving = model.serve(policy()).expect("a valid policy");
+    let ids: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            serving
+                .submit(request.clone(), None, QosProfile::Interactive)
+                .expect("submitted")
+        })
+        .collect();
+    let mut served = Served::default();
+    served.finish(&mut serving);
+    for (id, expected) in ids.iter().zip(&expected) {
+        assert_eq!(&served.answers[id].clone().comparable(), expected);
+    }
+    // The first token of each comes from its prompt.
+    let decoded: usize = served
+        .answers
+        .values()
+        .map(|answer| answer.tokens().len() - 1)
+        .sum();
+    let passes = serving.executor.shared_passes as usize;
+    assert!(
+        (7..decoded / 2 + 2).contains(&passes),
+        "{passes} passes for {decoded} tokens"
+    );
+}
+
+/// A session alone, or a model that cannot share a pass, decodes as before.
+#[test]
+fn a_session_alone_shares_no_pass() {
+    let mut model = loaded_model();
+    let expected = alone(&mut model, request("abcdefgh", 5)).comparable();
+    for exports in [true, false] {
+        model.graph_cache.set_extend_graph_export(exports);
+        let count = if exports { 1 } else { 2 };
+        let mut serving = model.serve(policy()).expect("a valid policy");
+        let ids: Vec<_> = (0..count)
+            .map(|_| {
+                serving
+                    .submit(request("abcdefgh", 5), None, QosProfile::Interactive)
+                    .expect("submitted")
+            })
+            .collect();
+        let mut served = Served::default();
+        served.finish(&mut serving);
+        for id in ids {
+            assert_eq!(served.answers[&id].clone().comparable(), expected);
+        }
+        assert_eq!(serving.executor.shared_passes, 0, "{count} sessions");
+    }
+}
+
+/// A pass that fails costs no session its answer: each decodes alone, for a
+/// while, before another pass is tried.
+#[test]
+fn a_failed_pass_costs_no_answer() {
+    let mut model = together_tests::deep_model();
+    let expected = alone(&mut model, request("abcdefgh", 6)).comparable();
+    together_tests::break_shared_graph(&mut model, 2);
+    let mut serving = model.serve(policy()).expect("a valid policy");
+    let ids = [(); 2].map(|()| {
+        serving
+            .submit(request("abcdefgh", 6), None, QosProfile::Interactive)
+            .expect("submitted")
+    });
+    let mut served = Served::default();
+    served.finish(&mut serving);
+    for id in ids {
+        assert_eq!(served.answers[&id].clone().comparable(), expected);
+    }
+    assert_eq!(serving.executor.shared_passes, 0);
+    let left = serving.executor.lone_steps;
+    assert!(
+        (50..super::super::serving::LONE_STEPS_AFTER_A_FAILED_PASS).contains(&left),
+        "tried once: {left} lone steps left"
+    );
+}

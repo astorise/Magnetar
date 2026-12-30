@@ -246,6 +246,10 @@ pub(crate) struct CachedExtendGraph {
     plans: PlanCache<PreparedExecutionPlan>,
     preparations: std::sync::atomic::AtomicU64,
     invalidations: std::sync::atomic::AtomicU64,
+    /// This graph for as many sessions as it has rows, or why they cannot
+    /// share it (`decode-sessions-in-one-pass`). Made at the first step that
+    /// asks, and kept with the graph it comes from.
+    shared: std::sync::OnceLock<Result<Arc<CachedExtendGraph>, String>>,
 }
 
 /// A stable digest of a graph's content: operators, attributes, edges with
@@ -656,7 +660,18 @@ impl CachedExtendGraph {
             plans: PlanCache::default(),
             preparations: std::sync::atomic::AtomicU64::new(0),
             invalidations: std::sync::atomic::AtomicU64::new(0),
+            shared: std::sync::OnceLock::new(),
         }
+    }
+
+    /// This graph for one step of as many sessions as it has rows.
+    pub(in crate::first_native_runtime) fn shared(
+        &self,
+        make: impl FnOnce(&ExecutionGraph) -> Result<ExecutionGraph, String>,
+    ) -> Result<Arc<CachedExtendGraph>, String> {
+        self.shared
+            .get_or_init(|| make(&self.graph).map(|graph| Arc::new(Self::new(graph))))
+            .clone()
     }
 
     /// A copy of the cached multi-row Decode plan when every live binding
@@ -783,7 +798,12 @@ impl ComponentGraphCache {
         for (_, graphs) in self.entries.lock().unwrap().iter() {
             match graphs {
                 CachedComponentGraph::Pair(graphs) => keep(&graphs.plans, in_force),
-                CachedComponentGraph::Extend(graphs) => keep(&graphs.plans, in_force),
+                CachedComponentGraph::Extend(graphs) => {
+                    keep(&graphs.plans, in_force);
+                    if let Some(Ok(shared)) = graphs.shared.get() {
+                        keep(&shared.plans, in_force);
+                    }
+                }
             }
         }
     }

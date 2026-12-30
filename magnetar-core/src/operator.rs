@@ -440,6 +440,14 @@ pub const ATTENTION_Q4_0_KV_FEATURE: &str = "kv-read-q4_0";
 /// The `attention` feature for reading `q2_0` KV stores.
 pub const ATTENTION_Q2_0_KV_FEATURE: &str = "kv-read-q2_0";
 
+/// The most rows one `attention-by-row` invocation serves: each brings the two
+/// stores of its own session as inputs.
+pub const ATTENTION_BY_ROW_MAX_ROWS: usize = 16;
+
+/// The inputs of `attention-by-row` before the stores: Q, K, V and the rows
+/// each session already holds.
+pub const ATTENTION_BY_ROW_LEADING_INPUTS: usize = 4;
+
 /// The Kernel features an `operator` node with these `attributes` and
 /// `input_count` inputs needs beyond the Operator's baseline form: the
 /// optional attributes and operand forms a Kernel could otherwise ignore
@@ -534,7 +542,7 @@ pub fn required_kernel_features(
                 features.push(RMSNORM_WITHOUT_WEIGHT_FEATURE);
             }
         }
-        "rope" => {
+        "rope" | "rope-by-row" => {
             let full_rotation = match attributes.get("partial_rotary_factor") {
                 None => true,
                 Some(OperatorAttributeValue::Float(factor)) => *factor == 1.0,
@@ -549,6 +557,16 @@ pub fn required_kernel_features(
                     if value == RopeYarnFrequencyScaling::ATTRIBUTE_VALUE
             ) {
                 features.push(ROPE_YARN_FREQUENCY_SCALING_FEATURE);
+            }
+            // The Runtime checks this one itself where it dispatches `rope`.
+            if operator == "rope-by-row"
+                && matches!(
+                    attributes.get("frequency_scaling"),
+                    Some(OperatorAttributeValue::String(value))
+                        if value == RopeBandedFrequencyScaling::ATTRIBUTE_VALUE
+                )
+            {
+                features.push(ROPE_BANDED_FREQUENCY_SCALING_FEATURE);
             }
         }
         "moe-experts" => {
@@ -1558,10 +1576,35 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
             1,
             ShapeRule::SameShape,
         ),
+        // `rope` whose rows are the next token of as many sessions: the second
+        // input gives each row's own position (`decode-sessions-in-one-pass`).
+        // Produced only by the Runtime from a graph's `rope`: the operator
+        // scope refuses it in a Component's graph.
+        (
+            "rope-by-row",
+            OperatorFamily::PositionEncoding,
+            2,
+            1,
+            ShapeRule::Any,
+        ),
         // Q, K and V; with `token_selection`, the selection; with
         // `latent_kv_width`, the latent K and V's key and value projections
         // (`chunk-latent-prefills`).
         ("attention", OperatorFamily::Attention, 5, 1, ShapeRule::Any),
+        // Q, K and V rows of one decode step for as many sessions, the rows
+        // each session holds, then each session's K and V store. Row `b` of K
+        // and V is written into the stores of session `b` after the rows it
+        // holds, and row `b` of Q attends to that session's rows alone
+        // (`decode-sessions-in-one-pass`). Produced only by the Runtime, over
+        // the stores it holds: the operator scope refuses it in a Component's
+        // graph, which could name any tensor as a store.
+        (
+            "attention-by-row",
+            OperatorFamily::Attention,
+            ATTENTION_BY_ROW_LEADING_INPUTS + 2 * ATTENTION_BY_ROW_MAX_ROWS,
+            1,
+            ShapeRule::Any,
+        ),
         // Single-sequence bidirectional attention with a binary key mask and
         // an optional inclusive symmetric local radius.
         (
@@ -1820,6 +1863,7 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
             "gated-delta-mixer" => 12,
             "affine-layernorm" => 2,
             "attention" => 3,
+            "attention-by-row" => ATTENTION_BY_ROW_LEADING_INPUTS + 2,
             _ => inputs,
         };
         if name == "kv-write" {
@@ -1840,6 +1884,13 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
             "encoder-attention" | "windowed-projected-differential-attention"
         ) {
             spec.memory = OperatorMemoryBehavior::pure().with_workspace();
+        }
+        if name == "attention-by-row" {
+            // The stores among its inputs take this step's K and V rows.
+            spec.memory = OperatorMemoryBehavior {
+                mutates_input: true,
+                ..OperatorMemoryBehavior::pure().with_workspace()
+            };
         }
         if matches!(
             name,
@@ -1865,6 +1916,8 @@ pub fn initial_operator_catalog() -> OperatorCatalog {
                 | "differential-attention"
                 | "projected-differential-attention"
                 | "windowed-projected-differential-attention"
+                | "rope-by-row"
+                | "attention-by-row"
         ) {
             spec.dtype_contracts = vec![
                 OperatorDTypeContract::new(TensorRole::Input, [ComputeDType::Float32]),
@@ -2321,6 +2374,29 @@ fn default_attribute_schema(name: &str) -> OperatorAttributeSchema {
                 "token_selection",
                 OperatorAttributeRule::optional(OperatorAttributeKind::Boolean),
             ),
+        // The masks are the operator's own: each row attends to the rows of
+        // its session, all of them older or itself.
+        "attention-by-row" => OperatorAttributeSchema::default()
+            .with_rule(
+                "head_count",
+                OperatorAttributeRule::required(OperatorAttributeKind::Integer),
+            )
+            .with_rule(
+                "kv_head_count",
+                OperatorAttributeRule::optional(OperatorAttributeKind::Integer),
+            )
+            .with_rule(
+                "head_dimension",
+                OperatorAttributeRule::required(OperatorAttributeKind::Integer),
+            )
+            .with_rule(
+                "window_size",
+                OperatorAttributeRule::optional(OperatorAttributeKind::Integer),
+            )
+            .with_rule(
+                "scale",
+                OperatorAttributeRule::optional(OperatorAttributeKind::Float),
+            ),
         // `axis = "heads"` joins the inputs head by head (see [`ConcatAxis`]):
         // `head_count` heads, the second input holding `second_head_count`
         // of them (absent: `head_count`; `1`: broadcast).
@@ -2433,6 +2509,14 @@ fn default_attribute_schema(name: &str) -> OperatorAttributeSchema {
                 "truncate",
                 OperatorAttributeRule::optional(OperatorAttributeKind::Boolean),
             ),
+        // The attributes of `rope` but those of its one sequence: the second
+        // input gives the positions.
+        "rope-by-row" => {
+            let mut schema = default_attribute_schema("rope");
+            schema.rules.remove("position_mode");
+            schema.rules.remove("position_offset");
+            schema
+        }
         "rmsnorm" | "layernorm" => OperatorAttributeSchema::default()
             .with_rule(
                 "epsilon",

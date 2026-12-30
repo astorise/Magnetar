@@ -40,6 +40,7 @@ mod prefill;
 mod prefix;
 mod serving;
 mod state_transfer;
+mod together;
 pub use arrivals::{ProductionServing, ServedEvent, ServedUpdate};
 pub use offload::{RestoreChoice, SessionOffloadError, SessionOffloadReceipt, SessionRestore};
 pub use state_transfer::inspectable_rng;

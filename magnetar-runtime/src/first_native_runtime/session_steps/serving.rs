@@ -1,5 +1,6 @@
 //! Serving over step sessions: a batch of served sessions on one production model.
 
+use super::together::NotShared;
 use super::*;
 
 /// One session served on a production model: its loop request, its prompt, and
@@ -121,9 +122,10 @@ pub(super) type EndedSession = Result<GenerationResult, InferenceApiError>;
 
 /// Runs the continuous serving loop's steps on a production model through the
 /// step API: the loop plans each step (chunked prefill budgets, admission,
-/// cancellation, deadlines), and this executor runs it, one session after the
-/// other. Each session selects its tokens as the generation loop does for its
-/// request (`StepSelector`), so its tokens are the loop's.
+/// cancellation, deadlines), and this executor runs it: the prefills one after
+/// the other, and the decode steps in one pass where the model can
+/// (`step_decode_together`). Each session selects its tokens as the generation
+/// loop does for its request (`StepSelector`), so its tokens are the loop's.
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub struct StepServingExecutor<'a> {
     model: &'a mut ProductionLoadedModel,
@@ -138,7 +140,16 @@ pub struct StepServingExecutor<'a> {
     system_clock: SystemServingClock,
     /// Sessions with a wall-clock budget.
     budgets: BTreeMap<ServingSessionId, GenerationBudget>,
+    /// Steps still to run one session at a time, after a pass failed.
+    pub(super) lone_steps: u32,
+    /// The passes that ran the decode step of several sessions.
+    pub(super) shared_passes: u64,
 }
+
+/// How many steps run one session at a time after a shared pass failed. A
+/// failure that lasts then costs one pass in this many.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+pub(super) const LONE_STEPS_AFTER_A_FAILED_PASS: u32 = 64;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 struct ServingStepSession {
@@ -188,6 +199,8 @@ impl<'a> StepServingExecutor<'a> {
             clock,
             system_clock: SystemServingClock::new(),
             budgets: BTreeMap::new(),
+            lone_steps: 0,
+            shared_passes: 0,
         }
     }
 
@@ -381,6 +394,77 @@ impl<'a> StepServingExecutor<'a> {
         }
     }
 
+    /// Runs the decode step of the sessions of `ids` that can share a pass,
+    /// as many at a time as the model takes. Returns those whose step ran and
+    /// now awaits its token, with the time of their pass. The others run alone.
+    pub(super) fn decode_together(
+        &mut self,
+        ids: &[ServingSessionId],
+    ) -> BTreeMap<ServingSessionId, u64> {
+        let mut ran = BTreeMap::new();
+        if self.lone_steps > 0 {
+            self.lone_steps -= 1;
+            return ran;
+        }
+        let Some(most) = self.model.sessions_per_pass() else {
+            return ran;
+        };
+        let mut left: Vec<ServingSessionId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.active.contains_key(id) && !self.budget_expired(*id))
+            .collect();
+        while let Some(first) = left.first().map(|id| &self.active[id].step) {
+            let (group, others): (Vec<_>, Vec<_>) = left[1..]
+                .iter()
+                .partition(|id| first.decodes_beside(&self.active[id].step));
+            let group: BTreeSet<ServingSessionId> = group.into_iter().chain([left[0]]).collect();
+            left = others;
+            let mut sessions: Vec<(ServingSessionId, &mut FirstNativeStepSession)> = self
+                .active
+                .iter_mut()
+                .filter(|(id, _)| group.contains(id))
+                .map(|(id, session)| (*id, &mut session.step))
+                .collect();
+            for pass in sessions.chunks_mut(most).filter(|pass| pass.len() > 1) {
+                let started_at = std::time::Instant::now();
+                let mut steps: Vec<&mut FirstNativeStepSession> =
+                    pass.iter_mut().map(|(_, step)| &mut **step).collect();
+                match self.model.step_decode_together(&mut steps) {
+                    Ok(()) => {
+                        let millis = started_at.elapsed().as_millis() as u64;
+                        self.shared_passes += 1;
+                        ran.extend(pass.iter().map(|(id, _)| (*id, millis)));
+                    }
+                    Err(NotShared::Unsupported(_)) => {}
+                    // Each session runs its step alone, now and for a while:
+                    // what failed may fail again.
+                    Err(NotShared::Failed(_)) => {
+                        self.lone_steps = LONE_STEPS_AFTER_A_FAILED_PASS;
+                        return ran;
+                    }
+                }
+            }
+        }
+        ran
+    }
+
+    /// Selects and delivers the token of a step that ran with others, in
+    /// `millis`.
+    pub(super) fn select_decoded(&mut self, id: ServingSessionId, millis: u64) -> StepOutcome {
+        let Some(session) = self.active.get_mut(&id) else {
+            return StepOutcome::Failed(format!("session {id} has no open step session"));
+        };
+        let started_at = std::time::Instant::now();
+        let selected = session.step.select_pending(&mut session.selector, None);
+        let millis = millis + started_at.elapsed().as_millis() as u64;
+        session.decode_millis = Some(session.decode_millis.unwrap_or(0) + millis);
+        match selected {
+            Ok(selected) => self.deliver(id, selected),
+            Err(error) => self.step_refused(id, error),
+        }
+    }
+
     pub(super) fn decode(&mut self, id: ServingSessionId) -> StepOutcome {
         // The loop checks its budget before each step. The tokens delivered
         // before stand; the loop records the cancellation.
@@ -539,8 +623,13 @@ impl ServingStepExecutor for StepServingExecutor<'_> {
                 outcomes.insert(chunk.session, outcome);
             }
         }
+        let ran = self.decode_together(&step.decode);
         for id in &step.decode {
-            outcomes.insert(*id, self.decode(*id));
+            let outcome = match ran.get(id) {
+                Some(millis) => self.select_decoded(*id, *millis),
+                None => self.decode(*id),
+            };
+            outcomes.insert(*id, outcome);
         }
         outcomes
     }

@@ -1458,3 +1458,97 @@ fn paged_attention_refuses_any_input_past_q_k_v() {
         );
     }
 }
+
+/// The operators that run one decode step of several sessions: no attribute
+/// carries a position, so one plan serves every step.
+#[test]
+fn by_row_operators_take_positions_and_stores_as_inputs() {
+    let catalog = initial_operator_catalog();
+    let row = |name: &str, family: OperatorFamily| {
+        catalog
+            .get(&OperatorId::magnetar(name, 1, family))
+            .unwrap_or_else(|_| panic!("'{name}' is in the catalog"))
+    };
+    let rope = row("rope-by-row", OperatorFamily::PositionEncoding);
+    let attention = row("attention-by-row", OperatorFamily::Attention);
+    assert!(attention.memory.mutates_input);
+    assert!(!rope.memory.mutates_input);
+
+    let f32_tensor = |shape: &[u64]| {
+        TensorDescriptor::new(
+            ShapeDescriptor::new(shape.to_vec()),
+            crate::DTypeDescriptor::portable(ComputeDType::Float32),
+            LayoutDescriptor::Contiguous,
+        )
+    };
+    let geometry = BTreeMap::from([
+        ("head_count".to_string(), OperatorAttributeValue::Integer(2)),
+        ("head_dimension".into(), OperatorAttributeValue::Integer(4)),
+    ]);
+    let inputs = |rows: u64| {
+        let mut inputs = vec![f32_tensor(&[rows, 8]); 3];
+        inputs.push(f32_tensor(&[rows]));
+        inputs.extend(vec![f32_tensor(&[16, 8]); 2 * rows as usize]);
+        inputs
+    };
+    let attend = |attributes: &BTreeMap<String, OperatorAttributeValue>, inputs: &[_]| {
+        attention.validate_invocation(inputs, &[f32_tensor(&[1, 8])], attributes)
+    };
+    let most = ATTENTION_BY_ROW_MAX_ROWS as u64;
+    for rows in [1, 2, most] {
+        attend(&geometry, &inputs(rows)).unwrap_or_else(|error| panic!("{rows} rows: {error}"));
+    }
+    assert!(attend(&geometry, &inputs(most + 1)).is_err());
+    assert!(attend(&geometry, &inputs(1)[..5]).is_err(), "no V store");
+    for (name, value) in [
+        ("position_offset", OperatorAttributeValue::Integer(3)),
+        ("causal", OperatorAttributeValue::Boolean(true)),
+        ("latent_kv_width", OperatorAttributeValue::Integer(8)),
+    ] {
+        let mut attributes = geometry.clone();
+        attributes.insert(name.into(), value);
+        assert!(attend(&attributes, &inputs(2)).is_err(), "{name}");
+    }
+
+    let turn = |name: &str, value: OperatorAttributeValue| {
+        let attributes = BTreeMap::from([
+            ("base".to_string(), OperatorAttributeValue::Float(10_000.0)),
+            ("dimension".into(), OperatorAttributeValue::Integer(4)),
+            (name.into(), value),
+        ]);
+        rope.validate_invocation(
+            &[f32_tensor(&[2, 8]), f32_tensor(&[2])],
+            &[f32_tensor(&[2, 8])],
+            &attributes,
+        )
+    };
+    turn("head_count", OperatorAttributeValue::Integer(2)).expect("rope's attributes");
+    assert!(turn("position_offset", OperatorAttributeValue::Integer(3)).is_err());
+}
+
+/// A Kernel that ignores a frequency scaling never gets a node that asks for
+/// it: the by-row form names each scheme.
+#[test]
+fn rope_by_row_names_every_scaling_a_kernel_must_honour() {
+    let of = |operator: &str, name: &str, value: OperatorAttributeValue| {
+        required_kernel_features(operator, &BTreeMap::from([(name.to_string(), value)]), 2)
+    };
+    let scheme = |value: &str| OperatorAttributeValue::String(value.into());
+    assert!(required_kernel_features("rope-by-row", &BTreeMap::new(), 2).is_empty());
+    assert_eq!(
+        of(
+            "rope-by-row",
+            "frequency_scaling",
+            scheme(RopeBandedFrequencyScaling::ATTRIBUTE_VALUE)
+        ),
+        vec![ROPE_BANDED_FREQUENCY_SCALING_FEATURE]
+    );
+    for (name, value) in [
+        ("partial_rotary_factor", OperatorAttributeValue::Float(0.25)),
+        ("frequency_scaling", scheme("yarn")),
+    ] {
+        let features = of("rope-by-row", name, value.clone());
+        assert!(!features.is_empty(), "{name}");
+        assert_eq!(features, of("rope", name, value));
+    }
+}
