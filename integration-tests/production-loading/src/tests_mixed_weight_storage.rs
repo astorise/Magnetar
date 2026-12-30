@@ -319,8 +319,21 @@ fn counts_as_packed(storage: &WeightStorageReport) -> bool {
     packed > 0 && storage.dequantized().count() == 0
 }
 
-#[test]
-fn a_half_held_weight_and_a_packed_weight_give_the_reference_tokens_and_logits() {
+/// What a Provider holds of each weight of the model, in bytes, as it reports
+/// them: the optimized CPU Provider counts the bits and the Q8_0 blocks as they
+/// are (34 bytes a block of 32); the CUDA Provider counts a compact weight's
+/// bits and a one-value `f32` placeholder, and a packed Q8_0 weight as 32
+/// quants and an `f32` scale a block and the same placeholder.
+struct Held {
+    gate: u64,
+    up: u64,
+    down: u64,
+}
+
+/// Task 2.2 for one Provider: a half-held weight and a packed weight in one
+/// model give the Reference CPU's greedy tokens and logits within `limit` of
+/// them, and each weight is held in the form it was read in.
+fn check_mixed_model(provider: Arc<dyn Provider>, name: &str, limit: f32, expected: Held) {
     let dir = tempfile::tempdir().unwrap();
     write_model(
         dir.path(),
@@ -334,14 +347,17 @@ fn a_half_held_weight_and_a_packed_weight_give_the_reference_tokens_and_logits()
     let (reference_tokens, reference_logits) = generate(&mut reference);
     assert_eq!(reference_tokens.len(), NEW_TOKENS);
 
-    let mut native = load(dir.path(), native_cpu(true));
-    let storage = native
+    let mut model = load(dir.path(), provider);
+    let storage = model
         .weight_storage()
         .expect("the form of every weight")
         .clone();
-    eprintln!("[mixed weights] native: {storage}");
-    for (name, weight) in storage.iter() {
-        eprintln!("  {name}: {} ({} accounted)", weight.form, weight.bytes);
+    eprintln!("[mixed weights] {name}: {storage}");
+    for (weight_name, weight) in storage.iter() {
+        eprintln!(
+            "  {weight_name}: {} ({} accounted)",
+            weight.form, weight.bytes
+        );
     }
 
     // `ffn_down` is read packed, as Q8_0; nothing was dequantized, so the
@@ -349,35 +365,74 @@ fn a_half_held_weight_and_a_packed_weight_give_the_reference_tokens_and_logits()
     let (down_name, down) = form_of(&storage, DOWN);
     assert!(
         matches!(down, WeightStorageForm::Packed(_)),
-        "{down_name}: {down}"
+        "{name}, {down_name}: {down}"
     );
-    assert!(counts_as_packed(&storage), "{storage}");
+    assert!(counts_as_packed(&storage), "{name}: {storage}");
 
-    // The Provider holds each in the form it is read in: the gate in two
-    // bytes a value, the up in four, the down in 34 bytes a block of 32.
-    assert_eq!(
-        held_of(&native, GATE),
-        Some(2 * MATRIX_VALUES),
-        "gate: F16 bits"
+    // The Provider holds each in the form it is read in: the gate as half
+    // precision bits, the up in four bytes a value, the down as Q8_0.
+    let held = |word| held_of(&model, word);
+    eprintln!(
+        "[mixed weights] {name} holds: gate {:?}, up {:?}, down {:?}",
+        held(GATE),
+        held(UP),
+        held(DOWN)
     );
-    assert_eq!(held_of(&native, UP), Some(4 * MATRIX_VALUES), "up: f32");
-    assert_eq!(
-        held_of(&native, DOWN),
-        Some(MATRIX_VALUES / Q8_0_BLOCK_ELEMENTS * Q8_0_BLOCK_BYTES),
-        "down: Q8_0 blocks"
-    );
+    assert_eq!(held(GATE), Some(expected.gate), "{name}, gate: F16 bits");
+    assert_eq!(held(UP), Some(expected.up), "{name}, up: f32");
+    assert_eq!(held(DOWN), Some(expected.down), "{name}, down: Q8_0");
     assert_eq!(
         MATRIX_VALUES, HALF_MIN_VALUES,
         "the least a Provider compacts"
     );
 
-    let (tokens, logits) = generate(&mut native);
+    let (tokens, logits) = generate(&mut model);
     let difference = largest_difference(&reference_logits, &logits);
-    eprintln!("[mixed weights] largest logit difference from the Reference CPU: {difference:e}");
-    assert_eq!(tokens, reference_tokens, "the same greedy tokens");
+    eprintln!(
+        "[mixed weights] {name}: largest logit difference from the Reference CPU: {difference:e}"
+    );
+    assert_eq!(tokens, reference_tokens, "{name}: the same greedy tokens");
     assert!(
-        difference < LOGIT_LIMIT,
-        "{difference:e} from the Reference CPU, which holds every weight as f32"
+        difference < limit,
+        "{name}: {difference:e} from the Reference CPU, which holds every weight as f32"
+    );
+}
+
+#[test]
+fn a_half_held_weight_and_a_packed_weight_give_the_reference_tokens_and_logits() {
+    check_mixed_model(
+        native_cpu(true),
+        "the optimized CPU Provider",
+        LOGIT_LIMIT,
+        Held {
+            gate: 2 * MATRIX_VALUES,
+            up: 4 * MATRIX_VALUES,
+            down: MATRIX_VALUES / Q8_0_BLOCK_ELEMENTS * Q8_0_BLOCK_BYTES,
+        },
+    );
+}
+
+/// The same model on the CUDA Provider (task 2.4), run by
+/// `.github/workflows/turboquant-kv-gains.yml` with its `mixed_weights` input
+/// on the GPU runner. Without a CUDA-capable Device it says it was skipped
+/// (and fails under `MAGNETAR_REQUIRE_CUDA=1`), as the other `_on_cuda` tests do.
+#[test]
+fn mixed_weight_storage_on_cuda() {
+    let Some((cuda, _)) = crate::tests_gguf_real_checkpoint_smoke::cuda_provider() else {
+        return;
+    };
+    let blocks = MATRIX_VALUES / Q8_0_BLOCK_ELEMENTS;
+    check_mixed_model(
+        cuda,
+        "the CUDA Provider",
+        LOGIT_LIMIT,
+        Held {
+            // The bits and the one-value f32 placeholder no Kernel reads.
+            gate: 2 * MATRIX_VALUES + 4,
+            up: 4 * MATRIX_VALUES,
+            // 32 i8 quants and an f32 scale a block, and the placeholder.
+            down: blocks * (Q8_0_BLOCK_ELEMENTS + 4) + 4,
+        },
     );
 }
 
@@ -386,6 +441,8 @@ fn a_half_held_weight_and_a_packed_weight_give_the_reference_tokens_and_logits()
 /// this test); the mildest misreads that can be written, the gate's values
 /// rounded to bfloat16 and the down matrix's block scales one F16 step off, gave
 /// 2.2e-3 and 3.6e-4 (`a_misread_of_either_weight_moves_the_logits_by_more_than_the_limit`).
+/// The CUDA Provider, whose Kernels sum on a GPU, gave 1.2e-6 on an RTX 3060
+/// (run 52678369233), so the same limit holds for it.
 const LOGIT_LIMIT: f32 = 1e-4;
 
 #[test]

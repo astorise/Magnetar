@@ -100,6 +100,16 @@ on:
         type: boolean
         required: false
         default: false
+      mixed_weights:
+        description: >-
+          Instead of the gains, run the half-held and packed weights test:
+          one small model, written by the test, whose weights are held in half
+          precision, packed and as f32 on the CUDA Provider, against the
+          Reference CPU (qualify-reduced-precision-across-models, 2.4). No
+          checkpoint is downloaded.
+        type: boolean
+        required: false
+        default: false
 
 # One GPU runner: never alongside the smoke tests.
 concurrency:
@@ -143,7 +153,7 @@ jobs:
       - name: Build the gains test
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml --no-run
       - name: Measure TurboQuant KV gains
-        if: ${{ !inputs.packed_weights }}
+        if: ${{ !inputs.packed_weights && !inputs.mixed_weights }}
         timeout-minutes: 180
         env:
           CHECKPOINTS: ${{ inputs.checkpoints }}
@@ -215,7 +225,7 @@ jobs:
         # Its own 180 minutes, apart from the gains. It downloads and checks
         # each checkpoint again, because the gains step frees it; a few GB a
         # checkpoint. Runs after the gains step even when that one failed.
-        if: ${{ !cancelled() && inputs.quality != '' && !inputs.early_refusal }}
+        if: ${{ !cancelled() && inputs.quality != '' && !inputs.early_refusal && !inputs.mixed_weights }}
         timeout-minutes: 180
         env:
           CHECKPOINTS: ${{ inputs.checkpoints }}
@@ -282,6 +292,15 @@ jobs:
             rm -rf "$dir"
           done
           exit "$status"
+      - name: Check half-held and packed weights in one model
+        if: ${{ inputs.mixed_weights }}
+        timeout-minutes: 30
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+        run: >-
+          cargo test --locked --release
+          --manifest-path integration-tests/production-loading/Cargo.toml
+          mixed_weight_storage_on_cuda -- --test-threads=1 --nocapture
       - name: Summarize the gains reports
         # The reports the gains test rewrites after each precision, also
         # when the step above ran out of time.
