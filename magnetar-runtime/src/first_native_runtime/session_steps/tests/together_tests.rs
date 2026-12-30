@@ -159,8 +159,8 @@ fn a_failed_pass_leaves_each_session_to_its_own_step() {
     }
 }
 
-/// Makes the last layer's attention refuse its inputs, once the layers before
-/// it have run.
+/// Makes the attention nearest the graph's output refuse its inputs, once the
+/// layers before it have run.
 pub(super) fn break_shared_graph(model: &mut ProductionLoadedModel, rows: u64) {
     use crate::first_native_runtime::dispatch::AttentionGeometry;
     let geometry = AttentionGeometry::from(&model.fixture.config.architecture);
@@ -171,12 +171,16 @@ pub(super) fn break_shared_graph(model: &mut ProductionLoadedModel, rows: u64) {
             let mut shared = crate::first_native_runtime::shared_decode::share_decode_graph(
                 graph, rows, geometry,
             )?;
-            let last = shared
-                .nodes
-                .values_mut()
-                .filter(|node| node.operator.name() == "attention-by-row")
-                .max_by_key(|node| node.id.as_str().to_string())
+            // Topological order, not the order of node ids: ids sort as text.
+            let order =
+                crate::execution_graph::topological_order(&shared).expect("the graph is acyclic");
+            let last = order
+                .iter()
+                .rev()
+                .find(|id| shared.nodes[*id].operator.name() == "attention-by-row")
+                .cloned()
                 .expect("an attention");
+            let last = shared.nodes.get_mut(&last).expect("the attention node");
             last.attributes.insert(
                 "head_dimension".into(),
                 crate::operator::OperatorAttributeValue::Integer(3),
@@ -259,6 +263,25 @@ fn a_model_says_why_its_sessions_decode_alone() {
     model.graph_cache.set_tensor_parallel(true);
     let reason = model.sessions_per_decode_pass().expect_err("two Devices");
     assert!(reason.contains("Devices"), "{reason}");
+}
+
+/// A session of the pass with no committed token has no row to decode: the
+/// pass refuses it, rather than padding its row with another session's token.
+#[test]
+fn a_session_without_a_committed_token_refuses_the_pass() {
+    let mut model = loaded_model();
+    let mut sessions = prefilled(&mut model, &PROMPTS, 3);
+    sessions[1].committed.clear();
+    let failed = together(&mut model, &mut sessions);
+    assert!(
+        matches!(
+            &failed,
+            Err(NotShared::Failed(
+                InferenceApiError::GenerationFailed { .. }
+            ))
+        ),
+        "{failed:?}"
+    );
 }
 
 /// Histories in another precision than f32 are not written by the pass.

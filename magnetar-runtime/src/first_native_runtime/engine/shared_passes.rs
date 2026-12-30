@@ -3,7 +3,6 @@
 //! and replays it for the next.
 
 use super::*;
-use crate::first_native_runtime::shared_decode::ROW_POSITIONS_INPUT;
 
 /// The groups of sessions that keep a recording. Groups take turns when their
 /// adapters differ, or when they are more sessions than a pass takes. A group
@@ -14,6 +13,9 @@ const HELD_GROUPS: usize = 4;
 const NAMESPACE_PREFIX: &str = "shared-pass-";
 
 pub(in crate::first_native_runtime) const TOKENS_INPUT: &str = "input.token_ids";
+/// The graph input holding each row's position, which is also how many rows
+/// its session holds.
+pub(in crate::first_native_runtime) const ROW_POSITIONS_INPUT: &str = "input.row_positions";
 
 /// Whose stores a row of a pass fills.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

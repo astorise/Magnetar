@@ -557,6 +557,28 @@ fn sessions_leave_nothing_behind() {
     }
 }
 
+/// A panic while sessions are in flight ends the serving, and gives their
+/// stores on the Device back: the test that panics does not leave them there.
+#[test]
+fn a_panic_with_sessions_in_flight_gives_their_stores_back() {
+    let (mut model, executor) = model_on_a_device();
+    let any = TensorResourceId::new("any");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut serving = model.serve(policy()).expect("a valid policy");
+        let mut served = Served::default();
+        serving
+            .submit(request("abcdefgh", 20), None, QosProfile::Interactive)
+            .expect("submitted");
+        while served.order.is_empty() {
+            served.step(&mut serving);
+        }
+        assert!(executor.zeroed_held(&any) > 0, "a session holds stores");
+        panic!("the test fails here");
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(executor.zeroed_held(&any), 0);
+}
+
 /// A session whose prefill finds no memory beside another waits for it to end,
 /// then gets the loop's answer. A session that fits nowhere fails.
 #[test]
@@ -613,8 +635,17 @@ fn a_session_without_memory_waits_for_another_to_end() {
     for id in [first, second] {
         assert_eq!(served.answers[&id].clone().comparable(), expected);
     }
-    let begins = served.order.iter().position(|id| *id == second);
-    let ends = served.order.iter().rposition(|id| *id == first);
+    // Unwrapped: `None` orders before `Some`, so a missing event must fail here.
+    let begins = served
+        .order
+        .iter()
+        .position(|id| *id == second)
+        .expect("the second session begins");
+    let ends = served
+        .order
+        .iter()
+        .rposition(|id| *id == first)
+        .expect("the first session ends");
     assert!(ends < begins, "one after the other: {:?}", served.order);
 
     // Well below what a session needs: what others leave in passing counts for
@@ -697,8 +728,16 @@ fn a_session_that_a_full_device_refuses_waits_for_another_to_end() {
                 let answer = served.answers[id].clone().comparable();
                 assert_eq!(&answer, expected, "room for {room} stores");
             }
-            let begins = served.order.iter().position(|id| *id == ids[1]);
-            let ends = served.order.iter().rposition(|id| *id == ids[0]);
+            let begins = served
+                .order
+                .iter()
+                .position(|id| *id == ids[1])
+                .expect("the second session begins");
+            let ends = served
+                .order
+                .iter()
+                .rposition(|id| *id == ids[0])
+                .expect("the first session ends");
             assert!(ends < begins, "one after the other: {:?}", served.order);
             assert_eq!(executor.zeroed_held(&any), left);
         }
