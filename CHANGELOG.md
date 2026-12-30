@@ -23,6 +23,12 @@
 
 ### Changed
 
+- Breaking: `serving_loop::StepOutcome` has a new variant, `Defer`: a prefill
+  the executor could not run for lack of memory while other sessions hold some
+  goes back to waiting. The enum has no `#[non_exhaustive]`, so a host that
+  matches on it exhaustively no longer compiles. Migration: add a
+  `StepOutcome::Defer` arm.
+
 - Targeted tuning disables are validated when the Runtime is built, in every
   build. `RuntimeBuilder::build` returns `RuntimeConfigError` for an unknown
   name or a blank reason. The retired names `optimized_attention`,

@@ -249,8 +249,13 @@ impl ProductionServing<'_> {
 
 impl Drop for ProductionServing<'_> {
     fn drop(&mut self) {
-        // A second panic would end the whole process.
-        if !std::thread::panicking() {
+        // The sessions are closed on a panic too, so their stores go back.
+        // A panic that escapes a drop while unwinding would end the whole
+        // process, so there it is caught and the first panic is what remains.
+        if std::thread::panicking() {
+            let close = std::panic::AssertUnwindSafe(|| self.executor.close());
+            let _ = std::panic::catch_unwind(close);
+        } else {
             self.executor.close();
         }
     }
