@@ -311,15 +311,15 @@ impl E2eRuntimeModelExecutionEngine {
                     pass_rows,
                     self.fixture.config.architecture.hidden_size,
                     placement.as_deref(),
-                    // The graph is the pass's own only when it is neither
-                    // padded (its rows would not be the pass's) nor a bucket's
-                    // (a recorded one is already resident) nor a history
-                    // chunk (built per chunk, not this one), and its shapes
-                    // are a Device's own only without tensor parallelism.
+                    // The graph is the pass's own, padding included, unless
+                    // it is a bucket's (a recorded one is already resident) or
+                    // a history chunk's (built per chunk, not this one), and
+                    // its shapes are a Device's own only without tensor
+                    // parallelism.
                     || {
                         let own_shapes = history_chunk.is_none() && !tensor_parallel;
                         super::super::prefill_admission::PrefillParts {
-                            peaks: (own_shapes && !padded && !bucketed).then(|| {
+                            peaks: (own_shapes && !bucketed).then(|| {
                                 component_graphs
                                     .prefill_activation_peaks(execution_plan, placement.as_deref())
                             }),
