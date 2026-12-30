@@ -91,20 +91,45 @@ jobs:
           verify tokenizer.json "$TOKENIZER_JSON_SHA256"
           verify tokenizer_config.json "$TOKENIZER_CONFIG_JSON_SHA256"
           echo "MAGNETAR_QWEN_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
-      - name: Clone and build the server
-        env:
-          SERVER: 5873f9ee63dfb76ad46df9bcdbd270c0a17cda8c
+      - name: Fetch the Providers that replay over other stores
         run: |
           set -eux
-          rm -rf "$RUNNER_TEMP/magnetar-server"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          fetch() {
+            rm -rf "providers/$1"
+            git clone -q "https://github.com/astorise/$2" "providers/$1"
+            git -C "providers/$1" checkout -q "$3"
+          }
+          fetch cpu Magnetar-provider-CPU 2806970b99f60650098452d3be76f6744cde2d0c
+          fetch cuda Magnetar-provider-CUDA 631b8b5754c50574166364ce893f46857483c917
+      - name: The CUDA Provider's tests on real hardware
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
+          RUST_MIN_STACK: "16777216"
+        run: CARGO_INCREMENTAL=0 cargo test --locked --manifest-path providers/cuda/Cargo.toml -- --include-ignored
+      - name: Build the server before and after
+        shell: bash
+        run: |
+          set -eux
+          rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/servers"
+          mkdir -p "$RUNNER_TEMP/servers"
           git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          git checkout -q "$SERVER"
-          git log -1 --format=%H
-          CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
-      - name: How each pass runs under load, without guesses
-        timeout-minutes: 8
-        run: python3 -I tools/measure_captures.py "$RUNNER_TEMP/magnetar-server/target/release/magnetar-server" "$RUNNER_TEMP/server-models" cuda 40 0
+          for version in before:5873f9ee63dfb76ad46df9bcdbd270c0a17cda8c after:396bd990d5b5faac546984cafea042e7cef49f47; do
+            git checkout -q "${version#*:}"
+            CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
+            cp target/release/magnetar-server "$RUNNER_TEMP/servers/${version%%:*}"
+          done
+          sha256sum "$RUNNER_TEMP"/servers/*
+      - name: How each pass runs under load, before and after in turn
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -eu
+          for version in before after after before; do
+            echo "=== $version"
+            python3 -I tools/measure_captures.py "$RUNNER_TEMP/servers/$version" "$RUNNER_TEMP/server-models" cuda 40 0
+          done
       - name: Remove what this job put in the runner's volume
         if: always()
         run: rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/servers" "$RUNNER_TEMP/server-models"
