@@ -94,6 +94,17 @@ impl ProductionServing<'_> {
         chat_formatter: Option<&dyn ChatTemplateFormatter>,
         profile: QosProfile,
     ) -> Result<ServingSessionId, InferenceApiError> {
+        crate::first_native_runtime::graph_execution::span("submit", || {
+            self.submit_inner(request, chat_formatter, profile)
+        })
+    }
+
+    fn submit_inner(
+        &mut self,
+        request: ProductionGenerationRequest,
+        chat_formatter: Option<&dyn ChatTemplateFormatter>,
+        profile: QosProfile,
+    ) -> Result<ServingSessionId, InferenceApiError> {
         let ProductionGenerationRequest {
             prompt,
             parameters,
@@ -158,6 +169,10 @@ impl ProductionServing<'_> {
     /// Runs one step and returns what it did, session by session. Without a
     /// session it does nothing.
     pub fn step(&mut self) -> Vec<ServedEvent> {
+        crate::first_native_runtime::graph_execution::span("loop", || self.step_inner())
+    }
+
+    fn step_inner(&mut self) -> Vec<ServedEvent> {
         let planned = self.scheduler.plan_step();
         let stuck = match &planned {
             Ok(Some(step)) => {
@@ -174,7 +189,9 @@ impl ProductionServing<'_> {
         let mut events = Vec::new();
         let sessions: Vec<ServingSessionId> = self.streams.keys().copied().collect();
         for session in sessions {
-            self.report(session, stuck.as_deref(), &mut events);
+            crate::first_native_runtime::graph_execution::span("report", || {
+                self.report(session, stuck.as_deref(), &mut events)
+            });
         }
         events
     }
