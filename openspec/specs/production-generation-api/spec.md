@@ -91,6 +91,14 @@ A production generation entry point SHALL be able to deliver each produced token
 - **THEN** no `Token` event carries that end of the text
 - **AND** the `Finished` event carries it
 
+#### Scenario: A token rewrites text already delivered
+
+- **WHEN** the text decoded from the produced tokens no longer starts with the text that earlier deltas carried
+- **THEN** the `Token` event of that token carries the whole new text, so the rewrite shows in the deltas
+- **AND** the deltas joined then repeat the rewritten text: nothing reconciles them
+
+---
+
 ### Requirement: Production Generation Streaming Terminates With Exactly One Finished Event
 
 A streaming production generation entry point SHALL deliver exactly one `Finished` event carrying the real finish reason and usage, after the last `Token` event, regardless of whether generation ended by reaching a stop condition, the token budget, or caller-requested cancellation.

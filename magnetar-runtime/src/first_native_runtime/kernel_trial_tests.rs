@@ -241,6 +241,43 @@ fn a_trial_gives_the_result_that_promotes_its_candidate_on_another_runtime() {
     measured.assert_serves(Some(&n));
 }
 
+/// Every key of a JSON value, at any depth.
+fn json_keys(value: &serde_json::Value, keys: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                keys.push(key.clone());
+                json_keys(child, keys);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().for_each(|item| json_keys(item, keys));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn the_result_document_leaves_out_the_free_memory_of_the_measuring_machine() {
+    let mut measured = start();
+    let trial = faster_candidate(&mut measured);
+    let result = trial
+        .campaign_result("campaign-1", bootstrap())
+        .expect("a finished trial");
+    let document = result.document().expect("written");
+    let read: serde_json::Value = serde_json::from_str(&document).expect("the document is JSON");
+    let mut keys = Vec::new();
+    json_keys(&read, &mut keys);
+    assert!(
+        keys.iter().all(|key| !key.contains("free")),
+        "a key names free memory: {keys:?}"
+    );
+    assert!(
+        !document.contains("free"),
+        "the document mentions free memory: {document}"
+    );
+}
+
 #[test]
 fn a_result_over_the_built_in_kernels_names_no_base() {
     let mut campaign = start();
