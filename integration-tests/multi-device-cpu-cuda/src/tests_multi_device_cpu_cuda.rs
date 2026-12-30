@@ -35,22 +35,10 @@
 //! - A single `Runtime` can hold two real Providers' Kernels in one shared
 //!   Kernel Registry at once (nothing in `Runtime::register_provider`
 //!   limits it to one call).
-//! - A real, previously-unobserved architectural fact, found by running
-//!   this test unmodified once: `KernelRegistry::select` ranks every
-//!   *compatible* candidate across *every registered Provider* by fallback
-//!   rank / pressure / estimated cost -- it does **not** exclude a
-//!   candidate merely because its Provider differs from the request's own
-//!   `ResourceAffinity` (CUDA's `add` candidate outranked Reference CPU's
-//!   for a CPU-affinity request the first time this ran, because nothing
-//!   in `candidate_for_entry` compares a candidate's own Provider against
-//!   `request.affinity`). A caller that needs a *specific* Provider --
-//!   as real Multi-Device placement does -- must pick its own candidate
-//!   out of the full, unfiltered `selection.candidates` list explicitly
-//!   (see `dispatch_add`'s own comment), not trust `selection.selected`.
-//!   This is real, useful information about this repository's current
-//!   Kernel Registry that no prior single-Provider test could have
-//!   surfaced, since a single-Provider Runtime's candidate list never has
-//!   a competing Provider to lose a ranking contest against.
+//! - Selection stays on the Provider a request is bound to. CUDA's `add`
+//!   outranks Reference CPU's, and the first run of this test got it for a
+//!   request bound to the CPU; `KernelRegistry::select` now excludes another
+//!   Provider's Kernel before ranking, so `dispatch_add` takes its choice.
 //! - Stage 1 (`add`) runs for real on the Reference CPU Device; its result
 //!   is read back to the host as a plain, Provider-independent `HostTensor`
 //!   -- an explicit host round trip, not implicit peer access -- then
@@ -323,31 +311,13 @@ fn dispatch_add(
         .kernel_registry()
         .select(&request)
         .unwrap_or_else(|error| panic!("{step_name}: Kernel Registry selection failed: {error}"));
-    // `KernelRegistry::select` ranks every *compatible* candidate across
-    // *every registered Provider* by fallback rank / pressure / estimated
-    // cost -- it does not exclude a candidate merely because its Provider
-    // differs from `request.affinity`'s own Provider (confirmed the hard
-    // way: the first version of this test trusted `selection.selected`
-    // directly and it picked CUDA's `add` candidate for a Reference-CPU-
-    // affinity request, because CUDA's candidate ranked ahead of CPU's).
-    // A caller that needs a *specific* Provider -- as real Multi-Device
-    // Placement does -- must pick its own candidate out of the full,
-    // unfiltered `selection.candidates` list explicitly, exactly as this
-    // helper does below; `select()`'s own ranking is a policy default, not
-    // an affinity-derived hard constraint.
     let candidate = selection
-        .candidates
-        .iter()
-        .find(|candidate| candidate.compatible && candidate.provider == stage.provider_binding)
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!(
-                "{step_name}: no compatible '{}' candidate from Provider '{}' among {} candidate(s)",
-                "add",
-                stage.provider_binding,
-                selection.candidates.len()
-            )
-        });
+        .selected
+        .unwrap_or_else(|| panic!("{step_name}: no 'add' Kernel was selected"));
+    assert_eq!(
+        candidate.provider, stage.provider_binding,
+        "{step_name}: the selected Kernel is not of this Stage's own Provider"
+    );
     assert_eq!(
         candidate.device,
         Some(stage.device_binding.clone()),
@@ -407,6 +377,10 @@ fn dispatch_add(
 fn cpu_and_cuda_providers_execute_one_chained_add_across_two_real_devices_in_one_runtime() {
     let cuda_probe = CudaProvider::new();
     if !cuda_probe.is_available() {
+        assert!(
+            std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1"),
+            "MAGNETAR_REQUIRE_CUDA=1 but no compatible CUDA device is available"
+        );
         eprintln!(
             "skipping: no compatible CUDA device found on this host \
              (this test needs a real second, heterogeneous Device to prove anything)"

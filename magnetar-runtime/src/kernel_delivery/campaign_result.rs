@@ -5,16 +5,15 @@
 
 use std::{collections::BTreeSet, error::Error, fmt};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::documents::{digest, operator, operator_value, to_json, untrusted_document};
 use super::*;
 use crate::ab_comparison::AbSpec;
 use crate::device::DeviceId;
-use crate::kernel_artifact_manifest::{
-    KernelManifestLimits, parse_operator, scan_manifest_structure,
-};
 use crate::kernel_artifact_source::signed_digest_string;
+use crate::kernel_execution_trust::SigningPurpose;
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardComparison, GuardSet, HardwareTarget, PromotionRecord,
     TrialFigures, TuningPromotionError, is_identifier,
@@ -24,7 +23,8 @@ use crate::tuning_promotion::{
 /// anything else signed with the same key.
 pub const KERNEL_CAMPAIGN_RESULT_SCHEMA: &str = "magnetar.kernel-campaign-result.v1";
 
-/// A parsed campaign result. Parsing checks its form only.
+/// A campaign result: made by a finished kernel trial
+/// (`KernelTrial::campaign_result`) or parsed. Parsing checks its form only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelCampaignResult {
     /// The evidence id.
@@ -124,11 +124,21 @@ impl fmt::Display for KernelCampaignRefusal {
 
 impl Error for KernelCampaignRefusal {}
 
-#[derive(Deserialize)]
+impl From<KernelDocumentError> for KernelCampaignRefusal {
+    fn from(error: KernelDocumentError) -> Self {
+        match error {
+            KernelDocumentError::Document(error) => Self::Document(error),
+            KernelDocumentError::Schema { schema } => Self::Schema { schema },
+            KernelDocumentError::Malformed { reason } => Self::Malformed { reason },
+        }
+    }
+}
+
+/// The document, as it is read and as it is written.
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
-    #[serde(rename = "schema")]
-    _schema: String,
+    schema: String,
     id: String,
     operator: Value,
     target: Target,
@@ -149,23 +159,25 @@ struct Document {
     requested_privileges: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
     provider: String,
     driver_major: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cpu: Option<Cpu>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Cpu {
     model: String,
     features: BTreeSet<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Guards {
     ttft: Guard,
@@ -175,7 +187,7 @@ struct Guards {
     error_rate: Guard,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Guard {
     regression_permille: i32,
@@ -184,6 +196,15 @@ struct Guard {
 
 impl From<Guard> for GuardComparison {
     fn from(guard: Guard) -> Self {
+        Self {
+            regression_permille: guard.regression_permille,
+            significant: guard.significant,
+        }
+    }
+}
+
+impl From<GuardComparison> for Guard {
+    fn from(guard: GuardComparison) -> Self {
         Self {
             regression_permille: guard.regression_permille,
             significant: guard.significant,
@@ -205,57 +226,91 @@ fn identifier(field: &str, value: String) -> Result<String, KernelCampaignRefusa
     }
 }
 
-fn digest(field: &str, text: &str) -> Result<KernelBlobDigest, KernelCampaignRefusal> {
-    text.strip_prefix("sha256:")
-        .map(|value| KernelBlobDigest {
-            algorithm: "sha256".into(),
-            value: value.into(),
-        })
-        .filter(KernelBlobDigest::is_well_formed)
-        .ok_or_else(|| malformed(format!("{field} is not 'sha256:<64 lowercase hex>'")))
+/// `trust` without its pinned digests. A pin is for a development bundle: it
+/// signs nothing.
+fn signers(trust: &KernelTrustStore) -> KernelTrustStore {
+    KernelTrustStore {
+        pinned_manifest_digests: BTreeSet::new(),
+        ..trust.clone()
+    }
 }
 
 impl KernelCampaignResult {
-    /// Parses an untrusted document, in the order of manifest v1: size limit,
-    /// then the duplicate-key and nesting scan, then the JSON value, then the
-    /// fields.
-    pub fn parse(text: &str) -> Result<Self, KernelCampaignRefusal> {
-        let limits = KernelManifestLimits::default();
-        if text.len() > limits.max_manifest_bytes {
-            return Err(KernelCampaignRefusal::Document(
-                KernelManifestError::TooLarge {
-                    limit: limits.max_manifest_bytes,
-                    actual: text.len(),
-                },
-            ));
+    /// What a finished comparison measured of `candidate` against `based_on`.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+    pub(crate) fn of_comparison(
+        operator: &OperatorId,
+        candidate: &KernelBundleIdentity,
+        based_on: Option<&KernelBundleIdentity>,
+        evidence: AbEvidence,
+    ) -> Self {
+        Self {
+            id: evidence.evidence_id,
+            operator: operator.clone(),
+            target: evidence.target,
+            candidate: candidate.manifest_digest().clone(),
+            based_on: based_on.map(|bundle| bundle.manifest_digest().clone()),
+            workload: evidence.workload_id,
+            interleaved: evidence.interleaved,
+            candidate_runs: evidence.candidate_runs,
+            incumbent_runs: evidence.incumbent_runs,
+            gain_permille: evidence.gain_permille,
+            gain_lower_bound_permille: evidence.gain_lower_bound_permille,
+            correctness_passed: evidence.quality_canary_passed,
+            guards: evidence.guards,
+            candidate_peak_memory_bytes: evidence.candidate_peak_memory_bytes,
+            candidate_p95_latency_us: evidence.candidate_p95_latency_us,
+            requested_privileges: Vec::new(),
         }
-        scan_manifest_structure(text, &limits).map_err(KernelCampaignRefusal::Document)?;
-        let value: Value = serde_json::from_str(text).map_err(|error| {
-            KernelCampaignRefusal::Document(KernelManifestError::InvalidJson {
-                reason: error.to_string(),
-            })
-        })?;
-        // Before the fields: another schema has other ones.
-        if let Some(schema) = value.get("schema").and_then(Value::as_str)
-            && schema != KERNEL_CAMPAIGN_RESULT_SCHEMA
-        {
-            return Err(KernelCampaignRefusal::Schema {
-                schema: schema.into(),
-            });
-        }
-        let document: Document =
-            serde_json::from_value(value).map_err(|error| malformed(error.to_string()))?;
+    }
 
-        let known = ["namespace", "name", "version", "family"];
-        if let Some(field) = document
-            .operator
-            .as_object()
-            .and_then(|object| object.keys().find(|key| !known.contains(&key.as_str())))
-        {
-            return Err(malformed(format!("unknown field `operator.{field}`")));
-        }
-        let operator =
-            parse_operator(&document.operator).map_err(KernelCampaignRefusal::Document)?;
+    /// The JSON document of this result, whose exact bytes are what is signed.
+    /// [`Self::parse`] gives this result back, unless it was built by hand with
+    /// an identifier that the parser refuses.
+    pub fn document(&self) -> Result<String, KernelCampaignRefusal> {
+        let (architecture, cpu) = match self.target.device() {
+            DeviceTarget::Accelerator { architecture } => (Some(architecture.clone()), None),
+            DeviceTarget::Cpu { model, features } => {
+                let (model, features) = (model.clone(), features.clone());
+                (None, Some(Cpu { model, features }))
+            }
+        };
+        Ok(to_json(&Document {
+            schema: KERNEL_CAMPAIGN_RESULT_SCHEMA.into(),
+            id: self.id.clone(),
+            operator: operator_value(&self.operator),
+            target: Target {
+                provider: self.target.provider().into(),
+                driver_major: self.target.driver_major(),
+                architecture,
+                cpu,
+            },
+            candidate: signed_digest_string(&self.candidate),
+            based_on: self.based_on.as_ref().map(signed_digest_string),
+            workload: self.workload.clone(),
+            interleaved: self.interleaved,
+            candidate_runs: self.candidate_runs,
+            incumbent_runs: self.incumbent_runs,
+            gain_permille: self.gain_permille,
+            gain_lower_bound_permille: self.gain_lower_bound_permille,
+            correctness_passed: self.correctness_passed,
+            guards: Guards {
+                ttft: self.guards.ttft.into(),
+                tpot: self.guards.tpot.into(),
+                p95_latency: self.guards.p95_latency.into(),
+                peak_memory: self.guards.peak_memory.into(),
+                error_rate: self.guards.error_rate.into(),
+            },
+            candidate_peak_memory_bytes: self.candidate_peak_memory_bytes,
+            candidate_p95_latency_us: self.candidate_p95_latency_us,
+            requested_privileges: self.requested_privileges.clone(),
+        })?)
+    }
+
+    /// Parses an untrusted document: its size and structure, then its fields.
+    pub fn parse(text: &str) -> Result<Self, KernelCampaignRefusal> {
+        let document: Document = untrusted_document(text, KERNEL_CAMPAIGN_RESULT_SCHEMA)?;
+        let operator = operator(&document.operator)?;
         let target = document.target;
         let device = match (target.architecture, target.cpu) {
             (Some(architecture), None) => DeviceTarget::Accelerator { architecture },
@@ -295,6 +350,52 @@ impl KernelCampaignResult {
             candidate_p95_latency_us: document.candidate_p95_latency_us,
             requested_privileges: document.requested_privileges,
         })
+    }
+
+    /// Reads a signed document and makes the checks of
+    /// [`Runtime::submit_campaign_result`] that need no Runtime: its form, its
+    /// signature, the privileges it asks for, and whether `trust` revokes its
+    /// candidate's manifest.
+    pub fn verify(
+        document: &str,
+        signature: &SignatureRecord,
+        trust: &KernelTrustStore,
+    ) -> Result<Self, KernelCampaignRefusal> {
+        let result = Self::authenticate(document, Some(signature), trust)?;
+        result.admit(trust)?;
+        Ok(result)
+    }
+
+    fn authenticate(
+        document: &str,
+        signature: Option<&SignatureRecord>,
+        trust: &KernelTrustStore,
+    ) -> Result<Self, KernelCampaignRefusal> {
+        let result = Self::parse(document)?;
+        let signature = signature.ok_or(KernelCampaignRefusal::Unsigned)?;
+        let digest = KernelBlobDigest::of_bytes(document.as_bytes());
+        let decision =
+            signers(trust).evaluate_for(SigningPurpose::CampaignResult, &digest, Some(signature));
+        if decision.is_trusted() {
+            Ok(result)
+        } else {
+            Err(KernelCampaignRefusal::Untrusted(decision))
+        }
+    }
+
+    fn admit(&self, trust: &KernelTrustStore) -> Result<(), KernelCampaignRefusal> {
+        if let Some(privilege) = self.requested_privileges.first() {
+            return Err(KernelCampaignRefusal::Privilege {
+                privilege: privilege.clone(),
+            });
+        }
+        let candidate = signed_digest_string(&self.candidate);
+        if trust.revoked_manifest_digests.contains(&candidate) {
+            return Err(KernelCampaignRefusal::CandidateRevoked {
+                candidate: self.candidate.clone(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -348,18 +449,8 @@ impl Runtime {
     ) -> Result<PromotionRecord, KernelCampaignRefusal> {
         use KernelCampaignRefusal as Refusal;
 
-        let result = KernelCampaignResult::parse(document)?;
-        let signature = signature.ok_or(Refusal::Unsigned)?;
-        // A pinned digest is for a development bundle: it signs nothing.
-        let signers = KernelTrustStore {
-            pinned_manifest_digests: BTreeSet::new(),
-            ..trust.clone()
-        };
+        let result = KernelCampaignResult::authenticate(document, signature, trust)?;
         let document_digest = KernelBlobDigest::of_bytes(document.as_bytes());
-        let decision = signers.evaluate(&document_digest, Some(signature));
-        if !decision.is_trusted() {
-            return Err(Refusal::Untrusted(decision));
-        }
         // After the signature: only a signed result can be replayed.
         if self
             .kernel_delivery
@@ -368,17 +459,7 @@ impl Runtime {
         {
             return Err(Refusal::Replayed);
         }
-        if let Some(privilege) = result.requested_privileges.first() {
-            return Err(Refusal::Privilege {
-                privilege: privilege.clone(),
-            });
-        }
-        let candidate = signed_digest_string(&result.candidate);
-        if trust.revoked_manifest_digests.contains(&candidate) {
-            return Err(Refusal::CandidateRevoked {
-                candidate: result.candidate,
-            });
-        }
+        result.admit(trust)?;
         let operator = &result.operator;
         let promotion = self
             .kernel_delivery
@@ -403,6 +484,7 @@ impl Runtime {
                     && kernel.record.identity().manifest_digest() == &result.candidate
             })
         };
+        let signers = signers(trust);
         // As a delivery judges its bundle: by its blobs and its signer too.
         let revoked_in_trust = of_candidate().any(|kernel| {
             let bundle = kernel.record.identity();

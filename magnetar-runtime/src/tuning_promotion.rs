@@ -130,17 +130,7 @@ const PROVIDER_NAMESPACE: &str = "magnetar:provider/";
 // Hardware target identity (serve task 3.1)
 // ---------------------------------------------------------------------
 
-/// The device part of a hardware target.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum DeviceTarget {
-    /// An accelerator identified by its architecture, for example `sm_86`.
-    Accelerator { architecture: String },
-    /// A CPU identified by its model and the set of features it exposes.
-    Cpu {
-        model: String,
-        features: BTreeSet<String>,
-    },
-}
+pub use magnetar_provider_api::hardware::DeviceTarget;
 
 /// The hardware a generation is measured on and promoted on: the Provider, the
 /// Device (architecture, or CPU model with its feature set) and the driver or
@@ -235,24 +225,27 @@ impl HardwareTarget {
 /// The deployment's promotion policy. The minimum run count can only be raised
 /// above [`DEFAULT_MIN_RUNS_PER_GENERATION`], and the guard tolerance can only
 /// be lowered below [`DEFAULT_GUARD_TOLERANCE_PERMILLE`]. Both are checked at
-/// construction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// construction. It names the workloads whose measurements may promote: until
+/// it names one, nothing is promoted.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PromotionPolicy {
     min_runs_per_generation: u32,
     guard_tolerance_permille: u32,
     max_peak_memory_bytes: Option<u64>,
     max_p95_latency_us: Option<u64>,
+    qualified_workloads: BTreeSet<String>,
 }
 
 impl Default for PromotionPolicy {
-    /// The owner defaults: 5 runs, a 2 percent tolerance, and no absolute
-    /// budgets (the free-memory rule still applies).
+    /// The owner defaults: 5 runs, a 2 percent tolerance, no absolute budgets
+    /// (the free-memory rule still applies), and no qualified workload.
     fn default() -> Self {
         Self {
             min_runs_per_generation: DEFAULT_MIN_RUNS_PER_GENERATION,
             guard_tolerance_permille: DEFAULT_GUARD_TOLERANCE_PERMILLE,
             max_peak_memory_bytes: None,
             max_p95_latency_us: None,
+            qualified_workloads: BTreeSet::new(),
         }
     }
 }
@@ -280,7 +273,29 @@ impl PromotionPolicy {
             guard_tolerance_permille,
             max_peak_memory_bytes,
             max_p95_latency_us,
+            qualified_workloads: BTreeSet::new(),
         })
+    }
+
+    /// The policy with these workloads qualified, by id, instead of those it
+    /// had. An id is the deployment's word: nothing here knows what it runs.
+    pub fn with_qualified_workloads<I>(mut self, workloads: I) -> Result<Self, TuningPromotionError>
+    where
+        I: IntoIterator,
+        I::Item: Into<String>,
+    {
+        self.qualified_workloads = workloads.into_iter().map(Into::into).collect();
+        if !self.qualified_workloads.iter().all(|id| is_identifier(id)) {
+            return Err(TuningPromotionError::InvalidPolicy {
+                reason: "a qualified workload's id is not a valid identifier",
+            });
+        }
+        Ok(self)
+    }
+
+    /// Whether a measurement of `workload` may promote.
+    pub fn qualifies(&self, workload: &str) -> bool {
+        self.qualified_workloads.contains(workload)
     }
 
     /// The fewest runs each generation must have.
@@ -577,6 +592,8 @@ pub enum RejectReason {
     MalformedEvidence { reason: &'static str },
     /// The evidence was measured on another hardware target.
     TargetMismatch,
+    /// The policy does not name the workload the evidence was measured on.
+    UnqualifiedWorkload,
     /// The candidate and incumbent were not run interleaved.
     NotInterleaved,
     /// One of the generations has fewer runs than the policy requires.
@@ -676,6 +693,9 @@ fn decide(
     }
     if evidence.target != *current {
         return PromotionDecision::Reject(RejectReason::TargetMismatch);
+    }
+    if !policy.qualifies(&evidence.workload_id) {
+        return PromotionDecision::Reject(RejectReason::UnqualifiedWorkload);
     }
     if !evidence.interleaved {
         return PromotionDecision::Reject(RejectReason::NotInterleaved);

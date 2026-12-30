@@ -25,7 +25,7 @@ use crate::kernel_artifact_source::KernelBundleIdentity;
 use crate::kernel_delivery::TrialPinError;
 use crate::kernel_registry::{KernelPinSet, KernelRegistryError};
 use crate::tuning_promotion::{HardwareTarget, PromotionPolicy, is_identifier};
-use crate::{KernelPinRefusal, KernelPromotionError, OperatorId};
+use crate::{KernelCampaignResult, KernelPinRefusal, KernelPromotionError, OperatorId};
 
 /// The latency a workload is judged on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +71,8 @@ pub enum KernelTrialError {
     Promotion(KernelPromotionError),
     Pin(KernelPinRefusal),
     CandidateIsIncumbent,
+    /// The built-in kernels are no bundle a campaign result can name.
+    CandidateIsBuiltIn,
     /// The target is not of the model's Provider.
     OtherProvider {
         provider: String,
@@ -78,6 +80,10 @@ pub enum KernelTrialError {
     EmptyWorkload,
     /// The workload or evidence id is not one a decision accepts.
     InvalidId {
+        id: String,
+    },
+    /// The operator's promotion policy does not name the workload.
+    UnqualifiedWorkload {
         id: String,
     },
     Request {
@@ -144,11 +150,20 @@ impl fmt::Display for KernelTrialError {
             Self::Promotion(error) => write!(f, "{error}"),
             Self::Pin(refusal) => write!(f, "{refusal}"),
             Self::CandidateIsIncumbent => f.write_str("the candidate is what already serves"),
+            Self::CandidateIsBuiltIn => {
+                f.write_str("a campaign result names a bundle, not the built-in kernels")
+            }
             Self::OtherProvider { provider } => {
                 write!(f, "the model does not run on Provider '{provider}'")
             }
             Self::EmptyWorkload => f.write_str("the workload has no request"),
             Self::InvalidId { id } => write!(f, "'{id}' is not a valid identifier"),
+            Self::UnqualifiedWorkload { id } => {
+                write!(
+                    f,
+                    "the promotion policy does not qualify the workload '{id}'"
+                )
+            }
             Self::Request { index, reason } => write!(f, "request {index} {reason}"),
             Self::TooFewPairs { required, found } => {
                 write!(f, "{found} measured pairs, {required} required")
@@ -281,6 +296,28 @@ impl KernelTrial {
         };
         compare_interleaved(&spec, &self.runs, &self.policy, bootstrap)
             .map_err(KernelTrialError::Comparison)
+    }
+
+    /// [`Self::comparison`] as a campaign result, for another Runtime to decide
+    /// once it is signed. It leaves out this machine's free memory: whoever
+    /// submits the result gives that of the other machine.
+    pub fn campaign_result(
+        &self,
+        id: &str,
+        bootstrap: Bootstrap,
+    ) -> Result<KernelCampaignResult, KernelTrialError> {
+        let [incumbent, candidate] = &self.arms;
+        let candidate = candidate
+            .bundle
+            .as_ref()
+            .ok_or(KernelTrialError::CandidateIsBuiltIn)?;
+        let evidence = self.comparison(id, bootstrap)?.evidence;
+        Ok(KernelCampaignResult::of_comparison(
+            &self.operator,
+            candidate,
+            incumbent.bundle.as_ref(),
+            evidence,
+        ))
     }
 
     fn end(&mut self) {
@@ -506,6 +543,9 @@ impl ProductionLoadedModel {
             return Err(Refusal::CandidateIsIncumbent);
         }
         check_id(&workload.id)?;
+        if !terms.policy.qualifies(&workload.id) {
+            return Err(Refusal::UnqualifiedWorkload { id: workload.id });
+        }
         if workload.requests.is_empty() {
             return Err(Refusal::EmptyWorkload);
         }
@@ -600,7 +640,7 @@ impl ProductionLoadedModel {
 
     /// Runs one arm once: first a warm-up of each, then measured runs that
     /// alternate, the incumbent first. A warm-up is not counted and runs the
-    /// workload three times.
+    /// workload three times. A measured run runs it twice and times the second.
     pub fn step_kernel_trial(
         &mut self,
         trial: &mut KernelTrial,
@@ -733,17 +773,35 @@ impl ProductionLoadedModel {
         }
     }
 
+    /// Runs the workload twice and times the second pass. A change of pins
+    /// ends every cached plan, so the first pass prepares them again, and it
+    /// leaves both arms in the same state whatever ran before the step. Its
+    /// failures, its tokens and its memory count like the second's. A first
+    /// pass that counted a failure is not timed: the request is not run twice.
     fn measure(
         &mut self,
         trial: &mut KernelTrial,
         arm: Arm,
         index: usize,
     ) -> Result<RunSample, KernelTrialError> {
-        let pass = self.run_workload(trial)?;
-        trial.note_free_memory(pass.least_free);
-        if pass.unreported {
+        let settling = self.run_workload(trial)?;
+        trial.note_free_memory(settling.least_free);
+        if settling.unreported {
             return Err(KernelTrialError::NoFreeMemory);
         }
+        let timed = if settling.errors > 0 {
+            None
+        } else {
+            let mut pass = self.run_workload(trial)?;
+            trial.note_free_memory(pass.least_free);
+            if pass.unreported {
+                return Err(KernelTrialError::NoFreeMemory);
+            }
+            pass.read(settling.least_free);
+            Some(pass)
+        };
+        let passes = if timed.is_some() { 2 } else { 1 };
+        let pass = timed.as_ref().unwrap_or(&settling);
         let no_latency = KernelTrialError::NoLatency { arm };
         let [primary, ttft, tpot, p95] =
             latencies(&pass.timings, trial.workload.primary).ok_or(no_latency.clone())?;
@@ -763,9 +821,11 @@ impl ProductionLoadedModel {
             tpot_us: tpot,
             p95_latency_us: p95,
             peak_memory_bytes: peak,
-            errors: pass.errors,
-            requests: trial.workload.requests.len() as u64,
-            correct: !trial.arms[index].diverged && pass.matches(&trial.reference),
+            errors: settling.errors + timed.as_ref().map_or(0, |pass| pass.errors),
+            requests: passes * trial.workload.requests.len() as u64,
+            correct: !trial.arms[index].diverged
+                && settling.matches(&trial.reference)
+                && pass.matches(&trial.reference),
         })
     }
 

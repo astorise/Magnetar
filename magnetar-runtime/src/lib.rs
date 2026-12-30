@@ -61,6 +61,10 @@ pub use magnetar_kernel::kernel_compilation;
 pub mod kernel_bundle_directory;
 #[cfg(not(target_arch = "wasm32"))]
 pub use kernel_bundle_directory::KernelBundleDirectory;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod kernel_bundle_layout;
+#[cfg(not(target_arch = "wasm32"))]
+pub use kernel_bundle_layout::{ConfiguredKernelSource, KernelBundleLayout};
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
 pub mod kernel_component_source;
 #[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
@@ -71,15 +75,16 @@ pub use magnetar_kernel::kernel_execution_plan;
 pub use magnetar_kernel::kernel_execution_trust;
 pub mod kernel_delivery;
 pub use kernel_delivery::{
-    DeliveredKernel, KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
-    KernelDeliveryCause, KernelDeliveryError, KernelDeliveryRequest, KernelDeliveryStep,
-    KernelPinCause, KernelPinChange, KernelPinRefusal, KernelPinRefusalReason,
-    KernelPreparationTicket, KernelPromotionError, KernelPromotionHold, KernelPromotionReport,
-    KernelPromotionResume, KernelRevocation, KernelSwapError, KernelSwapReport, KernelSwapState,
-    KernelSwapStatus, PreparedKernelDelivery,
+    DeliveredKernel, KERNEL_CAMPAIGN_RESULT_SCHEMA, KERNEL_QUALIFICATION_EVIDENCE_SCHEMA,
+    KernelCampaignRefusal, KernelCampaignResult, KernelDeliveryCause, KernelDeliveryError,
+    KernelDeliveryRequest, KernelDeliveryStep, KernelDocumentError, KernelPinCause,
+    KernelPinChange, KernelPinRefusal, KernelPinRefusalReason, KernelPreparationTicket,
+    KernelPromotionError, KernelPromotionHold, KernelPromotionReport, KernelPromotionResume,
+    KernelRevocation, KernelSwapError, KernelSwapReport, KernelSwapState, KernelSwapStatus,
+    PreparedKernelDelivery, kernel_signature_document, parse_kernel_signature,
+    parse_qualification_evidence, qualification_evidence_document,
 };
 pub mod kernel_execution_config;
-pub mod kernel_generation_leases;
 pub use magnetar_kernel::kernel_measured_selection;
 pub use magnetar_kernel::kernel_preparation;
 pub mod kernel_optimization_orchestration;
@@ -96,6 +101,7 @@ pub use magnetar_engine::model_component;
 pub use magnetar_engine::model_config_capability;
 pub use magnetar_graph::memory;
 pub use magnetar_model::model;
+pub use magnetar_provider_api::hardware;
 pub use magnetar_provider_api::layer_placement;
 pub mod model_format_roadmap;
 pub use magnetar_model::model_identity;

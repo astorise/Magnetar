@@ -82,18 +82,53 @@ kernel-package Component: the embedding deployment loads it.
 ## Bundle directories
 
 `Runtime::resolve_kernel_bundle` takes a manifest digest and returns the first
-entry of `kernel_sources`, in sorted order, that holds the bundle, as a
-`KernelBundleDirectory` (a `LocalPath` source) with a descriptor. The bundle is
-the regular file `<64 lowercase hex of the manifest digest>.tar` directly in
-that directory. Other names, subdirectories and symbolic links are ignored. The
-size is that of the file, never the Component's claim. `deliver_kernel` then
-checks the locator and the content as for any source.
+entry of `kernel_sources`, in sorted order, that holds the bundle, with a
+descriptor. An entry that holds a file named `oci-layout` is an OCI image layout
+(next section). Any other is a `KernelBundleDirectory` (a `LocalPath` source).
+There, the bundle is the regular file
+`<64 lowercase hex of the manifest digest>.tar` directly in the directory. Other
+names, subdirectories and symbolic links are ignored. The size is that of the
+file, never the Component's claim. `deliver_kernel` then checks the locator and
+the content as for any source.
 
 Only the operator's configuration names directories, by absolute paths: any
 other entry is skipped here. Only the operator should be able to write in them.
 A process that swaps a file while it is being read cannot have another kernel
-accepted, but a FIFO put there at that moment would block the delivery. There is
-no OCI client, so an OCI registry is not read.
+accepted, but a FIFO put there at that moment would block the delivery.
+
+## OCI image layouts
+
+`KernelBundleLayout` (an `OciLocator` source) reads a directory laid out by the
+OCI Image Layout Specification, version 1.0.0: what `release-publish
+oci-manifest` writes, and what a registry client copies an image into, for
+example `oras cp --to-oci-layout`. The Runtime has no registry client: it never
+opens a connection, follows no tag, and holds no registry credential. The
+operator copies the image and configures the directory.
+
+A bundle is an image manifest that `index.json` names, with exactly one layer of
+type `application/vnd.magnetar.kernel-bundle.v1+tar+gzip` and the annotation
+`org.magnetar.kernel-manifest-digest`, whose value is the bundle's manifest
+digest (`sha256:<64 lowercase hex>`). An entry is ignored if:
+
+- it is something else, such as a Component or an evidence referrer;
+- its manifest is over 64 KiB, or is not the content its size and digest name;
+- it has no annotation. That is the case of a bundle published before
+  `release-publish` wrote one.
+
+A layout of another version, an index over 1 MiB or one that names more than 256
+manifests is refused whole. If two images name one bundle, the first in the
+index is used. An entry of `kernel_sources` that cannot serve the bundle does
+not hide the next one. A file of the layout that is a symbolic link is refused.
+A link in place of the `blobs` directory is followed: only the operator should be
+able to write in the layout, and the bytes read are checked against their digests
+either way.
+
+Three digests stay apart. The image digest is what a registry addresses. The
+layer digest is the transport digest, which the gateway checks against the bytes
+it reads. The kernel manifest digest is the bundle's identity: the annotation
+only claims it, and the delivery refuses a bundle whose own manifest has another
+one. A bundle has the same identity whether a Component embeds it or a layout
+holds it.
 
 ## Trust versus execution permission
 
@@ -201,19 +236,20 @@ These are contract checks. The Runtime's tests use a scripted Provider. The
 CUDA Provider prepares CUBINs; no other Provider prepares anything.
 
 `tools/kernel-bundle-fixture` compiles checked-in `silu-mul` and `rmsnorm`
-sources with NVRTC and signs them with the caller's key. The Device test
+sources with NVRTC and signs them with the caller's key; its `rmsnorm` binds the
+weight, as most models do. The Device test
 `external_kernel_serves_a_real_checkpoint` of
 `integration-tests/production-loading` qualifies them against the Reference CPU
-and serves `silu-mul` pinned on Qwen2.5-0.5B (the `external-kernel` group of the
-GPU smoke test). The fixture also writes a `kernel-package` Component at run time
-(`component::kernel_package`): the test gets `silu-mul` from one that embeds it,
-and only resolves `rmsnorm`, which the same Component names. On an RTX 3060 (run
-51790115513, CUDA Provider at `d4d393d8`) both kernels stayed within 1e-6 of the
-Reference CPU, and `silu-mul` gave the built-in kernel's tokens at the same
-speed: 4.28 ms a token against 4.24. The other figures are in the tasks of
+and serves them pinned on Qwen2.5-0.5B, `silu-mul` alone and then both (the
+`external-kernel` group of the GPU smoke test). The fixture also writes a
+`kernel-package` Component at run time (`component::kernel_package`): the test
+gets `silu-mul` from one that embeds it, and `rmsnorm` from a configured
+directory, by the digest the same Component names. On an RTX 3060 (run
+52244288748, CUDA Provider at `e445741e`) both stayed within 2e-6 of the
+Reference CPU and gave the built-in kernels' tokens. `silu-mul` ran at the
+built-in speed, 4.29 ms a token against 4.28; with the fixture's `rmsnorm` beside
+it, 4.41 ms. The other figures are in the tasks of
 `prepare-prebuilt-cuda-kernels`.
-`rmsnorm` is not served there: the model binds its weight, and the CUDA
-Provider prepares only the form without one.
 
 ## Runtime delivery
 
@@ -241,6 +277,18 @@ It denies by default. An empty `RuntimeConfig` prepares nothing:
 No file format or environment variable fills these. A Component gains nothing
 by serving a bundle.
 
+A host that delivers a kernel its operator put on disk reads each part from a
+file:
+
+| File | Read by |
+| --- | --- |
+| the bundle, `<manifest digest>.tar` | `resolve_kernel_bundle`, on the Runtime or on a loaded model |
+| the trust store | `KernelTrustStore::from_trust_store_document` |
+| the publisher's signature | `parse_kernel_signature`, the document `campaign-result sign` writes for a result |
+| the evidence of the test bench | `parse_qualification_evidence` |
+
+The operator to deliver is the one the evidence names.
+
 **Archive.** The staged bytes are a tar or tar.gz archive. It is read in memory,
 with a cap on what decompresses, and is never written to disk. On `wasm32` no
 archive is read, so nothing is prepared.
@@ -251,6 +299,34 @@ oracle must not be the Provider under test. Evidence limited to a shape envelope
 does not count. A rejected, revoked or expired record about the same blob,
 operator and architecture outweighs any pass. Evidence is not signed: the
 embedding deployment is trusted to pass what its test bench produced.
+
+A bench gives it to another host as a JSON document
+(`qualification_evidence_document`):
+
+```json
+{
+  "schema": "magnetar.kernel-qualification-evidence.v1",
+  "manifest": "sha256:<manifest digest>",
+  "blobs": ["sha256:<blob digest>"],
+  "operator": { "namespace": "magnetar", "name": "rmsnorm", "version": 1, "family": "normalization" },
+  "artifact": "sha256:<digest of the qualified blob>",
+  "architecture": "sm_86",
+  "provider_version": "0.1.0",
+  "dtype": "f32",
+  "layout": "contiguous",
+  "suite": "kernel-bundle-bench@1",
+  "profile": { "name": "baseline-correctness", "version": 1 },
+  "oracle": { "provider": "magnetar:provider/reference-cpu", "version": "0.1.0" },
+  "status": "qualified"
+}
+```
+
+`status` is `qualified`, `rejected`, `revoked` or `expired`. The last two have a
+`reason`. An unknown field refuses the document. What it cannot say, such as a
+shape envelope, is refused when it is written, not left out: read back without
+it, the evidence would claim more than the bench found. This file is the
+operator's word, like the trust store. Whoever can write it can qualify a
+kernel, but cannot make an untrusted publisher's kernel run.
 
 **Target.** A target constraint the Runtime cannot verify refuses the artifact:
 device type or features, vendor, execution environment, driver compatibility,
@@ -304,15 +380,18 @@ an experiment control.
 
 `start_kernel_promotions` gives one operator a `TargetPromotionController` on a
 `HardwareTarget`: a registered Provider, an architecture (or CPU model) it
-prepares kernels for, and a driver or runtime major version. No Provider reports
-that version, so it is the caller's word. A generation is what serves the
+prepares kernels for, and a driver or runtime major version.
+`Runtime::hardware_target` gives the one a Provider reports of a Device
+(`Provider::hardware_identity`), and promotions do not start on another. A
+Provider that reports nothing leaves the driver version, and a CPU's features,
+to the caller's word. A generation is what serves the
 operator: 0 is the built-in kernels, and `kernel_generation` numbers each
 delivered bundle. A bundle keeps its number once released and delivered again.
 
 Nothing runs a workload by itself. `compare_interleaved` turns interleaved runs
 into the evidence that `submit_kernel_evidence` takes: the runs of a
 [kernel trial](#kernel-trial), or the caller's own. Evidence for another target
-never promotes.
+never promotes, nor does evidence measured on a workload the policy does not name.
 
 | Significant gain | Outcome |
 | --- | --- |
@@ -322,12 +401,14 @@ never promotes.
 
 A significant regression of TTFT, TPOT, p95 latency, peak memory or error rate
 beyond the tolerance refuses any gain, as does a failed correctness check. The
-policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm (5,
-or more) and optional budgets for peak memory and p95 latency. The candidate
-must also fit in 90% of the free device memory. A candidate that cannot be
-pinned, that was delivered to another Provider than the target's or that was
-prepared for another architecture is not promoted, and the controller does not
-change.
+policy (`PromotionPolicy`) sets the tolerance (2%, or less), the runs per arm
+(5, or more), optional budgets for peak memory and p95 latency, and the
+qualified workloads (`with_qualified_workloads`). The default policy names none,
+so it promotes nothing. A workload is named by its id: the Runtime does not
+check what is run under it. The candidate must also fit in 90% of the free
+device memory. A candidate that cannot be pinned, that was delivered to another
+Provider than the target's or that was prepared for another architecture is not
+promoted, and the controller does not change.
 
 Windows are in ticks, which the caller advances with
 `advance_kernel_promotions`: there is no clock. `observe_promoted_kernel` takes
@@ -354,7 +435,7 @@ A kernel trial has a loaded model (`ProductionLoadedModel`) measure a candidate
 against what serves the operator. Either may be the built-in kernels.
 `begin_kernel_trial` takes the candidate, a workload and a `KernelTrialConfig`,
 and returns a `KernelTrial` that the caller holds. Each `step_kernel_trial` runs
-one arm once: every request of the workload once, or, for a warm-up step, three
+one arm once: every request of the workload twice, or, for a warm-up step, three
 times (see below). The caller chooses when, for example while idle: a step takes
 the model mutably, so no request runs beside it, and nothing is on the token
 path. A hold does not prevent a trial.
@@ -378,8 +459,14 @@ once it is over or dropped, the next drain forgets them.
 
 A run records the mean TTFT and TPOT of its requests, the p95 of their
 end-to-end latencies and the primary latency the workload names. A step changes
-the pins, so its first request prepares its plans again and that time is in its
-TTFT, in both arms alike: prefer TPOT to judge a decode kernel. Its peak memory
+the pins, which ends every cached plan. So a measured run runs the workload
+twice and times the second pass only: the first prepares the plans, and leaves
+both arms in the same state whatever the host ran before the step. The failures,
+the tokens and the memory of both passes count. When a run timed its only pass,
+the candidate's first token came 1.7 ms later on an RTX 3060, even with one image
+in both arms (run 52244288748). The cause is not known (task 3.6 of
+`serve-kernel-bundles-and-swap-generations`). The timed second pass does not show
+it; what the untimed pass takes in each arm was not measured. The run's peak memory
 is the Device's total memory (declared, else configured) less the lowest free
 memory the Provider reports at a token. It includes the recordings of both arms,
 so it compares runs and is not the footprint of one kernel, and it only covers
@@ -403,17 +490,29 @@ A failed request counts as an error of its run. A greedy token that differs from
 the incumbent's warm-up makes a run incorrect, which the comparison refuses. The
 trial is refused at the start if a request is not greedy, takes the step path or
 asks for fewer than two new tokens, if the workload's id is not a valid
-identifier, or if the Provider reports no free memory. A Provider that stops
-reporting in the middle of a step ends the trial with the same error, after the
-memory it did report is charged.
-It only runs on the loaded model that began it: a step on another is refused,
-and the trial goes on.
-It ends with a named error if the pins changed between two steps, the candidate
-was revoked or released, an arm did not dispatch its kernel (or the built-in arm
-dispatched a delivered one), an incumbent warm-up request failed, or a run had
-no latency to measure. Another operator's change of pins ends it too.
+identifier or is not one the policy names, or if the Provider reports no free
+memory. A Provider that stops reporting in the middle of a step ends the trial
+with the same error, after the memory it did report is charged. It only runs on
+the loaded model that began it: a step on another is refused, and the trial goes
+on. It ends with a named error if the pins changed between two steps, the
+candidate was revoked or released, an arm did not dispatch its kernel (or the
+built-in arm dispatched a delivered one), an incumbent warm-up request failed,
+or a run had no latency to measure. Another operator's change of pins ends it
+too.
 
-A trial has not run on CUDA.
+On an RTX 3060 (run 52253968554) a trial of one image under two identities found
+no significant gain, as it should, and the same TTFT in both arms, 11.6 and
+11.7 ms. While a run timed its only pass (run 52244288748), the candidate's was
+1.7 ms longer, and the TTFT guard rejected a kernel that was not slower.
+
+The test that runs these trials, `a_loaded_model_measures_real_kernels`, took
+about 45 s in that run (log lines 07:11:16.9 to 07:12:01.5), and the tuning
+campaign after the second trial about 14 s of it (07:11:47.9 to 07:12:01.5),
+of which 9.8 s were charged as compute. The three tests of the suite took
+176.7 s together. The GPU step's timestamps do not separate the tests, so
+these figures come from the log. The cause of the late first token is still open:
+it is task 3.6 of `serve-kernel-bundles-and-swap-generations`, which stays unticked
+(issue #754 is closed).
 
 ### Hold
 
@@ -423,6 +522,11 @@ a revocation: `submit_kernel_evidence`, and so a campaign result, and
 `observe_promoted_kernel` are refused as `Held` with nothing recorded, so no
 rollback is automatic. `swap_kernel_pin`, `request_kernel_rollback` and
 `advance_kernel_promotions` still act. Ticks count against the windows as usual.
+
+A swap is not a hold. Once promotions are started, evidence that comes after a
+`swap_kernel_pin` can still promote another kernel over that pin. To keep a pin,
+hold the operator. Before promotions are started, only a swap or a revocation
+changes what serves.
 
 A tuning policy that disables `adaptive_retuning`
 (`TuningPolicy::disabled_optimizations`) holds every operator from the start,
@@ -520,8 +624,31 @@ the compute budget.
 A campaign run outside the Runtime proposes its result as a JSON document. It
 names a delivered bundle and what was measured of it, and
 `submit_campaign_result` decides it. The document grants nothing: it loads no
-code, permits no publisher and qualifies no bundle. Nothing in this repository
-produces or signs one.
+code, permits no publisher and qualifies no bundle.
+
+So a kernel measured on one machine can be promoted on others:
+
+1. The host that measures runs a [kernel trial](#kernel-trial) and writes the
+   bytes of `trial.campaign_result(id, bootstrap)?.document()?` to a file.
+2. `campaign-result sign` signs that file. The private key stays with whoever
+   measured: the Runtime reads public keys only.
+3. The operator of the other machine checks the pair with
+   `campaign-result verify`, against its own trust store.
+4. Its host passes the document and `parse_kernel_signature` of the signature
+   file to `submit_campaign_result`.
+
+```bash
+openssl genpkey -algorithm ed25519 -out bench.pem
+cargo run -p campaign-result -- sign --result result.json --key bench.pem --out signature.json
+cargo run -p campaign-result -- verify --result result.json --signature signature.json \
+    --trust-store trust.yaml
+```
+
+`sign` prints the key id and the public key, which the operator adds to
+`trusted_publisher_keys` once it has checked them with the measurer. It signs
+nothing but a campaign result, and overwrites no file.
+
+The document:
 
 ```json
 {
@@ -558,7 +685,9 @@ and `based_on` are manifest digests; `based_on` is the bundle measured against,
 the caller passes it.
 
 The signature is an Ed25519 `SignatureRecord` over `sha256:<hex>` of the
-document's exact bytes, carried beside it. The deployment decides who may sign
+document's exact bytes, carried beside it: reformatting the document breaks it.
+Its file has the fields `algorithm` (`ed25519`), `key_id`, `signed_digest` and
+`signature`, in hex. The deployment decides who may sign
 results by the `KernelTrustStore` it passes: its publisher keys, revoked keys
 and revoked digests. A revoked digest refuses the document or the candidate it
 names, as does the revocation of a blob of the candidate or of the key that
@@ -664,11 +793,12 @@ observation names the policy.
 | `ProviderSpecific` | as `FailClosed`: no Provider has a policy of its own |
 
 A refused session is closed at once, so its KV and its kernels are given up
-without waiting for the host. The tokens it committed stay valid. Committing a
-step that already ran is not a new step. In a served batch, `CancelIfSafe`
-gives `StepOutcome::Cancel`. `generate` and `generate_streaming` hold the model
-to their end, so no revocation reaches them. Rows of a registered prefix or of
-an exported state that the revoked kernel computed stay.
+without waiting for the host. The tokens it committed stay valid. A step that
+ran before the revocation is refused at its commit, and its token is not kept. In
+a served batch, `CancelIfSafe` gives `StepOutcome::Cancel`. `generate` and
+`generate_streaming` hold the model to their end, so no revocation reaches them.
+Rows of a registered prefix or of an exported state that the revoked kernel
+computed stay.
 
 ## Non-goals
 

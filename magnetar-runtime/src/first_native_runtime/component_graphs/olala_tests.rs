@@ -1208,11 +1208,13 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         tokens: reference.ids.len() as u64,
         chunk: 2,
     };
+    let attempt_stats = crate::sampling::SharedDeviceSelectionStats::default();
     let output = super::super::prefill_chunks::execute_history_prefill_attempt(
         &mut execution_runtime,
         &attempt,
         &mut attempt_plan,
         &mut Vec::new(),
+        attempt_stats.clone(),
         |rows, position| {
             build_history(rows, position, None).map_err(|error| {
                 InferenceApiError::GraphPlanningFailed {
@@ -1233,6 +1235,15 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         "attempt logits",
     );
     assert_eq!(attempt_plan.generation.value(), 34);
+    // Four passes of two rows each materialized their own logits row on the
+    // host; every one is counted where it happened, not once for the whole
+    // prefill.
+    let stats = attempt_stats.lock().unwrap();
+    assert_eq!(stats.full_row_readbacks, 4);
+    assert_eq!(
+        stats.logit_values_read,
+        4 * output.1[&TensorEdgeId::new("logits")].data.len() as u64
+    );
     let staged = execution_runtime.kv_cache(&cache).unwrap();
     assert!(staged.layer_resources.is_empty());
     assert!(staged.recurrent_resources.is_empty());
@@ -1272,6 +1283,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
             &attempt,
             &mut attempt_plan,
             &mut Vec::new(),
+            crate::sampling::SharedDeviceSelectionStats::default(),
             |rows, position| if position > 0 {
                 Err(InferenceApiError::GraphPlanningFailed {
                     reason: "injected graph failure".into(),
@@ -1304,6 +1316,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         &attempt,
         &mut attempt_plan,
         &mut failure_events,
+        crate::sampling::SharedDeviceSelectionStats::default(),
         |rows, position| {
             build_history(rows, position, None).map_err(|error| {
                 InferenceApiError::GraphPlanningFailed {
@@ -1356,6 +1369,7 @@ fn olala_component_matches_synthetic_upstream_prefill_decode_and_state() {
         &attempt,
         &mut attempt_plan,
         &mut Vec::new(),
+        crate::sampling::SharedDeviceSelectionStats::default(),
         |rows, position| {
             build_history(rows, position, None).map_err(|error| {
                 InferenceApiError::GraphPlanningFailed {

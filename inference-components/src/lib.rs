@@ -709,7 +709,8 @@ impl LoadedInferenceComponent {
     /// tokenizer's not-yet-complete multi-byte sequence) delivers no frame
     /// at all, rather than an empty one -- an opaque byte-frame consumer has
     /// no way to distinguish "empty frame" from "no frame," so skipping
-    /// keeps every delivered frame meaningful. Returns the same final
+    /// keeps every delivered frame meaningful. What no token delivered of the
+    /// text comes as a last frame. Returns the same final
     /// metadata tags [`Self::invoke_payload_opaque`] does
     /// (`prompt_tokens`/`generated_tokens`/`finish_reason`), once
     /// generation finishes.
@@ -730,9 +731,14 @@ impl LoadedInferenceComponent {
                     Some(text_delta) if !text_delta.is_empty() => on_frame(text_delta.as_bytes()),
                     _ => std::ops::ControlFlow::Continue(()),
                 },
-                GenerationStreamEvent::Finished { usage, .. } => {
+                GenerationStreamEvent::Finished {
+                    text_delta, usage, ..
+                } => {
                     tags = generation_usage_tags(&usage);
-                    std::ops::ControlFlow::Continue(())
+                    match text_delta {
+                        Some(rest) => on_frame(rest.as_bytes()),
+                        None => std::ops::ControlFlow::Continue(()),
+                    }
                 }
             }
         };

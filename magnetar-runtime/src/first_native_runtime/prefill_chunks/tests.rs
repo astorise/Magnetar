@@ -129,6 +129,75 @@ fn a_production_model_prefills_long_prompts_in_chunks_of_one_graph() {
     assert_eq!(model.kv_pool_bytes(), 0);
 }
 
+/// `keep-sampling-on-device` read-back evidence on a chunked prefill: every
+/// pass materializes its own last logits row on the host, so a prompt
+/// spanning two chunks reads two rows back for its prefill step -- counted
+/// where each pass materializes its row, not once for the whole prefill.
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasmtime-component-engine"))]
+#[test]
+fn a_chunked_prefill_counts_each_pass_logits_row_read_back() {
+    let (fixture, payload_source) = production_shaped_canonical_fixture();
+    let mut model = ProductionLoadedModel::load(
+        fixture.clone(),
+        &payload_source,
+        ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
+        Arc::new(ReferenceCpuProvider::new()),
+    )
+    .expect("production loading succeeds");
+    model.set_prefill_buckets(Vec::new());
+    // A 6-token prompt: one pass unchunked, two passes (4 + 2 rows) chunked.
+    let generate = |model: &mut ProductionLoadedModel| {
+        model.reset_device_selection_stats();
+        let mut first_row: Vec<f32> = Vec::new();
+        let generation = model
+            .generate_streaming_with_logits(
+                ProductionGenerationRequest {
+                    prompt: PromptInput::TokenIds(vec![1, 2, 3, 4, 5, 6]),
+                    parameters: GenerationParameters::greedy(),
+                    stop_conditions: StopConditions::default(),
+                    max_new_tokens: Some(2),
+                    max_generation_millis: None,
+                },
+                None,
+                &mut |_| std::ops::ControlFlow::Continue(()),
+                &mut |row| {
+                    if first_row.is_empty() {
+                        first_row = row.to_vec();
+                    }
+                },
+            )
+            .unwrap();
+        (
+            generation.result.output.generated_token_ids.len() as u64,
+            first_row.len() as u64,
+            model.device_selection_stats(),
+        )
+    };
+    model.set_prefill_chunk(0);
+    let (tokens, vocab, one_pass) = generate(&mut model);
+    assert_eq!(tokens, 2);
+    // One prefill row plus one decode row, each of `vocab` values; the
+    // Reference CPU Provider never settles a selection.
+    assert_eq!(one_pass.decode_steps, 2);
+    assert_eq!(one_pass.selection_attempts, 0);
+    assert_eq!(one_pass.full_row_readbacks, 2);
+    assert_eq!(one_pass.logit_values_read, 2 * vocab);
+    model.set_prefill_chunk(4);
+    let (chunked_tokens, chunked_vocab, chunked) = generate(&mut model);
+    assert_eq!(chunked_tokens, tokens);
+    assert_eq!(chunked_vocab, vocab);
+    // The same two steps, but the prefill now runs two passes and reads one
+    // row per pass: exactly one more row of `vocab` values than the
+    // one-pass run, and the same generated tokens.
+    assert_eq!(chunked.decode_steps, one_pass.decode_steps);
+    assert_eq!(chunked.selection_attempts, 0);
+    assert_eq!(chunked.full_row_readbacks, one_pass.full_row_readbacks + 1);
+    assert_eq!(
+        chunked.logit_values_read,
+        one_pass.logit_values_read + vocab
+    );
+}
+
 /// The generation loop checks a prefill's plan against the whole prompt:
 /// the plan of the chunk's graph serves prompts longer than its rows (they
 /// run in passes), while the plan of a one-pass graph of the same length

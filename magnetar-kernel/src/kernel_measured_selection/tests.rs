@@ -1077,11 +1077,13 @@ fn benchmark_record_missing_driver_spread_latency_or_context_is_refused() {
 // Registry wiring
 // ---------------------------------------------------------------------
 
-use crate::kernel::{KernelAdvertisement, KernelObservationKind};
+use crate::kernel::{KernelAdvertisement, KernelMemoryClass, KernelObservationKind};
 use crate::kernel_artifact::KernelArtifactTrust as Trust;
 use crate::kernel_benchmark::BenchmarkStalenessReason;
 use crate::kernel_registry::KernelSelectionResult;
-use crate::kernel_registry::{KernelRegistryError, KernelSelectionRequest};
+use crate::kernel_registry::{
+    KernelCandidateRejection, KernelRegistryError, KernelSelectionRequest,
+};
 
 fn matmul() -> OperatorId {
     OperatorId::magnetar("matmul", 1, OperatorFamily::LinearAlgebra)
@@ -1429,6 +1431,223 @@ fn served(registry: &KernelRegistry, request: &KernelSelectionRequest) -> String
     selection.selected.expect("selected").kernel.name
 }
 
+fn refused(
+    registry: &KernelRegistry,
+    request: &KernelSelectionRequest,
+) -> KernelCandidateRejection {
+    match registry.select(request) {
+        Err(KernelRegistryError::CandidateIncompatible { reason }) => reason,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// The Kernel "own" of the Provider "cpu", ranked 5, and "foreign" of the
+/// Provider "other", ranked `foreign_rank`, each on one Device.
+fn registry_of_two_providers(foreign_rank: &str) -> KernelRegistry {
+    let mut registry = KernelRegistry::new();
+    for (name, provider, rank) in [("own", "cpu", "5"), ("foreign", "other", foreign_rank)] {
+        let mut kernel = registry_kernel(name);
+        kernel.provider = ProviderBinding::new(provider);
+        let mut advertisement = KernelAdvertisement::new(kernel);
+        advertisement
+            .performance_hints
+            .insert("fallback-rank".into(), rank.into());
+        advertisement
+            .devices
+            .insert(crate::DeviceBinding::new(crate::DeviceId::new(format!(
+                "{provider}-0"
+            ))));
+        advertisement.supported_dtypes.insert(
+            crate::TensorRole::Input,
+            [crate::ComputeDType::Float32].into(),
+        );
+        registry
+            .register_fixture_advertisement(advertisement)
+            .expect("registers");
+    }
+    registry
+}
+
+/// The baseline: work that is bound nowhere takes the best rank.
+#[test]
+fn a_request_bound_to_no_provider_ranks_every_provider() {
+    let registry = registry_of_two_providers("0");
+    assert_eq!(served(&registry, &registry_request()), "foreign");
+}
+
+#[test]
+fn a_better_ranked_kernel_of_another_provider_is_listed_and_not_selected() {
+    let registry = registry_of_two_providers("0");
+    let request = bound_request("cpu");
+    let selection = registry.select(&request).expect("a kernel serves");
+    assert_eq!(selection.selected.expect("selected").kernel.name, "own");
+    // Nothing falls back to it either.
+    assert!(selection.fallback_chain.is_empty());
+    let listed: BTreeMap<_, _> = registry
+        .candidates(&request)
+        .into_iter()
+        .map(|candidate| {
+            let compatible = candidate.compatible;
+            (
+                candidate.kernel.name,
+                (compatible, candidate.rejection_reason),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        BTreeMap::from([
+            ("own".to_owned(), (true, None)),
+            (
+                "foreign".to_owned(),
+                (
+                    false,
+                    Some(KernelCandidateRejection::ResourceAffinityConflict)
+                )
+            ),
+        ])
+    );
+}
+
+/// Being measured faster, which promotes it over a better rank for work that
+/// is bound nowhere, does not bring it back.
+#[test]
+fn a_faster_measured_kernel_of_another_provider_is_not_promoted() {
+    let mut registry = registry_of_two_providers("9");
+    let mut allocator = crate::PreparedKernelIdAllocator::default();
+    let kernels: Vec<KernelId> = registry
+        .candidates(&registry_request())
+        .into_iter()
+        .map(|candidate| candidate.kernel)
+        .collect();
+    let mut records = Vec::new();
+    let mut trust = BTreeMap::new();
+    for kernel in &kernels {
+        let mut prepared = crate::PreparedKernel::new(
+            allocator.allocate(),
+            kernel.clone(),
+            crate::CompiledKernelArtifactId::from_digest(format!("digest-{}", kernel.name)),
+            kernel.provider.clone(),
+            crate::DeviceBinding::new(crate::DeviceId::new(format!(
+                "{}-0",
+                kernel.provider.as_str()
+            ))),
+            crate::PreparedKernelGeneration::new(1),
+        );
+        prepared.mark_ready().expect("ready");
+        let id = prepared.id;
+        registry.register_prepared_kernel(prepared);
+        registry.promote_generation(kernel, id).expect("promotes");
+        let identity = CandidateIdentity {
+            kernel: kernel.clone(),
+            provider: kernel.provider.clone(),
+            ..registry_identity(&kernel.name)
+        };
+        let mean = if kernel.name == "foreign" { 1.0 } else { 9.0 };
+        records.push(record(&identity, &decode_key(), mean));
+        trust.insert(identity, Trust::Trusted);
+    }
+    let store = store_with(&records);
+    let (key, current, options) = (decode_key(), provenance(), measured_options());
+    let evidence = MeasuredRegistryEvidence {
+        store: &store,
+        context: &key,
+        current: &current,
+        options: &options,
+        trust: &trust,
+    };
+    let chosen = |request: &KernelSelectionRequest| {
+        let outcome = registry
+            .select_with_measured_evidence(request, &evidence)
+            .expect("a kernel serves");
+        selected_name(&outcome.selection)
+    };
+    assert_eq!(chosen(&registry_request()), "foreign");
+    assert_eq!(chosen(&bound_request("cpu")), "own");
+}
+
+/// The reason is what the bound Provider's own Kernel lacks.
+#[test]
+fn another_providers_kernel_never_names_why_a_selection_failed() {
+    let registry = registry_of_two_providers("0");
+    for provider in ["cpu", "other"] {
+        let mut request = bound_request(provider);
+        request
+            .dtype_requirements
+            .insert(crate::ComputeDType::SInt8);
+        assert_eq!(
+            refused(&registry, &request),
+            KernelCandidateRejection::DTypeUnsupported
+        );
+    }
+}
+
+/// A memory class the Kernel does not take excludes it before ranks count.
+#[test]
+fn a_better_ranked_kernel_without_the_memory_class_is_not_selected() {
+    let mut registry = KernelRegistry::new();
+    for (name, class, rank) in [
+        ("host", KernelMemoryClass::Host, "0"),
+        ("device", KernelMemoryClass::Device, "5"),
+    ] {
+        let mut advertisement = KernelAdvertisement::new(registry_kernel(name));
+        advertisement
+            .performance_hints
+            .insert("fallback-rank".into(), rank.into());
+        advertisement.memory_classes.insert(class);
+        registry
+            .register_fixture_advertisement(advertisement)
+            .expect("registers");
+    }
+    let asking = |class: KernelMemoryClass| {
+        let mut request = registry_request();
+        request.memory_class_requirements.insert(class);
+        request
+    };
+    assert_eq!(served(&registry, &registry_request()), "host");
+    assert_eq!(
+        served(&registry, &asking(KernelMemoryClass::Device)),
+        "device"
+    );
+    assert_eq!(
+        refused(&registry, &asking(KernelMemoryClass::Unified)),
+        KernelCandidateRejection::MemoryClassUnsupported
+    );
+}
+
+#[test]
+fn a_kernel_on_another_device_is_not_selected() {
+    let registry = registry_of_two_providers("0");
+    let on = |device: &str| {
+        let mut request = bound_request("cpu");
+        request.affinity = request
+            .affinity
+            .with_device(crate::DeviceBinding::new(crate::DeviceId::new(device)));
+        request
+    };
+    assert_eq!(served(&registry, &on("cpu-0")), "own");
+    assert_eq!(
+        refused(&registry, &on("cpu-1")),
+        KernelCandidateRejection::ResourceAffinityConflict
+    );
+}
+
+/// Decision on issue #763 (recorded by the tech lead under the owner's
+/// delegation, not ratified by the owner): a request bound to a Provider that
+/// has no Kernel for the operator is refused with `ResourceAffinityConflict`.
+/// It is never served by a Kernel of another Provider, even a better-ranked
+/// one (fail closed, no fallback to another Provider's built-in kernels).
+#[test]
+fn a_request_bound_to_a_provider_without_a_kernel_is_refused_not_served_elsewhere() {
+    let registry = registry_of_two_providers("0");
+    assert_eq!(served(&registry, &bound_request("cpu")), "own");
+    assert_eq!(served(&registry, &bound_request("other")), "foreign");
+    assert_eq!(
+        refused(&registry, &bound_request("third")),
+        KernelCandidateRejection::ResourceAffinityConflict
+    );
+}
+
 #[test]
 fn an_external_kernel_is_not_selected_without_a_pin() {
     let (registry, external) = registry_with_external(0);
@@ -1449,7 +1668,10 @@ fn a_pinned_kernel_leads_only_for_its_own_provider_and_device() {
     assert_ne!(registry.revision(), before, "cached plans are redone");
     assert_eq!(served(&registry, &bound_request("cpu")), "aaa-external");
     assert_eq!(served(&registry, &registry_request()), "builtin");
-    assert_eq!(served(&registry, &bound_request("other")), "builtin");
+    assert_eq!(
+        refused(&registry, &bound_request("other")),
+        KernelCandidateRejection::ResourceAffinityConflict
+    );
     let mut elsewhere = bound_request("cpu");
     elsewhere.affinity = elsewhere
         .affinity

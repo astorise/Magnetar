@@ -5,6 +5,9 @@
 ### Added
 
 - `magnetar-runtime` local inference runtime baseline.
+- `FirstNativeStepSession::pinned_kernel_dispatches` reports, per pinned Kernel, how many dispatches the session's steps made under its plans' pins.
+- `GenerationResult::session` names the session of the request, so that a host
+  can attribute an answer or a cancellation to it.
 - `magnetar-cli` boundary harness for local run, chat, model, provider,
   device, and serve workflows.
 - Runtime contracts for Component, Capability, Provider, Device, Resource
@@ -24,6 +27,12 @@
   build; before, only the `wasmtime-component-engine` build refused them, and
   the others loaded them silently. Migration: remove those entries from the
   tuning configuration. `Runtime::initialize` panics on such a configuration.
+
+- Breaking: `Runtime::resolve_kernel_bundle` returns a
+  `ConfiguredKernelSource` in place of a `KernelBundleDirectory`, because a
+  configured directory can now also be an OCI image layout. Migration: name
+  `ConfiguredKernelSource` where the old type was named, and read the bundle
+  through the `KernelArtifactSource` methods, which it implements.
 
 - `magnetar-runtime` is split into layer crates: `magnetar-core`,
   `magnetar-graph`, `magnetar-model`, `magnetar-kernel`,

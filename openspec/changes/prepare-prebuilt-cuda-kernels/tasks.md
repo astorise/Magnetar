@@ -23,8 +23,10 @@ none.
 
 - [x] 3.1 `nvidia:cubin` preparation: architecture check against the compute capability, in-memory module load, entry resolution, launch-descriptor checks against Device limits.
 - [x] 3.2 Generic launch from a descriptor on the Provider stream, with device-resident inputs and outputs.
-- [ ] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; modules unloaded on release or shutdown.
+- [x] 3.3 Step capture references to prepared kernels; `release` returns in use while referenced; a module's last reference is dropped on release, on a refused preparation, or when the executor is dropped.
   Unticked 2026-12-25 (tech-lead review of #628, issue #667 task 1): no test fails if a prepared module stays loaded after `release` or shutdown; the Provider tests check `InUse` and a successful release only. Tick it again with a test that reads a counter of loaded modules on the executor after `release` and after shutdown.
+  Ticked again 2026-12-28: `a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware` ([CUDA Provider PR 137](https://github.com/astorise/Magnetar-provider-CUDA/pull/137), in the pinned commit) reads the module's `Arc` strong count: 1 while a capture holds the kernel, where `release` returns in use; 0 after a refused second preparation (that copy only), after `release`, and after the executor is dropped with a kernel still prepared. Passed on an RTX 3060 (run 51811342897, 304 passed).
+  Reworded 2026-12-28 (issue #753): the box now says what the test checks. The test reads the strong count, not a loaded-module counter; it returns early without a Device, so the Device run is its only evidence; it drops the executor and calls no shutdown, so 3.3 does not claim one.
 - [x] 3.4 Built-in advertisements unchanged; a revoked or failed prepared kernel leaves the built-in one selected.
 
 Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/prepared/tests.rs` of [CUDA Provider PR 130](https://github.com/astorise/Magnetar-provider-CUDA/pull/130), whose Device tests passed on an RTX 3060 (run 51744914489, 295 passed):
@@ -62,8 +64,10 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
 - [x] 5.2 Differential qualification on the GPU against the Reference CPU kernel, over the specialization's shapes with tails, before preparation is offered to selection.
   The bench in `tools/kernel-bundle-fixture/src/bench.rs`, within 1e-5 for `silu-mul` and 1e-4 for `rmsnorm`, absolute and relative. Run 51735359432, each kernel over eight shapes from `[1, 1]` to the served one:
   - `silu-mul`: 4.8e-7 absolute and 1.8e-7 relative at most;
-  - `rmsnorm`: 6.0e-7 absolute and 3.5e-7 relative at most.
-- [ ] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
+  - `rmsnorm` (the scale-less kernel): 6.0e-7 absolute and 3.5e-7 relative at most;
+
+  That `rmsnorm` had no weight. The one the fixture ships now multiplies by it: 1.4e-6 absolute and 3.7e-7 relative at most, over its eight shapes from `[1, 1]` to `[1, 896]` (run 52244288748, job 161560644969, log line `[qualification] RmsNorm on sm_86`: max absolute 1.43e-6, max relative 3.67e-7, tolerance 1e-4).
+- [x] 5.3 Real checkpoint (Qwen2.5-0.5B, CUDA Provider, greedy):
   - built-in versus pinned external `silu-mul`, then `rmsnorm`, on the same job;
   - identical tokens;
   - TTFT, TPOT, p50/p95, peak device memory, preparation time and the first launch recorded in this file.
@@ -78,7 +82,26 @@ Evidence for 3.1, 3.2 and 3.4, and for the tested part of 3.3: `src/executor/pre
 
   The tokens are the same, in the request revoked mid-generation too. Delivery takes 0.61 ms, preparation included; preparation alone 0.11 ms and the first launch 0.023 ms for `silu-mul` (0.15 and 0.023 ms for `rmsnorm`). The external kernel computes what the built-in one does, so the same speed is the expected result: the run shows that the delivery path costs nothing per token within the noise of 5 requests (TPOT p50 4.24 against 4.27 ms, inside the p95 spread of 4.27 to 4.32 ms).
 
-  Open: `rmsnorm` on the checkpoint. Its nodes bind a weight that the CUDA Provider refuses (`bound_inputs`, two inputs).
+  Then `rmsnorm`, whose nodes bind a weight (`bound_inputs`), with the CUDA Provider at `e445741e`, which prepares that form. Run 52244288748, the same prompt and counts, the three arms on one job:
+
+  | | built-in | external `silu-mul` | external `silu-mul` and `rmsnorm` |
+  |---|---|---|---|
+  | TTFT p50 / p95 | 11.2 / 11.3 ms | 11.4 / 11.6 ms | 11.5 / 11.8 ms |
+  | TPOT p50 / p95 | 4.28 / 4.30 ms | 4.29 / 4.32 ms | 4.41 / 4.43 ms |
+  | between tokens p50 / p95 | 4.23 / 4.45 ms | 4.25 / 4.48 ms | 4.39 / 4.53 ms |
+  | peak Device memory | 1239.1 MiB | 1239.1 MiB | 1239.1 MiB |
+
+  The tokens are the same in the three arms, and in the request whose two kernels are revoked halfway. `rmsnorm` is prepared in 0.16 ms, first launched in 0.023 ms, and delivered in 2.61 ms (`silu-mul`: 0.11, 0.024 and 2.15 ms).
+
+  Delivery of `rmsnorm` (2.61 ms) is the wall time of one `deliver_kernel` call in `tests_external_kernel.rs`, which reads the source, checks trust, signature and evidence, then prepares and registers the kernel. The 0.16 ms preparation and the 0.023 ms first launch come from the separate qualification bench, not from that call, so the remaining 2.4 ms is not explained by this run.
+
+  Open question: the 2.4 ms of `rmsnorm` delivery is not explained, and no cause is recorded. The `silu-mul` delivery (2.15 ms, against 0.11 and 0.024 ms of preparation and first launch) leaves about 2.0 ms unexplained as well, and the `rmsnorm` delivery is 0.46 ms slower than it.
+
+  Bound: no TTFT, TPOT or memory bound is asserted (tech-lead decision): timings on the shared runner vary from run to run, so the figures are recorded as evidence only. No test asserts a TTFT, TPOT or memory figure, and the tables are copied by hand from the run, so CI does not catch a regression in them.
+
+  Peak Device memory (`LowWater` in `tests_external_kernel.rs`) is the largest fall of the Provider's free-memory figure below its reading before the model load, taken as the lowest reading of each arm: one at the arm's start, after the delivery, and one after each streamed token (about 32 a run). The figure is the driver's free memory plus the pool's idle memory and the expert cache's (`src/executor.rs` at `e445741e`). So it is sampled per token, not continuously, and a dip between two readings is not seen. The three arms read 1239.1 MiB because each arm's lowest reading is the same. The measure does not resolve one module: the third arm's extra module is loaded in its delivery, before that arm's first reading, and the test does not measure that module's size, so it is not known whether its memory is in the figure.
+
+  The external `rmsnorm` adds 0.12 ms a token to the external `silu-mul` arm (TPOT p50 4.29 to 4.41 ms) and 0.13 ms to the built-in arm (4.28 ms), outside the spread of the runs: about 2.5 µs for each of the 49 norms. It sums in the built-in kernel's order and writes the same expression, but takes its block size and its shared memory at launch, where the built-in kernel has them as constants. The run does not separate the two. This is the fixture's kernel, not a cost of the delivery path: `silu-mul` goes through the same path at the built-in speed.
 - [x] 5.4 `cargo fmt`, `clippy -D warnings`, tests of both workspaces and the CUDA Provider's. In the `quality` checks a merge requires, and in the CUDA Provider's CI.
 
 ## 6. Documentation

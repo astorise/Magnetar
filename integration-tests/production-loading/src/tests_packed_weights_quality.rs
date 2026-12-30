@@ -12,8 +12,15 @@
 //! file judges two paths of one checkpoint, so its verdict is printed for each.
 //!
 //! Measured, not gated: the test fails when a path did not read the weights or
-//! round the activations as it says, never on a verdict. The checkpoint has to
-//! fit the card dequantized.
+//! round the activations as it says, never on a verdict.
+//!
+//! The reference is the dequantized `f32` weights unless
+//! `MAGNETAR_PACKED_QUALITY_REFERENCE=packed` says otherwise, and then it is
+//! the packed path with `f32` activations. A checkpoint whose weights do not fit
+//! the card dequantized (Mistral 7B `Q4_K_M`, Gemma 4 E2B `q4_0`, whose per-layer
+//! embeddings run it out of memory) can be measured only that way, and its
+//! "same tokens" is then relative to the packed `f32` path, not to the
+//! dequantized one: the report says so in its title.
 
 use crate::tests_gguf_real_checkpoint_smoke::{cuda_provider, load_ingested};
 use crate::tests_kv_precision_quality::{
@@ -40,8 +47,55 @@ struct Path {
     asked: Option<(&'static str, &'static str)>,
 }
 
+/// What the other paths are compared to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reference {
+    /// The weights dequantized to `f32`: it needs them to fit the card.
+    Dequantized,
+    /// The packed path with `f32` activations, as the Provider reads them by
+    /// default: for a checkpoint that does not fit dequantized.
+    Packed,
+}
+
+/// The variable that picks the [`Reference`].
+const REFERENCE_ENV: &str = "MAGNETAR_PACKED_QUALITY_REFERENCE";
+
+impl Reference {
+    /// An empty value is the default; anything unknown is refused, so that a
+    /// misspelling does not measure against the wrong reference.
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "" | "dequantized" => Ok(Self::Dequantized),
+            "packed" => Ok(Self::Packed),
+            other => Err(format!(
+                "{REFERENCE_ENV} is `dequantized` or `packed`, not `{other}`"
+            )),
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(&env_or(REFERENCE_ENV, "")).unwrap_or_else(|reason| panic!("{reason}"))
+    }
+
+    /// The paths to run, the reference first.
+    fn paths(self) -> &'static [Path] {
+        match self {
+            Self::Dequantized => &PATHS,
+            Self::Packed => &PATHS[1..],
+        }
+    }
+
+    /// What the report's title says the others are compared to.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Dequantized => "",
+            Self::Packed => ", reference: packed with f32 activations",
+        }
+    }
+}
+
 /// The reference first.
-const PATHS: [Path; 3] = [
+static PATHS: [Path; 3] = [
     Path {
         name: "dequantized",
         asked: Some((PACKED_WEIGHTS_ENV, "0")),
@@ -79,7 +133,8 @@ impl Path {
 #[test]
 #[ignore = "needs a CUDA Device and a real checkpoint (turboquant-kv-gains workflow, packed_weights)"]
 fn packed_weights_quality_on_cuda() {
-    PATHS[0].select();
+    let reference = Reference::from_env();
+    reference.paths()[0].select();
     if cuda_provider().is_none() {
         return;
     }
@@ -97,7 +152,7 @@ fn packed_weights_quality_on_cuda() {
     let mut report = String::new();
     let mut comparisons = Vec::new();
     for case in cases {
-        let (table, compared) = measure(&source, &label, &commit, case);
+        let (table, compared) = measure(&source, &label, &commit, case, reference);
         report.push_str(&table);
         comparisons.extend(compared);
         // The cases so far: a run stopped by its time limit keeps them.
@@ -115,6 +170,7 @@ fn measure(
     label: &str,
     commit: &str,
     case: Case,
+    reference_path: Reference,
 ) -> (String, Vec<QualityComparison>) {
     let dataset = corpus();
     let mut prompts = Vec::new();
@@ -122,7 +178,7 @@ fn measure(
     // Qwen2.5's vocabulary. The other paths' are compared text by text.
     let mut reference = Vec::new();
     let mut rows: Vec<Quality> = Vec::new();
-    for path in &PATHS {
+    for path in reference_path.paths() {
         path.select();
         let (provider, _) = cuda_provider().expect("it was available");
         let mut ingested = GgufIngestor::new()
@@ -192,7 +248,7 @@ fn measure(
     }
 
     let (table, comparisons) = quality_report(
-        &format!("Packed weights quality: {label}"),
+        &format!("Packed weights quality: {label}{}", reference_path.title()),
         "Weights",
         commit,
         case,
@@ -203,12 +259,87 @@ fn measure(
     // moves the logits; in `f32` they stay within float rounding of the
     // reference (0.05 against 1e-5 on average, run 51680853135). A path that
     // ignored its variable would give the other one's logits.
-    let [exact, rounded] = [1, 2].map(|path: usize| rows[path].logits.mean_abs());
-    assert!(
-        exact * 10.0 < rounded,
-        "{}: {exact:e} from the reference, {}: {rounded:e}",
-        PATHS[1].name,
-        PATHS[2].name
-    );
+    match reference_path {
+        Reference::Dequantized => {
+            let [exact, rounded] = [1, 2].map(|path: usize| rows[path].logits.mean_abs());
+            assert!(
+                exact * 10.0 < rounded,
+                "{}: {exact:e} from the reference, {}: {rounded:e}",
+                PATHS[1].name,
+                PATHS[2].name
+            );
+        }
+        // The reference is the default path, so it has no distance to itself:
+        // what is left to check is that the int8 path did round, which moves
+        // its logits away from the reference's. One that ignored its variable
+        // would give the reference's own.
+        Reference::Packed => {
+            let rounded = rows[1].logits.mean_abs();
+            assert!(
+                rounded > 0.0,
+                "{}: the logits are the reference's own",
+                PATHS[2].name
+            );
+        }
+    }
     (table, comparisons)
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    #[test]
+    fn the_reference_is_the_dequantized_weights_unless_packed_is_asked() {
+        assert_eq!(Reference::parse(""), Ok(Reference::Dequantized));
+        assert_eq!(Reference::parse("dequantized"), Ok(Reference::Dequantized));
+        assert_eq!(Reference::parse("packed"), Ok(Reference::Packed));
+    }
+
+    #[test]
+    fn a_misspelt_reference_is_refused_and_not_run_as_the_default() {
+        let refused = Reference::parse("packd").expect_err("not a reference");
+        assert!(refused.contains("packd"), "{refused}");
+        assert!(Reference::parse("Packed").is_err());
+    }
+
+    #[test]
+    fn a_packed_reference_runs_no_dequantized_path_and_starts_with_the_default() {
+        let names = |reference: Reference| {
+            reference
+                .paths()
+                .iter()
+                .map(|path| path.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(Reference::Dequantized),
+            [
+                "dequantized",
+                "packed, by default",
+                "packed, int8 activations"
+            ]
+        );
+        assert_eq!(
+            names(Reference::Packed),
+            ["packed, by default", "packed, int8 activations"]
+        );
+        // The one that asks for the dequantized weights is the one left out.
+        assert!(
+            Reference::Packed
+                .paths()
+                .iter()
+                .all(|path| path.asked != Some((PACKED_WEIGHTS_ENV, "0")))
+        );
+    }
+
+    #[test]
+    fn the_title_says_what_a_packed_reference_is() {
+        assert_eq!(Reference::Dequantized.title(), "");
+        assert!(
+            Reference::Packed
+                .title()
+                .contains("packed with f32 activations")
+        );
+    }
 }

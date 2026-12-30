@@ -22,6 +22,7 @@
 use super::session_steps::{
     FirstNativePrefixPrefill, FirstNativeStepPhase, FirstNativeStepSession, ProductionVerifyTarget,
 };
+use super::text_deltas::TextDeltas;
 use super::*;
 use crate::speculation_control::{SpeculationControlError, SpeculationController};
 use crate::speculative_generation::{
@@ -881,6 +882,7 @@ impl ProductionLoadedModel {
             output,
             decoded_text: None,
             model_instance: Some(self.instance.clone()),
+            session: Some(prepared.session.clone()),
             cache_usage: CacheUsageSummary::default(),
             redacted: false,
             error: None,
@@ -901,33 +903,11 @@ impl ProductionLoadedModel {
         chat_formatter: Option<&dyn ChatTemplateFormatter>,
         on_event: &mut dyn FnMut(GenerationStreamEvent) -> ControlFlow<()>,
     ) -> Result<FirstNativeFixtureGeneration, InferenceApiError> {
-        let tokenizer = self.fixture.tokenizer.clone();
-        let mut generated_so_far: Vec<TokenId> = Vec::new();
-        let mut previously_emitted_text = String::new();
-        let mut on_token = |token_id: TokenId| -> ControlFlow<()> {
-            generated_so_far.push(token_id);
-            let full_text = decode_tokens_streaming(
-                &tokenizer,
-                StreamingDecodeRequest::new(generated_so_far.clone()),
-            )
-            .map(|decoded| decoded.text)
-            .ok();
-            let text_delta = full_text.as_ref().and_then(|full_text| {
-                full_text
-                    .strip_prefix(previously_emitted_text.as_str())
-                    .filter(|delta| !delta.is_empty())
-                    .map(str::to_string)
-            });
-            if let Some(full_text) = full_text {
-                previously_emitted_text = full_text;
-            }
-            on_event(GenerationStreamEvent::Token {
-                token_id,
-                text_delta,
-            })
-        };
+        let mut deltas = TextDeltas::new(self.fixture.tokenizer.clone());
+        let mut on_token = |token_id: TokenId| on_event(deltas.event(token_id));
         let generation = self.generate_by_steps(request, chat_formatter, &mut on_token)?;
         let _ = on_event(GenerationStreamEvent::Finished {
+            text_delta: deltas.rest(),
             finish_reason: generation.result.output.finish_reason,
             usage: generation.result.output.usage.clone(),
         });

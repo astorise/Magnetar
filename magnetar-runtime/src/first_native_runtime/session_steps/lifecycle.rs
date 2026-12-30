@@ -50,6 +50,7 @@ impl ProductionLoadedModel {
             verify: None,
             scope: scope.map(str::to_owned),
             selection,
+            pinned_dispatched: BTreeMap::new(),
         })
     }
 

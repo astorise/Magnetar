@@ -7,7 +7,7 @@ use magnetar_core::artifact_signature::{PublisherIdentity, SignatureRecord, key_
 use serde_json::{Value, json};
 
 use super::kernel_promotion_tests::{
-    Campaign, P95_REGRESSION, start, start_on, start_under_policy, target_of, windows,
+    Campaign, P95_REGRESSION, policy, start, start_on, start_under_policy, target_of, windows,
 };
 use super::kernel_release_tests::{load, load_on};
 use super::*;
@@ -16,24 +16,25 @@ use crate::kernel_artifact_manifest::{KernelBlobDigest, KernelManifestError};
 use crate::kernel_artifact_source::signed_digest_string;
 use crate::kernel_delivery::DeliveredKernel;
 use crate::kernel_delivery::tests::{ARCHITECTURE, ScriptedProvider};
-use crate::kernel_execution_trust::{KernelTrustOutcome, KernelTrustStore};
+use crate::kernel_execution_trust::{KernelTrustOutcome, KernelTrustStore, SigningPurpose};
 use crate::reference_cpu::REFERENCE_CPU_PROVIDER_NAME;
 use crate::tuning_promotion::{
     AbEvidence, DeviceTarget, GuardComparison, GuardSet, ObservationOutcome, PromotionDecision,
-    PromotionPolicy, PromotionRecord, RejectReason, TuningPromotionError,
+    PromotionRecord, RejectReason, TuningPromotionError,
 };
 use crate::{
     KernelCampaignRefusal, KernelCampaignResult, KernelPromotionError, KernelSwapState, OperatorId,
+    kernel_signature_document, parse_kernel_signature,
 };
 
-const FREE_MEMORY: u64 = 8 << 30;
+pub(super) const FREE_MEMORY: u64 = 8 << 30;
 
-fn key() -> SigningKey {
+pub(super) fn key() -> SigningKey {
     SigningKey::from_bytes(&[9; 32])
 }
 
 /// The store that authorizes `key` to sign campaign results.
-fn signers() -> KernelTrustStore {
+pub(super) fn signers() -> KernelTrustStore {
     KernelTrustStore::default().trust_publisher_key(
         key().verifying_key().to_bytes(),
         PublisherIdentity::new("optimization-plane"),
@@ -44,7 +45,7 @@ fn digest_of(document: &str) -> KernelBlobDigest {
     KernelBlobDigest::of_bytes(document.as_bytes())
 }
 
-fn sign_with(key: &SigningKey, document: &str) -> SignatureRecord {
+pub(super) fn sign_with(key: &SigningKey, document: &str) -> SignatureRecord {
     let signed = signed_digest_string(&digest_of(document));
     SignatureRecord::new(
         key_id_for(&key.verifying_key().to_bytes()),
@@ -96,6 +97,27 @@ fn result(campaign: &Campaign) -> Value {
         "requested_privileges": [],
     })
 }
+
+/// In the order of the structure they are read into.
+const DOCUMENT_FIELDS: [&str; 17] = [
+    "schema",
+    "id",
+    "operator",
+    "target",
+    "candidate",
+    "based_on",
+    "workload",
+    "interleaved",
+    "candidate_runs",
+    "incumbent_runs",
+    "gain_permille",
+    "gain_lower_bound_permille",
+    "correctness_passed",
+    "guards",
+    "candidate_peak_memory_bytes",
+    "candidate_p95_latency_us",
+    "requested_privileges",
+];
 
 fn with(mut document: Value, field: &str, value: Value) -> String {
     document[field] = value;
@@ -340,6 +362,19 @@ fn a_refused_result_does_not_enter_the_replay_set() {
 }
 
 #[test]
+fn a_signed_result_on_a_workload_the_policy_does_not_name_is_rejected() {
+    let mut campaign = start();
+    let n = campaign.n.clone();
+    let document = with(result(&campaign), "workload", json!("qwen-prefill"));
+    let record = submit_signed(&mut campaign, &document).expect("decided");
+    assert_eq!(
+        record.decision,
+        PromotionDecision::Reject(RejectReason::UnqualifiedWorkload)
+    );
+    campaign.assert_serves(Some(&n));
+}
+
+#[test]
 fn a_promotion_by_a_result_releases_what_the_last_swap_kept() {
     let mut campaign = start();
     let n = campaign.n.clone();
@@ -361,6 +396,15 @@ struct Submission {
     document: String,
     signature: Option<SignatureRecord>,
     trust: KernelTrustStore,
+}
+
+/// The store that authorizes `key` to publish bundles only.
+fn bundle_only_signers() -> KernelTrustStore {
+    KernelTrustStore::default().trust_publisher_key_for(
+        key().verifying_key().to_bytes(),
+        PublisherIdentity::new("optimization-plane"),
+        &[SigningPurpose::BundlePublishing],
+    )
 }
 
 /// `document`, signed by the authorized key.
@@ -410,6 +454,18 @@ fn pinned(submission: Submission) -> Submission {
 }
 
 const CASES: &[Case] = &[
+    (
+        "a key authorized for bundle publishing only",
+        |campaign| {
+            let document = result(campaign).to_string();
+            Submission {
+                signature: Some(sign_with(&key(), &document)),
+                document,
+                trust: bundle_only_signers(),
+            }
+        },
+        |refusal| untrusted(refusal, KernelTrustOutcome::Untrusted),
+    ),
     ("unsigned", unsigned, |refusal| {
         *refusal == KernelCampaignRefusal::Unsigned
     }),
@@ -560,12 +616,7 @@ const CASES: &[Case] = &[
             campaign
                 .model
                 .model
-                .start_kernel_promotions(
-                    &other,
-                    target_of(ARCHITECTURE),
-                    PromotionPolicy::default(),
-                    windows(),
-                )
+                .start_kernel_promotions(&other, target_of(ARCHITECTURE), policy(), windows())
                 .expect("starts");
             let mut document = result(campaign);
             document["operator"]["namespace"] = json!("magnetar");
@@ -664,6 +715,25 @@ const CASES: &[Case] = &[
         |refusal| malformed(refusal, "energy"),
     ),
     (
+        "an array for the document, with a value for each field",
+        |campaign| {
+            let document = result(campaign);
+            let mut values: Vec<_> = DOCUMENT_FIELDS.map(|field| document[field].clone()).into();
+            values[0] = json!("another schema");
+            signed(Value::Array(values).to_string())
+        },
+        |refusal| malformed(refusal, "an object is expected"),
+    ),
+    (
+        "an array for a guard",
+        |campaign| {
+            let mut document = result(campaign);
+            document["guards"]["ttft"] = json!([1, false]);
+            signed(document.to_string())
+        },
+        |refusal| malformed(refusal, "an object is expected"),
+    ),
+    (
         "duplicate key",
         |campaign| {
             let document = result(campaign).to_string();
@@ -755,6 +825,23 @@ const CASES: &[Case] = &[
         |refusal| *refusal == KernelCampaignRefusal::Target(TuningPromotionError::ZeroDriverMajor),
     ),
 ];
+
+#[test]
+fn a_key_authorized_for_campaign_results_promotes_a_result() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let document = result(&campaign).to_string();
+    let signature = sign_with(&key(), &document);
+    let trust = KernelTrustStore::default().trust_publisher_key_for(
+        key().verifying_key().to_bytes(),
+        PublisherIdentity::new("optimization-plane"),
+        &[SigningPurpose::CampaignResult],
+    );
+    let record =
+        submit(&mut campaign, &document, Some(&signature), &trust, false).expect("admitted");
+    assert!(record.promoted);
+    campaign.assert_serves(Some(&next));
+}
 
 #[test]
 fn a_refused_result_changes_neither_what_serves_nor_the_report() {
@@ -849,4 +936,40 @@ fn a_cpu_target_is_read_with_its_model_and_features() {
             features: BTreeSet::from(["avx2".into(), "fma".into()]),
         }
     );
+}
+
+#[test]
+fn a_document_is_read_back_unchanged() {
+    let campaign = start();
+    let mut cpu = result(&campaign);
+    let target = cpu["target"].as_object_mut().unwrap();
+    target.remove("architecture");
+    let device = json!({"model": "epyc", "features": ["avx2", "fma"]});
+    target.insert("cpu".into(), device);
+    cpu["based_on"] = Value::Null;
+    cpu["requested_privileges"] = json!(["filesystem"]);
+    for document in [result(&campaign), cpu] {
+        let parsed = KernelCampaignResult::parse(&document.to_string()).expect("parses");
+        let written = parsed.document().expect("written");
+        assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), document);
+        assert_eq!(KernelCampaignResult::parse(&written), Ok(parsed));
+    }
+}
+
+#[test]
+fn a_signature_document_is_read_back_and_verified_as_before() {
+    let mut campaign = start();
+    let document = result(&campaign).to_string();
+    let signature = sign_with(&key(), &document);
+    let written = kernel_signature_document(&signature).expect("written");
+    let read = parse_kernel_signature(&written);
+    assert_eq!(read.as_ref(), Ok(&signature));
+    let record = submit(
+        &mut campaign,
+        &document,
+        read.as_ref().ok(),
+        &signers(),
+        false,
+    );
+    assert!(record.expect("admitted").promoted);
 }

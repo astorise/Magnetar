@@ -134,8 +134,12 @@ match runs nowhere.
 
 ## 6. Still open
 
-- Swap through new instances and plan revisions (tasks 2.4 and the swap part of
-  2.5) is not implemented. It depends on the lot 2 generation leases.
+- Generation leases (tasks 2.1 to 2.5 of `serve-kernel-bundles-and-swap-generations`)
+  were modelled and the model was removed on 2026-12-28 (design D3); nothing live
+  went through it. Live, a delivered kernel is held for running plans by their
+  pin sets, and a swap or a rollback changes the pin of an operator's bundle.
+  Swap through new instances and plan revisions is not implemented, and nothing
+  holds a compiled graph that way yet.
 - Provider preparation of real compiled graphs is gated on each Provider's own
   change: WGPU, ROCm, Metal, Intel NPU and QNN, and IREE as a producer. See
   `openspec/changes/prepare-compiled-graph-artifacts/tasks.md`.

@@ -208,8 +208,10 @@ An embedder crate depends on:
                    let _ = token_id;
                    let _ = text_delta;
                }
-               magnetar_runtime::GenerationStreamEvent::Finished { finish_reason, usage } => {
-                   // send the terminal chunk/usage summary here
+               magnetar_runtime::GenerationStreamEvent::Finished { text_delta, finish_reason, usage } => {
+                   // forward `text_delta` too, then send the terminal
+                   // chunk/usage summary here
+                   let _ = text_delta;
                    let _ = finish_reason;
                    let _ = usage;
                }
@@ -221,11 +223,15 @@ An embedder crate depends on:
 
    `Token` events are delivered in production order, one per generated
    token, with an incremental text delta already decoded through the real
-   tokenizer -- concatenating every delivered `text_delta` reconstructs
-   `outcome.text` exactly. Exactly one `Finished` event follows the last
-   `Token`, carrying the same `finish_reason`/`usage` `outcome.result.output`
-   itself reports, regardless of whether generation ended by a stop
-   condition, the token budget, or the callback requesting cancellation.
+   tokenizer. A character that spans several tokens, as many emoji do, is
+   delivered whole by the token that completes it. Exactly one `Finished`
+   event follows the last `Token`, carrying the same `finish_reason`/`usage`
+   `outcome.result.output` itself reports, regardless of whether generation
+   ended by a stop condition, the token budget, or the callback requesting
+   cancellation. Its `text_delta` is the end of the text that no token
+   delivered: U+FFFD, for a last character that the generation left
+   incomplete. Concatenating every `text_delta`, that of `Finished`
+   included, gives `outcome.text`.
    Returning `std::ops::ControlFlow::Break(())` from the callback (e.g. on
    a client disconnect Tachyon observes) stops decode immediately after
    the token just delivered and completes cleanly -- the same

@@ -1,11 +1,12 @@
 //! Measured, context-specialized kernel selection (see
-//! `openspec/changes/select-kernels-from-measured-context`, C01, C05, C09).
+//! `openspec/specs/measured-kernel-selection/spec.md`, C01, C05, C09).
 //!
 //! This module is pure Rust. It consumes measurement records that a caller
 //! already obtained, indexes them by workload context, and decides which
 //! eligible candidate runs. It never runs a benchmark, touches a Device,
 //! loads a checkpoint or changes a Provider. Real measurement campaigns are
-//! outside this module (see the change's tasks 5.4 and 1.2).
+//! outside this module (tasks 5.4 and 1.2 of the archived change
+//! `select-kernels-from-measured-context`).
 //!
 //! Core rules, enforced by code shape and covered by tests:
 //!

@@ -23,30 +23,30 @@ use magnetar_runtime::tokenizer::Tokenizer;
 use magnetar_runtime::{ModelArtifactSource, PromptInput, production_model_fixture};
 use std::{fs, sync::Arc};
 
-fn le_u32(value: u32) -> Vec<u8> {
+pub(crate) fn le_u32(value: u32) -> Vec<u8> {
     value.to_le_bytes().to_vec()
 }
-fn le_u64(value: u64) -> Vec<u8> {
+pub(crate) fn le_u64(value: u64) -> Vec<u8> {
     value.to_le_bytes().to_vec()
 }
-fn gguf_string(value: &str) -> Vec<u8> {
+pub(crate) fn gguf_string(value: &str) -> Vec<u8> {
     let mut out = le_u64(value.len() as u64);
     out.extend_from_slice(value.as_bytes());
     out
 }
-fn kv_string(key: &str, value: &str) -> Vec<u8> {
+pub(crate) fn kv_string(key: &str, value: &str) -> Vec<u8> {
     let mut out = gguf_string(key);
     out.extend(le_u32(8));
     out.extend(gguf_string(value));
     out
 }
-fn kv_uint32(key: &str, value: u32) -> Vec<u8> {
+pub(crate) fn kv_uint32(key: &str, value: u32) -> Vec<u8> {
     let mut out = gguf_string(key);
     out.extend(le_u32(4));
     out.extend(le_u32(value));
     out
 }
-fn kv_string_array(key: &str, values: &[&str]) -> Vec<u8> {
+pub(crate) fn kv_string_array(key: &str, values: &[&str]) -> Vec<u8> {
     let mut out = gguf_string(key);
     out.extend(le_u32(9));
     out.extend(le_u32(8));
@@ -57,14 +57,20 @@ fn kv_string_array(key: &str, values: &[&str]) -> Vec<u8> {
     out
 }
 
-struct GgufTensor {
-    name: String,
+pub(crate) struct GgufTensor {
+    pub(crate) name: String,
     /// GGUF `ne[]` order (reverse of the Hugging Face-equivalent shape).
-    ne: Vec<u64>,
-    data: Vec<u8>,
+    pub(crate) ne: Vec<u64>,
+    /// The `ggml_type` of `data`: `0` for `f32`, `8` for `Q8_0`.
+    pub(crate) ggml_type: u32,
+    pub(crate) data: Vec<u8>,
 }
 
-fn build_gguf(kv_entries: &[Vec<u8>], tensors: &[GgufTensor], alignment: u64) -> Vec<u8> {
+pub(crate) fn build_gguf(
+    kv_entries: &[Vec<u8>],
+    tensors: &[GgufTensor],
+    alignment: u64,
+) -> Vec<u8> {
     let mut file = le_u32(0x4655_4747);
     file.extend(le_u32(3));
     file.extend(le_u64(tensors.len() as u64));
@@ -85,7 +91,7 @@ fn build_gguf(kv_entries: &[Vec<u8>], tensors: &[GgufTensor], alignment: u64) ->
         for dimension in &tensor.ne {
             tensor_info_bytes.extend(le_u64(*dimension));
         }
-        tensor_info_bytes.extend(le_u32(0)); // F32
+        tensor_info_bytes.extend(le_u32(tensor.ggml_type));
         tensor_info_bytes.extend(le_u64(offset));
         data_section.extend(&tensor.data);
         next_offset += tensor.data.len() as u64;
@@ -97,7 +103,7 @@ fn build_gguf(kv_entries: &[Vec<u8>], tensors: &[GgufTensor], alignment: u64) ->
     file
 }
 
-fn f32_bytes(values: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
@@ -331,6 +337,7 @@ pub(crate) fn write_tiny_gguf_bundle_shaped(
                 return GgufTensor {
                     name: gguf_name.replace(".weight", "_exps.weight"),
                     ne,
+                    ggml_type: 0,
                     data: f32_bytes(&stacked),
                 };
             }
@@ -342,6 +349,7 @@ pub(crate) fn write_tiny_gguf_bundle_shaped(
             GgufTensor {
                 name: gguf_name,
                 ne,
+                ggml_type: 0,
                 data: f32_bytes(&values),
             }
         })
@@ -508,6 +516,7 @@ fn rejects_an_unsupported_gguf_architecture() {
     let tensors = [GgufTensor {
         name: "token_embd.weight".into(),
         ne: vec![HIDDEN_SIZE, VOCAB_SIZE],
+        ggml_type: 0,
         data: f32_bytes(&vec![0.0; (HIDDEN_SIZE * VOCAB_SIZE) as usize]),
     }];
     fs::write(

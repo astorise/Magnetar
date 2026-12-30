@@ -68,7 +68,7 @@ Existing contracts to reuse:
 
 - [`capture-and-replay-cuda-graphs`](../2026-11-25-capture-and-replay-cuda-graphs/proposal.md) (C04, implemented): the capture and replay mechanism this change extends.
 - [`reuse-decode-captures-across-requests`](../2026-11-24-reuse-decode-captures-across-requests/proposal.md): the precedent for recording a decode step once and binding it per request.
-- [`cache-and-optimize-prepared-graphs`](../../cache-and-optimize-prepared-graphs/proposal.md) (C02, C03): the graph and plan caches and the fusion passes.
+- [`cache-and-optimize-prepared-graphs`](../2026-12-28-cache-and-optimize-prepared-graphs/proposal.md) (C02, C03): the graph and plan caches and the fusion passes.
 - [`support-qwen38-flash-next`](../../support-qwen38-flash-next/proposal.md): the recurrent state protocol (task 1.8) and the `qwen4_exp` export used as the qualification checkpoint.
 - [`execute-and-cache-moe-experts`](../../execute-and-cache-moe-experts/proposal.md): the expert tables and the arena the barrier invocation drives.
 

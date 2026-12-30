@@ -23,7 +23,8 @@ name: GPU Runner Smoke Test
 # combination.
 #
 # Step groups: a manual dispatch's `suite` input picks groups (dense,
-# long-context, gguf, multi-gpu, moe, gemma, kv, hybrid, external-kernel); its default,
+# long-context, gguf, multi-gpu, moe, gemma, kv, hybrid, external-kernel,
+# sampling); its default,
 # "standard", leaves out the long-context campaigns (Tensor Cores on and off,
 # about a third of the run) and the TurboQuant KV checks (kv), which the daily
 # schedule still runs with every other group. TurboQuant's gains are measured
@@ -34,9 +35,10 @@ on:
       suite:
         description: >-
           Comma-separated groups to run: dense, long-context, gguf,
-          multi-gpu, moe, gemma, kv, hybrid, qwen4exp, external-kernel; or "standard" (all but
+          multi-gpu, moe, gemma, kv, hybrid, qwen4exp, external-kernel, sampling; or "standard" (all but
           long-context and kv) or "all".
-          "latent" (the f32 latent history's context ceiling, 16.7 GB to download) is never part of
+          "latent" (the f32 latent history's context ceiling, 16.7 GB to download) and "sampling"
+          (the keep-sampling-on-device read-back evidence) are never part of
           "standard" or "all". The daily schedule always runs "all".
         required: false
         default: standard
@@ -73,7 +75,7 @@ jobs:
             *,all,*) suite="dense,long-context,gguf,multi-gpu,moe,gemma,kv,hybrid,qwen4exp,external-kernel" ;;
             *,standard,*) suite="$suite,dense,gguf,multi-gpu,moe,gemma,hybrid,qwen4exp,external-kernel" ;;
           esac
-          for group in dense long-context gguf multi-gpu moe gemma kv hybrid qwen4exp external-kernel latent; do
+          for group in dense long-context gguf multi-gpu moe gemma kv hybrid qwen4exp external-kernel latent sampling; do
             var="SUITE_$(echo "$group" | tr 'a-z-' 'A-Z_')"
             case ",$suite," in
               *",$group,"*) echo "$var=true" >> "$GITHUB_ENV"; echo "$group: on" ;;
@@ -82,7 +84,7 @@ jobs:
           done
           for group in $(echo "$suite" | tr ',' ' '); do
             case "$group" in
-              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|qwen4exp|external-kernel|latent) ;;
+              all|standard|dense|long-context|gguf|multi-gpu|moe|gemma|kv|hybrid|qwen4exp|external-kernel|latent|sampling) ;;
               *) echo "::error::unknown suite group: $group"; exit 1 ;;
             esac
           done
@@ -90,6 +92,12 @@ jobs:
         run: apt-get update && apt-get install -y --no-install-recommends git curl build-essential ca-certificates
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Remove what an earlier job left
+        # The runner's volume outlives the job, and its temporary directory
+        # with it. A campaign report is written once per manifest, so a
+        # leftover one fails the campaign (run 52253968554), and a leftover
+        # log would be compared or uploaded as this run's.
+        run: rm -rf "$RUNNER_TEMP/qualification-reports"
       - name: Fetch the pinned repositories this job builds
         # The container's git refuses to touch a workspace it doesn't own --
         # the checkout step ran before git existed in this image, so the
@@ -172,10 +180,12 @@ jobs:
         # add-multi-device-cpu-cuda-execution-proof: the first real proof a
         # single Runtime can register two heterogeneous real Providers
         # simultaneously and dispatch one logical computation across both
-        # real Devices -- gracefully skips (this test's own tolerance, not
-        # a workflow concern) if no compatible CUDA device is found, so
-        # this step's real value is specifically a real run against this
-        # runner's real GPU, not just a compile check.
+        # real Devices. The test skips where no compatible CUDA device is
+        # found, except under MAGNETAR_REQUIRE_CUDA=1, which this step sets:
+        # on this runner a missing Device fails the job instead of leaving a
+        # green skip, so the step's value is a real run against the real GPU.
+        env:
+          MAGNETAR_REQUIRE_CUDA: "1"
         run: cargo test --locked --manifest-path integration-tests/multi-device-cpu-cuda/Cargo.toml
       - name: Build and test real production Qwen loading on CUDA
         if: ${{ env.SUITE_DENSE == 'true' }}
@@ -191,7 +201,7 @@ jobs:
         # step) and would otherwise panic here for a missing env var.
         run: cargo test --locked --manifest-path integration-tests/production-loading/Cargo.toml tests_production_loading -- --include-ignored
       - name: Download the pinned real Qwen2.5-0.5B-Instruct checkpoint
-        if: ${{ (env.SUITE_DENSE == 'true' || env.SUITE_LONG_CONTEXT == 'true' || env.SUITE_EXTERNAL_KERNEL == 'true') }}
+        if: ${{ (env.SUITE_DENSE == 'true' || env.SUITE_LONG_CONTEXT == 'true' || env.SUITE_EXTERNAL_KERNEL == 'true' || env.SUITE_SAMPLING == 'true') }}
         # implement-production-qwen-model-loading task 12.4/12.5: pinned by
         # exact revision; `tests_real_checkpoint_smoke.rs` independently
         # verifies model.safetensors' real sha256 against the digest that
@@ -250,9 +260,15 @@ jobs:
           fi
           dir="$RUNNER_TEMP/qualification-reports/external-kernel"
           mkdir -p "$dir"
-          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml -- external_kernel_serves_a_real_checkpoint a_real_kernel_is_swapped_while_requests_run --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
-          grep -h '^\[qualification\]\|^\[cuda\]\|^\[device\]\|^\[swap\]' "$dir/run.log" || true
-          grep -q 'test result: ok\. 2 passed' "$dir/run.log" || {
+          # The three tests took 176.7 s in run 52244288748, of which the trial
+          # test (a_loaded_model_measures_real_kernels) is about 45 s: two
+          # trials of 10 runs an arm, then a tuning campaign of about 14 s that
+          # charged 9.8 s. The campaign is what this step gained with the
+          # trial. The step's own timestamps do not separate the tests; the
+          # figures come from the log lines of the test.
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml -- external_kernel_serves_a_real_checkpoint a_real_kernel_is_swapped_while_requests_run a_loaded_model_measures_real_kernels --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
+          grep -h '^\[qualification\]\|^\[cuda\]\|^\[device\]\|^\[swap\]\|^\[trial\]' "$dir/run.log" || true
+          grep -q 'test result: ok\. 3 passed' "$dir/run.log" || {
             echo "::error::the external kernel Device tests did not run"
             exit 1
           }
@@ -2290,6 +2306,34 @@ jobs:
           MAGNETAR_QUALIFICATION_PROVIDERS: cuda,cpu-native
           MAGNETAR_QUALIFICATION_REQUIRE_CUDA: "1"
         run: cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml qwen3_5_real_checkpoint -- --include-ignored --test-threads=1 --nocapture
+      - name: Device sampling selection against the host on the real checkpoint
+        # keep-sampling-on-device: the same seeded requests with the sampling
+        # candidates selected on the Device and with every logits row read
+        # back on the host, on one loaded instance, alternating. The tokens
+        # must match; the per-model counters give the direct evidence (how
+        # many steps asked the Provider, how many settled on the Device, how
+        # many read their whole logits row back) and the comparison table is
+        # appended to the step summary. The suite was requested, so an empty
+        # checkpoint directory fails the step instead of skipping.
+        if: ${{ !cancelled() && env.SUITE_SAMPLING == 'true' }}
+        timeout-minutes: 60
+        env:
+          MAGNETAR_QUALIFICATION_PROVIDERS: cuda
+          MAGNETAR_QUALIFICATION_REQUIRE_CUDA: "1"
+          MAGNETAR_QUALIFICATION_MAX_NEW_TOKENS: "256"
+          MAGNETAR_QUALIFICATION_MEASURED_RUNS: "5"
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ -z "${MAGNETAR_QWEN_REAL_CHECKPOINT_DIR:-}" ]; then
+            echo "::warning::MAGNETAR_QWEN_REAL_CHECKPOINT_DIR is empty: the sampling suite was requested, but the real checkpoint was not downloaded"
+            exit 1
+          fi
+          dir="$RUNNER_TEMP/qualification-reports/device-sampling"
+          mkdir -p "$dir"
+          export MAGNETAR_QUALIFICATION_REPORT_DIR="$dir"
+          export MAGNETAR_QUALIFICATION_SUMMARY_PATH="$GITHUB_STEP_SUMMARY"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_checkpoint_device_sampling_comparison -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$dir/run.log"
       - name: GPU peer-to-peer readiness, again (diagnostic)
         # The readiness printed at the start, repeated where the job's log
         # tail keeps it.

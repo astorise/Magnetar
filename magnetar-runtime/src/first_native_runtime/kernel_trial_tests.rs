@@ -5,8 +5,9 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::kernel_campaign_tests::{FREE_MEMORY, key, sign_with, signers};
 use super::kernel_promotion_tests::{
-    Campaign, replayed_kernels, start, start_on, target_of, windows,
+    Campaign, policy, replayed_kernels, start, start_on, target_of, windows,
 };
 use super::kernel_release_tests::load;
 use super::kernel_trial::{Timing, device_total, dispatch_fault, latencies};
@@ -15,8 +16,8 @@ use crate::ab_comparison::{AbRefusal, Arm, Bootstrap, DEFAULT_RESAMPLES};
 use crate::kernel_artifact_source::KernelBundleIdentity;
 use crate::kernel_delivery::tests::{ARCHITECTURE, delivery_for};
 use crate::kernel_delivery::{DeliveredKernel, KernelSwapReport};
-use crate::tuning_promotion::{PromotionDecision, PromotionPolicy};
-use crate::{KernelPromotionError, OperatorId};
+use crate::tuning_promotion::{AbEvidence, PromotionDecision, PromotionPolicy};
+use crate::{KernelCampaignResult, KernelPromotionError, OperatorId};
 
 const PAIRS: u32 = 5;
 const TOKENS: usize = 5;
@@ -164,7 +165,8 @@ fn a_faster_candidate_is_measured_and_promoted() {
         assert!((run.ttft_us - pace).abs() < 1e-6);
         assert!((run.tpot_us - pace).abs() < 1e-6);
         assert_eq!(run.peak_memory_bytes, 500);
-        assert_eq!((run.errors, run.requests, run.correct), (0, 1, true));
+        // Each request ran untimed first.
+        assert_eq!((run.errors, run.requests, run.correct), (0, 2, true));
     }
     assert_eq!(campaign.step(&mut trial), Err(KernelTrialError::Over));
 
@@ -184,6 +186,96 @@ fn a_faster_candidate_is_measured_and_promoted() {
     let record = campaign.submit(comparison.evidence, false);
     assert_eq!(record.decision, PromotionDecision::AutoPromote);
     campaign.assert_serves(Some(&next));
+}
+
+/// A finished trial of `n+1` over what serves, whose clock runs 11% faster.
+fn faster_candidate(campaign: &mut Campaign) -> KernelTrial {
+    let next = campaign.next.clone();
+    let (mut trial, pace) = campaign.begin(Some(&next), 1);
+    for step in 0.. {
+        if trial.is_finished() {
+            break;
+        }
+        pace.store([100, 89][step % 2], Ordering::SeqCst);
+        campaign.step(&mut trial).expect("a step");
+    }
+    trial
+}
+
+#[test]
+fn a_trial_gives_the_result_that_promotes_its_candidate_on_another_runtime() {
+    let mut measured = start();
+    let n = measured.n.clone();
+    let trial = faster_candidate(&mut measured);
+    let result = trial
+        .campaign_result("campaign-1", bootstrap())
+        .expect("a finished trial");
+    let document = result.document().expect("written");
+    assert_eq!(KernelCampaignResult::parse(&document), Ok(result.clone()));
+    let evidence = trial
+        .comparison("campaign-1", bootstrap())
+        .expect("comparable")
+        .evidence;
+    measured.assert_serves(Some(&n));
+
+    // The same bundles, delivered to a second model.
+    let mut deciding = start();
+    let signature = sign_with(&key(), &document);
+    let record = deciding
+        .model
+        .model
+        .submit_campaign_result(&document, Some(&signature), &signers(), FREE_MEMORY, false)
+        .expect("admitted");
+    assert_eq!(record.decision, PromotionDecision::AutoPromote);
+    // What was measured, and the memory of the Runtime that decides.
+    assert_eq!(
+        record.evidence,
+        AbEvidence {
+            free_device_memory_bytes: FREE_MEMORY,
+            loaded_memory_bytes: record.evidence.loaded_memory_bytes,
+            ..evidence
+        }
+    );
+    let next = deciding.next.clone();
+    deciding.assert_serves(Some(&next));
+    measured.assert_serves(Some(&n));
+}
+
+#[test]
+fn a_result_over_the_built_in_kernels_names_no_base() {
+    let mut campaign = start();
+    let operator = campaign.operator.clone();
+    campaign
+        .model
+        .model
+        .swap_kernel_pin(&operator, None, "test")
+        .expect("unpins");
+    let trial = faster_candidate(&mut campaign);
+    let result = trial
+        .campaign_result("first", bootstrap())
+        .expect("a result");
+    assert_eq!(result.based_on, None);
+    assert_eq!(
+        &result.candidate,
+        campaign.next.record.identity().manifest_digest()
+    );
+}
+
+#[test]
+fn a_trial_gives_no_result_before_its_end_nor_of_the_built_in_kernels() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (trial, _) = campaign.begin(Some(&next), 1);
+    assert_eq!(
+        trial.campaign_result("early", bootstrap()),
+        Err(KernelTrialError::NotFinished)
+    );
+    let (mut trial, _) = campaign.begin(None, 1);
+    campaign.finish(&mut trial);
+    assert_eq!(
+        trial.campaign_result("built-in", bootstrap()),
+        Err(KernelTrialError::CandidateIsBuiltIn)
+    );
 }
 
 #[test]
@@ -351,6 +443,30 @@ fn recordings_of_both_arms_survive_requests_between_steps() {
     assert!(kernels.values().any(|of| of.contains(&n.kernel.name)));
 }
 
+/// A change of pins ends every cached plan, and a step changes them.
+#[test]
+fn no_plan_is_prepared_in_the_time_of_a_measured_run() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 2);
+    let plans = campaign.model.model.graph_cache.clone();
+    let before = plans.plan_preparations();
+    // A preparation takes a second, and nothing else takes a millisecond.
+    let (cache, readings) = (plans.clone(), AtomicU64::new(0));
+    trial.set_clock(Arc::new(move || {
+        let reading = readings.fetch_add(1, Ordering::SeqCst) + 1;
+        Duration::from_micros(cache.plan_preparations() * 1_000_000 + reading)
+    }));
+    while !trial.is_finished() {
+        campaign.model.generate();
+        campaign.step(&mut trial).expect("a step");
+    }
+    assert!(plans.plan_preparations() > before + u64::from(PAIRS));
+    for run in trial.runs() {
+        assert!(run.p95_latency_us < 1000.0, "{run:?}");
+    }
+}
+
 #[test]
 fn a_dropped_trial_is_forgotten_by_the_next_drain() {
     let mut campaign = start();
@@ -450,12 +566,33 @@ fn a_candidate_with_other_tokens_is_not_comparable() {
     for run in trial.runs() {
         assert_eq!(run.correct, run.arm == Arm::Incumbent, "{run:?}");
     }
-    assert_eq!(
-        trial.comparison("wrong", bootstrap()),
-        Err(KernelTrialError::Comparison(AbRefusal::CorrectnessFailed {
-            run: 1
-        }))
-    );
+    let refusal = KernelTrialError::Comparison(AbRefusal::CorrectnessFailed { run: 1 });
+    assert_eq!(trial.comparison("wrong", bootstrap()), Err(refusal.clone()));
+    assert_eq!(trial.campaign_result("wrong", bootstrap()), Err(refusal));
+}
+
+#[test]
+fn other_tokens_in_the_untimed_pass_make_a_run_incorrect() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    let (executor, readings) = (campaign.model.executor.clone(), Arc::new(AtomicU64::new(0)));
+    let (skewed, count) = (executor.clone(), readings.clone());
+    trial.set_clock(Arc::new(move || {
+        let reading = count.fetch_add(1, Ordering::SeqCst) + 1;
+        // The start, each token, then the end of the untimed request.
+        if reading == TOKENS as u64 + 2 {
+            *skewed.skew_kernel.lock().unwrap() = None;
+        }
+        Duration::from_micros(reading)
+    }));
+    campaign.steps(&mut trial, 3);
+    *executor.skew_kernel.lock().unwrap() = Some(next.kernel.name.clone());
+    readings.store(0, Ordering::SeqCst);
+    campaign.step(&mut trial).expect("a step");
+    assert_eq!(*executor.skew_kernel.lock().unwrap(), None);
+    let correct: Vec<_> = trial.runs().iter().map(|run| run.correct).collect();
+    assert_eq!(correct, [true, false]);
 }
 
 #[test]
@@ -470,12 +607,20 @@ fn a_failed_request_counts_as_an_error_and_a_run_of_failures_stops() {
     let executor = campaign.model.executor.clone();
     executor.fail_submission_in.store(1, Ordering::SeqCst);
     campaign.step(&mut trial).expect("one request failed");
+    // The timed pass is not run after the first pass failed: two requests, one pass.
     let run = trial.runs()[0];
     assert_eq!((run.errors, run.requests, run.correct), (1, 2, true));
 
     let (mut trial, _) = campaign.begin(Some(&next), 1);
     campaign.steps(&mut trial, 2);
-    executor.fail_submission_in.store(1, Ordering::SeqCst);
+    // How many submissions a request makes, to fail the timed one's first and
+    // not the untimed one's.
+    executor.fail_submission_in.store(1000, Ordering::SeqCst);
+    campaign.model.generate();
+    let left = executor.fail_submission_in.load(Ordering::SeqCst);
+    executor
+        .fail_submission_in
+        .store(1000 - left + 1, Ordering::SeqCst);
     assert_eq!(
         campaign.step(&mut trial),
         Err(KernelTrialError::NoLatency {
@@ -484,6 +629,49 @@ fn a_failed_request_counts_as_an_error_and_a_run_of_failures_stops() {
     );
     campaign.model.model.set_step_replay(true);
     campaign.assert_serves(Some(&n));
+}
+
+#[test]
+fn a_first_pass_that_fails_is_not_timed_again() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    // Every step runs per node, so that a submission can be made to fail.
+    campaign.model.model.set_step_replay(false);
+    let (mut trial, _) = campaign.begin(Some(&next), 2);
+    // The incumbent's warm-up and measured run, then the candidate's warm-up.
+    campaign.steps(&mut trial, 3);
+    let executor = campaign.model.executor.clone();
+    // The candidate's first pass fails its first request, the next submission.
+    executor.fail_submission_in.store(1, Ordering::SeqCst);
+    // Counts the clock readings of the step: each request reads it at its
+    // start and its end, and at each of its tokens.
+    let readings = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = readings.clone();
+    trial.set_clock(Arc::new(move || {
+        let call = counter.fetch_add(1, Ordering::SeqCst);
+        Duration::from_micros(call * 100)
+    }));
+    campaign.step(&mut trial).expect("a run");
+    let run = trial.runs()[1];
+    assert_eq!(run.arm, Arm::Candidate);
+    assert_eq!((run.errors, run.requests, run.correct), (1, 2, true));
+    // One pass: the failed request reads its start, the one token it drew
+    // before it failed and its end (three), the other reads its start, its
+    // five tokens and its end (seven). A timed pass would read 14 more.
+    assert_eq!(readings.load(Ordering::SeqCst), 10);
+}
+
+#[test]
+fn the_first_pass_free_memory_counts_towards_the_peak() {
+    let mut campaign = start();
+    let next = campaign.next.clone();
+    let (mut trial, _) = campaign.begin(Some(&next), 1);
+    campaign.steps(&mut trial, 2);
+    // The first pass reads six times, at the request's start and at each of its
+    // five tokens, and its least is 100. The timed pass reads 600 only.
+    campaign.free_memory(&[900, 900, 900, 900, 900, 100, 600, 600, 600, 600, 600, 600]);
+    campaign.step(&mut trial).expect("a run");
+    assert_eq!(trial.runs()[0].peak_memory_bytes, 900);
 }
 
 #[test]
@@ -635,6 +823,16 @@ fn a_trial_that_cannot_give_evidence_is_refused_at_the_start() {
             id: "two prompts".into()
         }
     );
+    let named = KernelTrialWorkload {
+        id: "qwen-prefill".into(),
+        ..workload(1)
+    };
+    assert_eq!(
+        refused(&mut campaign, Some(&next), named, config()),
+        KernelTrialError::UnqualifiedWorkload {
+            id: "qwen-prefill".into()
+        }
+    );
     let few = KernelTrialConfig {
         measured_pairs: PromotionPolicy::default().min_runs_per_generation() - 1,
         ..config()
@@ -693,12 +891,7 @@ fn a_trial_that_cannot_give_evidence_is_refused_at_the_start() {
     );
     unstarted
         .model
-        .start_kernel_promotions(
-            &operator,
-            target_of(ARCHITECTURE),
-            PromotionPolicy::default(),
-            windows(),
-        )
+        .start_kernel_promotions(&operator, target_of(ARCHITECTURE), policy(), windows())
         .expect("starts");
     assert_eq!(
         begin(&mut unstarted.model).expect_err("no free memory"),

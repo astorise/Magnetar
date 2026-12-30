@@ -58,8 +58,19 @@ fn evidence(gain: i32, ci: i32) -> AbEvidence {
     }
 }
 
+/// `policy` with the workload of [`evidence`] qualified.
+fn qualifying(policy: PromotionPolicy) -> PromotionPolicy {
+    policy
+        .with_qualified_workloads(["qwen-128-token"])
+        .expect("policy")
+}
+
+fn policy() -> PromotionPolicy {
+    qualifying(PromotionPolicy::default())
+}
+
 fn decide(evidence: &AbEvidence) -> PromotionDecision {
-    decide_promotion(evidence, &target(), &PromotionPolicy::default()).decision
+    decide_promotion(evidence, &target(), &policy()).decision
 }
 
 fn windows() -> ObservationWindows {
@@ -67,12 +78,7 @@ fn windows() -> ObservationWindows {
 }
 
 fn controller() -> TargetPromotionController {
-    TargetPromotionController::new(
-        target(),
-        generation(1),
-        PromotionPolicy::default(),
-        windows(),
-    )
+    TargetPromotionController::new(target(), generation(1), policy(), windows())
 }
 
 // ---------------------------------------------------------------------
@@ -221,6 +227,31 @@ fn default_policy_is_the_owner_defaults() {
     assert_eq!(policy.guard_tolerance_permille(), 20);
     assert_eq!(policy.max_peak_memory_bytes(), None);
     assert_eq!(policy.max_p95_latency_us(), None);
+    assert!(!policy.qualifies("qwen-128-token"));
+}
+
+#[test]
+fn only_a_workload_the_policy_names_can_promote() {
+    let gain = evidence(110, 80);
+    let decide = |policy: &PromotionPolicy| decide_promotion(&gain, &target(), policy).decision;
+    let naming = |workloads: &[&str]| {
+        PromotionPolicy::default()
+            .with_qualified_workloads(workloads.iter().copied())
+            .expect("policy")
+    };
+
+    let refused = PromotionDecision::Reject(RejectReason::UnqualifiedWorkload);
+    assert_eq!(decide(&PromotionPolicy::default()), refused);
+    assert_eq!(decide(&naming(&["qwen-128"])), refused);
+    let both = naming(&["other", "qwen-128-token"]);
+    assert_eq!(decide(&both), PromotionDecision::AutoPromote);
+    let none = both.with_qualified_workloads::<[&str; 0]>([]);
+    assert_eq!(decide(&none.expect("policy")), refused);
+
+    assert!(matches!(
+        PromotionPolicy::default().with_qualified_workloads(["qwen-128-token", "two prompts"]),
+        Err(TuningPromotionError::InvalidPolicy { .. })
+    ));
 }
 
 #[test]
@@ -414,7 +445,7 @@ fn a_tighter_policy_tolerance_blocks_what_the_default_allows() {
         },
     );
     assert_eq!(decide(&e), PromotionDecision::AutoPromote);
-    let tight = PromotionPolicy::new(5, 5, None, None).unwrap();
+    let tight = qualifying(PromotionPolicy::new(5, 5, None, None).unwrap());
     assert!(matches!(
         decide_promotion(&e, &target(), &tight).decision,
         PromotionDecision::Reject(RejectReason::GuardedRegression {
@@ -447,7 +478,7 @@ fn peak_memory_budget_boundary_is_exact() {
         e.candidate_peak_memory_bytes = bytes;
         e
     };
-    let policy = PromotionPolicy::new(5, 20, Some(1 << 30), None).unwrap();
+    let policy = qualifying(PromotionPolicy::new(5, 20, Some(1 << 30), None).unwrap());
     assert_eq!(
         decide_promotion(&budgeted(1 << 30), &target(), &policy).decision,
         PromotionDecision::AutoPromote
@@ -463,7 +494,7 @@ fn peak_memory_budget_boundary_is_exact() {
 
 #[test]
 fn tail_latency_budget_boundary_is_exact() {
-    let policy = PromotionPolicy::new(5, 20, None, Some(200)).unwrap();
+    let policy = qualifying(PromotionPolicy::new(5, 20, None, Some(200)).unwrap());
     let mut at = evidence(120, 40);
     at.candidate_p95_latency_us = 200;
     assert_eq!(
@@ -530,7 +561,7 @@ fn free_memory_rule_counts_only_what_the_candidate_adds_over_the_loaded_memory()
 
     // The absolute peak budget still compares the full peak: 81 is over 80
     // even though it adds only 2.
-    let policy = PromotionPolicy::new(5, 20, Some(80), None).unwrap();
+    let policy = qualifying(PromotionPolicy::new(5, 20, Some(80), None).unwrap());
     let mut over_budget = adds_little.clone();
     over_budget.candidate_peak_memory_bytes = 81;
     over_budget.loaded_memory_bytes = 79;
@@ -563,7 +594,7 @@ fn fewer_than_the_minimum_runs_are_refused_on_either_side() {
 
 #[test]
 fn a_tighter_minimum_run_count_is_enforced() {
-    let policy = PromotionPolicy::new(10, 20, None, None).unwrap();
+    let policy = qualifying(PromotionPolicy::new(10, 20, None, None).unwrap());
     let mut e = evidence(120, 40);
     e.candidate_runs = 9;
     assert_eq!(
@@ -612,7 +643,7 @@ fn malformed_evidence_is_refused_with_its_reason() {
 #[test]
 fn every_decision_is_recorded_with_the_evidence_it_was_made_on() {
     let e = evidence(70, 10);
-    let record = decide_promotion(&e, &target(), &PromotionPolicy::default());
+    let record = decide_promotion(&e, &target(), &policy());
     assert_eq!(record.evidence, e);
     assert_eq!(record.decision, PromotionDecision::OfferManual);
     assert!(!record.promoted, "a decision alone does not promote");
@@ -831,7 +862,7 @@ fn request_rollback_is_refused_after_the_rollback_window() {
     let mut c = TargetPromotionController::new(
         target(),
         generation(1),
-        PromotionPolicy::default(),
+        policy(),
         ObservationWindows::new(2, 4).unwrap(),
     );
     c.submit(evidence(120, 40), false);
@@ -851,7 +882,7 @@ fn request_rollback_after_the_observation_window_but_inside_the_rollback_window_
     let mut c = TargetPromotionController::new(
         target(),
         generation(1),
-        PromotionPolicy::default(),
+        policy(),
         ObservationWindows::new(2, 4).unwrap(),
     );
     c.submit(evidence(120, 40), false);

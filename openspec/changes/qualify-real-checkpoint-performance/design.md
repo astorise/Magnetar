@@ -41,6 +41,34 @@ They showed where long contexts spend their time (run 41845390146, RTX 3060, Qwe
 
 `qualify-fusion-and-optimized-attention` records the kernels that cut this to 220 ms and 3372 ms TTFT, and to 4.8 ms and 6.7 ms TPOT.
 
+### Packed weights, f32 and int8 activations, per checkpoint and length (qualify-reduced-precision-across-models, 3.4)
+
+Six GPU runs of the packed-weights suite on the RTX 3060 CI runner, 8 texts per run, 128 greedy tokens per text. "Default" is the packed path with `f32` activations, "int8" the packed path with int8 activations. The reference is the checkpoint dequantized to `f32`, except for Gemma 4 E2B `q4_0` and Mistral 7B `Q4_K_M`, whose dequantized weights do not fit the card: there the reference is the packed `f32` path, so the default row is the reference and its comparison cells are `-`. Times are per token, in ms. The first differing token is given per text that differs, as the run reports it.
+
+| Checkpoint | Context tokens | Reference | Path | Texts with the same tokens | Perplexity change | Mean logit error | Time per token (ms) | First differing token | Run |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen2.5 1.5B `Q4_K_M` | 2048 | dequantized | default | 8 of 8 | -0.0000 % | 6.942e-6 | 6.33 | none | [52562338168](https://github.com/astorise/Magnetar/actions/runs/52562338168) |
+| Qwen2.5 1.5B `Q4_K_M` | 2048 | dequantized | int8 | 5 of 8 | -0.0392 % | 4.975e-2 | 7.02 | text 3 from 6, text 4 from 10, text 6 from 9 | [52562338168](https://github.com/astorise/Magnetar/actions/runs/52562338168) |
+| Qwen2.5 1.5B `Q5_K_M` | 2048 | dequantized | default | 8 of 8 | -0.0000 % | 6.392e-6 | 7.05 | none | [52567154436](https://github.com/astorise/Magnetar/actions/runs/52567154436) |
+| Qwen2.5 1.5B `Q5_K_M` | 2048 | dequantized | int8 | 3 of 8 | +0.1056 % | 4.938e-2 | 8.19 | text 0 from 56, text 1 from 1, text 4 from 1, text 6 from 101, text 7 from 8 | [52567154436](https://github.com/astorise/Magnetar/actions/runs/52567154436) |
+| Qwen2.5 1.5B `Q4_K_M` | 4096 | dequantized | default | 8 of 8 | +0.0000 % | 6.285e-6 | 7.43 | none | [52570295858](https://github.com/astorise/Magnetar/actions/runs/52570295858) |
+| Qwen2.5 1.5B `Q4_K_M` | 4096 | dequantized | int8 | 3 of 8 | +0.0046 % | 4.948e-2 | 8.17 | text 0 from 93, text 1 from 77, text 2 from 44, text 3 from 94, text 4 from 50 | [52570295858](https://github.com/astorise/Magnetar/actions/runs/52570295858) |
+| Qwen2.5 1.5B `Q5_K_M` | 4096 | dequantized | default | 8 of 8 | -0.0000 % | 6.132e-6 | 8.18 | none | [52574257585](https://github.com/astorise/Magnetar/actions/runs/52574257585) |
+| Qwen2.5 1.5B `Q5_K_M` | 4096 | dequantized | int8 | 7 of 8 | +0.0003 % | 4.965e-2 | 9.31 | text 0 from 2 | [52574257585](https://github.com/astorise/Magnetar/actions/runs/52574257585) |
+| Gemma 4 E2B `q4_0` | 2048 | packed f32 (default is the reference) | default | - | - | - | 12.56 | - | [52601490730](https://github.com/astorise/Magnetar/actions/runs/52601490730) |
+| Gemma 4 E2B `q4_0` | 2048 | packed f32 (default is the reference) | int8 | 7 of 8 | +0.2794 % | 1.102e-1 | 12.95 | text 1 from 3 | [52601490730](https://github.com/astorise/Magnetar/actions/runs/52601490730) |
+| Mistral 7B `Q4_K_M` | 512 | packed f32 (default is the reference) | default | - | - | - | 17.44 | - | [52605312600](https://github.com/astorise/Magnetar/actions/runs/52605312600) |
+| Mistral 7B `Q4_K_M` | 512 | packed f32 (default is the reference) | int8 | 6 of 8 | +0.0541 % | 2.197e-2 | 17.66 | text 3 from 5, text 7 from 122 | [52605312600](https://github.com/astorise/Magnetar/actions/runs/52605312600) |
+
+The Qwen2.5 0.5B `Q8_0` run at 512 tokens (run 52501312286) is not in this table; its figures are in the Measurements section of `qualify-reduced-precision-across-models/design.md`. The run of Gemma 4 E2B `q4_0` with the dequantized reference (run 52581322294) failed at load and has no row.
+
+**Cases not run**
+
+- Gemma 4 E2B `q4_0` against its dequantized weights: they do not fit the card, so the default's tokens against them were never compared.
+- Gemma 4 E2B `q4_0` at any context other than 2048 (larger contexts were not tried).
+- Mistral 7B `Q4_K_M` at any context other than 512, and against its dequantized weights, which do not fit the card.
+- Other architectures and sizes.
+
 ### Downstream quality (A08)
 
 `tools/inference-qualification::quality` holds a lower-precision or alternative path to the baseline path of the same checkpoint. Both run each text greedily for 128 tokens, an end token included, then forced through the 128 tokens that follow it.
@@ -69,10 +97,11 @@ Run 51680853135, green, one RTX 3060, Magnetar at commit `a98bba8e`, whose `repo
 - **Packed with `f32` activations passes A3's rule for a default** on the three checkpoints: the same tokens on every text, for 3.8 to 6.4 times fewer bytes and 1.6 to 2.5 times the decode speed of the dequantized weights.
 - **Int8 activations were the Provider's default at that run and do not pass A3's rule.** They change the tokens of 18 to 28 texts of 48, so by A3 they are an option: their perplexity stays within its 2 %. Run 43030585200 measured them with the switch off by default (`MAGNETAR_CUDA_INT8_ACTIVATIONS=1` turned them on); its archived entry reports that each of three checkpoints (Qwen2.5-0.5B `Q8_0`, Mistral 7B `Q8_0`, Mistral 7B `Q4_K_M`) generated the same 64 token ids as with `f32` activations, and then made int8 the default for the decode-step packed matmuls (design of the archived `execute-direct-quantized-weights`, "Int8 activations with `__dp4a`").
 - **What they buy depends on the format**: against `f32` activations, 4 % less time a token on `Q8_0`, 24 % on `Q4_K_M`, 41 % on `Q5_K_M`. Since Magnetar-provider-CUDA#131, `Q2_K`, `Q3_K`, IQ2, IQ3 and the expert arena still read packed with int8 activations only, while new `f32`-activation Kernels cover `Q4_0`, `Q4Zp`, `IQ4_NL` and `IQ4_XS`. The change of default does not cover the int8-only formats, which are not measured here (task 7.5).
+- **Re-run on the pin that holds Magnetar-provider-CUDA#131**: run 52501312286, green, one RTX 3060, Magnetar at commit `9df27e50`, whose `repositories.lock` pins the CUDA Provider at `cd17c3f1`, 47 commits after #131. Qwen2.5 0.5B `Q8_0`, 8 texts of 512 tokens (`MAGNETAR_KV_QUALITY_CASES=512x8`), 128 greedy tokens each. Packed with `f32` activations: the same tokens on 8 of 8 texts, perplexity 7.59346 against 7.59346 dequantized (-0.0000 %), mean absolute logit error 8.085e-6, 3.38 ms a token against 7.23 ms, 192 ms to the first token against 241 ms. Packed with int8 activations: the same tokens on 4 of 8 texts, perplexity +0.0822 %, mean absolute logit error 0.0498, 3.29 ms a token. That agrees with the table above (48 of 48 and 30 of 48 on the 48 texts); this run did not repeat the Q4_K_M and Q5_K_M checkpoints.
 - **Not covered**: other architectures and lengths. The weights of Mistral 7B do not fit this card dequantized.
 - **Run and CI status.** The packed-weights quality test runs only from `turboquant-kv-gains.yml`, which is `workflow_dispatch` only. `gpu-runner-smoke.yml` runs on `workflow_dispatch` and a daily schedule, not on pull requests, so no GPU check runs on the pull request that changes this evidence.
 
-The default is `f32` activations, with int8 ones on request (task 7.4): J1 in `docs/owner-decisions.md`, confirmed as J2 by the tech lead under the owner's delegation (not ratified by the owner).
+The default is `f32` activations, with int8 ones on request (task 7.4): J1 in `docs/owner-decisions.md`, confirmed as J2 by the tech lead under the owner's delegation, then ratified by the owner on 2026-12-29.
 
 ### Identity, eligibility and recovery
 

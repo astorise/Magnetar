@@ -18,6 +18,7 @@
 //! [`Runtime::swap_kernel_pin`].
 
 mod campaign_result;
+mod documents;
 mod promotion;
 mod release;
 mod trial;
@@ -28,6 +29,10 @@ pub(crate) use trial::TrialPinError;
 
 pub use campaign_result::{
     KERNEL_CAMPAIGN_RESULT_SCHEMA, KernelCampaignRefusal, KernelCampaignResult,
+};
+pub use documents::{
+    KERNEL_QUALIFICATION_EVIDENCE_SCHEMA, KernelDocumentError, kernel_signature_document,
+    parse_kernel_signature, parse_qualification_evidence, qualification_evidence_document,
 };
 pub use promotion::{
     KernelPromotionError, KernelPromotionHold, KernelPromotionReport, KernelPromotionResume,
@@ -104,9 +109,10 @@ pub struct KernelDeliveryRequest<'a> {
     pub descriptor: &'a SourceBundleDescriptor,
     pub limits: SourceReadLimits,
     pub trust: &'a KernelTrustStore,
-    /// The publisher's signature over the manifest digest.
+    /// The publisher's signature over the manifest digest
+    /// ([`parse_kernel_signature`]).
     pub signature: Option<&'a SignatureRecord>,
-    /// Evidence a test bench produced.
+    /// Evidence a test bench produced ([`parse_qualification_evidence`]).
     pub evidence: &'a [KernelQualificationEvidence],
     pub operator: OperatorId,
     pub provider: ProviderBinding,

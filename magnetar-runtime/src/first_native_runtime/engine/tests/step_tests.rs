@@ -542,6 +542,127 @@ fn replayed_steps_select_on_the_provider(
     executor
 }
 
+/// `keep-sampling-on-device` read-back evidence on the engine path: every
+/// step that reaches the logits decision either settles on the Provider or
+/// reads its logits row back, counted where it happens -- the prefill and
+/// the per-node and capture steps read their row back without asking, the
+/// replayed steps ask and settle.
+#[test]
+fn device_selection_stats_count_settled_steps_and_full_row_readbacks() {
+    let decode_steps = 6;
+    let fixture = e2e_fixture().expect("fixture builds");
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor.select_greedy.store(true, Ordering::SeqCst);
+    let provider = Arc::new(ReplayingProvider {
+        inner: ReferenceCpuProvider::new(),
+        executor: executor.clone(),
+    });
+    let mut runtime =
+        build_runtime_with_model_execution_engine_and_provider(&fixture, provider).unwrap();
+    let (instance, _memory) = load_fixture_instance(&fixture, &mut runtime).unwrap();
+    let tokenized = tokenize_prompt_input(
+        &fixture.tokenizer,
+        TokenizationRequest::new(PromptInput::TokenIds(vec![1, 2])),
+        None,
+    )
+    .unwrap();
+    let request = prepare_generation(
+        &runtime,
+        build_generation_request(
+            GenerationRequestId::new("device-selection-stats").unwrap(),
+            None,
+            GenerationModelReference::ModelInstance(instance.clone()),
+            generation_tokenizer_reference(&fixture),
+            tokenized,
+            decode_steps + 1,
+            GenerationParameters::greedy(),
+            StopConditions::default(),
+            StreamingMode::Disabled,
+        ),
+    )
+    .unwrap();
+    let engine = new_kv_lifecycle_engine(&fixture);
+    engine.step_replay.set_enabled(true);
+    let mut plans = first_native_plans_for_prompt(
+        &runtime,
+        &fixture,
+        &instance,
+        request.input_token_ids.len() as u64,
+    )
+    .unwrap();
+    // The prefill runs without a selection plan: it reads its row back.
+    let prefill = engine
+        .execute_generation_step(&mut runtime, &request, &[], Some(&mut plans.prefill))
+        .unwrap();
+    let vocab = prefill.logits.len();
+    engine
+        .commit_generation_step(&mut runtime, &request, &[], 1, &prefill)
+        .unwrap();
+    let mut generated = vec![1];
+    let mut settled_steps = 0;
+    for index in 1..=decode_steps {
+        let sampling = crate::generation::sampling_request_for(
+            &request,
+            &generated,
+            Vec::new(),
+            SamplingPolicy::default(),
+            None,
+        )
+        .unwrap();
+        let step = engine
+            .execute_generation_step_selecting(
+                &mut runtime,
+                &request,
+                &generated,
+                Some(&mut plans.decode),
+                &sampling,
+            )
+            .unwrap();
+        if step.device_selection.is_some() {
+            settled_steps += 1;
+            assert!(step.logits.is_empty(), "step {index}");
+        } else {
+            assert_eq!(step.logits.len(), vocab, "step {index}");
+        }
+        let token = (index % 3 + 1) as TokenId;
+        engine
+            .commit_generation_step(&mut runtime, &request, &generated, token, &step)
+            .unwrap();
+        generated.push(token);
+    }
+    let stats = engine.step_replay.device_selection_stats();
+    // The prefill and every decode step reached the logits decision.
+    assert_eq!(stats.decode_steps, 1 + decode_steps as u64);
+    // Only the replayed steps asked the Provider, and each settled its
+    // greedy column; the per-node and capture steps never asked.
+    assert_eq!(settled_steps, decode_steps - 2);
+    assert_eq!(stats.selection_attempts, settled_steps as u64);
+    assert_eq!(stats.settled_greedy_columns, settled_steps as u64);
+    assert_eq!(stats.settled_candidate_selections, 0);
+    // Every other step read its whole row back, one row of `vocab` values.
+    assert_eq!(
+        stats.full_row_readbacks,
+        stats.decode_steps - settled_steps as u64
+    );
+    assert_eq!(
+        stats.logit_values_read,
+        stats.full_row_readbacks * vocab as u64
+    );
+    // The invariant the real-checkpoint qualification asserts.
+    assert_eq!(
+        stats.full_row_readbacks
+            + stats.settled_greedy_columns
+            + stats.settled_candidate_selections,
+        stats.decode_steps
+    );
+    // The counters reset for the next measurement.
+    engine.step_replay.reset_device_selection_stats();
+    assert_eq!(
+        engine.step_replay.device_selection_stats(),
+        crate::sampling::DeviceSelectionStats::default()
+    );
+}
+
 #[test]
 fn replayed_decode_steps_match_per_node_steps_bit_for_bit() {
     let (per_node, executor, _) = run_replaying_decode(false, true, 6, |_, _| {});
