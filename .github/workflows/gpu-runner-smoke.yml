@@ -90,20 +90,22 @@ jobs:
           verify tokenizer.json "$TOKENIZER_JSON_SHA256"
           verify tokenizer_config.json "$TOKENIZER_CONFIG_JSON_SHA256"
           echo "MAGNETAR_QWEN_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
-      - name: Clone and build both servers
+      - name: Clone and build the three servers
         # The first waits when the card is full: Magnetar 606c93d0, CUDA
         # Provider 7b4a706. The second also decodes several sessions in one
-        # pass: Magnetar f6e89dcc, CUDA Provider 863cbda.
+        # pass: Magnetar f6e89dcc, CUDA Provider 863cbda. The third captures
+        # and replays that pass.
         env:
           WAITS: 55049176fdb57bd33fec5a36f5cad22a53785334
           SHARES: b31f7b1c9b5b48edb8403f685a7ba75c4a86cd44
+          REPLAYS: 6aa2d3342fe852fb561fa6d7d62802642f194be6
         run: |
           set -eux
           rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/servers"
           mkdir "$RUNNER_TEMP/servers"
           git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          for which in WAITS SHARES; do
+          for which in WAITS SHARES REPLAYS; do
             git checkout -q "${!which}"
             git log -1 --format=%H
             CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
@@ -129,10 +131,14 @@ jobs:
         if: always()
         timeout-minutes: 15
         run: python3 -I tools/measure_full_card.py "$RUNNER_TEMP/servers/WAITS" "$RUNNER_TEMP/server-models" cuda
-      - name: Long answers at once, one after the other and in one pass
+      - name: Long answers at once, one after the other and in one replayed pass
         if: always()
         timeout-minutes: 15
-        run: python3 -I tools/measure_shared_pass.py "$RUNNER_TEMP/servers/WAITS" "$RUNNER_TEMP/servers/SHARES" "$RUNNER_TEMP/server-models" cuda 3 300
+        run: python3 -I tools/measure_shared_pass.py "$RUNNER_TEMP/servers/WAITS" "$RUNNER_TEMP/servers/REPLAYS" "$RUNNER_TEMP/server-models" cuda 3 300
+      - name: Long answers at once, in one pass run per node and in one replayed
+        if: always()
+        timeout-minutes: 15
+        run: python3 -I tools/measure_shared_pass.py "$RUNNER_TEMP/servers/SHARES" "$RUNNER_TEMP/servers/REPLAYS" "$RUNNER_TEMP/server-models" cuda 3 300
       - name: Remove what this job put in the runner's volume
         if: always()
         run: rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/magnetar" "$RUNNER_TEMP/servers" "$RUNNER_TEMP/server-models"
