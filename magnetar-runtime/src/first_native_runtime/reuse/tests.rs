@@ -1160,6 +1160,49 @@ fn speculation_accepts_correct_drafts_and_rejects_wrong_ones() {
     assert_eq!(stats.accepted_tokens, 0, "{stats:?}");
 }
 
+/// Without speculation, the Device may select the tokens. With it, the host
+/// selects them from the rows of each pass. They are the same tokens.
+#[test]
+fn speculation_gives_the_tokens_that_the_device_selects() {
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor.select_greedy.store(true, Ordering::Relaxed);
+    let mut model = loaded_model_on(
+        production_shaped_canonical_fixture(),
+        Arc::new(ReplayingProvider {
+            inner: ReferenceCpuProvider::new(),
+            executor: executor.clone(),
+        }),
+    );
+    let tokens = prompt_tokens(&mut model, "abababab");
+    // The Device selects from the steps it replays: the prompt's and the decode
+    // step are recorded first.
+    for _ in 0..2 {
+        baseline(&mut model, &tokens, SAMPLED_TOKENS);
+    }
+    let drawn = GenerationParameters {
+        top_p: Some(0.9),
+        ..sampled(SEEDS[0])
+    };
+    let penalized = GenerationParameters {
+        repetition_penalty: Some(1.3),
+        ..GenerationParameters::greedy()
+    };
+    let (columns, candidates) = (&executor.greedy_selections, &executor.candidate_selections);
+    let mut counts = DraftCounts::default();
+    for (label, parameters, selections) in [
+        ("greedy", GenerationParameters::greedy(), columns),
+        ("drawn", drawn, candidates),
+        ("penalized", penalized, candidates),
+    ] {
+        let before = selections.load(Ordering::Relaxed);
+        generate_with(&mut model, &tokens, parameters.clone(), SAMPLED_TOKENS);
+        let on_the_device = selections.load(Ordering::Relaxed) - before;
+        assert_eq!(on_the_device, SAMPLED_TOKENS as u64, "{label}");
+        assert_speculation_matches_the_loop(&mut model, &tokens, &parameters, &mut counts, label);
+    }
+    assert!(counts.accepted > 0 && counts.rejected > 0);
+}
+
 /// A step that has no draft to check is an ordinary decode step: on a Provider
 /// that captures its steps, one runs per node, one is captured and the others
 /// are replayed, with verification passes in between. Here the first step
