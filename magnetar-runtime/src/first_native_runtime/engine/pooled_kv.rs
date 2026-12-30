@@ -50,15 +50,16 @@ impl E2eRuntimeModelExecutionEngine {
         }
     }
 
-    /// Releases the store sets the pool keeps for later requests, and what the
-    /// passes that shared them leave. Says whether there was anything.
+    /// Releases the store sets the pool keeps for later requests, and the
+    /// recorded passes of several sessions, which any later one makes again.
+    /// Says whether there was anything.
     pub(in crate::first_native_runtime) fn release_free_kv_sets(
         &self,
         runtime: &mut Runtime,
     ) -> bool {
         let freed = self.kv_pool.drain_free();
         self.release_pooled_kv_sets(runtime, &freed);
-        // Only a store set outlives the requests of its groups.
+        self.step_replay.release_passes_of_several_sessions();
         let provider = (self.kv_pool.provider())
             .and_then(|binding| resolve_kernel_execution_provider(runtime, &binding).ok());
         let left = provider.is_some_and(|it| self.release_ended_shared_passes(runtime, &it));

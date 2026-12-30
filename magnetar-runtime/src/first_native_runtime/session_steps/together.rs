@@ -36,13 +36,14 @@ impl FirstNativeStepSession {
     /// Whether one pass may run the next step of both sessions: they await a
     /// decode, under the same pinned Kernels and the same adapters.
     pub(super) fn decodes_beside(&self, other: &Self) -> bool {
-        fn adapters(session: &FirstNativeStepSession) -> Option<&AdapterSetId> {
-            AdapterSetId::effective(session.request.parameters.adapter_set.as_ref())
-        }
         self.phase == FirstNativeStepPhase::Committed
             && other.phase == FirstNativeStepPhase::Committed
             && self.plans.decode.pin_set.id() == other.plans.decode.pin_set.id()
-            && adapters(self) == adapters(other)
+            && self.adapters() == other.adapters()
+    }
+
+    pub(super) fn adapters(&self) -> Option<&AdapterSetId> {
+        AdapterSetId::effective(self.request.parameters.adapter_set.as_ref())
     }
 }
 
@@ -126,8 +127,10 @@ impl ProductionLoadedModel {
         mut pass: Vec<PassRow<'_>>,
     ) -> Result<(), NotShared> {
         let mut part_started = std::time::Instant::now();
-        // A group replays its last pass in whatever order it comes.
-        pass.sort_by_cached_key(|row| self.store_holder(row.session));
+        // A recording serves stores no larger than its own, row by row: the
+        // largest first lets it serve the most groups, in whatever order they
+        // come.
+        pass.sort_by_cached_key(|row| self.store_order(row.session));
         let (mut sessions, selecting): (Vec<_>, Vec<_>) = (pass.into_iter())
             .map(|row| (row.session, row.selecting))
             .unzip();
@@ -195,7 +198,6 @@ impl ProductionLoadedModel {
         let graphs = self.shared_graph(sessions[0].committed_rows(), rows as u64)?;
         part("graph", &mut part_started);
         let resident_bindings = self.row_stores(&graphs.graph, &states)?;
-        require_ready_first_native_instance(&self.runtime, &self.instance)?;
 
         part("stores", &mut part_started);
         // A row without its token would be padded with another session's, so
@@ -238,13 +240,8 @@ impl ProductionLoadedModel {
         let key = SharedPassKey {
             graph: graphs.memo.fingerprint(&graphs.graph).clone(),
             pin_set: sessions[0].plans.decode.pin_set.id(),
-            rows: sessions
-                .iter()
-                .map(|session| {
-                    let ahead = session.committed_rows().wrapping_sub(first_rows);
-                    (self.store_holder(session), ahead)
-                })
-                .collect(),
+            adapters: sessions[0].adapters().cloned(),
+            session: None,
         };
         part("key", &mut part_started);
         let mut events = Vec::new();
@@ -334,6 +331,23 @@ impl ProductionLoadedModel {
             }) => StoreHolder::Set(set),
             _ => StoreHolder::Request(key),
         }
+    }
+
+    /// Orders sessions by their stores, the largest first.
+    pub(super) fn store_order(
+        &self,
+        session: &FirstNativeStepSession,
+    ) -> (std::cmp::Reverse<u64>, StoreHolder) {
+        let engine = &self.execution_engine;
+        let key = E2eRuntimeModelExecutionEngine::kv_state_key(&session.request);
+        let pooled = engine.kv_pool.current(&key).map(|stores| stores.capacity);
+        let capacity = pooled.or_else(|| {
+            let states = engine.kv_states.lock().ok()?;
+            committed_store_capacity(&self.runtime, states.get(&key)?).ok()
+        });
+        // A session without stores is the pass's to refuse.
+        let capacity = std::cmp::Reverse(capacity.unwrap_or_default());
+        (capacity, self.store_holder(session))
     }
 
     /// The store each input of `graph` names: row `i`'s are those of

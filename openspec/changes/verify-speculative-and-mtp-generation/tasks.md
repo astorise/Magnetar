@@ -16,9 +16,10 @@
 ## 3. Draft model (stage 2)
 
 - [ ] 3.1 Implement the draft-model source: a second trust-verified Model Instance with tokenizer identity checked, its KV advanced or trimmed to the accepted prefix.
-- [x] 3.2 Implement stochastic acceptance (rejection sampling) once on-device sampling provides per-row distributions; until then stochastic requests stay target-only.
+- [ ] 3.2 Implement stochastic acceptance (rejection sampling) once on-device sampling provides per-row distributions; until then stochastic requests stay target-only.
 - [ ] 3.3 Tests: tokenizer mismatch rejected; greedy identity; a statistical test of the output distribution under stochastic sampling.
 - [ ] 3.4 Campaign: Qwen2.5-0.5B drafting for a Qwen2.5 7B target (or the nearest available pair), including memory and the draft's own cost.
+- [x] 3.5 Let requests that sample speculate with drafts that do not depend on their random stream: select each verified row with the request's own selector, in order, and stop at the first token that differs from its draft. Tests: the tokens of the request without speculation, under the same seed, with selection on the host and on the Device.
 
 ## 4. MTP heads (stage 3)
 
@@ -41,7 +42,7 @@ Ticked: 2.4 and 2.5. This replaces what the sections below say of them.
 - What ran on the GPU: Runtime `fad81d58` and CUDA Provider `00ecfada`, which holds [astorise/Magnetar-provider-CUDA#157](https://github.com/astorise/Magnetar-provider-CUDA/pull/157). The CUDA Provider pinned here does not replay these passes yet, and runs them per node. The commits since `fad81d58` add tests, stop the captures of a Provider that never replays, and bring in `main`.
 - Time of one pass between two ordinary steps on the GPU, in ms: 9.8 for 1 draft, 10.2 for 2, 12.4 for 4 and 13.0 for 7, where a step takes 4.35. On the CPU, in decode steps, per node then replayed: 1.6 then 1.3 for 1 draft, 1.9 then 1.6 for 4, 2.4 then 2.1 for 7.
 - The steps without drafts read their logits back to the host, where the generation loop selects on the Device. That cost 20 % on the story of the guide on the GPU ([run 52785400283](https://github.com/astorise/Magnetar/actions/runs/52785400283)). They now select as the loop does.
-- The CPU figures of the guide were measured with the CPU Provider of [astorise/Magnetar-provider-CPU#66](https://github.com/astorise/Magnetar-provider-CPU/pull/66).
+- The CPU figures of the guide are those of [run 52845855782](https://github.com/astorise/Magnetar/actions/runs/52845855782), with the CPU Provider pinned here.
 
 Not ticked, with reasons:
 - 2.3: a Model Instance has no default.
@@ -52,24 +53,39 @@ Not ticked, with reasons:
 
 No task is ticked. The n-gram source drafts only when the last 3 tokens occurred earlier (`MIN_NGRAM_MATCH`). It drafted after a single repeated token, and most of those drafts were wrong.
 
-- Chosen offline over 30 recorded answers of `Qwen2.5-0.5B-Instruct` (10 prompts, greedy and two seeds, up to 400 tokens), with the measured cost of a verification pass on the CPU (1.52 decode steps plus 0.2 per draft). With up to 4 drafts, the mean speed goes from 1.05 to 1.11 times that of the request without speculation, the slowest answer from 0.90 to 0.96, and the answers that lose more than 3 % from 9 to 2.
-- Measured on the three requests of [`docs/speculative-generation.md`](../../../docs/speculative-generation.md), 5 repeats: code 57.6 tokens per second against 31.5 without speculation, JSON 35.1 against 32.9, prose 27.7 against 27.5. The table of the guide now holds these figures. The JSON request no longer gives up after 8 passes: 43 of its 95 drafts are right, where 3 of 13 were. The 180 runs with speculation each gave the tokens of the run without it.
-- What still costs is the pass itself, which runs node by node (2.4). With recorded passes, the same simulation gives a mean of 1.23.
+- Chosen offline: `tools/draft_rule_replay.py` replays recorded answers under several rules. `answers-that-chose-the-draft-rule.jsonl` holds the 30 answers it was chosen on (`Qwen2.5-0.5B-Instruct`, 10 prompts, greedy and two seeds, up to 400 tokens), and `answers-that-check-the-draft-rule.jsonl` 30 answers to 10 other prompts, recorded after the choice. The tool finds the guessed and right counts that the Runtime reports.
 
-## Implementation status (sampled requests, task 3.2, 2026-12-30)
+  Speed relative to the same answer without guesses, up to 4 guesses, for three costs of a pass, in decode steps:
 
-Ticked: 3.2. Requests that sample now speculate, by rejection sampling, with every draft source of the repository: the n-gram source and the draft-model source both give drafts that do not depend on the request's random stream. The task expected to wait for distributions computed on the Device. They are not needed (design, decision 1): the rows of a pass are on the host, where the request's own selector reads them.
+  | A pass costs | Guess after | Mean | Slowest answer | Answers slower by more than 3 % |
+  |---|---|---|---|---|
+  | 1.13 + 0.21 per guess | 1 to 3 tokens | 1.10 / 1.14 | 0.94 / 0.97 | 5 / 1 |
+  | 1.13 + 0.21 per guess | 3 tokens | 1.18 / 1.20 | 0.98 / 0.98 | 0 / 0 |
+  | 1.52 + 0.2 per guess | 1 to 3 tokens | 1.05 / 1.06 | 0.90 / 0.91 | 9 / 9 |
+  | 1.52 + 0.2 per guess | 3 tokens | 1.11 / 1.13 | 0.96 / 0.96 | 2 / 3 |
+  | 2.5 + 0.2 per guess | 1 to 3 tokens | 0.94 / 0.93 | 0.79 / 0.78 | 25 / 25 |
+  | 2.5 + 0.2 per guess | 3 tokens | 0.96 / 0.98 | 0.77 / 0.84 | 20 / 22 |
 
-- Tokens are those of the request without speculation, under the same seed: `reuse/tests.rs`, with n-gram drafts and with drafts of which every third is wrong, over temperature, `top_k`, `top_p`, penalties, token lists, processors, a planned sampling, a reused prefix and an end of sequence inside a pass. They run on the Reference CPU with the real Qwen Component.
-- A step without a draft is the request's ordinary decode step. It ran node by node through the verification pass, which cost 10 to 35 % on text that repeats nothing. `a_step_without_drafts_is_a_recorded_decode_step` checks that it is captured once and then replayed between verification passes, with stores from the pool and with stores of its own.
-- Measured on `Qwen2.5-0.5B-Instruct` with the optimized CPU Provider, before the section above: 1.7 times as many tokens per second when rewriting code (70.0 against 41.1), nothing gained on prose (38.8 against 38.7) or JSON (30.1 against 34.3). The 180 runs with speculation each gave the tokens of the run without it.
+  In each cell, the 30 answers that chose the rule, then the 30 that check it. The first cost fits the run below, the second an earlier run on another machine, and the third stands for a Device where a pass is dear. Three tokens have the better mean and fewer slow answers at each cost, on both sets. When a pass costs 2.5 steps, no rule gains.
+- Measured on the three requests of [`docs/speculative-generation.md`](../../../docs/speculative-generation.md) ([run 52841951763](https://github.com/astorise/Magnetar/actions/runs/52841951763), up to 4 drafts, greedy): code 66.8 tokens per second against 31.7 without speculation, JSON 36.0 against 31.7, a story 31.9 against 32.1. The table of the guide now holds these figures. The same run timed the change before this one, on another machine of the same kind: there the JSON lost 3 %, with 3 right drafts of 13, and gave up after 8 passes. It now has 43 right of 95. The 90 runs with speculation (3 requests, greedy and one seed, 2, 4 and 7 drafts, 5 repeats) each gave the tokens of the run without it.
+- The tests of a whole request forced a source that drafts after one token. `the_default_source_gives_the_loops_tokens` uses the default one, with right and wrong drafts.
+- What still costs is the pass itself, which runs node by node (2.4).
+
+## Implementation status (sampled requests, task 3.5, 2026-12-30)
+
+Ticked: 3.5, added for what was built. Requests that sample now speculate with every draft source of the repository: the n-gram source and the draft-model source both give drafts that do not depend on the request's random stream. The rows of a pass are on the host, where the request's own selector reads them (design, decision 1).
+
+- Tokens are those of the request without speculation, under the same seed: `reuse/tests.rs`, with n-gram drafts and with drafts of which every third is wrong, over temperature, `top_k`, `top_p`, penalties, token lists, processors, a planned sampling, a reused prefix and an end of sequence inside a pass. They run on the Reference CPU with the real Qwen Component, where the host selects every token.
+- A request without speculation may have its tokens selected on the Device (`StepSelector::for_device`), and one that speculates never does. `speculation_gives_the_tokens_that_the_device_selects` compares the two on a test Device that selects every token of the first: greedy, `top_p` and a repetition penalty. No Device of a real Provider has been compared yet.
+- A step without a draft is the request's ordinary decode step. It ran node by node through the verification pass, which is slower. `a_step_without_drafts_is_a_recorded_decode_step` checks that it is captured once and then replayed between verification passes, with stores from the pool and with stores of its own.
+- Measured on `Qwen2.5-0.5B-Instruct` with the optimized CPU Provider ([run 52841951763](https://github.com/astorise/Magnetar/actions/runs/52841951763)): before the section above, 1.8 times as many tokens per second when rewriting code, and 2 to 5 % fewer on prose and JSON. The current table is in [`docs/speculative-generation.md`](../../../docs/speculative-generation.md), and the test that makes it is `real_checkpoint_speculation` of `integration-tests/production-loading`. Its 90 runs with speculation (3 requests, greedy and one seed, 2, 4 and 7 drafts, 5 repeats) each gave the tokens of the run without it.
 
 Not ticked, with reasons:
+- 3.2: it asks for rejection sampling against a distribution per row. `accept_stochastic` does that for a draft model that samples its own drafts, but no request calls it, and no Device gives those distributions.
 - 2.4: verification passes are still not captured. The fallback is for good: on the JSON request it came after 8 passes, before the answer started to repeat its own structure (no longer the case since the section above).
 - 2.6 and 3.4: no figure on a GPU.
 - 3.3: no request uses a draft model, so its real-checkpoint identity is not tested. The distribution of the output has no statistical test on a model; equality of tokens under the same seed is what is tested.
 - 5.2: the guide is written, for one CPU. The gains of the campaign on the RTX 3060 are missing.
-- `accept_stochastic`, for a draft model that samples its own drafts, has no caller.
 
 ## Implementation status (executable extend-graph runtime slice, 2026-12-24)
 

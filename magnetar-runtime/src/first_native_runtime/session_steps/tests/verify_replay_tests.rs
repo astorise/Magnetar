@@ -153,6 +153,22 @@ fn the_passes_of_a_session_replay_whatever_they_accept() {
     assert_eq!(verified.recordings(), 1);
 }
 
+/// A model that is no longer there refuses a pass, recorded or not, and the
+/// session goes on once it is back.
+#[test]
+fn a_replayed_pass_needs_a_ready_model() {
+    let mut verified = Verified::of(MAX_NEW);
+    let ran = [0, 0].map(|accepted| verified.verify(2, accepted));
+    assert_eq!(ran, [PerNode, Captured]);
+    let gone = ModelInstanceId::new("gone").expect("an identifier");
+    let instance = std::mem::replace(&mut verified.model.instance, gone);
+    let (ran, refused) = verified.ran(|it| it.model.step_verify(&mut it.session, &[1, 2]));
+    assert_eq!(ran, PerNode, "nothing ran");
+    assert!(refused.is_err());
+    verified.model.instance = instance;
+    assert_eq!(verified.verify(2, 1), Replayed);
+}
+
 /// Ordinary steps between the passes keep their own recording.
 #[test]
 fn passes_and_ordinary_steps_each_replay_their_own_recording() {

@@ -4,6 +4,10 @@
 
 use std::collections::BTreeMap;
 
+mod replay;
+
+pub use replay::{CapturedRowStores, RowReplay};
+
 use crate::{
     operator::{
         ATTENTION_BY_ROW_LEADING_INPUTS, ATTENTION_BY_ROW_MAX_ROWS, OperatorAttributeValue,

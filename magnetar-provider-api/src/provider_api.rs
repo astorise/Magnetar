@@ -926,6 +926,40 @@ pub trait ProviderExecutionApi: Send + Sync {
         )))
     }
 
+    /// Whether [`Self::replay_step_on`] is implemented. A Provider that says
+    /// so replays every step it captured through it.
+    fn replays_on_other_stores(&self) -> bool {
+        false
+    }
+
+    /// Replays a captured pass over several sessions for other sessions, or
+    /// for the same ones further on (`replay-passes-over-any-stores`): writes
+    /// each host input into the resource it was captured with, then repeats
+    /// the captured work with every attribute as captured.
+    ///
+    /// Each pair of `stores` is a KV store that the captured
+    /// `attention-by-row` invocations read and wrote, and the one this replay
+    /// reads and writes in its place. A captured store that no pair replaces is
+    /// used itself; one that a pair replaces need not exist any more. The rows
+    /// are at the positions that `inputs` gives them, before or after the
+    /// captured ones.
+    ///
+    /// Fails with [`StepReplayError::Invalidated`], running nothing, as
+    /// [`Self::replay_step`] does, and when a store does not exist, has
+    /// another width or more rows than the captured one, has no room at its
+    /// row's position, or serves two rows.
+    fn replay_step_on(
+        &self,
+        id: &StepCaptureId,
+        inputs: Vec<(TensorResourceId, crate::tensor::HostTensor)>,
+        stores: &[(TensorResourceId, TensorResourceId)],
+    ) -> Result<(), StepReplayError> {
+        let _ = (id, inputs, stores);
+        Err(StepReplayError::Failed(step_capture_unsupported(
+            ProviderExecutionPhase::Submit,
+        )))
+    }
+
     /// Frees a capture. Unknown ids are ignored.
     fn release_step_capture(&self, id: &StepCaptureId) {
         let _ = id;

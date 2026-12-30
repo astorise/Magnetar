@@ -2,6 +2,7 @@
 //! generation loop's answers.
 
 use super::arrivals_tests::{Served, alone, policy, request};
+use super::together_tests::bits;
 use super::*;
 use crate::serving_loop::QosProfile;
 
@@ -109,6 +110,49 @@ fn a_prompt_longer_than_the_buckets_leaves_nothing_in_the_pool() {
         model.set_prefill_buckets(BUCKETS.to_vec());
         graphs_after_serving(&mut model, &[tokens]);
         assert_eq!(model.kv_pool_bytes() > 0, pooled, "{tokens} tokens");
+    }
+}
+
+/// A graph that takes no logits gather gives the logits of every row, padding
+/// included: a padded prompt is answered from its own last one.
+#[test]
+fn a_padded_prompt_is_answered_from_its_own_last_row() {
+    let mut exact = loaded_model();
+    exact.set_prefill_buckets(Vec::new());
+    let mut model = loaded_model();
+    model.set_prefill_buckets(BUCKETS.to_vec());
+    model.graph_cache.set_served_chunk(8);
+    for length in [4, 8] {
+        let graphs = model.component_prefill_graphs(length).expect("it builds");
+        let every_row = CachedGraphs::new(graphs);
+        assert!(!every_row.logits_row);
+        model.graph_cache.insert(length, Arc::new(every_row));
+    }
+    let logits = |model: &mut ProductionLoadedModel, tokens| {
+        let mut session = model
+            .begin_step_session(prompt(tokens).prompt, 5)
+            .expect("a session");
+        let logits = model.step_prefill(&mut session).expect("prefill");
+        model.close_step_session(&mut session).expect("closed");
+        bits(&logits)
+    };
+    for tokens in [3, 5, 6, 7, 8] {
+        let expected = logits(&mut exact, tokens);
+        assert_eq!(logits(&mut model, tokens), expected, "{tokens} tokens");
+    }
+    assert_eq!(model.graph_cache.prompt_lengths(), [4, 8]);
+}
+
+/// No pass has more rows than the model knows positions, and a model that does
+/// not say how many it knows has the policy's passes.
+#[test]
+fn a_padded_pass_stays_within_the_models_positions() {
+    for (positions, longest) in [(6, 6), (0, 8), (1024, 8)] {
+        let mut model = loaded_model();
+        model.set_prefill_buckets(BUCKETS.to_vec());
+        model.fixture.config.architecture.context_length = positions;
+        let kept = graphs_after_serving(&mut model, &[5]);
+        assert_eq!(kept, [longest], "{positions} positions");
     }
 }
 

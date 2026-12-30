@@ -3,6 +3,7 @@
 
 use super::arrivals_tests::{Served, alone, policy, request, seeded};
 use super::*;
+use crate::output_constraints::OutputConstraint;
 use crate::sampling::DeviceSelectionStats;
 use crate::serving_loop::QosProfile;
 
@@ -49,7 +50,7 @@ fn drawn(prompt: &str, seed: u64) -> ProductionGenerationRequest {
 }
 
 fn columns(model: &ProductionLoadedModel) -> u64 {
-    u64::from(model.fixture.config.architecture.vocabulary_size)
+    model.fixture.config.architecture.vocabulary_size
 }
 
 /// Requests that select under their own rules share their passes, and each gets
@@ -69,6 +70,7 @@ fn a_replayed_pass_selects_each_sessions_token_on_the_device() {
     assert!(stats.settled_greedy_columns >= 8, "{stats:?}");
     assert!(stats.settled_candidate_selections >= 8, "{stats:?}");
     assert_every_row_is_accounted_for(&stats);
+    assert_eq!(executor.replayed_reads.load(Ordering::SeqCst), 0);
     // Prefills, first passes and captures read their rows, and nothing else.
     assert_eq!(
         stats.selection_attempts,
@@ -117,16 +119,27 @@ fn a_row_the_device_does_not_settle_is_selected_from_its_logits() {
 }
 
 /// A session that needs its whole row brings all of them to the host: the
-/// Device is not asked about the others.
+/// Device is not asked about the others, whichever comes first.
 #[test]
 fn a_session_that_needs_its_logits_keeps_the_pass_on_the_host() {
-    let (mut model, executor) = device_selecting(u64::MAX);
-    // A draw over the whole vocabulary: no cut bounds it.
-    let requests = [request("abcdefgh", 12), seeded("hi", 12, 5)];
-    let stats = served_at_once(&mut model, &requests);
-    assert!(executor.state.lock().unwrap().replayed >= 4);
-    assert_eq!(stats.selection_attempts, 0, "{stats:?}");
-    assert_eq!(stats.full_row_readbacks, stats.decode_steps);
+    // A draw over the whole vocabulary, which no cut bounds.
+    let unbounded = seeded("hi", 12, 5);
+    let mut constrained = request("hi", 12);
+    constrained.parameters.output_constraint = Some(OutputConstraint::regex("[a-c]{40}"));
+    for needy in [unbounded, constrained] {
+        for requests in [
+            [request("abcdefgh", 12), needy.clone()],
+            [needy.clone(), request("abcdefgh", 12)],
+        ] {
+            let (mut model, executor) = device_selecting(u64::MAX);
+            let stats = served_at_once(&mut model, &requests);
+            let replayed = executor.state.lock().unwrap().replayed;
+            assert!(replayed >= 4, "{replayed} passes replayed");
+            assert_eq!(executor.replayed_reads.load(Ordering::SeqCst), replayed);
+            assert_eq!(stats.selection_attempts, 0, "{stats:?}");
+            assert_eq!(stats.full_row_readbacks, stats.decode_steps);
+        }
+    }
 }
 
 /// `MAGNETAR_DEVICE_SELECTION=0` holds for shared passes too.

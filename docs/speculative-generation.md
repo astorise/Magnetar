@@ -43,22 +43,27 @@ One limit: this assumes that the Provider computes the same output for a token
 alone and for a token in a pass. When it rounds the two differently, two tokens
 that are almost equally likely can be exchanged.
 
+This was checked on the Reference CPU, with tokens selected by the host and by a
+test Device, and with the requests below on the optimized CPU Provider and on an
+RTX 3060.
+
 ## What it gains
 
-`Qwen2.5-0.5B-Instruct`, answers of 150 tokens, 5 repeats. Tokens per second
-after the first one: median and range. Sampling is at temperature 0.7 and
-`top_p` 0.9.
+`Qwen2.5-0.5B-Instruct` in f32, answers of 150 tokens. Tokens per second after
+the first one: median and range of 5 runs. Sampling is at temperature 0.7,
+`top_p` 0.9 and seed 1.
 
-On the optimized CPU Provider, with four cloud cores:
+On the optimized CPU Provider, on a hosted runner of GitHub with 4 CPUs (Intel
+Xeon 6975P-C):
 
 | Request | Selection | Without | Up to 4 guesses | Up to 7 guesses |
 |---|---|---|---|---|
-| Rewrite a Python class | greedy | 25.5 (25.0–26.2) | 58.4 (55.6–60.0) | 60.9 (57.3–63.3) |
-| | sampled | 24.6 (23.7–25.4) | 54.5 (53.2–56.5) | 57.5 (57.3–59.5) |
-| Turn a list into JSON | greedy | 25.7 (25.1–26.3) | 30.7 (29.7–32.0) | 28.7 (27.7–30.1) |
-| | sampled | 25.7 (25.3–26.0) | 31.5 (31.0–31.9) | 29.6 (28.0–30.1) |
-| Write a story | greedy | 27.4 (27.2–27.8) | 28.4 (26.7–29.2) | 28.4 (26.9–29.9) |
-| | sampled | 26.8 (26.1–28.6) | 27.1 (26.5–27.5) | 26.8 (26.0–28.5) |
+| Rewrite a Python class | greedy | 28.4 (28.0–28.6) | 66.7 (65.5–67.7) | 62.6 (61.5–62.8) |
+| | sampled | 27.9 (27.4–28.4) | 64.9 (63.0–65.9) | 59.7 (59.5–60.3) |
+| Turn a list into JSON | greedy | 28.9 (28.7–29.2) | 35.9 (35.7–36.5) | 33.0 (32.8–33.4) |
+| | sampled | 27.0 (26.6–28.1) | 34.2 (33.5–35.1) | 31.1 (31.0–32.2) |
+| Write a story | greedy | 28.1 (27.7–28.7) | 28.7 (28.2–29.5) | 28.2 (28.2–29.0) |
+| | sampled | 27.1 (27.0–27.7) | 27.7 (27.4–28.0) | 27.4 (27.1–27.7) |
 
 On an RTX 3060:
 
@@ -71,14 +76,23 @@ On an RTX 3060:
 | Write a story | greedy | 235 (232–236) | 234 (223–234) | 231 (223–234) |
 | | sampled | 231 (230–231) | 228 (227–229) | 226 (226–228) |
 
-Every run gave exactly the tokens of the run without speculation.
+Every run gave exactly the tokens of the run without speculation: on each
+machine 90 runs, for the three requests, the two selections, 2, 4 and 7 guesses,
+and 5 runs of each. The requests and the timing are the test
+`real_checkpoint_speculation` of `integration-tests/production-loading`. The
+figures are those of runs
+[52845855782](https://github.com/astorise/Magnetar/actions/runs/52845855782) for
+the CPU and
+[52790829591](https://github.com/astorise/Magnetar/actions/runs/52790829591) for
+the GPU.
 
 - **Text copied from the prompt gains.** With up to 4 guesses, 107 of the 132
   tokens guessed for the class were right.
-- **Text that repeats nothing loses at most 2 %.** The story made between 4 and
+- **Text that repeats nothing loses about 2 % at most.** The story made between 4 and
   23 guesses in 150 tokens. A step without a guess is an ordinary step.
-- **The JSON is in between.** 43 of its 95 guesses were right. That gains 20 % on
-  the CPU, and loses 2 % with greedy selection and 10 % with sampling on the GPU.
+- **The JSON is in between.** 43 of its 95 guesses were right. That gains 24 to
+  27 % on the CPU. On the GPU it loses 2 % with greedy selection and 10 % with
+  sampling.
 - **A pass costs more steps on a GPU.** A pass that checks 4 guesses takes 1.6
   steps on the CPU and 2.9 on the GPU. Its tokens are selected on the host, which
   takes longer when sampling.
@@ -104,7 +118,9 @@ Through a service on an RTX 3060, up to 7 guesses take the rewriting of a Python
 class from 227 to 325 tokens per second, but cost 12 % on a list turned into
 JSON, 8 % on a story and 19 % on four requests at once, because each request
 records its passes again. A client that arrives meanwhile waits 171 ms for its
-first token instead of 33. Ask for guesses where most answers copy their prompt.
+first token instead of 33
+([run 52812370340](https://github.com/astorise/Magnetar/actions/runs/52812370340)).
+Ask for guesses where most answers copy their prompt.
 
 ## What it does not serve
 

@@ -34,28 +34,29 @@
 - `ProductionLoadedModel::sessions_per_decode_pass` says how many sessions one pass serves on a loaded model, or why each decodes alone. A service can report it (5.2).
 - The optimized CPU Provider has both operators in [astorise/Magnetar-provider-CPU#66](https://github.com/astorise/Magnetar-provider-CPU/pull/66). Tasks 3.1 to 3.3 are ticked once it is pinned here. A row of either operator has the bits of its session's own step there, and is tested for it. A whole pass need not: the vector Kernels round a dense product of several rows and one of a single row differently. On a three-layer test model, the logits of a pass and of the lone steps differ by at most 1.6e-5, and the greedy tokens are the same.
 
-Measured through the server, `Qwen2.5-0.5B-Instruct`, four cloud cores, answers of 60 tokens asked at once, median and range of 5 repeats, in pieces of text per second:
+Measured through the server on `Qwen2.5-0.5B-Instruct`, answers asked at once, in pieces of text per second, all sessions together: median and range ([run 52840970415](https://github.com/astorise/Magnetar/actions/runs/52840970415)). One server binary runs as three processes, and `tools/measure_shared_pass.py` of the branch `claude/measure-replays-of-a-pass` asks them in turn. The binary holds this change's code at 288a980e, a switch that chooses the column, and the operators of [astorise/Magnetar-provider-CPU#66](https://github.com/astorise/Magnetar-provider-CPU/pull/66) and [astorise/Magnetar-provider-CUDA#158](https://github.com/astorise/Magnetar-provider-CUDA/pull/158), neither pinned here.
 
-| Answers at once | Each session alone | One replayed pass | Node by node (other runs) | Replayed (same other runs) |
-|---|---|---|---|---|
-| 1 | 30.5 (23.8–37.3) | 34.1 (27.1–40.5) | 25.9 (25.6–37.2) | 27.9 (23.1–39.5) |
-| 2 | 29.4 (26.4–36.0) | 47.2 (42.6–53.1) | 34.3 (32.2–45.6) | 41.4 (37.8–56.5) |
-| 4 | 29.9 (28.9–35.8) | 80.8 (71.2–85.0) | 60.5 (54.4–81.9) | 73.2 (62.8–89.7) |
-| 8 | 27.3 (23.6–32.6) | 105.2 (90.3–119.8) | 88.2 (68.1–102.2) | 96.1 (72.6–122.7) |
+RTX 3060, answers of 300 tokens, 5 repeats:
 
-Every answer has the text the same request gets alone. The machine is noisy: the gain of sharing a pass is far beyond the ranges, that of replaying it is within them, and a lone answer shows no difference. Sharing is therefore to stay on wherever the CPU Provider offers the operators.
+| Answers at once | Each session alone | One pass, node by node | One pass, replayed |
+|---|---|---|---|
+| 1 | 232.5 (231.8–235.6) | 229.7 (228.5–235.7) | 229.8 (228.6–235.7) |
+| 2 | 233.3 (231.8–234.6) | 131.6 (128.8–139.3) | 297.7 (290.7–311.7) |
+| 4 | 233.2 (232.4–234.5) | 230.8 (226.6–231.3) | 458.8 (448.0–468.1) |
+| 8 | 181.7 (180.1–185.6) | 352.1 (243.3–367.6) | 464.3 (315.8–484.3) |
 
-Measured the same way on an RTX 3060, answers of 300 tokens, median and range of 3 repeats ([run 52754373607](https://github.com/astorise/Magnetar/actions/runs/52754373607)), with the CUDA Provider's operators on a branch of its repository:
+i7-7700 limited to 3 CPUs, answers of 60 tokens, 7 repeats:
 
-| Answers at once | Each session alone | One replayed pass | Node by node (other runs) | Replayed (same other runs) |
-|---|---|---|---|---|
-| 1 | 235.1 | 234.8 | 234.8 | 234.4 |
-| 2 | 234.2 (233.1–235.8) | 155.7 (153.8–156.0) | 123.6 (123.3–124.3) | 154.6 (154.5–154.8) |
-| 4 | 233.2 (233.1–233.7) | 268.5 (265.0–269.8) | 217.6 (216.5–221.0) | 267.3 (265.7–269.1) |
-| 8 | 186.4 (181.1–190.9) | 359.8 (267.6–372.8) | 340.4 (256.4–347.2) | 363.8 (254.0–375.2) |
+| Answers at once | Each session alone | One pass, node by node | One pass, replayed |
+|---|---|---|---|
+| 1 | 22.5 (22.4–23.2) | 23.0 (22.7–23.7) | 23.4 (23.0–24.2) |
+| 2 | 22.3 (22.2–22.8) | 34.0 (32.9–34.6) | 41.2 (39.4–41.5) |
+| 4 | 22.3 (22.3–22.6) | 60.9 (59.5–61.6) | 72.6 (71.2–73.5) |
+| 8 | 21.7 (21.1–22.3) | 84.0 (74.5–89.1) | 99.2 (91.7–102.9) |
 
 - Every answer has the text the same request gets alone.
-- Replaying gains 25 % at 2 answers and 23 % at 4. At 8 it is within the ranges.
-- Sharing gains 15 % at 4 answers and 93 % at 8, and loses 34 % at 2. A pass of 2 rows takes 12.8 ms, against 4.3 ms for a lone step.
-- The likely cause is the dense product: from 2 rows on, the CUDA Provider runs a Kernel written for 8 rows, which does the work of 8 rows however few there are. It is a cause read in the code, not yet measured on its own.
-- Decision: the CUDA operators are not offered while a pass of 2 rows is slower than two lone steps. Tasks 4.1 to 4.3 stay open until the product of a few rows is faster and this table is measured again.
+- A lone answer shares nothing, so its three columns measure the same thing.
+- On the GPU the replay is what makes sharing pay: run node by node, a pass of 2 loses 44 % and one of 4 gains nothing. Replayed, they gain 28 % and 97 %. At 8 the ranges of the two kinds of pass overlap.
+- On the CPU, replaying adds 18 to 21 % to a shared pass, beyond the ranges from 2 answers on.
+- An earlier version of the CUDA operators lost 34 % at 2 answers, replayed ([run 52754373607](https://github.com/astorise/Magnetar/actions/runs/52754373607)). [astorise/Magnetar-provider-CUDA#156](https://github.com/astorise/Magnetar-provider-CUDA/pull/156) has since given products of a few rows their own Kernels.
+- Tasks 3.1 to 3.3 and 4.1 to 4.3 stay open until the two Providers are pinned here.

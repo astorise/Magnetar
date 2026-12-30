@@ -6924,6 +6924,8 @@ pub(super) struct ReplayingExecutor {
     /// Refuses to replay a capture once the storage of a resource it read or
     /// wrote was replaced, as the CUDA Provider does.
     pub(super) follow_storage: AtomicBool,
+    /// Replays a capture over the stores it was made with only.
+    pub(super) captured_stores_only: AtomicBool,
     /// Offers no operator that serves a row of each of several sessions, so
     /// that each one decodes in steps of its own.
     pub(super) one_session_a_step: AtomicBool,
@@ -6931,11 +6933,15 @@ pub(super) struct ReplayingExecutor {
     /// cannot reserve the memory a capture needs.
     pub(super) refuse_capture_memory: AtomicBool,
     pub(super) capture_attempts: AtomicU64,
+    /// Refuses every value the host writes.
+    pub(super) refuse_host_values: AtomicBool,
     /// Selects greedy tokens "on the Device" (`select_greedy_column`).
     pub(super) select_greedy: AtomicBool,
     /// Selects over the rows before this one only.
     pub(super) selects_below_row: AtomicU64,
     pub(super) greedy_selections: AtomicU64,
+    /// How many times the host read what the latest replay wrote.
+    pub(super) replayed_reads: AtomicU64,
     /// Selects sampling candidates too (`select_sampling_candidates`).
     pub(super) candidate_selections: AtomicU64,
     /// Zeroes KV stores "on the Device" (`write_zeroed_tensor`).
@@ -6986,6 +6992,18 @@ pub(super) struct ReplayingState {
     pub(super) replaced: BTreeMap<TensorResourceId, u64>,
 }
 
+impl ReplayingState {
+    fn latest_replay_wrote(&self, id: &TensorResourceId) -> bool {
+        (self.replays.last())
+            .and_then(|capture| self.captures.get(capture))
+            .is_some_and(|capture| {
+                (capture.invocations.iter())
+                    .flat_map(|(_, _, invocation)| &invocation.outputs)
+                    .any(|output| output.resource.id == *id)
+            })
+    }
+}
+
 /// How a Kernel of [`ReplayingExecutor`] fails.
 #[derive(Clone, Debug)]
 pub(super) enum KernelFailure {
@@ -7028,12 +7046,15 @@ impl ReplayingExecutor {
             fail_submission_in: AtomicU64::new(0),
             invalidate_next_replay: AtomicBool::new(false),
             follow_storage: AtomicBool::new(false),
+            captured_stores_only: AtomicBool::new(false),
             one_session_a_step: AtomicBool::new(false),
             refuse_capture_memory: AtomicBool::new(false),
             capture_attempts: AtomicU64::new(0),
+            refuse_host_values: AtomicBool::new(false),
             select_greedy: AtomicBool::new(false),
             selects_below_row: AtomicU64::new(u64::MAX),
             greedy_selections: AtomicU64::new(0),
+            replayed_reads: AtomicU64::new(0),
             candidate_selections: AtomicU64::new(0),
             zero_on_provider: AtomicBool::new(false),
             zeroed_tensors: AtomicU64::new(0),
@@ -7060,6 +7081,78 @@ impl ReplayingExecutor {
                 self.inner.write_tensor(id, tensor);
             }
         }
+    }
+
+    /// Repeats a capture's invocations, the advancing attributes offset and
+    /// the captured `stores` replaced.
+    fn replay(
+        &self,
+        id: &StepCaptureId,
+        offset: u64,
+        inputs: Vec<(TensorResourceId, HostTensor)>,
+        stores: &BTreeMap<TensorResourceId, (TensorResourceId, Vec<u64>)>,
+    ) -> Result<(), StepReplayError> {
+        if self.invalidate_next_replay.swap(false, Ordering::SeqCst) {
+            return Err(StepReplayError::Invalidated {
+                reason: "a captured resource changed".into(),
+            });
+        }
+        let capture = self
+            .state
+            .lock()
+            .unwrap()
+            .captures
+            .get(id)
+            .cloned()
+            .ok_or_else(|| StepReplayError::Invalidated {
+                reason: "unknown capture".into(),
+            })?;
+        {
+            let mut state = self.state.lock().unwrap();
+            let replaced = |(id, count): &(&TensorResourceId, &u64)| {
+                !stores.contains_key(*id)
+                    && state.replaced.get(*id).copied().unwrap_or_default() != **count
+            };
+            if self.follow_storage.load(Ordering::Relaxed)
+                && let Some((id, _)) = capture.storage.iter().find(replaced)
+            {
+                return Err(StepReplayError::Invalidated {
+                    reason: format!("'{id}' no longer has its captured storage"),
+                });
+            }
+            state.offsets.push(offset);
+            state.replays.push(id.clone());
+        }
+        for (id, tensor) in inputs {
+            self.inner.write_tensor(id, tensor);
+        }
+        for (advertisement, operator, invocation) in &capture.invocations {
+            let mut invocation = invocation.clone();
+            for input in invocation.inputs.iter_mut() {
+                if let Some((store, held)) = stores.get(&input.resource.id) {
+                    input.resource.id = store.clone();
+                    input.resource.descriptor.shape.dimensions = held.clone();
+                }
+            }
+            for name in &capture.advancing {
+                if let Some(OperatorAttributeValue::Integer(value)) =
+                    invocation.attributes.get_mut(name)
+                {
+                    *value += offset as i64;
+                }
+            }
+            let result = self
+                .inner
+                .execute_invocation(advertisement, operator, &invocation);
+            if result.status != KernelResultStatus::Succeeded {
+                return Err(StepReplayError::Failed(Self::failure(
+                    "a replayed invocation failed",
+                )));
+            }
+            self.skew(advertisement, &invocation);
+        }
+        self.state.lock().unwrap().replayed += 1;
+        Ok(())
     }
 
     /// Notes that `id` has other storage from now on.
@@ -7233,6 +7326,9 @@ impl ProviderExecutionApi for ReplayingExecutor {
         Ok(())
     }
     fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
+        if self.state.lock().unwrap().latest_replay_wrote(id) {
+            self.replayed_reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.read_tensor(id)
     }
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
@@ -7387,6 +7483,10 @@ impl ProviderExecutionApi for ReplayingExecutor {
         class: MemoryAllocationClass,
         owner: MemoryAllocationOwner,
     ) -> Result<(), TensorValueAdmissionError> {
+        if self.refuse_host_values.load(Ordering::SeqCst) {
+            let refused = Self::failure("a test asked to refuse the host's values");
+            return Err(TensorValueAdmissionError::Provider(refused));
+        }
         if matches!(value, TensorValue::Host(_)) {
             self.poison_if_recording();
             self.replace_storage(&resource_id);
@@ -7474,60 +7574,27 @@ impl ProviderExecutionApi for ReplayingExecutor {
         offset: u64,
         inputs: Vec<(TensorResourceId, HostTensor)>,
     ) -> Result<(), StepReplayError> {
-        if self.invalidate_next_replay.swap(false, Ordering::SeqCst) {
-            return Err(StepReplayError::Invalidated {
-                reason: "a captured resource changed".into(),
-            });
+        self.replay(id, offset, inputs, &BTreeMap::new())
+    }
+    fn replays_on_other_stores(&self) -> bool {
+        !self.captured_stores_only.load(Ordering::SeqCst)
+    }
+    fn replay_step_on(
+        &self,
+        id: &StepCaptureId,
+        inputs: Vec<(TensorResourceId, HostTensor)>,
+        stores: &[(TensorResourceId, TensorResourceId)],
+    ) -> Result<(), StepReplayError> {
+        let mut captured = crate::operator_semantics::CapturedRowStores::default();
+        if let Some(capture) = self.state.lock().unwrap().captures.get(id) {
+            let invocations = capture.invocations.iter();
+            invocations.for_each(|(_, _, invocation)| captured.capture(invocation));
         }
-        let capture = self
-            .state
-            .lock()
-            .unwrap()
-            .captures
-            .get(id)
-            .cloned()
-            .ok_or_else(|| StepReplayError::Invalidated {
-                reason: "unknown capture".into(),
-            })?;
-        {
-            let mut state = self.state.lock().unwrap();
-            let replaced = |(id, count): &(&TensorResourceId, &u64)| {
-                state.replaced.get(*id).copied().unwrap_or_default() != **count
-            };
-            if self.follow_storage.load(Ordering::Relaxed)
-                && let Some((id, _)) = capture.storage.iter().find(replaced)
-            {
-                return Err(StepReplayError::Invalidated {
-                    reason: format!("'{id}' no longer has its captured storage"),
-                });
-            }
-            state.offsets.push(offset);
-            state.replays.push(id.clone());
-        }
-        for (id, tensor) in inputs {
-            self.inner.write_tensor(id, tensor);
-        }
-        for (advertisement, operator, invocation) in &capture.invocations {
-            let mut invocation = invocation.clone();
-            for name in &capture.advancing {
-                if let Some(OperatorAttributeValue::Integer(value)) =
-                    invocation.attributes.get_mut(name)
-                {
-                    *value += offset as i64;
-                }
-            }
-            let result = self
-                .inner
-                .execute_invocation(advertisement, operator, &invocation);
-            if result.status != KernelResultStatus::Succeeded {
-                return Err(StepReplayError::Failed(Self::failure(
-                    "a replayed invocation failed",
-                )));
-            }
-            self.skew(advertisement, &invocation);
-        }
-        self.state.lock().unwrap().replayed += 1;
-        Ok(())
+        let held = |id: &TensorResourceId| self.inner.resident_shape(id);
+        let stores = (captured.replay_on(&inputs, stores, held))
+            .map_err(|reason| StepReplayError::Invalidated { reason })?
+            .stores;
+        self.replay(id, 0, inputs, &stores)
     }
     fn release_step_capture(&self, id: &StepCaptureId) {
         self.state.lock().unwrap().captures.remove(id);

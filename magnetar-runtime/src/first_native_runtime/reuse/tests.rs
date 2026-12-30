@@ -1192,6 +1192,90 @@ fn speculation_accepts_correct_drafts_and_rejects_wrong_ones() {
     assert_eq!(stats.accepted_tokens, 0, "{stats:?}");
 }
 
+/// The default source drafts after three repeated tokens. A request that may
+/// only give two tokens soon repeats as many.
+#[test]
+fn the_default_source_gives_the_loops_tokens() {
+    let mut model = loaded_model();
+    let tokens = prompt_tokens(&mut model, "abababab");
+    // Two tokens that the model gives at this temperature.
+    let free = generate_with(&mut model, &tokens, sampled(SEEDS[0]), SAMPLED_TOKENS);
+    let free = free.result.output.generated_token_ids;
+    let other = free.iter().find(|token| **token != free[0]);
+    let allowed = vec![free[0], *other.expect("two tokens")];
+    let (mut drafted, mut accepted) = (0, 0);
+    for seed in SEEDS {
+        let parameters = GenerationParameters {
+            allowed_token_ids: Some(allowed.clone()),
+            ..sampled(seed)
+        };
+        let expected = generate_with(&mut model, &tokens, parameters.clone(), SAMPLED_TOKENS);
+        for k in [1, 4, 7] {
+            let settings = SpeculationSettings {
+                enabled: true,
+                max_draft_tokens: k,
+                ..SpeculationSettings::default()
+            };
+            let parameters = parameters.clone().with_speculation(settings);
+            let run = generate_with(&mut model, &tokens, parameters, SAMPLED_TOKENS);
+            assert_eq!(
+                run.result.output.generated_token_ids, expected.result.output.generated_token_ids,
+                "seed {seed}, k={k}"
+            );
+            let stats = run.result.output.usage.speculation.expect("stats");
+            drafted += stats.drafted_tokens;
+            accepted += stats.accepted_tokens;
+        }
+    }
+    assert!(
+        0 < accepted && accepted < drafted,
+        "{accepted} of {drafted}"
+    );
+}
+
+/// Without speculation, the Device may select the tokens. With it, the host
+/// selects them from the rows of each pass. They are the same tokens.
+#[test]
+fn speculation_gives_the_tokens_that_the_device_selects() {
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor.select_greedy.store(true, Ordering::Relaxed);
+    let mut model = loaded_model_on(
+        production_shaped_canonical_fixture(),
+        Arc::new(ReplayingProvider {
+            inner: ReferenceCpuProvider::new(),
+            executor: executor.clone(),
+        }),
+    );
+    let tokens = prompt_tokens(&mut model, "abababab");
+    // The Device selects from the steps it replays: the prompt's and the decode
+    // step are recorded first.
+    for _ in 0..2 {
+        baseline(&mut model, &tokens, SAMPLED_TOKENS);
+    }
+    let drawn = GenerationParameters {
+        top_p: Some(0.9),
+        ..sampled(SEEDS[0])
+    };
+    let penalized = GenerationParameters {
+        repetition_penalty: Some(1.3),
+        ..GenerationParameters::greedy()
+    };
+    let (columns, candidates) = (&executor.greedy_selections, &executor.candidate_selections);
+    let mut counts = DraftCounts::default();
+    for (label, parameters, selections) in [
+        ("greedy", GenerationParameters::greedy(), columns),
+        ("drawn", drawn, candidates),
+        ("penalized", penalized, candidates),
+    ] {
+        let before = selections.load(Ordering::Relaxed);
+        generate_with(&mut model, &tokens, parameters.clone(), SAMPLED_TOKENS);
+        let on_the_device = selections.load(Ordering::Relaxed) - before;
+        assert_eq!(on_the_device, SAMPLED_TOKENS as u64, "{label}");
+        assert_speculation_matches_the_loop(&mut model, &tokens, &parameters, &mut counts, label);
+    }
+    assert!(counts.accepted > 0 && counts.rejected > 0);
+}
+
 /// A step that has no draft to check is an ordinary decode step: on a Provider
 /// that captures its steps, one runs per node, one is captured and the others
 /// are replayed, with verification passes in between. Here the first step
