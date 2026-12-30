@@ -136,7 +136,8 @@ pub struct SpeculationStats {
 impl SpeculationStats {
     /// Accepted over drafted tokens, or `None` before any draft was proposed.
     pub fn acceptance_rate(&self) -> Option<f64> {
-        (self.drafted_tokens > 0).then(|| self.accepted_tokens as f64 / self.drafted_tokens as f64)
+        (self.drafted_tokens > 0)
+            .then_some(self.accepted_tokens as f64 / self.drafted_tokens as f64)
     }
 }
 
