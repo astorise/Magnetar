@@ -150,7 +150,16 @@ impl ProductionLoadedModel {
                 &self.instance,
                 events,
                 kv_stores,
-            )?;
+            );
+            let captured = match captured {
+                Ok(captured) => captured,
+                Err(error) => {
+                    // The next pass may be long in coming.
+                    replay.forget_shared_pass(key);
+                    self.release_ended_passes()?;
+                    return Err(error);
+                }
+            };
             if let Some((recorded, output)) = captured {
                 trace_step_capture("captured", format!("pass of group {namespace}"));
                 replay.record_shared_pass(key.clone(), recorded);
@@ -191,11 +200,15 @@ impl ProductionLoadedModel {
         // This pass failed, or its capture did, or it may have taken the place
         // of an older one.
         if recording.is_some() || output.is_err() {
-            let executor =
-                resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)?;
-            self.execution_engine
-                .release_ended_shared_passes(&mut self.runtime, &executor);
+            self.release_ended_passes()?;
         }
         output.map(|output| (output, Vec::new()))
+    }
+
+    fn release_ended_passes(&mut self) -> Result<(), InferenceApiError> {
+        let executor = resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)?;
+        self.execution_engine
+            .release_ended_shared_passes(&mut self.runtime, &executor);
+        Ok(())
     }
 }

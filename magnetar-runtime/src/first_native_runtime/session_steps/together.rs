@@ -36,13 +36,14 @@ impl FirstNativeStepSession {
     /// Whether one pass may run the next step of both sessions: they await a
     /// decode, under the same pinned Kernels and the same adapters.
     pub(super) fn decodes_beside(&self, other: &Self) -> bool {
-        fn adapters(session: &FirstNativeStepSession) -> Option<&AdapterSetId> {
-            AdapterSetId::effective(session.request.parameters.adapter_set.as_ref())
-        }
         self.phase == FirstNativeStepPhase::Committed
             && other.phase == FirstNativeStepPhase::Committed
             && self.plans.decode.pin_set.id() == other.plans.decode.pin_set.id()
-            && adapters(self) == adapters(other)
+            && self.adapters() == other.adapters()
+    }
+
+    pub(super) fn adapters(&self) -> Option<&AdapterSetId> {
+        AdapterSetId::effective(self.request.parameters.adapter_set.as_ref())
     }
 }
 
@@ -225,6 +226,7 @@ impl ProductionLoadedModel {
         let key = SharedPassKey {
             graph: graphs.memo.fingerprint(&graphs.graph).clone(),
             pin_set: sessions[0].plans.decode.pin_set.id(),
+            adapters: sessions[0].adapters().cloned(),
             rows: sessions
                 .iter()
                 .map(|session| {
