@@ -1233,7 +1233,7 @@ fn a_step_without_drafts_is_a_recorded_decode_step() {
         // generation loop's does.
         assert_eq!(
             model.device_selection_stats().settled_greedy_columns,
-            replayed as u64
+            replayed
         );
         // The second verification pass is captured too, for itself.
         assert_eq!(
