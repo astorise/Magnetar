@@ -26,6 +26,16 @@ The weights of Mistral 7B `Q4_K_M` do not fit the card dequantized, so the usual
 3. **A task is ticked on a test or a cited run as worded.** A moved task stays unticked until its target change closes it.
 4. **A candidate recovery is an experiment first.** It is built in the Provider repository, under that repository's own change, and enters this change only as a measured row. If it changes a greedy token it is an option, not the default (A3).
 
+## Half-held and packed weights in one model
+
+Chosen and recorded for task 2.1 (2026-12-30).
+
+- **Checkpoint.** A one-layer `qwen2` GGUF that the test writes (`integration-tests/production-loading/src/tests_mixed_weight_storage.rs`), not a public one: no public checkpoint holds a matrix of 65,536 values or more whose values are all exactly F16 (the least a CPU Provider keeps as 2-byte bits) next to a Q8_0 matrix, and a checkpoint cannot be made to. Its width is 32 and its intermediate size 2048, so that three weights have 65,536 values each.
+- **The two weights.** `mlp.gate_proj`, written with values that are all exactly F16 and held in half precision (131,072 bytes); `mlp.down_proj`, written as Q8_0 blocks and held packed (69,632 bytes). `mlp.up_proj` is the control: the same size with one value F16 cannot hold, so it stays `f32` (262,144 bytes). The other nine weights are smaller than the threshold and stay `f32`.
+- **The Provider that executes both** is the optimized CPU Provider (`NativeCpuProvider`) with packed weights accepted and `f32` activations, so that the numbers are those of the weights alone. The Reference CPU Provider is the reference (it holds everything as `f32` and expands the packed weight at load) and, with the same Provider declining packed weights, the case of task 2.3. The packed case is exercised on the optimized CPU Provider, not on the Reference CPU.
+- **What fails and what does not.** The test asserts the form and the bytes held of each weight, the same greedy tokens as the Reference CPU, and logits within 1e-4 of it. Float rounding of the same sums gave 1.6e-6; the gate read as bfloat16 and the down matrix's block scales one F16 step off, simulated on the Reference CPU, gave 2.2e-3 and 3.6e-4. Making the gate hold a value F16 cannot hold, or declining packed weights, each failed the test on the assertion that names it.
+- **Not covered.** The CUDA Provider holds half and packed weights too; its run on the GPU CI is task 2.4. A real checkpoint with both forms is not tested.
+
 ## Measurements
 
 All on the RTX 3060 of the CI runner, `main` at the commit of each run, 8 texts, 128 greedy tokens, dispatched one at a time through `turboquant-kv-gains.yml` (`packed_weights`, and `packed_reference` for the last two). "Same tokens" is the number of texts whose 128 greedy tokens are those of the reference; "default" is the packed path with `f32` activations, "int8" the packed path with int8 activations. Times are per token, in ms. The reference of the first rows is the checkpoint dequantized to `f32`; for Gemma and Mistral 7B it is the default packed path, because their weights do not fit the card dequantized.
