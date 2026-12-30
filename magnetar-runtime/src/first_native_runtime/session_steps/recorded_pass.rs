@@ -69,6 +69,8 @@ impl ProductionLoadedModel {
             position,
             selecting,
         } = pass;
+        // A replay reads nothing that would tell: it is asked at every step.
+        require_ready_first_native_instance(&self.runtime, &self.instance)?;
         let (resident, kv_history, kv_stores) = match stores {
             PassStores::Rows(resident) => (resident, None, None),
             PassStores::Session(history, stores) => (BTreeMap::new(), Some(history), Some(stores)),

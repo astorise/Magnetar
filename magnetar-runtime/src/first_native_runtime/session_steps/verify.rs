@@ -278,9 +278,8 @@ impl ProductionLoadedModel {
         let capacity = committed_store_capacity(&self.runtime, &committed)?;
         let (rows, key) = self.verify_pass_rows(session, start, length, capacity)?;
         let graphs = self.verify_graphs(start, rows)?;
-        // The model cache revalidates this plan's bindings and live guards on
-        // every pass. The absolute position is supplied at execution below,
-        // so equal-length passes share both graph and prepared plan safely.
+        // The absolute position is supplied at execution, so equal-length passes
+        // share their graph and its prepared plan.
         let inputs = vec![(
             TOKENS_INPUT,
             HostTensor::new([rows], pad_prompt_ids(tokens, rows as usize))

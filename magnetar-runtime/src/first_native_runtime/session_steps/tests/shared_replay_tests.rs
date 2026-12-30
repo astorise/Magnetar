@@ -288,6 +288,23 @@ fn the_recordings_of_a_request_with_its_own_stores_end_with_it() {
     assert!(!groups.left());
 }
 
+/// A model that is no longer there refuses the pass, though it is recorded.
+#[test]
+fn a_replayed_pass_needs_a_ready_model() {
+    let mut groups = Groups::of(&PROMPTS);
+    for ran in [PerNode, Captured, Replayed] {
+        assert_eq!(groups.step(&[0, 1, 2]), ran);
+    }
+    let gone = ModelInstanceId::new("gone").expect("an identifier");
+    let instance = std::mem::replace(&mut groups.model.instance, gone);
+    let replayed = groups.executor.state.lock().unwrap().replayed;
+    let refused = (groups.model).step_decode_together(rows(groups.sessions.iter_mut()));
+    assert!(refused.is_err());
+    assert_eq!(groups.executor.state.lock().unwrap().replayed, replayed);
+    groups.model.instance = instance;
+    assert_eq!(groups.step(&[0, 1, 2]), Replayed);
+}
+
 /// A recording made under Kernels that are dropped or revoked is dropped too.
 #[test]
 fn a_pass_under_dropped_pins_is_not_replayed() {

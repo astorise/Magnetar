@@ -185,7 +185,6 @@ impl ProductionLoadedModel {
         }
         let graphs = self.shared_graph(sessions[0].committed_rows(), rows as u64)?;
         let resident_bindings = self.row_stores(&graphs.graph, &states)?;
-        require_ready_first_native_instance(&self.runtime, &self.instance)?;
 
         // A row without its token would be padded with another session's, so
         // a session of the pass without one refuses the pass.
