@@ -336,11 +336,12 @@ impl<'a> StepServingExecutor<'a> {
                     return Some(self.prefill_refused(id, error));
                 }
             }
-            // The loop checks its budget before its first step.
-            if self.budget_expired(id) {
-                self.end(id, Ok(FinishReason::Cancelled));
-                return Some(StepOutcome::Cancel(CancelReason::DeadlineExpired));
-            }
+        }
+        // The loop checks its budget before its first step. Here the chunks of
+        // a prompt wait for other sessions, so each one checks it.
+        if self.active.contains_key(&id) && self.budget_expired(id) {
+            self.end(id, Ok(FinishReason::Cancelled));
+            return Some(StepOutcome::Cancel(CancelReason::DeadlineExpired));
         }
         let Some(session) = self.active.get_mut(&id) else {
             return Some(StepOutcome::Failed(format!("session {id} has no prompt")));

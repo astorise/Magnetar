@@ -102,7 +102,7 @@ The serving path took a batch known in advance and returned once all of it was d
 - A prompt of one chunk runs whole, through the loop's own prefill: a chunk would pad it to the chunk's length. A longer one runs in chunks only where `ProductionLoadedModel::splits_prompts` allows it. Recurrent state and copied history would take in the padding of the last chunk, so those models run each prompt in one step, and the policy's `max_step_tokens` has to hold it. A span needed the history-prefill contract, which only the Reference CPU is given, although it never used it: it now needs what the generation loop's own chunks need, a history kept in place and no tensor parallelism, so the optimized CPU Provider splits prompts too. Prefix reuse keeps its condition.
 - A session whose prefill is refused for lack of memory beside others goes back to waiting, with nothing of it kept, until one of them ends (`StepOutcome::Defer`). It keeps its place: a session that came later does not pass it. Alone, it fails, as in the loop.
 - A session that ends is released at once, and `ContinuousServingLoop::forget` drops what the scheduler kept of it. Dropping the `ProductionServing` cancels what is left.
-- The wall-clock budget runs from the submission, so the wait for a turn counts.
+- The wall-clock budget runs from the submission, so the wait for a turn counts. It is read before each chunk of a prompt too, since a chunk waits for the other sessions (`serving_budget_stops_between_two_chunks_of_a_prompt`).
 
 What it is not: the sessions of one step run one after the other on the Device. A long answer or a long prompt no longer holds the others back, but the sessions together get no more tokens per second. A tensor batch of the decode steps is not written.
 
