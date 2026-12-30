@@ -5,6 +5,7 @@
 //! it for the next.
 
 use super::*;
+use crate::AdapterSetId;
 
 /// The groups of several sessions that keep a recording, and beside them the
 /// passes of a lone one. Groups take turns when their adapters differ, or when
@@ -35,6 +36,8 @@ pub(in crate::first_native_runtime) enum StoreHolder {
 pub(in crate::first_native_runtime) struct SharedPassKey {
     pub(in crate::first_native_runtime) graph: ExecutionGraphSemanticFingerprint,
     pub(in crate::first_native_runtime) pin_set: KernelPinSetId,
+    /// The rows' adapters: the later requests of a store set may use others.
+    pub(in crate::first_native_runtime) adapters: Option<AdapterSetId>,
     /// Each row's stores, and how many more rows they hold than the first
     /// row's (modulo 2^64): a replay advances every row alike.
     pub(in crate::first_native_runtime) rows: Vec<(StoreHolder, u64)>,
@@ -173,6 +176,11 @@ impl StepReplay {
                 held == key && matches!(stage, GroupStage::Recorded { replayed: true, .. })
             })
         })
+    }
+
+    /// Has the next pass of `key` start its sequence again.
+    pub(in crate::first_native_runtime) fn forget_shared_pass(&self, key: &SharedPassKey) {
+        self.with_shared_passes(|passes| passes.forget(|held| held == key));
     }
 
     pub(in crate::first_native_runtime) fn decline_shared_pass(&self, key: SharedPassKey) {

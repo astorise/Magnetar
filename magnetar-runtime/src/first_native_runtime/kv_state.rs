@@ -889,7 +889,8 @@ impl E2eRuntimeModelExecutionEngine {
                 TensorEdgeId::new("logits"),
                 (logits.clone(), logits_shape.clone()),
             )]),
-        )?;
+        )
+        .inspect_err(|_| executor.release_step_capture(&capture))?;
         runtime
             .phase_ledger_mut()
             .record(materialize_clock, StepPhase::OutputMaterialize);
