@@ -7586,23 +7586,15 @@ impl ProviderExecutionApi for ReplayingExecutor {
         inputs: Vec<(TensorResourceId, HostTensor)>,
         stores: &[(TensorResourceId, TensorResourceId)],
     ) -> Result<(), StepReplayError> {
-        let stores: BTreeMap<_, _> = stores.iter().cloned().collect();
-        // As a Device's Kernels do, launched for the captured rows.
-        let captured = self.state.lock().unwrap().captures.get(id).cloned();
-        for (_, _, invocation) in captured.iter().flat_map(|it| &it.invocations) {
-            for input in &invocation.inputs {
-                let resource = &input.resource;
-                let room = &resource.descriptor.shape.dimensions;
-                if let Some(store) = stores.get(&resource.id)
-                    && !(self.inner.resident_shape(store))
-                        .is_some_and(|held| held[0] <= room[0] && held[1..] == room[1..])
-                {
-                    return Err(StepReplayError::Invalidated {
-                        reason: format!("'{store}' cannot take the place of '{}'", resource.id),
-                    });
-                }
-            }
+        let mut captured = crate::operator_semantics::CapturedRowStores::default();
+        if let Some(capture) = self.state.lock().unwrap().captures.get(id) {
+            let invocations = capture.invocations.iter();
+            invocations.for_each(|(_, _, invocation)| captured.capture(invocation));
         }
+        let held = |id: &TensorResourceId| self.inner.resident_shape(id);
+        let stores = (captured.replay_on(&inputs, stores, held))
+            .map_err(|reason| StepReplayError::Invalidated { reason })?
+            .stores;
         self.replay(id, 0, inputs, &stores)
     }
     fn release_step_capture(&self, id: &StepCaptureId) {
