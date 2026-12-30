@@ -406,7 +406,7 @@ impl<'a> StepServingExecutor<'a> {
             self.lone_steps -= 1;
             return ran;
         }
-        let Some(most) = self.model.sessions_per_pass() else {
+        let Ok(most) = self.model.sessions_per_pass() else {
             return ran;
         };
         let mut left: Vec<ServingSessionId> = ids

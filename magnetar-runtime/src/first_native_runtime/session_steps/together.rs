@@ -44,19 +44,60 @@ impl FirstNativeStepSession {
 }
 
 impl ProductionLoadedModel {
-    /// The most sessions one pass serves on this model, or `None` when it
-    /// decodes them one after the other. The first pass may still find that
-    /// the model's graph cannot be shared.
-    pub(super) fn sessions_per_pass(&self) -> Option<usize> {
-        let advertised = |operator| {
-            provider_advertises_operator(&self.runtime, &self.provider_binding, operator)
-        };
-        (self.graph_cache.supports_extend_graph()
-            && !self.graph_cache.tensor_parallel()
-            && self.graph_cache.layer_placement().is_none()
-            && advertised("rope-by-row")
-            && advertised("attention-by-row"))
-        .then_some(ATTENTION_BY_ROW_MAX_ROWS)
+    /// The most sessions that one decode pass serves on this model, or why
+    /// each session decodes in a pass of its own. It is what an operator who
+    /// serves several clients is told: sharing passes changes how many tokens
+    /// come out per second, never which ones. The precision of its KV history
+    /// is known once a prompt has run. Runs nothing on the Device.
+    pub fn sessions_per_decode_pass(&self) -> Result<usize, String> {
+        let most = self.sessions_per_pass()?;
+        let precisions = self.kv_pool.precision_resolution();
+        if precisions.is_some_and(|kv| kv_quantization_mode(kv.resolved).is_some()) {
+            return Err("its KV history is not kept in f32".into());
+        }
+        // What a graph is refused for does not depend on its rows.
+        self.shared_graph(0, 2)
+            .map_err(|refusal| match refusal {
+                NotShared::Unsupported(reason) => reason,
+                NotShared::Failed(error) => error.to_string(),
+            })
+            .map(|_| most)
+    }
+
+    /// [`Self::sessions_per_decode_pass`] without a look at the model's graph,
+    /// which the first pass has.
+    pub(super) fn sessions_per_pass(&self) -> Result<usize, String> {
+        if self.graph_cache.tensor_parallel() || self.graph_cache.layer_placement().is_some() {
+            return Err("it is split over several Devices".into());
+        }
+        if !self.graph_cache.supports_extend_graph() {
+            return Err("its Component exports no graph over several tokens".into());
+        }
+        for operator in ["rope-by-row", "attention-by-row"] {
+            if !provider_advertises_operator(&self.runtime, &self.provider_binding, operator) {
+                return Err(format!("its Provider has no Kernel for `{operator}`"));
+            }
+        }
+        Ok(ATTENTION_BY_ROW_MAX_ROWS)
+    }
+
+    /// The graph of a pass over `rows` sessions. It is the same at every
+    /// position (`verify_graphs`): `start` only says where to build it.
+    fn shared_graph(&self, start: u64, rows: u64) -> Result<Arc<CachedExtendGraph>, NotShared> {
+        let extend = self.verify_graphs_with(start, rows, |position, rows| {
+            self.component_extend_graph(position, rows)
+        })?;
+        let geometry = AttentionGeometry::from(&self.fixture.config.architecture);
+        extend
+            .shared(|graph| {
+                let shared = share_decode_graph(graph, rows, geometry)?;
+                if provider_runs_shared_graph(&self.runtime, &self.provider_binding, &shared) {
+                    Ok(shared)
+                } else {
+                    Err("the Provider's Kernels do not honour every attribute".into())
+                }
+            })
+            .map_err(NotShared::Unsupported)
     }
 
     /// Runs the next decode step of `sessions` in one pass. Each session's
@@ -73,11 +114,11 @@ impl ProductionLoadedModel {
         let Some((first, others)) = sessions.split_first() else {
             return Err(unsupported("no session"));
         };
-        if self
-            .sessions_per_pass()
-            .is_none_or(|most| rows < 2 || rows > most)
-        {
-            return Err(unsupported("the model decodes one session per pass"));
+        let most = self.sessions_per_pass().map_err(NotShared::Unsupported)?;
+        if !(2..=most).contains(&rows) {
+            return Err(NotShared::Unsupported(format!(
+                "a pass takes 2 to {most} sessions, not {rows}"
+            )));
         }
         if !others.iter().all(|other| first.decodes_beside(other)) {
             return Err(unsupported(
@@ -125,22 +166,7 @@ impl ProductionLoadedModel {
             self.check_extend_position_limit(session.committed_rows(), 1)
                 .map_err(refused)?;
         }
-        // The graph is the same at every position (`verify_graphs`).
-        let start = sessions[0].committed_rows();
-        let extend = self.verify_graphs_with(start, rows as u64, |position, rows| {
-            self.component_extend_graph(position, rows)
-        })?;
-        let geometry = AttentionGeometry::from(&self.fixture.config.architecture);
-        let graphs = extend
-            .shared(|graph| {
-                let shared = share_decode_graph(graph, rows as u64, geometry)?;
-                if provider_runs_shared_graph(&self.runtime, &self.provider_binding, &shared) {
-                    Ok(shared)
-                } else {
-                    Err("the Provider's Kernels do not honour every attribute".into())
-                }
-            })
-            .map_err(NotShared::Unsupported)?;
+        let graphs = self.shared_graph(sessions[0].committed_rows(), rows as u64)?;
         let resident_bindings = self.row_stores(&graphs.graph, &states)?;
         require_ready_first_native_instance(&self.runtime, &self.instance)?;
 

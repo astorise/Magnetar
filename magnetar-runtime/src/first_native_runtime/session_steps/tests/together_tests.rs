@@ -214,11 +214,51 @@ fn sessions_that_cannot_share_a_pass_are_refused() {
     sessions[1].request.parameters.adapter_set = None;
 
     model.graph_cache.set_extend_graph_export(false);
-    assert_eq!(model.sessions_per_pass(), None);
+    let reason = model.sessions_per_decode_pass().expect_err("no such graph");
+    assert!(reason.contains("Component"), "{reason}");
     refused(together(&mut model, &mut sessions), "no extend graph");
     model.graph_cache.set_extend_graph_export(true);
 
     assert!(together(&mut model, &mut sessions).is_ok(), "then they can");
+}
+
+/// An operator is told whether the model shares passes before any does.
+#[test]
+fn a_model_says_whether_its_sessions_share_passes() {
+    for model in [loaded_model(), deep_model()] {
+        assert_eq!(
+            model.sessions_per_decode_pass(),
+            Ok(ATTENTION_BY_ROW_MAX_ROWS)
+        );
+    }
+}
+
+/// So is why it does not: its Provider lacks a Kernel, or it is split over
+/// Devices.
+#[test]
+fn a_model_says_why_its_sessions_decode_alone() {
+    let executor = Arc::new(ReplayingExecutor::new());
+    executor.one_session_a_step.store(true, Ordering::Relaxed);
+    let mut model = loaded_model_on(
+        production_shaped_canonical_fixture(),
+        Arc::new(ReplayingProvider {
+            inner: ReferenceCpuProvider::new(),
+            executor,
+        }),
+    );
+    let reason = model.sessions_per_decode_pass().expect_err("no Kernel");
+    assert!(reason.contains("`rope-by-row`"), "{reason}");
+    let mut sessions = prefilled(&mut model, &PROMPTS[..2], 3);
+    assert_eq!(
+        together(&mut model, &mut sessions),
+        Err(NotShared::Unsupported(reason)),
+        "what the pass itself answers"
+    );
+
+    let model = loaded_model();
+    model.graph_cache.set_tensor_parallel(true);
+    let reason = model.sessions_per_decode_pass().expect_err("two Devices");
+    assert!(reason.contains("Devices"), "{reason}");
 }
 
 /// Histories in another precision than f32 are not written by the pass.
@@ -230,6 +270,8 @@ fn histories_in_another_precision_decode_alone() {
         together(&mut model, &mut sessions),
         Err(NotShared::Unsupported(_))
     ));
+    let reason = model.sessions_per_decode_pass().expect_err("bf16 stores");
+    assert!(reason.contains("f32"), "{reason}");
     for session in &mut sessions {
         model.step_decode(session).expect("a lone step");
     }
