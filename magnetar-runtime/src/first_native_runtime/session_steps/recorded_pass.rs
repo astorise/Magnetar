@@ -73,13 +73,21 @@ impl ProductionLoadedModel {
         let recording = key
             .filter(|_| stage != RecordingStage::Declined)
             .map(|key| (key.namespace(), key));
+        let mut warms = recording.is_some();
         let captures = match stage {
             RecordingStage::Replay(recorded) if position >= recorded.0.position => {
                 let values = inputs.iter().map(|(_, tensor)| tensor.clone()).collect();
                 let replayed =
                     replay_decode_step(&mut self.runtime, &recorded.0, values, position, None)?;
-                if let Some((output, _)) = replayed {
-                    return Ok(output);
+                if let Some((_, key)) = &recording {
+                    if let Some((output, _)) = replayed {
+                        replay.shared_pass_replayed(key);
+                        return Ok(output);
+                    }
+                    if !replay.shared_pass_was_replayed(key) {
+                        replay.decline_shared_pass(key.clone());
+                        warms = false;
+                    }
                 }
                 false
             }
@@ -87,7 +95,6 @@ impl ProductionLoadedModel {
             RecordingStage::Replay(_) | RecordingStage::Capture => true,
             RecordingStage::Warm | RecordingStage::Declined => false,
         };
-        let mut warms = recording.is_some();
         if captures && let Some((namespace, key)) = &recording {
             let captured = self.execution_engine.capture_step(
                 &mut self.runtime,

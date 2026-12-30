@@ -65,8 +65,13 @@ impl SharedPassKey {
 enum GroupStage {
     /// Its last pass ran per node in its namespace: the next one captures.
     Warmed,
-    Recorded(Box<RecordedDecodeStep>),
-    /// Its capture failed: its passes run per node, in no namespace.
+    Recorded {
+        step: Box<RecordedDecodeStep>,
+        /// Whether the Provider replayed it at least once.
+        replayed: bool,
+    },
+    /// Its capture failed, or the Provider never replayed it: its passes run
+    /// per node, in no namespace.
     Declined,
 }
 
@@ -80,7 +85,7 @@ impl SharedPasses {
             None => RecordingStage::Warm,
             Some((_, GroupStage::Warmed)) => RecordingStage::Capture,
             Some((_, GroupStage::Declined)) => RecordingStage::Declined,
-            Some((_, GroupStage::Recorded(step))) => {
+            Some((_, GroupStage::Recorded { step, .. })) => {
                 RecordingStage::Replay(Box::new(RecordedDecodeStepHandle((**step).clone())))
             }
         }
@@ -100,7 +105,7 @@ impl SharedPasses {
     pub(super) fn forget(&mut self, ended: impl Fn(&SharedPassKey) -> bool) {
         self.0.retain(|(key, stage)| {
             let keep = !ended(key);
-            if !keep && let GroupStage::Recorded(step) = stage {
+            if !keep && let GroupStage::Recorded { step, .. } = stage {
                 step.executor.release_step_capture(&step.capture);
             }
             keep
@@ -137,7 +142,37 @@ impl StepReplay {
         key: SharedPassKey,
         step: RecordedDecodeStep,
     ) {
-        self.with_shared_passes(|passes| passes.put(key, GroupStage::Recorded(Box::new(step))));
+        let recorded = GroupStage::Recorded {
+            step: Box::new(step),
+            replayed: false,
+        };
+        self.with_shared_passes(|passes| passes.put(key, recorded));
+    }
+
+    /// The Provider replayed the recording of `key`.
+    pub(in crate::first_native_runtime) fn shared_pass_replayed(&self, key: &SharedPassKey) {
+        self.with_shared_passes(|passes| {
+            for (held, stage) in &mut passes.0 {
+                if held == key
+                    && let GroupStage::Recorded { replayed, .. } = stage
+                {
+                    *replayed = true;
+                }
+            }
+        });
+    }
+
+    /// Whether the recording of `key` was ever replayed. One that was not
+    /// costs its capture each time and gains nothing.
+    pub(in crate::first_native_runtime) fn shared_pass_was_replayed(
+        &self,
+        key: &SharedPassKey,
+    ) -> bool {
+        self.with_shared_passes(|passes| {
+            (passes.0.iter()).any(|(held, stage)| {
+                held == key && matches!(stage, GroupStage::Recorded { replayed: true, .. })
+            })
+        })
     }
 
     pub(in crate::first_native_runtime) fn decline_shared_pass(&self, key: SharedPassKey) {
@@ -154,7 +189,8 @@ impl StepReplay {
     #[cfg(test)]
     pub(in crate::first_native_runtime) fn shared_pass_recordings(&self) -> usize {
         self.with_shared_passes(|passes| {
-            let recorded = |(_, stage): &&(_, GroupStage)| matches!(stage, GroupStage::Recorded(_));
+            let recorded =
+                |(_, stage): &&(_, GroupStage)| matches!(stage, GroupStage::Recorded { .. });
             passes.0.iter().filter(recorded).count()
         })
     }

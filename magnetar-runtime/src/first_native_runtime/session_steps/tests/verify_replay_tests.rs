@@ -257,6 +257,20 @@ fn a_pass_is_captured_again_once_its_recording_is_invalid() {
     assert_eq!(verified.recordings(), 1);
 }
 
+/// Nothing is captured over and over for a Provider that replays none of it.
+#[test]
+fn a_recording_that_never_replays_is_not_made_again() {
+    let mut verified = Verified::of(MAX_NEW);
+    let mut ran = vec![];
+    for _ in 0..6 {
+        let invalid = &verified.executor.invalidate_next_replay;
+        invalid.store(true, Ordering::Relaxed);
+        ran.push(verified.verify(2, 1));
+    }
+    assert_eq!(ran, [PerNode, Captured, PerNode, PerNode, PerNode, PerNode]);
+    assert_eq!((verified.recordings(), verified.left()), (0, false));
+}
+
 /// Replays are the model's to turn off, for these passes too.
 #[test]
 fn a_model_that_does_not_replay_records_no_verification_pass() {
