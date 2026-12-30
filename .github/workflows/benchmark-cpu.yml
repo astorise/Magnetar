@@ -1,14 +1,17 @@
 name: Benchmark CPU
 
+# Measurement branch, not for merge: the table of docs/speculative-generation.md
+# on the head of astorise/Magnetar#826 and on that of astorise/Magnetar#827.
+
 on:
   workflow_dispatch:
     inputs:
       tokens:
-        description: Maximum generated tokens per request (at least 2)
-        default: '16'
+        description: New tokens per request
+        default: '150'
         required: true
       runs:
-        description: Number of measured requests per engine
+        description: Measured runs per request
         default: '5'
         required: true
 
@@ -20,102 +23,77 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  benchmark:
-    name: CPU / same-machine comparison
+  speculation:
+    name: speculation on a CPU / ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-    env:
-      BENCH_DEVICE: cpu
-      BENCH_TOKENS: ${{ inputs.tokens }}
-      BENCH_RUNS: ${{ inputs.runs }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: sampled requests speculate (826)
+            commit: 58bbd24bb99cb07e4003d94ea9b859d58235f06f
+          - name: guess after three repeated tokens (827)
+            commit: eba322d10a27cd55802e18f4f545172e9183bd98
     steps:
-      - name: Checkout
+      - name: Checkout the measured commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install benchmark dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev python3-venv zstd
-      - name: Select Python 3.12 for PyTorch
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15'
-      - name: Install pinned Rust toolchain
+          ref: ${{ matrix.commit }}
+      - name: Install the pinned Rust toolchain
         run: rustup show
-      - name: Initialize Magnetar dependencies
+      - name: Fetch the pinned repositories
         run: tools/repositories.sh fetch providers/cuda providers/cpu loaders/huggingface formats/safetensors loaders/gguf formats/gguf components/kev components/laya components/modernbert components/nemotron components/olala providers/qnn
-      - name: Record CPU and run all engines sequentially
+      - name: Download the pinned real Qwen2.5-0.5B-Instruct checkpoint
+        # implement-production-qwen-model-loading task 12.4/12.5: pinned by
+        # exact revision; `tests_real_checkpoint_smoke.rs` independently
+        # verifies model.safetensors' real sha256 against the digest that
+        # revision declares before trusting it at all. #61: the other four
+        # files were previously fetched by revision with no digest check at
+        # all, so a Hugging Face-side change to any of them (the repository
+        # allows non-LFS files to be edited without a new revision tag)
+        # would silently change what this job tests. Pinned here the same
+        # way, against the sha256 each file actually had when these digests
+        # were recorded (`sha256sum <file>` against a real download of this
+        # exact revision).
+        env:
+          REVISION: 7ae557604adf67be50417f59c2c2f167def9a775
+          CONFIG_JSON_SHA256: 18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45
+          GENERATION_CONFIG_JSON_SHA256: e558847a8b4402616f1273797b015104dc266fe4b520056fca88823ba8f8ebe6
+          TOKENIZER_JSON_SHA256: c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539
+          TOKENIZER_CONFIG_JSON_SHA256: 5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583
         shell: bash
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/benchmark-results"
-          lscpu | tee "$RUNNER_TEMP/benchmark-results/cpu-info.txt"
-          bash benchmark/campaign.sh
-      - name: Magnetar on one thread per physical core (thread-count check)
-        # The campaign runs the optimized CPU Provider on every logical CPU
-        # (its default); this reruns it, already built, on one thread per
-        # physical core of the same host, so the default stays measured.
-        if: ${{ always() }}
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/benchmark-results/magnetar-physical-cores"
-          mkdir -p "$out"
-          cores="$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)"
-          MAGNETAR_CPU_THREADS="$cores" \
-          MAGNETAR_QWEN_REAL_CHECKPOINT_DIR="$RUNNER_TEMP/benchmark-work/qwen2.5-0.5b-instruct" \
-          MAGNETAR_QUALIFICATION_PROVIDERS=cpu-native \
-          MAGNETAR_QUALIFICATION_MAX_NEW_TOKENS="$BENCH_TOKENS" \
-          MAGNETAR_QUALIFICATION_MEASURED_RUNS="$BENCH_RUNS" \
-          MAGNETAR_QUALIFICATION_REPORT_DIR="$out" \
-            cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
-              real_checkpoint_qualification_campaign -- --include-ignored --nocapture > "$out/log.txt" 2>&1
-          summary="$(grep -E '^\[cpu-native\] [0-9]+ prompt tokens: load' "$out/log.txt")"
-          echo "Magnetar on $cores threads (one per physical core): $summary" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Magnetar decoding on one thread per physical core (thread-count check)
-        # Prefill on every logical CPU, decode steps (one-row Kernels) on a
-        # pool of one thread per physical core (MAGNETAR_CPU_DECODE_THREADS):
-        # a core's second hardware thread helps the compute-bound prefill
-        # and can slow the memory-bound decode step.
-        if: ${{ always() }}
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/benchmark-results/magnetar-decode-physical-cores"
-          mkdir -p "$out"
-          cores="$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)"
-          MAGNETAR_CPU_DECODE_THREADS="$cores" \
-          MAGNETAR_QWEN_REAL_CHECKPOINT_DIR="$RUNNER_TEMP/benchmark-work/qwen2.5-0.5b-instruct" \
-          MAGNETAR_QUALIFICATION_PROVIDERS=cpu-native \
-          MAGNETAR_QUALIFICATION_MAX_NEW_TOKENS="$BENCH_TOKENS" \
-          MAGNETAR_QUALIFICATION_MEASURED_RUNS="$BENCH_RUNS" \
-          MAGNETAR_QUALIFICATION_REPORT_DIR="$out" \
-            cargo test --release --manifest-path integration-tests/production-loading/Cargo.toml \
-              real_checkpoint_qualification_campaign -- --include-ignored --nocapture > "$out/log.txt" 2>&1
-          summary="$(grep -E '^\[cpu-native\] [0-9]+ prompt tokens: load' "$out/log.txt")"
-          echo "Magnetar decoding on $cores threads (one per physical core), prefill on every logical CPU: $summary" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: CPU kernel bandwidth (diagnostic)
-        # Streams each decode matmul shape of a Qwen2.5-0.5B layer from
-        # memory, in both stored layouts, with the default kernels and with
-        # AVX2 only, and in llama.cpp's row-at-a-time pattern, so kernel
-        # choices are checked on each runner's CPU.
-        if: ${{ always() }}
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/benchmark-results/cpu-kernels.txt"
-          for simd in default avx2; do
-            echo "== kernels: $simd" | tee -a "$out"
-            if [[ "$simd" == avx2 ]]; then export MAGNETAR_CPU_SIMD=avx2; else unset MAGNETAR_CPU_SIMD; fi
-            cargo test --release --manifest-path providers/cpu/Cargo.toml --lib -- \
-              --ignored --nocapture --test-threads=1 streamed_matmul_costs 2>&1 \
-              | grep -E 'pool run|streamed' | tee -a "$out"
+          set -euxo pipefail
+          dir="$RUNNER_TEMP/server-models/qwen2.5-0.5b-instruct"
+          mkdir -p "$dir"
+          for file in config.json generation_config.json tokenizer.json tokenizer_config.json model.safetensors; do
+            curl -fsSL "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/$REVISION/$file" -o "$dir/$file"
           done
-          { echo '```'; cat "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload benchmark results
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: benchmark-cpu-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/benchmark-results/
-          if-no-files-found: warn
+          verify() {
+            local file="$1" expected="$2"
+            local actual
+            actual="$(sha256sum "$dir/$file" | cut -d' ' -f1)"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::$file sha256 mismatch: expected $expected, got $actual"
+              exit 1
+            fi
+          }
+          verify config.json "$CONFIG_JSON_SHA256"
+          verify generation_config.json "$GENERATION_CONFIG_JSON_SHA256"
+          verify tokenizer.json "$TOKENIZER_JSON_SHA256"
+          verify tokenizer_config.json "$TOKENIZER_CONFIG_JSON_SHA256"
+          echo "MAGNETAR_QWEN_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Time each request without and with guesses
+        shell: bash
+        env:
+          MAGNETAR_QUALIFICATION_PROVIDERS: cpu-native
+          MAGNETAR_QUALIFICATION_MAX_NEW_TOKENS: ${{ inputs.tokens }}
+          MAGNETAR_QUALIFICATION_MEASURED_RUNS: ${{ inputs.runs }}
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          git log -1 --format=%H
+          lscpu | grep -E "Model name|^CPU\(s\)|Flags" | cut -c1-400
+          export MAGNETAR_QUALIFICATION_SUMMARY_PATH="$GITHUB_STEP_SUMMARY"
+          cargo test --locked --release --manifest-path integration-tests/production-loading/Cargo.toml real_checkpoint_speculation -- --include-ignored --test-threads=1 --nocapture 2>&1
