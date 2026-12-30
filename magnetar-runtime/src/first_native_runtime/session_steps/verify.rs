@@ -281,17 +281,6 @@ impl ProductionLoadedModel {
         // The model cache revalidates this plan's bindings and live guards on
         // every pass. The absolute position is supplied at execution below,
         // so equal-length passes share both graph and prepared plan safely.
-        let mut plan = graphs
-            .prepared_plan(
-                &self.runtime,
-                &self.instance,
-                rows,
-                &self.provider_binding,
-                &session.plans.decode.pin_set,
-            )
-            .map_err(|error| InferenceApiError::GraphPlanningFailed {
-                reason: error.to_string(),
-            })?;
         let inputs = vec![(
             TOKENS_INPUT,
             HostTensor::new([rows], pad_prompt_ids(tokens, rows as usize))
@@ -307,13 +296,13 @@ impl ProductionLoadedModel {
             RecordedPass {
                 key,
                 graphs: &graphs,
+                pins: &session.plans.decode.pin_set,
                 cache: &committed.cache,
                 inputs,
                 stores: PassStores::Session(&committed.layer_kv, kv_stores),
                 position: start,
                 selecting: Vec::new(),
             },
-            &mut plan,
             &mut events,
         )?;
         count_pinned_dispatches(session, &events);

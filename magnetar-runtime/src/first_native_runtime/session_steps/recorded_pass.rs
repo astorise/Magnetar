@@ -19,6 +19,8 @@ pub(super) struct RecordedPass<'a> {
     /// `None` runs the pass per node and records nothing.
     pub(super) key: Option<SharedPassKey>,
     pub(super) graphs: &'a CachedExtendGraph,
+    /// The Kernels its sessions are pinned to.
+    pub(super) pins: &'a KernelPinSet,
     /// The first session's.
     pub(super) cache: &'a KvCacheId,
     /// Each graph input that this pass writes.
@@ -55,12 +57,12 @@ impl ProductionLoadedModel {
     pub(super) fn run_recorded_pass(
         &mut self,
         pass: RecordedPass<'_>,
-        plan: &mut PreparedExecutionPlan,
         events: &mut Vec<PerNodeCausalEvent>,
     ) -> Result<(FirstNativeGraphExecutionOutput, Vec<DeviceSelection>), InferenceApiError> {
         let RecordedPass {
             key,
             graphs,
+            pins,
             cache,
             inputs,
             stores,
@@ -108,6 +110,19 @@ impl ProductionLoadedModel {
             RecordingStage::Replay(_) | RecordingStage::Capture => true,
             RecordingStage::Warm | RecordingStage::Declined => false,
         };
+        // Only a replay runs without a plan.
+        let rows = inputs[0].1.data.len() as u64;
+        let mut plan = graphs
+            .prepared_plan(
+                &self.runtime,
+                &self.instance,
+                rows,
+                &self.provider_binding,
+                pins,
+            )
+            .map_err(|error| InferenceApiError::GraphPlanningFailed {
+                reason: error.to_string(),
+            })?;
         if captures && let Some((namespace, key)) = &recording {
             let captured = self.execution_engine.capture_step(
                 &mut self.runtime,
@@ -129,7 +144,7 @@ impl ProductionLoadedModel {
                     resource_namespace: Some(namespace),
                     advancing_attributes: &STEP_ADVANCING_ATTRIBUTES,
                 },
-                plan,
+                &mut plan,
                 &self.instance,
                 events,
                 kv_stores,
@@ -151,7 +166,7 @@ impl ProductionLoadedModel {
             &self.instance,
             cache,
             &graphs.graph,
-            plan,
+            &mut plan,
             (inputs.into_iter())
                 .map(|(edge, tensor)| (TensorEdgeId::new(edge), tensor))
                 .collect(),

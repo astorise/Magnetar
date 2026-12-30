@@ -234,17 +234,6 @@ impl ProductionLoadedModel {
                 })
                 .collect(),
         };
-        let mut plan = graphs
-            .prepared_plan(
-                &self.runtime,
-                &self.instance,
-                rows as u64,
-                &self.provider_binding,
-                &sessions[0].plans.decode.pin_set,
-            )
-            .map_err(|error| InferenceApiError::GraphPlanningFailed {
-                reason: error.to_string(),
-            })?;
         let mut events = Vec::new();
         self.runtime.phase_ledger_mut().begin_step(StepKind::Decode);
         // The stores are the sessions': the pass only fills their next row,
@@ -253,13 +242,13 @@ impl ProductionLoadedModel {
             RecordedPass {
                 key: Some(key),
                 graphs: &graphs,
+                pins: &sessions[0].plans.decode.pin_set,
                 cache: &states[0].cache,
                 inputs,
                 stores: PassStores::Rows(resident_bindings),
                 position: first_rows,
                 selecting: selecting.unwrap_or_default(),
             },
-            &mut plan,
             &mut events,
         );
         self.runtime.phase_ledger_mut().end_step();
