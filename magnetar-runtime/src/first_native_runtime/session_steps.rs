@@ -134,8 +134,11 @@ struct VerifyPass {
 struct StagedPrefill {
     /// Prompt rows staged so far, `0..rows`.
     rows: u64,
-    /// The pass length: every span runs the graph of this many rows.
+    /// The longest a pass of this prompt may be, and what its stores leave
+    /// room for.
     span_len: u64,
+    /// The rows of the graph the prefill plan was prepared for.
+    graph_length: u64,
     /// The in-place stores every span of this prompt writes.
     kv_stores: KvStoreSpec,
 }
@@ -216,8 +219,9 @@ impl FirstNativeStepSession {
         self.request.input_token_ids.len() as u64
     }
 
-    /// Fixes the pass length of a span prefill before its first span. Spans
-    /// may then be any length up to it; shorter ones are padded to it.
+    /// Fixes the longest pass of a span prefill before its first span. Spans
+    /// may then be any length up to it; one is padded to the shortest length
+    /// that requests share and that holds it.
     pub fn set_span_length(&mut self, span_length: u64) -> Result<(), InferenceApiError> {
         require_phase(self, &[FirstNativeStepPhase::Open], "set span length")?;
         if span_length == 0 {

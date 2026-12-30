@@ -13,6 +13,7 @@ use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision, Adap
 mod arrivals_tests;
 mod held_pins_tests;
 mod offload_tests;
+mod pass_lengths_tests;
 mod revocation_tests;
 mod served_drafts_tests;
 mod serving_tests;

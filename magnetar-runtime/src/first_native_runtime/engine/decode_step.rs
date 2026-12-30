@@ -40,10 +40,15 @@ impl E2eRuntimeModelExecutionEngine {
         .map_err(|error| InferenceApiError::GraphPlanningFailed {
             reason: error.to_string(),
         })?;
-        Ok(Arc::new(match &self.graph_cache {
-            Some(cache) => cache.prepare(runtime, graphs, graph_length),
-            None => CachedGraphs::new(graphs),
-        }))
+        Ok(match &self.graph_cache {
+            Some(cache) => {
+                let graphs = Arc::new(cache.prepare(runtime, graphs, graph_length));
+                // Kept, so that the request's next step finds them.
+                cache.insert(graph_length, Arc::clone(&graphs));
+                graphs
+            }
+            None => Arc::new(CachedGraphs::new(graphs)),
+        })
     }
 
     pub(super) fn component_graphs_for_history_position(
