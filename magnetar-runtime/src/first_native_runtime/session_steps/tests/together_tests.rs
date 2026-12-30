@@ -12,7 +12,7 @@ pub(super) fn deep_model() -> ProductionLoadedModel {
 }
 
 /// Sessions of `prompts`, each prefilled and holding its first token.
-fn prefilled(
+pub(super) fn prefilled(
     model: &mut ProductionLoadedModel,
     prompts: &[&str],
     max_new: usize,
@@ -31,7 +31,7 @@ fn prefilled(
         .collect()
 }
 
-fn together(
+pub(super) fn together(
     model: &mut ProductionLoadedModel,
     sessions: &mut [FirstNativeStepSession],
 ) -> Result<Vec<Vec<f32>>, NotShared> {
@@ -43,11 +43,11 @@ fn together(
         .collect())
 }
 
-fn bits(logits: &[f32]) -> Vec<u32> {
+pub(super) fn bits(logits: &[f32]) -> Vec<u32> {
     logits.iter().map(|value| value.to_bits()).collect()
 }
 
-const PROMPTS: [&str; 3] = ["abcdefgh", "hi", "hey you"];
+pub(super) const PROMPTS: [&str; 3] = ["abcdefgh", "hi", "hey you"];
 
 /// Sessions at different positions, each over its own rows, get from one pass
 /// the very logits they get alone, step after step.

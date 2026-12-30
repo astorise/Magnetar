@@ -5,7 +5,10 @@
 use super::*;
 use crate::AdapterSetId;
 use crate::first_native_runtime::dispatch::AttentionGeometry;
-use crate::first_native_runtime::engine::step_evidence;
+use crate::first_native_runtime::engine::{
+    RecordingStage, STEP_ADVANCING_ATTRIBUTES, SharedPassKey, StoreHolder, TOKENS_INPUT,
+    shared_pass_input, step_evidence,
+};
 use crate::first_native_runtime::graph_execution::KvRole;
 use crate::first_native_runtime::shared_decode::{
     ROW_POSITIONS_INPUT, provider_runs_shared_graph, share_decode_graph, store_edge,
@@ -27,6 +30,20 @@ impl From<InferenceApiError> for NotShared {
     fn from(error: InferenceApiError) -> Self {
         Self::Failed(error)
     }
+}
+
+/// A pass over the next step of several sessions.
+struct SharedPass<'a> {
+    key: SharedPassKey,
+    graphs: &'a CachedExtendGraph,
+    /// The first session's.
+    cache: &'a KvCacheId,
+    /// The rows' tokens and positions.
+    inputs: [HostTensor; 2],
+    /// Every row's stores, by graph input.
+    stores: BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
+    /// How many rows the first session's stores hold.
+    position: u64,
 }
 
 impl FirstNativeStepSession {
@@ -107,6 +124,8 @@ impl ProductionLoadedModel {
         &mut self,
         sessions: &mut [&mut FirstNativeStepSession],
     ) -> Result<(), NotShared> {
+        // A group replays its last pass in whatever order it comes.
+        sessions.sort_by_cached_key(|session| self.store_holder(session));
         let unsupported = |reason: &str| NotShared::Unsupported(reason.into());
         // What stops one session is its own step's to report.
         let refused = |error: InferenceApiError| NotShared::Unsupported(error.to_string());
@@ -178,17 +197,23 @@ impl ProductionLoadedModel {
             .iter()
             .map(|session| session.committed_rows() as f32)
             .collect();
-        let inputs = BTreeMap::from([
-            (
-                TensorEdgeId::new("input.token_ids"),
-                HostTensor::new([rows as u64], pad_prompt_ids(&pending_tokens, rows))
-                    .map_err(runtime_generation_failed)?,
-            ),
-            (
-                TensorEdgeId::new(ROW_POSITIONS_INPUT),
-                HostTensor::new([rows as u64], positions).map_err(runtime_generation_failed)?,
-            ),
-        ]);
+        let inputs = [
+            HostTensor::new([rows as u64], pad_prompt_ids(&pending_tokens, rows))
+                .map_err(runtime_generation_failed)?,
+            HostTensor::new([rows as u64], positions).map_err(runtime_generation_failed)?,
+        ];
+        let first_rows = sessions[0].committed_rows();
+        let key = SharedPassKey {
+            graph: graphs.memo.fingerprint(&graphs.graph).clone(),
+            pin_set: sessions[0].plans.decode.pin_set.id(),
+            rows: sessions
+                .iter()
+                .map(|session| {
+                    let ahead = session.committed_rows().wrapping_sub(first_rows);
+                    (self.store_holder(session), ahead)
+                })
+                .collect(),
+        };
         let mut plan = graphs
             .prepared_plan(
                 &self.runtime,
@@ -202,27 +227,19 @@ impl ProductionLoadedModel {
             })?;
         let mut events = Vec::new();
         self.runtime.phase_ledger_mut().begin_step(StepKind::Decode);
-        // The pass's own resources belong to the first session's cache, and
-        // go with it. The stores are the sessions': the pass only fills their
-        // next row, which counts once its token commits.
-        let ran = execute_first_native_graph_with_resident_input(
-            &mut self.runtime,
-            &self.fixture,
-            &self.instance,
-            &states[0].cache,
-            &graphs.graph,
+        // The stores are the sessions': the pass only fills their next row,
+        // which counts once its token commits.
+        let ran = self.run_shared_pass(
+            SharedPass {
+                key,
+                graphs: &graphs,
+                cache: &states[0].cache,
+                inputs,
+                stores: resident_bindings,
+                position: first_rows,
+            },
             &mut plan,
-            inputs,
-            resident_bindings,
-            None,
-            None,
             &mut events,
-            MaterializedEdges::Only(&["logits"]),
-            Some(&graphs.memo),
-            None,
-            None,
-            true,
-            None,
         );
         self.runtime.phase_ledger_mut().end_step();
         let (dispatch, mut bindings, _, provider) = ran?;
@@ -273,6 +290,128 @@ impl ProductionLoadedModel {
             session.phase = FirstNativeStepPhase::DecodePending;
         }
         Ok(())
+    }
+
+    /// Whose stores the steps of `session` fill.
+    fn store_holder(&self, session: &FirstNativeStepSession) -> StoreHolder {
+        let key = E2eRuntimeModelExecutionEngine::kv_state_key(&session.request);
+        match self.execution_engine.kv_pool.current(&key) {
+            Some(KvStoreSpec {
+                pool_set: Some(set),
+                ..
+            }) => StoreHolder::Set(set),
+            _ => StoreHolder::Request(key),
+        }
+    }
+
+    /// Runs a pass: per node the first time a group of sessions shares one,
+    /// then captured, then replayed. A Provider that captures nothing runs
+    /// every pass per node.
+    fn run_shared_pass(
+        &mut self,
+        pass: SharedPass<'_>,
+        plan: &mut PreparedExecutionPlan,
+        events: &mut Vec<PerNodeCausalEvent>,
+    ) -> Result<FirstNativeGraphExecutionOutput, InferenceApiError> {
+        let SharedPass {
+            key,
+            graphs,
+            cache,
+            inputs,
+            stores,
+            position,
+        } = pass;
+        let replay = self.step_replay.clone();
+        replay.drop_on_revocation(self.runtime.kernel_registry().revocation_epoch());
+        let executor = resolve_kernel_execution_provider(&self.runtime, &self.provider_binding)?;
+        let stage = if replay.is_enabled() && executor.supports_step_capture() {
+            replay.shared_pass_stage(&key)
+        } else {
+            RecordingStage::Declined
+        };
+        let namespace = key.namespace();
+        let edges = [TOKENS_INPUT, ROW_POSITIONS_INPUT];
+        let mut warms = stage != RecordingStage::Declined;
+        let captures = match stage {
+            RecordingStage::Replay(recorded) if position >= recorded.0.position => {
+                let step = &recorded.0;
+                let replayed =
+                    replay_decode_step(&mut self.runtime, step, inputs.to_vec(), position, None)?;
+                if let Some((output, _)) = replayed {
+                    return Ok(output);
+                }
+                false
+            }
+            // The same stores, from an earlier position.
+            RecordingStage::Replay(_) | RecordingStage::Capture => true,
+            RecordingStage::Warm | RecordingStage::Declined => false,
+        };
+        if captures {
+            let captured = self.execution_engine.capture_step(
+                &mut self.runtime,
+                StepToCapture {
+                    cache,
+                    graph: &graphs.graph,
+                    memo: &graphs.memo,
+                    inputs: edges
+                        .iter()
+                        .zip(&inputs)
+                        .map(|(edge, tensor)| {
+                            let resource = shared_pass_input(&namespace, edge);
+                            (TensorEdgeId::new(*edge), resource, tensor.clone())
+                        })
+                        .collect(),
+                    input_owner: MemoryAllocationOwner::Session(namespace.clone()),
+                    resident: stores.clone(),
+                    kv_history: None,
+                    position,
+                    resource_namespace: Some(&namespace),
+                    advancing_attributes: &STEP_ADVANCING_ATTRIBUTES,
+                },
+                plan,
+                &self.instance,
+                events,
+                None,
+            )?;
+            if let Some((recorded, output)) = captured {
+                replay.record_shared_pass(key, recorded);
+                return Ok(output);
+            }
+            replay.decline_shared_pass(key.clone());
+            warms = false;
+        }
+        // Outside a namespace, the pass's own resources belong to the first
+        // session's cache, and go with it.
+        let output = execute_first_native_graph_with_resident_input(
+            &mut self.runtime,
+            &self.fixture,
+            &self.instance,
+            cache,
+            &graphs.graph,
+            plan,
+            edges
+                .map(TensorEdgeId::new)
+                .into_iter()
+                .zip(inputs)
+                .collect(),
+            stores,
+            None,
+            None,
+            events,
+            MaterializedEdges::Only(&["logits"]),
+            Some(&graphs.memo),
+            None,
+            warms.then_some(namespace.as_str()),
+            true,
+            None,
+        );
+        if output.is_err() {
+            self.execution_engine
+                .release_ended_shared_passes(&mut self.runtime, &executor);
+        } else if warms {
+            replay.shared_pass_warmed(key);
+        }
+        output
     }
 
     /// The store each input of `graph` names: row `i`'s are those of
