@@ -35,7 +35,7 @@ No WIT change: requests, results and events cross the Rust API only.
 ### Dependencies, hardware, thresholds and budgets
 
 - **Dependency:** A05 depends on A01, which is met (`qualify-real-checkpoint-performance` 2.1 to 2.3). What is still open there is A03, A07 and part of A08.
-- **Hardware:** any CPU for the first profile of [A1](../../../docs/owner-decisions.md), and the RTX 3060 of the `arc-gpu-magnetar` runner for the second one (A2).
+- **Hardware:** any CPU for the first profile of [A1](../../../../docs/owner-decisions.md), and the RTX 3060 of the `arc-gpu-magnetar` runner for the second one (A2).
 - **Checkpoint:** `Qwen/Qwen2.5-0.5B-Instruct` (Apache-2.0). CI uses a tiny checkpoint with made-up weights, which proves the path and nothing about a real model.
 - **Threshold:** the programs add no arithmetic, so what they answer is compared with the Runtime API exactly: same tokens and same text, on the same Provider. The numeric quality of that Provider is the A02 and A08 gates.
 - **Budgets:** the admission of the Runtime's MemoryManager. No objective of latency is set, which keeps this profile experimental.
