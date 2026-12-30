@@ -452,12 +452,6 @@ Explicitly not yet supported by this profile:
   there
 - LoRA adapters and non-Qwen architecture families
 - Remote model hub download, OCI distribution, and credential/retry handling
-- Wiring `magnetar-cli` to run generation against a production-loaded
-  instance at all: `magnetar model load --file` proves real ingestion and
-  loading, but no CLI command then generates from that instance -- `magnetar
-  run`/`magnetar chat` remain bound to the separate `qwen-test` Component
-  fixture. A real, separate CLI feature, not attempted by
-  `close-tachyon-scope-audit-gaps` (see that change's proposal Non-Goals)
 
 ## Magnetar and Tachyon
 

@@ -6895,6 +6895,10 @@ pub(super) struct ReplayingExecutor {
     /// Has the Kernel that completes this many completions from now (1 is the
     /// next one) report a full Device; 0 has none.
     pub(super) fill_device_in: AtomicU64,
+    /// Has every later Kernel report it too.
+    pub(super) device_stays_full: AtomicBool,
+    /// How that Kernel fails.
+    pub(super) device_says: Mutex<KernelFailure>,
     /// Reports half the default layout formula's bytes from
     /// `kv_store_stored_bytes` (finding #442 audit fixture,
     /// `quantize-kv-history`): proves the dispatch admits a store at the
@@ -6929,6 +6933,23 @@ pub(super) struct ReplayingState {
     pub(super) replaced: BTreeMap<TensorResourceId, u64>,
 }
 
+/// How a Kernel of [`ReplayingExecutor`] fails.
+#[derive(Clone, Debug)]
+pub(super) enum KernelFailure {
+    /// It completes with this error, as one of the CUDA Provider does.
+    Result(KernelError),
+    /// The Provider gives an error of this code in place of a result.
+    NoResult(ProviderExecutionErrorCode),
+}
+
+impl KernelFailure {
+    pub(super) fn full_device() -> Self {
+        Self::Result(KernelError::KernelOutOfDeviceMemory {
+            reason: "a test asked for a full Device".into(),
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct RecordingCapture {
     pub(super) advancing: Vec<String>,
@@ -6959,6 +6980,8 @@ impl ReplayingExecutor {
             room_for_stores: AtomicU64::new(0),
             zeroed_ids: Mutex::default(),
             fill_device_in: AtomicU64::new(0),
+            device_stays_full: AtomicBool::new(false),
+            device_says: Mutex::new(KernelFailure::full_device()),
             divergent_kv_stored_bytes_report: AtomicBool::new(false),
             skew_kernel: Mutex::default(),
             logits_rows: Mutex::default(),
@@ -7113,16 +7136,29 @@ impl ProviderExecutionApi for ReplayingExecutor {
     ) -> Result<KernelResult, ProviderExecutionError> {
         let mut result = self.inner.complete_kernel(handle)?;
         let countdown = self.fill_device_in.load(Ordering::SeqCst);
-        if countdown > 0 {
-            self.fill_device_in.store(countdown - 1, Ordering::SeqCst);
-            if countdown == 1 {
-                result.status = KernelResultStatus::Failed;
-                result.error = Some(KernelError::KernelOutOfDeviceMemory {
-                    reason: "a test asked for a full Device".into(),
-                });
-            }
+        if countdown == 0 {
+            return Ok(result);
         }
-        Ok(result)
+        if countdown > 1 || !self.device_stays_full.load(Ordering::SeqCst) {
+            self.fill_device_in.store(countdown - 1, Ordering::SeqCst);
+        }
+        if countdown > 1 {
+            return Ok(result);
+        }
+        match self.device_says.lock().unwrap().clone() {
+            KernelFailure::Result(error) => {
+                result.status = KernelResultStatus::Failed;
+                result.error = Some(error);
+                Ok(result)
+            }
+            KernelFailure::NoResult(code) => Err(ProviderExecutionError::new(
+                code,
+                ProviderExecutionPhase::Complete,
+                handle.provider.clone(),
+                handle.device.clone(),
+                "a test asked for it",
+            )),
+        }
     }
     fn write_tensor(
         &self,
