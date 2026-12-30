@@ -28,8 +28,8 @@ pub struct CapturedRowStores {
 pub struct RowReplay {
     /// Each row's position, and how many rows its stores hold.
     pub positions: Vec<u64>,
-    /// Each captured store, with the one in its place.
-    pub stores: BTreeMap<TensorResourceId, TensorResourceId>,
+    /// Each captured store, with the one in its place and its shape.
+    pub stores: BTreeMap<TensorResourceId, (TensorResourceId, Vec<u64>)>,
 }
 
 impl CapturedRowStores {
@@ -86,12 +86,13 @@ impl CapturedRowStores {
             *in_place = store;
         }
         let mut filled = BTreeSet::new();
-        for (captured, store) in &on {
-            let (row, shape) = &self.stores[*captured];
-            if self.others.contains(*captured) || self.others.contains(*store) {
+        let mut checked = BTreeMap::new();
+        for (captured, store) in on {
+            let (row, shape) = &self.stores[captured];
+            if self.others.contains(captured) || self.others.contains(store) {
                 return Err(format!("'{store}' or '{captured}' is no store alone"));
             }
-            if !filled.insert(*store) {
+            if !filled.insert(store) {
                 return Err(format!("'{store}' serves two rows"));
             }
             let Some(now) = held(store) else {
@@ -108,11 +109,12 @@ impl CapturedRowStores {
                     positions[*row]
                 ));
             }
+            checked.insert(captured.clone(), (store.clone(), now));
         }
-        let stores = (on.into_iter())
-            .map(|(captured, store)| (captured.clone(), store.clone()))
-            .collect();
-        Ok(RowReplay { positions, stores })
+        Ok(RowReplay {
+            positions,
+            stores: checked,
+        })
     }
 
     /// The row whose stores `store` is one of, if it was captured.

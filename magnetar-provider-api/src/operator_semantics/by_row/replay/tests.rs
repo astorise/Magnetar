@@ -104,16 +104,16 @@ fn a_replay_takes_other_stores_at_any_position() {
     let both = [instead("a", "c"), instead("b", "d")].concat();
     let replay = captured.replay_on(&at(&[0.0, 4.0]), &both, held).unwrap();
     assert_eq!(replay.positions, [0, 4]);
-    assert_eq!(replay.stores[&id("ka1")], id("kc1"));
-    assert_eq!(replay.stores[&id("vb0")], id("vd0"));
+    assert_eq!(replay.stores[&id("ka1")], (id("kc1"), vec![6, 16]));
+    assert_eq!(replay.stores[&id("vb0")], (id("vd0"), vec![5, 16]));
     // The ones in no pair are the captured ones, and rows may trade theirs.
     let one = captured.replay_on(&at(&[7.0, 0.0]), &instead("b", "d"), held);
-    assert_eq!(one.unwrap().stores[&id("ka0")], id("ka0"));
+    assert_eq!(one.unwrap().stores[&id("ka0")].0, id("ka0"));
     let same = captured.replay_on(&at(&[7.0, 4.0]), &[], held).unwrap();
     assert!(
         same.stores
             .iter()
-            .all(|(captured, store)| captured == store)
+            .all(|(captured, (store, _))| captured == store)
     );
     assert_eq!(captured.row_of(&id("vb1")), Some(1));
     assert_eq!(captured.row_of(&id("k")), None);

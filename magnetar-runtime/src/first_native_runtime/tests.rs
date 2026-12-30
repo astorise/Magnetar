@@ -7090,7 +7090,7 @@ impl ReplayingExecutor {
         id: &StepCaptureId,
         offset: u64,
         inputs: Vec<(TensorResourceId, HostTensor)>,
-        stores: &BTreeMap<TensorResourceId, TensorResourceId>,
+        stores: &BTreeMap<TensorResourceId, (TensorResourceId, Vec<u64>)>,
     ) -> Result<(), StepReplayError> {
         if self.invalidate_next_replay.swap(false, Ordering::SeqCst) {
             return Err(StepReplayError::Invalidated {
@@ -7129,10 +7129,9 @@ impl ReplayingExecutor {
         for (advertisement, operator, invocation) in &capture.invocations {
             let mut invocation = invocation.clone();
             for input in invocation.inputs.iter_mut() {
-                if let Some(store) = stores.get(&input.resource.id) {
+                if let Some((store, held)) = stores.get(&input.resource.id) {
                     input.resource.id = store.clone();
-                    let held = self.inner.resident_shape(store).expect("checked before");
-                    input.resource.descriptor.shape.dimensions = held;
+                    input.resource.descriptor.shape.dimensions = held.clone();
                 }
             }
             for name in &capture.advancing {
