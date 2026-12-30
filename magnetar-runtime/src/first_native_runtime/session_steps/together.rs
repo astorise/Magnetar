@@ -50,13 +50,14 @@ impl FirstNativeStepSession {
     /// Whether one pass may run the next step of both sessions: they await a
     /// decode, under the same pinned Kernels and the same adapters.
     pub(super) fn decodes_beside(&self, other: &Self) -> bool {
-        fn adapters(session: &FirstNativeStepSession) -> Option<&AdapterSetId> {
-            AdapterSetId::effective(session.request.parameters.adapter_set.as_ref())
-        }
         self.phase == FirstNativeStepPhase::Committed
             && other.phase == FirstNativeStepPhase::Committed
             && self.plans.decode.pin_set.id() == other.plans.decode.pin_set.id()
-            && adapters(self) == adapters(other)
+            && self.adapters() == other.adapters()
+    }
+
+    fn adapters(&self) -> Option<&AdapterSetId> {
+        AdapterSetId::effective(self.request.parameters.adapter_set.as_ref())
     }
 }
 
@@ -214,6 +215,7 @@ impl ProductionLoadedModel {
         let key = SharedPassKey {
             graph: graphs.memo.fingerprint(&graphs.graph).clone(),
             pin_set: sessions[0].plans.decode.pin_set.id(),
+            adapters: sessions[0].adapters().cloned(),
             rows: sessions
                 .iter()
                 .map(|session| {
@@ -380,7 +382,17 @@ impl ProductionLoadedModel {
                 &self.instance,
                 events,
                 None,
-            )?;
+            );
+            let captured = match captured {
+                Ok(captured) => captured,
+                Err(error) => {
+                    // The next pass may be long in coming.
+                    replay.forget_shared_pass(&key);
+                    self.execution_engine
+                        .release_ended_shared_passes(&mut self.runtime, &executor);
+                    return Err(error);
+                }
+            };
             if let Some((recorded, output)) = captured {
                 replay.record_shared_pass(key, recorded);
                 return Ok(output);

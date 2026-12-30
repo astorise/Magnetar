@@ -6880,6 +6880,8 @@ pub(super) struct ReplayingExecutor {
     /// cannot reserve the memory a capture needs.
     pub(super) refuse_capture_memory: AtomicBool,
     pub(super) capture_attempts: AtomicU64,
+    /// Refuses every value the host writes.
+    pub(super) refuse_host_values: AtomicBool,
     /// Selects greedy tokens "on the Device" (`select_greedy_column`).
     pub(super) select_greedy: AtomicBool,
     pub(super) greedy_selections: AtomicU64,
@@ -6972,6 +6974,7 @@ impl ReplayingExecutor {
             one_session_a_step: AtomicBool::new(false),
             refuse_capture_memory: AtomicBool::new(false),
             capture_attempts: AtomicU64::new(0),
+            refuse_host_values: AtomicBool::new(false),
             select_greedy: AtomicBool::new(false),
             greedy_selections: AtomicU64::new(0),
             candidate_selections: AtomicU64::new(0),
@@ -7325,6 +7328,10 @@ impl ProviderExecutionApi for ReplayingExecutor {
         class: MemoryAllocationClass,
         owner: MemoryAllocationOwner,
     ) -> Result<(), TensorValueAdmissionError> {
+        if self.refuse_host_values.load(Ordering::SeqCst) {
+            let refused = Self::failure("a test asked to refuse the host's values");
+            return Err(TensorValueAdmissionError::Provider(refused));
+        }
         if matches!(value, TensorValue::Host(_)) {
             self.poison_if_recording();
             self.replace_storage(&resource_id);

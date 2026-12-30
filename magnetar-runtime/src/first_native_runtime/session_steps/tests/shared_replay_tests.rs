@@ -1,5 +1,6 @@
 //! Unit tests: the passes of a group of sessions, recorded and replayed.
 
+use super::super::together::NotShared;
 use super::arrivals_tests::model_on_a_device;
 use super::together_tests::{PROMPTS, bits, prefilled};
 use super::*;
@@ -190,6 +191,43 @@ fn a_group_whose_capture_fails_runs_per_node() {
     assert_eq!(groups.step(&[0, 1, 2]), PerNode);
     assert_eq!(groups.step(&[0, 1]), PerNode);
     assert_eq!(groups.step(&[0, 1]), Captured, "another group tries");
+}
+
+/// The same stores under other adapters are another group.
+#[test]
+fn a_recording_serves_only_the_adapters_it_was_made_with() {
+    let mut groups = Groups::of(&PROMPTS);
+    let first = [[0, 1, 2]; 3].map(|it| groups.step(&it));
+    for session in groups.sessions.iter_mut() {
+        session.request.parameters.adapter_set = Some(serving_adapter());
+    }
+    let adapted = [[0, 1, 2]; 3].map(|it| groups.step(&it));
+    assert_eq!([first, adapted], [[PerNode, Captured, Replayed]; 2]);
+}
+
+/// A pass that fails before its capture begins keeps nothing on the Device and
+/// leaves its sessions as they were. The group then starts again.
+#[test]
+fn a_capture_that_cannot_take_its_inputs_leaves_nothing() {
+    let mut groups = Groups::of(&PROMPTS);
+    assert_eq!(groups.step(&[0, 1, 2]), PerNode);
+    assert_eq!(groups.groups_with_tensors(), 1);
+
+    let refuse = |groups: &Groups, it| {
+        groups
+            .executor
+            .refuse_host_values
+            .store(it, Ordering::SeqCst)
+    };
+    refuse(&groups, true);
+    let mut sessions: Vec<_> = groups.sessions.iter_mut().collect();
+    let failed = groups.model.step_decode_together(&mut sessions);
+    assert!(matches!(failed, Err(NotShared::Failed(_))), "{failed:?}");
+    assert!(!groups.left());
+    refuse(&groups, false);
+
+    let ran = [[0, 1, 2]; 3].map(|it| groups.step(&it));
+    assert_eq!(ran, [PerNode, Captured, Replayed]);
 }
 
 /// A recording the Provider no longer replays is made again.
