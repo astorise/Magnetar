@@ -36,7 +36,7 @@ Existing contracts to reuse:
 
 ## Dependencies
 
-- `A05`: [`connect-production-cli-and-service`](../connect-production-cli-and-service/proposal.md).
+- `A05`: [`connect-production-cli-and-service`](../archive/2026-12-29-connect-production-cli-and-service/proposal.md).
 - `A06`: [`attribute-redacted-inference-costs`](../archive/2026-12-20-attribute-redacted-inference-costs/proposal.md).
 - `B01`: [`execute-native-half-precision`](../archive/2026-12-28-execute-native-half-precision/proposal.md).
 - `B07`: [`qualify-fusion-and-optimized-attention`](../qualify-fusion-and-optimized-attention/proposal.md).
