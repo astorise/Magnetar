@@ -1,7 +1,7 @@
 name: Benchmark CPU
 
 # Measurement branch, not for merge: the table of docs/speculative-generation.md
-# on the head of astorise/Magnetar#826 and on that of astorise/Magnetar#827.
+# on the head of astorise/Magnetar#829.
 
 on:
   workflow_dispatch:
@@ -31,10 +31,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: sampled requests speculate (826)
-            commit: 58bbd24bb99cb07e4003d94ea9b859d58235f06f
-          - name: guess after three repeated tokens (827)
-            commit: eba322d10a27cd55802e18f4f545172e9183bd98
+          - name: recorded verification passes (829)
+            commit: 83e47781e91cb71c40fbd6b3ab71e4c02d1bf396
     steps:
       - name: Checkout the measured commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
