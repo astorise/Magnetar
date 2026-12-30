@@ -105,12 +105,15 @@ jobs:
           mkdir "$RUNNER_TEMP/servers"
           git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          for which in WAITS SHARES REPLAYS; do
-            git checkout -q "${!which}"
+          build() {
+            git checkout -q "$2"
             git log -1 --format=%H
             CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
-            cp target/release/magnetar-server "$RUNNER_TEMP/servers/$which"
-          done
+            cp target/release/magnetar-server "$RUNNER_TEMP/servers/$1"
+          }
+          build WAITS "$WAITS"
+          build SHARES "$SHARES"
+          build REPLAYS "$REPLAYS"
       - name: The Provider's tests of a full Device and of the operators by row
         timeout-minutes: 20
         env:
