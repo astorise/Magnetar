@@ -670,6 +670,7 @@ impl E2eRuntimeModelExecutionEngine {
                         ids_tensor.clone(),
                     )],
                     input_owner: MemoryAllocationOwner::Session(namespace.clone()),
+                    resident: BTreeMap::new(),
                     kv_history: Some(&kv_state.layer_kv),
                     position: absolute_position,
                     resource_namespace: Some(&namespace),
@@ -749,6 +750,7 @@ impl E2eRuntimeModelExecutionEngine {
                     ids_tensor,
                 )],
                 input_owner: MemoryAllocationOwner::Session(namespace.to_string()),
+                resident: BTreeMap::new(),
                 kv_history: Some(&kv_state.layer_kv),
                 position: absolute_position,
                 resource_namespace: Some(namespace),
@@ -791,7 +793,7 @@ impl E2eRuntimeModelExecutionEngine {
         // The inputs are written before the capture starts, as the per-node
         // path writes them: a replay writes each step's values into them.
         let upload_clock = runtime.phase_ledger().clock();
-        let mut resident_inputs = BTreeMap::new();
+        let mut resident_inputs = step.resident;
         let mut input_resources = Vec::new();
         for (edge, resource, tensor) in step.inputs {
             resident_inputs.insert(edge, (resource.clone(), tensor.shape.clone()));
@@ -935,6 +937,8 @@ pub(super) struct StepToCapture<'a> {
     /// and this step's value.
     pub(super) inputs: Vec<(TensorEdgeId, TensorResourceId, HostTensor)>,
     pub(super) input_owner: MemoryAllocationOwner,
+    /// The graph inputs that the Provider holds and every replay reads there.
+    pub(super) resident: BTreeMap<TensorEdgeId, (TensorResourceId, Vec<u64>)>,
     pub(super) kv_history: Option<&'a LayerKvMap>,
     pub(super) position: u64,
     pub(super) resource_namespace: Option<&'a str>,

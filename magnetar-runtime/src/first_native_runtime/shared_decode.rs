@@ -17,10 +17,6 @@ use super::graph_execution::{KvRole, parse_kv_cache_id};
 use super::*;
 use crate::operator::{ATTENTION_BY_ROW_LEADING_INPUTS, ATTENTION_BY_ROW_MAX_ROWS};
 
-/// The graph input holding each row's position, which is also how many rows
-/// its session holds.
-pub(super) const ROW_POSITIONS_INPUT: &str = "input.row_positions";
-
 /// The operators whose output row `i` reads row `i` of their activations and
 /// nothing else but weights. The matrix products are here because their
 /// matrices are weights, which [`share_decode_graph`] checks.
