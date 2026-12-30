@@ -2698,7 +2698,7 @@ impl ProductionLoadedModel {
                     None => {
                         let graphs = Arc::new(
                             match &self.component_digest {
-                                Some(digest) => {
+                                Some(digest) => span("graph-build", || {
                                     build_first_native_graphs_from_named_component_for_artifact(
                                         digest,
                                         &architecture_config_from_first_native_model_config(
@@ -2708,7 +2708,7 @@ impl ProductionLoadedModel {
                                         &self.fixture.identity,
                                         graph_length,
                                     )
-                                }
+                                })
                                 .map(|(graphs, _definition, _instance)| graphs),
                                 None => build_first_native_graphs_from_real_qwen_component(
                                     &self.fixture,
@@ -2720,8 +2720,10 @@ impl ProductionLoadedModel {
                                 reason: error.to_string(),
                             })
                             .map(|graphs| {
-                                self.graph_cache
-                                    .prepare(&self.runtime, graphs, graph_length)
+                                span("graph-prepare", || {
+                                    self.graph_cache
+                                        .prepare(&self.runtime, graphs, graph_length)
+                                })
                             })?,
                         );
                         self.graph_cache.insert(graph_length, Arc::clone(&graphs));
@@ -2791,14 +2793,15 @@ impl ProductionLoadedModel {
                 .phase_ledger_mut()
                 .record(clock, StepPhase::GraphBuild);
             let clock = self.runtime.phase_ledger().clock();
-            let prepared_plans = component_graphs
-                .prepared_plans(
+            let prepared_plans = span("plans", || {
+                component_graphs.prepared_plans(
                     &self.runtime,
                     &self.instance,
                     graph_length,
                     &self.provider_binding,
                 )
-                .map_err(super::prepared_plans::plan_preparation_error)?;
+            })
+            .map_err(super::prepared_plans::plan_preparation_error)?;
             let generation_request = build_generation_request(
                 GenerationRequestId::new("production-generation")?,
                 Some(session.clone()),
