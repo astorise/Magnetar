@@ -203,6 +203,22 @@ fn a_pass_at_the_end_of_the_stores_runs_its_own_rows() {
     assert_eq!(verified.verify(3, 0), PerNode);
 }
 
+/// So does one whose recorded number of rows goes past the positions of the
+/// model, in stores with room for more.
+#[test]
+fn a_pass_at_the_end_of_the_context_runs_its_own_rows() {
+    const CONTEXT: u64 = 32;
+    let mut verified = Verified::set_up(MAX_NEW, |model| {
+        model.fixture.config.architecture.context_length = CONTEXT;
+    });
+    while CONTEXT - verified.session.committed_rows() > 4 + 5 {
+        verified.verify(4, 0);
+    }
+    assert_eq!(verified.verify(4, 4), Replayed);
+    assert_eq!(CONTEXT - verified.session.committed_rows(), 4);
+    assert_eq!(verified.verify(3, 0), PerNode);
+}
+
 /// A capture that fails costs no answer, is not tried again for the same
 /// passes, and leaves them their own number of rows.
 #[test]
@@ -289,25 +305,61 @@ fn recordings_live_as_long_as_the_stores_they_are_over() {
     assert_eq!((own.recordings(), own.left()), (0, false));
 }
 
-/// A recording made under Kernels that are dropped or revoked is dropped too.
+/// No recording outlives the kernels it launches: neither those of pins the
+/// model dropped, nor any after a revocation.
 #[test]
 fn a_verification_pass_under_dropped_pins_is_not_replayed() {
     let mut verified = Verified::of(MAX_NEW);
     let pins = verified.session.plans.decode.pin_set.id();
-    let drops: [&dyn Fn(&ProductionLoadedModel); 2] = [
+    let mut revoked = concat_kernel().id;
+    revoked.name = "test.revoked/concat".into();
+    let drops: [&dyn Fn(&mut ProductionLoadedModel); 2] = [
         &|model| model.step_replay.drop_pin_sets(std::slice::from_ref(&pins)),
         &|model| {
-            let epoch = model.runtime.kernel_registry().revocation_epoch();
-            model.step_replay.drop_on_revocation(epoch + 1);
+            let registry = model.runtime.kernel_registry_mut();
+            registry.revoke_kernel(&revoked, "not one of the session's");
         },
     ];
     for dropped in drops {
         for ran in [PerNode, Captured, Replayed] {
             assert_eq!(verified.verify(2, 1), ran);
         }
-        dropped(&verified.model);
-        assert_eq!(verified.recordings(), 0);
+        dropped(&mut verified.model);
     }
+    assert_eq!(verified.verify(2, 1), PerNode);
+    assert_eq!(verified.recordings(), 0);
+}
+
+/// A request under other pins, on the stores of an earlier one, does not
+/// replay what the earlier one's kernels recorded.
+#[test]
+fn a_verification_pass_under_other_pins_has_its_own_recording() {
+    let mut verified = Verified::of(MAX_NEW);
+    for ran in [PerNode, Captured, Replayed] {
+        assert_eq!(verified.verify(2, 1), ran);
+    }
+    // A kernel that no decode node binds: only the pin set changes.
+    let mut pinned = concat_kernel();
+    pinned.id.name = "test.pinned/concat".into();
+    pinned.id.conformance_profile = None;
+    let kernel = pinned.id.clone();
+    let registry = verified.model.runtime.kernel_registry_mut();
+    (registry.register_external_advertisement(pinned)).expect("registers");
+    registry.pin_kernel(&kernel).expect("pins");
+    let stores = verified.model.store_holder(&verified.session);
+    verified.next_request(MAX_NEW);
+    let lent = verified.model.store_holder(&verified.session);
+    assert!(lent == stores, "the pool lends the same stores again");
+    for ran in [PerNode, Captured, Replayed] {
+        assert_eq!(verified.verify(2, 1), ran);
+    }
+}
+
+fn concat_kernel() -> KernelAdvertisement {
+    crate::reference_cpu::reference_cpu_kernel_advertisements()
+        .into_iter()
+        .find(|advertisement| advertisement.id.operator.name() == "concat")
+        .expect("Reference CPU implements concat")
 }
 
 /// The passes of lone sessions and those of groups do not take each other's
