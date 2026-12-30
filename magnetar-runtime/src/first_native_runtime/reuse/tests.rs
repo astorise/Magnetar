@@ -159,10 +159,13 @@ fn generate_with(
         .expect("generation succeeds")
 }
 
+/// Drafts after one repeated token: the fixture's short answers repeat no
+/// longer run.
 fn speculative(k: usize) -> SpeculationSettings {
     SpeculationSettings {
         enabled: true,
         max_draft_tokens: k,
+        source: DraftSourceKind::NGram { max_ngram: 1 },
         ..SpeculationSettings::default()
     }
 }

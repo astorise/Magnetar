@@ -255,7 +255,8 @@ fn speculative_tokens(
     let mut selector = RequestSelector::new(&step, SamplingPolicy::default()).expect("selector");
     let session =
         SpeculativeSession::new(tokens, settings, max_new, Vec::new()).expect("speculation starts");
-    let drafter = NgramDraftSource::new(3).expect("n-gram source");
+    // One token: the fixture's short answers repeat no longer run.
+    let drafter = NgramDraftSource::new(1).expect("n-gram source");
     let output = {
         let mut target = ProductionVerifyTarget::new(&mut *model, &mut step, &mut selector);
         session

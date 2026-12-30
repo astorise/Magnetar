@@ -152,6 +152,12 @@ impl SpeculationStats {
     }
 }
 
+/// The fewest tokens a suffix must repeat before drafts follow from it, for a
+/// source that may match as many. After one or two repeated tokens the next one
+/// is too often another: over 30 recorded answers of a chat model, such drafts
+/// cost more passes than they saved.
+pub const MIN_NGRAM_MATCH: usize = 3;
+
 /// Stage 1 draft source: no model, host-side suffix match.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NgramDraftSource {
@@ -171,15 +177,17 @@ impl NgramDraftSource {
     /// Proposes up to `k` tokens that followed the most recent earlier
     /// occurrence of the longest suffix of `history` that occurs earlier.
     ///
-    /// The suffix is tried from `max_ngram` down to one token. The occurrence
-    /// must start before the suffix itself, so it always has at least one
-    /// following token. Returns an empty vector when nothing matches.
+    /// The suffix is tried from `max_ngram` tokens down to [`MIN_NGRAM_MATCH`],
+    /// or at `max_ngram` alone when it is shorter. The occurrence must start
+    /// before the suffix itself, so it always has at least one following token.
+    /// Returns an empty vector when nothing matches.
     pub fn propose(&self, history: &[TokenId], k: usize) -> Vec<TokenId> {
         let len = history.len();
         if k == 0 || len < 2 {
             return Vec::new();
         }
-        for n in (1..=self.max_ngram.min(len - 1)).rev() {
+        let shortest = self.max_ngram.min(MIN_NGRAM_MATCH);
+        for n in (shortest..=self.max_ngram.min(len - 1)).rev() {
             let suffix = &history[len - n..];
             let found = (0..len - n)
                 .rev()
