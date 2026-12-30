@@ -569,6 +569,19 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
         if tokens.first() != self.session.committed.last() {
             return Err("verification must start at the session's pending token".into());
         }
+        if tokens.len() == 1 {
+            // Nothing to verify: the pass would be a decode step without its
+            // recording or its program, so the decode step runs instead.
+            let logits = self
+                .model
+                .step_decode(self.session)
+                .map_err(|error| error.to_string())?;
+            return self
+                .selector
+                .select(&self.session.committed, logits)
+                .map(|token| vec![token])
+                .map_err(|error| error.to_string());
+        }
         let rows = self
             .model
             .step_verify(self.session, &tokens[1..])
@@ -593,6 +606,12 @@ impl VerifyTarget for ProductionVerifyTarget<'_> {
     }
 
     fn commit_verified(&mut self, accepted: &[TokenId], next: TokenId) -> Result<(), String> {
+        if accepted.is_empty() && self.session.phase == FirstNativeStepPhase::DecodePending {
+            return self
+                .model
+                .step_commit(self.session, next)
+                .map_err(|error| error.to_string());
+        }
         self.model
             .step_commit_verified(self.session, accepted.len(), next)
             .map_err(|error| error.to_string())

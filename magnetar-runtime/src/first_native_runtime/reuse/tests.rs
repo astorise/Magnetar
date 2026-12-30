@@ -13,6 +13,7 @@ use crate::tokenizer::{FixtureTokenizer, SpecialToken, SpecialTokenKind, Tokeniz
 use crate::{AdapterArtifactId, AdapterDigest, AdapterName, AdapterRevision};
 use std::hint::black_box;
 use std::ops::ControlFlow;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 const SCOPE: &str = "tenant-a";
@@ -22,7 +23,14 @@ fn loaded_model() -> ProductionLoadedModel {
 }
 
 fn loaded_model_over(
+    source: (E2eFixture, ProductionIntegrationPayloadSource),
+) -> ProductionLoadedModel {
+    loaded_model_on(source, Arc::new(ReferenceCpuProvider::new()))
+}
+
+fn loaded_model_on(
     (fixture, payload_source): (E2eFixture, ProductionIntegrationPayloadSource),
+    provider: Arc<dyn Provider>,
 ) -> ProductionLoadedModel {
     let component_trust = ComponentTrustStore::default()
         .trust_digest(&ComponentDigest::sha256(QWEN_REAL_COMPONENT_BYTES).value);
@@ -37,7 +45,7 @@ fn loaded_model_over(
         fixture.clone(),
         &payload_source,
         ModelTrustStore::default().trust_digest(fixture.manifest.id.digest.value.clone()),
-        Arc::new(ReferenceCpuProvider::new()),
+        provider,
         Some(digest),
     )
     .expect("production loading succeeds")
@@ -1150,6 +1158,59 @@ fn speculation_accepts_correct_drafts_and_rejects_wrong_ones() {
     let stats = rejected.speculation.expect("stats");
     assert!(stats.drafted_tokens > 0, "{stats:?}");
     assert_eq!(stats.accepted_tokens, 0, "{stats:?}");
+}
+
+/// A step that has no draft to check is an ordinary decode step: on a Provider
+/// that captures its steps, one runs per node, one is captured and the others
+/// are replayed, with verification passes in between. Here the first step
+/// verifies drafts, so the first ordinary one is not the request's first: it
+/// must not be captured, since it still allocates its outputs.
+#[test]
+fn a_step_without_drafts_is_a_recorded_decode_step() {
+    const TOKENS: usize = 16;
+    let (tokens, expected) = {
+        let mut model = loaded_model();
+        let tokens = prompt_tokens(&mut model, "abcabcabc");
+        let expected = baseline(&mut model, &tokens, TOKENS);
+        (tokens, expected)
+    };
+    for pooled in [true, false] {
+        let executor = Arc::new(ReplayingExecutor::new());
+        executor.follow_storage.store(true, Ordering::Relaxed);
+        let mut model = loaded_model_on(
+            production_shaped_canonical_fixture(),
+            Arc::new(ReplayingProvider {
+                inner: ReferenceCpuProvider::new(),
+                executor: executor.clone(),
+            }),
+        );
+        if !pooled {
+            model.kv_pool.set_max_bytes(0);
+        }
+        let mut without_drafts = 0;
+        let mut propose = |history: &[TokenId], _: usize| {
+            let generated = history.len() - tokens.len();
+            match generated {
+                // Two right drafts, then a wrong one after a right one.
+                1 => expected[1..3].to_vec(),
+                9 => vec![expected[9], other_token(expected[10])],
+                _ => {
+                    without_drafts += 1;
+                    Vec::new()
+                }
+            }
+        };
+        let run = speculate_with(&mut model, &tokens, TOKENS, &mut propose);
+        assert_eq!(run.tokens, expected, "pooled {pooled}");
+        let stats = run.speculation.expect("stats");
+        assert_eq!((stats.drafted_tokens, stats.accepted_tokens), (4, 3));
+        let (captured, replayed, _) = executor.counts();
+        assert_eq!(
+            (captured, replayed),
+            (1, without_drafts - 2),
+            "pooled {pooled}: {without_drafts} steps without drafts"
+        );
+    }
 }
 
 #[test]

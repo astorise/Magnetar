@@ -9,11 +9,6 @@ use crate::sampling::DeviceSelectionStats;
 pub(in crate::first_native_runtime) const STEP_ADVANCING_ATTRIBUTES: [&str; 3] =
     ["position_offset", "key_count", "row_offset"];
 
-/// The decode step at which a request's step is captured: the first decode
-/// step allocates every decode-shaped output, so the second one allocates
-/// nothing and is the same as every later one.
-pub(in crate::first_native_runtime) const STEP_CAPTURE_DECODE_INDEX: usize = 2;
-
 /// Decode-step capture and replay (`capture-and-replay-cuda-graphs`), shared
 /// by an engine and the `ProductionLoadedModel` that owns it.
 #[derive(Clone, Default)]
@@ -25,6 +20,10 @@ pub(in crate::first_native_runtime) struct StepReplayState {
     pub(in crate::first_native_runtime) recorded: Mutex<BTreeMap<String, RecordedDecodeStep>>,
     /// Requests whose capture failed: they run every step per node.
     pub(in crate::first_native_runtime) declined: Mutex<BTreeSet<String>>,
+    /// Requests that ran a decode step per node in their own namespace. That
+    /// step allocates every decode-shaped output, so the next one allocates
+    /// nothing, is the same as every later one, and can be captured.
+    pub(in crate::first_native_runtime) warmed: Mutex<BTreeSet<String>>,
     /// Bucketed prefill capture and replay (`replay-bucketed-prefill`).
     pub(in crate::first_native_runtime) prefill_enabled: std::sync::atomic::AtomicBool,
     pub(in crate::first_native_runtime) prefills: Mutex<PrefillRecordings>,
@@ -159,6 +158,7 @@ impl Default for StepReplayState {
             enabled: std::sync::atomic::AtomicBool::new(true),
             recorded: Mutex::default(),
             declined: Mutex::default(),
+            warmed: Mutex::default(),
             prefill_enabled: std::sync::atomic::AtomicBool::new(true),
             prefills: Mutex::default(),
             prefill_intermediate_bytes: std::sync::atomic::AtomicU64::new(
@@ -237,6 +237,28 @@ impl StepReplay {
             .lock()
             .map(|declined| declined.contains(key))
             .unwrap_or(true)
+    }
+
+    /// The request's own namespace holds the outputs of a decode step.
+    pub(in crate::first_native_runtime) fn warm(&self, key: String) {
+        if let Ok(mut warmed) = self.0.warmed.lock() {
+            warmed.insert(key);
+        }
+    }
+
+    pub(in crate::first_native_runtime) fn is_warm(&self, key: &str) -> bool {
+        self.0
+            .warmed
+            .lock()
+            .is_ok_and(|warmed| warmed.contains(key))
+    }
+
+    /// Forgets a request that ends, with the state of its namespace.
+    pub(in crate::first_native_runtime) fn end(&self, key: &str) {
+        self.release(key);
+        if let Ok(mut warmed) = self.0.warmed.lock() {
+            warmed.remove(key);
+        }
     }
 
     pub(crate) fn set_prefill_enabled(&self, enabled: bool) {
@@ -665,7 +687,8 @@ impl StepReplay {
         }
     }
 
-    /// Forgets a request, releasing its capture.
+    /// Forgets what a request recorded, releasing its capture. Its namespace
+    /// stays warm: a later step may capture again.
     pub(in crate::first_native_runtime) fn release(&self, key: &str) {
         if let Ok(mut programs) = self.0.programs.lock() {
             programs.remove(key);

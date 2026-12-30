@@ -7114,6 +7114,8 @@ impl ProviderExecutionApi for ReplayingExecutor {
         for output in &invocation.outputs {
             let shape = &output.resource.descriptor.shape.dimensions;
             if self.inner.resident_shape(&output.resource.id).as_ref() != Some(shape) {
+                // As on a real Device, nothing may allocate in a capture.
+                self.poison_if_recording();
                 self.replace_storage(&output.resource.id);
             }
         }

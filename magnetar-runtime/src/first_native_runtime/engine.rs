@@ -698,7 +698,7 @@ impl RuntimeModelExecutionEngine for E2eRuntimeModelExecutionEngine {
         request: &GenerationRequest,
     ) -> Result<(), InferenceApiError> {
         self.validate_kv_request_owner(request)?;
-        self.step_replay.release(&Self::kv_state_key(request));
+        self.step_replay.end(&Self::kv_state_key(request));
         // The uncommitted step's cache and Provider, read before its discard
         // retires the cache: its node outputs are released below.
         let pending_step = self.pending_kv_states.lock().ok().and_then(|pending| {
