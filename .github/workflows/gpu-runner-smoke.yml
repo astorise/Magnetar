@@ -90,23 +90,49 @@ jobs:
           verify tokenizer.json "$TOKENIZER_JSON_SHA256"
           verify tokenizer_config.json "$TOKENIZER_CONFIG_JSON_SHA256"
           echo "MAGNETAR_QWEN_REAL_CHECKPOINT_DIR=$dir" >> "$GITHUB_ENV"
-      - name: Clone and build the server
-        # The head of Magnetar-server#48.
+      - name: Clone and build both servers
+        # The first waits when the card is full: Magnetar 606c93d0, CUDA
+        # Provider 7b4a706. The second also decodes several sessions in one
+        # pass: Magnetar f6e89dcc, CUDA Provider 863cbda.
         env:
-          NEW: 43954d5b9873be235dc6fc6942f22a355365d0a9
+          WAITS: 55049176fdb57bd33fec5a36f5cad22a53785334
+          SHARES: b31f7b1c9b5b48edb8403f685a7ba75c4a86cd44
         run: |
           set -eux
-          rm -rf "$RUNNER_TEMP/magnetar-server"
+          rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/servers"
+          mkdir "$RUNNER_TEMP/servers"
           git clone https://github.com/astorise/Magnetar-server "$RUNNER_TEMP/magnetar-server"
           cd "$RUNNER_TEMP/magnetar-server"
-          git checkout -q "$NEW"
-          git log -1 --format=%H
-          CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
-      - name: Requests whose histories do not fit on the card together
-        timeout-minutes: 15
+          for which in WAITS SHARES; do
+            git checkout -q "${!which}"
+            git log -1 --format=%H
+            CARGO_INCREMENTAL=0 cargo build --release --locked --features cuda
+            cp target/release/magnetar-server "$RUNNER_TEMP/servers/$which"
+          done
+      - name: The Provider's tests of a full Device and of the operators by row
+        timeout-minutes: 20
+        env:
+          MAGNETAR_REQUIRE_CUDA: 1
         run: |
-          cd "$RUNNER_TEMP/magnetar-server"
-          python3 -I "$GITHUB_WORKSPACE/tools/measure_full_card.py" target/release/magnetar-server "$RUNNER_TEMP/server-models" cuda
+          set -eux
+          rm -rf "$RUNNER_TEMP/magnetar"
+          git clone https://github.com/astorise/Magnetar "$RUNNER_TEMP/magnetar"
+          cd "$RUNNER_TEMP/magnetar"
+          git checkout -q f6e89dcc8caa60bd0483e68ff9aa522e7105a0cc
+          git clone https://github.com/astorise/Magnetar-provider-CPU providers/cpu
+          git -C providers/cpu checkout -q d1f12555ff750ca4f064aaf33b0a379df5ceb06f
+          git clone https://github.com/astorise/Magnetar-provider-CUDA providers/cuda
+          cd providers/cuda
+          git checkout -q 863cbda44dfbadb648454a09819afa533e6a2cc3
+          CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --lib -- --nocapture by_row too_large_for_the_device
+      - name: Requests whose histories do not fit on the card together
+        if: always()
+        timeout-minutes: 15
+        run: python3 -I tools/measure_full_card.py "$RUNNER_TEMP/servers/WAITS" "$RUNNER_TEMP/server-models" cuda
+      - name: Long answers at once, one after the other and in one pass
+        if: always()
+        timeout-minutes: 15
+        run: python3 -I tools/measure_shared_pass.py "$RUNNER_TEMP/servers/WAITS" "$RUNNER_TEMP/servers/SHARES" "$RUNNER_TEMP/server-models" cuda 3 300
       - name: Remove what this job put in the runner's volume
         if: always()
-        run: rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/server-models"
+        run: rm -rf "$RUNNER_TEMP/magnetar-server" "$RUNNER_TEMP/magnetar" "$RUNNER_TEMP/servers" "$RUNNER_TEMP/server-models"
